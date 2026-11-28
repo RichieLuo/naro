@@ -1,0 +1,236 @@
+import Foundation
+import Observation
+
+struct NaroProblem: LocalizedError, Sendable {
+    let status: Int?
+    let message: String
+
+    init(_ message: String, status: Int? = nil) {
+        self.status = status
+        self.message = message
+    }
+
+    var errorDescription: String? { message }
+}
+
+struct NaroEvent: Sendable {
+    let name: String
+    let data: JSON
+    let id: String?
+}
+
+@MainActor
+@Observable
+final class NaroClient {
+    let address: URL
+    private(set) var online = false
+    private(set) var paired = false
+    @ObservationIgnored private var credential: PairingCredential?
+    @ObservationIgnored private var authenticationRevision = 0
+    @ObservationIgnored private let session: URLSession
+
+    init(address: URL) {
+        self.address = address
+        let saved = PairingCredential.read(for: address)
+        credential = saved
+        paired = saved != nil
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest = 42
+        config.timeoutIntervalForResource = 120
+        session = URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
+    }
+
+    deinit { session.invalidateAndCancel() }
+
+    static func segment(_ value: String) -> String {
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
+        return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? ""
+    }
+
+    func request(_ path: String, body: [String: JSON]? = nil, query: [String: String] = [:]) async throws -> JSON {
+        let (data, _) = try await response(path, body: body, query: query)
+        return data.isEmpty ? .null : try JSONDecoder().decode(JSON.self, from: data)
+    }
+
+    func data(_ path: String, query: [String: String] = [:]) async throws -> (Data, HTTPURLResponse) {
+        try await response(path, body: nil, query: query)
+    }
+
+    func events(_ path: String, query: [String: String] = [:]) -> AsyncThrowingStream<NaroEvent, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    var request = try makeRequest(path, body: nil, query: query)
+                    request.timeoutInterval = 12
+                    request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+                    let revision = authenticationRevision
+                    let (bytes, response) = try await session.bytes(for: request)
+                    _ = try checked(response, data: Data(), path: path, revision: revision)
+                    guard response.mimeType == "text/event-stream" else {
+                        throw NaroProblem("无法读取实时回复")
+                    }
+                    var line = Data()
+                    var packet = EventPacket()
+                    for try await byte in bytes {
+                        try Task.checkCancellation()
+                        if byte == 10 {
+                            if line.last == 13 { line.removeLast() }
+                            if line.isEmpty {
+                                if let event = try packet.take() { continuation.yield(event) }
+                            } else {
+                                packet.append(String(decoding: line, as: UTF8.self))
+                            }
+                            line.removeAll(keepingCapacity: true)
+                        } else {
+                            line.append(byte)
+                        }
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    private func response(_ path: String, body: [String: JSON]?, query: [String: String]) async throws -> (Data, HTTPURLResponse) {
+        let urlRequest = try makeRequest(path, body: body, query: query)
+        let revision = authenticationRevision
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await session.data(for: urlRequest)
+        } catch {
+            if Task.isCancelled || (error as? URLError)?.code == .cancelled { throw CancellationError() }
+            if revision == authenticationRevision && online { online = false }
+            throw NaroProblem("无法连接电脑。请确认 Naro 和远程网络仍在运行。")
+        }
+        let http = try checked(response, data: data, path: path, revision: revision)
+        return (data, http)
+    }
+
+    private func makeRequest(_ path: String, body: [String: JSON]?, query: [String: String]) throws -> URLRequest {
+        guard path.hasPrefix("/"), !path.hasPrefix("//"), !path.contains("#"),
+              var components = URLComponents(url: address, resolvingAgainstBaseURL: false),
+              let target = URLComponents(string: path),
+              target.scheme == nil, target.host == nil,
+              !target.path.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }) else {
+            throw NaroProblem("请求地址无效")
+        }
+        let prefix = String(components.percentEncodedPath.dropLast())
+        let apiPath = target.percentEncodedPath
+        components.percentEncodedPath = prefix + (apiPath.hasPrefix("/api/") ? apiPath : "/api" + apiPath)
+        let extra = query.sorted(by: { $0.key < $1.key }).map { URLQueryItem(name: $0.key, value: $0.value) }
+        if extra.isEmpty {
+            components.percentEncodedQuery = target.percentEncodedQuery
+        } else {
+            // The Rust and Go APIs use form-style query decoding, where a raw plus denotes a space.
+            components.queryItems = (target.queryItems ?? []) + extra
+            components.percentEncodedQuery = components.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
+        }
+        guard let url = components.url else { throw NaroProblem("请求地址无效") }
+        var request = URLRequest(url: url)
+        if let credential { request.setValue(credential.header, forHTTPHeaderField: "Cookie") }
+        if let body {
+            request.httpMethod = "POST"
+            request.httpBody = try JSONEncoder().encode(body)
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            components.path = ""
+            components.query = nil
+            request.setValue(components.string, forHTTPHeaderField: "Origin")
+        }
+        return request
+    }
+
+    private func checked(_ response: URLResponse, data: Data, path: String, revision: Int) throws -> HTTPURLResponse {
+        guard let http = response as? HTTPURLResponse else { throw NaroProblem("电脑端响应无效") }
+        let endpoint = path.hasPrefix("/api/") ? String(path.dropFirst(4)) : path
+        let succeeded = (200..<300).contains(http.statusCode)
+        let result: JSON = endpoint == "/access" || !succeeded
+            ? (try? JSONDecoder().decode(JSON.self, from: data)) ?? .null
+            : .null
+        if revision == authenticationRevision {
+            let available = result["online"].optionalBool ?? true
+            if online != available { online = available }
+            if http.statusCode == 401 && endpoint != "/pair" { clearCredential() }
+        }
+        guard succeeded else {
+            let fallback = "电脑端返回错误（" + String(http.statusCode) + "）"
+            throw NaroProblem(result["error"].optionalString ?? fallback, status: http.statusCode)
+        }
+        if revision == authenticationRevision {
+            if endpoint == "/pair" {
+                let headers = http.allHeaderFields.reduce(into: [String: String]()) { fields, entry in
+                    if let name = entry.key as? String, let value = entry.value as? String { fields[name] = value }
+                }
+                let cookieName = address.path == "/" ? "narolink" : "narolink_device"
+                let cookies = HTTPCookie.cookies(withResponseHeaderFields: headers, for: http.url ?? address)
+                guard let cookie = cookies.first(where: { $0.name == cookieName && !$0.value.isEmpty }) else {
+                    throw NaroProblem("电脑没有完成配对")
+                }
+                let newCredential = PairingCredential(
+                    name: cookie.name, value: cookie.value,
+                    expires: cookie.expiresDate ?? .now.addingTimeInterval(30 * 24 * 60 * 60)
+                )
+                try newCredential.save(for: address)
+                credential = newCredential
+                authenticationRevision += 1
+                paired = true
+            } else if endpoint == "/logout" {
+                clearCredential()
+            } else if endpoint == "/access", let confirmed = result["paired"].optionalBool {
+                if confirmed {
+                    paired = true
+                } else if online || credential == nil || (credential?.expires ?? .distantPast) < .now {
+                    clearCredential()
+                }
+            }
+        }
+        return http
+    }
+
+    func clearCredential() {
+        authenticationRevision += 1
+        PairingCredential.clear(for: address)
+        credential = nil
+        paired = false
+    }
+}
+
+private struct EventPacket {
+    private var name = "message"
+    private var id: String?
+    private var data: [String] = []
+
+    mutating func append(_ line: String) {
+        let fields = line.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+        let raw = fields.count == 2 ? fields[1] : ""
+        let value = String(raw.first == " " ? raw.dropFirst() : raw)
+        switch fields.first {
+        case "event": name = value.isEmpty ? "message" : value
+        case "id": if !value.contains("\0") { id = value }
+        case "data": data.append(value)
+        default: break
+        }
+    }
+
+    mutating func take() throws -> NaroEvent? {
+        defer { name = "message"; data.removeAll(keepingCapacity: true) }
+        guard !data.isEmpty else { return nil }
+        let payload = try JSONDecoder().decode(JSON.self, from: Data(data.joined(separator: "\n").utf8))
+        return NaroEvent(name: name, data: payload, id: id)
+    }
+}
+
+private final class NoRedirects: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest
+    ) async -> URLRequest? { nil }
+}

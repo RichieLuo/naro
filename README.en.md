@@ -2,13 +2,13 @@
 
 [简体中文](README.md) · **English** · [日本語](README.ja.md)
 
-Pick up your Codex, Claude Code, and Antigravity sessions from a computer, phone, or tablet. Naro runs the CLI on the host computer. Connect from the Naro desktop app on another computer or from the web on a phone or tablet.
+Pick up your Codex, Claude Code, and Antigravity sessions from a computer, phone, or tablet. Naro runs the CLI on the host computer. Connect from another computer with the Naro desktop app, from an iPhone or iPad with the native Naro app, or from a browser.
 
 [Source layout](#source-layout) · [System architecture](#system-architecture) · [Get started](#get-started) · [Deploy the Go relay](#deploy-the-go-relay) · [Build and test from source](#build-and-test-from-source)
 
 ## Source layout
 
-The desktop app, relay, browser workspace, and product site each have their own directory.
+The desktop app, relay, browser workspace, iOS app, and product site each have their own directory.
 
 ```text
 naro-link/
@@ -35,6 +35,7 @@ naro-link/
 │   ├── embed.go        # Embeds the workspace for the relay
 │   ├── go.mod          # Go module for embedding browser assets
 │   └── tests/          # Browser UI regression tests
+├── ios/                # SwiftUI iPhone and iPad app and simulator tests
 ├── site/               # Product and download site
 ├── tests/              # Desktop and relay integration tests, mock CLI
 └── docs/               # Architecture images and acceptance records
@@ -218,6 +219,20 @@ naro.example.com {
 To connect automatically when Naro starts, set `NAROLINK_RELAY_URL` and `NAROLINK_RELAY_TOKEN` on the host. Naro uses the hostname by default. Set `NAROLINK_DEVICE_NAME` to display a different name.
 
 When upgrading from a single-device version, update both the relay and the host, then pair again using the new device address. Older desktop clients can still pair from the relay homepage.
+
+### iPhone and iPad
+
+Naro for iOS uses SwiftUI and requires iOS 17 or later. Open `ios/Naro.xcodeproj` in Xcode and select the **Naro** scheme and a simulator. To install on a physical device, select your Apple Developer team in **Signing & Capabilities**.
+
+Tap **Scan to connect** in the app and scan the QR code under **Device connection → Pair this computer** on the desktop. You can also enter the device address and eight-digit code, or switch between paired computers in **Device list**. The app uses the same relay to access conversations and Git workspaces on the host and keeps its pairing credentials in the iOS Keychain.
+
+Run the iOS UI test with the project’s Go relay, Rust desktop service, and mock CLIs. Pass the ID of a dedicated simulator. The test creates temporary pairings there.
+
+```sh
+cargo build --manifest-path desktop/Cargo.toml --locked
+(cd relay && go build -o dist/naro-relay .)
+node ios/tests/run-smoke.mjs desktop/target/debug/narolink relay/dist/naro-relay 'platform=iOS Simulator,id=YOUR_SIMULATOR_ID'
+```
 
 ## CLI settings
 

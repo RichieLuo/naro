@@ -124,7 +124,7 @@ function rpc(frame) {
       return reply(frame,{outcome:"reset"});
     }
     case "thread/list": return reply(frame,{data:[
-      {id,cwd,path:rollout,name:"Native Codex History",model:"model-history",updatedAt:1700000000},
+      {id,cwd,path:rollout,name:process.env.NAROLINK_TEST_SESSION_TITLE || "Native Codex History",model:"model-history",updatedAt:1700000000},
       {id:sharedSessionId,cwd:sharedWorkspace,name:"Shared Folder History",updatedAt:1699999999},
       {id:assignedSessionId,cwd,projectId:otherProjectId,name:"Explicitly Assigned History",updatedAt:1699999998},
       ...(existsSync(codexNew) ? [{
@@ -651,6 +651,8 @@ if (args.includes("--version")) {
   input.close();
   assert.deepEqual(args,["--print","/usage","--output-format","stream-json"]);
   assert.notEqual(path.basename(root),"other-device");
+  const quotaDelay = Number(process.env.NAROLINK_TEST_QUOTA_DELAY_MS || 0);
+  if (quotaDelay > 0) await new Promise(resolve => setTimeout(resolve, quotaDelay));
   send({event:"command",command:{name:"usage",data:{groups:[{
     name:"Gemini Models",buckets:[
       {window:"weekly",remaining_fraction:.833,reset_time:"2026-12-01T19:41:24Z"},

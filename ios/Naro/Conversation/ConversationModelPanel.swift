@@ -1,0 +1,499 @@
+import SwiftUI
+
+struct ConversationModelPanel: View {
+    @Environment(\.naroLanguage) private var language
+    @Environment(\.colorScheme) private var colorScheme
+    let model: ConversationModel
+    let maxHeight: CGFloat
+    let onDismiss: () -> Void
+
+    private var palette: NaroWorkspacePalette { NaroWorkspacePalette(colorScheme) }
+
+    var body: some View {
+        ConversationComposerPanel(maxHeight: maxHeight, onDismiss: onDismiss) {
+            contents
+        }
+    }
+
+    private var contents: some View {
+        let choices = modelChoices
+        let modes = model.catalog?["collaboration_modes"].array.map(\.string) ?? []
+        let efforts = model.currentModel?["reasoning_efforts"].array ?? []
+        return VStack(alignment: .leading, spacing: 11) {
+            header
+            if !choices.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    sectionTitle(language("模型"))
+                    if choices.count > 4 {
+                        ScrollView {
+                            modelRows(choices)
+                        }
+                        .frame(height: 182)
+                    } else {
+                        modelRows(choices)
+                    }
+                }
+            }
+            if !model.notice.isEmpty {
+                Text(language(model.notice))
+                    .font(.system(size: 13))
+                    .foregroundStyle(palette.muted)
+                    .padding(.horizontal, 7)
+            }
+            if !modes.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    sectionTitle(language("协作模式"))
+                    HStack(spacing: 4) {
+                        ForEach(modes, id: \.self, content: collaborationChoice)
+                    }
+                    .accessibilityIdentifier("conversation.collaboration")
+                }
+            }
+            if !efforts.isEmpty {
+                Rectangle().fill(palette.line).frame(height: 1)
+                    .accessibilityHidden(true)
+                ConversationEffortControl(model: model, efforts: efforts, palette: palette)
+            }
+        }
+        .padding(.horizontal, 11)
+        .padding(.top, 6)
+        .padding(.bottom, 11)
+    }
+
+    private var header: some View {
+        HStack(spacing: 8) {
+            Text(language("模型设置"))
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(palette.ink)
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityIdentifier("conversation.modelPanelTitle")
+            Spacer(minLength: 0)
+            Button {
+                Task { await model.loadModels(refresh: true) }
+            } label: {
+                Group {
+                    if model.modelsLoading {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 16, weight: .medium))
+                    }
+                }
+                .foregroundStyle(palette.muted)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(model.modelsLoading)
+            .accessibilityLabel(language("刷新模型"))
+            .accessibilityIdentifier("conversation.refreshModels")
+        }
+        .padding(.leading, 7)
+    }
+
+    private func sectionTitle(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 12.5, weight: .semibold))
+            .foregroundStyle(palette.muted)
+            .padding(.horizontal, 7)
+            .accessibilityAddTraits(.isHeader)
+    }
+
+    private struct ModelChoice: Identifiable {
+        let id: String
+        let label: String
+    }
+
+    private var modelChoices: [ModelChoice] {
+        var seen: Set<String> = []
+        var choices = model.availableModels.compactMap { item -> ModelChoice? in
+            let id = item["id"].string
+            guard seen.insert(id).inserted else { return nil }
+            let label = item["label"].string
+            return ModelChoice(id: id, label: label.isEmpty ? id : label)
+        }
+        if let id = model.selectedModel, !seen.contains(id) {
+            choices.append(ModelChoice(id: id, label: id))
+        }
+        return choices
+    }
+
+    private func modelRows(_ choices: [ModelChoice]) -> some View {
+        VStack(spacing: 2) {
+            ForEach(choices) { choice in
+                ConversationSettingChoice(label: choice.label, selected: choice.id == model.selectedModel) {
+                    model.chooseModel(choice.id)
+                }
+                .accessibilityIdentifier("conversation.model.\(choice.id)")
+            }
+        }
+        .padding(.horizontal, 3)
+    }
+
+    private func collaborationChoice(_ id: String) -> some View {
+        let selected = (model.collaboration ?? "default") == id
+        return Button {
+            model.collaboration = id
+        } label: {
+            Text(language(id == "plan" ? "计划模式" : "执行"))
+                .font(.system(size: 14, weight: selected ? .semibold : .regular))
+                .foregroundStyle(palette.ink)
+                .padding(.horizontal, 9)
+                .frame(minHeight: 44)
+                .background(selected ? palette.tint : .clear, in: RoundedRectangle(cornerRadius: 8))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 8)
+                        .strokeBorder(palette.line)
+                        .allowsHitTesting(false)
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityIdentifier("conversation.collaboration.\(id)")
+    }
+}
+
+struct ConversationComposerPanel<Content: View>: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let maxHeight: CGFloat
+    let onDismiss: () -> Void
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        let palette = NaroWorkspacePalette(colorScheme)
+        ViewThatFits(in: .vertical) {
+            content().fixedSize(horizontal: false, vertical: true)
+            ScrollView { content() }
+        }
+        .frame(maxWidth: .infinity)
+        .background(palette.paper, in: RoundedRectangle(cornerRadius: 15))
+        .overlay {
+            RoundedRectangle(cornerRadius: 15)
+                .strokeBorder(palette.line)
+                .allowsHitTesting(false)
+        }
+        .shadow(color: colorScheme == .dark ? .black.opacity(0.31) : .black.opacity(0.10), radius: 18, y: 6)
+        .frame(maxHeight: maxHeight, alignment: .bottom)
+        .accessibilityAction(.escape, onDismiss)
+    }
+}
+
+struct ConversationSettingChoice: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.isEnabled) private var enabled
+    let label: String
+    let selected: Bool
+    var showsProgress = false
+    let action: () -> Void
+
+    var body: some View {
+        let palette = NaroWorkspacePalette(colorScheme)
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Text(label).lineLimit(1)
+                Spacer(minLength: 0)
+                if showsProgress {
+                    ProgressView().controlSize(.small).accessibilityHidden(true)
+                } else if selected {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(palette.accent)
+                        .accessibilityHidden(true)
+                }
+            }
+            .font(.system(size: 14, weight: selected ? .semibold : .regular))
+            .foregroundStyle(palette.ink)
+            .padding(.horizontal, 9)
+            .frame(height: 44)
+            .background(selected ? palette.tint : .clear, in: RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .opacity(enabled ? 1 : 0.55)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+private struct ConversationEffortControl: View {
+    @Environment(\.naroLanguage) private var language
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @GestureState private var preview: Int?
+    let model: ConversationModel
+    let efforts: [JSON]
+    let palette: NaroWorkspacePalette
+
+    private var selectedIndex: Int? {
+        efforts.firstIndex { $0["id"].string == model.effectiveEffort }
+    }
+
+    private var visibleIndex: Int? { preview ?? selectedIndex }
+    private var valueLabel: String { visibleIndex.map(label) ?? "—" }
+
+    var body: some View {
+        let paletteIndex = effortPaletteIndex
+        let colors = Self.effortColors[paletteIndex]
+        let valueColor = colors.primary.mixed(with: colorScheme == .dark ? 0xe6edf5 : 0x11161d, amount: 0.3)
+        return VStack(spacing: 4) {
+            HStack {
+                Text(language("思考强度"))
+                    .foregroundStyle(palette.muted)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 4)
+                Text(valueLabel)
+                    .foregroundStyle(valueColor)
+                    .accessibilityIdentifier("conversation.effortSelection")
+            }
+            .font(.system(size: 12.5, weight: .semibold))
+            .padding(.horizontal, 7)
+            rail(colors: colors, paletteIndex: paletteIndex)
+            HStack(spacing: 0) {
+                ForEach(efforts.indices, id: \.self) { index in
+                    Button {
+                        choose(index)
+                    } label: {
+                        Text(label(index))
+                            .font(.system(size: 12, weight: visibleIndex == index ? .semibold : .regular))
+                            .foregroundStyle(visibleIndex == index ? valueColor : palette.muted)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                            .frame(maxWidth: .infinity, minHeight: 36)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(selectedIndex == index ? .isSelected : [])
+                }
+            }
+        }
+    }
+
+    private func rail(colors: ConversationEffortGradient, paletteIndex: Int) -> some View {
+        let dark = colorScheme == .dark
+        let positionAnimation = reduceMotion ? nil : Animation.timingCurve(0.22, 1, 0.36, 1, duration: 0.28)
+        let colorAnimation = reduceMotion ? nil : Animation.timingCurve(0.2, 0.8, 0.2, 1, duration: 0.30)
+        return GeometryReader { geometry in
+            let width = geometry.size.width
+            let fillWidth = width * progress
+            let thumbInset = min(14, width / 2)
+            let thumbX = min(max(thumbInset, fillWidth), width - thumbInset)
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(colors.primary.mixed(with: dark ? 0x283141 : 0xf3f4f8, amount: 0.92))
+                    .frame(height: 22)
+                    .animation(colorAnimation, value: paletteIndex)
+                if visibleIndex != nil {
+                    colors
+                        .animation(colorAnimation, value: paletteIndex)
+                        .overlay {
+                            ConversationEffortParticles(
+                                duration: 5.6 - Double(paletteIndex) * 0.6,
+                                hasFill: progress > 0
+                            )
+                        }
+                        .clipShape(Capsule())
+                        .frame(width: fillWidth, height: 22)
+                    Circle()
+                        .fill(ConversationEffortColor(hex: dark ? 0xdce5f0 : 0xffffff).color)
+                        .overlay(Circle().strokeBorder(ConversationEffortColor(hex: dark ? 0x53677f : 0xe4e0ef).color))
+                        .background(Circle().fill(colors.primary.color.opacity(preview == nil ? 0.09 : 0.13)).padding(-3))
+                        .shadow(color: .black.opacity(0.15), radius: 3, y: 2)
+                        .frame(width: 26, height: 26)
+                        .scaleEffect(preview == nil ? 1 : 1.06)
+                        .animation(reduceMotion ? nil : .easeOut(duration: 0.20), value: preview != nil)
+                        .offset(x: thumbX - 13)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .updating($preview) { drag, value, _ in
+                        value = index(at: drag.location.x, width: width)
+                    }
+                    .onEnded { drag in
+                        choose(index(at: drag.location.x, width: width))
+                    }
+            )
+            .animation(positionAnimation, value: progress)
+        }
+        .frame(height: 32)
+        .padding(.horizontal, 3)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(language("思考强度"))
+        .accessibilityValue(selectedIndex.map(label) ?? "—")
+        .accessibilityIdentifier("conversation.effort")
+        .accessibilityAdjustableAction { direction in
+            switch direction {
+            case .increment: choose(min(efforts.count - 1, (selectedIndex ?? -1) + 1))
+            case .decrement: choose(max(0, (selectedIndex ?? 1) - 1))
+            @unknown default: break
+            }
+        }
+    }
+
+    private var progress: CGFloat {
+        guard let index = visibleIndex else { return 0 }
+        return efforts.count == 1 ? 1 : CGFloat(index) / CGFloat(efforts.count - 1)
+    }
+
+    private func index(at location: CGFloat, width: CGFloat) -> Int {
+        let fraction = min(1, max(0, location / max(1, width)))
+        return Int((fraction * CGFloat(efforts.count - 1)).rounded())
+    }
+
+    private func label(_ index: Int) -> String { language(efforts[index]["label"].string) }
+
+    private func choose(_ index: Int) {
+        model.chooseEffort(efforts[index]["id"].string)
+    }
+
+    private var effortPaletteIndex: Int {
+        guard let index = visibleIndex else { return 0 }
+        switch efforts[index]["id"].string {
+        case "none", "minimal", "low": return 0
+        case "medium": return 1
+        case "high": return 2
+        case "xhigh": return 3
+        case "max": return 4
+        default: return Int((Double(index) / Double(max(efforts.count - 1, 1)) * 4).rounded())
+        }
+    }
+
+    // Keep the shared track colors and custom-tier mapping in sync with web/public/app.js.
+    private static let effortColors = [
+        ConversationEffortGradient(0x0d645d, 0x21a78d, 0x83e6c3),
+        ConversationEffortGradient(0x164b91, 0x3484e5, 0x91cafa),
+        ConversationEffortGradient(0x322173, 0x6450d6, 0xab9cf4),
+        ConversationEffortGradient(0x4c1687, 0x8e2be4, 0xc290f9),
+        ConversationEffortGradient(0x681580, 0xaf2deb, 0xe0a0fb),
+    ]
+}
+
+private struct ConversationEffortColor: VectorArithmetic {
+    var rgb: SIMD3<Double>
+
+    init(hex: UInt32) {
+        rgb = SIMD3(Double((hex >> 16) & 0xff), Double((hex >> 8) & 0xff), Double(hex & 0xff)) / 255
+    }
+
+    var color: Color { Color(red: rgb.x, green: rgb.y, blue: rgb.z) }
+    static let zero = Self(hex: 0)
+    var magnitudeSquared: Double { (rgb * rgb).sum() }
+
+    mutating func scale(by amount: Double) { rgb *= amount }
+
+    static func + (lhs: Self, rhs: Self) -> Self {
+        var result = lhs
+        result.rgb += rhs.rgb
+        return result
+    }
+
+    static func - (lhs: Self, rhs: Self) -> Self {
+        var result = lhs
+        result.rgb -= rhs.rgb
+        return result
+    }
+
+    func mixed(with hex: UInt32, amount: Double) -> Color {
+        let background = Self(hex: hex).rgb
+        let result = rgb + (background - rgb) * amount
+        return Color(red: result.x, green: result.y, blue: result.z)
+    }
+}
+
+private struct ConversationEffortGradient: View, Animatable {
+    var dark: ConversationEffortColor
+    var primary: ConversationEffortColor
+    var light: ConversationEffortColor
+
+    init(_ dark: UInt32, _ primary: UInt32, _ light: UInt32) {
+        self.dark = ConversationEffortColor(hex: dark)
+        self.primary = ConversationEffortColor(hex: primary)
+        self.light = ConversationEffortColor(hex: light)
+    }
+
+    var animatableData: AnimatablePair<ConversationEffortColor, AnimatablePair<ConversationEffortColor, ConversationEffortColor>> {
+        get { AnimatablePair(dark, AnimatablePair(primary, light)) }
+        set {
+            dark = newValue.first
+            primary = newValue.second.first
+            light = newValue.second.second
+        }
+    }
+
+    var body: some View {
+        GeometryReader { geometry in
+            // CSS 100deg points 10deg below the horizontal axis. Its end stops
+            // project onto opposite corners even as the filled width changes.
+            let angle = Double.pi / 18
+            let width = max(1, geometry.size.width)
+            let height = max(1, geometry.size.height)
+            let halfLength = (width * cos(angle) + height * sin(angle)) / 2
+            let x = halfLength * cos(angle) / width
+            let y = halfLength * sin(angle) / height
+            LinearGradient(
+                stops: [
+                    .init(color: dark.color, location: 0),
+                    .init(color: primary.color, location: 0.58),
+                    .init(color: light.color, location: 1),
+                ],
+                startPoint: UnitPoint(x: 0.5 - x, y: 0.5 - y),
+                endPoint: UnitPoint(x: 0.5 + x, y: 0.5 + y)
+            )
+        }
+    }
+}
+
+private struct ConversationEffortParticles: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+    @State private var startedAt = Date.now
+
+    let duration: TimeInterval
+    let hasFill: Bool
+
+    var body: some View {
+        let paused = !hasFill || reduceMotion || lowPower || scenePhase != .active
+        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: paused)) { timeline in
+            Canvas { context, size in
+                guard !paused, size.width > 1 else { return }
+                let elapsed = timeline.date.timeIntervalSince(startedAt) / duration
+                for index in 0..<22 {
+                    let lap = elapsed + Double(index) / 22
+                    let phase = lap - floor(lap)
+                    let radius = CGFloat(index % 5 == 0 ? 1.4 : 0.75)
+                    let center = CGPoint(
+                        x: size.width * (1 - phase) + radius,
+                        y: size.height * Double(18 + index * 37 % 65) / 100 + radius
+                    )
+                    let opacity: Double
+                    let scale: CGFloat
+                    if phase < 0.12 {
+                        let arrival = phase / 0.12
+                        opacity = 0.85 * arrival
+                        scale = 0.6 + 0.4 * arrival
+                    } else {
+                        opacity = phase < 0.80 ? 0.85 - 0.15 * (phase - 0.12) / 0.68 : 0.7 * (1 - phase) / 0.2
+                        scale = 1 - 0.5 * (phase - 0.12) / 0.88
+                    }
+                    let scaledRadius = radius * scale
+                    let dot = CGRect(x: center.x - scaledRadius, y: center.y - scaledRadius,
+                                     width: scaledRadius * 2, height: scaledRadius * 2)
+                    context.fill(
+                        Path(ellipseIn: dot.insetBy(dx: -3, dy: -3)),
+                        with: .radialGradient(Gradient(colors: [.white.opacity(opacity * 0.65), .clear]),
+                                              center: center, startRadius: scaledRadius, endRadius: scaledRadius + 3)
+                    )
+                    context.fill(Path(ellipseIn: dot), with: .color(.white.opacity(opacity)))
+                }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)) { _ in
+            lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}

@@ -1,0 +1,222 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		4AE001000000000000000001 /* i18n.json in Resources */ = {isa = PBXBuildFile; fileRef = 4AE001000000000000000002 /* i18n.json */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		4AE001000000000000000018 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 4AE001000000000000000010 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 4AE001000000000000000011;
+			remoteInfo = Naro;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileReference section */
+		4AE001000000000000000002 /* i18n.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; name = i18n.json; path = ../web/public/i18n.json; sourceTree = SOURCE_ROOT; };
+		4AE001000000000000000003 /* Naro.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; path = Naro.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		4AE001000000000000000004 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		4AE001000000000000000005 /* NaroUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; path = NaroUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		4AE001000000000000000006 /* Naro */ = {isa = PBXFileSystemSynchronizedRootGroup; path = Naro; sourceTree = "<group>"; };
+		4AE001000000000000000007 /* NaroUITests */ = {isa = PBXFileSystemSynchronizedRootGroup; path = NaroUITests; sourceTree = "<group>"; };
+/* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXGroup section */
+		4AE001000000000000000008 = {
+			isa = PBXGroup;
+			children = (
+				4AE001000000000000000006 /* Naro */,
+				4AE001000000000000000007 /* NaroUITests */,
+				4AE001000000000000000004 /* Info.plist */,
+				4AE001000000000000000002 /* i18n.json */,
+				4AE001000000000000000009 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		4AE001000000000000000009 /* Products */ = {
+			isa = PBXGroup;
+			children = (4AE001000000000000000003 /* Naro.app */, 4AE001000000000000000005 /* NaroUITests.xctest */);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		4AE001000000000000000011 /* Naro */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 4AE001000000000000000023;
+			buildPhases = (4AE001000000000000000012 /* Sources */, 4AE001000000000000000013 /* Resources */);
+			buildRules = ();
+			dependencies = ();
+			fileSystemSynchronizedGroups = (4AE001000000000000000006 /* Naro */);
+			name = Naro;
+			productName = Naro;
+			productReference = 4AE001000000000000000003 /* Naro.app */;
+			productType = "com.apple.product-type.application";
+		};
+		4AE001000000000000000014 /* NaroUITests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 4AE001000000000000000026;
+			buildPhases = (4AE001000000000000000015 /* Sources */, 4AE001000000000000000016 /* Resources */);
+			buildRules = ();
+			dependencies = (4AE001000000000000000017 /* PBXTargetDependency */);
+			fileSystemSynchronizedGroups = (4AE001000000000000000007 /* NaroUITests */);
+			name = NaroUITests;
+			productName = NaroUITests;
+			productReference = 4AE001000000000000000005 /* NaroUITests.xctest */;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		4AE001000000000000000010 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastSwiftUpdateCheck = 2720;
+				LastUpgradeCheck = 2720;
+				TargetAttributes = {
+					4AE001000000000000000011 = {CreatedOnToolsVersion = 27.2; };
+					4AE001000000000000000014 = {CreatedOnToolsVersion = 27.2; TestTargetID = 4AE001000000000000000011; };
+				};
+			};
+			buildConfigurationList = 4AE001000000000000000020;
+			developmentRegion = "zh-Hans";
+			hasScannedForEncodings = 0;
+			knownRegions = ("zh-Hans", en, ja, Base);
+			mainGroup = 4AE001000000000000000008;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 4AE001000000000000000009 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (4AE001000000000000000011 /* Naro */, 4AE001000000000000000014 /* NaroUITests */);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		4AE001000000000000000013 /* Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (4AE001000000000000000001 /* i18n.json in Resources */); runOnlyForDeploymentPostprocessing = 0; };
+		4AE001000000000000000016 /* Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		4AE001000000000000000012 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		4AE001000000000000000015 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		4AE001000000000000000017 /* PBXTargetDependency */ = {isa = PBXTargetDependency; target = 4AE001000000000000000011 /* Naro */; targetProxy = 4AE001000000000000000018 /* PBXContainerItemProxy */; };
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		4AE001000000000000000021 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_MODULES = YES;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_TESTABILITY = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+			};
+			name = Debug;
+		};
+		4AE001000000000000000022 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_MODULES = YES;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+			};
+			name = Release;
+		};
+		4AE001000000000000000024 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks");
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = chat.bato.naro.ios;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		4AE001000000000000000025 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks");
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = chat.bato.naro.ios;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SUPPORTS_MACCATALYST = NO;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		4AE001000000000000000027 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = chat.bato.naro.ios.uitests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = Naro;
+			};
+			name = Debug;
+		};
+		4AE001000000000000000028 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = chat.bato.naro.ios.uitests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = Naro;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		4AE001000000000000000020 = {isa = XCConfigurationList; buildConfigurations = (4AE001000000000000000021, 4AE001000000000000000022); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		4AE001000000000000000023 = {isa = XCConfigurationList; buildConfigurations = (4AE001000000000000000024, 4AE001000000000000000025); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		4AE001000000000000000026 = {isa = XCConfigurationList; buildConfigurations = (4AE001000000000000000027, 4AE001000000000000000028); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+/* End XCConfigurationList section */
+	};
+	rootObject = 4AE001000000000000000010 /* Project object */;
+}

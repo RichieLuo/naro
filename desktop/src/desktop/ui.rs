@@ -2191,6 +2191,7 @@ impl Desktop {
                     self.thumbnails.show(
                         ui,
                         &history_images(&entry.attachments, self.remote.as_ref()),
+                        Role::User,
                     );
                     render_prompt_files(ui, &entry.local_files);
                     render_prompt(ui, &entry.text);
@@ -2224,6 +2225,7 @@ impl Desktop {
                         self.thumbnails.show(
                             ui,
                             &history_images(&entry.work.remote_previews, Some(client)),
+                            Role::Assistant,
                         );
                     }
                 }
@@ -2277,8 +2279,11 @@ impl Desktop {
         for (after, prompt, images, files, image_start) in std::iter::once(first).chain(follow_ups)
         {
             ui.push_id((&snapshot.run.id, after), |ui| {
-                self.thumbnails
-                    .show(ui, &run_images(run.as_deref(), remote, images, image_start));
+                self.thumbnails.show(
+                    ui,
+                    &run_images(run.as_deref(), remote, images, image_start),
+                    Role::User,
+                );
                 render_prompt_files(ui, files);
                 render_prompt(ui, prompt);
                 for reply in &replies {
@@ -2309,6 +2314,7 @@ impl Desktop {
                         self.thumbnails.show(
                             ui,
                             &history_images(&reply.work.remote_previews, Some(client)),
+                            Role::Assistant,
                         );
                     }
                 }
@@ -2511,6 +2517,7 @@ impl Desktop {
                                         &entry.images,
                                         entry.image_start,
                                     ),
+                                    Role::User,
                                 );
                             });
                         }

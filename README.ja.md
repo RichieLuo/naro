@@ -2,13 +2,13 @@
 
 [简体中文](README.md) · [English](README.en.md) · **日本語**
 
-Codex、Claude Code、Antigravity のセッションを、PC・スマートフォン・タブレットから再開できます。Naro は接続先の PC で CLI を実行します。別の PC にある Naro デスクトップアプリや、スマートフォン・タブレットのブラウザーから接続できます。
+Codex、Claude Code、Antigravity のセッションを、PC・スマートフォン・タブレットから再開できます。Naro は接続先の PC で CLI を実行します。別の PC にある Naro デスクトップアプリ、iPhone・iPad のネイティブアプリ、またはブラウザーから接続できます。
 
 [ソースコードの構成](#ソースコードの構成) · [システム構成](#システム構成) · [はじめに](#はじめに) · [Go リレーを配備する](#go-リレーを配備する) · [ソースからのビルドとテスト](#ソースからのビルドとテスト)
 
 ## ソースコードの構成
 
-デスクトップアプリ、リレー、ブラウザー版、製品サイトはそれぞれ専用のディレクトリにあります。
+デスクトップアプリ、リレー、ブラウザー版、iOS アプリ、製品サイトはそれぞれ専用のディレクトリにあります。
 
 ```text
 naro-link/
@@ -35,6 +35,7 @@ naro-link/
 │   ├── embed.go        # リレーへのブラウザー版の組み込み
 │   ├── go.mod          # ブラウザー資産を組み込む Go モジュール
 │   └── tests/          # ブラウザー画面の回帰テスト
+├── ios/                # iPhone・iPad 向け SwiftUI アプリとシミュレーターテスト
 ├── site/               # 製品紹介・ダウンロードサイト
 ├── tests/              # デスクトップ版とリレーの統合テスト・モック CLI
 └── docs/               # 構成図と検証記録
@@ -218,6 +219,20 @@ naro.example.com {
 接続先 PC の起動環境に `NAROLINK_RELAY_URL` と `NAROLINK_RELAY_TOKEN` を設定すると、Naro の起動時にリレーへ自動接続できます。デバイス名には既定でホスト名が使われます。`NAROLINK_DEVICE_NAME` で変更できます。
 
 単一デバイス対応の旧バージョンから移行する場合は、リレーと接続先 PC の両方を更新し、新しいデバイスアドレスでペアリングし直します。旧バージョンのデスクトップアプリは、引き続きリレーのホームページでペアリングできます。
+
+### iPhone と iPad
+
+Naro の iOS 版は SwiftUI を使用し、iOS 17 以降に対応しています。Xcode で `ios/Naro.xcodeproj` を開き、**Naro** スキームとシミュレーターを選択します。実機にインストールする場合は、**Signing & Capabilities** で Apple Developer チームを選択します。
+
+iOS アプリの **QR コードで接続** をタップし、デスクトップ版の **デバイス接続 → このコンピューターをペアリング** に表示される QR コードを読み取ります。デバイスアドレスと 8 桁のコードも使用できます。ペアリング済みのコンピューターは **デバイス一覧** から切り替えられます。同じリレーを通じて接続先の会話と Git ワークスペースを開き、ペアリング資格情報は iOS のキーチェーンに保存します。
+
+以下のコマンドは Go リレー、Rust デスクトップサービス、模擬 CLI で iOS の UI テストを実行します。専用シミュレーターの ID を指定してください。テストはそのシミュレーターに一時的なペアリングを作成します。
+
+```sh
+cargo build --manifest-path desktop/Cargo.toml --locked
+(cd relay && go build -o dist/naro-relay .)
+node ios/tests/run-smoke.mjs desktop/target/debug/narolink relay/dist/naro-relay 'platform=iOS Simulator,id=YOUR_SIMULATOR_ID'
+```
 
 ## CLI の設定
 

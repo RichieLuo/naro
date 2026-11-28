@@ -1,0 +1,218 @@
+import XCTest
+
+@MainActor
+final class NaroSmokeTests: XCTestCase {
+    private struct Fixture: Decodable {
+        let name: String
+        let address: String
+        let code: String
+    }
+
+    private struct Run: Decodable { let id: String }
+
+    override func setUp() { continueAfterFailure = false }
+
+    func testPairSwitchResumeAndInspectWorkspace() async throws {
+        let devices: [Fixture]
+        do {
+            devices = try await control("fixture")
+        } catch {
+            throw XCTSkip("Start the local Rust and Go fixture with ios/tests/run-smoke.mjs")
+        }
+        XCTAssertEqual(devices.count, 2)
+        let app = XCUIApplication()
+        app.launchArguments = ["-naro.ios.language", "zh-CN", "-naro.ios.selected-device", "unpaired"]
+        app.launch()
+        guard app.textFields["pairing.address"].waitForExistence(timeout: 5) else {
+            XCTFail("Run this fixture test on a simulator without an existing Naro pairing")
+            return
+        }
+        capture("01-pairing", app)
+        pair(devices[0], in: app)
+        XCTAssertTrue(app.buttons["home.sessions"].waitForExistence(timeout: 8))
+        capture("02-native-composer", app)
+        let composer = app.descendants(matching: .any)["conversation.composer"].firstMatch
+        composer.tap()
+        composer.typeText("Keep this draft")
+        let claude = app.buttons["conversation.engine.claude"]
+        XCTAssertTrue(claude.waitForExistence(timeout: 8))
+        claude.tap()
+        XCTAssertEqual(composer.value as? String, "Keep this draft")
+        app.buttons["conversation.destination"].tap()
+        XCTAssertTrue(app.buttons["destination.done"].waitForExistence(timeout: 5))
+        app.buttons["destination.done"].tap()
+        XCTAssertEqual(composer.value as? String, "Keep this draft")
+
+        app.terminate()
+        app.launchArguments = ["-naro.ios.language", "zh-CN"]
+        app.launch()
+        XCTAssertTrue(app.buttons["home.sessions"].waitForExistence(timeout: 8))
+        let run: Run = try await control("run", method: "POST")
+        app.buttons["home.sessions"].tap()
+        let running = app.buttons["sessions.running." + run.id]
+        XCTAssertTrue(running.waitForExistence(timeout: 12))
+        let sidebar = app.buttons["sessions.close"]
+        XCTAssertTrue(sidebar.exists)
+        XCTAssertLessThan(sidebar.frame.maxX, app.frame.maxX)
+        capture("03-native-sidebar", app)
+        running.tap()
+        XCTAssertTrue(app.buttons["conversation.stop"].waitForExistence(timeout: 10))
+        XCTAssertFalse(sidebar.isHittable)
+        let title = app.staticTexts["home.title"]
+        let longTitle = "验证 Naro 的长会话标题在 iPhone 上会在末尾截断并为两侧按钮留出空间"
+        await fulfillment(
+            of: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", longTitle), object: title)],
+            timeout: 8
+        )
+        XCTAssertGreaterThanOrEqual(title.frame.minX, app.buttons["home.sessions"].frame.maxX)
+        XCTAssertLessThanOrEqual(title.frame.maxX, app.buttons["home.git"].frame.minX)
+        let _: Empty = try await control("delta", method: "POST")
+        let reply = app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "第二段")).firstMatch
+        XCTAssertTrue(reply.waitForExistence(timeout: 10))
+        let transcript = app.scrollViews["conversation.transcript"].firstMatch
+        XCTAssertTrue(transcript.exists)
+        let center = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.33, dy: 0.76))
+        center.press(forDuration: 0.01, thenDragTo: transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.68, dy: 0.36)))
+        XCTAssertFalse(sidebar.isHittable)
+        let shortDrag = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.45, dy: 0.76))
+        center.press(forDuration: 0.01, thenDragTo: shortDrag, withVelocity: .slow, thenHoldForDuration: 0.7)
+        XCTAssertFalse(sidebar.isHittable)
+        let replyStart = reply.coordinate(withNormalizedOffset: CGVector(dx: 0.4, dy: 0.5))
+        let replyEnd = replyStart.withOffset(CGVector(dx: 104, dy: 30))
+        replyStart.press(forDuration: 0.01, thenDragTo: replyEnd, withVelocity: .slow, thenHoldForDuration: 0.7)
+        await expectSidebar(sidebar, visible: true)
+        let expandedSidebarButtonX = sidebar.frame.minX
+        let list = app.scrollViews["sessions.list"]
+        XCTAssertTrue(list.exists)
+        let sidebarStart = list.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.55))
+        let diagonalClose = list.coordinate(withNormalizedOffset: CGVector(dx: 0.50, dy: 0.15))
+        sidebarStart.press(forDuration: 0.01, thenDragTo: diagonalClose)
+        XCTAssertTrue(sidebar.isHittable)
+        let shortClose = list.coordinate(withNormalizedOffset: CGVector(dx: 0.55, dy: 0.55))
+        sidebarStart.press(forDuration: 0.01, thenDragTo: shortClose, withVelocity: .slow, thenHoldForDuration: 0.7)
+        try await Task.sleep(for: .milliseconds(450))
+        XCTAssertTrue(sidebar.isHittable)
+        XCTAssertEqual(sidebar.frame.minX, expandedSidebarButtonX, accuracy: 2)
+        let longClose = list.coordinate(withNormalizedOffset: CGVector(dx: 0.20, dy: 0.55))
+        sidebarStart.press(forDuration: 0.01, thenDragTo: longClose, withVelocity: .slow, thenHoldForDuration: 0.7)
+        await expectSidebar(sidebar, visible: false)
+
+        center.press(forDuration: 0.01, thenDragTo: shortDrag, withVelocity: .fast, thenHoldForDuration: 0)
+        await expectSidebar(sidebar, visible: true)
+        let backdrop = app.coordinate(withNormalizedOffset: CGVector(dx: 0.94, dy: 0.65))
+        let flickEnd = app.coordinate(withNormalizedOffset: CGVector(dx: 0.66, dy: 0.65))
+        backdrop.press(forDuration: 0.01, thenDragTo: flickEnd, withVelocity: .fast, thenHoldForDuration: 0)
+        await expectSidebar(sidebar, visible: false)
+
+        let prompt = app.staticTexts["wait until cancelled"].firstMatch
+        XCTAssertTrue(prompt.exists)
+        let promptFrame = prompt.frame
+        XCTAssertTrue(transcript.frame.contains(CGPoint(x: promptFrame.midX, y: promptFrame.midY)))
+        let promptStart = prompt.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.5))
+        let promptEnd = promptStart.withOffset(CGVector(dx: 94, dy: 12))
+        promptStart.press(forDuration: 0.01, thenDragTo: promptEnd, withVelocity: .slow, thenHoldForDuration: 0.7)
+        await expectSidebar(sidebar, visible: true)
+        sidebar.tap()
+        capture("03-live-conversation", app)
+        app.buttons["conversation.stop"].tap()
+        XCTAssertTrue(app.staticTexts["已停止"].waitForExistence(timeout: 8))
+
+        app.buttons["home.sessionActions"].tap()
+        XCTAssertTrue(app.staticTexts["session.menu.title"].waitForExistence(timeout: 5))
+        capture("04-session-menu", app)
+        app.buttons["关闭"].tap()
+        app.buttons["home.git"].tap()
+        let edited = app.descendants(matching: .any)["git.file.unstaged.README.md"].firstMatch
+        XCTAssertTrue(edited.waitForExistence(timeout: 10))
+        capture("04-git", app)
+        app.buttons["关闭"].tap()
+        openSidebarItem("sessions.usage", in: app)
+        let tokens = app.descendants(matching: .any)["usage.total"].firstMatch
+        XCTAssertTrue(tokens.waitForExistence(timeout: 10))
+        capture("05-usage", app)
+        app.buttons["usage.page.quota"].tap()
+        app.buttons["usage.provider.antigravity"].tap()
+        let quotaLoading = app.descendants(matching: .any)["usage.loading"].firstMatch
+        XCTAssertTrue(quotaLoading.waitForExistence(timeout: 5))
+        XCTAssertEqual(quotaLoading.frame.midX, app.frame.midX, accuracy: 2)
+        XCTAssertEqual(app.navigationBars["用量"].progressIndicators.count, 0)
+        capture("05-quota-loading", app)
+        XCTAssertTrue(app.staticTexts["Gemini Models"].waitForExistence(timeout: 10))
+        XCTAssertTrue(quotaLoading.waitForNonExistence(timeout: 3))
+        app.buttons["关闭"].tap()
+
+        openSidebarItem("sessions.settings", in: app)
+        let appearance = app.buttons["settings.appearance"]
+        XCTAssertTrue(appearance.waitForExistence(timeout: 5))
+        appearance.tap()
+        let light = app.buttons["settings.appearance.light"]
+        XCTAssertTrue(light.waitForExistence(timeout: 5))
+        light.tap()
+        XCTAssertEqual(appearance.value as? String, "浅色")
+        capture("06-settings", app)
+        appearance.tap()
+        app.buttons["settings.appearance.system"].tap()
+        let settingsClose = app.buttons["settings.done"]
+        settingsClose.tap()
+        XCTAssertTrue(settingsClose.waitForNonExistence(timeout: 5))
+        let devicesButton = app.buttons["sessions.devices"]
+        XCTAssertTrue(devicesButton.waitForExistence(timeout: 5))
+        devicesButton.tap()
+        pair(devices[1], in: app)
+        XCTAssertTrue(app.buttons["home.sessions"].waitForExistence(timeout: 8))
+        openSidebarItem("sessions.devices", in: app)
+        let deviceID = try XCTUnwrap(URL(string: devices[0].address)).lastPathComponent
+        let first = app.buttons["devices.saved." + deviceID]
+        XCTAssertTrue(first.waitForExistence(timeout: 5))
+        first.tap()
+        XCTAssertTrue(app.buttons["home.sessions"].waitForExistence(timeout: 8))
+        openSidebarItem("sessions.devices", in: app)
+        XCTAssertTrue(app.navigationBars["设备列表"].waitForExistence(timeout: 8))
+    }
+
+    private func expectSidebar(_ sidebar: XCUIElement, visible: Bool) async {
+        let predicate = NSPredicate(format: "hittable == %@", NSNumber(value: visible))
+        await fulfillment(of: [XCTNSPredicateExpectation(predicate: predicate, object: sidebar)], timeout: 5)
+    }
+
+    private func pair(_ device: Fixture, in app: XCUIApplication) {
+        let address = app.textFields["pairing.address"]
+        XCTAssertTrue(address.waitForExistence(timeout: 6))
+        address.tap()
+        address.typeText(device.address)
+        XCTAssertEqual(address.value as? String, device.address)
+        let code = app.textFields["pairing.code"]
+        code.tap()
+        code.typeText(device.code)
+        app.buttons["pairing.connect"].tap()
+    }
+
+    private func openSidebarItem(_ id: String, in app: XCUIApplication) {
+        app.buttons["home.sessions"].tap()
+        let item = app.buttons[id]
+        XCTAssertTrue(item.waitForExistence(timeout: 5))
+        item.tap()
+    }
+
+    private func capture(_ name: String, _ app: XCUIApplication) {
+        let attachment = XCTAttachment(screenshot: app.screenshot())
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    private struct Empty: Decodable {}
+
+    private func control<T: Decodable>(_ endpoint: String, method: String = "GET") async throws -> T {
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:19743/" + endpoint)!)
+        request.httpMethod = method
+        request.timeoutInterval = 2
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
+            throw NSError(domain: "Fixture", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: String(decoding: data, as: UTF8.self)
+            ])
+        }
+        return try JSONDecoder().decode(T.self, from: data)
+    }
+}

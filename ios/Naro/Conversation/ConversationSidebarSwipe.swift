@@ -1,0 +1,263 @@
+import SwiftUI
+import UIKit
+import UIKit.UIGestureRecognizerSubclass
+
+enum ConversationSidebarDrag {
+    case changed(distance: CGFloat)
+    case ended(distance: CGFloat, velocity: CGFloat)
+    case cancelled
+}
+
+struct ConversationSidebarSwipe: UIViewRepresentable {
+    enum Direction {
+        case right, left
+
+        func distance(_ displacement: CGFloat) -> CGFloat {
+            self == .right ? displacement : -displacement
+        }
+    }
+
+    enum Target {
+        case scrollView, container
+    }
+
+    let enabled: Bool
+    let direction: Direction
+    let target: Target
+    let onDrag: (ConversationSidebarDrag) -> Void
+
+    init(enabled: Bool, direction: Direction = .right, target: Target = .scrollView,
+         onDrag: @escaping (ConversationSidebarDrag) -> Void) {
+        self.enabled = enabled
+        self.direction = direction
+        self.target = target
+        self.onDrag = onDrag
+    }
+
+    func makeUIView(context: Context) -> Attachment {
+        let view = Attachment()
+        view.isUserInteractionEnabled = false
+        return view
+    }
+
+    func updateUIView(_ view: Attachment, context: Context) {
+        view.target = target
+        view.recognizer.direction = direction
+        view.recognizer.container = target == .container ? view : nil
+        view.recognizer.cancelsTouchesInView = target == .container
+        view.recognizer.onDrag = onDrag
+        if view.recognizer.isEnabled != enabled {
+            view.recognizer.isEnabled = enabled
+        }
+        view.updateAttachment()
+    }
+
+    static func dismantleUIView(_ view: Attachment, coordinator: ()) {
+        view.recognizer.view?.removeGestureRecognizer(view.recognizer)
+    }
+
+    // A transcript marker observes its scroll view, including its empty space.
+    // A container marker observes only touches inside its bounds in the window.
+    final class Attachment: UIView {
+        fileprivate let recognizer = SidebarSwipeRecognizer()
+        fileprivate var target: Target = .scrollView
+
+        override func didMoveToSuperview() {
+            super.didMoveToSuperview()
+            updateAttachment()
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            updateAttachment()
+        }
+
+        fileprivate func updateAttachment() {
+            let ancestor = target == .container ? window : enclosingScrollView
+            guard recognizer.view !== ancestor else { return }
+            recognizer.view?.removeGestureRecognizer(recognizer)
+            ancestor?.addGestureRecognizer(recognizer)
+        }
+
+        private var enclosingScrollView: UIView? {
+            var ancestor = window == nil ? nil : superview
+            while let candidate = ancestor, !(candidate is UIScrollView) {
+                ancestor = candidate.superview
+            }
+            return ancestor
+        }
+    }
+}
+
+private final class SidebarSwipeRecognizer: UIGestureRecognizer {
+    var direction: ConversationSidebarSwipe.Direction = .right
+    weak var container: UIView?
+    var onDrag: ((ConversationSidebarDrag) -> Void)?
+    private weak var tracking: UITouch?
+    private var origin: CGPoint = .zero
+    private var dragging = false
+    private var samples: [Sample] = []
+
+    private struct Sample {
+        let x: CGFloat
+        let time: TimeInterval
+    }
+
+    init() {
+        super.init(target: nil, action: nil)
+        cancelsTouchesInView = false
+        delaysTouchesBegan = false
+        delaysTouchesEnded = false
+    }
+
+    override func canPrevent(_ preventedGestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard container != nil else { return false }
+        if let scroll = preventedGestureRecognizer.view as? UIScrollView,
+           preventedGestureRecognizer === scroll.panGestureRecognizer {
+            return false
+        }
+        return super.canPrevent(preventedGestureRecognizer)
+    }
+
+    override func canBePrevented(by preventingGestureRecognizer: UIGestureRecognizer) -> Bool {
+        // Keep text selection available until a rightward drag has started.
+        preventingGestureRecognizer is UILongPressGestureRecognizer && (direction == .left || !dragging)
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard tracking == nil, touches.count == 1, let touch = touches.first, touch.type == .direct,
+              !hasOtherActiveTouches(in: event, besides: touch), accepts(touch) else {
+            failDrag()
+            return
+        }
+        tracking = touch
+        origin = touch.location(in: nil)
+        recordPosition(origin.x, at: touch.timestamp)
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard state == .possible || isRecognizing, let tracking, touches.contains(tracking) else { return }
+        let point = tracking.location(in: nil)
+        let dx = direction.distance(point.x - origin.x)
+        let dy = abs(point.y - origin.y)
+        let opening = direction == .right
+        let verticalSlop: CGFloat = opening ? 18 : 12
+        let movementAllowed = opening && dragging || (dx > -12 && (dy < verticalSlop || dy < dx))
+        guard !hasOtherActiveTouches(in: event, besides: tracking), movementAllowed else {
+            failDrag()
+            return
+        }
+        recordPosition(point.x, at: tracking.timestamp)
+        let minimumDistance: CGFloat = opening ? 10 : 12
+        let horizontalRatio: CGFloat = opening ? 1.25 : 1.5
+        guard dragging || (dx >= minimumDistance && dx >= horizontalRatio * dy) else { return }
+        let wasDragging = dragging
+        dragging = true
+        if container != nil {
+            // Cancel any pending row tap once the touch is a horizontal dismissal.
+            state = wasDragging ? .changed : .began
+        }
+        onDrag?(.changed(distance: max(0, dx)))
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        guard state == .possible || isRecognizing, let tracking, touches.contains(tracking) else { return }
+        let point = tracking.location(in: nil)
+        let dx = direction.distance(point.x - origin.x)
+        let dy = abs(point.y - origin.y)
+        guard dragging, !hasOtherActiveTouches(in: event, besides: tracking), dx > 0,
+              direction == .right || dx >= 1.5 * dy else {
+            failDrag()
+            return
+        }
+        let velocity = direction.distance(velocity(endingAt: point.x, time: tracking.timestamp))
+        dragging = false
+        state = .recognized
+        onDrag?(.ended(distance: dx, velocity: velocity))
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        failDrag()
+    }
+
+    override func reset() {
+        super.reset()
+        cancelDrag()
+        tracking = nil
+        samples.removeAll(keepingCapacity: true)
+    }
+
+    private var isRecognizing: Bool { state == .began || state == .changed }
+
+    private func failDrag() {
+        cancelDrag()
+        state = isRecognizing ? .cancelled : .failed
+    }
+
+    private func cancelDrag() {
+        guard dragging else { return }
+        dragging = false
+        onDrag?(.cancelled)
+    }
+
+    private func hasOtherActiveTouches(in event: UIEvent, besides touch: UITouch) -> Bool {
+        event.allTouches?.contains { $0 !== touch && $0.phase != .ended && $0.phase != .cancelled } ?? false
+    }
+
+    private func recordPosition(_ x: CGFloat, at time: TimeInterval) {
+        // Keep one sample before the window for events arriving at low frame rates.
+        samples.append(Sample(x: x, time: time))
+        let cutoff = time - 0.12
+        if let first = samples.lastIndex(where: { $0.time <= cutoff }), first > 0 {
+            samples.removeFirst(first)
+        }
+    }
+
+    private func velocity(endingAt x: CGFloat, time: TimeInterval) -> CGFloat {
+        guard let latest = samples.last, time - latest.time <= 0.08 else { return 0 }
+        let earliest = samples.first {
+            (0.008...0.15).contains(time - $0.time)
+        }
+        guard let earliest else { return 0 }
+        return (x - earliest.x) / CGFloat(time - earliest.time)
+    }
+
+    private func accepts(_ touch: UITouch) -> Bool {
+        guard let touchedView = touch.view else { return false }
+        if let container {
+            guard touchedView.window === container.window,
+                  container.bounds.contains(touch.location(in: container)),
+                  presentationRoot(of: touchedView) === presentationRoot(of: container) else { return false }
+        }
+        var ancestor: UIView? = touchedView
+        while let target = ancestor, target !== view {
+            if isEditingControl(target) { return false }
+            if let scroll = target as? UIScrollView,
+               scroll.alwaysBounceHorizontal || scroll.contentSize.width > scroll.bounds.width + 1 {
+                return false
+            }
+            ancestor = target.superview
+        }
+        return ancestor != nil
+    }
+
+    private func isEditingControl(_ view: UIView) -> Bool {
+        if view is UIControl { return true }
+        guard let input = view as? UITextInput else { return false }
+        if direction == .left || input.selectedTextRange?.isEmpty == false { return true }
+        if let textView = view as? UITextView { return textView.isEditable }
+        return view.isFirstResponder
+    }
+
+    private func presentationRoot(of view: UIView) -> UIViewController? {
+        var responder = view.next
+        while let candidate = responder, !(candidate is UIViewController) {
+            responder = candidate.next
+        }
+        var controller = responder as? UIViewController
+        while let parent = controller?.parent {
+            controller = parent
+        }
+        return controller
+    }
+}

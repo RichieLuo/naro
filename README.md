@@ -2,13 +2,13 @@
 
 **简体中文** · [English](README.en.md) · [日本語](README.ja.md)
 
-在电脑、手机和平板之间接续 Codex、Claude Code 和 Antigravity 会话。目标电脑上的 Naro 桌面端运行 CLI，其他电脑可通过 Naro 桌面端连接，手机和平板可通过网页连接。
+在电脑、手机和平板之间接续 Codex、Claude Code 和 Antigravity 会话。目标电脑上的 Naro 桌面端运行 CLI，其他电脑可通过 Naro 桌面端连接，iPhone 和 iPad 可使用原生 Naro App，其他设备也可通过网页连接。
 
 [源码目录](#源码目录) · [系统架构](#系统架构) · [开始使用](#开始使用) · [部署 Go 中继](#部署-go-中继) · [从源码构建与测试](#从源码构建与测试)
 
 ## 源码目录
 
-桌面端、中继、网页工作台和产品站各有自己的目录。
+桌面端、中继、网页工作台、iOS App 和产品站各有自己的目录。
 
 ```text
 naro-link/
@@ -35,6 +35,7 @@ naro-link/
 │   ├── embed.go        # 中继的网页嵌入入口
 │   ├── go.mod          # 网页资源的 Go 模块
 │   └── tests/          # 网页界面回归测试
+├── ios/                # SwiftUI iPhone 和 iPad App 与模拟器测试
 ├── site/               # 产品介绍和下载站
 ├── tests/              # 桌面与中继联调、模拟 CLI
 └── docs/               # 架构插图与验收记录
@@ -222,6 +223,20 @@ naro.example.com {
 目标电脑可以通过 `NAROLINK_RELAY_URL` 和 `NAROLINK_RELAY_TOKEN` 启动时自动连接中继。设备名默认取主机名，也可以设置 `NAROLINK_DEVICE_NAME`。
 
 从旧的单设备版本升级时，请同时更新中继和目标电脑，再用新的设备地址重新配对。旧版桌面端仍可通过中继首页配对。
+
+### iPhone 和 iPad
+
+Naro iOS 使用 SwiftUI，支持 iOS 17 及以上。在 Xcode 打开 `ios/Naro.xcodeproj`，选择 **Naro** scheme 和模拟器。安装到真机时，在 **Signing & Capabilities** 选择你的 Apple Developer 团队。
+
+在 Naro iOS 点 **扫码连接**，扫描电脑端 **设备连接 → 本机配对** 中的二维码。也可以输入设备地址和 8 位配对码，已配对的电脑可从 **设备列表** 切换。App 通过同一中继继续访问电脑上的会话和 Git 工作目录，配对凭证保存在 iOS 钥匙串。
+
+以下命令使用项目的 Go 中继、Rust 桌面服务和模拟 CLI 运行 iOS 界面测试。使用一个专用模拟器，传入它的设备 ID。测试会在该模拟器里创建临时设备配对。
+
+```sh
+cargo build --manifest-path desktop/Cargo.toml --locked
+(cd relay && go build -o dist/naro-relay .)
+node ios/tests/run-smoke.mjs desktop/target/debug/narolink relay/dist/naro-relay 'platform=iOS Simulator,id=YOUR_SIMULATOR_ID'
+```
 
 ## CLI 设置
 

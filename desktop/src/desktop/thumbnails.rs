@@ -1,5 +1,8 @@
 use super::{Language, remote::RemoteClient, style::*};
-use crate::engine::attachments::{HistoryImage, ImageAttachment, InlineImage};
+use crate::engine::{
+    Role,
+    attachments::{HistoryImage, ImageAttachment, InlineImage},
+};
 use eframe::egui::{self, ColorImage, Rect, TextureHandle, Ui, Vec2, vec2};
 use std::{
     collections::VecDeque,
@@ -186,7 +189,7 @@ impl Thumbnails {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui, images: &[PromptImage<'_>]) {
+    pub fn show(&mut self, ui: &mut Ui, images: &[PromptImage<'_>], role: Role) {
         let ready = self
             .pending
             .as_ref()
@@ -202,16 +205,27 @@ impl Thumbnails {
         let gap = ui.spacing().item_spacing.x;
         let width = (ui.available_width() * 0.82).max(TILE.x);
         let columns = ((width + gap) / (TILE.x + gap)).floor() as usize;
+        let layout = match role {
+            Role::User => egui::Layout::right_to_left(egui::Align::Min),
+            Role::Assistant => egui::Layout::left_to_right(egui::Align::Min),
+        };
         for row in images.chunks(columns) {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                for image in row.iter().rev() {
-                    self.tile(ui, image);
+            ui.with_layout(layout, |ui| match role {
+                Role::User => {
+                    for image in row.iter().rev() {
+                        self.tile(ui, image, role);
+                    }
+                }
+                Role::Assistant => {
+                    for image in row {
+                        self.tile(ui, image, role);
+                    }
                 }
             });
         }
     }
 
-    fn tile(&mut self, ui: &mut Ui, image: &PromptImage<'_>) {
+    fn tile(&mut self, ui: &mut Ui, image: &PromptImage<'_>, role: Role) {
         let palette = Palette::of(ui);
         let (rect, response) = ui.allocate_exact_size(TILE, egui::Sense::hover());
         if !ui.is_rect_visible(rect) {
@@ -236,11 +250,12 @@ impl Thumbnails {
         if let Some(Some(texture)) = &cached {
             let size = texture.size_vec2();
             let scale = (rect.width() / size.x).min(rect.height() / size.y);
+            let left = match role {
+                Role::User => rect.right() - size.x * scale,
+                Role::Assistant => rect.left(),
+            };
             let fitted = Rect::from_min_size(
-                egui::pos2(
-                    rect.right() - size.x * scale,
-                    rect.center().y - size.y * scale / 2.,
-                ),
+                egui::pos2(left, rect.center().y - size.y * scale / 2.),
                 size * scale,
             );
             egui::Image::new((texture.id(), fitted.size()))
@@ -439,6 +454,70 @@ mod tests {
     }
 
     #[test]
+    fn portrait_thumbnails_follow_the_message_side_and_keep_image_order() {
+        let ctx = egui::Context::default();
+        let mut thumbnails = Thumbnails::default();
+        let sent = ["first", "second", "third"]
+            .map(|name| ImageAttachment::from_rgba(name, 32, 64, &vec![127; 32 * 64 * 4]).unwrap());
+        let images = sent.each_ref().map(|image| PromptImage {
+            name: image.name(),
+            source: Some(ThumbnailSource::Sent(image.clone())),
+        });
+        let textures = images.each_ref().map(|image| {
+            let texture = ctx.load_texture(
+                image.name,
+                ColorImage::filled([32, 64], Palette::LIGHT.ink),
+                Default::default(),
+            );
+            let id = texture.id();
+            thumbnails
+                .cached
+                .push_back((image.source.as_ref().unwrap().key(), Some(texture)));
+            id
+        });
+
+        for role in [Role::Assistant, Role::User] {
+            let mut column = Rect::NOTHING;
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(260., 300.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        column = ui.available_rect_before_wrap();
+                        thumbnails.show(ui, &images, role);
+                    });
+                },
+            );
+            let meshes = ctx.tessellate(output.shapes, output.pixels_per_point);
+            let [first, second, third] = textures.map(|texture| {
+                meshes
+                    .iter()
+                    .find_map(|clipped| match &clipped.primitive {
+                        egui::epaint::Primitive::Mesh(mesh) if mesh.texture_id == texture => {
+                            Some(mesh.calc_bounds())
+                        }
+                        _ => None,
+                    })
+                    .expect("thumbnail was rendered")
+            });
+            assert!(first.left() < second.left(), "image order on the first row");
+            assert!(third.top() > first.bottom(), "the third image wraps");
+            match role {
+                Role::Assistant => {
+                    assert!((first.left() - column.left()).abs() < 1.);
+                    assert!((third.left() - column.left()).abs() < 1.);
+                }
+                Role::User => {
+                    assert!((second.right() - column.right()).abs() < 1.);
+                    assert!((third.right() - column.right()).abs() < 1.);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn sent_thumbnail_opens_a_larger_image_and_escape_closes_it() {
         let sent =
             ImageAttachment::from_rgba("photo.png", 640, 320, &vec![255; 640 * 320 * 4]).unwrap();
@@ -462,7 +541,7 @@ mod tests {
                             + vec2(-TILE.x / 2., TILE.y / 2.);
                         egui::ScrollArea::vertical().show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
-                            thumbnails.show(ui, &images);
+                            thumbnails.show(ui, &images, Role::User);
                         });
                     });
                     thumbnails.show_preview(ctx);
