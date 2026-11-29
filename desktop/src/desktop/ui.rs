@@ -22,7 +22,7 @@ use std::{
 const COLUMN: f32 = 744.;
 const TITLE_BAR_HEIGHT: f32 = 38.;
 const WINDOW_BUTTONS_INSET: i8 = if cfg!(target_os = "macos") { 88 } else { 20 };
-const QR_DISPLAY_SIZE: f32 = 128.;
+const QR_TARGET_SIZE: f32 = 116.;
 const COMPOSER_MIN_EDITOR_ROWS: usize = 2;
 const COMPOSER_MAX_EDITOR_HEIGHT: f32 = 172.;
 const ACTION_DIALOG_INSET: i8 = 22;
@@ -675,10 +675,27 @@ fn render_extensions(ui: &mut Ui, value: &serde_json::Value, full: bool) {
     }
 }
 
+#[derive(Default)]
+struct WindowHeader {
+    #[cfg(target_os = "windows")]
+    title_bar: Option<Rc<windows::TitleBar>>,
+}
+
+impl WindowHeader {
+    fn caption_width(&self) -> f32 {
+        #[cfg(target_os = "windows")]
+        if self.title_bar.is_some() {
+            return windows::CAPTION_BUTTONS_WIDTH;
+        }
+        0.
+    }
+}
+
 fn window_header(
     ctx: &egui::Context,
     id: &'static str,
     left_inset: i8,
+    header: &WindowHeader,
     layout: Layout,
     contents: impl FnOnce(&mut Ui),
 ) {
@@ -698,7 +715,15 @@ fn window_header(
                 rect.bottom() - 0.5,
                 Stroke::new(1., palette.line),
             );
-            ui.with_layout(layout, contents);
+            let content = rect.with_max_x((rect.right() - header.caption_width()).max(rect.left()));
+            ui.scope_builder(
+                egui::UiBuilder::new().max_rect(content).layout(layout),
+                contents,
+            );
+            #[cfg(target_os = "windows")]
+            if let Some(title_bar) = &header.title_bar {
+                title_bar.paint_buttons(ui, rect.with_max_x(rect.right() + 14.));
+            }
         });
 }
 
@@ -783,27 +808,25 @@ impl PairingQr {
 
     fn paint(texture: &egui::TextureHandle, ui: &mut Ui) {
         let palette = Palette::of(ui);
-        let (tile, _) =
-            ui.allocate_exact_size(vec2(QR_DISPLAY_SIZE, QR_DISPLAY_SIZE), egui::Sense::hover());
+        // Align the image to whole physical pixels so each module has crisp, even edges.
+        let pixels_per_point = ui.pixels_per_point();
+        let modules = texture.size()[0] as f32;
+        let module_pixels = (QR_TARGET_SIZE * pixels_per_point / modules).floor().max(1.);
+        let side = modules * module_pixels / pixels_per_point;
+        let size = vec2(side, side);
+        let (tile, _) = ui.allocate_exact_size(size + vec2(8., 8.), egui::Sense::hover());
         ui.painter().rect(
             tile,
-            12.,
+            8.,
             Color32::WHITE,
             Stroke::new(1., palette.tint_line),
             StrokeKind::Inside,
         );
-        // Align the image to whole physical pixels so each module has crisp, even edges.
-        let pixels_per_point = ui.pixels_per_point();
-        let modules = texture.size()[0] as f32;
-        let module_pixels = (((QR_DISPLAY_SIZE - 12.) * pixels_per_point) / modules)
-            .floor()
-            .max(1.);
-        let size = modules * module_pixels / pixels_per_point;
-        let origin = tile.center() - vec2(size, size) / 2.;
+        let origin = tile.center() - size / 2.;
         let origin = (origin * pixels_per_point).round() / pixels_per_point;
         ui.painter().image(
             texture.id(),
-            Rect::from_min_size(origin, vec2(size, size)),
+            Rect::from_min_size(origin, size),
             Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
             Color32::WHITE,
         );
@@ -912,8 +935,16 @@ impl QuestionDraft {
 impl Desktop {
     pub(super) fn paint(&mut self, ctx: &egui::Context) {
         let palette = Palette::from_context(ctx);
+        #[cfg(target_os = "windows")]
+        if let Some(title_bar) = &self.windows_title_bar {
+            title_bar.sidebar_drag.set(Rect::NOTHING);
+        }
+        let header = WindowHeader {
+            #[cfg(target_os = "windows")]
+            title_bar: self.windows_title_bar.clone(),
+        };
         if self.settings_page.is_some() {
-            self.settings(ctx);
+            self.settings(ctx, &header);
             return;
         }
         // Keep both the chat and right panel readable on smaller windows. The session
@@ -926,9 +957,9 @@ impl Desktop {
         let show_sidebar = !(self.files.is_open() || self.git.is_open() || self.tree.is_open())
             || ctx.content_rect().width() >= 1080.;
         if show_sidebar {
-            self.sidebar(ctx);
+            self.sidebar(ctx, &header);
         }
-        self.conversation_header(ctx, show_sidebar);
+        self.conversation_header(ctx, show_sidebar, &header);
         if self.files.show(ctx) {
             self.files.close();
             self.tree.open();
@@ -1008,7 +1039,12 @@ impl Desktop {
         if let Some(command) = self.git.show_diff_modal(ctx) {
             self.handle_git_command(ctx, command);
         }
-        self.thumbnails.show_preview(ctx);
+        let preview_top_inset = if header.caption_width() > 0. {
+            TITLE_BAR_HEIGHT
+        } else {
+            0.
+        };
+        self.thumbnails.show_preview(ctx, preview_top_inset);
         #[cfg(not(target_os = "macos"))]
         if let Some((editor_id, dialog)) = &mut self.attachment_picker {
             let editor_id = *editor_id;
@@ -1022,7 +1058,16 @@ impl Desktop {
         }
     }
 
-    fn conversation_header(&mut self, ctx: &egui::Context, show_sidebar: bool) {
+    fn header_drag_area(&self, ui: &Ui) {
+        let rect = ui.available_rect_before_wrap();
+        window_drag_area(ui, rect);
+        #[cfg(target_os = "windows")]
+        if let Some(title_bar) = &self.windows_title_bar {
+            title_bar.header_drag.set(rect * ui.ctx().pixels_per_point());
+        }
+    }
+
+    fn conversation_header(&mut self, ctx: &egui::Context, show_sidebar: bool, header: &WindowHeader) {
         let palette = Palette::from_context(ctx);
         let language = self.language;
         let inset = if show_sidebar {
@@ -1034,6 +1079,7 @@ impl Desktop {
             ctx,
             "header",
             inset,
+            header,
             Layout::right_to_left(Align::Center),
             |ui| {
                 let device_label = match &self.remote {
@@ -1135,7 +1181,7 @@ impl Desktop {
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     self.conversation_title(ui);
-                    window_drag_area(ui, ui.available_rect_before_wrap());
+                    self.header_drag_area(ui);
                 });
             },
         );
@@ -1571,11 +1617,16 @@ impl Desktop {
         }
     }
 
-    fn sidebar(&mut self, ctx: &egui::Context) {
+    fn sidebar(&mut self, ctx: &egui::Context, header: &WindowHeader) {
         let palette = Palette::from_context(ctx);
         let language = self.language;
         let min_width = 240.;
         let max_width = (ctx.available_rect().width() - 480.).clamp(min_width, 420.);
+        let integrated_brand = header.caption_width() > 0.;
+        let margin = Margin {
+            top: if integrated_brand { 0 } else { 13 },
+            ..Margin::same(13)
+        };
         show_side_panel(
             ctx,
             egui::SidePanel::left("sidebar")
@@ -1585,7 +1636,7 @@ impl Desktop {
                 .frame(
                     egui::Frame::new()
                         .fill(palette.sidebar)
-                        .inner_margin(Margin::symmetric(13, 13)),
+                        .inner_margin(margin),
                 ),
             |ui| {
                 #[cfg(target_os = "macos")]
@@ -1600,10 +1651,36 @@ impl Desktop {
                     );
                     ui.add_space(TITLE_BAR_HEIGHT);
                 }
-                ui.horizontal(|ui| {
-                    ui.add(egui::Image::new((self.brand.id(), vec2(34., 34.))).corner_radius(9));
-                    ui.label(RichText::new("Naro").size(21.));
-                });
+                let brand = |ui: &mut Ui, icon_size: f32, text_size: f32| {
+                    ui.add(
+                        egui::Image::new((self.brand.id(), egui::Vec2::splat(icon_size)))
+                            .corner_radius(9),
+                    );
+                    ui.label(RichText::new("Naro").size(text_size));
+                };
+                if integrated_brand {
+                    let bounds = ui
+                        .available_rect_before_wrap()
+                        .with_max_y(ui.cursor().top() + TITLE_BAR_HEIGHT);
+                    #[cfg(target_os = "windows")]
+                    if let Some(title_bar) = &self.windows_title_bar {
+                        // Leave the panel's resize handle available at the right edge.
+                        let drag = bounds
+                            .with_min_x(bounds.left() - 13.)
+                            .with_max_x(bounds.right() + 9.);
+                        title_bar.sidebar_drag.set(drag * ctx.pixels_per_point());
+                    }
+                    ui.allocate_ui_with_layout(
+                        bounds.size(),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.set_min_height(TITLE_BAR_HEIGHT);
+                            brand(ui, 30., 18.);
+                        },
+                    );
+                } else {
+                    ui.horizontal(|ui| brand(ui, 34., 21.));
+                }
                 ui.add_space(12.);
                 let width = ui.available_width();
                 if solid(ui, palette.accent_soft, palette.tint, |ui| {
@@ -3497,7 +3574,7 @@ impl Desktop {
         }
     }
 
-    fn settings(&mut self, ctx: &egui::Context) {
+    fn settings(&mut self, ctx: &egui::Context, header: &WindowHeader) {
         let palette = Palette::from_context(ctx);
         let language = self.language;
         let appearance = self.appearance;
@@ -3506,11 +3583,12 @@ impl Desktop {
             ctx,
             "settings-header",
             WINDOW_BUTTONS_INSET,
+            header,
             Layout::left_to_right(Align::Center),
             |ui| {
                 back = ui.button(language.text("返回会话")).clicked();
                 ui.label(RichText::new(language.text("设置")).size(13.));
-                window_drag_area(ui, ui.available_rect_before_wrap());
+                self.header_drag_area(ui);
             },
         );
         let Some(page) = &mut self.settings_page else {
@@ -4407,9 +4485,9 @@ fn pairing_card(ui: &mut Ui, qr: Option<&egui::TextureHandle>, address: &str, co
         .stroke(Stroke::new(1., palette.tint_line))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let height = if qr.is_some() { QR_DISPLAY_SIZE } else { 52. };
+            let min_height = if qr.is_some() { 0. } else { 52. };
             ui.allocate_ui_with_layout(
-                vec2(ui.available_width(), height),
+                vec2(ui.available_width(), min_height),
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     if let Some(texture) = qr {
@@ -5705,6 +5783,49 @@ fn sidebar_row(
 mod native_restoration_tests {
     use super::*;
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_caption_buttons_share_the_header_and_handle_clicks() {
+        let ctx = egui::Context::default();
+        let header = WindowHeader {
+            title_bar: Some(Rc::new(windows::TitleBar::new(ctx.clone()))),
+        };
+        let width = 760.;
+        let frame = |maximized, events| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 548.))),
+                events,
+                ..Default::default()
+            };
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().maximized = Some(maximized);
+            ctx.run(input, |ctx| {
+                window_header(ctx, "caption button test", 20, &header, Layout::right_to_left(Align::Center), |ui| {
+                    assert_eq!(ui.max_rect().right(), width - windows::CAPTION_BUTTONS_WIDTH - 14.);
+                    let action = ui.button("Device connection");
+                    assert!(ui.max_rect().contains_rect(action.rect));
+                });
+            })
+        };
+        for (from_right, maximized, command) in [
+            (115., false, egui::ViewportCommand::Minimized(true)),
+            (69., false, egui::ViewportCommand::Maximized(true)),
+            (69., true, egui::ViewportCommand::Maximized(false)),
+            (23., false, egui::ViewportCommand::Close),
+        ] {
+            frame(maximized, Vec::new());
+            let pos = egui::pos2(width - from_right, TITLE_BAR_HEIGHT / 2.);
+            let mut events = vec![egui::Event::PointerMoved(pos)];
+            events.extend([true, false].map(|pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }));
+            let output = frame(maximized, events);
+            assert!(output.viewport_output[&egui::ViewportId::ROOT].commands.contains(&command));
+        }
+    }
+
     #[test]
     fn compact_more_button_and_action_rows_fit_all_languages() {
         for language in Language::ALL {
@@ -5723,6 +5844,7 @@ mod native_restoration_tests {
                             ctx,
                             "compact native header test",
                             20,
+                            &WindowHeader::default(),
                             Layout::right_to_left(Align::Center),
                             |ui| {
                                 let button = Icon::More.button(

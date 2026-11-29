@@ -17,6 +17,8 @@ mod syntax;
 mod thumbnails;
 mod ui;
 mod updates;
+#[cfg(target_os = "windows")]
+mod windows;
 mod workspace;
 
 use crate::{
@@ -46,7 +48,11 @@ use updates::DesktopUpdates;
 use workspace::Workspace;
 
 pub fn run(service: Service, gateway: Gateway, startup: update::Startup) -> eframe::Result {
-    let logo = image::load_from_memory(include_bytes!("../../web/public/icons/192.png"))
+    #[cfg(target_os = "windows")]
+    let brand_bytes = include_bytes!("../assets/narolink-macos.png");
+    #[cfg(not(target_os = "windows"))]
+    let brand_bytes = include_bytes!("../../web/public/icons/192.png");
+    let logo = image::load_from_memory(brand_bytes)
         .expect("bundled Naro logo")
         .into_rgba8();
     let brand = egui::ColorImage::from_rgba_unmultiplied(
@@ -76,6 +82,8 @@ pub fn run(service: Service, gateway: Gateway, startup: update::Startup) -> efra
         .with_fullsize_content_view(true)
         .with_titlebar_shown(false)
         .with_title_shown(false);
+    #[cfg(target_os = "windows")]
+    let viewport = viewport.with_decorations(false);
     let event_loop =
         winit::event_loop::EventLoop::<eframe::UserEvent>::with_user_event().build()?;
     let clipboard = Rc::new(input::ComposerClipboard::default());
@@ -235,6 +243,8 @@ struct Desktop {
     attachment_picker: Option<(egui::Id, egui_file_dialog::FileDialog)>,
     thumbnails: thumbnails::Thumbnails,
     brand: egui::TextureHandle,
+    #[cfg(target_os = "windows")]
+    windows_title_bar: Option<Rc<windows::TitleBar>>,
 }
 
 struct SavedView {
@@ -1048,6 +1058,8 @@ impl Desktop {
             attachment_picker: None,
             thumbnails: Default::default(),
             brand,
+            #[cfg(target_os = "windows")]
+            windows_title_bar: windows::TitleBar::install(cc),
         };
         app.appearance.apply(&cc.egui_ctx);
         app.restore_model_preference();

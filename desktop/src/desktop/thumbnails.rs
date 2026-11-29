@@ -145,7 +145,7 @@ impl Thumbnails {
         self.preview.is_some()
     }
 
-    pub fn show_preview(&mut self, ctx: &egui::Context) {
+    pub fn show_preview(&mut self, ctx: &egui::Context, top_inset: f32) {
         let palette = Palette::from_context(ctx);
         let Some(preview) = &mut self.preview else {
             return;
@@ -202,7 +202,7 @@ impl Thumbnails {
                         ui.add_space(42.);
                     }
                 });
-                preview_close_button(ui, viewport, language.text("关闭")).clicked()
+                preview_close_button(ui, viewport, top_inset, language.text("关闭")).clicked()
             });
         if modal.inner || modal.should_close() {
             self.preview = None;
@@ -327,12 +327,12 @@ impl Thumbnails {
     }
 }
 
-fn preview_close_button(ui: &mut Ui, viewport: Rect, name: &str) -> egui::Response {
+fn preview_close_button(ui: &mut Ui, viewport: Rect, top_inset: f32, name: &str) -> egui::Response {
     let palette = Palette::of(ui);
     const SIZE: f32 = 44.;
     const INSET: f32 = 16.;
     let bounds = Rect::from_min_size(
-        viewport.right_top() + vec2(-INSET - SIZE, INSET),
+        viewport.right_top() + vec2(-INSET - SIZE, INSET + top_inset),
         Vec2::splat(SIZE),
     );
     // Keep the control on the modal layer without affecting the image panel's layout.
@@ -424,6 +424,7 @@ mod tests {
 
     #[test]
     fn preview_close_stays_in_the_window_corner_and_handles_clicks() {
+        const TOP_INSET: f32 = 38.;
         let ctx = egui::Context::default();
         let (outbox, inbox) = mpsc::channel();
         let mut thumbnails = Thumbnails {
@@ -442,13 +443,13 @@ mod tests {
                 },
                 |ctx| {
                     Language::English.apply(ctx);
-                    thumbnails.show_preview(ctx);
+                    thumbnails.show_preview(ctx, TOP_INSET);
                 },
             )
         };
         let close_id = egui::Id::new("close sent image preview");
         frame(&mut thumbnails, 1000., vec![]);
-        let expected = Rect::from_min_size(egui::pos2(940., 16.), vec2(44., 44.));
+        let expected = Rect::from_min_size(egui::pos2(940., 16. + TOP_INSET), vec2(44., 44.));
         assert_eq!(ctx.read_response(close_id).unwrap().rect, expected);
 
         outbox
@@ -476,7 +477,7 @@ mod tests {
         }
 
         let rendered = frame(&mut thumbnails, 760., vec![]);
-        let resized = Rect::from_min_size(egui::pos2(700., 16.), vec2(44., 44.));
+        let resized = Rect::from_min_size(egui::pos2(700., 16. + TOP_INSET), vec2(44., 44.));
         assert_eq!(ctx.content_rect().width(), 760.);
         assert!(rendered.shapes.iter().any(|clipped| {
             matches!(&clipped.shape, egui::Shape::Circle(circle)
@@ -582,7 +583,7 @@ mod tests {
                             thumbnails.show(ui, &images, Role::User);
                         });
                     });
-                    thumbnails.show_preview(ctx);
+                    thumbnails.show_preview(ctx, 0.);
                 },
             )
         };
