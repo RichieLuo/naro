@@ -1,4 +1,3 @@
-import ImageIO
 import SwiftUI
 import UIKit
 
@@ -8,6 +7,24 @@ struct ConversationImageReference: Identifiable {
     var data: Data? = nil
     var localID: UUID? = nil
     var id: String { path ?? localID?.uuidString ?? name }
+    var canPreview: Bool { data != nil || path?.hasPrefix("/api/") == true }
+
+    static func inMessage(_ entry: JSON) -> [Self] {
+        let images = entry["role"].string == "user"
+            ? entry["attachments"].array : entry["rendered"]["previews"].array
+        return images.map { Self(name: $0["name"].string, path: $0["url"].optionalString) }
+    }
+
+    init(name: String, path: String? = nil, data: Data? = nil, localID: UUID? = nil) {
+        self.name = name
+        self.path = path
+        self.data = data
+        self.localID = localID
+    }
+
+    init(_ image: ConversationImage) {
+        self.init(name: image.name, data: image.data, localID: image.id)
+    }
 }
 
 struct ConversationDeliveryNotice {
@@ -48,9 +65,7 @@ struct ConversationMessage: View {
 
     private var userMessage: some View {
         VStack(alignment: .trailing, spacing: 6) {
-            let images = localImages + entry["attachments"].array.map {
-                ConversationImageReference(name: $0["name"].string, path: $0["url"].optionalString)
-            }
+            let images = localImages + ConversationImageReference.inMessage(entry)
             if !images.isEmpty {
                 ConversationImageStrip(client: client, references: images, anchor: .trailing, onSelect: onImage)
             }
@@ -139,9 +154,7 @@ struct ConversationMessage: View {
             if !work["changes"].array.isEmpty {
                 fileChanges(work["changes"].array)
             }
-            let previews = entry["rendered"]["previews"].array.map {
-                ConversationImageReference(name: $0["name"].string, path: $0["url"].optionalString)
-            }
+            let previews = ConversationImageReference.inMessage(entry)
             if !previews.isEmpty {
                 ConversationImageStrip(client: client, references: previews, anchor: .leading, onSelect: onImage)
             }
@@ -585,9 +598,18 @@ struct ConversationImageStrip: View {
         ScrollView(.horizontal) {
             HStack(spacing: 7) {
                 ForEach(Array(references.enumerated()), id: \.offset) { _, reference in
-                    if let path = reference.path, path.hasPrefix("/api/") {
+                    if reference.canPreview {
                         Button { onSelect(reference) } label: {
-                            ConversationThumbnail(client: client, path: path, name: reference.name)
+                            if let path = reference.path {
+                                ConversationThumbnail(client: client, path: path, name: reference.name)
+                                    .id(path)
+                            } else if let data = reference.data, let image = UIImage(data: data) {
+                                Image(uiImage: image)
+                                    .resizable()
+                                    .scaledToFill()
+                                    .frame(width: 74, height: 74)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                            }
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(reference.name)
@@ -611,14 +633,19 @@ private struct ConversationThumbnail: View {
     let client: NaroClient
     let path: String
     let name: String
-    @State private var image: UIImage?
+    @State private var loadedImage: UIImage?
     @State private var failed = false
+    private let maxPixel = 256
+
+    private var canReadImage: Bool {
+        !ConversationImages.isFilePreview(path) || client.conversationImages.canReadFiles
+    }
 
     var body: some View {
         Group {
-            if let image {
+            if canReadImage, let image = loadedImage ?? client.conversationImages.cached(path, maxPixel: maxPixel) {
                 Image(uiImage: image).resizable().scaledToFill()
-            } else if failed {
+            } else if failed || !canReadImage {
                 VStack(spacing: 4) {
                     Image(systemName: "photo")
                     Text(name).font(.caption2).lineLimit(1)
@@ -632,99 +659,20 @@ private struct ConversationThumbnail: View {
         .frame(width: 74, height: 74)
         .background(.quaternary)
         .clipShape(RoundedRectangle(cornerRadius: 10))
-        .task(id: path) {
-            image = nil
+        .task(id: canReadImage) {
+            guard canReadImage else {
+                loadedImage = nil
+                return
+            }
+            guard loadedImage == nil else { return }
             failed = false
             do {
-                let (data, _) = try await client.data(path)
-                try Task.checkCancellation()
-                image = ConversationImageDecode.image(data, maxPixel: 256)
-                failed = image == nil
+                loadedImage = try await client.conversationImages.image(path, maxPixel: maxPixel) { [client, path] in
+                    try await client.data(path).0
+                }
             } catch {
                 if !Task.isCancelled { failed = true }
             }
         }
-    }
-}
-
-struct ConversationImagePreview: View {
-    @Environment(\.naroLanguage) private var language
-    @Environment(\.dismiss) private var dismiss
-    let client: NaroClient
-    let reference: ConversationImageReference
-
-    @State private var image: UIImage?
-    @State private var failure = ""
-    @State private var magnification: CGFloat = 1
-    @GestureState private var delta: CGFloat = 1
-
-    var body: some View {
-        NavigationStack {
-            GeometryReader { size in
-                ZStack {
-                    Color(uiColor: .systemBackground).ignoresSafeArea()
-                    if let image {
-                        ScrollView([.horizontal, .vertical]) {
-                            Image(uiImage: image)
-                                .resizable()
-                                .scaledToFit()
-                                .frame(width: size.size.width * zoom, height: size.size.height * zoom)
-                        }
-                        .defaultScrollAnchor(.center)
-                        .simultaneousGesture(MagnificationGesture()
-                            .updating($delta) { value, state, _ in state = value }
-                            .onEnded { value in magnification = min(4, max(1, magnification * value)) })
-                        .onTapGesture(count: 2) {
-                            withAnimation(.snappy) { magnification = magnification > 1 ? 1 : 2 }
-                        }
-                    } else if !failure.isEmpty {
-                        ContentUnavailableView(language("图片不可预览", "Preview unavailable", "プレビューできません"),
-                                               systemImage: "photo", description: Text(language(failure)))
-                    } else {
-                        ProgressView()
-                    }
-                }
-            }
-            .navigationTitle(reference.name)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button { dismiss() } label: { Image(systemName: "xmark") }
-                        .accessibilityLabel(language("关闭"))
-                }
-                if let image {
-                    ToolbarItem(placement: .primaryAction) {
-                        ShareLink(item: Image(uiImage: image), preview: SharePreview(reference.name, image: Image(uiImage: image)))
-                    }
-                }
-            }
-            .task {
-                do {
-                    let data: Data
-                    if let input = reference.data { data = input }
-                    else if let path = reference.path { (data, _) = try await client.data(path) }
-                    else { return }
-                    try Task.checkCancellation()
-                    image = ConversationImageDecode.image(data, maxPixel: 4096)
-                    if image == nil { failure = reference.name }
-                } catch {
-                    if !Task.isCancelled { failure = error.localizedDescription }
-                }
-            }
-        }
-    }
-
-    private var zoom: CGFloat { min(4, max(1, magnification * delta)) }
-}
-
-private enum ConversationImageDecode {
-    static func image(_ data: Data, maxPixel: Int) -> UIImage? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: maxPixel
-              ] as CFDictionary) else { return nil }
-        return UIImage(cgImage: thumbnail)
     }
 }

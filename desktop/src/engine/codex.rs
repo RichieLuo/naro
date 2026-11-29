@@ -2,8 +2,8 @@ use super::attachments::{
     HistoryImage, InlineImage, MAX_ENCODED_IMAGE_BYTES, UserAttachment, display_name,
 };
 use super::work::{
-    Agent, AgentStatus, FileChange, MAX_AGENTS, MAX_DIFF_TEXT, MAX_STEP_TEXT, Step, StepKind,
-    StepStatus,
+    Agent, AgentStatus, FileChange, MAX_AGENTS, MAX_DIFF_TEXT, MAX_STEP_TEXT, RunOperation, Step,
+    StepKind, StepStatus,
 };
 use super::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -934,7 +934,8 @@ fn agent_updates(item: &Value) -> Vec<Agent> {
 
 fn item_step(item: &Value, started: bool) -> Option<Step> {
     let id = item["id"].as_str()?.to_owned();
-    let (kind, text) = match item["type"].as_str()? {
+    let item_type = item["type"].as_str()?;
+    let (kind, text) = match item_type {
         "agentMessage" if item["phase"] == "commentary" => {
             let text = reply_text(item["text"].as_str().unwrap_or_default());
             if text.is_empty() {
@@ -973,6 +974,31 @@ fn item_step(item: &Value, started: bool) -> Option<Step> {
         ),
         _ => return None,
     };
+    let operation = match item_type {
+        "fileChange" => Some(RunOperation::EditingFiles),
+        "webSearch" => Some(RunOperation::Searching),
+        "commandExecution" => {
+            let actions = item["commandActions"]
+                .as_array()
+                .map_or(&[][..], Vec::as_slice);
+            Some(
+                if !actions.is_empty()
+                    && actions
+                        .iter()
+                        .all(|action| matches!(action["type"].as_str(), Some("read" | "listFiles")))
+                {
+                    RunOperation::ReadingFiles
+                } else if !actions.is_empty()
+                    && actions.iter().all(|action| action["type"] == "search")
+                {
+                    RunOperation::Searching
+                } else {
+                    RunOperation::for_command(&text)
+                },
+            )
+        }
+        _ => None,
+    };
     let exit_code = item["exitCode"].as_i64();
     let status = if started || item["status"] == "inProgress" {
         StepStatus::Running
@@ -991,6 +1017,7 @@ fn item_step(item: &Value, started: bool) -> Option<Step> {
         text_offset: None,
         text: cut(&text, MAX_STEP_TEXT).to_owned(),
         exit_code,
+        operation,
     })
 }
 
@@ -1764,6 +1791,7 @@ impl Output {
                         text_offset: None,
                         text: String::new(),
                         exit_code: None,
+                        operation: None,
                     }));
                 }
             }
@@ -2059,6 +2087,7 @@ impl Output {
             text_offset: None,
             text,
             exit_code: None,
+            operation: None,
         }));
     }
 }
@@ -2075,6 +2104,7 @@ impl AgentText {
                 text_offset: None,
                 text: cut(text, MAX_STEP_TEXT).to_owned(),
                 exit_code: None,
+                operation: None,
             }));
         }
     }

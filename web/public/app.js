@@ -87,6 +87,24 @@ let scanSession = null;
 const settingsDialog = $("settings-dialog");
 const filePreviewDialog = $("file-preview");
 let filePreview = null;
+// A page is bound to one device. Keep image bytes in memory for its pairing only.
+const chatImages = new Map();
+const chatImageRequests = new Map();
+const chatImageLimit = 64;
+const chatImageByteLimit = 48 * 1024 * 1024;
+let chatImageBytes = 0;
+let remoteFileAccess;
+const workspaceImageThumbnails = new WeakMap();
+const pendingThumbnails = new WeakMap();
+const thumbnailUrls = new WeakMap();
+const thumbnailObserver = new IntersectionObserver(entries => {
+  for (const {target, isIntersecting} of entries) {
+    if (!isIntersecting) continue;
+    const load = pendingThumbnails.get(target);
+    stopObservingThumbnail(target);
+    if (target.isConnected) load?.();
+  }
+}, {rootMargin: "240px"});
 const quotaPage = $("quota-page");
 let usageSection = null;
 let tokenPeriod = "24h";
@@ -190,7 +208,10 @@ function renderList(parent, items) {
     next.set(key, {signature, node});
   }
   for (const [key, {node}] of previous) {
-    if (next.get(key)?.node !== node) node.remove();
+    if (next.get(key)?.node !== node) {
+      releaseThumbnails(node);
+      node.remove();
+    }
   }
   let cursor = parent.firstElementChild;
   for (const {node} of next.values()) {
@@ -560,6 +581,9 @@ function setPaired(value, name) {
     syncRunning();
   } else {
     forgetHistory();
+    clearChatImages();
+    releaseThumbnails($("workspace"));
+    remoteFileAccess = undefined;
     stopWatchingRun();
     drawer(false);
     closePicker();
@@ -3218,12 +3242,77 @@ function renderedMarkup(text, html) {
 }
 
 function localFilePreviewPath(href) {
-  return href?.match(/^\/api(\/(?:file-previews|previews)\/[a-f0-9]{64})$/)?.[1];
+  return href?.match(/^\/api(\/file-previews\/[a-f0-9]{64})$/)?.[1];
+}
+
+function chatImagePath(href) {
+  return href?.match(/^\/api(\/previews\/(?:[a-f0-9]{64}|inline-[a-f0-9]{32}(?:[a-f0-9]{32})?)|\/runs\/[\w-]+\/images\/\d+)$/)?.[1];
+}
+
+function isWorkspaceImage(path) {
+  return path?.startsWith("/previews/") && !path.startsWith("/previews/inline-");
+}
+
+function cachedChatImage(path) {
+  const image = chatImages.get(path);
+  if (image) {
+    chatImages.delete(path);
+    chatImages.set(path, image);
+  }
+  return image;
+}
+
+function removeChatImage(path) {
+  chatImageBytes -= chatImages.get(path)?.size ?? 0;
+  chatImages.delete(path);
+}
+
+function clearChatImages(matches = () => true) {
+  for (const path of chatImages.keys()) if (matches(path)) removeChatImage(path);
+  for (const path of chatImageRequests.keys()) if (matches(path)) chatImageRequests.delete(path);
+}
+
+function requestChatImage(path, {refresh = false, quiet = false} = {}) {
+  if (refresh) removeChatImage(path);
+  const pending = chatImageRequests.get(path);
+  if (pending) return pending;
+
+  const request = api(path, undefined, {binary: true, quiet}).then(image => {
+    if (chatImageRequests.get(path) !== request) return;
+    if (!image.type.startsWith("image/") || !image.size) throw new Error("原图不存在或暂时无法预览");
+    if (image.size <= chatImageByteLimit) {
+      while (chatImages.size >= chatImageLimit || chatImageBytes + image.size > chatImageByteLimit) {
+        removeChatImage(chatImages.keys().next().value);
+      }
+      chatImages.set(path, image);
+      chatImageBytes += image.size;
+    }
+    return image;
+  }).finally(() => {
+    if (chatImageRequests.get(path) === request) chatImageRequests.delete(path);
+  });
+  chatImageRequests.set(path, request);
+  return request;
+}
+
+function updateRemoteFileAccess(allowed) {
+  if (typeof allowed !== "boolean" || allowed === remoteFileAccess) return;
+  const previous = remoteFileAccess;
+  remoteFileAccess = allowed;
+  if (!allowed) {
+    clearChatImages(isWorkspaceImage);
+    if (isWorkspaceImage(filePreview?.path)) filePreviewDialog.close();
+  }
+  if (!allowed || previous === false) {
+    for (const link of $("workspace").querySelectorAll("a[data-workspace-image]")) {
+      workspaceImageThumbnails.get(link)?.();
+    }
+  }
 }
 
 function configurePreviewLink(link, href, name) {
-  const path = localFilePreviewPath(href);
-  const image = path?.startsWith("/previews/");
+  const image = chatImagePath(href);
+  const path = image || localFilePreviewPath(href);
   if (!path || image) openInNewTab(link);
   if (!path) return;
   link.setAttribute("aria-haspopup", "dialog");
@@ -3238,11 +3327,12 @@ function configurePreviewLink(link, href, name) {
   });
 }
 
-async function loadFilePreview(path, source = false, name = "") {
+async function loadFilePreview(path, source = false, name = "", force = false) {
   if (filePreview?.imageUrl) URL.revokeObjectURL(filePreview.imageUrl);
   const preview = {path, source, name, file: null, imageUrl: null};
   filePreview = preview;
-  const image = path.startsWith("/previews/");
+  const image = !path.startsWith("/file-previews/");
+  const cached = image && !force && cachedChatImage(path);
   const status = $("file-preview-notice");
   const refresh = $("file-preview-refresh");
   setText($("file-preview-title"), (image && name) || t("文件预览"));
@@ -3250,15 +3340,19 @@ async function loadFilePreview(path, source = false, name = "") {
   $("file-preview-copy").replaceChildren();
   $("file-preview-modes").hidden = true;
   refresh.disabled = true;
-  notice(status, "正在读取文件…");
+  notice(status, cached ? "" : "正在读取文件…");
   if (!filePreviewDialog.open) filePreviewDialog.showModal();
   try {
-    const file = await api(path, undefined, {binary: image});
-    if (filePreview !== preview || !filePreviewDialog.open) return;
+    const file = image ? cached || await requestChatImage(path, {refresh: force}) : await api(path);
+    if (!file || filePreview !== preview || !filePreviewDialog.open) return;
     notice(status, "");
     if (image) {
       const img = element("img", "", "file-preview-image");
       img.alt = name;
+      img.addEventListener("error", () => {
+        if (chatImages.get(path) === file) removeChatImage(path);
+        if (filePreview === preview && filePreviewDialog.open) notice(status, "原图不存在或暂时无法预览");
+      }, {once: true});
       preview.imageUrl = URL.createObjectURL(file);
       img.src = preview.imageUrl;
       $("file-preview-content").replaceChildren(img);
@@ -3301,7 +3395,7 @@ function showFilePreview(source) {
 }
 
 $("file-preview-close").addEventListener("click", () => filePreviewDialog.close());
-$("file-preview-refresh").addEventListener("click", () => loadFilePreview(filePreview.path, filePreview.source, filePreview.name));
+$("file-preview-refresh").addEventListener("click", () => loadFilePreview(filePreview.path, filePreview.source, filePreview.name, true));
 $("file-preview-rendered").addEventListener("click", () => showFilePreview(false));
 $("file-preview-source").addEventListener("click", () => showFilePreview(true));
 filePreviewDialog.addEventListener("close", () => {
@@ -3609,32 +3703,88 @@ function previewImages(previews, gallery = element("div", "", "reply-previews"))
     const link = element("a", "", "reply-preview");
     link.href = scopedAsset(preview.url);
     configurePreviewLink(link, preview.url, preview.name);
-    const img = element("img");
-    img.alt = preview.name;
-    img.loading = "lazy";
-    link.append(img);
-    loadImageThumbnail(link, img, preview.url);
+    loadImageThumbnail(link, preview.url, preview.name);
     return link;
   }]));
   return gallery;
 }
 
-function loadImageThumbnail(link, image, path, unavailable) {
-  const url = scopedAsset(path);
-  image.addEventListener("error", async () => {
-    const denied = localFilePreviewPath(path)?.startsWith("/previews/") &&
-      await fetch(url, {method: "HEAD", cache: "no-store"}).then(response => response.status === 403, () => false);
-    if (denied) {
-      link.removeAttribute("title");
-      link.className = "sent-image-unavailable remote-image-access-notice";
-      const status = element("span", t(REMOTE_FILE_ACCESS_NOTICE));
-      status.setAttribute("role", "status");
-      link.replaceChildren(status, element("span", t("重试"), "remote-image-access-retry"));
-    } else if (unavailable) {
-      link.replaceWith(unavailable());
+function stopObservingThumbnail(image) {
+  thumbnailObserver.unobserve(image);
+  pendingThumbnails.delete(image);
+}
+
+function releaseThumbnails(root) {
+  for (const image of root.querySelectorAll("img[data-chat-thumbnail]")) {
+    stopObservingThumbnail(image);
+    const url = thumbnailUrls.get(image);
+    if (url) {
+      thumbnailUrls.delete(image);
+      URL.revokeObjectURL(url);
+      image.removeAttribute("src");
     }
-  }, {once: true});
-  image.src = url;
+    delete image.dataset.chatThumbnail;
+  }
+}
+
+function loadImageThumbnail(link, href, name, unavailable) {
+  const path = chatImagePath(href);
+  const title = link.getAttribute("title");
+  const className = link.className;
+  const render = () => {
+    releaseThumbnails(link);
+    link.className = className;
+    if (title !== null) link.title = title;
+    const image = element("img");
+    image.alt = name;
+    link.replaceChildren(image);
+    const failed = error => {
+      if (image.parentNode !== link) return;
+      if (isWorkspaceImage(path) && error?.status === 403) {
+        link.removeAttribute("title");
+        link.className = "sent-image-unavailable remote-image-access-notice";
+        const status = element("span", t(REMOTE_FILE_ACCESS_NOTICE));
+        status.setAttribute("role", "status");
+        link.replaceChildren(status, element("span", t("重试"), "remote-image-access-retry"));
+      } else if (unavailable) {
+        link.replaceWith(unavailable());
+      }
+    };
+    if (!path) {
+      image.loading = "lazy";
+      image.addEventListener("error", failed, {once: true});
+      image.src = scopedAsset(href);
+      return;
+    }
+    image.dataset.chatThumbnail = "";
+    const show = blob => {
+      if (!blob || !image.hasAttribute("data-chat-thumbnail")) return;
+      const url = URL.createObjectURL(blob);
+      thumbnailUrls.set(image, url);
+      image.addEventListener("error", () => {
+        if (thumbnailUrls.get(image) !== url) return;
+        releaseThumbnails(link);
+        if (chatImages.get(path) === blob) removeChatImage(path);
+        failed();
+      }, {once: true});
+      image.src = url;
+    };
+    const cached = cachedChatImage(path);
+    if (cached) show(cached);
+    else {
+      pendingThumbnails.set(image, () => {
+        const ready = cachedChatImage(path);
+        if (ready) show(ready);
+        else void requestChatImage(path, {quiet: true}).then(show, failed);
+      });
+      thumbnailObserver.observe(image);
+    }
+  };
+  if (isWorkspaceImage(path)) {
+    link.dataset.workspaceImage = "";
+    workspaceImageThumbnails.set(link, render);
+  }
+  render();
 }
 
 function renderMessages() {
@@ -3868,11 +4018,7 @@ function sentImages(attachments) {
     link.href = scopedAsset(url);
     link.title = name;
     configurePreviewLink(link, url, name);
-    const img = element("img");
-    img.alt = name;
-    img.loading = "lazy";
-    link.append(img);
-    loadImageThumbnail(link, img, url, unavailable);
+    loadImageThumbnail(link, url, name, unavailable);
     files.append(link);
   }
   return files;
@@ -4446,6 +4592,7 @@ async function syncRunning() {
   try {
     const activity = await api("/activity");
     if (!paired) return;
+    updateRemoteFileAccess(activity.remote_file_access);
     // Preserve the order of existing rows so their spinners stay attached.
     const order = new Map(running.map(({id}, index) => [id, index]));
     const list = activity.running.sort((a, b) => (order.get(a.id) ?? order.size) - (order.get(b.id) ?? order.size));

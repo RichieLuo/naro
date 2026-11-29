@@ -3,10 +3,12 @@
 use anyhow::{Result, anyhow, bail};
 use base64::Engine as _;
 use image::{ImageDecoder, ImageEncoder, ImageFormat, ImageReader};
+use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 pub const MAX_IMAGE_ATTACHMENTS: usize = 4;
 pub const MAX_IMAGE_SOURCE_BYTES: usize = 12 * 1024 * 1024;
@@ -123,18 +125,35 @@ pub enum HistoryImage {
     Remote(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ImageFileVersion {
+    pub modified: SystemTime,
+    pub size: u64,
+}
+
+impl ImageFileVersion {
+    pub(crate) fn read(path: &Path) -> Option<Self> {
+        let meta = path.symlink_metadata().ok()?;
+        if !meta.is_file() || meta.len() > MAX_IMAGE_SOURCE_BYTES as u64 {
+            return None;
+        }
+        Some(Self {
+            modified: meta.modified().ok()?,
+            size: meta.len(),
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct InlineImage {
-    id: uuid::Uuid,
+    id: [u8; 32],
     data: Arc<str>,
     media: &'static str,
 }
 
 impl std::fmt::Debug for InlineImage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("InlineImage")
-            .field("id", &self.id)
-            .finish_non_exhaustive()
+        f.debug_struct("InlineImage").finish_non_exhaustive()
     }
 }
 
@@ -157,14 +176,18 @@ impl InlineImage {
             return None;
         }
         *remaining -= data.len();
+        let mut hash = Sha256::new();
+        hash.update(media.as_bytes());
+        hash.update([0]);
+        hash.update(data.as_bytes());
         Some(Self {
-            id: uuid::Uuid::new_v4(),
+            id: hash.finalize().into(),
             data: Arc::from(data),
             media,
         })
     }
 
-    pub fn id(&self) -> uuid::Uuid {
+    pub fn id(&self) -> [u8; 32] {
         self.id
     }
 

@@ -1,5 +1,7 @@
 use super::attachments::{HistoryImage, InlineImage, MAX_ENCODED_IMAGE_BYTES, UserAttachment};
-use super::work::{Agent, AgentStatus, MAX_STEP_TEXT, Step, StepKind, StepStatus, Work};
+use super::work::{
+    Agent, AgentStatus, MAX_STEP_TEXT, RunOperation, Step, StepKind, StepStatus, Work,
+};
 use super::*;
 
 #[cfg(test)]
@@ -1350,6 +1352,13 @@ fn tool_step(block: &Value, status: StepStatus) -> Option<Step> {
         text_offset: None,
         text,
         exit_code: None,
+        operation: match name {
+            "Read" => Some(RunOperation::ReadingFiles),
+            "Edit" | "MultiEdit" | "Write" | "NotebookEdit" => Some(RunOperation::EditingFiles),
+            "Glob" | "Grep" | "WebSearch" | "WebFetch" => Some(RunOperation::Searching),
+            "Bash" => Some(RunOperation::for_command(detail)),
+            _ => None,
+        },
     })
 }
 

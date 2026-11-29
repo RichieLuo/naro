@@ -1061,6 +1061,24 @@ fn update_tool_details(details: &mut Value, update: &Value) {
     }
 }
 
+fn tool_operation(details: &Value) -> Option<work::RunOperation> {
+    use work::RunOperation;
+
+    match details["kind"].as_str() {
+        Some("read") => Some(RunOperation::ReadingFiles),
+        Some("edit" | "delete" | "move") => Some(RunOperation::EditingFiles),
+        Some("search" | "fetch") => Some(RunOperation::Searching),
+        Some("think") => Some(RunOperation::Thinking),
+        Some("execute") => Some(RunOperation::for_command(
+            details["rawInput"]["command"]
+                .as_str()
+                .or_else(|| details["rawInput"]["CommandLine"].as_str())
+                .unwrap_or_default(),
+        )),
+        _ => None,
+    }
+}
+
 fn observe(
     rpc: &Rpc,
     frame: Value,
@@ -1102,11 +1120,14 @@ fn observe(
                     Some("failed") => StepStatus::Failed,
                     _ => StepStatus::Running,
                 };
-                if status == StepStatus::Running {
-                    update_tool_details(updates.tool_calls.entry(id.into()).or_default(), update);
+                let operation = if status == StepStatus::Running {
+                    let details = updates.tool_calls.entry(id.into()).or_default();
+                    update_tool_details(details, update);
+                    tool_operation(details)
                 } else {
                     updates.tool_calls.remove(id);
-                }
+                    None
+                };
                 turn.send(Event::Step(Step {
                     id: id.into(),
                     kind: work::StepKind::Tool,
@@ -1115,6 +1136,7 @@ fn observe(
                     text_offset: None,
                     text: short(update["title"].as_str().unwrap_or_default(), 200),
                     exit_code: None,
+                    operation,
                 }));
             }
             if let Some(agent) = subagent_tool(update, &mut updates.agent_calls) {

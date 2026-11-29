@@ -1,0 +1,4 @@
+# Keep the Windows installer self-contained on machines without a VC++ redistributable.
+# The crt-static target feature also propagates to cc-built native dependencies.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

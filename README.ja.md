@@ -105,7 +105,7 @@ desktop/src/
 
 ## はじめに
 
-接続先の PC に使用する CLI（`codex`、`claude`、`agy`）をインストールし、ログインしておきます。macOS では ZIP を展開し、`Naro.app` を「アプリケーション」に移動してから開きます。Windows では書き込み可能なフォルダーから `Naro.exe` を起動します。ソースからのビルド手順は後述します。
+接続先の PC に使用する CLI（`codex`、`claude`、`agy`）をインストールし、ログインしておきます。[GitHub Releases](https://github.com/RichieLuo/narolink/releases) からインストーラーをダウンロードします。macOS では対応するアーキテクチャの `.dmg` を開き、`Naro.app` を「アプリケーション」に移動します。Windows では `Naro-<バージョン>-Windows-x86_64-Setup.exe` を実行します。ソースからのビルド手順は後述します。
 
 サイドバーから既存のセッションを選べます。新規セッションでは、エンジンと接続先 PC の作業ディレクトリを選びます。Codex のセッションは登録済みのプロジェクトごとに表示され、過去のセッションも作業ディレクトリから所属先を特定できれば対応するプロジェクトに表示されます。プロジェクトの横にある **＋** からセッションを作成できます。フォルダーが複数ある場合は、その中から作業先を選びます。Claude Code と Antigravity では、以前に使った作業ディレクトリを選べます。
 
@@ -242,11 +242,11 @@ Codex は `app-server` 経由で既存のセッションを読み込みます。
 
 デスクトップ版の **設定 → ネットワーク → CLI プロキシ**で HTTP または HTTPS プロキシを設定できます。保存後に Naro が起動する CLI に適用され、別の端末から開始した実行にも反映されます。アドレスを空にして保存すると、CLI は Naro の起動環境を継承します。
 
-接続先 PC のデスクトップ版で **設定 → CLI パス** を開き、Codex、Claude Code、Antigravity の実行ファイルを個別に指定できます。絶対パスを入力するか、ファイルを選択してください。保存後に起動する CLI には指定したパスが優先されます。欄を空にして保存すると、起動時の環境変数（`NAROLINK_CODEX_CLI`、`NAROLINK_CLAUDE_CLI`、`NAROLINK_AGY_CLI`）や自動検出が使われます。
+接続先 PC のデスクトップ版で **設定 → CLI パス** を開き、Codex、Claude Code、Antigravity の実行ファイルを個別に指定できます。絶対パスを入力するか、ファイルを選択してください。設定を開くと空欄に検出したパスが入力されます。候補が複数ある場合は既存の検索順で最初のものだけを選び、入力済みの値は上書きしません。自動入力されたパスは手動で変更でき、**CLI パスを保存**をクリックしたときに設定へ書き込まれます。保存後に起動する CLI には指定したパスが優先されます。欄を空にして保存すると、起動時の環境変数（`NAROLINK_CODEX_CLI`、`NAROLINK_CLAUDE_CLI`、`NAROLINK_AGY_CLI`）や自動検出が使われます。
 
 ## デスクトップ版のアップデート
 
-Naro は起動後にアップデートを確認します。**設定 → ソフトウェアアップデート**から手動でも確認できます。新しいバージョンをダウンロードし、タスクの完了後に再起動してインストールできます。`0.1.x` を使用している場合は、新しい起点となる `0.0.0` を一度手動でインストールしてください。[リリース手順](README.md#发布桌面更新)を参照してください。
+Naro は起動後にアップデートを確認します。**設定 → ソフトウェアアップデート**から手動でも確認できます。新しいバージョンをダウンロードし、タスクの完了後に再起動してインストールできます。`0.1.x` を使用している場合は、新しい起点となる `0.0.0` を一度手動でインストールしてください。[タグによるリリース手順](docs/releases.md)を参照してください。
 
 ## ソースからのビルドとテスト
 
@@ -260,20 +260,20 @@ sh desktop/scripts/package-macos.sh
 node tests/e2e.mjs desktop/target/release/narolink relay/dist/naro-relay
 ```
 
-スクリプトは `desktop/dist/Naro-<バージョン>-macOS-<アーキテクチャ>.zip` を生成します。ローカルで繰り返しインストールする場合は、`git config --local narolink.macosSigningIdentity '<コード署名用 ID>'` でキーチェーンの署名用 ID を設定すると、更新後もリムーバブルボリュームへのアクセス許可を引き継げます。環境変数 `NAROLINK_MACOS_SIGN_IDENTITY` で上書きできます。未設定の場合はアドホック署名を使用します。
+スクリプトは `desktop/dist/Naro-<バージョン>-macOS-<アーキテクチャ>.dmg` インストーラーと、デスクトップ更新用の `.zip` を生成します。ローカルで繰り返しインストールする場合は、`git config --local narolink.macosSigningIdentity '<コード署名用 ID>'` でキーチェーンの署名用 ID を設定すると、更新後もリムーバブルボリュームへのアクセス許可を引き継げます。環境変数 `NAROLINK_MACOS_SIGN_IDENTITY` で上書きできます。未設定の場合はアドホック署名を使用します。
 
-**Windows**（MSVC ビルドツールをインストールし、Visual Studio Developer PowerShell で実行）
+**Windows**（MSVC ビルドツールと Inno Setup 6 をインストールし、Visual Studio Developer PowerShell で実行）
 
 ```powershell
-cargo build --manifest-path desktop/Cargo.toml --release --locked
-New-Item -ItemType Directory -Force desktop/dist
-Copy-Item desktop/target/release/narolink.exe desktop/dist/Naro.exe
+./desktop/scripts/package-windows.ps1
 Push-Location relay
 New-Item -ItemType Directory -Force dist
 go build -o dist/naro-relay.exe .
 Pop-Location
 node tests/e2e.mjs desktop/dist/Naro.exe relay/dist/naro-relay.exe
 ```
+
+Windows スクリプトは `desktop/dist/Naro-<バージョン>-Windows-x86_64-Setup.exe` を生成し、更新用の `Naro.exe` も保存します。`v0.0.3` などのタグを push すると、GitHub Actions が全インストーラーをビルドし、GitHub Release と GHCR のマルチアーキテクチャリレーイメージを公開します。[リリース設定とデプロイ手順](docs/releases.md)を参照してください。
 
 Rust のテストは `cargo test --manifest-path desktop/Cargo.toml --locked`、Go のテストは `relay/` で `go test ./...` を実行します。エンドツーエンドテストではモック CLI を使用し、Go リレー 1 台と独立した Rust インスタンス 2 台で、ペアリング、リクエストの分離、元の ID でのセッション再開、画像の送受信、モデルの切り替え、実行の停止、承認操作を確認します。
 

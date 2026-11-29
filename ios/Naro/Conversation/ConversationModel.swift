@@ -190,15 +190,18 @@ final class ConversationModel {
     private var offlineNotice = false
 
     let onChange: () async -> Void
+    private let onLiveActivity: (ConversationLiveActivityEvent) -> Void
     private let onReplyCompleted: () -> Void
 
     init(client: NaroClient, target: ConversationTarget, onChange: @escaping () async -> Void,
+         onLiveActivity: @escaping (ConversationLiveActivityEvent) -> Void,
          onReplyCompleted: @escaping () -> Void) {
         self.client = client
         self.destination = target
         self.sessionID = target.sessionID
         self.runID = target.initialRunID
         self.onChange = onChange
+        self.onLiveActivity = onLiveActivity
         self.onReplyCompleted = onReplyCompleted
         if target.sessionID == nil {
             restoreModel()
@@ -660,9 +663,14 @@ final class ConversationModel {
         client.conversationOutbox[key, default: []].append(attempt)
         submitting = true
         draft.clearContent()
+        onLiveActivity(.submitted(
+            messageID: attempt.id, provider: destination.provider, sessionID: sessionID, activeRunID: activeRun,
+            taskTitle: activeRun == nil ? outgoing.prompt : snapshot?["prompt"].optionalString
+        ))
         defer { submitting = false }
         if !permissionLoaded, !(await loadPermission()) {
             updateOutgoing(attempt.id, scope: scope) { $0.delivery = .failed(notice) }
+            if activeRun == nil { onLiveActivity(.rejected(messageID: attempt.id)) }
             notice = ""
             return
         }
@@ -710,6 +718,7 @@ final class ConversationModel {
                 locallyStartedRun = id
                 updateOutgoing(attempt.id, scope: scope) { $0.startedRunID = id }
                 attach(run)
+                onLiveActivity(.accepted(messageID: attempt.id, run: run))
                 Task { await onChange() }
             }
             if !draft.hasContent, !parkedDrafts.isEmpty { draft = parkedDrafts.removeFirst() }
@@ -722,6 +731,8 @@ final class ConversationModel {
             }
             if unconfirmed, activeRun == nil, let activity = try? await client.request("/activity") {
                 _ = attachMatchingOutgoingRun(activity["running"].array + activity["finished"].array)
+            } else if !unconfirmed, activeRun == nil {
+                onLiveActivity(.rejected(messageID: attempt.id))
             }
         }
     }
@@ -753,7 +764,9 @@ final class ConversationModel {
         localHistoryCount = history.count
         locallyStartedRun = run["id"].optionalString
         if let token = run["client_message_id"].optionalString {
+            let newlyAccepted = outgoingMessages.contains { $0.id == token && $0.startedRunID == nil }
             updateOutgoing(token, scope: client.historyCacheScope) { $0.startedRunID = locallyStartedRun }
+            if newlyAccepted { onLiveActivity(.accepted(messageID: token, run: run)) }
         }
         attach(run)
         return true
@@ -963,6 +976,9 @@ final class ConversationModel {
             }
         }
         if status != "running" {
+            if ["complete", "failed", "stopped"].contains(status) {
+                onLiveActivity(.finished(snapshot: value))
+            }
             lastFinished = id
             runID = nil
             stopping = false

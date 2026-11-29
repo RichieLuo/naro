@@ -33,6 +33,13 @@ const MAX_JSON_BYTES: usize = 24 * 1024 * 1024;
 #[derive(Clone)]
 pub(super) struct RemoteClient(Arc<Connection>);
 
+#[derive(Deserialize)]
+pub(super) struct RemoteActivity {
+    #[serde(flatten)]
+    pub activity: Activity,
+    pub remote_file_access: Option<bool>,
+}
+
 struct Connection {
     http: Client,
     address: Url,
@@ -313,7 +320,7 @@ impl RemoteClient {
         )?)
     }
 
-    pub fn activity(&self) -> Result<Activity, String> {
+    pub fn activity(&self) -> Result<RemoteActivity, String> {
         read_json(send(self.get(&["activity"]))?)
     }
 

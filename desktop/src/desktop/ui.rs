@@ -5159,6 +5159,13 @@ fn remote_access_setting(
 
 fn cli_path_settings(ui: &mut Ui, page: &mut SettingsPage, language: Language) -> bool {
     let palette = Palette::of(ui);
+    ui.label(
+        RichText::new(
+            language.text("打开设置时自动补全空白路径；多个结果只选第一个，可手动修改。"),
+        )
+        .color(palette.muted),
+    );
+    ui.add_space(6.);
     for provider in Provider::ALL {
         ui.push_id(provider, |ui| {
             ui.label(provider.label());
@@ -5970,6 +5977,7 @@ mod effort_tests {
             text_offset: Some(6),
             text: "Read".into(),
             exit_code: None,
+            operation: None,
         });
         let mut cache = egui_commonmark::CommonMarkCache::default();
         let mut files = files::FileViewer::default();

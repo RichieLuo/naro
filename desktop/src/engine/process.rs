@@ -23,24 +23,36 @@ pub(super) fn cli_command(provider: Provider) -> Result<Command, String> {
     if let Some(executable) = crate::settings::cli_paths()?.get(&provider) {
         return configured_cli_command(provider, Path::new(executable), path);
     }
+    let executable = auto_cli_executable(provider, &path)
+        .ok_or("未找到 AI CLI。请安装对应的 CLI，或在 Naro 桌面端设置中填写 CLI 路径。")?;
+    command_for_executable(provider, executable, path)
+}
+
+/// Return the first automatically resolved CLI path without starting the CLI.
+/// Keep the launcher path rather than the command's program (which may be Node.js).
+pub fn detected_cli_path(provider: Provider) -> Option<PathBuf> {
+    let path = cli_search_path().ok()?;
+    let executable = std::path::absolute(auto_cli_executable(provider, &path)?).ok()?;
+    configured_cli_command(provider, &executable, path).ok()?;
+    Some(executable)
+}
+
+fn auto_cli_executable(provider: Provider, path: &OsStr) -> Option<PathBuf> {
     let name = match provider {
         Provider::Codex => "codex",
         Provider::Claude => "claude",
         Provider::Antigravity => "agy",
     };
-    let executable = std::env::var_os(format!("NAROLINK_{}_CLI", name.to_ascii_uppercase()))
+    std::env::var_os(format!("NAROLINK_{}_CLI", name.to_ascii_uppercase()))
         .map(PathBuf::from)
-        .or_else(|| executable_on_path(name, &path))
+        .or_else(|| executable_on_path(name, path))
         .or_else(|| {
+            let home = directories::BaseDirs::new()?;
             if cfg!(windows) && provider == Provider::Antigravity {
-                let home = directories::BaseDirs::new()?;
                 return executable_on_path(name, home.data_local_dir().join("agy/bin").as_os_str());
             }
-            let home = directories::BaseDirs::new()?;
             executable_on_path(name, home.home_dir().join(".local/bin").as_os_str())
         })
-        .ok_or("未找到 AI CLI。请安装对应的 CLI，或在 Naro 桌面端设置中填写 CLI 路径。")?;
-    command_for_executable(provider, executable, path)
 }
 
 pub fn validate_cli_path(provider: Provider, executable: &Path) -> Result<(), String> {

@@ -9,6 +9,8 @@ struct NaroApp: App {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var directory = DeviceDirectory()
+    @State private var liveActivities = ConversationLiveActivities()
+    @State private var activityLink: NaroActivityLink?
     @State private var showSettings = false
 
     var body: some Scene {
@@ -18,6 +20,7 @@ struct NaroApp: App {
                     ConnectedHome(
                         client: client, directory: directory,
                         pendingBehavior: pendingBehavior, settingsPresented: showSettings,
+                        activityLink: $activityLink, liveActivities: liveActivities,
                         openSettings: openSettings
                     )
                     .id(ObjectIdentifier(client))
@@ -43,6 +46,19 @@ struct NaroApp: App {
             .environment(\.naroLanguage, language)
             .environment(\.locale, language.locale)
             .preferredColorScheme(appearance.colorScheme)
+            .onOpenURL(perform: openLiveActivity)
+            .onChange(of: language, initial: true) { _, value in liveActivities.language = value }
+            .onChange(of: scenePhase, initial: true) { _, phase in
+                if phase == .active {
+                    resumeLiveActivities()
+                }
+            }
+            .onChange(of: directory.devices) { _, _ in
+                if scenePhase == .active { resumeLiveActivities() }
+            }
+            .onChange(of: directory.client.map(ObjectIdentifier.init)) { _, _ in
+                if scenePhase == .active { resumeLiveActivities() }
+            }
             .task(id: directory.client.map(ObjectIdentifier.init)) {
                 if let client = directory.client, client.paired { await client.warmModelCatalogs() }
             }
@@ -50,6 +66,26 @@ struct NaroApp: App {
                 if scenePhase == .active, let client = directory.client { await directory.refresh(client) }
             }
         }
+    }
+
+    private func resumeLiveActivities() {
+        liveActivities.language = language
+        liveActivities.resume(devices: directory.devices, current: directory.client)
+    }
+
+    private func openLiveActivity(_ url: URL) {
+        guard let link = NaroActivityLink(url: url) else { return }
+        let devices = directory.devices + [directory.currentDevice].compactMap { $0 }
+        guard let device = devices.first(where: {
+            ConversationLiveActivities.deviceID(for: $0.address) == link.deviceID
+        }) else { return }
+        if directory.client?.address != device.address {
+            guard PairingCredential.read(for: device.address) != nil else { return }
+            directory.select(device)
+        }
+        guard directory.client?.paired == true else { return }
+        showSettings = false
+        activityLink = link
     }
 
     private func openSettings() {

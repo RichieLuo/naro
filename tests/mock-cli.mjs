@@ -440,6 +440,11 @@ function rpc(frame) {
               acp("session/update",{sessionId:newId,update:{sessionUpdate:"session_info_update",title:"A short conversation"}});
               update("agent_message_chunk","Here is the first line.");
             }
+            if (sentFirst && existsSync(path.join(root, "ios-short-reply-finish"))) {
+              clearInterval(nextFragment);
+              reply(frame,{stopReason:"end_turn"});
+              return;
+            }
             if (sentFirst && existsSync(path.join(root, "ios-short-reply-second"))) {
               clearInterval(nextFragment);
               update("agent_message_chunk","\n\nHere is the second line.");

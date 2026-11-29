@@ -4,7 +4,7 @@
 
 在电脑、手机和平板之间接续 Codex、Claude Code 和 Antigravity 会话。目标电脑上的 Naro 桌面端运行 CLI，其他电脑可通过 Naro 桌面端连接，iPhone 和 iPad 可使用原生 Naro App，其他设备也可通过网页连接。
 
-[源码目录](#源码目录) · [系统架构](#系统架构) · [开始使用](#开始使用) · [部署 Go 中继](#部署-go-中继) · [从源码构建与测试](#从源码构建与测试)
+[源码目录](#源码目录) · [系统架构](#系统架构) · [开始使用](#开始使用) · [部署 Go 中继](#部署-go-中继) · [从源码构建与测试](#从源码构建与测试) · [标签发布](docs/releases.md)
 
 ## 源码目录
 
@@ -105,7 +105,7 @@ desktop/src/
 
 ## 开始使用
 
-在目标电脑安装并登录要使用的 CLI（`codex`、`claude` 或 `agy`）。macOS 解压后将 `Naro.app` 拖入「应用程序」再打开。Windows 将 `Naro.exe` 放在可写目录中运行。也可以按下文从源码构建。
+在目标电脑安装并登录要使用的 CLI（`codex`、`claude` 或 `agy`）。从 [GitHub Releases](https://github.com/RichieLuo/narolink/releases) 下载安装包：macOS 打开对应架构的 `.dmg`，将 `Naro.app` 拖入「应用程序」再打开；Windows 运行 `Naro-<版本>-Windows-x86_64-Setup.exe` 安装向导。也可以按下文从源码构建。
 
 从侧栏选择已有会话，或选择引擎和目标电脑上的工作目录开始新会话。Codex 会话按登记的项目显示，能从工作目录确定归属的旧会话也会归入对应项目。点击项目旁的 **＋** 可在该项目中新建会话。项目包含多个文件夹时，可以选用其中一个。Claude Code 和 Antigravity 可以选择用过的工作目录。
 
@@ -153,6 +153,8 @@ export NARO_PUBLIC_URL=https://naro.example.com
 export NARO_RELAY_TOKEN="$(openssl rand -hex 32)"
 docker compose -f relay/compose.yml up -d --build
 ```
+
+如需直接拉取标签发布的 GHCR 镜像，不在服务器编译，使用 [`relay/compose.release.yml`](relay/compose.release.yml)，具体命令见[部署中继镜像](docs/releases.md#部署中继镜像)。原来的 `compose.yml` 仍用于本地源码构建。
 
 已有 Compose 部署可加 `-p <原项目名>`，让新配置继续管理原来的容器。
 
@@ -246,7 +248,7 @@ Codex 使用 `app-server` 读取原会话。Claude Code 从本机 JSONL 读取�
 
 在桌面端 **设置 → 网络 → CLI 网络代理** 中，可以为 Naro 新启动的 CLI 设置 HTTP 或 HTTPS 代理，也适用于从其他设备发起的任务。清空地址并保存后，CLI 会继承 Naro 的启动环境。
 
-在目标电脑的 Naro 桌面端打开 **设置 → CLI 路径**，可分别为 Codex、Claude Code 和 Antigravity 粘贴可执行文件的绝对路径或用「选择文件」定位。保存后，新启动的 CLI 会优先使用设置的路径。清空某一项并保存后，Naro 会依次读取该引擎的启动环境变量（`NAROLINK_CODEX_CLI`、`NAROLINK_CLAUDE_CLI` 或 `NAROLINK_AGY_CLI`）和自动查找位置。
+在目标电脑的 Naro 桌面端打开 **设置 → CLI 路径**，可分别为 Codex、Claude Code 和 Antigravity 粘贴可执行文件的绝对路径或用「选择文件」定位。打开设置时，未填写的项会自动填入检测到的路径；多个候选按现有查找顺序只取第一个，已填写的内容不会被覆盖。自动填入的路径可手动修改，点击「保存 CLI 路径」后才会写入配置。保存后，新启动的 CLI 会优先使用设置的路径。清空某一项并保存后，Naro 会依次读取该引擎的启动环境变量（`NAROLINK_CODEX_CLI`、`NAROLINK_CLAUDE_CLI` 或 `NAROLINK_AGY_CLI`）和自动查找位置。
 
 ## 从源码构建与测试
 
@@ -260,14 +262,12 @@ sh desktop/scripts/package-macos.sh
 node tests/e2e.mjs desktop/target/release/narolink relay/dist/naro-relay
 ```
 
-脚本生成 `desktop/dist/Naro-<版本>-macOS-<架构>.zip`。本机反复安装时，可用 `git config --local narolink.macosSigningIdentity '<签名身份>'` 为此工作区固定一个钥匙串中的签名身份，让 macOS 在后续更新时沿用可移除卷授权。也可用环境变量 `NAROLINK_MACOS_SIGN_IDENTITY` 覆盖。未设置时使用 ad hoc 签名。
+脚本生成 `desktop/dist/Naro-<版本>-macOS-<架构>.dmg` 安装镜像，以及供桌面更新器使用的同名 `.zip`。本机反复安装时，可用 `git config --local narolink.macosSigningIdentity '<签名身份>'` 为此工作区固定一个钥匙串中的签名身份，让 macOS 在后续更新时沿用可移除卷授权。也可用环境变量 `NAROLINK_MACOS_SIGN_IDENTITY` 覆盖。未设置时使用 ad hoc 签名。
 
-**Windows**（安装 MSVC 构建工具后，在 Visual Studio Developer PowerShell 中执行）
+**Windows**（安装 MSVC 构建工具和 Inno Setup 6 后，在 Visual Studio Developer PowerShell 中执行）
 
 ```powershell
-cargo build --manifest-path desktop/Cargo.toml --release --locked
-New-Item -ItemType Directory -Force desktop/dist
-Copy-Item desktop/target/release/narolink.exe desktop/dist/Naro.exe
+./desktop/scripts/package-windows.ps1
 Push-Location relay
 New-Item -ItemType Directory -Force dist
 go build -o dist/naro-relay.exe .
@@ -275,9 +275,17 @@ Pop-Location
 node tests/e2e.mjs desktop/dist/Naro.exe relay/dist/naro-relay.exe
 ```
 
+Windows 脚本生成 `desktop/dist/Naro-<版本>-Windows-x86_64-Setup.exe` 安装向导，并保留更新用的 `Naro.exe`。
+
 Rust 测试用 `cargo test --manifest-path desktop/Cargo.toml --locked`，Go 测试在 `relay/` 下运行 `go test ./...`。端到端测试用模拟 CLI 启动一个 Go 中继和两个独立的 Rust 实例，覆盖设备配对、请求隔离、原 ID 续聊、图片传输、模型切换、停止和操作确认。
 
-### 发布桌面更新
+### 标签自动发布
+
+推送 `v0.0.3` 或 `v0.0.4-rc.1` 这样的版本标签，即可由 GitHub Actions 构建 macOS DMG、Windows 安装向导，创建对应的 GitHub Release，并向 GHCR 推送同版本的双架构中继镜像。测试版不覆盖 `latest`，也不会自动修改生产服务器。
+
+完整产物列表、Secrets 配置、失败重试和服务器部署命令见[版本发布说明](docs/releases.md)。Windows 安装器尚未接入 Authenticode；macOS 公开发行建议配置 Developer ID 签名与公证。以下是仍可使用的手动更新签名流程。
+
+### 发布桌面更新（手动）
 
 1. 用同一产品版本构建各平台的最终安装包。公开发行的 macOS 包可使用 `NAROLINK_MACOS_SIGN_IDENTITY` 指定 Developer ID Application，并用 `NAROLINK_MACOS_NOTARY_PROFILE` 指定 `notarytool` 的钥匙串配置，打包脚本会完成公证并附上票据。
 2. 用发布者保存在本机的 Ed25519 私钥为最终安装包生成更新清单。公钥在 `desktop/assets/update-key.txt`，私钥保存在仓库和中继之外。

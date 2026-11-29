@@ -105,7 +105,7 @@ The phone browser sends the message to the Go relay over HTTPS. The relay finds 
 
 ## Get started
 
-Install and sign in to the CLI you want to use on the host computer (`codex`, `claude`, or `agy`). On macOS, extract the archive and move `Naro.app` to Applications before opening it. On Windows, run `Naro.exe` from a writable folder. You can also build from source using the instructions below.
+Install and sign in to the CLI you want to use on the host computer (`codex`, `claude`, or `agy`). Download an installer from [GitHub Releases](https://github.com/RichieLuo/narolink/releases): on macOS, open the `.dmg` for your architecture and drag `Naro.app` into Applications; on Windows, run `Naro-<version>-Windows-x86_64-Setup.exe`. You can also build from source using the instructions below.
 
 Open an existing session from the sidebar, or choose an engine and a working directory on the host to start a new session. Naro groups Codex sessions by registered project and includes older sessions when it can identify their project from the working directory. Click **＋** beside a project to start a session there. For a project with multiple folders, choose the folder to work in. Claude Code and Antigravity can use previously opened working directories.
 
@@ -242,11 +242,11 @@ Use **Permissions** (**权限**) next to the model button in the composer to set
 
 Set an HTTP or HTTPS proxy under **Settings → Network → CLI proxy** in the desktop app. It applies to CLI processes Naro launches after you save it, including runs started from other devices. Clear the address and save to inherit Naro's launch environment again.
 
-In **Settings → CLI paths** on the host desktop, paste the absolute path or pick the executable for Codex, Claude Code, and Antigravity individually. Naro uses saved paths for new CLI processes. Clear a field and save to use its launch environment variable (`NAROLINK_CODEX_CLI`, `NAROLINK_CLAUDE_CLI`, or `NAROLINK_AGY_CLI`) and automatic discovery again.
+In **Settings → CLI paths** on the host desktop, paste the absolute path or pick the executable for Codex, Claude Code, and Antigravity individually. When settings open, empty fields are filled with detected paths, using only the first match in the existing search order and leaving entered values unchanged. You can edit these paths; they are written to configuration only when you click **Save CLI paths**. Naro uses saved paths for new CLI processes. Clear a field and save to use its launch environment variable (`NAROLINK_CODEX_CLI`, `NAROLINK_CLAUDE_CLI`, or `NAROLINK_AGY_CLI`) and automatic discovery again.
 
 ## Desktop updates
 
-Naro checks for updates after launch. You can also check manually under **Settings → Software update**. Download an available release and confirm the restart after your running tasks finish. Users moving from `0.1.x` need to install the new `0.0.0` baseline once. See the [release process](README.md#发布桌面更新).
+Naro checks for updates after launch. You can also check manually under **Settings → Software update**. Download an available release and confirm the restart after your running tasks finish. Users moving from `0.1.x` need to install the new `0.0.0` baseline once. See the [tag-based release process](docs/releases.md).
 
 ## Build and test from source
 
@@ -260,20 +260,20 @@ sh desktop/scripts/package-macos.sh
 node tests/e2e.mjs desktop/target/release/narolink relay/dist/naro-relay
 ```
 
-The script writes `desktop/dist/Naro-<version>-macOS-<architecture>.zip`. For repeated local installs, set `git config --local narolink.macosSigningIdentity '<signing identity>'` to a keychain identity so macOS can retain removable-volume permission across updates. Use `NAROLINK_MACOS_SIGN_IDENTITY` to override it. Without a configured identity, the script signs ad hoc.
+The script writes a `desktop/dist/Naro-<version>-macOS-<architecture>.dmg` installer and a companion `.zip` for the desktop updater. For repeated local installs, set `git config --local narolink.macosSigningIdentity '<signing identity>'` to a keychain identity so macOS can retain removable-volume permission across updates. Use `NAROLINK_MACOS_SIGN_IDENTITY` to override it. Without a configured identity, the script signs ad hoc.
 
-**Windows** (with the MSVC build tools installed, in Visual Studio Developer PowerShell)
+**Windows** (with the MSVC build tools and Inno Setup 6 installed, in Visual Studio Developer PowerShell)
 
 ```powershell
-cargo build --manifest-path desktop/Cargo.toml --release --locked
-New-Item -ItemType Directory -Force desktop/dist
-Copy-Item desktop/target/release/narolink.exe desktop/dist/Naro.exe
+./desktop/scripts/package-windows.ps1
 Push-Location relay
 New-Item -ItemType Directory -Force dist
 go build -o dist/naro-relay.exe .
 Pop-Location
 node tests/e2e.mjs desktop/dist/Naro.exe relay/dist/naro-relay.exe
 ```
+
+The Windows script writes `desktop/dist/Naro-<version>-Windows-x86_64-Setup.exe` and keeps `Naro.exe` for desktop updates. Push a version tag such as `v0.0.3` to build all installers, publish a GitHub Release, and push a multi-platform relay image to GHCR. See the [release configuration and deployment guide](docs/releases.md).
 
 Run `cargo test --manifest-path desktop/Cargo.toml --locked` for Rust. For Go, run `go test ./...` from `relay/`. The end-to-end test uses mock CLIs, one Go relay, and two independent Rust instances. It covers device pairing, request isolation, resuming by the original session ID, image transfer, switching models, stopping runs, and responding to approvals.
 

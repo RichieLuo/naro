@@ -1,8 +1,8 @@
 use super::ApiError;
 use crate::engine::{
     attachments::{
-        HistoryImage, ImageAttachment, InlineImage, MAX_ENCODED_IMAGE_BYTES,
-        MAX_IMAGE_SOURCE_BYTES, UserAttachment,
+        HistoryImage, ImageAttachment, ImageFileVersion, InlineImage, MAX_ENCODED_IMAGE_BYTES,
+        UserAttachment,
     },
     work::{ReplyPart, StepKind, Work},
 };
@@ -17,7 +17,7 @@ use std::{
         Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Instant, SystemTime},
 };
 use url::Url;
 
@@ -135,9 +135,22 @@ impl Previews {
     }
 
     fn register(&self, root: &Path, path: PathBuf) -> Option<Preview> {
+        if !supported_image(&path) {
+            return None;
+        }
+        let version = ImageFileVersion::read(&path)?;
+        let mut hash = self.path_hash(root, &path);
+        let (sign, modified) = match version.modified.duration_since(SystemTime::UNIX_EPOCH) {
+            Ok(duration) => (1, duration),
+            Err(error) => (0, error.duration()),
+        };
+        hash.update([0, sign]);
+        hash.update(modified.as_nanos().to_be_bytes());
+        hash.update(version.size.to_be_bytes());
+
         let name = path.file_name()?.to_string_lossy().into_owned();
         let url = self.insert(
-            self.file_key(root, &path),
+            format!("{:x}", hash.finalize()),
             PreviewSource::File {
                 path,
                 root: root.to_owned(),
@@ -146,13 +159,13 @@ impl Previews {
         Some(Preview { url, name })
     }
 
-    fn file_key(&self, root: &Path, path: &Path) -> String {
+    fn path_hash(&self, root: &Path, path: &Path) -> Sha256 {
         let mut hash = Sha256::new();
         hash.update(self.nonce.as_bytes());
         hash.update(root.as_os_str().as_encoded_bytes());
         hash.update([0]);
         hash.update(path.as_os_str().as_encoded_bytes());
-        format!("{:x}", hash.finalize())
+        hash
     }
 
     fn insert(&self, key: String, source: PreviewSource) -> String {
@@ -201,7 +214,8 @@ impl Previews {
         let url = attachment.image.as_ref().and_then(|image| match image {
             HistoryImage::Local(path) => {
                 // An explicit Codex input may be outside the project, such as a photo sent from a phone.
-                if !is_image_file(path) || !path.symlink_metadata().is_ok_and(|meta| meta.is_file())
+                if !supported_image(path)
+                    || !path.symlink_metadata().is_ok_and(|meta| meta.is_file())
                 {
                     return None;
                 }
@@ -209,10 +223,15 @@ impl Previews {
                 let parent = path.parent()?.to_owned();
                 self.register(&parent, path).map(|preview| preview.url)
             }
-            HistoryImage::Inline(image) => Some(self.insert(
-                format!("inline-{}", image.id().simple()),
-                PreviewSource::Inline(image.clone()),
-            )),
+            HistoryImage::Inline(image) => {
+                let mut hash = Sha256::new();
+                hash.update(self.nonce.as_bytes());
+                hash.update(image.id());
+                Some(self.insert(
+                    format!("inline-{:x}", hash.finalize()),
+                    PreviewSource::Inline(image.clone()),
+                ))
+            }
             HistoryImage::Remote(_) => None,
         });
         AttachmentPreview {
@@ -237,7 +256,10 @@ impl Previews {
                 .canonicalize()
                 .ok()
                 .filter(|resolved| {
-                    *resolved == path && resolved.starts_with(&root) && is_image_file(resolved)
+                    *resolved == path
+                        && resolved.starts_with(&root)
+                        && supported_image(resolved)
+                        && ImageFileVersion::read(resolved).is_some()
                 })
                 .and_then(|resolved| ImageAttachment::from_file(resolved).ok()),
             PreviewSource::Inline(image) => image.decode().ok(),
@@ -454,7 +476,7 @@ impl ReplyRenderer<'_> {
             if !path.starts_with(root) || supported_image(&path) || !path.is_file() {
                 return None;
             }
-            let key = self.store.file_key(root, &path);
+            let key = format!("{:x}", self.store.path_hash(root, &path).finalize());
             rendered.file_links.insert(target.to_owned(), key.clone());
             Some(self.store.insert(
                 key,
@@ -510,9 +532,6 @@ impl ReplyRenderer<'_> {
             return None;
         }
         let path = path.canonicalize().ok()?;
-        if !is_image_file(&path) {
-            return None;
-        }
         if let Some(root) = self
             .workspace
             .as_deref()
@@ -549,16 +568,47 @@ fn supported_image(path: &Path) -> bool {
     )
 }
 
-fn is_image_file(path: &Path) -> bool {
-    supported_image(path)
-        && path
-            .metadata()
-            .is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_IMAGE_SOURCE_BYTES as u64)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_inline_history_has_a_stable_scoped_preview_url() {
+        let previews = Previews::new();
+        let attachment = |data: &str| UserAttachment {
+            name: "image.png".into(),
+            image: InlineImage::from_base64("image/png", data, &mut 100).map(HistoryImage::Inline),
+        };
+        let image = previews.user_attachment(&attachment("encoded-image")).url;
+        assert!(image.as_ref().unwrap().starts_with("/api/previews/inline-"));
+        assert_eq!(
+            image,
+            previews.user_attachment(&attachment("encoded-image")).url
+        );
+        assert_ne!(
+            image,
+            previews.user_attachment(&attachment("other-image")).url
+        );
+        assert_ne!(
+            image,
+            Previews::new()
+                .user_attachment(&attachment("encoded-image"))
+                .url
+        );
+    }
+
+    #[test]
+    fn edited_files_get_new_preview_urls_when_rendered() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("image.png");
+        std::fs::write(&path, b"first").unwrap();
+        let previews = Previews::new();
+        let url = || previews.register(dir.path(), path.clone()).unwrap().url;
+        let first = url();
+        assert_eq!(first, url());
+        std::fs::write(&path, b"second").unwrap();
+        assert_ne!(first, url());
+    }
 
     #[test]
     fn transcript_revision_tracks_eviction_in_both_preview_registries() {

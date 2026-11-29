@@ -29,6 +29,7 @@
   "有任务正在运行，请等任务结束后再重启更新。": ["Wait for running tasks to finish before restarting to update.", "実行中のタスクが終了してから、再起動してアップデートしてください。"],
   "Naro 正在重启更新，请稍后重试": ["Naro is restarting to update. Try again shortly.", "Naro はアップデートのため再起動中です。しばらくしてから再試行してください。"],
   "CLI 路径": ["CLI paths", "CLI パス"],
+  "打开设置时自动补全空白路径；多个结果只选第一个，可手动修改。": ["Empty paths are filled when settings open. The first match is used; you can edit it.", "設定を開くと空欄に検出したパスが入力されます。複数ある場合は最初の候補を選びます。手動で変更できます。"],
   "自动查找": ["Find automatically", "自動で検出"],
   "选择文件…": ["Choose file…", "ファイルを選択…"],
   "选择 CLI 可执行文件": ["Choose a CLI executable", "CLI 実行ファイルを選択"],

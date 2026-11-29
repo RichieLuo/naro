@@ -13,7 +13,7 @@ use crate::{
 use auth::Auth;
 use axum::{
     Extension, Json, Router,
-    extract::{DefaultBodyLimit, Path, Query, Request, State},
+    extract::{DefaultBodyLimit, Path, Query, RawQuery, Request, State},
     http::{HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -900,8 +900,21 @@ async fn start_turn(
     blocking(move || web.service.start(request)).await
 }
 
-async fn activity(State(web): State<Web>) -> Json<Activity> {
-    Json(web.service.activity())
+#[derive(Serialize)]
+struct ActivityResponse {
+    #[serde(flatten)]
+    activity: Activity,
+    remote_file_access: bool,
+}
+
+async fn activity(
+    State(web): State<Web>,
+    Extension(source): Extension<RequestSource>,
+) -> Json<ActivityResponse> {
+    Json(ActivityResponse {
+        activity: web.service.activity(),
+        remote_file_access: source.allows_file_access(),
+    })
 }
 
 async fn running(State(web): State<Web>) -> Json<Vec<RunSummary>> {
@@ -926,9 +939,17 @@ struct LiveReply {
 async fn turn(
     State(web): State<Web>,
     Path(id): Path<String>,
-) -> Result<Json<LiveSnapshot>, ApiError> {
+    RawQuery(query): RawQuery,
+) -> Result<Response, ApiError> {
     let run = web.service.run(&id).map_err(ApiError::missing)?;
-    blocking(move || Ok(live_snapshot(&web, run.cwd(), run.snapshot()))).await
+    if query.as_deref().is_some_and(|query| {
+        url::form_urlencoded::parse(query.as_bytes())
+            .any(|(key, value)| key == "view" && value == "activity")
+    }) {
+        return Ok(Json(run.activity_status()).into_response());
+    }
+    let snapshot = blocking(move || Ok(live_snapshot(&web, run.cwd(), run.snapshot()))).await?;
+    Ok(snapshot.into_response())
 }
 
 fn live_snapshot(web: &Web, cwd: &std::path::Path, snapshot: Snapshot) -> LiveSnapshot {

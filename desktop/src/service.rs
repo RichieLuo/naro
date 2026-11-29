@@ -7,7 +7,7 @@ pub use permissions::PermissionTarget;
 
 use crate::engine::attachments::{self, ImageAttachment};
 use crate::engine::usage::{UsageCache, UsageReport};
-use crate::engine::work::{StepKind, StepStatus, Work};
+use crate::engine::work::{RunOperation, StepKind, StepStatus, Work};
 use crate::engine::{
     self, ApprovalOption, ApprovalReply, Event, FollowUpInput, Inventory, ModelCatalog,
     ModelOptions, PermissionChoice, Provider, Question, QuestionAnswers, QuestionReply, Role,
@@ -235,6 +235,18 @@ pub enum Status {
     Complete,
     Stopped,
     Failed,
+}
+
+#[derive(Serialize)]
+pub(crate) struct RunActivityStatus {
+    id: String,
+    session_id: Option<String>,
+    status: Status,
+    waiting_for_input: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    task_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    operation: Option<RunOperation>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -1341,6 +1353,22 @@ impl Run {
         self.snapshot_from(&self.view.lock().unwrap())
     }
 
+    pub(crate) fn activity_status(&self) -> RunActivityStatus {
+        let state = self.view.lock().unwrap();
+        let operation = state.activity_operation(self.cancel.load(Ordering::Acquire));
+        RunActivityStatus {
+            id: state.info.run.id.clone(),
+            session_id: state.info.run.session_id.clone(),
+            status: state.info.status,
+            waiting_for_input: matches!(
+                operation,
+                Some(RunOperation::WaitingForApproval | RunOperation::WaitingForAnswer)
+            ),
+            task_title: state.activity_task_title(),
+            operation,
+        }
+    }
+
     pub fn subscribe(&self) -> watch::Receiver<RunRevision> {
         self.revision.subscribe()
     }
@@ -1572,6 +1600,56 @@ impl Run {
 }
 
 impl State {
+    fn activity_task_title(&self) -> Option<String> {
+        let prompt = self
+            .sent
+            .checked_sub(1)
+            .map_or(self.info.prompt.as_str(), |index| {
+                &self.info.follow_ups[index].prompt
+            });
+        prompt
+            .lines()
+            .chain(self.info.run.title.lines())
+            .map(|line| engine::short(engine::cut(line.trim(), 1024), 80))
+            .find(|line| !line.is_empty())
+    }
+
+    fn activity_operation(&self, stopping: bool) -> Option<RunOperation> {
+        if self.info.status != Status::Running {
+            return None;
+        }
+        if stopping {
+            return Some(RunOperation::Stopping);
+        }
+        if !self.approvals.is_empty() {
+            return Some(RunOperation::WaitingForApproval);
+        }
+        if !self.questions.is_empty() {
+            return Some(RunOperation::WaitingForAnswer);
+        }
+        let operation = self.info.follow_ups[..self.sent]
+            .iter()
+            .rev()
+            .map(|entry| &entry.work)
+            .chain(std::iter::once(&self.info.work))
+            .find_map(|work| {
+                work.steps
+                    .iter()
+                    .rev()
+                    .find_map(|step| step.running_operation())
+            });
+        operation.or(match self.info.activity.as_str() {
+            "正在连接 CLI"
+            | "正在连接 Codex"
+            | "正在打开 Codex 会话"
+            | "正在创建 Codex 会话"
+            | "正在提交消息给 Codex"
+            | "正在发送队列中的消息" => Some(RunOperation::Starting),
+            "正在回复" => Some(RunOperation::Replying),
+            _ => None,
+        })
+    }
+
     fn pending(&self, mode: SendMode) -> Option<usize> {
         self.info.follow_ups[self.sent..]
             .iter()

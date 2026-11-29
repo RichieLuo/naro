@@ -349,12 +349,9 @@ fn follow_up(id: &str, mode: SendMode) -> FollowUp {
     }
 }
 
-#[test]
-fn update_restart_waits_for_hosted_work_and_then_closes_admission() {
-    let directory = tempfile::tempdir().unwrap();
-    let service = Service::default();
-    let run = Arc::new(Run {
-        cwd: directory.path().to_owned(),
+fn test_run(cwd: PathBuf) -> Run {
+    Run {
+        cwd,
         view: Mutex::new(State {
             info: snapshot(),
             composer_permission: None,
@@ -368,7 +365,113 @@ fn update_restart_waits_for_hosted_work_and_then_closes_admission() {
         }),
         cancel: AtomicBool::new(false),
         revision: watch::Sender::new(RunRevision::default()),
+    }
+}
+
+#[test]
+fn run_activity_status_tracks_pending_input_without_exposing_contents() {
+    let run = test_run(PathBuf::new());
+    let activity = || serde_json::to_value(run.activity_status()).unwrap();
+    assert_eq!(
+        activity(),
+        serde_json::json!({
+            "id": "run",
+            "session_id": null,
+            "status": "running",
+            "waiting_for_input": false,
+            "task_title": "Original prompt",
+        })
+    );
+    run.edit(false).approvals.push_back(PendingApproval {
+        display: Approval {
+            id: "approval".into(),
+            title: "Private command".into(),
+            details: "Private arguments".into(),
+            options: vec![],
+        },
+        reply: PendingApprovalReply::Binary(mpsc::sync_channel(1).0),
     });
+    assert_eq!(activity()["waiting_for_input"], true);
+    assert_eq!(activity()["operation"], "waiting_for_approval");
+    {
+        let mut state = run.edit(false);
+        state.approvals.clear();
+        state.questions.push_back(PendingQuestion {
+            request_id: Value::Null,
+            display: QuestionRequest {
+                id: "question".into(),
+                questions: vec![],
+            },
+            reply: Box::new(|_| Ok(())),
+        });
+        state.info.run.session_id = Some("session".into());
+    }
+    assert_eq!(
+        activity(),
+        serde_json::json!({
+            "id": "run",
+            "session_id": "session",
+            "status": "running",
+            "waiting_for_input": true,
+            "task_title": "Original prompt",
+            "operation": "waiting_for_answer",
+        })
+    );
+    run.stop();
+    assert_eq!(activity()["waiting_for_input"], false);
+    assert_eq!(activity()["operation"], "stopping");
+    run.edit(false).finish(Ok(()), true);
+    assert_eq!(activity()["status"], "stopped");
+    assert!(activity().get("operation").is_none());
+}
+
+#[test]
+fn run_activity_status_projects_the_dispatched_task_and_operation_only() {
+    use crate::engine::work::Step;
+
+    let run = test_run(PathBuf::new());
+    let activity = || serde_json::to_value(run.activity_status()).unwrap();
+    let mut queued = follow_up("queued", SendMode::Queue);
+    queued.prompt = "\n  Recheck\t the tests  \nMore details stay in the conversation".into();
+    queued.delivery = Delivery::Pending;
+    run.edit(false).info.follow_ups.push(queued);
+    assert_eq!(activity()["task_title"], "Original prompt");
+
+    {
+        let mut state = run.edit(false);
+        state.mark_sent(0);
+        state.work().record(Step {
+            id: "test".into(),
+            kind: StepKind::Command,
+            status: StepStatus::Running,
+            after: None,
+            text_offset: None,
+            text: "Private command and arguments".into(),
+            exit_code: None,
+            operation: Some(RunOperation::RunningTests),
+        });
+    }
+    let view = activity();
+    assert_eq!(view["task_title"], "Recheck the tests");
+    assert_eq!(view["operation"], "running_tests");
+    assert_eq!(view.as_object().unwrap().len(), 6);
+    assert!(!view.to_string().contains("Private command"));
+    assert!(!view.to_string().contains("Original reply"));
+    assert!(!view.to_string().contains("More details"));
+    assert!(
+        !serde_json::to_value(&run.snapshot().follow_ups[0].work.steps[0])
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .contains_key("operation")
+    );
+}
+
+#[test]
+fn update_restart_waits_for_hosted_work_and_then_closes_admission() {
+    let directory = tempfile::tempdir().unwrap();
+    let service = Service::default();
+    let run = Arc::new(test_run(directory.path().to_owned()));
     service
         .0
         .runs
@@ -450,6 +553,7 @@ fn tool_finishing_after_steering_updates_its_original_reply() {
         text_offset: Some(3),
         text: "Read".into(),
         exit_code: None,
+        operation: None,
     });
     info.follow_ups.push(follow_up("steer", SendMode::Steer));
     let mut state = State {

@@ -97,6 +97,29 @@ pub fn cli_paths() -> Result<CliPaths, String> {
     }
 }
 
+pub fn fill_detected_cli_paths(paths: &mut CliPaths) {
+    fill_missing_cli_paths(paths, engine::detected_cli_path);
+}
+
+fn fill_missing_cli_paths(
+    paths: &mut CliPaths,
+    mut detect: impl FnMut(Provider) -> Option<PathBuf>,
+) {
+    for provider in Provider::ALL {
+        if paths
+            .get(&provider)
+            .is_some_and(|value| !value.trim().is_empty())
+        {
+            continue;
+        }
+        if let Some(path) = detect(provider)
+            && let Some(value) = path.to_str()
+        {
+            paths.insert(provider, value.to_owned());
+        }
+    }
+}
+
 pub fn save_cli_paths(paths: &mut CliPaths) -> Result<(), CliPathError> {
     let mut normalized = CliPaths::default();
     for provider in Provider::ALL {
@@ -196,4 +219,57 @@ fn parse_proxy(address: &str) -> Result<Option<Url>, String> {
         .ok_or_else(|| {
             "请输入有效的 HTTP 或 HTTPS 代理地址，例如 http://proxy.example.com:8080".into()
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detected_cli_paths_fill_missing_empty_and_whitespace_fields() {
+        let mut paths = CliPaths::from([
+            (Provider::Claude, String::new()),
+            (Provider::Antigravity, " \t ".into()),
+        ]);
+        fill_missing_cli_paths(&mut paths, |provider| {
+            Some(PathBuf::from("detected").join(provider.label()))
+        });
+        for provider in Provider::ALL {
+            assert_eq!(
+                paths[&provider],
+                PathBuf::from("detected")
+                    .join(provider.label())
+                    .to_str()
+                    .unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn detected_cli_paths_preserve_manual_values_without_scanning_them() {
+        let mut paths = CliPaths::from([
+            (Provider::Codex, " /custom/codex ".into()),
+            (Provider::Claude, "missing-cli".into()),
+        ]);
+        let original = paths.clone();
+        fill_missing_cli_paths(&mut paths, |provider| {
+            assert_eq!(provider, Provider::Antigravity);
+            Some(PathBuf::from("detected-agy"))
+        });
+        for (provider, value) in original {
+            assert_eq!(paths[&provider], value);
+        }
+        assert_eq!(paths[&Provider::Antigravity], "detected-agy");
+    }
+
+    #[test]
+    fn detected_cli_paths_leave_fields_unchanged_when_nothing_is_found() {
+        let mut paths = CliPaths::from([
+            (Provider::Claude, String::new()),
+            (Provider::Antigravity, " \t ".into()),
+        ]);
+        let original = paths.clone();
+        fill_missing_cli_paths(&mut paths, |_| None);
+        assert_eq!(paths, original);
+    }
 }

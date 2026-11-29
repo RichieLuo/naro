@@ -52,6 +52,7 @@ final class NaroClient {
     @ObservationIgnored private var authenticationRevision = 0
     @ObservationIgnored private let session: URLSession
     private(set) var modelCatalogs: ModelCatalogCache
+    @ObservationIgnored private(set) var conversationImages: ConversationImages
 
     init(address: URL) {
         self.address = address
@@ -61,6 +62,7 @@ final class NaroClient {
         let scope = saved.map { ConversationHistoryCache.scope(address: address, pairing: $0.header) }
         historyCacheScope = scope
         modelCatalogs = ModelCatalogCache.forScope(scope)
+        conversationImages = ConversationImages(scope: scope)
         let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
         config.httpCookieStorage = nil
@@ -79,8 +81,14 @@ final class NaroClient {
     }
 
     func request(_ path: String, body: [String: JSON]? = nil, query: [String: String] = [:], quiet: Bool = false) async throws -> JSON {
+        let revision = authenticationRevision
         let (data, _) = try await response(path, body: body, query: query, quiet: quiet)
-        return data.isEmpty ? .null : try JSONDecoder().decode(JSON.self, from: data)
+        let result: JSON = data.isEmpty ? .null : try JSONDecoder().decode(JSON.self, from: data)
+        if revision == authenticationRevision, path == "/activity",
+           let allowed = result["remote_file_access"].optionalBool {
+            conversationImages.setFileAccess(allowed)
+        }
+        return result
     }
 
     func loadModelCatalog(_ provider: String, refresh: Bool = false) async throws -> JSON {
@@ -230,6 +238,9 @@ final class NaroClient {
             let available = result["online"].optionalBool ?? true
             if !quiet, online != available { online = available }
             if http.statusCode == 401 && endpoint != "/pair" { clearCredential() }
+            if result["code"].optionalString == "remote_file_access_disabled" {
+                conversationImages.setFileAccess(false)
+            }
         }
         guard succeeded else {
             let fallback = "电脑端返回错误（" + String(http.statusCode) + "）"
@@ -261,6 +272,8 @@ final class NaroClient {
                     removeCachedHistory()
                     modelCatalogs.remove()
                     modelCatalogs = ModelCatalogCache.forScope(scope)
+                    conversationImages.remove()
+                    conversationImages = ConversationImages(scope: scope)
                 }
                 historyCacheScope = scope
                 credential = newCredential
@@ -285,6 +298,8 @@ final class NaroClient {
         removeCachedHistory()
         modelCatalogs.remove()
         modelCatalogs = ModelCatalogCache.forScope(nil)
+        conversationImages.remove()
+        conversationImages = ConversationImages(scope: nil)
         conversationOutbox.removeAll()
         unsentFollowUps.removeAll()
         credential = nil

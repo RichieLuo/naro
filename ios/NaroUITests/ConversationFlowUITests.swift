@@ -327,6 +327,99 @@ final class ConversationFlowUITests: XCTestCase {
         XCTAssertTrue(newPrompt.waitForExistence(timeout: 12))
     }
 
+    func testReusesConversationImageAfterClosingSwitchingAndRelaunching() async throws {
+        let device: Device
+        do {
+            device = try await control("history/fixture")
+        } catch {
+            throw XCTSkip("Start the local Rust and Go fixture with ios/tests/run-smoke.mjs")
+        }
+        let _: Empty = try await control("previews/allow", method: "POST")
+        let initialCount: Int = try await control("previews/count")
+        let app = XCUIApplication()
+        app.launchArguments = ["-naro.ios.language", "zh-CN", "-naro.ios.selected-device", "unpaired"]
+        app.launch()
+
+        let address = app.textFields["pairing.address"]
+        XCTAssertTrue(address.waitForExistence(timeout: 8))
+        address.tap()
+        address.typeText(device.address)
+        let code = app.textFields["pairing.code"]
+        code.tap()
+        code.typeText(device.code)
+        app.buttons["pairing.connect"].tap()
+        XCTAssertTrue(app.buttons["home.sessions"].waitForExistence(timeout: 10))
+
+        let id = "d637f227-050d-484d-bfa7-d43678be869a"
+        let thumbnail = app.buttons["preview file.png"].firstMatch
+        let image = app.images["conversation.previewImage"]
+        let position = app.staticTexts["conversation.imagePosition"]
+        func openImage() {
+            XCTAssertTrue(thumbnail.waitForExistence(timeout: 8))
+            thumbnail.tap()
+            XCTAssertTrue(image.waitForExistence(timeout: 5))
+        }
+        func showImage() {
+            openImage()
+            app.buttons["关闭"].tap()
+        }
+        selectSession(id, provider: "codex", in: app)
+        openImage()
+        XCTAssertEqual(position.label, "2 / 2")
+        let center = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        let left = app.coordinate(withNormalizedOffset: CGVector(dx: 0.16, dy: 0.5))
+        let right = app.coordinate(withNormalizedOffset: CGVector(dx: 0.84, dy: 0.5))
+        left.press(forDuration: 0.05, thenDragTo: right, withVelocity: .fast, thenHoldForDuration: 0)
+        await fulfillment(of: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "1 / 2"), object: position)], timeout: 5)
+        XCTAssertTrue(image.waitForExistence(timeout: 5))
+        XCTAssertEqual(image.label, "图片 3")
+        right.press(forDuration: 0.05, thenDragTo: left, withVelocity: .fast, thenHoldForDuration: 0)
+        await fulfillment(of: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "2 / 2"), object: position)], timeout: 5)
+        XCTAssertEqual(image.label, "preview file.png")
+
+        image.pinch(withScale: 1.8, velocity: 1.3)
+        let zoom = (image.value as? String)?.trimmingCharacters(in: CharacterSet(charactersIn: "%"))
+        XCTAssertGreaterThan(Int(zoom ?? "") ?? 0, 100)
+        center.doubleTap()
+        await fulfillment(of: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "100%"), object: image)], timeout: 5)
+        center.doubleTap()
+        await fulfillment(of: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "250%"), object: image)], timeout: 5)
+
+        let lower = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.84))
+        center.press(forDuration: 0.05, thenDragTo: lower, withVelocity: .fast, thenHoldForDuration: 0)
+        XCTAssertTrue(position.exists, "Dragging a zoomed image must keep the viewer open")
+        center.doubleTap()
+        await fulfillment(of: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "100%"), object: image)], timeout: 5)
+        center.press(forDuration: 0.05, thenDragTo: lower, withVelocity: .fast, thenHoldForDuration: 0)
+        await fulfillment(of: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: position)], timeout: 5)
+        let warmCount: Int = try await control("previews/count")
+        XCTAssertEqual(warmCount, initialCount + 1, "The thumbnail and full preview share the download")
+
+        let _: Empty = try await control("previews/block", method: "POST")
+        showImage()
+        selectSession(id, provider: "antigravity", in: app)
+        XCTAssertTrue(app.staticTexts["Existing Antigravity response"].firstMatch.waitForExistence(timeout: 8))
+        selectSession(id, provider: "codex", in: app)
+        showImage()
+
+        app.terminate()
+        app.launchArguments = ["-naro.ios.language", "zh-CN"]
+        app.launch()
+        XCTAssertTrue(app.buttons["home.sessions"].waitForExistence(timeout: 10))
+        selectSession(id, provider: "codex", in: app)
+        openImage()
+        let finalCount: Int = try await control("previews/count")
+        XCTAssertEqual(finalCount, warmCount, "Reopening the image uses local storage")
+        let _: Empty = try await control("previews/revoke-file-access", method: "POST")
+        await fulfillment(of: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: image)], timeout: 8)
+        XCTAssertEqual(position.label, "2 / 2")
+        left.press(forDuration: 0.05, thenDragTo: right, withVelocity: .fast, thenHoldForDuration: 0)
+        XCTAssertTrue(image.waitForExistence(timeout: 5))
+        XCTAssertEqual(image.label, "图片 3")
+        app.buttons["关闭"].tap()
+        let _: Empty = try await control("previews/allow", method: "POST")
+    }
+
     func testPreviewModelAndWithdrawWithoutLosingDraft() async throws {
         let devices: [Device]
         do {

@@ -467,8 +467,11 @@ try {
       const imageHead = await phone.get(preview.url,{method:"HEAD"});
       assert.equal(imageHead.status,403);
       assert.equal(imageHead.headers.get("cache-control"),"no-store");
+      assert.equal((await json(phone.get("/api/activity"))).remote_file_access,false);
+      assert.equal((await json(desktop.get("/api/activity"))).remote_file_access,true);
       await fileAccessDenied(phone.get(readmeLink));
       await writeFile(remoteFileAccess,"true");
+      assert.equal((await json(phone.get("/api/activity"))).remote_file_access,true);
       assert.ok((await json(phone.get(fileList))).entries.some(entry => entry.name === "README.md"));
       assert.ok((await json(phone.get(fileSearch))).items.some(entry => entry.name === "README.md"));
       await gitAccessDenied(phone.get(gitStatus));
@@ -515,6 +518,7 @@ try {
       await writeFile(readmePath,readme+"\nUpdated file\n");
       assert.equal((await json(phone.get(readmeLink))).text,readme+"\nUpdated file\n");
       await writeFile(remoteFileAccess,"false");
+      assert.equal((await json(phone.get("/api/activity"))).remote_file_access,false);
       await fileAccessDenied(phone.get(readmeLink));
       await fileAccessDenied(phone.get(preview.url));
       await fileAccessDenied(phone.get(fileList));

@@ -42,6 +42,47 @@ pub enum StepStatus {
     Interrupted,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RunOperation {
+    Starting,
+    Thinking,
+    ReadingFiles,
+    EditingFiles,
+    Searching,
+    RunningTests,
+    RunningCommand,
+    UsingTool,
+    Replying,
+    WaitingForApproval,
+    WaitingForAnswer,
+    Stopping,
+}
+
+impl RunOperation {
+    pub(crate) fn for_command(command: &str) -> Self {
+        fn executable(word: &str) -> &str {
+            word.trim_matches(['\'', '"'])
+                .rsplit('/')
+                .next()
+                .unwrap_or_default()
+        }
+
+        let mut words = command.split_ascii_whitespace();
+        let mut program = executable(words.next().unwrap_or_default());
+        let mut action = words.next().unwrap_or_default();
+        if matches!(program, "bash" | "zsh" | "sh") && matches!(action, "-c" | "-lc") {
+            program = executable(words.next().unwrap_or_default());
+            action = words.next().unwrap_or_default();
+        }
+        match (program, action.trim_matches(['\'', '"'])) {
+            ("cargo" | "go" | "swift" | "npm" | "pnpm" | "yarn" | "bun", "test")
+            | ("pytest" | "vitest", _) => Self::RunningTests,
+            _ => Self::RunningCommand,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentStatus {
@@ -92,6 +133,8 @@ pub struct Step {
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i64>,
+    #[serde(skip)]
+    pub(crate) operation: Option<RunOperation>,
 }
 
 impl Step {
@@ -104,7 +147,20 @@ impl Step {
             text_offset: None,
             text: cut(text, MAX_STEP_TEXT).to_owned(),
             exit_code: None,
+            operation: None,
         }
+    }
+
+    pub(crate) fn running_operation(&self) -> Option<RunOperation> {
+        if self.status != StepStatus::Running {
+            return None;
+        }
+        self.operation.or(match self.kind {
+            StepKind::Note => None,
+            StepKind::Reasoning | StepKind::Thinking => Some(RunOperation::Thinking),
+            StepKind::Command => Some(RunOperation::RunningCommand),
+            StepKind::Tool => Some(RunOperation::UsingTool),
+        })
     }
 }
 
@@ -246,6 +302,7 @@ impl Work {
             if step.text.is_empty() {
                 step.text = std::mem::take(&mut previous.text);
             }
+            step.operation = step.operation.or(previous.operation);
             *previous = step;
         } else {
             if self.steps.len() == MAX_STEPS {
@@ -325,6 +382,7 @@ mod tests {
             text_offset: None,
             text: "Checking".into(),
             exit_code: None,
+            operation: None,
         };
         work.record(note.clone());
         note.after = Some("steer".into());
@@ -339,6 +397,7 @@ mod tests {
                 text_offset: None,
                 text: "Command".into(),
                 exit_code: Some(0),
+                operation: None,
             });
         }
         assert_eq!(work.steps.len(), MAX_STEPS);

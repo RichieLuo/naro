@@ -135,6 +135,7 @@ async function start() {
   const historyDevice = devices[0];
   const devicePath = new URL(historyDevice.address).pathname;
   const codexHistoryPath = devicePath + "api/sessions/codex/d637f227-050d-484d-bfa7-d43678be869a";
+  const previewPath = devicePath + "api/previews/";
   let historyGate;
   let heldRevisions = [];
   let sendGate;
@@ -142,11 +143,22 @@ async function start() {
   let modelsGate;
   let heldModels = 0;
   let modelRequests = 0;
+  let previewRequests = 0;
+  let blockPreviews = false;
 
   control = http.createServer(async (request, response) => {
     try {
       const url = new URL(request.url, base);
       if (url.origin === base && url.pathname.startsWith(devicePath)) {
+        if (request.method === "GET" && url.pathname.startsWith(previewPath) &&
+            !url.pathname.startsWith(previewPath + "inline-")) {
+          previewRequests++;
+          if (blockPreviews) {
+            response.writeHead(404, {"Content-Type": "application/json"})
+              .end(JSON.stringify({error: "The test host no longer serves this image"}));
+            return;
+          }
+        }
         if (request.method === "GET" && url.pathname.startsWith(devicePath + "api/models/")) {
           modelRequests++;
           if (modelsGate) {
@@ -196,6 +208,15 @@ async function start() {
         data = {address: "http://127.0.0.1:" + controlPort + devicePath, code: historyDevice.code()};
       } else if (request.method === "GET" && request.url === "/models/count") {
         data = modelRequests;
+      } else if (request.method === "GET" && request.url === "/previews/count") {
+        data = previewRequests;
+      } else if (request.method === "POST" && ["/previews/block", "/previews/allow"].includes(request.url)) {
+        blockPreviews = request.url.endsWith("/block");
+        if (!blockPreviews) await writeFile(historyDevice.remoteFileAccess, "true");
+        data = {};
+      } else if (request.method === "POST" && request.url === "/previews/revoke-file-access") {
+        await writeFile(historyDevice.remoteFileAccess, "false");
+        data = {};
       } else if (request.method === "POST" && request.url === "/models/hold") {
         heldModels = 0;
         modelsGate ??= new Promise(resolve => { releaseModels = resolve; });
@@ -251,7 +272,8 @@ async function start() {
       } else if (request.method === "POST" && request.url === "/delta") {
         await writeFile(path.join(devices[0].deviceRoot, "codex-stream-next"), "");
         data = {};
-      } else if (request.method === "POST" && ["/ios-short-reply-first", "/ios-short-reply-second"].includes(url.pathname)) {
+      } else if (request.method === "POST" &&
+                 ["/ios-short-reply-first", "/ios-short-reply-second", "/ios-short-reply-finish"].includes(url.pathname)) {
         await writeFile(path.join(devices[0].deviceRoot, url.pathname.slice(1)), "");
         data = {};
       } else {

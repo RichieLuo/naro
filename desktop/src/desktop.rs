@@ -144,7 +144,7 @@ enum Update {
     NativeAction(NativeRequest, Result<serde_json::Value, String>),
     NativeSearch(u64, Result<serde_json::Value, String>),
     Connected(Result<RemoteClient, String>),
-    Activity(Result<Activity, String>),
+    Activity(Result<remote::RemoteActivity, String>),
     Snapshot(u64, String, Result<Option<Snapshot>, String>),
     OutgoingSnapshot(u64, String, Result<Option<Snapshot>, String>),
     Permission(u64, Result<Option<String>, String>),
@@ -1299,7 +1299,10 @@ impl Desktop {
             Err(error) => page.proxy_result = Some(Err(error)),
         }
         match settings::cli_paths() {
-            Ok(paths) => page.cli_paths = paths,
+            Ok(mut paths) => {
+                settings::fill_detected_cli_paths(&mut paths);
+                page.cli_paths = paths;
+            }
             Err(message) => {
                 page.cli_path_result = Some(Err(CliPathError {
                     provider: None,
@@ -2323,6 +2326,8 @@ impl Desktop {
                     self.activity_pending = false;
                     match result {
                         Ok(activity) => {
+                            self.thumbnails
+                                .set_remote_file_access(activity.remote_file_access);
                             if self.remote_error.take().is_some() {
                                 self.refresh_inventory(ctx, false);
                                 self.load_models(ctx, self.view.provider, false);
@@ -2331,7 +2336,7 @@ impl Desktop {
                                     self.read_history(ctx, false);
                                 }
                             }
-                            self.apply_activity(ctx, activity);
+                            self.apply_activity(ctx, activity.activity);
                         }
                         Err(error) => self.remote_error = Some(error),
                     }

@@ -4,10 +4,25 @@
 <dict>
     <key>CFBundleDisplayName</key>
     <string>Naro</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>CFBundleURLName</key>
+            <string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>naro</string>
+            </array>
+        </dict>
+    </array>
     <key>NSCameraUsageDescription</key>
     <string>扫描电脑端 Naro 的设备配对二维码。</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>连接本机网络上的 Naro 设备。</string>
+    <key>NSSupportsLiveActivities</key>
+    <true/>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsLocalNetworking</key>

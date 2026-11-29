@@ -15,6 +15,8 @@ executable="$target_dir/release/narolink"
 architecture=$(lipo -archs "$executable")
 architecture=$(printf '%s' "$architecture" | tr ' ' '-')
 archive="$PWD/dist/Naro-$version-macOS-$architecture.zip"
+installer="$PWD/dist/Naro-$version-macOS-$architecture.dmg"
+bundle_version=${version%%-*}
 
 mkdir -p dist
 staging=$(mktemp -d "$PWD/dist/.naro-package.XXXXXX")
@@ -44,9 +46,9 @@ cat > "$app/Contents/Info.plist" <<EOF
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>$version</string>
+    <string>$bundle_version</string>
     <key>CFBundleVersion</key>
-    <string>$version</string>
+    <string>$bundle_version</string>
     <key>LSEnvironment</key>
     <dict>
         <key>PATH</key>
@@ -83,5 +85,21 @@ if [ -n "$notary_profile" ]; then
     ditto -x -k "$staging/Naro.zip" "$staging/notarized"
     xcrun stapler validate "$staging/notarized/Naro.app"
 fi
+# Keep the ZIP for Naro's signed in-app updater; the DMG is the installer.
+mkdir -p "$staging/installer"
+ditto "$app" "$staging/installer/Naro.app"
+ln -s /Applications "$staging/installer/Applications"
+hdiutil create -volname "Naro $version" -srcfolder "$staging/installer" \
+    -fs HFS+ -format UDZO "$staging/Naro.dmg"
+if [ -n "$signing_identity" ] && [ "$signing_identity" != - ]; then
+    codesign --force --timestamp --sign "$signing_identity" "$staging/Naro.dmg"
+fi
+if [ -n "$notary_profile" ]; then
+    xcrun notarytool submit "$staging/Naro.dmg" --keychain-profile "$notary_profile" --wait
+    xcrun stapler staple "$staging/Naro.dmg"
+    xcrun stapler validate "$staging/Naro.dmg"
+fi
+hdiutil verify "$staging/Naro.dmg"
 mv -f "$staging/Naro.zip" "$archive"
-printf '%s\n' "$archive"
+mv -f "$staging/Naro.dmg" "$installer"
+printf '%s\n' "$archive" "$installer"

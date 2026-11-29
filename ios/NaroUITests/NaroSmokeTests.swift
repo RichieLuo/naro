@@ -9,6 +9,11 @@ final class NaroSmokeTests: XCTestCase {
         let cwd: String
     }
 
+    private struct PairingProxy: Decodable {
+        let address: String
+        let code: String
+    }
+
     private struct Run: Decodable { let id: String }
 
     override func setUp() { continueAfterFailure = false }
@@ -91,17 +96,7 @@ final class NaroSmokeTests: XCTestCase {
 
         let toolbarButton = app.buttons["home.sessions"]
         XCTAssertTrue(toolbarButton.waitForExistence(timeout: 8))
-        app.buttons["conversation.destination"].tap()
-        let provider = app.buttons["destination.engine.antigravity"]
-        XCTAssertTrue(provider.waitForExistence(timeout: 8))
-        provider.tap()
-        app.buttons["destination.location"].tap()
-        app.buttons["destination.custom"].tap()
-        let path = app.descendants(matching: .any)["destination.path"].firstMatch
-        XCTAssertTrue(path.waitForExistence(timeout: 8))
-        path.tap()
-        path.typeText(device.cwd)
-        app.buttons["destination.done"].tap()
+        chooseAntigravityWorkspace(device.cwd, in: app)
 
         let prompt = "Keep the first reply short"
         let composer = app.descendants(matching: .any)["conversation.composer"].firstMatch
@@ -137,6 +132,84 @@ final class NaroSmokeTests: XCTestCase {
         XCTAssertTrue(stop.isHittable)
         stop.tap()
         XCTAssertTrue(stop.waitForNonExistence(timeout: 8))
+    }
+
+    func testLiveActivityAppearsBeforeTheRunIsAcknowledged() async throws {
+        let devices: [Fixture]
+        let proxy: PairingProxy
+        do {
+            devices = try await control("fixture")
+            proxy = try await control("history/fixture")
+        } catch {
+            throw XCTSkip("Start the local Rust and Go fixture with ios/tests/run-smoke.mjs")
+        }
+        let fixture = try XCTUnwrap(devices.first)
+        let device = Fixture(name: fixture.name, address: proxy.address, code: proxy.code, cwd: fixture.cwd)
+        let app = XCUIApplication()
+        app.launchArguments = ["-naro.ios.language", "zh-CN", "-naro.ios.selected-device", "unpaired"]
+        app.launch()
+        pair(device, in: app)
+        XCTAssertTrue(app.buttons["home.sessions"].waitForExistence(timeout: 8))
+        chooseAntigravityWorkspace(device.cwd, in: app)
+
+        let _: Empty = try await control("send/hold", method: "POST")
+        addTeardownBlock {
+            let _: Empty = try await self.control("send/accept", method: "POST")
+        }
+        let prompt = "Keep the first reply short"
+        let composer = app.descendants(matching: .any)["conversation.composer"].firstMatch
+        composer.tap()
+        composer.typeText(prompt)
+        let send = app.buttons["conversation.send"]
+        await fulfillment(
+            of: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: send)],
+            timeout: 8
+        )
+        send.tap()
+        var heldSends = 0
+        for _ in 0..<30 {
+            heldSends = try await control("send/held")
+            if heldSends != 0 { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        XCTAssertEqual(heldSends, 1)
+
+        XCUIDevice.shared.press(.home)
+        let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
+        let top = springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.17, dy: 0.003))
+        let center = springboard.coordinate(withNormalizedOffset: CGVector(dx: 0.17, dy: 0.65))
+        top.press(forDuration: 0.1, thenDragTo: center)
+        for label in ["始终允许", "Always Allow", "允许", "Allow"] {
+            let allow = springboard.buttons[label].firstMatch
+            if allow.exists {
+                allow.tap()
+                break
+            }
+        }
+        let starting = activityStatus("正在提交", in: springboard)
+        XCTAssertTrue(starting.waitForExistence(timeout: 5), "The activity must appear while the send is still held")
+        XCTAssertTrue(activityStatus(prompt, in: springboard).exists, "The pending activity must identify the task")
+        capture("live-activity-before-run-acknowledgement", springboard)
+
+        let _: Empty = try await control("send/accept", method: "POST")
+        let running = activityStatus(["正在启动", "正在思考", "运行中"], in: springboard)
+        XCTAssertTrue(running.waitForExistence(timeout: 8), "The same activity must begin running in the background")
+        XCTAssertFalse(starting.exists)
+
+        let _: Empty = try await control("ios-short-reply-first", method: "POST")
+        let writing = activityStatus("正在生成回复", in: springboard)
+        XCTAssertTrue(writing.waitForExistence(timeout: 8), "The activity must show that a reply is being written")
+        XCTAssertTrue(activityStatus(prompt, in: springboard).exists, "The activity must keep the current task title")
+        capture("live-activity-task-and-operation", springboard)
+
+        let _: Empty = try await control("ios-short-reply-finish", method: "POST")
+        let completed = activityStatus("已完成", in: springboard)
+        XCTAssertTrue(completed.waitForExistence(timeout: 8), "The activity must complete before Naro returns to the foreground")
+        XCTAssertNotEqual(app.state, .runningForeground)
+        capture("live-activity-completed-in-background", springboard)
+        completed.tap()
+        XCTAssertTrue(app.scrollViews["conversation.transcript"].staticTexts[prompt].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["Here is the first line."].waitForExistence(timeout: 8))
     }
 
     func testPairSwitchResumeAndInspectWorkspace() async throws {
@@ -319,6 +392,30 @@ final class NaroSmokeTests: XCTestCase {
         code.tap()
         code.typeText(device.code)
         app.buttons["pairing.connect"].tap()
+    }
+
+    private func chooseAntigravityWorkspace(_ cwd: String, in app: XCUIApplication) {
+        app.buttons["conversation.destination"].tap()
+        let provider = app.buttons["destination.engine.antigravity"]
+        XCTAssertTrue(provider.waitForExistence(timeout: 8))
+        provider.tap()
+        app.buttons["destination.location"].tap()
+        app.buttons["destination.custom"].tap()
+        let path = app.descendants(matching: .any)["destination.path"].firstMatch
+        XCTAssertTrue(path.waitForExistence(timeout: 8))
+        path.tap()
+        path.typeText(cwd)
+        app.buttons["destination.done"].tap()
+    }
+
+    private func activityStatus(_ status: String, in springboard: XCUIApplication) -> XCUIElement {
+        activityStatus([status], in: springboard)
+    }
+
+    private func activityStatus(_ statuses: [String], in springboard: XCUIApplication) -> XCUIElement {
+        let predicates = statuses.map { NSPredicate(format: "label CONTAINS %@", $0) }
+        return springboard.descendants(matching: .any)
+            .matching(NSCompoundPredicate(orPredicateWithSubpredicates: predicates)).firstMatch
     }
 
     private func openSidebarItem(_ id: String, in app: XCUIApplication) {

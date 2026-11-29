@@ -28,7 +28,7 @@ struct ConversationView: View {
     @State private var activeSheet: ConversationSheet?
     @State private var composerPanel: ComposerPanel?
     @State private var questionDraft = ConversationQuestionDraft()
-    @State private var imagePreview: ConversationImageReference?
+    @State private var imagePreview: ConversationGallery?
     @State private var photoItems: [PhotosPickerItem] = []
     @State private var choosePhotos = false
     @State private var chooseFiles = false
@@ -52,6 +52,7 @@ struct ConversationView: View {
         onChooseDestination: @escaping () -> Void = {},
         onChooseProvider: @escaping (String) -> Void = { _ in },
         onChange: @escaping () async -> Void = {},
+        onLiveActivity: @escaping (ConversationLiveActivityEvent) -> Void = { _ in },
         onSession: @escaping (JSON) -> Void = { _ in },
         onContext: @escaping (ConversationContext) -> Void = { _ in }
     ) {
@@ -70,7 +71,9 @@ struct ConversationView: View {
         self.onSession = onSession
         self.onContext = onContext
         _selectedProvider = State(initialValue: target.provider)
-        _model = State(initialValue: ConversationModel(client: client, target: target, onChange: onChange) {
+        _model = State(initialValue: ConversationModel(
+            client: client, target: target, onChange: onChange, onLiveActivity: onLiveActivity
+        ) {
             guard UIApplication.shared.applicationState == .active else { return }
             UINotificationFeedbackGenerator().notificationOccurred(.success)
         })
@@ -152,8 +155,8 @@ struct ConversationView: View {
             }
         }
         .sheet(item: $activeSheet, content: sheet)
-        .fullScreenCover(item: $imagePreview) { reference in
-            ConversationImagePreview(client: client, reference: reference)
+        .fullScreenCover(item: $imagePreview) { gallery in
+            ConversationImageViewer(client: client, references: gallery.images, initialIndex: gallery.selected)
         }
         .photosPicker(isPresented: $choosePhotos, selection: $photoItems, maxSelectionCount: 4, matching: .images)
         .onChange(of: photoItems) { _, values in
@@ -724,9 +727,11 @@ struct ConversationView: View {
         ScrollView(.horizontal) {
             HStack(spacing: 8) {
                 ForEach(model.draft.images) { item in
-                    let reference = ConversationImageReference(name: item.name, data: item.data)
+                    let reference = ConversationImageReference(item)
                     ZStack(alignment: .topTrailing) {
-                        Button { imagePreview = reference } label: {
+                        Button {
+                            showImage(reference, in: model.draft.images.map(ConversationImageReference.init))
+                        } label: {
                             if let image = UIImage(data: item.data) {
                                 Image(uiImage: image)
                                     .resizable()
@@ -759,26 +764,20 @@ struct ConversationView: View {
     }
 
     private func liveTranscript(_ snapshot: JSON) -> some View {
-        let runID = snapshot["id"].string
-        let followUps = snapshot["follow_ups"].array
-        let sent = followUps.filter { $0["delivery"].string == "sent" }
-        let queued = followUps.filter { $0["delivery"].string == "pending" && $0["mode"].string == "queue" }
-        let unsettled = followUps.filter { $0["delivery"].string == "unsent"
-            || ($0["delivery"].string == "pending" && $0["mode"].string == "steer") }
-        let replies = snapshot["replies"].array
+        let turns = ConversationRunTurns(snapshot)
         let running = snapshot["status"].string == "running"
         let startupFailed = snapshot["status"].string == "failed" && snapshot["session_id"].isNull
         return VStack(alignment: .leading, spacing: 17) {
-            liveTurn(snapshot, after: nil, runID: runID, replies: replies, running: running && sent.isEmpty,
+            liveTurn(snapshot, runID: turns.runID, reply: turns.reply(), running: running && turns.sent.isEmpty,
                      delivery: startupFailed ? ConversationDeliveryNotice(
                         label: "发送未确认", error: snapshot["error"].optionalString
                      ) : nil)
-            ForEach(sent, id: \.chatID) { entry in
-                liveTurn(entry, after: entry["id"].optionalString, runID: runID, replies: replies,
-                         running: running && entry.chatID == sent.last?.chatID)
+            ForEach(turns.sent, id: \.chatID) { entry in
+                liveTurn(entry, runID: turns.runID, reply: turns.reply(after: entry["id"].optionalString),
+                         running: running && entry.chatID == turns.sent.last?.chatID)
             }
-            ForEach(unsettled, id: \.chatID) { entry in
-                unsettledMessage(entry, runID: runID)
+            ForEach(turns.unsettled, id: \.chatID) { entry in
+                unsettledMessage(entry, runID: turns.runID)
             }
             if snapshot["status"].string == "running" || snapshot["status"].string == "stopped" {
                 HStack(spacing: 8) {
@@ -797,12 +796,12 @@ struct ConversationView: View {
                     .textSelection(.enabled)
             }
             if let approval = model.approval { approvalCard(approval, snapshot: snapshot) }
-            if !queued.isEmpty {
+            if !turns.queued.isEmpty {
                 VStack(alignment: .leading, spacing: 7) {
                     Label(language("发送队列"), systemImage: "list.bullet")
                         .font(.subheadline.weight(.semibold))
-                    ForEach(queued, id: \.chatID) { entry in
-                        queueRow(entry, runID: runID)
+                    ForEach(turns.queued, id: \.chatID) { entry in
+                        queueRow(entry, runID: turns.runID)
                     }
                 }
                 .padding(14)
@@ -819,12 +818,12 @@ struct ConversationView: View {
     private func unsettledMessage(_ entry: JSON, runID: String) -> some View {
         let waiting = entry["delivery"].string == "pending"
         let status = waiting ? "正在引导" : entry["mode"].string == "steer" ? "引导未确认" : "未发送"
-        return liveTurn(entry, after: entry["id"].optionalString, runID: runID, replies: [], running: false,
+        return liveTurn(entry, runID: runID, reply: nil, running: false,
                         delivery: ConversationDeliveryNotice(label: status, error: entry["error"].optionalString, sending: waiting))
     }
 
     private func liveTurn(
-        _ entry: JSON, after: String?, runID: String, replies: [JSON], running: Bool,
+        _ entry: JSON, runID: String, reply: JSON?, running: Bool,
         delivery: ConversationDeliveryNotice? = nil
     ) -> some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -837,7 +836,7 @@ struct ConversationView: View {
                 "local_files": entry["local_files"],
                 "attachments": .list(attachments)
             ], delivery: delivery)
-            if let reply = replies.first(where: { $0["after"].optionalString == after }) {
+            if let reply {
                 message(reply, running: running)
             }
         }
@@ -853,9 +852,7 @@ struct ConversationView: View {
         case .unconfirmed(let error):
             delivery = ConversationDeliveryNotice(label: "发送未确认", error: error)
         }
-        let images = outgoing.draft.images.map {
-            ConversationImageReference(name: $0.name, data: $0.data, localID: $0.id)
-        }
+        let images = outgoing.draft.images.map(ConversationImageReference.init)
         let onEdit: (() -> Void)? = delivery.sending || model.submitting ? nil : {
             model.editOutgoing(outgoing)
             composing = true
@@ -875,7 +872,7 @@ struct ConversationView: View {
         ConversationMessage(
             client: client, entry: entry, searchTerm: searchTerm, isRunning: running,
             localImages: localImages, delivery: delivery, onEdit: onEdit,
-            onImage: { imagePreview = $0 },
+            onImage: { showImage($0) },
             onFile: { path in
                 composing = false
                 activeSheet = .file(path)
@@ -894,7 +891,7 @@ struct ConversationView: View {
             }
             let images = runImages(runID, entry: entry)
             if !images.isEmpty {
-                ConversationImageStrip(client: client, references: images, anchor: .trailing) { imagePreview = $0 }
+                ConversationImageStrip(client: client, references: images, anchor: .trailing) { showImage($0) }
             }
             Text([language(status), entry["error"].optionalString.map { language($0) }].compactMap { $0 }.joined(separator: " · "))
                 .font(.footnote)
@@ -1037,6 +1034,40 @@ struct ConversationView: View {
         reader.scrollTo("conversation-bottom", anchor: anchor)
     }
 
+    private func showImage(_ image: ConversationImageReference, in references: [ConversationImageReference]? = nil) {
+        composing = false
+        var seen: Set<String> = []
+        var images = (references ?? transcriptImages()).filter { $0.canPreview && seen.insert($0.id).inserted }
+        let selected = images.firstIndex { $0.id == image.id } ?? images.count
+        if selected == images.count { images.append(image) }
+        imagePreview = ConversationGallery(images: images, selected: selected)
+    }
+
+    private func transcriptImages() -> [ConversationImageReference] {
+        var images = model.historyForDisplay.flatMap(ConversationImageReference.inMessage)
+        for failed in model.earlierUnsent {
+            images += runImages(failed.runID, entry: failed.entry)
+        }
+        if let snapshot = model.snapshot {
+            let turns = ConversationRunTurns(snapshot)
+            images += runImages(turns.runID, entry: snapshot)
+            if let reply = turns.reply() { images += ConversationImageReference.inMessage(reply) }
+            for entry in turns.sent {
+                images += runImages(turns.runID, entry: entry)
+                if let reply = turns.reply(after: entry["id"].optionalString) {
+                    images += ConversationImageReference.inMessage(reply)
+                }
+            }
+            for entry in turns.unsettled + turns.queued {
+                images += runImages(turns.runID, entry: entry)
+            }
+        }
+        for outgoing in model.outgoingMessages {
+            images += outgoing.draft.images.map(ConversationImageReference.init)
+        }
+        return images
+    }
+
     private func runImages(_ id: String, entry: JSON) -> [ConversationImageReference] {
         entry["images"].array.enumerated().map { index, name in
             ConversationImageReference(
@@ -1077,6 +1108,34 @@ struct ConversationView: View {
         let acceptedName = ext == nil ? "image.jpg" : name ?? "image.\(ext ?? "jpg")"
         model.draft.images.append(ConversationImage(name: acceptedName, data: data))
         model.notice = ""
+    }
+}
+
+private struct ConversationGallery: Identifiable {
+    let id = UUID()
+    let images: [ConversationImageReference]
+    let selected: Int
+}
+
+private struct ConversationRunTurns {
+    let runID: String
+    let sent: [JSON]
+    let unsettled: [JSON]
+    let queued: [JSON]
+    private let replies: [JSON]
+
+    init(_ snapshot: JSON) {
+        runID = snapshot["id"].string
+        let followUps = snapshot["follow_ups"].array
+        sent = followUps.filter { $0["delivery"].string == "sent" }
+        unsettled = followUps.filter { $0["delivery"].string == "unsent"
+            || ($0["delivery"].string == "pending" && $0["mode"].string == "steer") }
+        queued = followUps.filter { $0["delivery"].string == "pending" && $0["mode"].string == "queue" }
+        replies = snapshot["replies"].array
+    }
+
+    func reply(after id: String? = nil) -> JSON? {
+        replies.first { $0["after"].optionalString == id }
     }
 }
 

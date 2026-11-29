@@ -1,0 +1,421 @@
+name: Release Naro
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: naro-release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Validate release tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+      image: ${{ steps.version.outputs.image }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+      - name: Test release version handling
+        run: node --test .github/scripts/release-version.test.mjs
+      - name: Derive version from the tag
+        id: version
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: node .github/scripts/release-version.mjs prepare "$RELEASE_TAG"
+      - name: Reject replacement of an already published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
+          node .github/scripts/release-version.mjs channel "$RELEASE_TAG" "$RUNNER_TEMP/releases.json"
+
+  desktop:
+    name: Package ${{ matrix.name }}
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS arm64
+            os: macos-15
+            artifact: macos-arm64
+          - name: macOS x86_64
+            os: macos-15-intel
+            artifact: macos-x86_64
+          - name: Windows x86_64
+            os: windows-2022
+            artifact: windows-x86_64
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Configure the Windows resource compiler
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+        with:
+          arch: x64
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: desktop -> target
+      - name: Stamp the tagged version
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: node .github/scripts/release-version.mjs prepare "$RELEASE_TAG"
+      - name: Run desktop unit tests
+        run: cargo test --manifest-path desktop/Cargo.toml --locked
+      # A Developer ID certificate is optional. With no certificate the app is ad hoc signed.
+      - name: Import the macOS signing identity
+        if: runner.os == 'macOS'
+        env:
+          CERTIFICATE_BASE64: ${{ secrets.MACOS_CERTIFICATE_BASE64 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -z "$CERTIFICATE_BASE64$CERTIFICATE_PASSWORD$SIGNING_IDENTITY$APPLE_ID$APPLE_APP_PASSWORD$APPLE_TEAM_ID" ]; then
+            echo '::warning::No Apple signing secrets configured; macOS installers will not be notarized.'
+            exit 0
+          fi
+          if [ -z "$CERTIFICATE_BASE64" ] || [ -z "$SIGNING_IDENTITY" ]; then
+            echo '::error::Set MACOS_CERTIFICATE_BASE64 and MACOS_SIGNING_IDENTITY together.'
+            exit 1
+          fi
+          certificate="$RUNNER_TEMP/naro-signing.p12"
+          keychain="$RUNNER_TEMP/naro-signing.keychain-db"
+          keychain_password=$(openssl rand -hex 32)
+          echo "::add-mask::$keychain_password"
+          printf '%s' "$CERTIFICATE_BASE64" | base64 --decode > "$certificate"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$certificate" -P "$CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain"
+          security list-keychains -d user -s "$keychain" "$HOME/Library/Keychains/login.keychain-db"
+          rm -f "$certificate"
+          echo "NAROLINK_MACOS_SIGN_IDENTITY=$SIGNING_IDENTITY" >> "$GITHUB_ENV"
+          if [ -n "$APPLE_ID$APPLE_APP_PASSWORD$APPLE_TEAM_ID" ]; then
+            if [ -z "$APPLE_ID" ] || [ -z "$APPLE_APP_PASSWORD" ] || [ -z "$APPLE_TEAM_ID" ]; then
+              echo '::error::Set APPLE_ID, APPLE_APP_PASSWORD and APPLE_TEAM_ID together for notarization.'
+              exit 1
+            fi
+            xcrun notarytool store-credentials naro-release --keychain "$keychain" \
+              --apple-id "$APPLE_ID" --password "$APPLE_APP_PASSWORD" --team-id "$APPLE_TEAM_ID"
+            echo 'NAROLINK_MACOS_NOTARY_PROFILE=naro-release' >> "$GITHUB_ENV"
+          else
+            echo '::warning::Developer ID signing is enabled, but Apple notarization credentials are not configured.'
+          fi
+      - name: Build macOS DMG installer and update ZIP
+        if: runner.os == 'macOS'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
+        run: sh desktop/scripts/package-macos.sh
+      - name: Verify the macOS installer contents
+        if: runner.os == 'macOS'
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          EXPECTED_ARCH: ${{ matrix.artifact }}
+        run: |
+          arch=${EXPECTED_ARCH#macos-}
+          dmg="desktop/dist/Naro-$RELEASE_VERSION-macOS-$arch.dmg"
+          zip="desktop/dist/Naro-$RELEASE_VERSION-macOS-$arch.zip"
+          test -s "$dmg"
+          test -s "$zip"
+          mount="$RUNNER_TEMP/naro-installer-mount"
+          mkdir -p "$mount"
+          hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$mount"
+          trap 'hdiutil detach "$mount"' EXIT
+          test -L "$mount/Applications"
+          test "$(readlink "$mount/Applications")" = /Applications
+          codesign --verify --strict "$mount/Naro.app"
+          test "$(lipo -archs "$mount/Naro.app/Contents/MacOS/narolink")" = "$arch"
+          test "$(plutil -extract CFBundleShortVersionString raw -o - "$mount/Naro.app/Contents/Info.plist")" = "${RELEASE_VERSION%%-*}"
+      - name: Build Windows installer and update executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./desktop/scripts/package-windows.ps1
+      - name: Smoke test Windows install and uninstall
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = (Resolve-Path "desktop/dist/Naro-$env:RELEASE_VERSION-Windows-x86_64-Setup.exe").Path
+          $destination = Join-Path $env:RUNNER_TEMP 'Naro Installer Smoke'
+          $arguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$destination`"")
+          $install = Start-Process -FilePath $installer -ArgumentList $arguments -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "Installer exited with $($install.ExitCode)." }
+          $installed = Join-Path $destination 'Naro.exe'
+          if (-not (Test-Path -LiteralPath $installed)) { throw 'The installer did not install Naro.exe.' }
+          if ((Get-FileHash $installed).Hash -ne (Get-FileHash 'desktop/dist/Naro.exe').Hash) {
+            throw 'The installed executable differs from the release build.'
+          }
+          $dependencies = & dumpbin.exe /DEPENDENTS $installed
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect the installed executable dependencies.' }
+          if ($dependencies -match '(?i)(vcruntime|msvcp[0-9]|concrt[0-9]|ucrtbase|api-ms-win-crt-)') {
+            throw 'The installer must not require a separately installed Visual C++ runtime.'
+          }
+          $env:NAROLINK_STATE_DIR = Join-Path $env:RUNNER_TEMP 'naro-installer-smoke-state'
+          $env:NAROLINK_PORT = '14318'
+          $env:NAROLINK_PUBLIC_URL = ''
+          $env:NAROLINK_RELAY_URL = ''
+          $env:NAROLINK_RELAY_TOKEN = ''
+          $application = Start-Process -FilePath $installed -ArgumentList '--web-only' -PassThru
+          try {
+            $ready = $false
+            for ($attempt = 0; $attempt -lt 60; $attempt++) {
+              $application.Refresh()
+              if ($application.HasExited) { throw "Installed Naro exited with $($application.ExitCode)." }
+              try {
+                $response = Invoke-WebRequest -Uri 'http://127.0.0.1:14318/api/access' -TimeoutSec 2
+                if ($response.StatusCode -eq 200) { $ready = $true; break }
+              } catch {
+                Start-Sleep -Milliseconds 500
+              }
+            }
+            if (-not $ready) { throw 'Installed Naro did not become ready.' }
+          } finally {
+            $application.Refresh()
+            if (-not $application.HasExited) { Stop-Process -Id $application.Id -Force }
+            $application.WaitForExit()
+          }
+          $uninstall = Start-Process -FilePath (Join-Path $destination 'unins000.exe') -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -Wait -PassThru
+          if ($uninstall.ExitCode -ne 0) { throw "Uninstaller exited with $($uninstall.ExitCode)." }
+          if (Test-Path -LiteralPath $installed) { throw 'The uninstaller left Naro.exe behind.' }
+      - name: Upload installers and updater assets
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: desktop-${{ matrix.artifact }}
+          path: |
+            desktop/dist/*.dmg
+            desktop/dist/*.zip
+            desktop/dist/*.exe
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+      - name: Remove the temporary macOS signing keychain
+        if: always() && runner.os == 'macOS'
+        run: |
+          keychain="$RUNNER_TEMP/naro-signing.keychain-db"
+          if [ -f "$keychain" ]; then security delete-keychain "$keychain"; fi
+          rm -f "$RUNNER_TEMP/naro-signing.p12"
+
+  relay:
+    name: Test and build relay images
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: relay/go.mod
+          cache: false
+      - name: Run relay tests
+        working-directory: relay
+        run: go test -race -count=1 -timeout=5m ./...
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      # Export an OCI archive without registry credentials. Nothing is published until all builds succeed.
+      # The Dockerfile cross-compiles on BUILDPLATFORM, so it does not need QEMU.
+      - name: Build amd64 and arm64 relay images
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          file: relay/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          outputs: type=oci,dest=${{ runner.temp }}/relay-image.tar
+          tags: ${{ needs.prepare.outputs.image }}:${{ needs.prepare.outputs.version }}
+          labels: |
+            org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: type=gha,scope=naro-relay
+          cache-to: type=gha,mode=max,scope=naro-relay
+          provenance: mode=min
+          sbom: true
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: relay-image
+          path: ${{ runner.temp }}/relay-image.tar
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    name: Publish image and GitHub Release
+    needs: [prepare, desktop, relay]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # Serialize only publication, so different tags may build concurrently without racing latest.
+    concurrency:
+      group: naro-release-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      packages: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ github.ref_name }}
+      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+      RELEASE_IMAGE: ${{ needs.prepare.outputs.image }}
+      RELEASE_PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: desktop-*
+          path: desktop/dist
+          merge-multiple: true
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: relay-image
+          path: ${{ runner.temp }}/relay-image
+      - name: Verify all release assets exist
+        run: |
+          for arch in arm64 x86_64; do
+            test -s "desktop/dist/Naro-$RELEASE_VERSION-macOS-$arch.dmg"
+            test -s "desktop/dist/Naro-$RELEASE_VERSION-macOS-$arch.zip"
+          done
+          test -s "desktop/dist/Naro-$RELEASE_VERSION-Windows-x86_64-Setup.exe"
+          test -s desktop/dist/Naro.exe
+          test -s "$RUNNER_TEMP/relay-image/relay-image.tar"
+      - name: Sign the stable desktop update manifest when a key is configured
+        id: update
+        env:
+          UPDATE_PRIVATE_KEY: ${{ secrets.NARO_UPDATE_PRIVATE_KEY }}
+        run: |
+          echo 'signed=false' >> "$GITHUB_OUTPUT"
+          if [ "$RELEASE_PRERELEASE" = true ]; then exit 0; fi
+          if [ -z "$UPDATE_PRIVATE_KEY" ]; then
+            echo '::warning::NARO_UPDATE_PRIVATE_KEY is not set; installers will be published without an in-app update manifest.'
+            exit 0
+          fi
+          key="$RUNNER_TEMP/naro-update-private.pem"
+          trap 'rm -f "$key"' EXIT
+          umask 077
+          printf '%s\n' "$UPDATE_PRIVATE_KEY" > "$key"
+          node desktop/scripts/sign-update.mjs "$RELEASE_VERSION" "$key" \
+            "desktop/dist/Naro-$RELEASE_VERSION-macOS-arm64.zip" \
+            "desktop/dist/Naro-$RELEASE_VERSION-macOS-x86_64.zip" \
+            desktop/dist/Naro.exe
+          echo 'signed=true' >> "$GITHUB_OUTPUT"
+      - name: Generate SHA-256 checksums
+        working-directory: desktop/dist
+        run: sha256sum ./*.dmg ./*.zip ./*.exe > SHA256SUMS
+      - name: Select the release channel
+        id: channel
+        run: |
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$RUNNER_TEMP/releases.json"
+          node .github/scripts/release-version.mjs channel "$RELEASE_TAG" "$RUNNER_TEMP/releases.json"
+      - name: Prepare release notes
+        env:
+          UPDATE_SIGNED: ${{ steps.update.outputs.signed }}
+        run: |
+          notes="$RUNNER_TEMP/release-notes.md"
+          cat > "$notes" <<EOF
+          ## Naro $RELEASE_VERSION
+
+          ### Installers / 安装包
+          - **macOS Apple Silicon:** \`Naro-$RELEASE_VERSION-macOS-arm64.dmg\`
+          - **macOS Intel:** \`Naro-$RELEASE_VERSION-macOS-x86_64.dmg\`
+          - **Windows x64:** \`Naro-$RELEASE_VERSION-Windows-x86_64-Setup.exe\`
+
+          Open the macOS DMG and drag **Naro.app** into **Applications**. On Windows, run the Setup executable; it installs **Naro.exe**, creates a Start menu shortcut, and supports uninstalling from Settings.
+          macOS 打开 DMG 后将 **Naro.app** 拖入「应用程序」；Windows 运行 Setup 安装向导。
+
+          ZIP archives and the standalone \`Naro.exe\` are companion assets for the desktop updater, not the primary installers. Verify installer downloads against \`SHA256SUMS\`.
+
+          ### Relay container / 中继镜像
+          \`docker pull $RELEASE_IMAGE:$RELEASE_VERSION\`
+
+          Supports \`linux/amd64\` and \`linux/arm64\`. See [relay deployment instructions](https://github.com/$GITHUB_REPOSITORY/blob/$RELEASE_TAG/docs/releases.md#部署中继镜像).
+          EOF
+          if [ "$UPDATE_SIGNED" != true ]; then
+            printf '\n> No signed desktop update manifest is included in this release. Install this version manually. / 本次未包含签名更新清单，请手动安装。\n' >> "$notes"
+          fi
+          printf '\n> Apple notarization and Windows Authenticode signing depend on the publisher’s signing configuration. Unsigned installers may trigger operating-system warnings. / 未签名或未公证的安装包可能触发系统安全提示。\n' >> "$notes"
+      - name: Create a draft before uploading assets
+        env:
+          DRAFT_EXISTS: ${{ steps.channel.outputs.draft_exists }}
+        run: |
+          if [ "$DRAFT_EXISTS" != true ]; then
+            flags=()
+            if [ "$RELEASE_PRERELEASE" = true ]; then flags+=(--prerelease); fi
+            gh release create "$RELEASE_TAG" --verify-tag --draft --title "Naro $RELEASE_VERSION" \
+              --notes-file "$RUNNER_TEMP/release-notes.md" "${flags[@]}"
+          fi
+      - name: Upload release assets to the draft
+        run: |
+          assets=(desktop/dist/*.dmg desktop/dist/*.zip desktop/dist/*.exe desktop/dist/SHA256SUMS)
+          if [ -f desktop/dist/naro-update-v1.json ]; then assets+=(desktop/dist/naro-update-v1.json); fi
+          gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
+      - name: Install the multi-platform image publisher
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends skopeo
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Publish the versioned relay image
+        run: |
+          skopeo copy --all --preserve-digests --authfile "$HOME/.docker/config.json" \
+            "oci-archive:$RUNNER_TEMP/relay-image/relay-image.tar" "docker://$RELEASE_IMAGE:$RELEASE_VERSION"
+      - name: Advance the stable relay image tag
+        if: steps.channel.outputs.latest == 'true'
+        run: |
+          skopeo copy --all --preserve-digests --authfile "$HOME/.docker/config.json" \
+            "docker://$RELEASE_IMAGE:$RELEASE_VERSION" "docker://$RELEASE_IMAGE:latest"
+      - name: Publish the completed GitHub Release
+        env:
+          MAKE_LATEST: ${{ steps.channel.outputs.latest }}
+        run: |
+          gh release edit "$RELEASE_TAG" --draft=false --prerelease="$RELEASE_PRERELEASE" \
+            --latest="$MAKE_LATEST" --title "Naro $RELEASE_VERSION" --notes-file "$RUNNER_TEMP/release-notes.md"
+      - name: Summarize the published version
+        run: |
+          {
+            echo "## Naro $RELEASE_VERSION"
+            echo "- Release: https://github.com/$GITHUB_REPOSITORY/releases/tag/$RELEASE_TAG"
+            echo "- Relay image: \`$RELEASE_IMAGE:$RELEASE_VERSION\`"
+            echo "- Stable latest: ${{ steps.channel.outputs.latest }}"
+            echo '- Production servers are not modified by this workflow.'
+          } >> "$GITHUB_STEP_SUMMARY"

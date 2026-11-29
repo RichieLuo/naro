@@ -19,6 +19,8 @@ struct ConnectedHome: View {
     let directory: DeviceDirectory
     let pendingBehavior: String
     let settingsPresented: Bool
+    @Binding var activityLink: NaroActivityLink?
+    let liveActivities: ConversationLiveActivities
     let openSettings: () -> Void
 
     @State private var inventory: SessionInventory
@@ -42,12 +44,15 @@ struct ConnectedHome: View {
 
     init(
         client: NaroClient, directory: DeviceDirectory, pendingBehavior: String,
-        settingsPresented: Bool, openSettings: @escaping () -> Void
+        settingsPresented: Bool, activityLink: Binding<NaroActivityLink?>,
+        liveActivities: ConversationLiveActivities, openSettings: @escaping () -> Void
     ) {
         self.client = client
         self.directory = directory
         self.pendingBehavior = pendingBehavior
         self.settingsPresented = settingsPresented
+        self._activityLink = activityLink
+        self.liveActivities = liveActivities
         self.openSettings = openSettings
         let inventory = SessionInventory(client: client)
         _inventory = State(initialValue: inventory)
@@ -68,6 +73,9 @@ struct ConnectedHome: View {
                 onChooseDestination: { route = .destination },
                 onChooseProvider: changeProvider,
                 onChange: { await inventory.poll() },
+                onLiveActivity: { event in
+                    liveActivities.handle(event, client: client)
+                },
                 onSession: { session in
                     inventory.remember(SessionDestination(
                         provider: target.provider,
@@ -157,6 +165,29 @@ struct ConnectedHome: View {
                       $0["session_id"].string == id && $0["provider"].string == effective.provider
                   }) else { return }
             refreshRevision += 1
+        }
+        .onChange(of: activityLink, initial: true) { _, link in
+            if let link { openActivityConversation(link) }
+        }
+    }
+
+    private func openActivityConversation(_ link: NaroActivityLink) {
+        guard ConversationLiveActivities.deviceID(for: client.address) == link.deviceID else { return }
+        activityLink = nil
+        route = nil
+        setSidebar(open: false)
+        if let taskID = link.taskID, let run = inventory.running.first(where: {
+            $0["id"].string == taskID && $0["provider"].string == link.engine
+        }), let choice = inventory.activeChoice(run) {
+            select(choice)
+        } else if let sessionID = link.sessionID {
+            select(inventory.session(provider: link.engine, id: sessionID) ?? SessionChoice(target: ConversationTarget(
+                id: "\(link.engine):\(sessionID)", provider: link.engine, sessionID: sessionID
+            )))
+        } else if let taskID = link.taskID, context.runID != taskID {
+            select(SessionChoice(target: ConversationTarget(
+                id: "run:\(taskID)", provider: link.engine, initialRunID: taskID
+            )))
         }
     }
 
