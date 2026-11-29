@@ -17,9 +17,9 @@ const emptyView = provider => ({
   permissionMode: undefined, permissionLoad: null, permissionSaving: false, permissionPersistence: true,
   collaborationMode: null, stopping: false,
   replyReveal: null,
-  location: "", cwd: "", sending: false, startupDraft: null,
+  location: "", cwd: "", sending: false, draftId: Symbol(),
   withdrawing: null, editingWithdrawn: false, otherDrafts: [],
-  historyRevision: null, historyEpoch: 0, historyPending: false, followLatest: true,
+  historyRevision: null, historyWarning: "", historyRestore: null, historyEpoch: 0, historyPending: false, historyLoaded: false, followLatest: true,
 });
 
 let paired = false;
@@ -28,10 +28,22 @@ let provider = "codex";
 let view = emptyView(provider);
 let histories = new Map();
 let models = new Map();
+let modelRequests = new Map();
 let modelLoading = new Set();
+const modelChecked = new Set();
+const modelRetryAt = new Map();
+const modelRetryDelay = 30_000;
 const modelErrors = new Map();
 const projectsOpen = new Map();
 const recoveredWithdrawals = new Map();
+const outgoingMessages = new Map();
+const recentHistory = new Map();
+const historyMemoryLimit = 8;
+const historyDiskLimit = 24;
+const historyMemoryEntryBytes = 2 * 1024 * 1024;
+const historyDiskEntryBytes = 24 * 1024 * 1024;
+const historyDiskBytes = 96 * 1024 * 1024;
+let historyDatabase;
 let modelPanelKey = "";
 let permissionPanelKey = "";
 let permissionWrite = Promise.resolve();
@@ -49,6 +61,7 @@ let pendingKey = "";
 const folderKey = "narolink.last-folder" + devicePrefix;
 const projectKey = "narolink.last-project" + devicePrefix;
 const modelPreferenceKey = id => "narolink.model-preference" + devicePrefix + ":" + id;
+const modelCatalogKey = id => "narolink.model-catalog:v1:" + deviceScope + ":" + id;
 const sendModeKey = "narolink.send-mode";
 let sendMode = localStorage.getItem(sendModeKey) === "steer" ? "steer" : "queue";
 const languageKey = "narolink.language";
@@ -142,7 +155,7 @@ function setText(node, text) {
 }
 
 function scrollToLatest() {
-  if (isNewView(view) || !view.followLatest || !quotaPage.hidden) return;
+  if ((isNewView(view) && $("live").hidden) || !view.followLatest || !quotaPage.hidden) return;
   const bottom = Math.max(0, conversation.scrollHeight - conversation.clientHeight);
   if (Math.abs(conversation.scrollTop - bottom) > 0.5) conversation.scrollTop = bottom;
 }
@@ -201,6 +214,131 @@ function rememberDevice(name) {
   if (name === null) devices.delete(deviceScope);
   else devices.set(deviceScope, name);
   localStorage.setItem(devicesKey, JSON.stringify(Object.fromEntries(devices)));
+}
+
+function openHistoryDatabase() {
+  historyDatabase ??= new Promise(resolve => {
+    const request = indexedDB.open("narolink-conversation-history", 1);
+    request.onupgradeneeded = () => {
+      request.result.createObjectStore("transcripts");
+      request.result.createObjectStore("entries");
+    };
+    request.onsuccess = () => {
+      const database = request.result;
+      database.onversionchange = () => database.close();
+      resolve(database);
+    };
+    request.onerror = request.onblocked = () => resolve(null);
+  }).catch(() => null);
+  return historyDatabase;
+}
+
+async function withHistoryStore(action) {
+  try {
+    const database = await openHistoryDatabase();
+    if (!database) return;
+    return await new Promise((resolve, reject) => {
+      const transaction = database.transaction(["transcripts", "entries"], "readwrite");
+      const request = action(transaction.objectStore("transcripts"), transaction.objectStore("entries"));
+      transaction.oncomplete = () => resolve(request?.result);
+      transaction.onabort = () => reject(transaction.error);
+    });
+  } catch {
+    // History remains available from the computer when browser storage is unavailable.
+  }
+}
+
+function historyKey(target) {
+  return [deviceScope, target.provider, target.sessionId];
+}
+
+function rememberRecentHistory(target, transcript) {
+  const key = JSON.stringify(historyKey(target));
+  recentHistory.delete(key);
+  recentHistory.set(key, transcript);
+  if (recentHistory.size > historyMemoryLimit) recentHistory.delete(recentHistory.keys().next().value);
+}
+
+function restoreHistory(target, transcript) {
+  target.messages = transcript.messages;
+  target.historyRevision = transcript.revision ?? null;
+  target.historyModel = transcript.model ?? null;
+  target.historyWarning = target.warning = transcript.warning ?? "";
+  target.historyLoaded = true;
+}
+
+function saveHistory(target, transcript) {
+  const key = historyKey(target);
+  const payload = JSON.stringify(transcript);
+  const bytes = payload.length > historyDiskEntryBytes ? Infinity : new Blob([payload]).size;
+  if (bytes <= historyMemoryEntryBytes) rememberRecentHistory(target, transcript);
+  else recentHistory.delete(JSON.stringify(key));
+  if (bytes > historyDiskEntryBytes) {
+    forgetHistory(target);
+    return;
+  }
+  void withHistoryStore((records, entries) => {
+    const stored = records.get(key);
+    stored.onsuccess = () => {
+      if (stored.result?.payload === payload) return;
+      records.put({payload, bytes}, key);
+      entries.put({key, bytes, touched: Date.now()}, key);
+      const all = entries.getAll();
+      all.onsuccess = () => {
+        const ordered = all.result.sort((a, b) => b.touched - a.touched);
+        let total = 0;
+        for (const [index, entry] of ordered.entries()) {
+          total += entry.bytes;
+          if (index >= historyDiskLimit || total > historyDiskBytes) {
+            records.delete(entry.key);
+            entries.delete(entry.key);
+          }
+        }
+      };
+    };
+  });
+}
+
+function touchHistoryEntry(entries, key) {
+  const request = entries.get(key);
+  request.onsuccess = () => {
+    if (request.result) entries.put({...request.result, touched: Date.now()}, key);
+  };
+}
+
+async function readHistory(target) {
+  const key = historyKey(target);
+  const record = await withHistoryStore((records, entries) => {
+    touchHistoryEntry(entries, key);
+    return records.get(key);
+  });
+  if (record) {
+    try {
+      const transcript = JSON.parse(record.payload);
+      if (Array.isArray(transcript?.messages)) return {transcript, bytes:record.bytes};
+    } catch {}
+  }
+}
+
+function restoreRecentHistory(target) {
+  const cached = recentHistory.get(JSON.stringify(historyKey(target)));
+  if (!cached) return;
+  restoreHistory(target, cached);
+  rememberRecentHistory(target, cached);
+}
+
+function forgetHistory(target = null) {
+  if (target) {
+    const key = historyKey(target);
+    recentHistory.delete(JSON.stringify(key));
+  } else {
+    recentHistory.clear();
+  }
+  void withHistoryStore((records, entries) => {
+    const selector = target ? historyKey(target) : IDBKeyRange.bound([deviceScope], [deviceScope, []]);
+    records.delete(selector);
+    entries.delete(selector);
+  });
 }
 
 function showDevices() {
@@ -326,25 +464,54 @@ function scopedAsset(path) {
   return path?.startsWith("/api/") ? devicePrefix + path : path;
 }
 
-async function api(path, body) {
-  let response;
-  try {
-    response = await fetch(devicePrefix + "/api" + path, body === undefined
-      ? {cache: "no-store"}
-      : {method: "POST", cache: "no-store", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
-  } catch {
-    setConnection(false);
-    throw new Error("无法连接电脑。请确认 Naro 和远程网络仍在运行。");
+const OFFLINE_NOTICES = new Set([
+  "电脑未连接。请打开 Naro。",
+  "无法连接电脑。请确认 Naro 和远程网络仍在运行。",
+  "电脑连接已断开，请确认状态后再重试",
+]);
+const REMOTE_FILE_ACCESS_NOTICE = "远程文件访问已关闭。请在被连接的电脑上打开 Naro，前往「设置 → 隐私 → 允许远程访问文件」。";
+const REMOTE_GIT_ACCESS_NOTICE = "远程 Git 访问已关闭。请在被连接的电脑上打开 Naro，前往「设置 → 隐私 → 允许远程访问 Git」。";
+const REMOTE_ACCESS_NOTICES = new Map([
+  ["remote_file_access_disabled", REMOTE_FILE_ACCESS_NOTICE],
+  ["remote_git_access_disabled", REMOTE_GIT_ACCESS_NOTICE],
+]);
+
+async function api(path, body, {quiet = false, binary = false} = {}) {
+  const retryDelays = path === "/access" || path === "/logout" ? [] : [700, 1200];
+  let attempt = 0;
+  while (true) {
+    let response;
+    try {
+      response = await fetch(devicePrefix + "/api" + path, body === undefined
+        ? {cache: "no-store"}
+        : {method: "POST", cache: "no-store", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)});
+    } catch {
+      if (body === undefined && attempt === 0) {
+        attempt += 1;
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        continue;
+      }
+      if (!quiet) setConnection(false);
+      throw new Error("无法连接电脑。请确认 Naro 和远程网络仍在运行。");
+    }
+    const json = response.status === 204 || (binary && response.ok) ? null : await response.json().catch(() => ({}));
+    if (response.status === 503 && json?.online === false && attempt < retryDelays.length) {
+      const delay = retryDelays[attempt];
+      attempt += 1;
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      continue;
+    }
+    if (!quiet) setConnection(json?.online !== false);
+    if (!response.ok) {
+      if (response.status === 401 && path !== "/pair") setPaired(false);
+      const accessNotice = response.status === 403 ? REMOTE_ACCESS_NOTICES.get(json?.code) : undefined;
+      const error = accessNotice || json?.error;
+      const problem = new Error(error || t("电脑端返回错误（{status}）", {status: response.status}));
+      problem.status = response.status;
+      throw problem;
+    }
+    return binary ? response.blob() : json;
   }
-  const json = response.status === 204 ? null : await response.json().catch(() => ({}));
-  setConnection(json?.online !== false);
-  if (!response.ok) {
-    if (response.status === 401 && path !== "/pair") setPaired(false);
-    const problem = new Error(json.error || t("电脑端返回错误（{status}）", {status: response.status}));
-    problem.status = response.status;
-    throw problem;
-  }
-  return json;
 }
 
 function defaultDeviceName(path) {
@@ -366,6 +533,9 @@ function setConnection(online) {
   label.title = name ? name + " · " + status : "";
   label.setAttribute("aria-label", label.title || label.textContent);
   label.classList.toggle("offline", !online);
+  if (online && OFFLINE_NOTICES.has(notices.get(composerNotice))) {
+    notice(composerNotice, "");
+  }
 }
 
 function setPaired(value, name) {
@@ -373,18 +543,23 @@ function setPaired(value, name) {
   $("gate").hidden = value;
   $("workspace").hidden = !value;
   if (value) {
+    restoreModelCatalogs();
+    void openHistoryDatabase();
     deviceName = name || deviceName || defaultDeviceName(deviceScope);
     rememberDevice(deviceName);
     setConnection(!$("network-status").classList.contains("offline"));
     notice(pairNotice, "");
     $("pair-code").value = "";
     startNew(provider);
+    // Compare once per provider on startup, then reuse throughout this page's lifetime.
+    for (const id of providers) if (id !== provider) void loadModels(id);
     const retryId = savedQuotaReset();
     if (retryId) quotaResetAttempt = {id: retryId, error: "上一次重置结果尚未确认。"};
     syncQuotaPage();
     refreshHistories(false);
     syncRunning();
   } else {
+    forgetHistory();
     stopWatchingRun();
     drawer(false);
     closePicker();
@@ -398,13 +573,13 @@ function setPaired(value, name) {
     ++inventoryEpoch;
     historyLoading = false;
     clearFiles(view);
+    for (const entry of outgoingMessages.values()) releaseFiles(entry.draft.files);
+    outgoingMessages.clear();
     for (const {draft} of recoveredWithdrawals.values()) releaseFiles(draft.files);
     recoveredWithdrawals.clear();
     view = emptyView(provider);
     histories = new Map();
-    models = new Map();
-    modelLoading = new Set();
-    modelErrors.clear();
+    forgetModelCatalogs();
     closeComposerSettings();
     closeSessionSurfaces(false,true);
     running = [];
@@ -783,6 +958,8 @@ async function pair(code) {
   notice(pairNotice, "");
   try {
     const access = await api("/pair", {code});
+    if (!paired) forgetHistory();
+    forgetModelCatalogs();
     setPaired(true, access.name);
     return true;
   } catch (problem) {
@@ -1298,32 +1475,89 @@ async function refreshHistories(force) {
   }
 }
 
-async function loadModels(id, refresh = false) {
+function modelCatalog(value) {
+  const catalog = Array.isArray(value) ? {models: value} : value;
+  if (!Array.isArray(catalog?.models) ||
+      !catalog.models.every(model => model && typeof model.id === "string")) return null;
+  return catalog;
+}
+
+function restoreModelCatalogs() {
   if (!paired) return;
-  const pending = modelLoading;
-  if (pending.has(id)) {
-    renderModels();
-    return;
+  // /access confirms pairing but exposes no auth identifier (the cookie is HttpOnly).
+  // Match history's device scope, and discard catalogs on every known auth boundary.
+  for (const id of providers) {
+    if (models.has(id)) continue;
+    try {
+      const catalog = modelCatalog(JSON.parse(localStorage.getItem(modelCatalogKey(id))));
+      if (catalog) models.set(id, catalog);
+    } catch {}
   }
-  pending.add(id);
+}
+
+function forgetModelCatalogs() {
+  models = new Map();
+  modelRequests = new Map();
+  modelLoading = new Set();
+  modelChecked.clear();
+  modelRetryAt.clear();
+  modelErrors.clear();
+  for (const id of providers) {
+    try { localStorage.removeItem(modelCatalogKey(id)); } catch {}
+  }
+}
+
+function loadModels(id, refresh = false) {
+  if (!paired) return Promise.resolve();
+  const pending = modelRequests;
   const previous = models.get(id);
-  const active = selectedModel(view, previous);
-  const missingModel = id === "codex" && active && previous?.models?.some(model => model.id === active) === false;
-  modelErrors.delete(id);
-  renderModels();
-  try {
-    const catalog = await api("/models/" + id + "?settings=true" + (refresh || missingModel ? "&refresh=true" : ""));
-    if (pending === modelLoading) {
-      const listing = Array.isArray(catalog) ? {models: catalog} : catalog;
-      models.set(id, listing);
-      if (view.provider === id && isNewView(view)) retainSupportedModelSelection(view, listing);
-    }
-  } catch (problem) {
-    if (pending === modelLoading) modelErrors.set(id, problem.message);
-  } finally {
-    pending.delete(id);
-    if (pending === modelLoading && view.provider === id) renderModels();
+  const active = pending.get(id);
+  if (active) {
+    // A manual refresh can join the startup comparison without issuing another read.
+    if (refresh) modelLoading.add(id);
+    if (view.provider === id) renderModels();
+    return active;
   }
+  if (!refresh && (modelChecked.has(id) || Date.now() < (modelRetryAt.get(id) ?? 0))) {
+    if (view.provider === id) renderModels();
+    return Promise.resolve();
+  }
+  if (refresh || !previous) modelLoading.add(id);
+  modelErrors.delete(id);
+  if (view.provider === id) renderModels();
+  let changed = false;
+  // Force only the startup comparison and explicit refresh, never session/panel opens.
+  const request = api("/models/" + id + "?settings=true&refresh=true", undefined,
+    {quiet: Boolean(previous) || view.provider !== id}).then(catalog => {
+    if (pending !== modelRequests) return;
+    const listing = modelCatalog(catalog);
+    if (!listing) throw new Error("无法读取模型列表。");
+    modelChecked.add(id);
+    modelRetryAt.delete(id);
+    modelErrors.delete(id);
+    // Keep the catalog (and existing controls) intact when the comparison is identical.
+    changed = JSON.stringify(previous) !== JSON.stringify(listing);
+    if (changed) {
+      models.set(id, listing);
+      try { localStorage.setItem(modelCatalogKey(id), JSON.stringify(listing)); } catch {}
+    }
+    if (!previous && view.provider === id && isNewView(view)) retainSupportedModelSelection(view, listing);
+  }).catch(problem => {
+    if (pending !== modelRequests) return;
+    if (previous) modelChecked.add(id);
+    else {
+      modelRetryAt.set(id, Date.now() + modelRetryDelay);
+      if (view.provider === id) modelErrors.set(id, problem.message);
+    }
+  }).finally(() => {
+    pending.delete(id);
+    if (pending === modelRequests) {
+      const visibleLoading = modelLoading.delete(id);
+      if (view.provider === id && (changed || visibleLoading || modelErrors.has(id))) renderModels();
+    }
+  });
+  pending.set(id, request);
+  return request;
 }
 
 function selectedModel(target, catalog = models.get(target.provider)) {
@@ -1355,8 +1589,6 @@ function restoreModelPreference(target) {
   target.model = typeof saved?.model === "string" && saved.model ? saved.model : null;
   target.effort = target.model && typeof saved.effort === "string" ? saved.effort : null;
   target.fast = target.model && typeof saved.fast === "boolean" ? saved.fast : null;
-  const catalog = models.get(target.provider);
-  if (catalog) retainSupportedModelSelection(target, catalog);
 }
 
 function permissionTarget(target) {
@@ -1364,7 +1596,7 @@ function permissionTarget(target) {
   return target.run ? {run_id: target.run} : {};
 }
 
-function restorePermissionMode(target) {
+function restorePermissionMode(target, forSend = false) {
   const query = new URLSearchParams(permissionTarget(target));
   const route = "/permissions/" + target.provider + (query.size ? "?" + query : "");
   target.permissionMode = undefined;
@@ -1379,6 +1611,7 @@ function restorePermissionMode(target) {
     }
     return true;
   }).catch(problem => {
+    if (forSend) throw problem;
     if (view === target && target.permissionLoad === request) notice(composerNotice, problem.message);
     return false;
   }).finally(() => {
@@ -1642,7 +1875,7 @@ function renderModels() {
   const efforts = selected?.reasoning_efforts || [];
   const effort = efforts.find(item => item.id === (view.effort ?? selected?.default_reasoning_effort));
   const loading = modelLoading.has(view.provider);
-  const label = selected?.label || id || t(loading || view.historyPending ? "正在读取模型…" : "选择模型");
+  const label = selected?.label || id || t((loading && !catalog) || view.historyPending ? "正在读取模型…" : "选择模型");
   const summary = [label, effort && t(effort.label), view.collaborationMode === "plan" ? t("计划模式") : null]
     .filter(Boolean).join(" · ");
   setText($("model-summary"), summary);
@@ -1737,6 +1970,7 @@ async function openSession(session, task = null) {
   view = {...emptyView(provider), sessionId: session.id, data: session, warning: "正在读取原会话…",
     run: task?.id || null, runModel: task?.model ?? null, busy: Boolean(task)};
   const target = view;
+  restoreRecentHistory(target);
   restorePermissionMode(target);
   $("prompt").value = "";
   notice(composerNotice, "");
@@ -1744,14 +1978,47 @@ async function openSession(session, task = null) {
   paint();
   loadModels(provider);
   if (target.run) watchRun(target);
-  await openHistory(target);
+  await openSessionHistory(target);
 }
 
-async function openHistory(target, refresh = false, watch = false) {
-  if (!target.sessionId || (target.historyPending && !refresh)) return;
+function openSessionHistory(target) {
+  if (target.historyLoaded) {
+    const key = historyKey(target);
+    void withHistoryStore((_, entries) => touchHistoryEntry(entries, key));
+  } else {
+    target.historyRestore = readHistory(target).then(cached => {
+      target.historyRestore = null;
+      if (view !== target || !cached) return;
+      restoreHistory(target, cached.transcript);
+      if (cached.bytes <= historyMemoryEntryBytes) rememberRecentHistory(target, cached.transcript);
+      renderHistory();
+    });
+  }
+  return openHistory(target);
+}
+
+function renderHistory() {
+  renderHeader();
+  renderMessages();
+  renderRun();
+  renderControls();
+  scrollToLatest();
+}
+
+function invalidateHistory(target) {
+  forgetHistory(target);
+  target.historyLoaded = false;
+  target.historyRevision = target.historyModel = null;
+  target.historyWarning = "";
+  target.messages = [];
+}
+
+async function openHistory(target, refresh = false) {
+  if (target.historyRestore) await target.historyRestore;
+  if (view !== target || !target.sessionId || (target.historyPending && !refresh)) return;
   const epoch = ++target.historyEpoch;
   target.historyPending = true;
-  const query = refresh ? "?refresh=true" : watch ? "?since=" + encodeURIComponent(target.historyRevision) : "";
+  const query = refresh ? "?refresh=true" : target.historyRevision ? "?since=" + encodeURIComponent(target.historyRevision) : "";
   let changed = false;
   try {
     const result = await api("/sessions/" + target.provider + "/" + encodeURIComponent(target.sessionId) + query);
@@ -1760,18 +2027,31 @@ async function openHistory(target, refresh = false, watch = false) {
     target.data = {...result.session,archived:target.data?.archived || false};
     if (result.transcript) {
       const {messages, warning, revision, model} = result.transcript;
-      changed = true;
-      target.warning = warning;
+      const active = target.busy || Boolean(result.active);
       const afterRun = !target.busy && target.snapshot;
-      if (!afterRun || appearsInHistory(afterRun, messages.slice(target.messages.length))) {
-        target.messages = messages;
-        target.historyRevision = revision;
-        if (model) target.historyModel = model;
+      changed = true;
+      // The computer may return an empty placeholder while a run is live or the engine cannot read history.
+      const available = Array.isArray(messages) && (messages.length > 0 || !warning && (!active || revision));
+      if (warning === "Claude Code 的原始会话文件已经移动或清理") {
+        invalidateHistory(target);
+        target.warning = warning;
+      } else if (available &&
+        (!afterRun || appearsInHistory(afterRun, messages.slice(target.messages.length)))) {
+        restoreHistory(target, {messages, revision, model, warning});
         if (afterRun) {
           target.snapshot = null;
           target.runModel = null;
         }
+        if (!active) {
+          if (messages.length || revision) saveHistory(target, {messages, revision, model, warning});
+          else forgetHistory(target);
+        }
+      } else if (warning || !target.historyLoaded) {
+        target.warning = warning;
       }
+    } else if (target.historyLoaded && target.warning !== target.historyWarning) {
+      target.warning = target.historyWarning;
+      changed = true;
     }
     if (result.active && !target.run && result.active.id !== target.lastFinished) {
       target.run = result.active.id;
@@ -1783,18 +2063,14 @@ async function openHistory(target, refresh = false, watch = false) {
   } catch (problem) {
     if (view === target && epoch === target.historyEpoch) {
       changed = true;
+      if (problem.status === 404 || problem.status === 410 ||
+        problem.status === 400 && problem.message === "找不到这个原始会话，请刷新历史") invalidateHistory(target);
       target.warning = problem.message;
     }
   } finally {
     if (epoch === target.historyEpoch) target.historyPending = false;
   }
-  if (view === target && changed) {
-    renderHeader();
-    renderMessages();
-    renderRun();
-    renderControls();
-    scrollToLatest();
-  }
+  if (view === target && changed) renderHistory();
 }
 
 function appearsInHistory(snapshot, messages) {
@@ -1841,12 +2117,13 @@ function openRunning(task) {
   view = {...emptyView(task.provider), sessionId: task.session_id, run: task.id, runModel: task.model ?? null,
     busy: true, title: task.title};
   const target = view;
+  if (target.sessionId) restoreRecentHistory(target);
   restorePermissionMode(target);
   drawer(false);
   paint();
   loadModels(view.provider);
   watchRun(target);
-  if (task.session_id) openHistory(target);
+  if (target.sessionId) void openSessionHistory(target);
 }
 
 // Session controls deliberately separate actions from per-draft configuration.
@@ -2001,17 +2278,533 @@ function draftConfiguration(target) {
   return target.turnSettings.get(key);
 }
 
-function buildSetupFields(body, target, configuration, update = () => {}) {
-  const lines = (label, key, help) => {
-    const input = element("textarea"); input.rows = 1; input.value = configuration[key]; input.spellcheck = false;
-    sessionField(body, label, input, help);
-    input.addEventListener("input", () => { configuration[key] = input.value; update(); });
+function parsePathList(raw) {
+  const seen = new Set();
+  const list = [];
+  for (const line of String(raw || "").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    list.push(trimmed);
+    if (list.length >= 16) break;
+  }
+  return list;
+}
+
+function formatByteCount(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 1024) return `${bytes || 0} B`;
+  const kb = bytes / 1024;
+  return kb < 1024 ? `${kb.toFixed(1)} KB` : `${(kb / 1024).toFixed(1)} MB`;
+}
+
+function knownRecentFolders() {
+  const seen = new Set();
+  const folders = [];
+  for (const session of listedSessions()) {
+    const cwd = session.cwd?.trim();
+    if (cwd && !seen.has(cwd)) { seen.add(cwd); folders.push(cwd); }
+    if (folders.length >= 100) break;
+  }
+  return folders;
+}
+
+function relativeDisplayPath(fullPath, roots) {
+  for (const root of roots) {
+    if (!root) continue;
+    const prefix = root.endsWith("/") || root.endsWith("\\") ? root : `${root}/`;
+    if (fullPath.startsWith(prefix)) return fullPath.slice(prefix.length);
+  }
+  return fullPath;
+}
+
+function openRemotePathPicker({mode, cwd = "", roots = [], selected = [], onChange}) {
+  const maxSelection = 16;
+  const dialog = element("dialog", "", "app-dialog session-dialog remote-path-dialog");
+  const picked = [...parsePathList(selected.join("\n"))];
+  let tab = mode === "directories" ? "known" : "search";
+  let currentDir = (cwd || roots[0] || "").trim();
+  let parentDir = null;
+  let homeDir = null;
+  let includeHidden = false;
+  let browserFilter = "";
+  let searchQuery = "";
+  let searchTimer = 0;
+  let revision = 0;
+
+  const header = element("div", "", "dialog-head");
+  const title = element("h2", t(mode === "directories" ? "选择电脑上的目录" : "选择电脑上的文件"));
+  const closeBtn = button(t("完成"), "primary", () => finish());
+  closeBtn.type = "button";
+  header.append(title, closeBtn);
+
+  const tabs = element("div", "", "remote-picker-tabs");
+  const primaryTab = button(
+    t(mode === "directories" ? "已知目录" : "搜索工作区"),
+    "secondary",
+    () => { tab = mode === "directories" ? "known" : "search"; renderBody(); }
+  );
+  primaryTab.type = "button";
+  const browseTab = button(
+    t(mode === "directories" ? "浏览电脑文件夹" : "按目录浏览"),
+    "secondary",
+    () => { tab = "browse"; renderBody(); }
+  );
+  browseTab.type = "button";
+  tabs.append(primaryTab, browseTab);
+
+  const summary = element("div", "", "remote-picker-summary");
+  const content = element("div", "", "remote-picker-body");
+
+  dialog.append(header, tabs, summary, content);
+  document.body.append(dialog);
+
+  const sync = () => {
+    onChange([...picked]);
+    renderSummary();
   };
-  lines("附加目录", "directories", "电脑上的绝对路径，每行一个目录");
-  lines("文件上下文", "files", "电脑上的绝对路径，每行一个文件");
+
+  const togglePath = (path) => {
+    const idx = picked.indexOf(path);
+    if (idx >= 0) picked.splice(idx, 1);
+    else if (picked.length < maxSelection) picked.push(path);
+    sync();
+  };
+
+  const renderSummary = () => {
+    summary.textContent = mode === "directories"
+      ? t("已选目录 ({count}/{max})", {count: String(picked.length), max: String(maxSelection)})
+      : t("已选文件 ({count}/{max})", {count: String(picked.length), max: String(maxSelection)});
+  };
+
+  const updateTabs = () => {
+    const onPrimary = tab !== "browse";
+    primaryTab.classList.toggle("is-active", onPrimary);
+    browseTab.classList.toggle("is-active", !onPrimary);
+  };
+
+  const showPathError = (list, error, retry) => {
+    const status = element("p", t(error.message), "session-hint");
+    status.setAttribute("role", "status");
+    list.replaceChildren(status);
+    if (error.message === REMOTE_FILE_ACCESS_NOTICE) {
+      const retryButton = button(t("重试"), "secondary", retry);
+      retryButton.type = "button";
+      list.append(retryButton);
+    }
+  };
+
+  const renderKnownDirectories = () => {
+    content.replaceChildren();
+    const filter = sessionInput("", "search");
+    filter.placeholder = t("搜索已知项目和文件夹");
+    const list = element("div", "", "remote-picker-list");
+    content.append(filter, list);
+
+    const projects = nativeProjects().filter(p => p.roots?.length);
+    const projectRoots = new Set(projects.flatMap(p => p.roots));
+    const recents = knownRecentFolders().filter(folder => folder !== cwd && !projectRoots.has(folder));
+
+    const draw = () => {
+      list.replaceChildren();
+      const q = filter.value.trim().toLowerCase();
+      const rows = [];
+      for (const project of projects) {
+        for (const root of project.roots) {
+          if (root === cwd) continue;
+          const label = project.roots.length > 1 ? `${project.name} · ${folderName(root)}` : project.name;
+          if (!q || label.toLowerCase().includes(q) || root.toLowerCase().includes(q)) {
+            rows.push({label, path: root});
+          }
+        }
+      }
+      for (const folder of recents) {
+        const label = folderName(folder) || folder;
+        if (!q || label.toLowerCase().includes(q) || folder.toLowerCase().includes(q)) {
+          rows.push({label, path: folder});
+        }
+      }
+      if (!rows.length) {
+        list.append(element("p", t("没有匹配项。"), "session-hint"));
+        return;
+      }
+      for (const item of rows) {
+        const checked = picked.includes(item.path);
+        const disabled = !checked && picked.length >= maxSelection;
+        const row = button("", `picker-option remote-picker-row${checked ? " is-selected" : ""}`, () => {
+          togglePath(item.path);
+          draw();
+        });
+        row.type = "button";
+        row.disabled = disabled;
+        const copy = element("span", "", "picker-option-copy");
+        copy.append(element("strong", item.label), element("small", item.path));
+        row.append(copy);
+        if (checked) row.append(element("span", "✓", "picker-check"));
+        list.append(row);
+      }
+    };
+    filter.addEventListener("input", draw);
+    draw();
+  };
+
+  const renderFileSearch = () => {
+    content.replaceChildren();
+    const validRoots = parsePathList(roots.join("\n"));
+    const search = sessionInput(searchQuery, "search");
+    search.placeholder = t("搜索工作区中的文件名或路径");
+    const list = element("div", "", "remote-picker-list");
+    content.append(search, list);
+
+    if (!validRoots.length) {
+      list.append(element("p", t("尚未选择工作目录，可直接按目录浏览电脑文件。"), "session-hint"));
+      return;
+    }
+
+    const load = async () => {
+      const current = ++revision;
+      list.replaceChildren(element("p", t("正在搜索电脑文件…"), "session-hint"));
+      try {
+        const params = new URLSearchParams({
+          roots: validRoots.join("\n"),
+          q: searchQuery.trim(),
+          limit: "80",
+        });
+        const data = await api(`/fs/search?${params}`);
+        if (current !== revision) return;
+        const items = data.items || [];
+        const drawItems = () => {
+          list.replaceChildren();
+          if (!items.length) {
+            list.append(element("p", t(searchQuery.trim() ? "没有找到匹配的文件。" : "当前工作区没有可选文件。"), "session-hint"));
+            return;
+          }
+          for (const item of items) {
+            const checked = picked.includes(item.path);
+            const disabled = Boolean(item.too_large) || (!checked && picked.length >= maxSelection);
+            const row = button("", `picker-option remote-picker-row${checked ? " is-selected" : ""}`, () => {
+              togglePath(item.path);
+              drawItems();
+            });
+            row.type = "button";
+            row.disabled = disabled;
+            const prefix = validRoots.length > 1 ? `${folderName(item.root)}/` : "";
+            const copy = element("span", "", "picker-option-copy");
+            copy.append(element("strong", item.name));
+            copy.append(element("small", `${prefix}${item.relative} · ${item.too_large ? t("超过 1 MiB") : formatByteCount(item.size)}`));
+            row.append(copy);
+            if (checked) row.append(element("span", "✓", "picker-check"));
+            list.append(row);
+          }
+          if (data.truncated) list.append(element("p", t("结果较多，输入关键词可进一步筛选。"), "session-hint"));
+        };
+        drawItems();
+      } catch (error) {
+        if (current !== revision) return;
+        showPathError(list, error, load);
+      }
+    };
+
+    search.addEventListener("input", () => {
+      searchQuery = search.value;
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(load, 200);
+    });
+    load();
+  };
+
+  const renderBrowser = () => {
+    content.replaceChildren();
+    const pathBar = element("div", "", "remote-browser-head");
+    const pathLabel = element("code", currentDir || t("主目录"));
+    const nav = element("div", "", "session-inline-actions");
+    const filter = sessionInput(browserFilter, "search");
+    filter.placeholder = t("筛选当前目录");
+    const list = element("div", "", "remote-picker-list");
+    pathBar.append(pathLabel, nav);
+    content.append(pathBar, filter, list);
+
+    let entries = [];
+    let truncated = false;
+
+    const drawEntries = () => {
+      list.replaceChildren();
+      const q = browserFilter.trim().toLowerCase();
+      const visible = q ? entries.filter(e => e.name.toLowerCase().includes(q)) : entries;
+      if (!visible.length) {
+        list.append(element("p", t(q ? "没有匹配项。" : (mode === "directories" ? "此目录下没有子文件夹。" : "空文件夹")), "session-hint"));
+        return;
+      }
+      for (const entry of visible) {
+        if (entry.dir) {
+          const wrap = element("div", "", "remote-browser-row");
+          const open = button("", "picker-option remote-picker-row", () => {
+            currentDir = entry.path;
+            browserFilter = "";
+            filter.value = "";
+            loadDir();
+          });
+          open.type = "button";
+          const copy = element("span", "", "picker-option-copy");
+          copy.append(element("strong", `📁 ${entry.name}`));
+          open.append(copy, element("span", "›", "remote-browser-chevron"));
+          wrap.append(open);
+          if (mode === "directories") {
+            const checked = picked.includes(entry.path);
+            const pickBtn = button(checked ? "✓" : "+", checked ? "primary remote-pick-btn" : "secondary remote-pick-btn", () => {
+              togglePath(entry.path);
+              drawNav();
+              drawEntries();
+            });
+            pickBtn.type = "button";
+            pickBtn.disabled = !checked && picked.length >= maxSelection;
+            pickBtn.title = t(checked ? "移除" : "添加");
+            wrap.append(pickBtn);
+          }
+          list.append(wrap);
+        } else if (mode === "files") {
+          const checked = picked.includes(entry.path);
+          const disabled = Boolean(entry.too_large) || (!checked && picked.length >= maxSelection);
+          const row = button("", `picker-option remote-picker-row${checked ? " is-selected" : ""}`, () => {
+            togglePath(entry.path);
+            drawEntries();
+          });
+          row.type = "button";
+          row.disabled = disabled;
+          const copy = element("span", "", "picker-option-copy");
+          copy.append(element("strong", entry.name));
+          copy.append(element("small", entry.too_large ? t("超过 1 MiB") : formatByteCount(entry.size)));
+          row.append(copy);
+          if (checked) row.append(element("span", "✓", "picker-check"));
+          list.append(row);
+        }
+      }
+      if (truncated) list.append(element("p", t("内容较多，仅显示前 500 项。"), "session-hint"));
+    };
+
+    const drawNav = () => {
+      nav.replaceChildren();
+      if (parentDir) {
+        const up = button(t("上一级"), "secondary", () => { currentDir = parentDir; browserFilter = ""; filter.value = ""; loadDir(); });
+        up.type = "button";
+        nav.append(up);
+      }
+      if (homeDir && homeDir !== currentDir) {
+        const home = button(t("主目录"), "secondary", () => { currentDir = homeDir; browserFilter = ""; filter.value = ""; loadDir(); });
+        home.type = "button";
+        nav.append(home);
+      }
+      if (cwd && cwd !== currentDir) {
+        const ws = button(t("工作区"), "secondary", () => { currentDir = cwd; browserFilter = ""; filter.value = ""; loadDir(); });
+        ws.type = "button";
+        nav.append(ws);
+      }
+      const hiddenBtn = button(t("显示隐藏项"), includeHidden ? "primary" : "secondary", () => {
+        includeHidden = !includeHidden;
+        loadDir();
+      });
+      hiddenBtn.type = "button";
+      nav.append(hiddenBtn);
+      if (mode === "directories" && currentDir) {
+        const checked = picked.includes(currentDir);
+        const addHere = button(
+          t(checked ? "已添加当前目录（点击移除）" : "添加当前目录"),
+          checked ? "secondary" : "primary",
+          () => { togglePath(currentDir); drawNav(); }
+        );
+        addHere.type = "button";
+        addHere.disabled = !checked && picked.length >= maxSelection;
+        nav.append(addHere);
+      }
+    };
+
+    const loadDir = async () => {
+      const current = ++revision;
+      nav.replaceChildren();
+      filter.disabled = true;
+      list.replaceChildren(element("p", t("正在读取电脑目录…"), "session-hint"));
+      try {
+        const params = new URLSearchParams({
+          only_dirs: mode === "directories" ? "true" : "false",
+          include_hidden: includeHidden ? "true" : "false",
+        });
+        if (currentDir) params.set("path", currentDir);
+        const data = await api(`/fs/list?${params}`);
+        if (current !== revision) return;
+        currentDir = data.path || currentDir;
+        parentDir = data.parent || null;
+        homeDir = data.home || null;
+        entries = data.entries || [];
+        truncated = Boolean(data.truncated);
+        pathLabel.textContent = currentDir;
+        filter.disabled = false;
+        drawNav();
+        drawEntries();
+      } catch (error) {
+        if (current !== revision) return;
+        showPathError(list, error, loadDir);
+        if (currentDir && error.message !== REMOTE_FILE_ACCESS_NOTICE) {
+          const reset = button(t("回到主目录"), "secondary", () => { currentDir = ""; loadDir(); });
+          reset.type = "button";
+          list.append(reset);
+        }
+      }
+    };
+
+    filter.addEventListener("input", () => {
+      browserFilter = filter.value;
+      drawEntries();
+    });
+    loadDir();
+  };
+
+  const renderBody = () => {
+    clearTimeout(searchTimer);
+    revision += 1;
+    updateTabs();
+    renderSummary();
+    if (tab === "browse") renderBrowser();
+    else if (mode === "directories") renderKnownDirectories();
+    else renderFileSearch();
+  };
+
+  const finish = () => {
+    clearTimeout(searchTimer);
+    revision += 1;
+    if (dialog.open) dialog.close();
+    dialog.remove();
+  };
+
+  dialog.addEventListener("cancel", event => { event.preventDefault(); finish(); });
+  dialog.addEventListener("click", event => { if (event.target === dialog) finish(); });
+  renderBody();
+  dialog.showModal();
+}
+
+function buildSetupFields(body, target, configuration, update = () => {}) {
+  const cwd = (target.data?.cwd || target.cwd || "").trim();
+
+  const pathSelector = (label, key, mode, buttonLabel, help) => {
+    const group = element("div", "", "settings-field");
+    group.append(element("label", t(label)));
+    const chips = element("div", "", "setup-path-chips");
+    const pick = button(t(buttonLabel), "secondary setup-pick-trigger", () => {
+      const currentDirs = parsePathList(configuration.directories);
+      const roots = mode === "files" ? [cwd, ...currentDirs].filter(Boolean) : [];
+      openRemotePathPicker({
+        mode,
+        cwd,
+        roots,
+        selected: parsePathList(configuration[key]),
+        onChange: (next) => {
+          configuration[key] = next.join("\n");
+          renderChips();
+          update();
+        },
+      });
+    });
+    pick.type = "button";
+
+    const renderChips = () => {
+      chips.replaceChildren();
+      const items = parsePathList(configuration[key]);
+      const displayRoots = mode === "files" ? [cwd, ...parsePathList(configuration.directories)].filter(Boolean) : [];
+      for (const path of items) {
+        const chip = element("div", "", "setup-path-chip");
+        chip.title = path;
+        const copy = element("span", "", "setup-path-copy");
+        copy.append(element("strong", folderName(path) || path));
+        copy.append(element("small", mode === "files" ? relativeDisplayPath(path, displayRoots) : path));
+        const remove = button("×", "setup-path-remove", () => {
+          const next = parsePathList(configuration[key]).filter(item => item !== path);
+          configuration[key] = next.join("\n");
+          renderChips();
+          update();
+        });
+        remove.type = "button";
+        remove.setAttribute("aria-label", t("移除"));
+        chip.append(copy, remove);
+        chips.append(chip);
+      }
+      chips.hidden = !items.length;
+    };
+
+    renderChips();
+    group.append(chips, pick);
+    if (help) group.append(element("p", t(help)));
+    body.append(group);
+  };
+
+  pathSelector("附加目录", "directories", "directories", "选择电脑上的目录", "让引擎可访问当前工作区之外的电脑目录。");
+  pathSelector("文件上下文", "files", "files", "选择电脑上的文件", "在电脑工作区中搜索或浏览文件作为上下文，单个不超过 1 MiB。");
+
   if (target.provider !== "codex") {
-    const agent = sessionField(body, "Agent 名称", sessionInput(configuration.agent), "可选，使用 CLI 中已配置的名称");
-    agent.addEventListener("input", () => { configuration.agent = agent.value; update(); });
+    const group = element("div", "", "settings-field");
+    const select = element("select");
+    const custom = sessionInput(configuration.agent);
+    custom.placeholder = t("输入 CLI 中已配置的 Agent 名称");
+    custom.autocomplete = "off";
+    const id = `${body.id || "session"}-field-agent`;
+    select.id = id;
+    const title = element("label", t("Agent 名称"));
+    title.htmlFor = id;
+    const help = element("p", t("可选，使用 CLI 中已配置的名称"));
+    group.append(title, select, custom, help);
+    body.append(group);
+
+    const populateAgents = (agents) => {
+      select.replaceChildren();
+      const none = element("option", t("默认（不指定）"));
+      none.value = "";
+      select.append(none);
+      for (const item of agents) {
+        const option = element("option", item.description ? `${item.name} · ${item.description}` : item.name);
+        option.value = item.name;
+        select.append(option);
+      }
+      const other = element("option", t("输入其他名称…"));
+      other.value = "__custom__";
+      select.append(other);
+
+      const current = (configuration.agent || "").trim();
+      const matched = agents.some(item => item.name === current);
+      if (!current) {
+        select.value = "";
+        custom.hidden = true;
+      } else if (matched) {
+        select.value = current;
+        custom.hidden = true;
+      } else {
+        select.value = "__custom__";
+        custom.hidden = false;
+      }
+      select.hidden = !agents.length;
+      if (!agents.length) custom.hidden = false;
+    };
+
+    populateAgents([]);
+    select.addEventListener("change", () => {
+      if (select.value === "__custom__") {
+        custom.hidden = false;
+        custom.focus();
+      } else {
+        custom.hidden = true;
+        configuration.agent = select.value;
+        custom.value = select.value;
+        update();
+      }
+    });
+    custom.addEventListener("input", () => {
+      configuration.agent = custom.value;
+      update();
+    });
+
+    const params = new URLSearchParams();
+    if (cwd) params.set("cwd", cwd);
+    api(`/agents/${encodeURIComponent(target.provider)}${params.toString() ? `?${params}` : ""}`)
+      .then(data => {
+        if (body.isConnected) populateAgents(data?.agents || []);
+      })
+      .catch(() => {});
   }
   if (target.provider === "claude" && isNewView(target)) {
     const worktree = sessionField(body, "独立 Worktree", sessionInput(configuration.worktree), "可选，输入新 Worktree 名称");
@@ -2021,13 +2814,16 @@ function buildSetupFields(body, target, configuration, update = () => {}) {
 
 let draftSettingsKey = "";
 let draftSettingsTarget = null;
+let draftSettingsConfiguration = null;
 function renderDraftSettings() {
   const key = `${language}:${view.provider}:${view.data?.cwd || view.cwd}:${isNewView(view)}`;
-  if (draftSettingsKey === key && draftSettingsTarget === view) return;
+  const configuration = draftConfiguration(view);
+  if (draftSettingsKey === key && draftSettingsTarget === view && draftSettingsConfiguration === configuration) return;
   draftSettingsTarget = view;
+  draftSettingsConfiguration = configuration;
   draftSettingsKey = key; $("draft-settings").open = false;
   const body = $("draft-settings-fields"); body.replaceChildren();
-  buildSetupFields(body, view, draftConfiguration(view));
+  buildSetupFields(body, view, configuration);
 }
 
 $("session-more").addEventListener("click", openSessionMenu);
@@ -2416,30 +3212,40 @@ function renderedMarkup(text, html) {
   for (const link of body.querySelectorAll("a")) {
     const href = link.getAttribute("href");
     if (href?.startsWith("/api/")) link.href = scopedAsset(href);
-    const filePath = href?.match(/^\/api(\/file-previews\/[a-f0-9]{64})$/)?.[1];
-    if (filePath) {
-      link.setAttribute("aria-haspopup", "dialog");
-      link.addEventListener("click", event => {
-        event.preventDefault();
-        // A touch tap can leave the conversation focused. Avoid restoring it on close.
-        if (!filePreviewDialog.open && event.detail > 0 && document.activeElement === conversation) {
-          conversation.blur();
-        }
-        loadFilePreview(filePath);
-      });
-    } else {
-      openInNewTab(link);
-    }
+    configurePreviewLink(link, href, link.textContent.trim());
   }
   return addCodeCopyButtons(body);
 }
 
-async function loadFilePreview(path, source = false) {
-  const preview = {path, source, file: null};
+function localFilePreviewPath(href) {
+  return href?.match(/^\/api(\/(?:file-previews|previews)\/[a-f0-9]{64})$/)?.[1];
+}
+
+function configurePreviewLink(link, href, name) {
+  const path = localFilePreviewPath(href);
+  const image = path?.startsWith("/previews/");
+  if (!path || image) openInNewTab(link);
+  if (!path) return;
+  link.setAttribute("aria-haspopup", "dialog");
+  link.addEventListener("click", event => {
+    if (image && (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey)) return;
+    event.preventDefault();
+    // A touch tap can leave the conversation focused. Avoid restoring it on close.
+    if (!filePreviewDialog.open && event.detail > 0 && document.activeElement === conversation) {
+      conversation.blur();
+    }
+    loadFilePreview(path, false, name);
+  });
+}
+
+async function loadFilePreview(path, source = false, name = "") {
+  if (filePreview?.imageUrl) URL.revokeObjectURL(filePreview.imageUrl);
+  const preview = {path, source, name, file: null, imageUrl: null};
   filePreview = preview;
+  const image = path.startsWith("/previews/");
   const status = $("file-preview-notice");
   const refresh = $("file-preview-refresh");
-  setText($("file-preview-title"), t("文件预览"));
+  setText($("file-preview-title"), (image && name) || t("文件预览"));
   $("file-preview-content").replaceChildren();
   $("file-preview-copy").replaceChildren();
   $("file-preview-modes").hidden = true;
@@ -2447,13 +3253,22 @@ async function loadFilePreview(path, source = false) {
   notice(status, "正在读取文件…");
   if (!filePreviewDialog.open) filePreviewDialog.showModal();
   try {
-    const file = await api(path);
+    const file = await api(path, undefined, {binary: image});
     if (filePreview !== preview || !filePreviewDialog.open) return;
+    notice(status, "");
+    if (image) {
+      const img = element("img", "", "file-preview-image");
+      img.alt = name;
+      preview.imageUrl = URL.createObjectURL(file);
+      img.src = preview.imageUrl;
+      $("file-preview-content").replaceChildren(img);
+      $("file-preview-scroll").scrollTo(0, 0);
+      return;
+    }
     preview.file = file;
     setText($("file-preview-title"), file.name);
     $("file-preview-copy").append(copyTextButton(file.text, "复制文件内容", () =>
       notice(status, "选中文件内容即可复制。")));
-    notice(status, "");
     showFilePreview(source);
   } catch (error) {
     if (filePreview === preview && filePreviewDialog.open) notice(status, error.message);
@@ -2486,11 +3301,12 @@ function showFilePreview(source) {
 }
 
 $("file-preview-close").addEventListener("click", () => filePreviewDialog.close());
-$("file-preview-refresh").addEventListener("click", () => loadFilePreview(filePreview.path, filePreview.source));
+$("file-preview-refresh").addEventListener("click", () => loadFilePreview(filePreview.path, filePreview.source, filePreview.name));
 $("file-preview-rendered").addEventListener("click", () => showFilePreview(false));
 $("file-preview-source").addEventListener("click", () => showFilePreview(true));
 filePreviewDialog.addEventListener("close", () => {
   if (filePreviewDialog.open) return;
+  if (filePreview?.imageUrl) URL.revokeObjectURL(filePreview.imageUrl);
   filePreview = null;
   $("file-preview-content").replaceChildren();
   $("file-preview-copy").replaceChildren();
@@ -2509,21 +3325,32 @@ function addCodeCopyButtons(body) {
   return body;
 }
 
-function message(role, text, {rendered, work, key, running = false, attachments, local_files: localFiles, includeNotes = true, streamingText = false} = {},
+function message(role, text, {rendered, work, key, running = false, attachments, local_files: localFiles, delivery,
+  includeNotes = true, streamingText = false} = {},
   row = element("article", "", "message " + role)) {
   const parts = [];
   if (role !== "assistant") {
     const display = text.trimEnd();
     if (attachments?.length) parts.push(["images", attachments, () => sentImages(attachments)]);
     if (localFiles?.length) parts.push(["files", localFiles, () => sentFiles(localFiles)]);
-    if (display) {
-      parts.push(["bubble", display, () => {
+    if (display || delivery) {
+      parts.push(["bubble", [display, delivery?.label, delivery?.error, delivery?.editId], () => {
         const bubble = element("div", "", "message-bubble");
-        bubble.append(element("div", display, "message-text"));
+        if (display) bubble.append(element("div", display, "message-text"));
+        if (delivery) {
+          const status = element("div", "", "message-delivery");
+          status.classList.toggle("message-delivery-error", Boolean(delivery.error) || delivery.label === "发送失败" || delivery.label === "发送未确认");
+          const label = element("span", t(delivery.label));
+          label.setAttribute("role", "status");
+          status.append(label);
+          if (delivery.error) status.append(element("span", t(delivery.error), "message-delivery-detail"));
+          if (delivery.editId) status.append(button(t("编辑消息"), "message-edit", () => editOutgoing(delivery.editId)));
+          bubble.append(status);
+        }
         return bubble;
       }]);
-      parts.push(["copy", text, () => copyTextButton(text)]);
     }
+    if (display) parts.push(["copy", text, () => copyTextButton(text)]);
     renderList(row, parts);
     return row;
   }
@@ -2781,15 +3608,33 @@ function previewImages(previews, gallery = element("div", "", "reply-previews"))
   renderList(gallery, previews.map(preview => [preview.url, preview.name, () => {
     const link = element("a", "", "reply-preview");
     link.href = scopedAsset(preview.url);
-    openInNewTab(link);
+    configurePreviewLink(link, preview.url, preview.name);
     const img = element("img");
     img.alt = preview.name;
     img.loading = "lazy";
-    img.src = scopedAsset(preview.url);
     link.append(img);
+    loadImageThumbnail(link, img, preview.url);
     return link;
   }]));
   return gallery;
+}
+
+function loadImageThumbnail(link, image, path, unavailable) {
+  const url = scopedAsset(path);
+  image.addEventListener("error", async () => {
+    const denied = localFilePreviewPath(path)?.startsWith("/previews/") &&
+      await fetch(url, {method: "HEAD", cache: "no-store"}).then(response => response.status === 403, () => false);
+    if (denied) {
+      link.removeAttribute("title");
+      link.className = "sent-image-unavailable remote-image-access-notice";
+      const status = element("span", t(REMOTE_FILE_ACCESS_NOTICE));
+      status.setAttribute("role", "status");
+      link.replaceChildren(status, element("span", t("重试"), "remote-image-access-retry"));
+    } else if (unavailable) {
+      link.replaceWith(unavailable());
+    }
+  }, {once: true});
+  image.src = url;
 }
 
 function renderMessages() {
@@ -2813,17 +3658,33 @@ function renderRun() {
   const snap = view.snapshot;
   const followUps = snap?.follow_ups || [];
   const sent = followUps.filter(entry => entry.delivery === "sent");
-  const key = snap ? JSON.stringify([language, snap.id, snap.output, snap.activity, snap.status, snap.approval?.id, snap.error,
+  const outgoing = outgoingFor(view).filter(entry => entry.label);
+  const undelivered = followUps.filter(entry => entry.delivery === "unsent" || entry.mode === "steer" && entry.delivery === "pending");
+  const key = snap ? JSON.stringify([snap.id, snap.session_id, snap.output, snap.activity, snap.status, snap.approval?.id, snap.error,
     snap.active_permission_mode?.id, sent.map(entry => [entry.id, entry.output]), snap.replies, view.replyReveal?.end]) : "";
-  if (key === liveKey) return;
-  liveKey = key;
-  renderLiveReply(snap, sent);
+  const deliveryKey = JSON.stringify([language, key, undelivered, outgoing.map(entry => [entry.id, entry.label, entry.error])]);
+  if (deliveryKey === liveKey) return;
+  liveKey = deliveryKey;
+  const area = $("live");
+  area.hidden = !snap && !outgoing.length;
+  const rows = snap ? liveReplyRows(snap, sent, outgoing) : [];
+  for (const entry of undelivered) {
+    if (outgoing.some(local => local.runId === snap.id && local.serverId === entry.id)) continue;
+    const delivery = {label: entry.delivery === "pending" ? "正在引导" : entry.mode === "steer" ? "发送未确认" : "发送失败", error: entry.error};
+    rows.push([runPromptKey(snap.id, entry), [entry, delivery], row => runPrompt(snap.id, entry, row, delivery)]);
+  }
+  for (const entry of outgoing) {
+    if (snap?.id === entry.runId && !entry.followUp) continue;
+    const options = outgoingPrompt(entry);
+    rows.push(["outgoing:" + entry.id, [entry.prompt, options], row => message("user", entry.prompt, options, row)]);
+  }
+  renderList(area, rows);
   scrollToLatest();
 }
 
 function renderPendingQueue() {
   const snap = view.snapshot;
-  const pending = snap?.follow_ups?.filter(entry => entry.delivery !== "sent") || [];
+  const pending = snap?.follow_ups?.filter(entry => entry.mode === "queue" && entry.delivery === "pending") || [];
   const queueKey = pending.length ? JSON.stringify([language, snap.id, snap.status,
     view.sending, view.stopping, view.withdrawing, pending]) : "";
   if (queueKey === pendingKey) return;
@@ -2832,13 +3693,7 @@ function renderPendingQueue() {
   scrollToLatest();
 }
 
-function renderLiveReply(snap, sent) {
-  const area = $("live");
-  area.hidden = !snap;
-  if (!snap) {
-    renderList(area, []);
-    return;
-  }
+function liveReplyRows(snap, sent, outgoing) {
   const replies = snap.replies || [{after: null, text: snap.output}, ...sent.map(entry => ({after: entry.id, text: entry.output}))]
     .filter(entry => entry.text);
   const byPrompt = new Map(replies.map(reply => [reply.after, reply]));
@@ -2853,9 +3708,12 @@ function renderLiveReply(snap, sent) {
   }
   const lastPrompt = sent.at(-1)?.id ?? null;
   const rows = [];
+  const failedStart = outgoing.find(entry => !entry.followUp && entry.runId === snap.id);
   for (const [id, entry] of [[null, snap], ...sent.map(entry => [entry.id, entry])]) {
     const key = `${snap.id}:${id || "first"}`;
-    rows.push([key + ":prompt", [entry.prompt, entry.images, entry.image_start, entry.local_files], row => runPrompt(snap.id, entry, row)]);
+    const local = !id && failedStart ? outgoingPrompt(failedStart) : null;
+    rows.push([runPromptKey(snap.id, entry), [entry.prompt, entry.images, entry.image_start, entry.local_files, local], row =>
+      local ? message("user", failedStart.prompt, local, row) : runPrompt(snap.id, entry, row)]);
     for (const step of notes.get(id) || []) {
       rows.push([`${key}:note:${step.id}`, step.text, () => markup(step.text)]);
     }
@@ -2878,20 +3736,31 @@ function renderLiveReply(snap, sent) {
     setText(status, label);
     return status;
   }]);
-  if (snap.error) rows.push(["error", snap.error, () => element("div", t(snap.error), "notice")]);
+  if (snap.error && !(snap.status === "failed" && !snap.session_id)) rows.push(["error", snap.error, () => element("div", t(snap.error), "notice")]);
   if (snap.approval) {
+    const approval = snap.approval;
     const mode = snap.active_permission_mode;
-    rows.push([snap.id + ":approval", [snap.approval, mode], () => {
+    rows.push([snap.id + ":approval", [approval, mode], () => {
       const box = element("div", "", "approval");
-      box.append(element("strong", t("确认操作 · {title}", {title: t(snap.approval.title)})));
+      box.append(element("strong", t("确认操作 · {title}", {title: t(approval.title)})));
       if (mode) box.append(element("p", t("当前回复使用{mode}。", {mode: t(mode.label)}), "approval-mode"));
-      box.append(element("pre", snap.approval.details),
-        button(t("允许一次"), "primary", () => decide(snap, true)),
-        button(t("拒绝"), "secondary", () => decide(snap, false)));
+      const actions = element("div", "", "approval-actions");
+      const choices = approval.options?.length
+        ? approval.options.map(({id, label, kind}) => [label, kind === "allow_once", {option_id: id}])
+        : [["允许一次", true, {allow: true}], ["拒绝", false, {allow: false}]];
+      for (const [label, prominent, decision] of choices) {
+        actions.append(button(t(label), prominent ? "primary" : "secondary", async () => {
+          const buttons = [...actions.querySelectorAll("button")];
+          for (const item of buttons) item.disabled = true;
+          await decide(snap, decision);
+          for (const item of buttons) item.disabled = false;
+        }));
+      }
+      box.append(element("pre", approval.details), actions);
       return box;
     }]);
   }
-  renderList(area, rows);
+  return rows;
 }
 
 function renderPendingMessages(snap, pending) {
@@ -2902,20 +3771,16 @@ function renderPendingMessages(snap, pending) {
   const rows = pending.map(entry => {
     const key = `${snap.id}:${entry.id}`;
     return [key, [entry, running, canSteer, view.sending, view.withdrawing], () => {
-      const label = t(entry.delivery === "unsent"
-        ? (entry.mode === "steer" ? "引导未确认" : "未发送")
-        : (entry.mode === "steer" ? "正在引导" : "队列中"));
       const row = element("li", "", "queue-row");
       const content = element("div", "", "queue-content");
       const preview = element("div", entry.prompt.trim().replace(/\s+/g, " "), "queue-preview");
       preview.title = entry.prompt;
-      const status = element("div", entry.error ? label + " · " + t(entry.error) : label, "queue-status");
-      if (entry.delivery === "unsent") status.classList.add("unsent");
+      const status = element("div", t("队列中"), "queue-status");
       content.append(preview, status);
       const attachments = runAttachments(snap.id, entry);
       if (attachments?.length) content.append(sentImages(attachments));
       row.append(content);
-      if (running && entry.delivery === "pending" && entry.mode === "queue") {
+      if (running) {
         const actions = element("div", "", "queue-actions");
         const withdraw = button(t("撤回修改"), "queue-withdraw", () => withdrawQueued(snap.id, entry.id));
         withdraw.disabled = view.sending || Boolean(view.withdrawing);
@@ -2949,6 +3814,8 @@ async function withdrawQueued(runId, messageId) {
       return {file, preview: URL.createObjectURL(file), normalized: true};
     });
     const draft = {prompt: result.prompt, files, withdrawn: true};
+    const submitted = outgoingFor(target).find(entry => entry.runId === runId && entry.serverId === messageId);
+    if (submitted) forgetOutgoing(submitted);
     if (view !== target) {
       if (paired) {
         recoveredWithdrawals.set(messageId, {runId, provider: target.provider, sessionId: target.sessionId, draft});
@@ -3000,13 +3867,12 @@ function sentImages(attachments) {
     const link = element("a");
     link.href = scopedAsset(url);
     link.title = name;
-    openInNewTab(link);
+    configurePreviewLink(link, url, name);
     const img = element("img");
     img.alt = name;
     img.loading = "lazy";
-    img.addEventListener("error", () => link.replaceWith(unavailable()), {once: true});
-    img.src = scopedAsset(url);
     link.append(img);
+    loadImageThumbnail(link, img, url, unavailable);
     files.append(link);
   }
   return files;
@@ -3029,8 +3895,105 @@ function runAttachments(id, entry) {
   return entry.images?.map((name, index) => ({name, url: path + ((entry.image_start || 0) + index)}));
 }
 
-function runPrompt(id, entry, row) {
-  return message("user", entry.prompt, {attachments: runAttachments(id, entry), local_files: entry.local_files}, row);
+function runPromptKey(id, entry) {
+  return entry.client_message_id ? "outgoing:" + entry.client_message_id : `${id}:${entry.id}:prompt`;
+}
+
+function runPrompt(id, entry, row, delivery) {
+  if (!delivery && entry.id === id && !entry.session_id && entry.status === "failed") {
+    delivery = {label: "发送失败", error: entry.error};
+  }
+  return message("user", entry.prompt, {attachments: runAttachments(id, entry), local_files: entry.local_files, delivery}, row);
+}
+
+function outgoingFor(target) {
+  return [...outgoingMessages.values()].filter(entry => entry.provider === target.provider &&
+    (entry.draftId === target.draftId || entry.sessionId && entry.sessionId === target.sessionId || entry.runId && entry.runId === target.run));
+}
+
+function forgetOutgoing(entry, release = true) {
+  if (!outgoingMessages.delete(entry.id)) return;
+  if (release) releaseFiles(entry.draft.files);
+}
+
+function outgoingPrompt(entry) {
+  return {
+    attachments: entry.draft.files.map(({file, preview}) => ({name: file.name, url: preview})),
+    delivery: {label: entry.label, error: entry.error, editId: entry.label === "发送中" ? null : entry.id},
+  };
+}
+
+function editOutgoing(id) {
+  if (view.sending || view.withdrawing) return;
+  const entry = outgoingFor(view).find(entry => entry.id === id && entry.label && entry.label !== "发送中");
+  if (!entry) return;
+  forgetOutgoing(entry, false);
+  showDraft(entry.draft);
+  renderDraftFiles();
+  renderRun();
+  renderControls();
+  $("prompt").focus();
+}
+
+function messageId() {
+  if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = [...bytes].map(byte => byte.toString(16).padStart(2, "0")).join("");
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
+}
+
+function legacyFollowUp(entry, entries, claimed) {
+  if (!entry.accepted || entry.serverId) return null;
+  const names = entry.draft.files.map(({file}) => [...file.name.split(/[\\/]/).at(-1).replace(/[\u0000-\u001f\u007f-\u009f]/g, "")]
+    .slice(0, 160).join("").trim() || "image");
+  const prompt = entry.prompt || "请查看所附图片。";
+  const matching = entries.filter(record => !record.client_message_id && !claimed.has(record.id) &&
+    !entry.previousIds.has(record.id) && record.mode === entry.mode && record.prompt === prompt &&
+    JSON.stringify(record.images || []) === JSON.stringify(names));
+  return matching.length === 1 ? matching[0] : null;
+}
+
+function reconcileOutgoing(target, snap) {
+  const local = outgoingFor(target);
+  const entries = snap.follow_ups || [];
+  const claimed = new Set(local.filter(entry => entry.runId === snap.id && entry.serverId).map(entry => entry.serverId));
+  for (const entry of local) {
+    if (!entry.followUp) {
+      if (snap.client_message_id !== entry.id && entry.runId !== snap.id) continue;
+      entry.runId = snap.id;
+      entry.sessionId ||= snap.session_id;
+      if (snap.session_id || snap.status === "complete") forgetOutgoing(entry);
+      else if (snap.status === "running") entry.label = "";
+      else {
+        entry.label = snap.status === "failed" ? "发送失败" : "发送未确认";
+        entry.error = snap.error;
+        entry.settled = true;
+      }
+      continue;
+    }
+    if (entry.runId !== snap.id) continue;
+    const recorded = entries.find(record => record.client_message_id === entry.id || record.id === entry.serverId) ||
+      legacyFollowUp(entry, entries, claimed);
+    if (!recorded) {
+      if (entry.serverId) forgetOutgoing(entry);
+      else if (entry.accepted && snap.status !== "running") entry.label = "发送未确认";
+      continue;
+    }
+    claimed.add(recorded.id);
+    entry.serverId = recorded.id;
+    entry.sessionId ||= snap.session_id;
+    if (recorded.delivery === "sent") forgetOutgoing(entry);
+    else if (recorded.delivery === "unsent") {
+      entry.label = recorded.mode === "steer" ? "发送未确认" : "发送失败";
+      entry.error = recorded.error;
+      entry.settled = true;
+    } else {
+      entry.label = "";
+      entry.error = null;
+    }
+  }
 }
 
 function showDraft(draft) {
@@ -3067,10 +4030,6 @@ function clearFiles(target) {
   target.files = [];
   for (const draft of target.otherDrafts) releaseFiles(draft.files);
   target.otherDrafts = [];
-  if (target.startupDraft) {
-    releaseFiles(target.startupDraft.files);
-    target.startupDraft = null;
-  }
 }
 
 function addImages(files) {
@@ -3133,21 +4092,22 @@ function upload(entry) {
 function renderControls() {
   renderQuestion();
   renderPendingQueue();
+  const sending = view.sending || outgoingFor(view).some(entry => entry.requestPending);
   const hasProject = view.sessionId || ($("project-select").value && view.cwd.trim());
   const active = view.busy && Boolean(view.run);
   const draft = $("prompt").value;
   const hasDraft = Boolean(draft.trim() || view.files.length);
   const canSend = hasDraft && (active || hasProject) && !view.permissionLoad && !view.permissionSaving && !sessionPending.has(sessionKey(view));
-  const showStop = active && !hasDraft && !view.sending;
+  const showStop = active && !hasDraft && !sending;
   const action = $("compose-action");
   action.type = showStop ? "button" : "submit";
   action.title = t(showStop ? "停止" : "Enter 发送 · Shift+Enter 换行");
   action.classList.toggle("compose-stop", showStop);
-  action.disabled = view.sending || view.stopping || Boolean(view.withdrawing) || !(showStop || canSend);
+  action.disabled = sending || view.stopping || Boolean(view.withdrawing) || !(showStop || canSend);
   $("compose-action-icon").className = showStop ? "stop-mark" : "send-mark";
   setText($("compose-action-label"), t(showStop
     ? (view.stopping ? "停止中" : "停止")
-    : (view.sending ? "发送中" : "发送")));
+    : (sending ? "发送中" : "发送")));
 
   $("compose-editor").dataset.text = draft;
   $("draft-status").hidden = !view.editingWithdrawn && !view.otherDrafts.length;
@@ -3179,77 +4139,142 @@ async function send() {
   const target = view;
   const action = $("compose-action");
   if (promptComposing || action.disabled || action.type !== "submit") return;
-  if (target.permissionMode === undefined) {
-    const loaded = await restorePermissionMode(target);
-    if (!loaded || view !== target || action.disabled || action.type !== "submit") return;
-  }
   const editor = $("prompt");
-  const draft = editor.value;
-  const prompt = draft.trim();
+  const prompt = editor.value.trim();
   const activeRun = target.run;
   const mode = engines[target.provider].steering && !target.editingWithdrawn ? sendMode : "queue";
   const catalog = models.get(target.provider);
   const defaultPermission = target.provider === "codex" ? catalog?.default_permission_mode : null;
   const options = {model: selectedModel(target, catalog), reasoning_effort: target.effort, fast_mode: target.fast,
-    permission_mode: selectedPermission(target, catalog) ?? defaultPermission ?? null, collaboration_mode: target.collaborationMode};
+    collaboration_mode: target.collaborationMode};
   const directory = (target.data?.cwd || target.cwd).trim();
   const projectId = !target.sessionId && target.location.startsWith("project:") ? target.location.slice(8) : null;
   const configuration = draftConfiguration(target);
   const paths = value => value.split("\n").map(s => s.trim()).filter(Boolean);
   const turnConfiguration = {additional_directories:paths(configuration.directories),context_files:paths(configuration.files),
     agent:target.provider !== "codex" ? configuration.agent.trim() || null : null,
-    worktree:isNewView(target) && target.provider === "claude" ? configuration.worktree.trim() || null : null};
+    worktree:!target.sessionId && !activeRun && target.provider === "claude" ? configuration.worktree.trim() || null : null};
+  const entry = {
+    id: messageId(), draftId: target.draftId, provider: target.provider, sessionId: target.sessionId, runId: activeRun,
+    followUp: Boolean(activeRun), mode, prompt, label: "发送中", error: null, requestPending: true,
+    historyLength: target.historyLoaded ? target.messages.length : null,
+    previousIds: new Set(target.snapshot?.follow_ups?.map(message => message.id)),
+    draft: {prompt: editor.value, files: target.files, withdrawn: target.editingWithdrawn,
+      turnSettings: new Map([...target.turnSettings].map(([key, value]) => [key, {...value}]))},
+  };
+  outgoingMessages.set(entry.id, entry);
   target.sending = true;
   if (!activeRun) target.busy = true;
   editor.value = "";
+  target.files = [];
+  target.editingWithdrawn = false;
+  target.followLatest = true;
+  renderRun();
   renderDraftFiles();
   renderControls();
   notice(composerNotice, "");
+  let requested = false;
   try {
-    const images = await Promise.all(target.files.map(upload));
+    if (target.permissionMode === undefined) await restorePermissionMode(target, true);
+    options.permission_mode = selectedPermission(target, catalog) ?? defaultPermission ?? null;
+    const images = await Promise.all(entry.draft.files.map(upload));
+    if (!paired) return;
+    requested = true;
     const run = activeRun
-      ? await api("/runs/" + activeRun + "/messages", {mode, prompt, images, options: mode === "queue" ? options : undefined})
+      ? await api("/runs/" + activeRun + "/messages", {mode, prompt, images, client_message_id: entry.id, options: mode === "queue" ? options : undefined})
       : await api("/runs", {
-        provider: target.provider, session_id: target.sessionId, ...options,
+        provider: target.provider, session_id: entry.sessionId, client_message_id: entry.id, ...options,
         cwd: directory, project_id: projectId, prompt, images,
         ...turnConfiguration,
       });
-    if (view !== target) return;
-    if (run && !target.sessionId) {
-      target.startupDraft = {prompt: draft, files: target.files, withdrawn: target.editingWithdrawn};
+    entry.accepted = true;
+    if (activeRun) view.checkedDeliveries?.delete(activeRun);
+    if (activeRun && view.snapshot?.id === activeRun) reconcileOutgoing(view, view.snapshot);
+    if (!activeRun && !run?.id) throw new Error();
+    if (!activeRun && !entry.sessionId) {
       localStorage.setItem(folderKey, directory);
       if (projectId) localStorage.setItem(projectKey, projectId);
       else localStorage.removeItem(projectKey);
-    } else {
-      releaseFiles(target.files);
     }
-    target.files = [];
-    target.editingWithdrawn = false;
-    if (!editor.value.trim() && target.otherDrafts.length) showDraft(target.otherDrafts.shift());
-    if (run) {
-      target.snapshot = null;
-      target.run = run.id;
-      target.runModel = run.model ?? options.model;
-      target.title = run.title;
-      running = [...running.filter(entry => entry.id !== run.id), run];
+    if (!activeRun && paired && outgoingMessages.has(entry.id)) {
+      if (!running.some(task => task.id === run.id)) running.push(run);
       renderSidebar();
-      renderHeader();
-      renderRun();
-      watchRun(target);
+      followSubmittedRun(entry, run, options.model);
     }
+    if (view === target && !editor.value.trim() && target.otherDrafts.length) showDraft(target.otherDrafts.shift());
   } catch (problem) {
-    if (view === target) {
+    if (outgoingMessages.has(entry.id) && !entry.serverId && (!entry.runId || activeRun)) {
+      const uncertain = requested && (!problem.status || problem.status === 502 || problem.status === 504);
+      entry.label = uncertain ? "发送未确认" : "发送失败";
+      entry.error = problem.message;
       if (!activeRun && !target.run) target.busy = false;
-      editor.value = [draft, editor.value].filter(Boolean).join("\n\n");
-      notice(composerNotice, problem.message);
     }
   } finally {
+    entry.requestPending = false;
     target.sending = false;
-    if (view === target) {
+    if (view === target || outgoingFor(view).includes(entry)) {
       restoreWithdrawals();
       renderDraftFiles();
+      renderRun();
       renderControls();
     }
+  }
+}
+
+function followSubmittedRun(entry, run, fallbackModel = null) {
+  entry.runId = run.id;
+  entry.sessionId ||= run.session_id;
+  if (!outgoingFor(view).includes(entry)) return;
+  const target = view;
+  if (target.lastFinished === run.id || target.run || hasDifferentStartup(target, run)) return;
+  target.run = run.id;
+  target.runModel = run.model ?? fallbackModel;
+  target.title = run.title;
+  target.busy = true;
+  renderHeader();
+  renderRun();
+  renderControls();
+  watchRun(target);
+}
+
+function hasDifferentStartup(target, run) {
+  return outgoingFor(target).some(entry => !entry.followUp && entry.requestPending && entry.draftId === target.draftId &&
+    entry.id !== run.client_message_id && entry.runId !== run.id);
+}
+
+async function recoverFinishedDelivery(target, run, submissions) {
+  if (target.run || target.deliveryRecovery || target.checkedDeliveries?.has(run.id) || hasDifferentStartup(target, run)) return;
+  target.deliveryRecovery = run.id;
+  const current = () => view === target && !target.run && !hasDifferentStartup(target, run);
+  try {
+    const snap = await api("/runs/" + encodeURIComponent(run.id));
+    if (!current() || snap.status === "running") return;
+    if (target.sessionId) await openHistory(target, true);
+    if (!current()) return;
+    const historyStart = Math.min(...submissions.map(entry => entry.historyLength ?? 0));
+    const sent = (snap.follow_ups || []).filter(entry => entry.delivery === "sent");
+    target.checkedDeliveries ||= new Set();
+    target.checkedDeliveries.add(run.id);
+    if (target.lastFinished === run.id || appearsInHistory({...snap, follow_ups: sent}, target.messages.slice(historyStart))) {
+      target.lastFinished = run.id;
+      target.busy = false;
+      reconcileOutgoing(target, snap);
+      renderRun();
+      renderControls();
+    } else {
+      applyRunSnapshot(target, snap);
+    }
+  } catch (problem) {
+    if (current() && problem.status === 404) {
+      for (const entry of submissions) {
+        if (entry.label === "发送中" || !entry.label) entry.label = "发送未确认";
+      }
+      target.checkedDeliveries ||= new Set();
+      target.checkedDeliveries.add(run.id);
+      renderRun();
+    }
+  } finally {
+    target.deliveryRecovery = null;
   }
 }
 
@@ -3396,22 +4421,13 @@ function applyRunSnapshot(target, snap) {
   target.runModel = snap.model ?? target.runModel;
   target.sessionId ||= snap.session_id;
   target.busy = snap.status === "running";
+  reconcileOutgoing(target, snap);
   if (!target.busy) {
     stopWatchingRun();
     if (target.data) target.data = {...target.data, title: snap.title};
     target.run = null;
     target.stopping = false;
     target.lastFinished = snap.id;
-  }
-  if (target.startupDraft && (target.sessionId || !target.busy)) {
-    const draft = target.startupDraft;
-    target.startupDraft = null;
-    if (!target.sessionId && !target.sending && (draft.withdrawn || !$("prompt").value && !target.files.length)) {
-      showDraft(draft);
-    } else {
-      releaseFiles(draft.files);
-    }
-    renderDraftFiles();
   }
   renderHeader();
   renderRun();
@@ -3437,13 +4453,27 @@ async function syncRunning() {
     running = list;
     if (changed) renderSidebar();
     const latest = activity.finished[0]?.id;
+    for (const task of list) {
+      const entry = outgoingMessages.get(task.client_message_id) || outgoingFor(view).find(entry => !entry.followUp && entry.runId === task.id);
+      if (entry && !entry.followUp) followSubmittedRun(entry, task);
+    }
+    for (const task of activity.finished) {
+      const start = outgoingMessages.get(task.client_message_id);
+      if (start && !start.followUp) {
+        start.runId = task.id;
+        start.sessionId ||= task.session_id;
+      }
+      const submissions = outgoingFor(view).filter(entry => entry.runId === task.id && !entry.settled &&
+        (!entry.followUp || entry.accepted || entry.serverId || entry.requestPending || entry.label === "发送未确认"));
+      if (submissions.length) void recoverFinishedDelivery(view, task, submissions);
+    }
     const titleRevision = activity.title_revision ?? 0;
     if (!historyLoading && ((latest && lastCompleted !== latest) || lastTitleRevision !== titleRevision)) {
       lastCompleted = latest;
       lastTitleRevision = titleRevision;
       refreshHistories(false);
     }
-    if (!view.run && !view.busy && view.sessionId) {
+    if (!view.run && !view.busy && view.sessionId && !view.deliveryRecovery) {
       const sameSession = run => run.provider === view.provider && run.session_id === view.sessionId;
       const task = running.find(run => run.id !== view.lastFinished && sameSession(run));
       const finished = activity.finished.find(sameSession);
@@ -3457,7 +4487,7 @@ async function syncRunning() {
         view.lastFinished = finished.id;
         openHistory(view,true);
       } else if (view.provider === "codex" && view.historyRevision && document.visibilityState === "visible") {
-        openHistory(view, false, true);
+        openHistory(view);
       }
     }
   } catch {} finally {
@@ -3465,9 +4495,9 @@ async function syncRunning() {
   }
 }
 
-async function decide(snap, allow) {
+async function decide(snap, decision) {
   try {
-    await api("/runs/" + snap.id + "/approval", {approval_id: snap.approval.id, allow});
+    await api("/runs/" + snap.id + "/approval", {approval_id: snap.approval.id, ...decision});
     if (view.run === snap.id && view.snapshot?.approval?.id === snap.approval.id) {
       view.snapshot = {...view.snapshot, approval: null};
       renderRun();
@@ -3947,6 +4977,9 @@ $("disconnect").addEventListener("click", async () => {
   deviceDialog.close();
   setPaired(false);
 });
+window.addEventListener("storage", event => {
+  if (event.key === devicesKey && paired && !savedDevices().has(deviceScope)) setPaired(false);
+});
 async function stop() {
   const target = view;
   if (!target.run || target.stopping) return;
@@ -4030,11 +5063,15 @@ async function initialize(code = takePairingCode()) {
     if (paired) return;
     if (access.paired) {
       setPaired(true, access.name);
-    } else if (!devicePrefix && access.online === false) {
-      for (const id of ["pair-label", "pair-code", "pair-submit"]) $(id).hidden = true;
-      renderPairInstructions();
-    } else if (access.online === false) {
-      notice(pairNotice, "目标电脑未连接，请在目标电脑上打开 Naro。");
+    } else {
+      if (access.paired === false) forgetModelCatalogs();
+      if (access.paired === false && access.online !== false) forgetHistory();
+      if (!devicePrefix && access.online === false) {
+        for (const id of ["pair-label", "pair-code", "pair-submit"]) $(id).hidden = true;
+        renderPairInstructions();
+      } else if (access.online === false) {
+        notice(pairNotice, "目标电脑未连接，请在目标电脑上打开 Naro。");
+      }
     }
   } catch (problem) {
     if (!code) notice(pairNotice, problem.message);
@@ -4153,9 +5190,28 @@ async function refreshGitStatus() {
   } catch (problem) {
     if (serial !== gitState.serial) return;
     gitState.loading = false;
-    gitState.error = problem.message || t("无法读取 Git 状态");
+    if (!clearGitOnAccessDenied(problem)) gitState.error = problem.message || t("无法读取 Git 状态");
     renderGit();
   }
+}
+
+function clearGitOnAccessDenied(problem) {
+  if (problem.status !== 403 ||
+      ![REMOTE_GIT_ACCESS_NOTICE, REMOTE_FILE_ACCESS_NOTICE].includes(problem.message)) return false;
+  gitState.status = null;
+  gitState.selectedDiff = null;
+  gitState.diff = null;
+  gitState.diffError = "";
+  gitState.diffLoading = false;
+  gitState.loading = false;
+  gitState.pending = false;
+  gitState.generatingMessage = false;
+  gitState.confirmDiscard = null;
+  gitState.serial += 1;
+  gitState.diffSerial += 1;
+  gitState.generateSerial += 1;
+  gitState.error = problem.message;
+  return true;
 }
 
 function pruneGitSelectedDiff(status) {
@@ -4201,7 +5257,9 @@ async function loadGitDiff(selection) {
   } catch (problem) {
     if (serial !== gitState.diffSerial) return;
     gitState.diffLoading = false;
-    gitState.diffError = problem.message || t("无法读取文件差异");
+    if (!clearGitOnAccessDenied(problem)) {
+      gitState.diffError = problem.message || t("无法读取文件差异");
+    }
     renderGit();
   }
 }
@@ -4236,7 +5294,7 @@ async function runGitAction(action) {
   } catch (problem) {
     if (serial !== gitState.serial) return;
     gitState.pending = false;
-    gitState.error = problem.message || t("操作失败");
+    if (!clearGitOnAccessDenied(problem)) gitState.error = problem.message || t("操作失败");
     renderGit();
   }
 }
@@ -4266,7 +5324,7 @@ async function generateGitCommitMessage() {
   } catch (problem) {
     if (serial !== gitState.generateSerial) return;
     gitState.generatingMessage = false;
-    gitState.error = problem.message || t("操作失败");
+    if (!clearGitOnAccessDenied(problem)) gitState.error = problem.message || t("操作失败");
     renderGit();
   }
 }
@@ -4305,7 +5363,7 @@ function renderGitDiffCard() {
   if (gitState.diffLoading) {
     card.append(element("p", t("正在加载差异…"), "session-hint"));
   } else if (gitState.diffError) {
-    card.append(element("p", gitState.diffError, "notice"));
+    card.append(element("p", t(gitState.diffError), "notice"));
   } else if (gitState.diff?.binary) {
     card.append(element("p", t("二进制文件，无法显示文本差异。"), "session-hint"));
   } else if (!gitState.diff?.diff) {
@@ -4450,7 +5508,7 @@ function renderGit() {
 
   const errorBanner = $("git-error");
   errorBanner.hidden = !gitState.error;
-  if (gitState.error) setText(errorBanner, gitState.error);
+  if (gitState.error) setText(errorBanner, t(gitState.error));
 
   const noticeBanner = $("git-notice");
   noticeBanner.hidden = Boolean(gitState.error) || !gitState.notice;
@@ -4464,7 +5522,7 @@ function renderGit() {
     return;
   }
   if (!st) {
-    body.append(element("p", t(gitState.loading ? "正在读取 Git 状态…" : "无法读取 Git 状态"), "git-empty"));
+    if (!gitState.error) body.append(element("p", t(gitState.loading ? "正在读取 Git 状态…" : "无法读取 Git 状态"), "git-empty"));
     return;
   }
   if (!st.is_repo) {

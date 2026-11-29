@@ -4,6 +4,7 @@ use super::attachments::{HistoryImage, InlineImage, MAX_ENCODED_IMAGE_BYTES, Use
 use super::work::{Agent, AgentStatus, MAX_STEP_TEXT, Step, StepStatus};
 use super::*;
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 const CONTROL: Duration = Duration::from_secs(18);
 
@@ -580,12 +581,20 @@ fn antigravity_quota_limit(group: &Value) -> Option<QuotaLimit> {
     (!windows.is_empty()).then_some(QuotaLimit { name, windows })
 }
 
-pub(super) fn models() -> Result<ModelCatalog, String> {
-    let cwd = std::env::temp_dir();
-    let cancel = AtomicBool::new(false);
-    let mut rpc = connect(&cwd, &cancel, None)?;
-    let config = rpc.control("session/new", json!({"cwd":cwd,"mcpServers":[]}), &cancel)?;
-    let thought = config_option(&config, "thought_level");
+#[derive(Clone, Default)]
+struct ModelCapabilities {
+    reasoning_efforts: Vec<ReasoningChoice>,
+    default_reasoning_effort: Option<String>,
+    fast_mode: bool,
+    default_fast_mode: Option<bool>,
+}
+
+fn config_value<'a>(config: &'a Value, category: &str) -> Option<&'a str> {
+    config_option(config, category).and_then(|option| option["currentValue"].as_str())
+}
+
+fn model_capabilities(config: &Value) -> ModelCapabilities {
+    let thought = config_option(config, "thought_level");
     let reasoning_efforts: Vec<_> = option_values(thought)
         .filter_map(|row| {
             let id = row["value"].as_str()?;
@@ -595,48 +604,176 @@ pub(super) fn models() -> Result<ModelCatalog, String> {
             })
         })
         .collect();
-    let speed = config_option(&config, "speed");
-    let fast_mode = speed_value(speed, true).is_some() && speed_value(speed, false).is_some();
-    let default_model = current_model(&config);
     let default_reasoning_effort = thought
         .and_then(|option| option["currentValue"].as_str())
-        .filter(|value| reasoning_efforts.iter().any(|choice| choice.id == *value));
-    let default_fast_mode = speed
-        .and_then(|option| option["currentValue"].as_str())
-        .and_then(|value| {
-            [false, true]
-                .into_iter()
-                .find(|&fast| speed_value(speed, fast) == Some(value))
-        });
-    let models = option_values(config_option(&config, "model"))
+        .filter(|value| reasoning_efforts.iter().any(|choice| choice.id == *value))
+        .map(str::to_owned);
+    let speed = config_option(config, "speed");
+    let fast_mode = speed_value(speed, true).is_some() && speed_value(speed, false).is_some();
+    let default_fast_mode = fast_mode
+        .then(|| {
+            speed
+                .and_then(|option| option["currentValue"].as_str())
+                .and_then(|value| {
+                    [false, true]
+                        .into_iter()
+                        .find(|&fast| speed_value(speed, fast) == Some(value))
+                })
+        })
+        .flatten();
+    ModelCapabilities {
+        reasoning_efforts,
+        default_reasoning_effort,
+        fast_mode,
+        default_fast_mode,
+    }
+}
+
+fn apply_config_option(
+    live: &mut Value,
+    set_option: &mut impl FnMut(&str, &str) -> Option<Value>,
+    category: &str,
+    value: &str,
+) -> bool {
+    let Some(option) = config_option(live, category) else {
+        return false;
+    };
+    if option["currentValue"] == value {
+        return true;
+    }
+    let Some(config_id) = option["id"].as_str().map(str::to_owned) else {
+        return false;
+    };
+    let Some(mut updated) = set_option(&config_id, value) else {
+        return false;
+    };
+    if updated["configOptions"].is_array() {
+        live["configOptions"] = updated["configOptions"].take();
+        true
+    } else {
+        false
+    }
+}
+
+fn catalog_from_session(
+    initial: &Value,
+    mut set_option: impl FnMut(&str, &str) -> Option<Value>,
+) -> Result<ModelCatalog, String> {
+    let entries: Vec<_> = option_values(config_option(initial, "model"))
         .filter_map(|row| {
             let id = reported_model(&row["value"])?;
             let label = row["name"].as_str().unwrap_or(id);
-            let current = Some(id) == default_model;
-            Some(Model {
-                id: id.into(),
-                label: label.into(),
-                reasoning_efforts: reasoning_efforts.clone(),
-                default_reasoning_effort: default_reasoning_effort
-                    .filter(|_| current)
-                    .map(str::to_owned),
-                fast_mode,
-                default_fast_mode: default_fast_mode.filter(|_| current && fast_mode),
-            })
+            Some((id.to_owned(), label.to_owned()))
         })
-        .collect::<Vec<_>>();
-    if let Some(id) = config["sessionId"].as_str() {
-        let _ = rpc.send(json!({"id":900001,"method":"session/close","params":{"sessionId":id}}));
-    }
-    if models.is_empty() {
+        .collect();
+    if entries.is_empty() {
         return Err("Antigravity CLI 未报告可切换的模型".into());
     }
+    let default_model = current_model(initial).map(str::to_owned);
+    let initial_caps = model_capabilities(initial);
+    let initial_thought = config_value(initial, "thought_level").map(str::to_owned);
+    let initial_speed = config_value(initial, "speed").map(str::to_owned);
+    let can_probe = config_option(initial, "model")
+        .and_then(|option| option["id"].as_str())
+        .is_some();
+    let mut live = initial.clone();
+    let models = entries
+        .into_iter()
+        .map(|(id, label)| {
+            let current = Some(id.as_str()) == default_model.as_deref();
+            let capabilities = if current {
+                initial_caps.clone()
+            } else if can_probe {
+                let mut baseline_ready =
+                    config_value(&live, "thought_level") == initial_thought.as_deref()
+                        && config_value(&live, "speed") == initial_speed.as_deref();
+                if !baseline_ready {
+                    if let Some(base) = default_model.as_deref() {
+                        let _ = apply_config_option(&mut live, &mut set_option, "model", base);
+                    }
+                    if let Some(thought) = initial_thought.as_deref() {
+                        let _ = apply_config_option(
+                            &mut live,
+                            &mut set_option,
+                            "thought_level",
+                            thought,
+                        );
+                    }
+                    if let Some(speed) = initial_speed.as_deref() {
+                        let _ = apply_config_option(&mut live, &mut set_option, "speed", speed);
+                    }
+                    baseline_ready =
+                        config_value(&live, "thought_level") == initial_thought.as_deref()
+                            && config_value(&live, "speed") == initial_speed.as_deref();
+                }
+                if apply_config_option(&mut live, &mut set_option, "model", &id)
+                    && current_model(&live) == Some(id.as_str())
+                {
+                    let mut probed = model_capabilities(&live);
+                    if !baseline_ready {
+                        probed.default_reasoning_effort = None;
+                        probed.default_fast_mode = None;
+                    }
+                    probed
+                } else {
+                    ModelCapabilities {
+                        reasoning_efforts: initial_caps.reasoning_efforts.clone(),
+                        default_reasoning_effort: None,
+                        fast_mode: initial_caps.fast_mode,
+                        default_fast_mode: None,
+                    }
+                }
+            } else {
+                ModelCapabilities {
+                    reasoning_efforts: initial_caps.reasoning_efforts.clone(),
+                    default_reasoning_effort: None,
+                    fast_mode: initial_caps.fast_mode,
+                    default_fast_mode: None,
+                }
+            };
+            Model {
+                id,
+                label,
+                reasoning_efforts: capabilities.reasoning_efforts,
+                default_reasoning_effort: capabilities.default_reasoning_effort,
+                fast_mode: capabilities.fast_mode,
+                default_fast_mode: capabilities.default_fast_mode,
+            }
+        })
+        .collect();
     Ok(ModelCatalog {
         models,
-        default_model: default_model.map(str::to_owned),
-        permission_modes: permission_modes(&config),
+        default_model,
+        permission_modes: permission_modes(initial),
         ..Default::default()
     })
+}
+
+pub(super) fn models() -> Result<ModelCatalog, String> {
+    let cwd = std::env::temp_dir();
+    let cancel = AtomicBool::new(false);
+    let mut rpc = connect(&cwd, &cancel, None)?;
+    let config = rpc.control("session/new", json!({"cwd":cwd,"mcpServers":[]}), &cancel)?;
+    let session_id = config["sessionId"].as_str().map(str::to_owned);
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let result = catalog_from_session(&config, |config_id, value| {
+        let session_id = session_id.as_deref()?;
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        let frame = rpc
+            .request(
+                "session/set_config_option",
+                json!({"sessionId":session_id,"configId":config_id,"value":value}),
+                &cancel,
+                Some(remaining),
+                Rpc::reject,
+            )
+            .ok()?;
+        rpc_result(frame, "session/set_config_option").ok()
+    });
+    if let Some(id) = session_id {
+        let _ = rpc.send(json!({"id":900001,"method":"session/close","params":{"sessionId":id}}));
+    }
+    result
 }
 
 pub(super) fn run(request: &TurnRequest, turn: &Turn<'_>) -> Result<(), String> {
@@ -764,13 +901,17 @@ pub(super) fn run(request: &TurnRequest, turn: &Turn<'_>) -> Result<(), String> 
         "session/prompt",
         json!({"sessionId":session_id,"prompt":blocks}),
     )?;
-    let mut questions = HashMap::new();
-    let mut agent_calls = HashSet::new();
-    let mut thoughts = ThoughtStream::new(uuid::Uuid::new_v4().to_string());
+    let mut updates = PromptUpdates {
+        tool_calls: HashMap::new(),
+        questions: HashMap::new(),
+        agent_calls: HashSet::new(),
+        thoughts: ThoughtStream::new(uuid::Uuid::new_v4().to_string()),
+        permissions: Default::default(),
+    };
     let mut steering: Option<SteeringRequest> = None;
     loop {
         if let Err(error) = check_cancel(turn.cancel) {
-            let _ = rpc.send(json!({"method":"session/cancel","params":{"sessionId":session_id}}));
+            updates.cancel(&rpc, &session_id, active_prompt);
             return Err(error);
         }
         if steering.is_none()
@@ -799,7 +940,7 @@ pub(super) fn run(request: &TurnRequest, turn: &Turn<'_>) -> Result<(), String> 
             Ok(Ok(frame)) if frame.get("method").is_none() && frame["id"] == active_prompt => {
                 let result = prompt_result(frame);
                 if result.is_ok()
-                    && let Some(step) = thoughts.finish()
+                    && let Some(step) = updates.thoughts.finish()
                 {
                     turn.send(Event::Step(step));
                 }
@@ -832,27 +973,16 @@ pub(super) fn run(request: &TurnRequest, turn: &Turn<'_>) -> Result<(), String> 
                 });
             }
             Ok(Ok(frame)) => {
-                if let Err(error) = observe(
-                    &rpc,
-                    frame,
-                    &session_id,
-                    turn,
-                    &mut questions,
-                    &mut agent_calls,
-                    &mut thoughts,
-                ) {
+                if let Err(error) = observe(&rpc, frame, &session_id, turn, &mut updates) {
                     if turn.cancel.load(Ordering::Acquire) {
-                        let _ = rpc.send(
-                            json!({"method":"session/cancel","params":{"sessionId":session_id}}),
-                        );
+                        updates.cancel(&rpc, &session_id, active_prompt);
                     }
                     return Err(error);
                 }
             }
             Ok(Err(error)) => {
                 if turn.cancel.load(Ordering::Acquire) {
-                    let _ = rpc
-                        .send(json!({"method":"session/cancel","params":{"sessionId":session_id}}));
+                    updates.cancel(&rpc, &session_id, active_prompt);
                 }
                 return Err(error);
             }
@@ -889,14 +1019,54 @@ fn prompt_result(frame: Value) -> Result<(), String> {
     }
 }
 
+struct PromptUpdates {
+    tool_calls: HashMap<String, Value>,
+    questions: HashMap<String, Value>,
+    agent_calls: HashSet<String>,
+    thoughts: ThoughtStream,
+    permissions: Arc<Mutex<HashSet<Value>>>,
+}
+
+impl PromptUpdates {
+    fn cancel(&self, rpc: &Rpc, session: &str, prompt: u32) {
+        let _ = rpc.send(json!({"method":"session/cancel","params":{"sessionId":session}}));
+        let pending = std::mem::take(&mut *self.permissions.lock().unwrap());
+        if pending.is_empty() {
+            return;
+        }
+        for id in pending {
+            let _ = cancel_permission(rpc, &id);
+        }
+        // Give the CLI time to consume the cancellation replies before Process kills it.
+        let until = Instant::now() + Duration::from_millis(300);
+        while let Some(timeout) = until.checked_duration_since(Instant::now())
+            && let Ok(Ok(frame)) = rpc.process.lines.recv_timeout(timeout)
+        {
+            if frame.get("method").is_none() && frame["id"] == prompt {
+                break;
+            }
+        }
+    }
+}
+
+fn cancel_permission(rpc: &Rpc, id: &Value) -> Result<(), String> {
+    rpc.send(json!({"id":id,"result":{"outcome":{"outcome":"cancelled"}}}))
+}
+
+fn update_tool_details(details: &mut Value, update: &Value) {
+    for key in ["title", "kind", "rawInput", "locations", "content"] {
+        if let Some(value) = update.get(key).filter(|value| !value.is_null()) {
+            details[key] = value.clone();
+        }
+    }
+}
+
 fn observe(
     rpc: &Rpc,
     frame: Value,
     session: &str,
     turn: &Turn<'_>,
-    questions: &mut HashMap<String, Value>,
-    agent_calls: &mut HashSet<String>,
-    thoughts: &mut ThoughtStream,
+    updates: &mut PromptUpdates,
 ) -> Result<(), String> {
     let params = &frame["params"];
     if params["sessionId"] != session {
@@ -912,13 +1082,13 @@ fn observe(
                 )));
             }
             if let Some(text) = thought_chunk(update) {
-                turn.send(Event::Step(thoughts.append(text).clone()));
+                turn.send(Event::Step(updates.thoughts.append(text).clone()));
             } else if thought_boundary(update)
-                && let Some(step) = thoughts.finish()
+                && let Some(step) = updates.thoughts.finish()
             {
                 turn.send(Event::Step(step));
             }
-            let changes = thoughts.changes(update);
+            let changes = updates.thoughts.changes(update);
             if !changes.is_empty() {
                 turn.send(Event::Changes(changes));
             }
@@ -927,30 +1097,36 @@ fn observe(
                 Some("tool_call" | "tool_call_update")
             ) && let Some(id) = update["toolCallId"].as_str()
             {
+                let status = match update["status"].as_str() {
+                    Some("completed") => StepStatus::Complete,
+                    Some("failed") => StepStatus::Failed,
+                    _ => StepStatus::Running,
+                };
+                if status == StepStatus::Running {
+                    update_tool_details(updates.tool_calls.entry(id.into()).or_default(), update);
+                } else {
+                    updates.tool_calls.remove(id);
+                }
                 turn.send(Event::Step(Step {
                     id: id.into(),
                     kind: work::StepKind::Tool,
-                    status: match update["status"].as_str() {
-                        Some("completed") => StepStatus::Complete,
-                        Some("failed") => StepStatus::Failed,
-                        _ => StepStatus::Running,
-                    },
+                    status,
                     after: None,
                     text_offset: None,
                     text: short(update["title"].as_str().unwrap_or_default(), 200),
                     exit_code: None,
                 }));
             }
-            if let Some(agent) = subagent_tool(update, agent_calls) {
+            if let Some(agent) = subagent_tool(update, &mut updates.agent_calls) {
                 turn.send(Event::Agent(agent));
             }
             if update["sessionUpdate"] == "tool_call_update"
                 && matches!(update["status"].as_str(), Some("completed" | "failed"))
                 && let Some(id) = update["toolCallId"]
                     .as_str()
-                    .and_then(|id| questions.remove(id))
+                    .and_then(|id| updates.questions.remove(id))
             {
-                turn.send(Event::ResolveQuestion(id));
+                turn.send(Event::ResolveRequest(id));
             }
             if update["sessionUpdate"] == "session_info_update" {
                 if let Some(title) = update["title"]
@@ -973,40 +1149,68 @@ fn observe(
         Some("elicitation/create") if params["mode"] == "form" => {
             if let Some(id) = frame.get("id") {
                 if let Some(tool) = params["toolCallId"].as_str() {
-                    questions.insert(tool.to_owned(), id.clone());
+                    updates.questions.insert(tool.to_owned(), id.clone());
                 }
                 ask(rpc, turn, id, &params["requestedSchema"])?;
             }
         }
         Some("session/request_permission") => {
+            let Some(id) = frame.get("id") else {
+                return Ok(());
+            };
+            let pending = updates.permissions.clone();
+            if !pending.lock().unwrap().insert(id.clone()) {
+                return Ok(());
+            }
             let call = &params["toolCall"];
+            let mut details = call["toolCallId"]
+                .as_str()
+                .and_then(|id| updates.tool_calls.get(id))
+                .cloned()
+                .unwrap_or_default();
+            update_tool_details(&mut details, call);
+            let title = details["title"].as_str().unwrap_or("Antigravity 操作");
             let choices = params["options"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .filter_map(|option| {
                     let id = option["optionId"].as_str()?;
-                    let name = option["name"].as_str().unwrap_or(id);
                     let kind = option["kind"].as_str().unwrap_or_default();
-                    Some((format!("{name} · {kind} [{id}]"), json!(id)))
+                    let label = option["name"].as_str().unwrap_or(id);
+                    Some((
+                        ApprovalOption {
+                            id: id.into(),
+                            label: label.into(),
+                            kind: kind.into(),
+                        },
+                        json!(id),
+                    ))
                 })
                 .collect();
             let writer = rpc.process.writer.clone();
-            let response_id = frame["id"].clone();
+            let response_id = id.clone();
             if !turn.native_decision(
-                frame["id"].clone(),
-                call["title"].as_str().unwrap_or("Antigravity 操作"),
-                serde_json::to_string_pretty(call).unwrap_or_default(),
+                id.clone(),
+                title,
+                serde_json::to_string_pretty(&details).unwrap_or_default(),
                 choices,
-                move |id| {
+                move |option| {
+                    let mut pending = pending.lock().unwrap();
+                    if !pending.contains(&response_id) {
+                        return Err("CLI 已结束这次请求".into());
+                    }
                     Process::send_to(
                         &writer,
                         json!({"jsonrpc":"2.0","id":response_id,
-                    "result":{"outcome":{"outcome":"selected","optionId":id}}}),
-                    )
+                    "result":{"outcome":{"outcome":"selected","optionId":option}}}),
+                    )?;
+                    pending.remove(&response_id);
+                    Ok(())
                 },
             ) {
-                rpc.send(json!({"id":frame["id"],"result":{"outcome":{"outcome":"cancelled"}}}))?;
+                updates.permissions.lock().unwrap().remove(id);
+                cancel_permission(rpc, id)?;
             }
         }
         _ => return rpc.reject(frame),
@@ -1139,5 +1343,137 @@ mod native_diff_tests {
         update["toolCallId"] = json!("failed-edit");
         update["status"] = json!("failed");
         assert!(stream.changes(&update).is_empty());
+    }
+
+    #[test]
+    fn catalog_probes_each_model_thought_level_without_leaking_state() {
+        let model_options = json!([
+            {"value": "neon", "name": "Gemini 4 Neon"},
+            {"value": "carbon", "name": "Gemini 4 Carbon"},
+            {"value": "orchestrator", "name": "Orchestrator"},
+            {"value": "flash", "name": "Gemini 3.8 Flash"},
+        ]);
+        let make_config = |model: &str, thought: Option<&str>| {
+            let mut options = vec![json!({
+                "id": "model",
+                "category": "model",
+                "currentValue": model,
+                "options": model_options,
+            })];
+            match model {
+                "neon" => options.push(json!({
+                    "id": "thought_level",
+                    "category": "thought_level",
+                    "currentValue": thought.unwrap_or("medium"),
+                    "options": [
+                        {"value": "low", "name": "Low"},
+                        {"value": "medium", "name": "Medium"},
+                        {"value": "high", "name": "High"},
+                        {"value": "xhigh", "name": "Extra"},
+                    ],
+                })),
+                "carbon" | "flash" => {
+                    let clamped = match thought {
+                        Some("xhigh") => "high",
+                        Some(level) => level,
+                        None => "medium",
+                    };
+                    options.push(json!({
+                        "id": "thought_level",
+                        "category": "thought_level",
+                        "currentValue": clamped,
+                        "options": [
+                            {"value": "low", "name": "Low"},
+                            {"value": "medium", "name": "Medium"},
+                            {"value": "high", "name": "High"},
+                        ],
+                    }));
+                }
+                _ => {}
+            }
+            json!({"sessionId": "s1", "configOptions": options})
+        };
+
+        let mut current_model = "neon".to_owned();
+        let mut current_thought = Some("xhigh".to_owned());
+        let initial = make_config(&current_model, current_thought.as_deref());
+        let catalog = catalog_from_session(&initial, |config_id, value| {
+            match config_id {
+                "model" => {
+                    current_model = value.to_owned();
+                    current_thought = match value {
+                        "orchestrator" => None,
+                        "carbon" | "flash" => Some(match current_thought.as_deref() {
+                            Some("xhigh") => "high".into(),
+                            Some(level) => level.into(),
+                            None => "medium".into(),
+                        }),
+                        _ => Some(current_thought.clone().unwrap_or_else(|| "medium".into())),
+                    };
+                }
+                "thought_level" => current_thought = Some(value.to_owned()),
+                _ => return None,
+            }
+            Some(make_config(&current_model, current_thought.as_deref()))
+        })
+        .unwrap();
+
+        let by_id = |id: &str| catalog.models.iter().find(|model| model.id == id).unwrap();
+        assert_eq!(by_id("neon").default_reasoning_effort.as_deref(), Some("xhigh"));
+        assert_eq!(by_id("neon").reasoning_efforts.len(), 4);
+        assert_eq!(by_id("carbon").default_reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(by_id("carbon").reasoning_efforts.len(), 3);
+        assert_eq!(by_id("orchestrator").default_reasoning_effort, None);
+        assert!(by_id("orchestrator").reasoning_efforts.is_empty());
+        // Restoring the initial baseline prevents orchestrator from dropping flash to "medium".
+        assert_eq!(by_id("flash").default_reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(by_id("flash").reasoning_efforts.len(), 3);
+    }
+
+    #[test]
+    fn catalog_discovers_efforts_when_default_model_has_no_thought_level() {
+        let model_options = json!([
+            {"value": "fixed", "name": "Fixed Model"},
+            {"value": "thinking", "name": "Thinking Model"},
+        ]);
+        let initial = json!({
+            "sessionId": "s2",
+            "configOptions": [{
+                "id": "model",
+                "category": "model",
+                "currentValue": "fixed",
+                "options": model_options,
+            }],
+        });
+        let catalog = catalog_from_session(&initial, |config_id, value| {
+            assert_eq!(config_id, "model");
+            if value == "thinking" {
+                Some(json!({
+                    "configOptions": [
+                        {"id": "model", "category": "model", "currentValue": "thinking", "options": model_options},
+                        {
+                            "id": "thought_level",
+                            "category": "thought_level",
+                            "currentValue": "medium",
+                            "options": [
+                                {"value": "low", "name": "Low"},
+                                {"value": "medium", "name": "Medium"},
+                                {"value": "high", "name": "High"},
+                            ],
+                        },
+                    ],
+                }))
+            } else {
+                Some(initial.clone())
+            }
+        })
+        .unwrap();
+
+        let fixed = catalog.models.iter().find(|model| model.id == "fixed").unwrap();
+        assert!(fixed.reasoning_efforts.is_empty());
+        assert_eq!(fixed.default_reasoning_effort, None);
+        let thinking = catalog.models.iter().find(|model| model.id == "thinking").unwrap();
+        assert_eq!(thinking.reasoning_efforts.len(), 3);
+        assert_eq!(thinking.default_reasoning_effort.as_deref(), Some("medium"));
     }
 }

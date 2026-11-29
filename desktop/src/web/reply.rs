@@ -1,3 +1,4 @@
+use super::ApiError;
 use crate::engine::{
     attachments::{
         HistoryImage, ImageAttachment, InlineImage, MAX_ENCODED_IMAGE_BYTES,
@@ -12,10 +13,16 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Instant,
 };
 use url::Url;
+
+const MAX_IMAGE_PREVIEWS: usize = 512;
+const MAX_DOCUMENT_PREVIEWS: usize = 2048;
 
 #[derive(Serialize)]
 pub(super) struct Rendered {
@@ -99,6 +106,7 @@ impl PreviewCache {
 #[derive(Default)]
 pub(super) struct Previews {
     nonce: uuid::Uuid,
+    generation: AtomicU64,
     cache: Mutex<PreviewCache>,
     documents: Mutex<PreviewCache>,
 }
@@ -112,7 +120,10 @@ impl Previews {
     }
 
     pub(super) fn revision(&self, revision: Option<String>) -> Option<String> {
-        revision.map(|revision| format!("{}-{revision}", self.nonce.simple()))
+        revision.map(|revision| {
+            let generation = self.generation.load(Ordering::Relaxed);
+            format!("{}-{generation}-{revision}", self.nonce.simple())
+        })
     }
 
     pub(super) fn for_workspace(&self, cwd: &Path) -> ReplyRenderer<'_> {
@@ -147,9 +158,9 @@ impl Previews {
     fn insert(&self, key: String, source: PreviewSource) -> String {
         let now = Instant::now();
         let (cache, max_entries, route) = if matches!(&source, PreviewSource::Text { .. }) {
-            (&self.documents, 2048, "/api/file-previews")
+            (&self.documents, MAX_DOCUMENT_PREVIEWS, "/api/file-previews")
         } else {
-            (&self.cache, 512, "/api/previews")
+            (&self.cache, MAX_IMAGE_PREVIEWS, "/api/previews")
         };
         let mut cache = cache.lock().unwrap();
         if let Some(entry) = cache.entries.get_mut(&key) {
@@ -171,6 +182,8 @@ impl Previews {
                     break;
                 };
                 cache.encoded_bytes -= cache.entries.remove(&oldest).unwrap().source.encoded_len();
+                // A subsequent history check can re-register previews for unchanged messages.
+                self.generation.fetch_add(1, Ordering::Relaxed);
             }
             cache.encoded_bytes += size;
             cache.entries.insert(
@@ -208,19 +221,29 @@ impl Previews {
         }
     }
 
-    pub(super) fn image(&self, key: &str) -> Option<ImageAttachment> {
-        let source = self.cache.lock().unwrap().source(key)?;
-        match source {
-            PreviewSource::File { path, root } => {
-                let resolved = path.canonicalize().ok()?;
-                if resolved != path || !resolved.starts_with(&root) || !is_image_file(&resolved) {
-                    return None;
-                }
-                ImageAttachment::from_file(resolved).ok()
+    pub(super) fn image(
+        &self,
+        key: &str,
+        allow_files: bool,
+    ) -> Result<Option<ImageAttachment>, ApiError> {
+        let Some(source) = self.cache.lock().unwrap().source(key) else {
+            return Ok(None);
+        };
+        let image = match source {
+            PreviewSource::File { .. } if !allow_files => {
+                return Err(ApiError::RemoteFileAccessDisabled);
             }
+            PreviewSource::File { path, root } => path
+                .canonicalize()
+                .ok()
+                .filter(|resolved| {
+                    *resolved == path && resolved.starts_with(&root) && is_image_file(resolved)
+                })
+                .and_then(|resolved| ImageAttachment::from_file(resolved).ok()),
             PreviewSource::Inline(image) => image.decode().ok(),
             PreviewSource::Text { .. } => None,
-        }
+        };
+        Ok(image)
     }
 
     pub(super) fn file(&self, key: &str) -> Option<Result<FilePreview, &'static str>> {
@@ -531,4 +554,43 @@ fn is_image_file(path: &Path) -> bool {
         && path
             .metadata()
             .is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_IMAGE_SOURCE_BYTES as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transcript_revision_tracks_eviction_in_both_preview_registries() {
+        let previews = Previews::new();
+        let revision = || previews.revision(Some("history".to_owned()));
+        let root = PathBuf::from("workspace");
+        let sources = [
+            (
+                MAX_IMAGE_PREVIEWS,
+                PreviewSource::File {
+                    path: root.join("preview.png"),
+                    root: root.clone(),
+                },
+            ),
+            (
+                MAX_DOCUMENT_PREVIEWS,
+                PreviewSource::Text {
+                    path: root.join("details.md"),
+                    root,
+                },
+            ),
+        ];
+        for (limit, source) in sources {
+            let initial = revision();
+            for index in 0..limit {
+                previews.insert(index.to_string(), source.clone());
+            }
+            previews.insert("0".to_owned(), source.clone());
+            assert_eq!(revision(), initial);
+
+            previews.insert(limit.to_string(), source);
+            assert_ne!(revision(), initial);
+        }
+    }
 }

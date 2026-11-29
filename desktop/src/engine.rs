@@ -313,6 +313,8 @@ pub struct Transcript {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct TurnRequest {
     pub provider: Provider,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_message_id: Option<uuid::Uuid>,
     #[serde(default)]
     pub session_id: Option<String>,
     pub cwd: PathBuf,
@@ -393,6 +395,15 @@ impl Question {
 pub type QuestionAnswers = BTreeMap<String, Vec<String>>;
 pub type QuestionReply = Box<dyn Fn(QuestionAnswers) -> Result<(), String> + Send>;
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ApprovalOption {
+    pub id: String,
+    pub label: String,
+    pub kind: String,
+}
+
+pub type ApprovalReply = Box<dyn Fn(&str) -> Result<(), String> + Send>;
+
 pub enum Event {
     Session {
         id: String,
@@ -421,12 +432,19 @@ pub enum Event {
         details: String,
         answer: SyncSender<bool>,
     },
+    ApproveOptions {
+        request_id: Value,
+        title: String,
+        details: String,
+        options: Vec<ApprovalOption>,
+        reply: ApprovalReply,
+    },
     Ask {
         request_id: Value,
         questions: Vec<Question>,
         reply: QuestionReply,
     },
-    ResolveQuestion(Value),
+    ResolveRequest(Value),
 }
 
 pub struct Turn<'a> {
@@ -464,36 +482,33 @@ impl Turn<'_> {
         id: Value,
         title: &str,
         details: String,
-        choices: Vec<(String, Value)>,
+        choices: Vec<(ApprovalOption, Value)>,
         reply: impl Fn(Value) -> Result<(), String> + Send + 'static,
     ) -> bool {
-        let options = choices
-            .iter()
-            .map(|(label, _)| QuestionOption {
-                label: label.clone(),
-                description: String::new(),
+        let mut ids = HashSet::new();
+        if choices.is_empty()
+            || choices.iter().any(|(option, _)| {
+                option.id.trim().is_empty()
+                    || option.label.trim().is_empty()
+                    || !ids.insert(&option.id)
             })
-            .collect();
-        self.ask(
-            id,
-            vec![Question {
-                id: "decision".into(),
-                header: title.into(),
-                text: format!("{title}\n\n{details}"),
-                options,
-                multiple: false,
-                allow_custom: false,
-                secret: false,
-            }],
-            move |answers| {
-                let selected = answers
-                    .get("decision")
-                    .and_then(|v| v.first())
-                    .and_then(|label| choices.iter().find(|(name, _)| name == label))
+        {
+            return false;
+        }
+        self.send(Event::ApproveOptions {
+            request_id: id,
+            title: short(title, 100),
+            details: cut(&details, 32_768).to_owned(),
+            options: choices.iter().map(|(option, _)| option.clone()).collect(),
+            reply: Box::new(move |id| {
+                let selected = choices
+                    .iter()
+                    .find(|(option, _)| option.id == id)
                     .ok_or("Invalid native decision")?;
                 reply(selected.1.clone())
-            },
-        )
+            }),
+        });
+        true
     }
 
     fn ask(

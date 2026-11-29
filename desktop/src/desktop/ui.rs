@@ -2,12 +2,12 @@ use super::thumbnails::{PromptImage, RemoteImage, ThumbnailSource};
 use super::{style::*, *};
 use crate::{
     engine::{
-        Question, QuestionAnswers, ReasoningChoice, Role,
+        PermissionChoice, Question, QuestionAnswers, ReasoningChoice, Role,
         attachments::UserAttachment,
         usage::TokenCounts,
         work::{Agent, AgentStatus, FileChange, ReplyPart, Step, StepKind, StepStatus, Work},
     },
-    service::{Delivery, Run},
+    service::{Approval, Delivery, Run},
 };
 use eframe::egui::{
     Align, Atom, AtomLayout, AtomLayoutResponse, Atoms, Button, Color32, FontId, Label, Layout,
@@ -67,6 +67,72 @@ fn action_dialog_primary(ui: &mut Ui, label: &str, enabled: bool) -> bool {
         )
     })
     .clicked()
+}
+
+fn render_approval(
+    ui: &mut Ui,
+    approval: &Approval,
+    mode: Option<&PermissionChoice>,
+    pending: bool,
+) -> Option<RunCommand> {
+    let palette = Palette::of(ui);
+    let language = Language::in_ui(ui);
+    surface(palette, palette.notice, Margin::same(13))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(language.format(
+                    "确认操作 · {title}",
+                    &[("title", language.text(&approval.title))],
+                ))
+                .strong(),
+            );
+            if let Some(mode) = mode {
+                ui.label(
+                    RichText::new(language.format(
+                        "当前回复使用{mode}。",
+                        &[("mode", language.text(&mode.label))],
+                    ))
+                    .color(palette.muted)
+                    .size(12.),
+                );
+            }
+            egui::ScrollArea::vertical()
+                .id_salt(&approval.id)
+                .max_height(150.)
+                .show(ui, |ui| {
+                    ui.label(RichText::new(&approval.details).monospace());
+                });
+
+            let mut decision = None;
+            ui.horizontal_wrapped(|ui| {
+                if approval.options.is_empty() {
+                    for (allow, label) in [
+                        (true, language.text("允许一次")),
+                        (false, language.text("拒绝")),
+                    ] {
+                        if ui.add_enabled(!pending, Button::new(label)).clicked() {
+                            decision = Some(RunCommand::Approve {
+                                approval_id: approval.id.clone(),
+                                allow,
+                            });
+                        }
+                    }
+                } else {
+                    for option in &approval.options {
+                        let button = Button::new(language.text(&option.label)).wrap();
+                        if ui.add_enabled(!pending, button).clicked() {
+                            decision = Some(RunCommand::ApproveOption {
+                                approval_id: approval.id.clone(),
+                                option_id: option.id.clone(),
+                            });
+                        }
+                    }
+                }
+            });
+            decision
+        })
+        .inner
 }
 
 enum ActionDialogChoice {
@@ -262,7 +328,120 @@ fn action_dialog_footer(
         .inner
 }
 
-fn startup_settings(ui: &mut Ui, draft: &mut StartupDraft, provider: Provider, new: bool) {
+fn startup_paths(raw: &str) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut items = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            items.push(trimmed.to_string());
+            if items.len() >= 16 {
+                break;
+            }
+        }
+    }
+    items
+}
+
+fn startup_path_list(
+    ui: &mut Ui,
+    palette: Palette,
+    language: Language,
+    label: &str,
+    add_label: &str,
+    raw: &mut String,
+    local_cwd: Option<&Path>,
+    pick_dirs: bool,
+) {
+    let mut items = startup_paths(raw);
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(language.text(label));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if let Some(cwd) = local_cwd {
+                if ui
+                    .add_enabled(
+                        items.len() < 16,
+                        Button::new(RichText::new(language.text(add_label)).small()),
+                    )
+                    .clicked()
+                {
+                    let mut dialog = rfd::FileDialog::new().set_title(language.text(add_label));
+                    if cwd.is_dir() {
+                        dialog = dialog.set_directory(cwd);
+                    }
+                    let picked: Vec<PathBuf> = if pick_dirs {
+                        dialog.pick_folder().into_iter().collect()
+                    } else {
+                        dialog.pick_files().unwrap_or_default()
+                    };
+                    for path in picked {
+                        let text = path.to_string_lossy().into_owned();
+                        if !items.contains(&text) && items.len() < 16 {
+                            items.push(text);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        });
+    });
+    if local_cwd.is_some() {
+        if items.is_empty() {
+            ui.label(
+                RichText::new(language.text("未添加"))
+                    .small()
+                    .color(palette.muted),
+            );
+        } else {
+            let mut remove = None;
+            for (index, path) in items.iter().enumerate() {
+                let name = Path::new(path)
+                    .file_name()
+                    .and_then(|value| value.to_str())
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or(path.as_str());
+                ui.horizontal(|ui| {
+                    let row_width = (ui.available_width() - 26.).max(40.);
+                    ui.add_sized(
+                        [row_width, 20.],
+                        Label::new(RichText::new(name).small().color(palette.ink)).truncate(),
+                    )
+                    .on_hover_text(path);
+                    if ui
+                        .small_button("×")
+                        .on_hover_text(language.text("移除"))
+                        .clicked()
+                    {
+                        remove = Some(index);
+                    }
+                });
+            }
+            if let Some(index) = remove {
+                items.remove(index);
+                changed = true;
+            }
+        }
+        if changed {
+            *raw = items.join("\n");
+        }
+    } else {
+        ui.add(
+            TextEdit::multiline(raw)
+                .desired_rows(2)
+                .desired_width(f32::INFINITY)
+                .hint_text(language.text("每行一个绝对路径")),
+        );
+    }
+}
+
+fn startup_settings(
+    ui: &mut Ui,
+    draft: &mut StartupDraft,
+    provider: Provider,
+    new: bool,
+    local_cwd: Option<&Path>,
+) {
     let language = Language::in_ui(ui);
     let palette = Palette::of(ui);
     ui.label(
@@ -270,19 +449,25 @@ fn startup_settings(ui: &mut Ui, draft: &mut StartupDraft, provider: Provider, n
             .small()
             .color(palette.muted),
     );
-    ui.label(language.text("附加目录"));
-    ui.add(
-        TextEdit::multiline(&mut draft.additional_directories)
-            .desired_rows(2)
-            .desired_width(f32::INFINITY)
-            .hint_text(language.text("每行一个绝对路径")),
+    startup_path_list(
+        ui,
+        palette,
+        language,
+        "附加目录",
+        "选择目录",
+        &mut draft.additional_directories,
+        local_cwd,
+        true,
     );
-    ui.label(language.text("文件上下文"));
-    ui.add(
-        TextEdit::multiline(&mut draft.context_files)
-            .desired_rows(2)
-            .desired_width(f32::INFINITY)
-            .hint_text(language.text("每行一个绝对路径")),
+    startup_path_list(
+        ui,
+        palette,
+        language,
+        "文件上下文",
+        "选择文件",
+        &mut draft.context_files,
+        local_cwd,
+        false,
     );
     if provider != Provider::Codex {
         ui.label(language.text("Agent 名称"));
@@ -536,17 +721,25 @@ pub(super) enum SettingsTab {
     #[default]
     General,
     Session,
+    Privacy,
     Cli,
     Updates,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 4] = [Self::General, Self::Session, Self::Cli, Self::Updates];
+    const ALL: [Self; 5] = [
+        Self::General,
+        Self::Session,
+        Self::Privacy,
+        Self::Cli,
+        Self::Updates,
+    ];
 
     fn label(self) -> &'static str {
         match self {
             Self::General => "通用",
             Self::Session => "会话",
+            Self::Privacy => "隐私",
             Self::Cli => "CLI",
             Self::Updates => "软件更新",
         }
@@ -777,17 +970,24 @@ impl Desktop {
                 let menu_press = chat_menu::begin(ui, ui.max_rect());
                 egui::ScrollArea::vertical()
                     .id_salt(("chat", self.epoch))
-                    .stick_to_bottom(!empty)
+                    .stick_to_bottom(!empty || !self.view.outgoing.is_empty())
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         if empty {
                             ui.add_space((ui.available_height() * 0.19).clamp(24., 104.));
                             centered(ui, 450., |ui| self.new_session_form(ui, ctx));
+                            if !self.view.outgoing.is_empty() {
+                                ui.add_space(20.);
+                                centered(ui, COLUMN, |ui| self.render_outgoing(ui));
+                            }
                         } else {
                             ui.add_space(24.);
                             centered(ui, COLUMN, |ui| self.conversation(ui));
                         }
                         ui.add_space(20.);
+                        if std::mem::take(&mut self.view.reveal_outgoing) {
+                            ui.scroll_to_cursor(Some(Align::Max));
+                        }
                     });
                 if let Some(path) = chat_menu::show(ui, menu_press) {
                     let cwd = self
@@ -1376,25 +1576,18 @@ impl Desktop {
         let language = self.language;
         let min_width = 240.;
         let max_width = (ctx.available_rect().width() - 480.).clamp(min_width, 420.);
-        let style = ctx.style();
-        // egui draws the resize edge with the panel's widget foreground strokes.
-        ctx.style_mut(|style| {
-            let widgets = &mut style.visuals.widgets;
-            widgets.hovered.fg_stroke.color = palette.line;
-            widgets.active.fg_stroke.color = palette.tint_line;
-        });
-        egui::SidePanel::left("sidebar")
-            .default_width(258.)
-            .width_range(min_width..=max_width)
-            .show_separator_line(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(palette.sidebar)
-                    .inner_margin(Margin::symmetric(13, 13)),
-            )
-            .show(ctx, |ui| {
-                ctx.set_style(style.clone());
-                ui.set_style(style);
+        show_side_panel(
+            ctx,
+            egui::SidePanel::left("sidebar")
+                .default_width(258.)
+                .width_range(min_width..=max_width)
+                .show_separator_line(false)
+                .frame(
+                    egui::Frame::new()
+                        .fill(palette.sidebar)
+                        .inner_margin(Margin::symmetric(13, 13)),
+                ),
+            |ui| {
                 #[cfg(target_os = "macos")]
                 {
                     let top = ui.max_rect().top() - 13.;
@@ -1599,7 +1792,8 @@ impl Desktop {
                         });
                     });
                 self.session_list(ui, ctx);
-            });
+            },
+        );
     }
 
     fn sidebar_native_search(&mut self, ui: &mut Ui, ctx: &egui::Context) {
@@ -1713,10 +1907,12 @@ impl Desktop {
                 && self.can_navigate_in_workspace()
             {
                 let query = self.native_search.query.clone();
+                self.park_outgoing();
                 self.begin_navigation();
                 let epoch = self.epoch;
                 self.view = View::new(Provider::Codex);
                 self.view.id = Some(id.clone());
+                self.restore_outgoing(ctx);
                 self.action_dialog = None;
                 self.note = None;
                 self.load_models(ctx, Provider::Codex, false);
@@ -2017,7 +2213,7 @@ impl Desktop {
         let language = Language::in_ui(ui);
         ui.label(RichText::new(language.text("新建会话")).size(31.));
         ui.add_space(16.);
-        ui.add_enabled_ui(!self.view.pending, |ui| {
+        ui.add_enabled_ui(!self.view.pending(), |ui| {
             ui.label(
                 RichText::new(language.text(if self.remote.is_some() {
                     "目标电脑的工作目录"
@@ -2151,7 +2347,14 @@ impl Desktop {
                 .id_salt(("startup settings", self.epoch, self.view.provider))
                 .default_open(false)
                 .show(ui, |ui| {
-                    startup_settings(ui, &mut self.view.startup, self.view.provider, true)
+                    let local_cwd = self.remote.is_none().then_some(self.folder.as_path());
+                    startup_settings(
+                        ui,
+                        &mut self.view.startup,
+                        self.view.provider,
+                        true,
+                        local_cwd,
+                    )
                 });
         });
     }
@@ -2233,6 +2436,54 @@ impl Desktop {
             ui.add_space(10.);
         }
         self.render_live(ui);
+        self.render_outgoing(ui);
+    }
+
+    fn render_outgoing(&mut self, ui: &mut Ui) {
+        let mut edit = None;
+        for message in &self.view.outgoing {
+            // Once the host publishes a queued message, its snapshot supplies the bubble.
+            if message.failure.is_none()
+                && self
+                    .view
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| message.visible_in(snapshot))
+            {
+                continue;
+            }
+            ui.push_id(("outgoing", message.id), |ui| {
+                let images: Vec<_> = message
+                    .draft
+                    .images
+                    .iter()
+                    .map(|image| PromptImage {
+                        name: image.name(),
+                        source: Some(ThumbnailSource::Sent(image.clone())),
+                    })
+                    .collect();
+                self.thumbnails.show(ui, &images, Role::User);
+                render_prompt_files(ui, &message.draft.local_files);
+                let status = match &message.failure {
+                    Some(failure) => PromptDelivery {
+                        label: failure.label(),
+                        detail: Some(&failure.detail),
+                        failed: true,
+                        editable: !self.view.pending(),
+                    },
+                    None => PromptDelivery::sending(),
+                };
+                if render_prompt_with_delivery(ui, &message.draft.text, Some(status)) {
+                    edit = Some(message.draft.clone());
+                }
+            });
+            ui.add_space(10.);
+        }
+        if let Some(mut draft) = edit {
+            draft.startup.clone_from(&self.view.startup);
+            self.view.show_draft(draft);
+            self.restore_composer_focus = true;
+        }
     }
 
     fn render_live(&mut self, ui: &mut Ui) {
@@ -2279,13 +2530,32 @@ impl Desktop {
         for (after, prompt, images, files, image_start) in std::iter::once(first).chain(follow_ups)
         {
             ui.push_id((&snapshot.run.id, after), |ui| {
-                self.thumbnails.show(
-                    ui,
-                    &run_images(run.as_deref(), remote, images, image_start),
-                    Role::User,
-                );
-                render_prompt_files(ui, files);
-                render_prompt(ui, prompt);
+                let delivery_unconfirmed =
+                    after.is_none() && initial_delivery_unconfirmed(snapshot);
+                if !delivery_unconfirmed
+                    || !self.view.outgoing.iter().any(|message| {
+                        !message.follow_up
+                            && message.failure.is_some()
+                            && message.visible_in(snapshot)
+                    })
+                {
+                    self.thumbnails.show(
+                        ui,
+                        &run_images(run.as_deref(), remote, images, image_start),
+                        Role::User,
+                    );
+                    render_prompt_files(ui, files);
+                    render_prompt_with_delivery(
+                        ui,
+                        prompt,
+                        delivery_unconfirmed.then_some(PromptDelivery {
+                            label: "发送未确认",
+                            detail: snapshot.error.as_deref(),
+                            failed: true,
+                            editable: false,
+                        }),
+                    );
+                }
                 for reply in &replies {
                     let file_links = ReplyFileLinks::new(cwd, self.remote.as_ref(), reply.work);
                     for step in reply.work.steps.iter().filter(|step| {
@@ -2320,6 +2590,44 @@ impl Desktop {
                 }
             });
         }
+        for entry in snapshot
+            .follow_ups
+            .iter()
+            .filter(|entry| entry.delivery != Delivery::Sent)
+        {
+            if entry.delivery == Delivery::Unsent
+                && self.view.outgoing.iter().any(|message| {
+                    message.failure.is_some() && message.follow_up_id.as_ref() == Some(&entry.id)
+                })
+            {
+                continue;
+            }
+            ui.push_id((&snapshot.run.id, &entry.id, "delivery"), |ui| {
+                self.thumbnails.show(
+                    ui,
+                    &run_images(run.as_deref(), remote, &entry.images, entry.image_start),
+                    Role::User,
+                );
+                render_prompt_files(ui, &entry.local_files);
+                let label = match (entry.delivery, entry.mode) {
+                    (Delivery::Unsent, SendMode::Steer) => "引导未确认",
+                    (Delivery::Unsent, SendMode::Queue) => "发送失败",
+                    (_, SendMode::Queue) => "队列中",
+                    (_, SendMode::Steer) => "正在引导",
+                };
+                render_prompt_with_delivery(
+                    ui,
+                    &entry.prompt,
+                    Some(PromptDelivery {
+                        label,
+                        detail: entry.error.as_deref(),
+                        failed: entry.delivery == Delivery::Unsent,
+                        editable: false,
+                    }),
+                );
+            });
+            ui.add_space(10.);
+        }
         if snapshot.status == Status::Running {
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new().size(14.).color(palette.accent));
@@ -2336,61 +2644,20 @@ impl Desktop {
                     .size(13.),
             );
         }
-        if let Some(error) = &snapshot.error {
+        if !initial_delivery_unconfirmed(snapshot)
+            && let Some(error) = &snapshot.error
+        {
             ui.label(RichText::new(language.text(error)).color(palette.warn));
         }
-        if let Some(approval) = &snapshot.approval {
-            let mut decision = None;
-            surface(palette, palette.notice, Margin::same(13)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(
-                    RichText::new(language.format(
-                        "确认操作 · {title}",
-                        &[("title", language.text(&approval.title))],
-                    ))
-                    .strong(),
-                );
-                if let Some(mode) = &snapshot.active_permission_mode {
-                    ui.label(
-                        RichText::new(language.format(
-                            "当前回复使用{mode}。",
-                            &[("mode", language.text(&mode.label))],
-                        ))
-                        .color(palette.muted)
-                        .size(12.),
-                    );
-                }
-                egui::ScrollArea::vertical()
-                    .id_salt(&approval.id)
-                    .max_height(150.)
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(&approval.details).monospace());
-                    });
-
-                ui.horizontal(|ui| {
-                    for (approved, label) in [
-                        (true, language.text("允许一次")),
-                        (false, language.text("拒绝")),
-                    ] {
-                        if ui
-                            .add_enabled(!self.run_command_pending, Button::new(label))
-                            .clicked()
-                        {
-                            decision = Some(approved);
-                        }
-                    }
-                });
-            });
-            if let Some(allow) = decision {
-                self.run_command(
-                    ui.ctx(),
-                    snapshot.run.id.clone(),
-                    RunCommand::Approve {
-                        approval_id: approval.id.clone(),
-                        allow,
-                    },
-                );
-            }
+        if let Some(approval) = &snapshot.approval
+            && let Some(command) = render_approval(
+                ui,
+                approval,
+                snapshot.active_permission_mode.as_ref(),
+                self.run_command_pending,
+            )
+        {
+            self.run_command(ui.ctx(), snapshot.run.id.clone(), command);
         }
     }
 
@@ -2408,7 +2675,7 @@ impl Desktop {
         let entries = snapshot
             .follow_ups
             .iter()
-            .filter(|entry| entry.delivery != Delivery::Sent)
+            .filter(|entry| entry.delivery == Delivery::Pending && entry.mode == SendMode::Queue)
             .collect::<Vec<_>>();
         if entries.is_empty() {
             return;
@@ -2440,14 +2707,13 @@ impl Desktop {
                         for entry in entries {
                             ui.push_id(&entry.id, |ui| {
                                 ui.separator();
-                                let queued = entry.mode == SendMode::Queue
-                                    && entry.delivery == Delivery::Pending;
                                 ui.horizontal(|ui| {
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if running && queued {
+                                        if running {
                                             if ui
                                                 .add_enabled(
-                                                    !self.view.pending && !self.run_command_pending,
+                                                    !self.view.pending()
+                                                        && !self.run_command_pending,
                                                     Button::new(language.text("撤回修改")).small(),
                                                 )
                                                 .clicked()
@@ -2477,31 +2743,18 @@ impl Desktop {
                                                 .join(" ");
                                             ui.add(Label::new(preview).truncate())
                                                 .on_hover_text(engine::cut(&entry.prompt, 1200));
-                                            let status = match (entry.delivery, entry.mode) {
-                                                (Delivery::Unsent, SendMode::Steer) => "引导未确认",
-                                                (Delivery::Unsent, SendMode::Queue) => "未发送",
-                                                (_, SendMode::Queue) => "队列中",
-                                                (_, SendMode::Steer) => "正在引导",
-                                            };
-                                            let mut details = language.text(status).to_owned();
+                                            let mut details = language.text("队列中").to_owned();
                                             for name in
                                                 entry.local_files.iter().map(LocalAttachment::name)
                                             {
                                                 details.push_str(" · ");
                                                 details.push_str(name);
                                             }
-                                            if let Some(error) = &entry.error {
-                                                details.push_str(" · ");
-                                                details.push_str(language.text(error));
-                                            }
-                                            let color = if entry.error.is_some() {
-                                                palette.warn
-                                            } else {
-                                                palette.muted
-                                            };
                                             ui.add(
                                                 Label::new(
-                                                    RichText::new(&details).size(11.).color(color),
+                                                    RichText::new(&details)
+                                                        .size(11.)
+                                                        .color(palette.muted),
                                                 )
                                                 .truncate(),
                                             )
@@ -2585,7 +2838,7 @@ impl Desktop {
                     if !self.view.other_drafts.is_empty()
                         && ui
                             .add_enabled(
-                                !self.view.pending,
+                                !self.view.pending(),
                                 Button::new(language.text("切换草稿")).small(),
                             )
                             .clicked()
@@ -2627,12 +2880,19 @@ impl Desktop {
                                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                                 .show(|ui| {
                                     ui.set_width(300.);
-                                    ui.add_enabled_ui(!self.view.pending, |ui| {
+                                    ui.add_enabled_ui(!self.view.pending(), |ui| {
+                                        let local_cwd = self.remote.is_none().then(|| {
+                                            self.view
+                                                .session
+                                                .as_ref()
+                                                .map_or(self.folder.as_path(), |s| s.cwd.as_path())
+                                        });
                                         startup_settings(
                                             ui,
                                             &mut self.view.startup,
                                             self.view.provider,
                                             false,
+                                            local_cwd,
                                         )
                                     });
                                 });
@@ -2640,7 +2900,7 @@ impl Desktop {
                     });
 
                     let has_draft = self.view.has_draft();
-                    let ready = !self.view.pending
+                    let ready = !self.view.pending()
                         && !self.native_pending()
                         && !self.view.stopping
                         && !self.permission_pending
@@ -2656,7 +2916,7 @@ impl Desktop {
                                 self.folder.is_dir()
                             });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if running && !has_draft && !self.view.pending {
+                        if running && !has_draft && !self.view.pending() {
                             self.compose_stop(ui);
                         } else {
                             self.compose_send(ui, ctx, ready, send_shortcut);
@@ -2675,9 +2935,6 @@ impl Desktop {
                     .as_deref()
                     .or_else(|| self.view.run.as_ref().and(self.snapshot_error.as_deref())),
                 self.note.as_deref(),
-                self.model_errors
-                    .get(&self.view.provider)
-                    .map(String::as_str),
             ]
             .into_iter()
             .flatten()
@@ -2759,7 +3016,7 @@ impl Desktop {
             "添加文件或文件夹"
         });
         let trigger = ui
-            .add_enabled_ui(!self.view.pending, |ui| {
+            .add_enabled_ui(!self.view.pending(), |ui| {
                 composer_tool(ui, Icon::Plus, title, palette.composer_text)
             })
             .inner;
@@ -2810,7 +3067,7 @@ impl Desktop {
     fn compose_send(&mut self, ui: &mut Ui, ctx: &egui::Context, ready: bool, send_shortcut: bool) {
         let palette = Palette::of(ui);
         let language = Language::in_ui(ui);
-        let label = if self.view.pending {
+        let label = if self.view.pending() {
             language.text("发送中")
         } else {
             language.text("发送")
@@ -2872,7 +3129,12 @@ impl Desktop {
         let catalog = self.models.get(&provider);
         let choices = catalog.map_or(&[][..], |catalog| catalog.models.as_slice());
         let model_id = self.view.selected_model(catalog).map(str::to_owned);
-        let pending = self.model_pending.contains(&provider);
+        let entry = self.model_catalog_entry(provider);
+        let pending = entry.is_some_and(|entry| entry.request.is_some());
+        let manual_pending = entry
+            .and_then(|entry| entry.request.as_ref())
+            .is_some_and(|request| request.manual);
+        let model_error = entry.and_then(|entry| entry.error.clone());
         let selected = choices
             .iter()
             .find(|model| Some(&model.id) == model_id.as_ref());
@@ -2882,7 +3144,7 @@ impl Desktop {
             selected
                 .map(|model| model.label.as_str())
                 .or(model_id.as_deref())
-                .unwrap_or(if pending {
+                .unwrap_or(if pending && catalog.is_none() {
                     language.text("正在读取模型…")
                 } else {
                     language.text("选择模型")
@@ -2981,17 +3243,17 @@ impl Desktop {
                     ui.label(RichText::new(language.text("模型设置")).strong().size(15.));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         refresh = ui
-                            .add_enabled_ui(!pending, |ui| {
+                            .add_enabled_ui(!manual_pending, |ui| {
                                 Icon::refresh_button(
                                     ui,
                                     language.text("刷新模型"),
                                     palette.muted,
-                                    pending,
+                                    manual_pending,
                                 )
                             })
                             .inner
                             .clicked();
-                        if !pending && let Some(problem) = self.model_errors.get(&provider) {
+                        if !pending && let Some(problem) = model_error.as_deref() {
                             let message = language.text(problem);
                             ui.add(
                                 egui::Label::new(
@@ -3155,7 +3417,7 @@ impl Desktop {
                             .size(12.),
                     );
                 }
-                ui.add_enabled_ui(!self.view.pending && !self.permission_pending, |ui| {
+                ui.add_enabled_ui(!self.view.pending() && !self.permission_pending, |ui| {
                     if follows_session
                         && model_row(ui, language.text("跟随会话"), selected.is_none())
                     {
@@ -3188,7 +3450,7 @@ impl Desktop {
 
     fn draft_attachments(&mut self, ui: &mut Ui) {
         let language = Language::in_ui(ui);
-        if self.view.pending
+        if self.view.pending()
             || (self.view.attachments.is_empty() && self.view.local_files.is_empty())
         {
             return;
@@ -3367,6 +3629,29 @@ impl Desktop {
                                                 );
                                             }
                                         });
+                                });
+                            }
+                            SettingsTab::Privacy => {
+                                settings_group(ui, language.text("隐私"), |ui| {
+                                    remote_access_setting(
+                                        ui,
+                                        language,
+                                        "允许远程访问文件",
+                                        "允许其他设备浏览目录、搜索和预览这台电脑上的文件。",
+                                        &mut page.remote_file_access,
+                                        &mut page.remote_file_access_error,
+                                        settings::save_remote_file_access,
+                                    );
+                                    ui.add_space(12.);
+                                    remote_access_setting(
+                                        ui,
+                                        language,
+                                        "允许远程访问 Git",
+                                        "允许其他设备查看 Git 状态和差异，并执行 Git 操作。",
+                                        &mut page.remote_git_access,
+                                        &mut page.remote_git_access_error,
+                                        settings::save_remote_git_access,
+                                    );
                                 });
                             }
                             SettingsTab::Cli => {
@@ -4848,6 +5133,30 @@ fn settings_group(ui: &mut Ui, label: &str, content: impl FnOnce(&mut Ui)) {
     });
 }
 
+fn remote_access_setting(
+    ui: &mut Ui,
+    language: Language,
+    label: &str,
+    description: &str,
+    enabled: &mut bool,
+    error: &mut Option<String>,
+    save: fn(bool) -> Result<(), String>,
+) {
+    let palette = Palette::of(ui);
+    let mut choice = *enabled;
+    if ui.checkbox(&mut choice, language.text(label)).changed() {
+        let result = save(choice);
+        if result.is_ok() {
+            *enabled = choice;
+        }
+        *error = result.err();
+    }
+    ui.label(RichText::new(language.text(description)).color(palette.muted));
+    if let Some(error) = error {
+        ui.label(RichText::new(language.text(error)).color(palette.danger));
+    }
+}
+
 fn cli_path_settings(ui: &mut Ui, page: &mut SettingsPage, language: Language) -> bool {
     let palette = Palette::of(ui);
     for provider in Provider::ALL {
@@ -5473,7 +5782,7 @@ mod native_restoration_tests {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         ui.allocate_ui_with_layout(vec2(300., 0.), Layout::top_down(Align::Min), |ui| {
                             ui.set_width(300.);
-                            startup_settings(ui, &mut draft, provider, true);
+                            startup_settings(ui, &mut draft, provider, true, Some(Path::new("/tmp")));
                             render_context_details(ui, None);
                             render_rewind_preview(ui, &serde_json::json!({"filesChanged":["/workspace/src/main.rs"],"insertions":2,"deletions":1}));
                             assert!(ui.min_rect().width() <= 301., "{} {}: {:?}", language.code(), provider.label(), ui.min_rect());
@@ -6245,6 +6554,106 @@ mod quota_tests {
 }
 
 #[cfg(test)]
+mod approval_tests {
+    use super::*;
+
+    #[test]
+    fn confirmation_card_renders_and_submits_provider_options_and_binary_decisions() {
+        let ctx = egui::Context::default();
+        setup(&ctx);
+        Language::English.apply(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(270., 280.));
+        let mut approval = Approval {
+            id: "request-1".into(),
+            title: "Run shell command".into(),
+            details: "git status --short".into(),
+            options: [
+                ("a", "Let this command run once", "allow_once"),
+                ("b", "Remember this command", "allow_always"),
+                ("c", "Reject this command", "reject_once"),
+                ("d", "Always reject this command", "reject_always"),
+            ]
+            .map(|(id, label, kind)| engine::ApprovalOption {
+                id: id.into(),
+                label: label.into(),
+                kind: kind.into(),
+            })
+            .into(),
+        };
+        let render = |approval: &Approval, events| {
+            let mut command = None;
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        command = render_approval(ui, approval, None, false);
+                    });
+                },
+            );
+            let labels: BTreeMap<_, _> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => {
+                        Some((text.galley.text().to_owned(), text.visual_bounding_rect()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            (command, labels)
+        };
+        let click = |position| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos: position,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            vec![
+                egui::Event::PointerMoved(position),
+                button(true),
+                button(false),
+            ]
+        };
+
+        let (decision, labels) = render(&approval, vec![]);
+        assert!(decision.is_none());
+        assert!(labels.contains_key("Confirm action · Run shell command"));
+        assert!(labels.contains_key("git status --short"));
+        assert!(!labels.contains_key("Your answer is needed"));
+        for option in &approval.options {
+            assert!(screen.contains_rect(labels[&option.label]));
+        }
+        assert!(
+            labels[&approval.options[0].label].top() < labels[&approval.options[3].label].top()
+        );
+        let (decision, _) = render(
+            &approval,
+            click(labels[&approval.options[1].label].center()),
+        );
+        assert!(
+            matches!(decision, Some(RunCommand::ApproveOption { approval_id, option_id })
+            if approval_id == "request-1" && option_id == "b")
+        );
+
+        approval.id = "request-2".into();
+        approval.options.clear();
+        let (decision, labels) = render(&approval, vec![]);
+        assert!(decision.is_none());
+        assert!(labels.contains_key("Allow once"));
+        let (decision, _) = render(&approval, click(labels["Deny"].center()));
+        assert!(
+            matches!(decision, Some(RunCommand::Approve { approval_id, allow: false })
+            if approval_id == "request-2")
+        );
+    }
+}
+
+#[cfg(test)]
 mod sidebar_tests {
     use super::*;
 
@@ -6455,21 +6864,66 @@ fn render_prompt_files(ui: &mut Ui, files: &[LocalAttachment]) {
 }
 
 fn render_prompt(ui: &mut Ui, text: &str) {
+    render_prompt_with_delivery(ui, text, None);
+}
+
+struct PromptDelivery<'a> {
+    label: &'static str,
+    detail: Option<&'a str>,
+    failed: bool,
+    editable: bool,
+}
+
+impl PromptDelivery<'_> {
+    fn sending() -> Self {
+        Self {
+            label: "发送中",
+            detail: None,
+            failed: false,
+            editable: false,
+        }
+    }
+}
+
+fn render_prompt_with_delivery(
+    ui: &mut Ui,
+    text: &str,
+    status: Option<PromptDelivery<'_>>,
+) -> bool {
     let palette = Palette::of(ui);
+    let language = Language::in_ui(ui);
     let display = text.trim_end();
-    if display.is_empty() {
-        return;
+    if display.is_empty() && status.is_none() {
+        return false;
     }
     let padding = Margin::symmetric(15, 10);
     let max_width = (ui.available_width() * 0.82 - padding.sum().x).clamp(1., 580.);
     let body_font = TextStyle::Body.resolve(ui.style());
+    let status_text = status.as_ref().map(|status| {
+        let label = language.text(status.label);
+        status
+            .detail
+            .filter(|detail| !detail.is_empty())
+            .map_or_else(
+                || label.to_owned(),
+                |detail| format!("{label} · {}", language.text(detail)),
+            )
+    });
+    let status_font = FontId::proportional(12.);
     let width = ui.fonts_mut(|fonts| {
-        let width = fonts
+        let text_width = fonts
             .layout(display.to_owned(), body_font, palette.ink, max_width)
             .size()
             .x;
-        (width.ceil() + 1.).min(max_width)
+        let status_width = status_text.as_ref().map_or(0., |text| {
+            fonts
+                .layout(text.clone(), status_font.clone(), palette.ink, max_width)
+                .size()
+                .x
+        });
+        (text_width.max(status_width).ceil() + 1.).min(max_width)
     });
+    let mut edit = false;
     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
         ui.allocate_ui_with_layout(
             vec2(width + padding.sum().x, 0.),
@@ -6481,15 +6935,74 @@ fn render_prompt(ui: &mut Ui, text: &str) {
                     .corner_radius(13)
                     .show(ui, |ui| {
                         ui.set_width(width);
-                        ui.add(Label::new(display).wrap().selectable(true));
+                        if !display.is_empty() {
+                            ui.add(Label::new(display).wrap().selectable(true));
+                        }
+                        if let (Some(status), Some(text)) = (&status, status_text) {
+                            ui.add(
+                                Label::new(RichText::new(text).font(status_font).color(
+                                    if status.failed {
+                                        palette.warn
+                                    } else {
+                                        palette.muted
+                                    },
+                                ))
+                                .wrap(),
+                            );
+                        }
                     });
-                ui.add_space(3.);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    copy_message(ui, text)
-                });
+                let editable = status.is_some_and(|status| status.editable);
+                if !display.is_empty() || editable {
+                    ui.add_space(3.);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if !display.is_empty() {
+                            copy_message(ui, text);
+                        }
+                        if editable {
+                            edit = ui
+                                .add(Button::new(language.text("编辑消息")).small())
+                                .clicked();
+                        }
+                    });
+                }
             },
         );
     });
+    edit
+}
+
+#[cfg(test)]
+#[test]
+fn outgoing_status_is_drawn_with_the_message_even_without_prompt_text() {
+    let ctx = egui::Context::default();
+    let output = ctx.run(egui::RawInput::default(), |ctx| {
+        Language::English.apply(ctx);
+        egui::CentralPanel::default().show(ctx, |ui| {
+            render_prompt_with_delivery(ui, "Pending prompt", Some(PromptDelivery::sending()));
+            render_prompt_with_delivery(
+                ui,
+                "",
+                Some(PromptDelivery {
+                    label: "发送失败",
+                    detail: Some("Run stopped"),
+                    failed: true,
+                    editable: true,
+                }),
+            );
+        });
+    });
+    let labels: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.text()),
+            _ => None,
+        })
+        .collect();
+    assert!(labels.contains(&"Pending prompt"));
+    assert!(labels.contains(&"Sending"));
+    assert!(labels.contains(&"Failed to send · Run stopped"));
+    assert!(labels.contains(&"Edit message"));
 }
 
 fn render_reply(

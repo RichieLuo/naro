@@ -110,7 +110,7 @@ pub fn run(service: Service, gateway: Gateway, startup: update::Startup) -> efra
                 app.open_settings();
             }
             app.refresh_inventory(&cc.egui_ctx, false);
-            app.load_models(&cc.egui_ctx, Provider::Codex, false);
+            app.warm_models(&cc.egui_ctx);
             startup.ready();
             Ok(Box::new(app))
         }),
@@ -130,17 +130,23 @@ pub fn run(service: Service, gateway: Gateway, startup: update::Startup) -> efra
 
 enum Update {
     Inventory(u64, Provider, Result<Inventory, String>),
-    Models(u64, Provider, Result<ModelCatalog, String>),
+    Models(
+        ModelCatalogScope,
+        Provider,
+        uuid::Uuid,
+        Result<ModelCatalog, String>,
+    ),
     Quota(Provider, Result<Quota, String>),
     TokenUsage(Result<UsageReport, String>),
     CodexQuotaReset(Result<CodexQuotaResetOutcome, String>),
     Transcript(u64, Result<(Session, Transcript), String>, bool),
-    Submitted(u64, String, Result<Option<RunSummary>, String>),
+    Submitted(uuid::Uuid, Result<Option<RunSummary>, SendFailure>),
     NativeAction(NativeRequest, Result<serde_json::Value, String>),
     NativeSearch(u64, Result<serde_json::Value, String>),
     Connected(Result<RemoteClient, String>),
     Activity(Result<Activity, String>),
     Snapshot(u64, String, Result<Option<Snapshot>, String>),
+    OutgoingSnapshot(u64, String, Result<Option<Snapshot>, String>),
     Permission(u64, Result<Option<String>, String>),
     RunCommand(String, RunCommand, Result<Option<ComposerDraft>, String>),
     GitStatus(u64, Result<crate::git::GitStatus, String>),
@@ -164,9 +170,8 @@ struct Desktop {
     outbox: Sender<(u64, Update)>,
     inventories: HashMap<Provider, Result<Inventory, String>>,
     models: HashMap<Provider, ModelCatalog>,
-    model_errors: HashMap<Provider, String>,
+    model_catalogs: ModelCatalogCache,
     inventory_pending: HashSet<Provider>,
-    model_pending: HashSet<Provider>,
     catalog_epoch: u64,
     running: Vec<RunSummary>,
     last_runs: Instant,
@@ -182,6 +187,7 @@ struct Desktop {
     recent_run: Option<String>,
     title_revision: u64,
     view: View,
+    parked_outgoing: HashMap<OutgoingConversation, ParkedOutgoing>,
     model_preferences: HashMap<Provider, ModelSelection>,
     clipboard: Rc<input::ComposerClipboard>,
     language: Language,
@@ -237,11 +243,211 @@ struct SavedView {
     model_preferences: HashMap<Provider, ModelSelection>,
 }
 
+const MODEL_CATALOG_STORAGE_KEY: &str = "model_catalogs_v1";
+
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+enum ModelCatalogScope {
+    Local,
+    Remote { device: String, pairing: String },
+}
+
+impl ModelCatalogScope {
+    fn remote(address: &str, credential: &[u8]) -> Self {
+        use sha2::{Digest, Sha256};
+        let device = format!("{:x}", Sha256::digest(address.as_bytes()));
+        let mut pairing = Sha256::new();
+        pairing.update(address.as_bytes());
+        pairing.update([0]);
+        pairing.update(credential);
+        Self::Remote {
+            device,
+            pairing: format!("{:x}", pairing.finalize()),
+        }
+    }
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct ModelCatalogCache {
+    scopes: HashMap<ModelCatalogScope, HashMap<Provider, CachedModelCatalog>>,
+    #[serde(skip)]
+    dirty: bool,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct CachedModelCatalog {
+    // Reuse the remote wire decoder: ModelCatalog has a static permission string and
+    // intentionally does not implement Deserialize. The JSON also provides equality.
+    serialized: Option<String>,
+    #[serde(skip)]
+    catalog: Option<ModelCatalog>,
+    #[serde(skip)]
+    validation_started: bool,
+    #[serde(skip)]
+    request: Option<ModelCatalogRequest>,
+    #[serde(skip)]
+    error: Option<String>,
+}
+
+struct ModelCatalogRequest {
+    id: uuid::Uuid,
+    manual: bool,
+}
+
+impl ModelCatalogCache {
+    fn restore(storage: Option<&dyn eframe::Storage>) -> Self {
+        let mut cache: Self = storage
+            .and_then(|storage| eframe::get_value(storage, MODEL_CATALOG_STORAGE_KEY))
+            .unwrap_or_default();
+        for entry in cache.scopes.values_mut().flat_map(HashMap::values_mut) {
+            entry.catalog = entry
+                .serialized
+                .as_deref()
+                .and_then(|json| remote::decode_model_catalog(json).ok());
+            // Canonicalize once, rather than decoding persisted JSON on every opening.
+            entry.serialized = entry
+                .catalog
+                .as_ref()
+                .and_then(|catalog| serde_json::to_string(catalog).ok());
+        }
+        cache
+    }
+
+    fn activate(&mut self, scope: &ModelCatalogScope) {
+        if let ModelCatalogScope::Remote { device, .. } = scope {
+            let count = self.scopes.len();
+            // A fresh pairing for the same device must neither reuse its old catalog
+            // nor accept a response still in flight under the previous credentials.
+            self.scopes.retain(|key, _| {
+                key == scope
+                    || !matches!(key, ModelCatalogScope::Remote { device: old, .. } if old == device)
+            });
+            self.dirty |= self.scopes.len() != count;
+        }
+        self.scopes.entry(scope.clone()).or_default();
+    }
+
+    fn catalogs(&self, scope: &ModelCatalogScope) -> HashMap<Provider, ModelCatalog> {
+        self.scopes
+            .get(scope)
+            .into_iter()
+            .flat_map(|entries| entries.iter())
+            .filter_map(|(&provider, entry)| Some((provider, entry.catalog.clone()?)))
+            .collect()
+    }
+
+    fn entry(&self, scope: &ModelCatalogScope, provider: Provider) -> Option<&CachedModelCatalog> {
+        self.scopes.get(scope)?.get(&provider)
+    }
+
+    fn start(
+        &mut self,
+        scope: &ModelCatalogScope,
+        provider: Provider,
+        manual: bool,
+    ) -> Option<uuid::Uuid> {
+        let entry = self
+            .scopes
+            .entry(scope.clone())
+            .or_default()
+            .entry(provider)
+            .or_default();
+        if let Some(request) = &mut entry.request {
+            // A manual click can join an in-flight launch check without a second read.
+            request.manual |= manual;
+            return None;
+        }
+        if !manual && entry.validation_started {
+            return None;
+        }
+        entry.validation_started = true;
+        entry.error = None;
+        let id = uuid::Uuid::new_v4();
+        entry.request = Some(ModelCatalogRequest { id, manual });
+        Some(id)
+    }
+
+    // None means obsolete; Some(false) is a successful no-op or a retained stale list.
+    fn complete(
+        &mut self,
+        scope: &ModelCatalogScope,
+        provider: Provider,
+        id: uuid::Uuid,
+        result: Result<ModelCatalog, String>,
+    ) -> Option<bool> {
+        let entry = self.scopes.get_mut(scope)?.get_mut(&provider)?;
+        if entry
+            .request
+            .as_ref()
+            .is_none_or(|request| request.id != id)
+        {
+            return None;
+        }
+        let request = entry.request.take()?;
+        match result {
+            Ok(catalog) => {
+                entry.error = None;
+                let serialized = serde_json::to_string(&catalog).ok()?;
+                if entry.serialized.as_ref() == Some(&serialized) {
+                    return Some(false);
+                }
+                entry.serialized = Some(serialized);
+                entry.catalog = Some(catalog);
+                self.dirty = true;
+                Some(true)
+            }
+            Err(error) => {
+                // Warm automatic failures are silent. On a cold failure the existing
+                // small popup error explains why there are no choices; refresh can retry.
+                if request.manual || entry.catalog.is_none() {
+                    entry.error = Some(error);
+                }
+                Some(false)
+            }
+        }
+    }
+
+    fn invalidate(&mut self, scope: &ModelCatalogScope) {
+        self.scopes.remove(scope);
+        self.dirty = true;
+    }
+
+    fn persist(&mut self, storage: &mut dyn eframe::Storage) {
+        if self.dirty {
+            eframe::set_value(storage, MODEL_CATALOG_STORAGE_KEY, self);
+            self.dirty = false;
+        }
+    }
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct OutgoingConversation {
+    device: Option<String>,
+    provider: Provider,
+    target: OutgoingTarget,
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+enum OutgoingTarget {
+    Session(String),
+    Run(String),
+    New(PathBuf, Option<String>),
+}
+
+#[derive(Default)]
+struct ParkedOutgoing {
+    messages: Vec<OutgoingMessage>,
+    submission: Option<uuid::Uuid>,
+}
+
 enum RunCommand {
     Stop,
     Approve {
         approval_id: String,
         allow: bool,
+    },
+    ApproveOption {
+        approval_id: String,
+        option_id: String,
     },
     Answer {
         question_id: String,
@@ -262,6 +468,10 @@ struct CodexQuotaReset {
 #[derive(Default)]
 struct SettingsPage {
     tab: ui::SettingsTab,
+    remote_file_access: bool,
+    remote_file_access_error: Option<String>,
+    remote_git_access: bool,
+    remote_git_access_error: Option<String>,
     proxy_address: String,
     proxy_result: Option<Result<(), String>>,
     cli_paths: CliPaths,
@@ -391,7 +601,9 @@ struct View {
     snapshot: Option<Snapshot>,
     transcript: Transcript,
     context_report: Option<engine::work::ContextUsage>,
-    pending: bool,
+    outgoing: Vec<OutgoingMessage>,
+    submission: Option<uuid::Uuid>,
+    reveal_outgoing: bool,
     stopping: bool,
     last_finished: Option<String>,
     selection: ModelSelection,
@@ -409,12 +621,102 @@ struct View {
     title: Option<String>,
 }
 
+#[derive(Clone)]
 struct ComposerDraft {
     text: String,
     images: Vec<ImageAttachment>,
     local_files: Vec<LocalAttachment>,
     startup: StartupDraft,
     withdrawn: bool,
+}
+
+struct OutgoingMessage {
+    id: uuid::Uuid,
+    draft: ComposerDraft,
+    run: Option<String>,
+    follow_up: bool,
+    previous_follow_ups: HashSet<String>,
+    follow_up_id: Option<String>,
+    accepted: bool,
+    failure: Option<SendFailure>,
+}
+
+impl OutgoingMessage {
+    fn legacy_prompt(&self) -> &str {
+        let text = self.draft.text.trim();
+        if !text.is_empty() {
+            text
+        } else if !self.draft.local_files.is_empty() {
+            "请查看所附文件。"
+        } else {
+            "请查看所附图片。"
+        }
+    }
+
+    fn record_result(
+        messages: &mut [Self],
+        message_id: uuid::Uuid,
+        result: &Result<Option<RunSummary>, SendFailure>,
+    ) {
+        let Some(outgoing) = messages.iter_mut().find(|message| message.id == message_id) else {
+            return;
+        };
+        match result {
+            Ok(run) => {
+                outgoing.accepted = true;
+                if let Some(run) = run {
+                    outgoing.run = Some(run.id.clone());
+                }
+            }
+            Err(problem) if outgoing.follow_up_id.is_none() && !outgoing.accepted => {
+                outgoing.failure = Some(problem.clone());
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn visible_in(&self, snapshot: &Snapshot) -> bool {
+        if self.run.as_ref() != Some(&snapshot.run.id) {
+            return false;
+        }
+        if self.follow_up {
+            self.follow_up_id
+                .as_ref()
+                .is_some_and(|id| snapshot.follow_ups.iter().any(|entry| &entry.id == id))
+        } else {
+            self.accepted
+        }
+    }
+}
+
+#[derive(Clone)]
+struct SendFailure {
+    detail: String,
+    unconfirmed: bool,
+}
+
+impl SendFailure {
+    fn rejected(detail: String) -> Self {
+        Self {
+            detail,
+            unconfirmed: false,
+        }
+    }
+
+    fn unconfirmed(detail: String) -> Self {
+        Self {
+            detail,
+            unconfirmed: true,
+        }
+    }
+
+    fn label(&self) -> &'static str {
+        if self.unconfirmed {
+            "发送未确认"
+        } else {
+            "发送失败"
+        }
+    }
 }
 
 impl View {
@@ -428,7 +730,9 @@ impl View {
             snapshot: None,
             transcript: Transcript::default(),
             context_report: None,
-            pending: false,
+            outgoing: Vec::new(),
+            submission: None,
+            reveal_outgoing: false,
             stopping: false,
             last_finished: None,
             selection: ModelSelection::default(),
@@ -504,7 +808,11 @@ impl View {
     }
 
     fn busy(&self) -> bool {
-        self.pending || self.run.is_some()
+        self.pending() || self.run.is_some()
+    }
+
+    fn pending(&self) -> bool {
+        self.submission.is_some()
     }
 
     fn has_draft(&self) -> bool {
@@ -533,6 +841,98 @@ impl View {
             self.other_drafts.push_back(previous);
         }
     }
+
+    fn reconcile_outgoing(&mut self) {
+        if let Some(snapshot) = &self.snapshot {
+            Self::reconcile_messages(&mut self.outgoing, snapshot);
+        }
+    }
+
+    fn reconcile_messages(messages: &mut Vec<OutgoingMessage>, snapshot: &Snapshot) {
+        let mut claimed = messages
+            .iter()
+            .filter_map(|message| message.follow_up_id.clone())
+            .collect::<HashSet<_>>();
+        messages.retain_mut(|message| {
+            if !message.follow_up {
+                if snapshot.run.client_message_id != Some(message.id)
+                    && !(message.accepted && message.run.as_ref() == Some(&snapshot.run.id))
+                {
+                    return true;
+                }
+                message.run = Some(snapshot.run.id.clone());
+                message.accepted = true;
+                if initial_delivery_unconfirmed(snapshot) {
+                    message.failure = Some(SendFailure::unconfirmed(
+                        snapshot.error.clone().unwrap_or_default(),
+                    ));
+                    return true;
+                }
+                message.failure = None;
+                return snapshot.status == Status::Running;
+            }
+            if message.run.as_ref() != Some(&snapshot.run.id) {
+                return true;
+            }
+            let entry = snapshot.follow_ups.iter().find(|entry| {
+                if let Some(id) = entry.client_message_id {
+                    return id == message.id;
+                }
+                if let Some(id) = &message.follow_up_id {
+                    return id == &entry.id;
+                }
+                // Older hosts omit the client ID. Only consider new entries after
+                // the host has acknowledged this request.
+                message.accepted
+                    && !claimed.contains(&entry.id)
+                    && !message.previous_follow_ups.contains(&entry.id)
+                    && entry.prompt == message.legacy_prompt()
+                    && entry.local_files == message.draft.local_files
+                    && entry.images.iter().map(String::as_str).eq(message
+                        .draft
+                        .images
+                        .iter()
+                        .map(ImageAttachment::name))
+            });
+            let Some(entry) = entry else { return true };
+            claimed.insert(entry.id.clone());
+            message.follow_up_id = Some(entry.id.clone());
+            match entry.delivery {
+                crate::service::Delivery::Sent => false,
+                crate::service::Delivery::Pending => {
+                    message.failure = None;
+                    true
+                }
+                crate::service::Delivery::Unsent => {
+                    let detail = entry.error.clone().unwrap_or_default();
+                    message.failure = Some(match entry.mode {
+                        SendMode::Queue => SendFailure::rejected(detail),
+                        SendMode::Steer => SendFailure::unconfirmed(detail),
+                    });
+                    true
+                }
+            }
+        });
+    }
+
+    fn mark_missing_run(&mut self, run_id: &str, detail: &str) {
+        for message in &mut self.outgoing {
+            if message.run.as_deref() == Some(run_id) && message.failure.is_none() {
+                message.failure = Some(SendFailure::unconfirmed(detail.to_owned()));
+            }
+        }
+    }
+}
+
+fn initial_delivery_unconfirmed(snapshot: &Snapshot) -> bool {
+    snapshot.status == Status::Failed
+        && snapshot.output.is_empty()
+        && snapshot.draft.is_empty()
+        && snapshot.work.is_empty()
+        && !snapshot
+            .follow_ups
+            .iter()
+            .any(|entry| entry.delivery == crate::service::Delivery::Sent)
 }
 
 impl Desktop {
@@ -552,6 +952,8 @@ impl Desktop {
             .unwrap_or_default();
         gateway.remote().restore(&relay_url);
         clipboard.set_context(cc.egui_ctx.clone());
+        let model_catalogs = ModelCatalogCache::restore(cc.storage);
+        let models = model_catalogs.catalogs(&ModelCatalogScope::Local);
         let mut app = Self {
             service,
             remote: None,
@@ -562,10 +964,9 @@ impl Desktop {
             inbox,
             outbox,
             inventories: HashMap::new(),
-            models: HashMap::new(),
-            model_errors: HashMap::new(),
+            models,
+            model_catalogs,
             inventory_pending: HashSet::new(),
-            model_pending: HashSet::new(),
             catalog_epoch: 0,
             running: Vec::new(),
             last_runs: Instant::now(),
@@ -581,6 +982,7 @@ impl Desktop {
             recent_run: None,
             title_revision: 0,
             view: View::new(Provider::Codex),
+            parked_outgoing: HashMap::new(),
             model_preferences: cc
                 .storage
                 .and_then(|storage| eframe::get_value(storage, "model_preferences"))
@@ -702,14 +1104,14 @@ impl Desktop {
 
     fn can_switch_workspace(&self) -> bool {
         !self.target_device_pending
-            && !self.view.pending
+            && !self.view.pending()
             && !self.run_command_pending
             && self.action_pending.is_empty()
             && !self.codex_quota_reset.pending
     }
 
     fn can_navigate_in_workspace(&self) -> bool {
-        self.remote.is_none() || (!self.view.pending && !self.run_command_pending)
+        self.remote.is_none() || (!self.view.pending() && !self.run_command_pending)
     }
 
     fn reopen_device(&mut self, ctx: &egui::Context) {
@@ -742,10 +1144,10 @@ impl Desktop {
         self.catalog_epoch += 1;
         self.begin_navigation();
         self.inventories.clear();
-        self.models.clear();
-        self.model_errors.clear();
+        let scope = self.model_catalog_scope();
+        self.model_catalogs.activate(&scope);
+        self.models = self.model_catalogs.catalogs(&scope);
         self.inventory_pending.clear();
-        self.model_pending.clear();
         self.running.clear();
         self.recent_run = None;
         self.title_revision = 0;
@@ -779,7 +1181,7 @@ impl Desktop {
         self.note = None;
         self.restore_permission_mode(ctx);
         self.refresh_inventory(ctx, false);
-        self.load_models(ctx, self.view.provider, false);
+        self.warm_models(ctx);
         if self.view.run.is_none() {
             self.read_history(ctx, self.view.snapshot.is_some());
         }
@@ -796,25 +1198,60 @@ impl Desktop {
         }
     }
 
-    fn load_models(&mut self, ctx: &egui::Context, provider: Provider, force: bool) {
-        if !self.model_pending.insert(provider) {
-            return;
+    fn model_catalog_scope(&self) -> ModelCatalogScope {
+        self.remote
+            .as_ref()
+            .map_or(ModelCatalogScope::Local, RemoteClient::model_catalog_scope)
+    }
+
+    fn model_catalog_entry(&self, provider: Provider) -> Option<&CachedModelCatalog> {
+        self.model_catalogs
+            .entry(&self.model_catalog_scope(), provider)
+    }
+
+    fn warm_models(&mut self, ctx: &egui::Context) {
+        for provider in Provider::ALL {
+            self.load_models(ctx, provider, false);
         }
-        let catalog = self.models.get(&provider);
-        let missing_model = provider == Provider::Codex
-            && catalog.is_some_and(|catalog| {
-                self.view
-                    .selected_model(Some(catalog))
-                    .is_some_and(|id| !catalog.models.iter().any(|model| model.id == id))
-            });
-        let epoch = self.catalog_epoch;
-        self.background(ctx, move |service| {
-            Update::Models(
-                epoch,
-                provider,
-                service.models(provider, force || missing_model),
-            )
+    }
+
+    fn load_models(&mut self, ctx: &egui::Context, provider: Provider, manual: bool) {
+        let scope = self.model_catalog_scope();
+        let Some(id) = self.model_catalogs.start(&scope, provider, manual) else {
+            return;
+        };
+        // Even automatic validation must bypass the service's indefinite cache, but
+        // only once per launch/scope. Panels, focus and session changes are no-ops.
+        self.background(ctx, move |workspace| {
+            Update::Models(scope, provider, id, workspace.models(provider, true))
         });
+    }
+
+    fn finish_models(
+        &mut self,
+        scope: ModelCatalogScope,
+        provider: Provider,
+        id: uuid::Uuid,
+        result: Result<ModelCatalog, String>,
+    ) {
+        if self.model_catalogs.complete(&scope, provider, id, result) == Some(true)
+            && scope == self.model_catalog_scope()
+            && let Some(catalog) = self
+                .model_catalogs
+                .entry(&scope, provider)
+                .and_then(|entry| entry.catalog.as_ref())
+        {
+            // Only a cold first load validates preferences. A background update of an
+            // existing list must not override a model/effort the user has just chosen.
+            if !self.models.contains_key(&provider)
+                && self.view.provider == provider
+                && self.view.is_new()
+            {
+                self.view.selection.retain_supported(catalog);
+            }
+            // Unchanged responses never replace the displayed catalog at all.
+            self.models.insert(provider, catalog.clone());
+        }
     }
 
     fn load_quota(&mut self, ctx: &egui::Context, provider: Provider) {
@@ -851,7 +1288,11 @@ impl Desktop {
     }
 
     fn open_settings(&mut self) {
-        let mut page = SettingsPage::default();
+        let mut page = SettingsPage {
+            remote_file_access: settings::remote_file_access(),
+            remote_git_access: settings::remote_git_access(),
+            ..SettingsPage::default()
+        };
         match settings::cli_proxy() {
             Ok(Some(proxy)) => page.proxy_address = proxy.to_string(),
             Ok(None) => {}
@@ -895,14 +1336,15 @@ impl Desktop {
 
     fn refresh_cli_settings(&mut self, ctx: &egui::Context) {
         self.service.invalidate_cli_catalogs();
+        // CLI settings are always local, even when edited while viewing a remote.
+        // Dropping request IDs also rejects completions from the old CLI/configuration.
+        self.model_catalogs.invalidate(&ModelCatalogScope::Local);
         if self.remote.is_none() {
             self.catalog_epoch += 1;
             self.inventory_pending.clear();
-            self.model_pending.clear();
             self.models.clear();
-            self.model_errors.clear();
             self.refresh_inventory(ctx, true);
-            self.load_models(ctx, self.view.provider, true);
+            self.warm_models(ctx);
         }
     }
 
@@ -926,9 +1368,6 @@ impl Desktop {
             .get(&provider)
             .cloned()
             .unwrap_or_default();
-        if let Some(catalog) = self.models.get(&provider) {
-            self.view.selection.retain_supported(catalog);
-        }
     }
 
     fn restore_permission_mode(&mut self, ctx: &egui::Context) {
@@ -986,6 +1425,100 @@ impl Desktop {
         self.epoch += 1;
         self.snapshot_error = None;
         self.reset_snapshot_poll();
+    }
+
+    fn outgoing_conversation(&self) -> OutgoingConversation {
+        let target = if let Some(session) = &self.view.id {
+            OutgoingTarget::Session(session.clone())
+        } else if let Some(run) = &self.view.run {
+            OutgoingTarget::Run(run.clone())
+        } else {
+            OutgoingTarget::New(self.folder.clone(), self.view.project_id.clone())
+        };
+        OutgoingConversation {
+            device: self
+                .remote
+                .as_ref()
+                .map(|client| client.address().to_owned()),
+            provider: self.view.provider,
+            target,
+        }
+    }
+
+    fn park_outgoing(&mut self) {
+        if self.view.outgoing.is_empty() && self.view.submission.is_none() {
+            return;
+        }
+        self.parked_outgoing.insert(
+            self.outgoing_conversation(),
+            ParkedOutgoing {
+                messages: std::mem::take(&mut self.view.outgoing),
+                submission: self.view.submission.take(),
+            },
+        );
+    }
+
+    fn restore_outgoing(&mut self, ctx: &egui::Context) {
+        let mut key = self.outgoing_conversation();
+        let parked = self.parked_outgoing.remove(&key).or_else(|| {
+            key.target = OutgoingTarget::Run(self.view.run.as_ref()?.clone());
+            self.parked_outgoing.remove(&key)
+        });
+        if let Some(parked) = parked {
+            self.view.outgoing = parked.messages;
+            self.view.submission = parked.submission;
+            if self.remote.is_some() {
+                self.refresh_outgoing_snapshots(ctx);
+            } else {
+                let runs: HashSet<_> = self
+                    .view
+                    .outgoing
+                    .iter()
+                    .filter_map(|message| message.run.clone())
+                    .collect();
+                for id in runs {
+                    if let Ok(run) = self.service.run(&id) {
+                        let snapshot = run.snapshot();
+                        View::reconcile_messages(&mut self.view.outgoing, &snapshot);
+                        if snapshot.status == Status::Running && self.view.run.is_none() {
+                            self.view.run = Some(id);
+                            self.view.run_model = snapshot.run.model;
+                        }
+                    } else {
+                        self.view.mark_missing_run(&id, "");
+                    }
+                }
+            }
+        }
+    }
+
+    fn refresh_outgoing_snapshots(&self, ctx: &egui::Context) {
+        let Some(remote) = &self.remote else {
+            return;
+        };
+        let runs = self
+            .view
+            .outgoing
+            .iter()
+            .filter(|message| {
+                message.accepted
+                    || message.follow_up_id.is_some()
+                    || message
+                        .failure
+                        .as_ref()
+                        .is_some_and(|failure| failure.unconfirmed)
+            })
+            .filter_map(|message| message.run.clone())
+            .filter(|id| self.view.run.as_ref() != Some(id))
+            .collect::<HashSet<_>>();
+        for id in runs {
+            let remote = remote.clone();
+            let epoch = self.epoch;
+            self.background(ctx, move |_| {
+                let result = remote.snapshot(&id);
+                Update::OutgoingSnapshot(epoch, id, result)
+            });
+        }
     }
 
     fn current_git_cwd(&self) -> Option<PathBuf> {
@@ -1156,6 +1689,7 @@ impl Desktop {
         } else {
             self.view.provider
         };
+        self.park_outgoing();
         if let Some(folder) = folder {
             self.folder = folder;
         }
@@ -1163,6 +1697,7 @@ impl Desktop {
         self.view = View::new(provider);
         self.restore_model_preference();
         self.view.project_id = project_id;
+        self.restore_outgoing(ctx);
         self.note = None;
         self.restore_permission_mode(ctx);
         self.load_models(ctx, self.view.provider, false);
@@ -1172,6 +1707,7 @@ impl Desktop {
         if !self.can_navigate_in_workspace() {
             return;
         }
+        self.park_outgoing();
         self.begin_navigation();
         self.note = None;
         self.view = View::new(session.provider);
@@ -1184,6 +1720,7 @@ impl Desktop {
             self.view.run_model.clone_from(&run.model);
         }
         self.view.session = Some(session);
+        self.restore_outgoing(ctx);
         self.restore_permission_mode(ctx);
         self.view.transcript.warning = Some("正在读取原会话…".into());
         self.load_models(ctx, self.view.provider, false);
@@ -1194,6 +1731,7 @@ impl Desktop {
         if !self.can_navigate_in_workspace() {
             return;
         }
+        self.park_outgoing();
         self.begin_navigation();
         self.note = None;
         self.view = View::new(run.provider);
@@ -1201,6 +1739,7 @@ impl Desktop {
         self.view.run_model = run.model;
         self.view.title = Some(run.title);
         self.view.id = run.session_id;
+        self.restore_outgoing(ctx);
         self.restore_permission_mode(ctx);
         self.load_models(ctx, self.view.provider, false);
         self.read_history(ctx, false);
@@ -1218,7 +1757,7 @@ impl Desktop {
     }
 
     fn add_files(&mut self, paths: Vec<PathBuf>) {
-        if self.view.pending {
+        if self.view.pending() {
             return;
         }
         let (images, references) = paths.into_iter().partition::<Vec<_>, _>(|path| {
@@ -1275,7 +1814,7 @@ impl Desktop {
 
     fn add_clipboard_image(&mut self, image: Result<ImageAttachment, String>) {
         let result = image.and_then(|image| {
-            if self.view.pending {
+            if self.view.pending() {
                 return Err("消息正在发送，请稍后再粘贴图片。".into());
             }
             if self.view.attachments.len() >= MAX_IMAGE_ATTACHMENTS {
@@ -1292,7 +1831,7 @@ impl Desktop {
     }
 
     fn submit(&mut self, ctx: &egui::Context) {
-        if self.view.pending
+        if self.view.pending()
             || self.view.stopping
             || self.permission_pending
             || self.run_command_pending
@@ -1301,10 +1840,11 @@ impl Desktop {
         {
             return;
         }
-        let draft = std::mem::take(&mut self.view.draft);
+        let message_id = uuid::Uuid::new_v4();
         let catalog = self.models.get(&self.view.provider);
         let request = TurnRequest {
             provider: self.view.provider,
+            client_message_id: Some(message_id),
             session_id: self.view.id.clone(),
             project_id: self.view.project_id.clone(),
             additional_directories: self
@@ -1356,24 +1896,47 @@ impl Desktop {
                 .as_ref()
                 .map(|session| session.cwd.clone())
                 .unwrap_or_else(|| self.folder.clone()),
-            prompt: draft.clone(),
+            prompt: self.view.draft.clone(),
             images: Vec::new(),
             local_files: self.view.local_files.clone(),
         };
-        let images = self.view.attachments.clone();
-        self.view.pending = true;
-        self.note = None;
-        let epoch = self.epoch;
         let run = self.view.run.clone();
         let mode = if request.provider.supports_steering() && !self.view.editing_withdrawn {
             self.send_mode
         } else {
             SendMode::Queue
         };
+        let previous_follow_ups = self
+            .view
+            .snapshot
+            .as_ref()
+            .filter(|snapshot| run.as_ref() == Some(&snapshot.run.id))
+            .into_iter()
+            .flat_map(|snapshot| snapshot.follow_ups.iter().map(|entry| entry.id.clone()))
+            .collect();
+        let images = std::mem::take(&mut self.view.attachments);
+        self.view.outgoing.push(OutgoingMessage {
+            id: message_id,
+            draft: ComposerDraft {
+                text: std::mem::take(&mut self.view.draft),
+                images: images.clone(),
+                local_files: std::mem::take(&mut self.view.local_files),
+                startup: self.view.startup.clone(),
+                withdrawn: std::mem::take(&mut self.view.editing_withdrawn),
+            },
+            run: run.clone(),
+            follow_up: run.is_some(),
+            previous_follow_ups,
+            follow_up_id: None,
+            accepted: false,
+            failure: None,
+        });
+        self.view.submission = Some(message_id);
+        self.view.reveal_outgoing = true;
+        self.note = None;
         self.background(ctx, move |workspace| {
             Update::Submitted(
-                epoch,
-                draft,
+                message_id,
                 workspace.submit(run.as_deref(), mode, request, images),
             )
         });
@@ -1416,20 +1979,41 @@ impl Desktop {
         match result {
             Ok(draft) => {
                 if let Some(draft) = draft {
+                    if let RunCommand::Withdraw(message_id) = &command {
+                        self.view
+                            .outgoing
+                            .retain(|message| message.follow_up_id.as_ref() != Some(message_id));
+                        if let Some(snapshot) = &mut self.view.snapshot {
+                            snapshot.follow_ups.retain(|entry| entry.id != *message_id);
+                        }
+                    }
                     self.view.show_draft(draft);
                     if let Some(editor) = self.composer_focus {
                         ctx.memory_mut(|memory| memory.request_focus(editor));
                     }
                 }
-                if let RunCommand::Answer { question_id, .. } = command
-                    && let Some(snapshot) = &mut self.view.snapshot
-                    && snapshot
-                        .question
-                        .as_ref()
-                        .is_some_and(|request| request.id == question_id)
-                {
-                    self.view.question_form = None;
-                    snapshot.question = None;
+                if let Some(snapshot) = &mut self.view.snapshot {
+                    match command {
+                        RunCommand::Approve { approval_id, .. }
+                        | RunCommand::ApproveOption { approval_id, .. }
+                            if snapshot
+                                .approval
+                                .as_ref()
+                                .is_some_and(|request| request.id == approval_id) =>
+                        {
+                            snapshot.approval = None;
+                        }
+                        RunCommand::Answer { question_id, .. }
+                            if snapshot
+                                .question
+                                .as_ref()
+                                .is_some_and(|request| request.id == question_id) =>
+                        {
+                            self.view.question_form = None;
+                            snapshot.question = None;
+                        }
+                        _ => {}
+                    }
                 }
             }
             Err(problem) => match command {
@@ -1648,12 +2232,73 @@ impl Desktop {
         }
     }
 
+    fn finish_submission(
+        &mut self,
+        message_id: uuid::Uuid,
+        result: Result<Option<RunSummary>, SendFailure>,
+    ) {
+        if self.view.submission != Some(message_id) {
+            if let Some((key, parked)) = self
+                .parked_outgoing
+                .iter_mut()
+                .find(|(_, parked)| parked.submission == Some(message_id))
+            {
+                parked.submission = None;
+                OutgoingMessage::record_result(&mut parked.messages, message_id, &result);
+                if matches!(key.target, OutgoingTarget::New(..))
+                    && let Ok(Some(run)) = &result
+                    && let Some(index) = parked
+                        .messages
+                        .iter()
+                        .position(|item| item.id == message_id)
+                {
+                    let mut destination = key.clone();
+                    destination.target = run.session_id.as_ref().map_or_else(
+                        || OutgoingTarget::Run(run.id.clone()),
+                        |id| OutgoingTarget::Session(id.clone()),
+                    );
+                    let item = parked.messages.remove(index);
+                    self.parked_outgoing
+                        .entry(destination)
+                        .or_default()
+                        .messages
+                        .push(item);
+                }
+            }
+            return;
+        }
+        self.view.submission = None;
+        OutgoingMessage::record_result(&mut self.view.outgoing, message_id, &result);
+        if let Ok(run) = result {
+            if let Some(run) = run {
+                self.view.title = Some(run.title);
+                self.view.run = Some(run.id);
+                self.view.run_model = run.model;
+                self.view.snapshot = None;
+            } else {
+                self.view.reconcile_outgoing();
+            }
+            if !self.view.has_draft()
+                && let Some(draft) = self.view.other_drafts.pop_front()
+            {
+                self.view.show_draft(draft);
+            }
+        } else {
+            self.last_runs = Instant::now() - Duration::from_secs(2);
+        }
+        self.reset_snapshot_poll();
+    }
+
     fn poll(&mut self, ctx: &egui::Context) {
         while let Ok((workspace, event)) = self.inbox.try_recv() {
-            if workspace != self.workspace_epoch {
-                continue;
-            }
             match event {
+                Update::Submitted(message_id, result) => self.finish_submission(message_id, result),
+                // Catalog warmup belongs to its authenticated scope, not the panel that
+                // started it. It may finish while another device is displayed.
+                Update::Models(scope, provider, id, result) => {
+                    self.finish_models(scope, provider, id, result);
+                }
+                _ if workspace != self.workspace_epoch => {}
                 Update::Connected(result) => {
                     self.target_device_pending = false;
                     match result {
@@ -1681,6 +2326,7 @@ impl Desktop {
                             if self.remote_error.take().is_some() {
                                 self.refresh_inventory(ctx, false);
                                 self.load_models(ctx, self.view.provider, false);
+                                self.refresh_outgoing_snapshots(ctx);
                                 if self.view.run.is_none() {
                                     self.read_history(ctx, false);
                                 }
@@ -1700,6 +2346,7 @@ impl Desktop {
                             }
                             Ok(None) => {
                                 self.snapshot_error = None;
+                                self.view.mark_missing_run(&id, "");
                                 self.view.last_finished = Some(id);
                                 self.view.run = None;
                                 self.view.run_model = None;
@@ -1709,6 +2356,22 @@ impl Desktop {
                             }
                             Err(error) => self.snapshot_error = Some(error),
                         }
+                    }
+                }
+                Update::OutgoingSnapshot(epoch, id, result) if epoch == self.epoch => {
+                    match result {
+                        Ok(Some(snapshot))
+                            if snapshot.status == Status::Running && !self.view.busy() =>
+                        {
+                            self.view.run = Some(id.clone());
+                            self.apply_snapshot(ctx, &id, snapshot);
+                            self.reset_snapshot_poll();
+                        }
+                        Ok(Some(snapshot)) => {
+                            View::reconcile_messages(&mut self.view.outgoing, &snapshot);
+                        }
+                        Ok(None) => self.view.mark_missing_run(&id, ""),
+                        Err(detail) => self.view.mark_missing_run(&id, &detail),
                     }
                 }
                 Update::Permission(serial, result) if serial == self.permission_serial => {
@@ -1741,21 +2404,6 @@ impl Desktop {
                         self.view.title = Some(session.title.clone());
                     }
                     self.inventories.insert(provider, result);
-                }
-                Update::Models(epoch, provider, result) if epoch == self.catalog_epoch => {
-                    self.model_pending.remove(&provider);
-                    match result {
-                        Ok(catalog) => {
-                            self.model_errors.remove(&provider);
-                            if self.view.provider == provider && self.view.is_new() {
-                                self.view.selection.retain_supported(&catalog);
-                            }
-                            self.models.insert(provider, catalog);
-                        }
-                        Err(problem) => {
-                            self.model_errors.insert(provider, problem);
-                        }
-                    }
                 }
                 Update::Quota(provider, result) => {
                     self.quota_pending.remove(&provider);
@@ -1816,37 +2464,6 @@ impl Desktop {
                     }
                     Err(problem) => self.view.transcript.warning = Some(problem),
                 },
-                Update::Submitted(epoch, draft, result) if epoch == self.epoch => {
-                    self.view.pending = false;
-                    match result {
-                        Ok(run) => {
-                            if let Some(run) = run {
-                                self.view.title = Some(run.title);
-                                self.view.run = Some(run.id);
-                                self.view.run_model = run.model;
-                                self.view.snapshot = None;
-                                self.reset_snapshot_poll();
-                            }
-                            self.view.attachments.clear();
-                            self.view.local_files.clear();
-                            self.view.editing_withdrawn = false;
-                            if !self.view.has_draft()
-                                && let Some(draft) = self.view.other_drafts.pop_front()
-                            {
-                                self.view.show_draft(draft);
-                            }
-                        }
-                        Err(problem) => {
-                            if !draft.is_empty() {
-                                if !self.view.draft.is_empty() {
-                                    self.view.draft.insert_str(0, "\n\n");
-                                }
-                                self.view.draft.insert_str(0, &draft);
-                            }
-                            self.note = Some(problem);
-                        }
-                    }
-                }
                 _ => {}
             }
         }
@@ -1883,6 +2500,7 @@ impl Desktop {
                         self.apply_snapshot(ctx, &id, run.snapshot());
                     }
                     Err(problem) => {
+                        self.view.mark_missing_run(&id, &problem);
                         self.view.run = None;
                         self.view.run_model = None;
                         self.view.stopping = false;
@@ -1900,6 +2518,28 @@ impl Desktop {
     }
 
     fn apply_activity(&mut self, ctx: &egui::Context, activity: Activity) {
+        let recovered = (!self.view.busy())
+            .then(|| {
+                activity
+                    .running
+                    .iter()
+                    .chain(&activity.finished)
+                    .find(|run| {
+                        run.client_message_id.is_some_and(|id| {
+                            self.view.outgoing.iter().any(|message| {
+                                message.id == id
+                                    && !message.follow_up
+                                    && !message.accepted
+                                    && message
+                                        .failure
+                                        .as_ref()
+                                        .is_some_and(|failure| failure.unconfirmed)
+                            })
+                        })
+                    })
+            })
+            .flatten()
+            .cloned();
         self.running = activity.running;
         let latest = activity.finished.first().map(|run| run.id.clone());
         if self.inventory_pending.is_empty()
@@ -1910,7 +2550,11 @@ impl Desktop {
             self.title_revision = activity.title_revision;
             self.refresh_inventory(ctx, false);
         }
-        if !self.view.busy()
+        if let Some(run) = recovered {
+            self.view.run = Some(run.id);
+            self.view.run_model = run.model;
+            self.reset_snapshot_poll();
+        } else if !self.view.busy()
             && let Some(id) = &self.view.id
         {
             let matches = |run: &&RunSummary| {
@@ -1941,6 +2585,7 @@ impl Desktop {
         self.view.title = Some(snapshot.run.title.clone());
         let finished = snapshot.status != Status::Running;
         self.view.snapshot = Some(snapshot);
+        self.view.reconcile_outgoing();
         if finished {
             self.view.last_finished = Some(id.to_owned());
             self.view.run = None;
@@ -1962,7 +2607,7 @@ impl Desktop {
 }
 
 impl eframe::App for Desktop {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll(ctx);
         self.updates.poll(ctx);
         if ctx.input(|input| input.events.contains(&egui::Event::WindowFocused(true))) {
@@ -1971,9 +2616,17 @@ impl eframe::App for Desktop {
         self.clipboard.editor.set(None);
         self.language.apply(ctx);
         self.paint(ctx);
+        if self.model_catalogs.dirty
+            && let Some(storage) = frame.storage_mut()
+        {
+            // Save at completion/invalidation, not only at eframe's periodic autosave.
+            self.model_catalogs.persist(storage);
+            storage.flush();
+        }
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.model_catalogs.persist(storage);
         storage.set_string("relay_url", self.relay_url.clone());
         storage.set_string("language", self.language.code().to_owned());
         storage.set_string("appearance", self.appearance.code().to_owned());
@@ -1992,6 +2645,372 @@ impl eframe::App for Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct CatalogStorage(HashMap<String, String>);
+
+    impl eframe::Storage for CatalogStorage {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.to_owned(), value);
+        }
+
+        fn flush(&mut self) {}
+    }
+
+    fn test_catalog(label: &str) -> ModelCatalog {
+        ModelCatalog {
+            models: vec![engine::Model {
+                id: "chosen".into(),
+                label: label.into(),
+                reasoning_efforts: vec!["high".into()],
+                default_reasoning_effort: Some("high".into()),
+                fast_mode: true,
+                default_fast_mode: Some(false),
+            }],
+            default_model: Some("chosen".into()),
+            permission_modes: vec![engine::PermissionChoice {
+                id: "manual".into(),
+                label: "Manual".into(),
+                description: "Ask first".into(),
+            }],
+            default_permission_mode: Some("manual"),
+            collaboration_modes: vec![CollaborationMode::Default, CollaborationMode::Plan],
+        }
+    }
+
+    #[test]
+    fn model_catalog_cache_restores_immediately_and_validates_all_providers_once_per_launch() {
+        let scope = ModelCatalogScope::Local;
+        let mut cache = ModelCatalogCache::default();
+        for provider in Provider::ALL {
+            let id = cache.start(&scope, provider, false).unwrap();
+            assert!(cache.start(&scope, provider, false).is_none());
+            assert_eq!(
+                cache.complete(&scope, provider, id, Ok(test_catalog(provider.label()))),
+                Some(true)
+            );
+            assert!(
+                cache.start(&scope, provider, false).is_none(),
+                "navigation must not re-read"
+            );
+        }
+        let mut storage = CatalogStorage::default();
+        cache.persist(&mut storage);
+        assert!(!cache.dirty);
+        let mut restored = ModelCatalogCache::restore(Some(&storage));
+        assert_eq!(restored.catalogs(&scope).len(), Provider::ALL.len());
+        for provider in Provider::ALL {
+            let catalog = restored
+                .entry(&scope, provider)
+                .unwrap()
+                .catalog
+                .as_ref()
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(catalog).unwrap(),
+                serde_json::to_value(test_catalog(provider.label())).unwrap()
+            );
+            let id = restored.start(&scope, provider, false).unwrap();
+            let models = restored
+                .entry(&scope, provider)
+                .unwrap()
+                .catalog
+                .as_ref()
+                .unwrap()
+                .models
+                .as_ptr();
+            assert_eq!(
+                restored.complete(&scope, provider, id, Ok(test_catalog(provider.label()))),
+                Some(false)
+            );
+            assert_eq!(
+                restored
+                    .entry(&scope, provider)
+                    .unwrap()
+                    .catalog
+                    .as_ref()
+                    .unwrap()
+                    .models
+                    .as_ptr(),
+                models,
+                "identical refresh must not replace the list"
+            );
+            assert!(restored.start(&scope, provider, false).is_none());
+        }
+        assert!(
+            !restored.dirty,
+            "unchanged validation must not rewrite persistence"
+        );
+        let snapshot = storage.0.clone();
+        restored.persist(&mut storage);
+        assert_eq!(storage.0, snapshot);
+    }
+
+    #[test]
+    fn model_catalog_cache_refresh_retains_stale_data_and_automatic_errors_are_silent() {
+        let scope = ModelCatalogScope::Local;
+        let provider = Provider::Codex;
+        let mut cache = ModelCatalogCache::default();
+        let id = cache.start(&scope, provider, false).unwrap();
+        cache.complete(&scope, provider, id, Err("offline".into()));
+        assert_eq!(
+            cache.entry(&scope, provider).unwrap().error.as_deref(),
+            Some("offline")
+        );
+        assert!(
+            cache.start(&scope, provider, false).is_none(),
+            "failed launch checks must not loop"
+        );
+        let id = cache.start(&scope, provider, true).unwrap();
+        cache.complete(&scope, provider, id, Ok(test_catalog("Saved")));
+        let mut storage = CatalogStorage::default();
+        cache.persist(&mut storage);
+        let mut cache = ModelCatalogCache::restore(Some(&storage));
+        let id = cache.start(&scope, provider, false).unwrap();
+        cache.complete(&scope, provider, id, Err("automatic offline".into()));
+        assert!(cache.entry(&scope, provider).unwrap().error.is_none());
+        assert_eq!(
+            cache
+                .entry(&scope, provider)
+                .unwrap()
+                .catalog
+                .as_ref()
+                .unwrap()
+                .models[0]
+                .label,
+            "Saved"
+        );
+        let id = cache.start(&scope, provider, true).unwrap();
+        assert_eq!(
+            cache
+                .entry(&scope, provider)
+                .unwrap()
+                .catalog
+                .as_ref()
+                .unwrap()
+                .models[0]
+                .label,
+            "Saved",
+            "manual refresh keeps the visible list"
+        );
+        assert_eq!(
+            cache.complete(&scope, provider, id, Err("offline".into())),
+            Some(false)
+        );
+        let entry = cache.entry(&scope, provider).unwrap();
+        assert_eq!(entry.error.as_deref(), Some("offline"));
+        assert_eq!(entry.catalog.as_ref().unwrap().models[0].label, "Saved");
+        let id = cache.start(&scope, provider, true).unwrap();
+        assert_eq!(
+            cache.complete(&scope, provider, id, Ok(test_catalog("Changed"))),
+            Some(true)
+        );
+        assert!(cache.entry(&scope, provider).unwrap().error.is_none());
+    }
+
+    #[test]
+    fn model_catalog_cache_manual_refresh_joins_launch_validation() {
+        let scope = ModelCatalogScope::Local;
+        let mut cache = ModelCatalogCache::default();
+        let id = cache.start(&scope, Provider::Codex, false).unwrap();
+        assert!(cache.start(&scope, Provider::Codex, true).is_none());
+        let request = cache
+            .entry(&scope, Provider::Codex)
+            .unwrap()
+            .request
+            .as_ref()
+            .unwrap();
+        assert_eq!(request.id, id);
+        assert!(request.manual);
+        cache.complete(&scope, Provider::Codex, id, Err("manual feedback".into()));
+        assert_eq!(
+            cache
+                .entry(&scope, Provider::Codex)
+                .unwrap()
+                .error
+                .as_deref(),
+            Some("manual feedback")
+        );
+    }
+
+    #[test]
+    fn model_catalog_cache_scopes_pairings_and_rejects_obsolete_completions() {
+        let address = "https://relay.example/devices/first/";
+        let first = ModelCatalogScope::remote(address, b"old-cookie");
+        let paired_again = ModelCatalogScope::remote(address, b"new-cookie");
+        let other_device =
+            ModelCatalogScope::remote("https://relay.example/devices/second/", b"old-cookie");
+        assert_ne!(first, paired_again);
+        assert_ne!(first, other_device);
+        assert_eq!(first, ModelCatalogScope::remote(address, b"old-cookie"));
+        let mut cache = ModelCatalogCache::default();
+        cache.activate(&first);
+        let old = cache.start(&first, Provider::Codex, false).unwrap();
+        let other = cache.start(&other_device, Provider::Codex, false).unwrap();
+        cache.activate(&paired_again);
+        let new = cache.start(&paired_again, Provider::Codex, false).unwrap();
+        assert_eq!(
+            cache.complete(
+                &first,
+                Provider::Codex,
+                old,
+                Ok(test_catalog("Old identity"))
+            ),
+            None
+        );
+        assert_eq!(
+            cache.complete(
+                &paired_again,
+                Provider::Codex,
+                old,
+                Ok(test_catalog("Wrong request"))
+            ),
+            None
+        );
+        assert_eq!(
+            cache.complete(
+                &other_device,
+                Provider::Codex,
+                other,
+                Ok(test_catalog("Other device"))
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            cache.complete(
+                &paired_again,
+                Provider::Codex,
+                new,
+                Ok(test_catalog("Current"))
+            ),
+            Some(true)
+        );
+        cache.activate(&other_device);
+        assert!(
+            cache.start(&other_device, Provider::Codex, false).is_none(),
+            "returning to a device reuses this launch's validation"
+        );
+        assert_eq!(cache.catalogs(&ModelCatalogScope::Local).len(), 0);
+        let mut storage = CatalogStorage::default();
+        cache.persist(&mut storage);
+        let serialized = storage.0.get(MODEL_CATALOG_STORAGE_KEY).unwrap();
+        assert!(!serialized.contains("old-cookie") && !serialized.contains("new-cookie"));
+
+        let scope = ModelCatalogScope::Local;
+        let old = cache.start(&scope, Provider::Codex, false).unwrap();
+        cache.invalidate(&scope);
+        let new = cache.start(&scope, Provider::Codex, false).unwrap();
+        assert_eq!(
+            cache.complete(&scope, Provider::Codex, old, Ok(test_catalog("Old CLI"))),
+            None
+        );
+        assert_eq!(
+            cache
+                .entry(&scope, Provider::Codex)
+                .unwrap()
+                .request
+                .as_ref()
+                .unwrap()
+                .id,
+            new
+        );
+        assert_eq!(
+            cache.complete(&scope, Provider::Codex, new, Ok(test_catalog("New CLI"))),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn model_catalog_cache_compares_settings_not_only_model_ids() {
+        let scope = ModelCatalogScope::Local;
+        let provider = Provider::Codex;
+        let mut cache = ModelCatalogCache::default();
+        let id = cache.start(&scope, provider, false).unwrap();
+        cache.complete(&scope, provider, id, Ok(test_catalog("Saved")));
+        let mut changed = test_catalog("Saved");
+        changed.models[0].default_fast_mode = Some(true);
+        let id = cache.start(&scope, provider, true).unwrap();
+        assert_eq!(
+            cache.complete(&scope, provider, id, Ok(changed)),
+            Some(true)
+        );
+        let mut changed = cache
+            .entry(&scope, provider)
+            .unwrap()
+            .catalog
+            .clone()
+            .unwrap();
+        changed.default_permission_mode = Some("request-approval");
+        let id = cache.start(&scope, provider, true).unwrap();
+        assert_eq!(
+            cache.complete(&scope, provider, id, Ok(changed)),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn outgoing_message_survives_failure_until_its_own_follow_up_is_delivered() {
+        let id = uuid::Uuid::new_v4();
+        let mut view = View::new(Provider::Codex);
+        view.outgoing.push(OutgoingMessage {
+            id,
+            draft: ComposerDraft {
+                text: "same prompt".into(),
+                images: Vec::new(),
+                local_files: Vec::new(),
+                startup: StartupDraft::default(),
+                withdrawn: false,
+            },
+            run: Some("run".into()),
+            follow_up: true,
+            previous_follow_ups: HashSet::new(),
+            follow_up_id: None,
+            accepted: false,
+            failure: None,
+        });
+        OutgoingMessage::record_result(
+            &mut view.outgoing,
+            id,
+            &Err(SendFailure::unconfirmed("Lost response".into())),
+        );
+        assert!(view.outgoing[0].failure.as_ref().unwrap().unconfirmed);
+        assert_eq!(view.outgoing[0].draft.text, "same prompt");
+
+        let mut snapshot = serde_json::from_value::<Snapshot>(serde_json::json!({
+            "id": "run", "provider": "codex", "title": "Session",
+            "status": "running", "prompt": "start", "output": "", "images": [],
+            "activity": "thinking",
+            "follow_ups": [{
+                "id": "other", "client_message_id": uuid::Uuid::new_v4(),
+                "mode": "queue", "delivery": "sent", "prompt": "same prompt",
+                "images": [], "image_start": 0, "output": ""
+            }, {
+                "id": "ours", "client_message_id": id,
+                "mode": "queue", "delivery": "pending", "prompt": "same prompt",
+                "images": [], "image_start": 0, "output": ""
+            }]
+        }))
+        .unwrap();
+        View::reconcile_messages(&mut view.outgoing, &snapshot);
+        assert_eq!(view.outgoing.len(), 1);
+        assert_eq!(view.outgoing[0].follow_up_id.as_deref(), Some("ours"));
+        assert!(view.outgoing[0].failure.is_none());
+
+        snapshot.follow_ups[1].delivery = crate::service::Delivery::Unsent;
+        snapshot.follow_ups[1].error = Some("Run stopped".into());
+        View::reconcile_messages(&mut view.outgoing, &snapshot);
+        let failure = view.outgoing[0].failure.as_ref().unwrap();
+        assert!(!failure.unconfirmed);
+        assert_eq!(failure.detail, "Run stopped");
+
+        snapshot.follow_ups[1].delivery = crate::service::Delivery::Sent;
+        View::reconcile_messages(&mut view.outgoing, &snapshot);
+        assert!(view.outgoing.is_empty());
+    }
 
     #[test]
     fn native_results_require_the_same_provider_session_and_navigation_epoch() {

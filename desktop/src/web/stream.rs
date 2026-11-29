@@ -43,7 +43,7 @@ pub(super) async fn events(
                 .any(|kind| kind.trim() == "text/event-stream")
         })
     {
-        return Err(ApiError(
+        return Err(ApiError::Message(
             StatusCode::NOT_ACCEPTABLE,
             "需要事件流请求".into(),
         ));

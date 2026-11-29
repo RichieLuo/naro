@@ -43,6 +43,7 @@ if (proxy) {
 let selected = "default";
 let pending = false;
 let waiting = null;
+let agyCancellationRequested = false;
 let steeringThread = null;
 let steeringReplies = 0;
 let agySteering = null;
@@ -64,18 +65,28 @@ const send = frame => process.stdout.write(JSON.stringify(frame) + "\n");
 const notify = (method, params) => send({method, params});
 const acp = (method, params) => send({jsonrpc:"2.0", method, params});
 const reply = (frame, result) => send({id:frame.id, result});
-const open = (model = configSelections.get("model") || "model-history") => ({sessionId:acpSessionId, configOptions:[{
-  id:"model", category:"model", currentValue:model,
-  options:[{value:"model-two",name:"Model Two"}],
-}, {
-  id:"reasoning", category:"thought_level", currentValue:"medium",
-  options:[{value:"medium",name:"Medium"},{value:"high",name:"High"}],
-}, {
-  id:"execution-mode", category:"mode", currentValue:configSelections.get("execution-mode") || "default",
-  options:[{value:"default",name:"Default"},
-    {value:"accept-edits",name:"Accept edits",description:"Approve file edits in the workspace without asking."},
-    {value:"auto",name:"Auto"},{value:"plan",name:"Plan"}],
-}]});
+const open = (model = configSelections.get("model") || "model-history") => {
+  const thought = model === "model-fixed" ? null : {
+    id:"reasoning", category:"thought_level",
+    currentValue:configSelections.get("reasoning") ?? (model === "model-three" ? "low" : "medium"),
+    options:model === "model-three"
+      ? [{value:"low",name:"Low"},{value:"medium",name:"Medium"}]
+      : [{value:"medium",name:"Medium"},{value:"high",name:"High"}],
+  };
+  return {sessionId:acpSessionId, configOptions:[{
+    id:"model", category:"model", currentValue:model,
+    options:[
+      {value:"model-two",name:"Model Two"},
+      {value:"model-fixed",name:"Model Fixed"},
+      {value:"model-three",name:"Model Three"},
+    ],
+  }, ...(thought ? [thought] : []), {
+    id:"execution-mode", category:"mode", currentValue:configSelections.get("execution-mode") || "default",
+    options:[{value:"default",name:"Default"},
+      {value:"accept-edits",name:"Accept edits",description:"Approve file edits in the workspace without asking."},
+      {value:"auto",name:"Auto"},{value:"plan",name:"Plan"}],
+  }]};
+};
 const update = (sessionUpdate, text) => acp("session/update", {
   sessionId:acpSessionId, update:{sessionUpdate,content:{type:"text",text}},
 });
@@ -148,6 +159,23 @@ function rpc(frame) {
         {path:path.join(root,"private-attachments","notes.md"),directory:false},
         {path:path.join(root,"private-attachments","assets"),directory:true},
       ]) + "\n\n";
+      const longHistory = path.join(root, "ios-long-history");
+      if (existsSync(longHistory)) {
+        const count = Number(readFileSync(longHistory, "utf8"));
+        const entries = [];
+        for (let turn = count; turn >= 1; turn--) {
+          const turnId = "scroll-turn-" + turn;
+          const paragraphs = Array.from({length: 1 + turn % 5}, (_, index) =>
+            `Paragraph ${index + 1}: ` + "Variable-height history should settle before following the latest message. ".repeat(3));
+          entries.push(row({type:"agentMessage",id:"scroll-answer-" + turn,phase:"final_answer",
+            text:paragraphs.join("\n\n") + `\n\nLatest reply ${turn}`}, turnId));
+          entries.push(row({type:"userMessage",content:[{type:"text",text:`History prompt ${turn}`}]}, turnId));
+        }
+        const offset = Number(params.cursor || 0);
+        const limit = params.limit || 48;
+        return reply(frame,{data:entries.slice(offset, offset + limit),
+          nextCursor:offset + limit < entries.length ? String(offset + limit) : null});
+      }
       if (params.cursor === "before-commentary") return reply(frame,{data:[
         row({type:"fileChange",id:"patch",status:"completed",changes:[{
           path:path.join(cwd,"example.js"),kind:{type:"update"},diff:"@@ -1 +1,2 @@\n-old\n+new\n+second\n",
@@ -384,14 +412,42 @@ function rpc(frame) {
       return reply(frame,open());
     case "session/new":
       acpSessionId = params.cwd === cwd ? newId : id;
+      configSelections.set("model", "model-two");
+      configSelections.set("reasoning", "medium");
       return reply(frame,open("model-two"));
     case "session/set_config_option":
       if (params.sessionId !== acpSessionId || !["model", "reasoning", "execution-mode"].includes(params.configId)) throw new Error("Wrong ACP configuration");
       configSelections.set(params.configId, params.value);
-      if (params.configId === "model") selected = params.value;
+      if (params.configId === "model") {
+        selected = params.value;
+        if (params.value === "model-fixed") configSelections.delete("reasoning");
+        else if (!configSelections.has("reasoning")) configSelections.set("reasoning", params.value === "model-three" ? "low" : "medium");
+      }
       return reply(frame,open());
+    case "session/cancel":
+      if (waiting?.params.prompt[0].text === "stop at command approval") {
+        assert.equal(params.sessionId,acpSessionId);
+        agyCancellationRequested = true;
+      }
+      return;
     case "session/prompt":
       if (params.sessionId === newId) {
+        if (params.prompt[0].text === "Keep the first reply short") {
+          let sentFirst = false;
+          const nextFragment = setInterval(() => {
+            if (!sentFirst && existsSync(path.join(root, "ios-short-reply-first"))) {
+              sentFirst = true;
+              acp("session/update",{sessionId:newId,update:{sessionUpdate:"session_info_update",title:"A short conversation"}});
+              update("agent_message_chunk","Here is the first line.");
+            }
+            if (sentFirst && existsSync(path.join(root, "ios-short-reply-second"))) {
+              clearInterval(nextFragment);
+              update("agent_message_chunk","\n\nHere is the second line.");
+            }
+          },40);
+          nextFragment.unref();
+          return;
+        }
         const title = "整理会话列表";
         writeFileSync(agyNew, title);
         acp("session/update",{sessionId:newId,update:{sessionUpdate:"session_info_update",title}});
@@ -447,9 +503,19 @@ function rpc(frame) {
       update("agent_thought_chunk","Considering the ");
       update("agent_thought_chunk","requested change");
       update("agent_message_chunk","Model " + selected);
-      send({jsonrpc:"2.0",id:71,method:"session/request_permission",params:{
-        sessionId:id,toolCall:{title:"Review sample edit",rawInput:{path:"sample.txt"}},
-        options:[{kind:"allow_once",optionId:"yes"},{kind:"reject_once",optionId:"no"}],
+      acp("session/update",{sessionId:id,update:{
+        sessionUpdate:"tool_call",toolCallId:"approve-command",title:"Run git status",
+        name:"run_command",kind:"execute",status:"pending",rawInput:{command:"git status --short",cwd},
+      }});
+      const permissionId = params.prompt[0].text === "stop at command approval" ? 76 : 71;
+      send({jsonrpc:"2.0",id:permissionId,method:"session/request_permission",params:{
+        sessionId:id,toolCall:{toolCallId:"approve-command"},
+        options:[
+          {kind:"allow_once",optionId:"permit-1",name:"Allow once"},
+          {kind:"allow_always",optionId:"trust-status",name:"Always allow git status"},
+          {kind:"reject_once",optionId:"deny-1",name:"Reject once"},
+          {kind:"reject_always",optionId:"deny-status",name:"Always reject git status"},
+        ],
       }});
       return;
     default:
@@ -474,8 +540,15 @@ function rpc(frame) {
         notify("turn/completed",{threadId:approvalThread,turn:{status:"completed"}});
         approvalThread = null;
       } else if (waiting && frame.id === 71) {
-        update("agent_message_chunk", frame.result.outcome.optionId === "yes" ? " approved" : " declined");
+        assert.deepEqual(frame.result,{outcome:{outcome:"selected",optionId:"permit-1"}});
+        update("agent_message_chunk"," approved");
         reply(waiting,{stopReason:"end_turn"});
+        waiting = null;
+      } else if (waiting && frame.id === 76) {
+        assert.ok(agyCancellationRequested);
+        assert.deepEqual(frame.result,{outcome:{outcome:"cancelled"}});
+        writeFileSync(path.join(root,"agy-permission-cancelled"),"cancelled");
+        reply(waiting,{stopReason:"cancelled"});
         waiting = null;
       }
   }

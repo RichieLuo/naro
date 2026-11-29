@@ -1,7 +1,7 @@
 //! Desktop UI for read-only file previews.
 use super::{
     Language, RemoteClient, markdown,
-    style::{Icon, Palette},
+    style::{Icon, Palette, show_side_panel},
     syntax,
 };
 use crate::file_preview::{MAX_MARKDOWN_BYTES, TextFile, read_file};
@@ -97,13 +97,15 @@ impl FileViewer {
         let mut close = false;
         let mut refresh = false;
         let mut navigate = None;
-        egui::SidePanel::right("file viewer split")
-            .default_width((available * 0.54).clamp(300., 820.))
-            .width_range(300. ..=max_width)
-            .resizable(true)
-            .show_separator_line(false)
-            .frame(egui::Frame::new().fill(palette.paper))
-            .show(ctx, |ui| {
+        show_side_panel(
+            ctx,
+            egui::SidePanel::right("file viewer split")
+                .default_width((available * 0.54).clamp(300., 820.))
+                .width_range(300. ..=max_width)
+                .resizable(true)
+                .show_separator_line(false)
+                .frame(egui::Frame::new().fill(palette.paper)),
+            |ui| {
                 let language = Language::in_ui(ui);
                 let bounds = ui.max_rect();
                 let content = preview
@@ -348,7 +350,8 @@ impl FileViewer {
                     bounds.y_range(),
                     Stroke::new(1., palette.line),
                 );
-            });
+            },
+        );
         if close {
             self.preview = None;
         } else if let Some(source) = navigate {

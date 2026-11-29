@@ -592,6 +592,15 @@ impl Remote {
 
         let max_inbound_frame =
             WS_BIN_HEADER_LEN + params.max_chunk_bytes.max(DEFAULT_MAX_CHUNK_BYTES);
+        let (inbound_tx, mut inbound_rx) = mpsc::channel::<WsMessage>(64);
+        let reader_task = tokio::spawn(async move {
+            while let Ok(message) = reader.read_message(max_inbound_frame).await {
+                if inbound_tx.send(message).await.is_err() {
+                    break;
+                }
+            }
+        });
+
         let heartbeat_interval = Duration::from_secs(params.heartbeat_sec);
         let mut heartbeat_tick = tokio::time::interval_at(
             tokio::time::Instant::now() + heartbeat_interval,
@@ -633,8 +642,8 @@ impl Remote {
                         break;
                     }
                 }
-                message = reader.read_message(max_inbound_frame) => {
-                    let Ok(message) = message else {
+                message = inbound_rx.recv() => {
+                    let Some(message) = message else {
                         break;
                     };
                     last_rx = Instant::now();
@@ -786,6 +795,8 @@ impl Remote {
         }
 
         let _ = session_cancel_tx.send(true);
+        reader_task.abort();
+        drop(inbound_rx);
         assembling.clear();
         for (_, job) in active_jobs.lock().unwrap().drain() {
             let _ = job.cancel.send(true);

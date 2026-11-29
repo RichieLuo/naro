@@ -17,7 +17,8 @@ struct PairingHome: View {
                         .resizable()
                         .scaledToFit()
                         .frame(width: 64, height: 64)
-                        .clipShape(.rect(cornerRadius: 17))
+                        .clipShape(.rect(cornerRadius: 18, style: .continuous))
+                        .shadow(color: Color.accentColor.opacity(0.24), radius: 16, y: 6)
                         .accessibilityHidden(true)
                     Text(language("连接你的电脑", "Connect your computer", "コンピュータに接続"))
                         .font(.system(.largeTitle, design: .default, weight: .bold))
@@ -36,8 +37,10 @@ struct PairingHome: View {
                 if !directory.devices.isEmpty {
                     Button { showDevices = true } label: {
                         Label(language("设备列表"), systemImage: "desktopcomputer")
-                            .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
+                            .frame(maxWidth: .infinity, minHeight: 34)
                     }
+                    .naroGlassButton()
+                    .buttonBorderShape(.capsule)
                     .accessibilityIdentifier("pairing.savedDevices")
                 }
                 if !issue.isEmpty {
@@ -49,7 +52,8 @@ struct PairingHome: View {
             .padding(.vertical, 22)
             .frame(maxWidth: .infinity)
         }
-        .background(Color(uiColor: .systemGroupedBackground))
+        .naroSoftScrollEdges(.all)
+        .background(NaroAmbientBackdrop(intensity: 1.1))
         .scrollDismissesKeyboard(.interactively)
         .navigationTitle("Naro")
         .navigationBarTitleDisplayMode(.inline)
@@ -118,13 +122,19 @@ struct DeviceList: View {
                                 if device.id != directory.devices.last?.id { Divider().padding(.leading, 48) }
                             }
                         }
-                        .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 18))
+                        .background(
+                            Color(uiColor: .secondarySystemGroupedBackground),
+                            in: .rect(cornerRadius: 20, style: .continuous)
+                        )
                     }
                     DeviceConnectForm(directory: directory, initialAddress: nil, scan: { showScanner = true }) { dismiss() }
                     if let client = directory.client, client.paired {
                         Button(role: .destructive) { confirmDisconnect = true } label: {
                             Label(language("解除配对", "Unpair", "ペアリングを解除"), systemImage: "link.badge.minus")
+                                .frame(maxWidth: .infinity, minHeight: 34)
                         }
+                        .naroGlassButton()
+                        .buttonBorderShape(.capsule)
                     }
                     if !issue.isEmpty {
                         Text(language(issue)).font(.footnote).foregroundStyle(.red)
@@ -134,7 +144,8 @@ struct DeviceList: View {
                 .padding(22)
                 .frame(maxWidth: .infinity)
             }
-            .background(Color(uiColor: .systemGroupedBackground))
+            .naroSoftScrollEdges(.all)
+            .background(NaroAmbientBackdrop(intensity: 0.7))
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle(language("设备列表"))
             .navigationBarTitleDisplayMode(.inline)
@@ -189,10 +200,10 @@ private struct DeviceConnectForm: View {
             Button(action: scan) {
                 Label(language("扫码连接"), systemImage: "qrcode.viewfinder")
                     .font(.headline)
-                    .frame(maxWidth: .infinity, minHeight: 40)
+                    .frame(maxWidth: .infinity, minHeight: 42)
             }
-            .buttonStyle(.borderedProminent)
-            .buttonBorderShape(.roundedRectangle(radius: 16))
+            .naroGlassButton(prominent: true)
+            .buttonBorderShape(.capsule)
             .accessibilityIdentifier("pairing.scan")
 
             VStack(alignment: .leading, spacing: 0) {
@@ -218,16 +229,19 @@ private struct DeviceConnectForm: View {
                     .padding(14)
                     .accessibilityIdentifier("pairing.code")
             }
-            .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 16))
+            .background(
+                Color(uiColor: .secondarySystemGroupedBackground),
+                in: .rect(cornerRadius: 20, style: .continuous)
+            )
             Button(action: connect) {
                 HStack {
                     if directory.connecting { ProgressView() }
                     Label(language("手动连接", "Connect manually", "手動で接続"), systemImage: "link")
                 }
-                .frame(maxWidth: .infinity, minHeight: 31)
+                .frame(maxWidth: .infinity, minHeight: 34)
             }
-            .buttonStyle(.bordered)
-            .buttonBorderShape(.roundedRectangle(radius: 13))
+            .naroGlassButton()
+            .buttonBorderShape(.capsule)
             .disabled(address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || directory.connecting)
             .accessibilityIdentifier("pairing.connect")
             if !issue.isEmpty {
@@ -280,8 +294,11 @@ private struct ScannerScreen: View {
                     }
                     .overlay(alignment: .bottom) {
                         Text(language(problem.isEmpty ? "将电脑「设备连接」里的二维码对准取景框。" : problem))
-                            .padding(14)
-                            .background(.regularMaterial, in: .rect(cornerRadius: 14))
+                            .font(.subheadline.weight(.medium))
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 13)
+                            .naroGlass(in: RoundedRectangle(cornerRadius: 20, style: .continuous))
                             .padding(20)
                             .allowsHitTesting(false)
                     }

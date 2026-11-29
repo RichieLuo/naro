@@ -198,7 +198,7 @@ struct GitWorkspaceView: View {
                 Button(language("提交")) {
                     perform("commit", fields: ["message": .text(message), "amend": .flag(amend)])
                 }
-                .buttonStyle(.borderedProminent)
+                .naroGlassButton(prominent: true)
                 .accessibilityIdentifier("git.commit")
                 .disabled(busy || !amend && (staged.isEmpty || message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
             }
@@ -322,7 +322,7 @@ struct GitWorkspaceView: View {
                         Button(language("切换")) {
                             perform("checkout", fields: ["branch": branch["name"]])
                         }
-                        .buttonStyle(.bordered)
+                        .naroGlassButton()
                         .disabled(busy)
                     }
                 }
@@ -372,7 +372,7 @@ struct GitWorkspaceView: View {
         do {
             status = try await client.request("/git/status", query: ["cwd": cwd])
         } catch {
-            if !Task.isCancelled { self.error = error.localizedDescription }
+            if !Task.isCancelled { showError(error) }
         }
     }
 
@@ -397,7 +397,7 @@ struct GitWorkspaceView: View {
                     newBranch = ""
                 }
             } catch {
-                self.error = error.localizedDescription
+                showError(error)
             }
         }
     }
@@ -418,8 +418,16 @@ struct GitWorkspaceView: View {
             message = result["message"].string
             notice = "已生成提交信息"
         } catch {
-            self.error = error.localizedDescription
+            showError(error)
         }
+    }
+
+    private func showError(_ error: Error) {
+        if (error as? NaroProblem)?.remoteGitAccessDisabled == true {
+            status = nil
+            notice = nil
+        }
+        self.error = error.localizedDescription
     }
 }
 

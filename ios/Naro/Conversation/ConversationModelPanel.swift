@@ -136,17 +136,18 @@ struct ConversationModelPanel: View {
             model.collaboration = id
         } label: {
             Text(language(id == "plan" ? "计划模式" : "执行"))
-                .font(.system(size: 14, weight: selected ? .semibold : .regular))
-                .foregroundStyle(palette.ink)
-                .padding(.horizontal, 9)
+                .font(.system(size: 14, weight: selected ? .semibold : .medium))
+                .foregroundStyle(selected ? palette.ink : palette.muted)
+                .padding(.horizontal, 14)
+                .frame(minHeight: 40)
+                .background(
+                    selected
+                        ? palette.accent.opacity(colorScheme == .dark ? 0.24 : 0.15)
+                        : palette.ink.opacity(colorScheme == .dark ? 0.08 : 0.05),
+                    in: Capsule()
+                )
                 .frame(minHeight: 44)
-                .background(selected ? palette.tint : .clear, in: RoundedRectangle(cornerRadius: 8))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 8)
-                        .strokeBorder(palette.line)
-                        .allowsHitTesting(false)
-                }
-                .contentShape(Rectangle())
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -167,13 +168,11 @@ struct ConversationComposerPanel<Content: View>: View {
             ScrollView { content() }
         }
         .frame(maxWidth: .infinity)
-        .background(palette.paper, in: RoundedRectangle(cornerRadius: 15))
-        .overlay {
-            RoundedRectangle(cornerRadius: 15)
-                .strokeBorder(palette.line)
-                .allowsHitTesting(false)
-        }
-        .shadow(color: colorScheme == .dark ? .black.opacity(0.31) : .black.opacity(0.10), radius: 18, y: 6)
+        .naroGlass(
+            in: RoundedRectangle(cornerRadius: 24, style: .continuous),
+            fallbackFill: palette.paper,
+            fallbackStroke: palette.line
+        )
         .frame(maxHeight: maxHeight, alignment: .bottom)
         .accessibilityAction(.escape, onDismiss)
     }
@@ -204,10 +203,13 @@ struct ConversationSettingChoice: View {
             }
             .font(.system(size: 14, weight: selected ? .semibold : .regular))
             .foregroundStyle(palette.ink)
-            .padding(.horizontal, 9)
+            .padding(.horizontal, 11)
             .frame(height: 44)
-            .background(selected ? palette.tint : .clear, in: RoundedRectangle(cornerRadius: 8))
-            .contentShape(Rectangle())
+            .background(
+                selected ? palette.accent.opacity(colorScheme == .dark ? 0.24 : 0.14) : .clear,
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .buttonStyle(.plain)
         .opacity(enabled ? 1 : 0.55)
@@ -294,12 +296,17 @@ private struct ConversationEffortControl: View {
                         .clipShape(Capsule())
                         .frame(width: fillWidth, height: 22)
                     Circle()
-                        .fill(ConversationEffortColor(hex: dark ? 0xdce5f0 : 0xffffff).color)
-                        .overlay(Circle().strokeBorder(ConversationEffortColor(hex: dark ? 0x53677f : 0xe4e0ef).color))
-                        .background(Circle().fill(colors.primary.color.opacity(preview == nil ? 0.09 : 0.13)).padding(-3))
-                        .shadow(color: .black.opacity(0.15), radius: 3, y: 2)
+                        .fill(.clear)
                         .frame(width: 26, height: 26)
-                        .scaleEffect(preview == nil ? 1 : 1.06)
+                        .naroGlass(
+                            in: Circle(),
+                            interactive: true,
+                            tint: colors.primary.color.opacity(preview == nil ? 0.14 : 0.24),
+                            fallbackFill: ConversationEffortColor(hex: dark ? 0xdce5f0 : 0xffffff).color,
+                            fallbackStroke: ConversationEffortColor(hex: dark ? 0x53677f : 0xe4e0ef).color
+                        )
+                        .shadow(color: .black.opacity(0.15), radius: 4, y: 2)
+                        .scaleEffect(preview == nil ? 1 : 1.08)
                         .animation(reduceMotion ? nil : .easeOut(duration: 0.20), value: preview != nil)
                         .offset(x: thumbX - 13)
                 }

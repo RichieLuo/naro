@@ -776,7 +776,11 @@ pub(super) fn show_diff_modal(
             }
             if let Some(error) = info.diff_error {
                 ui.centered_and_justified(|ui| {
-                    ui.label(RichText::new(error).size(13.0).color(palette.danger));
+                    ui.label(
+                        RichText::new(language.text(error))
+                            .size(13.0)
+                            .color(palette.danger),
+                    );
                 });
                 return;
             }

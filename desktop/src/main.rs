@@ -3,6 +3,7 @@
 mod desktop;
 mod engine;
 mod file_preview;
+mod fs_browse;
 mod git;
 mod service;
 mod settings;

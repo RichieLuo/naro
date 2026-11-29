@@ -2,6 +2,7 @@ import SwiftUI
 
 struct NaroSettingsView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Binding var language: NaroLanguage
     @Binding var appearance: NaroAppearance
     @Binding var pendingBehavior: String
@@ -36,47 +37,49 @@ struct NaroSettingsView: View {
                 if let expanded, let anchor = anchors[expanded.rawValue] {
                     GeometryReader { proxy in
                         dropdown(expanded, in: proxy[anchor], viewportHeight: proxy.size.height)
+                            .transition(.scale(scale: 0.94).combined(with: .opacity))
                     }
                 }
             }
+            .animation(reduceMotion ? nil : .snappy(duration: 0.24), value: expanded)
         }
         .accessibilityElement(children: .contain)
         .accessibilityAction(.escape, close)
     }
 
     private func dialog(maxHeight: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 14) {
             HStack {
                 Text(language("设置"))
-                    .font(.system(size: 17, weight: .semibold))
+                    .font(.system(size: 18, weight: .bold))
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 0)
                 Button(action: onDismiss) {
                     Image(systemName: "xmark")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(palette.muted)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(palette.ink)
+                        .frame(width: 34, height: 34)
+                        .background(palette.ink.opacity(colorScheme == .dark ? 0.10 : 0.06), in: Circle())
                         .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(language("关闭"))
                 .accessibilityIdentifier("settings.done")
                 .keyboardShortcut(.escape, modifiers: [])
             }
-            .padding(.leading, 9)
+            .padding(.leading, 8)
             ViewThatFits(in: .vertical) {
                 sections.fixedSize(horizontal: false, vertical: true)
                 ScrollView { sections }
             }
         }
-        .padding(19)
-        .background(palette.paper, in: RoundedRectangle(cornerRadius: 16))
-        .overlay {
-            RoundedRectangle(cornerRadius: 16)
-                .strokeBorder(palette.line)
-                .allowsHitTesting(false)
-        }
-        .shadow(color: .black.opacity(colorScheme == .dark ? 0.31 : 0.10), radius: 27, y: 9)
+        .padding(20)
+        .naroGlass(
+            in: RoundedRectangle(cornerRadius: 28, style: .continuous),
+            fallbackFill: palette.paper,
+            fallbackStroke: palette.line
+        )
         .frame(maxHeight: maxHeight)
     }
 
@@ -97,19 +100,19 @@ struct NaroSettingsView: View {
     }
 
     private func section<Fields: View>(_ title: String, @ViewBuilder fields: () -> Fields) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 11) {
             Text(title)
-                .font(.system(size: 15, weight: .semibold))
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(palette.muted)
                 .accessibilityAddTraits(.isHeader)
             fields()
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .overlay {
-            RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(palette.line)
-                .allowsHitTesting(false)
-        }
+        .background(
+            palette.ink.opacity(colorScheme == .dark ? 0.06 : 0.04),
+            in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+        )
     }
 
     private func field(_ field: Field, title: String, hint: String? = nil) -> some View {
@@ -124,19 +127,19 @@ struct NaroSettingsView: View {
                     Text(label).font(.system(size: 14, weight: .semibold)).lineLimit(1)
                     Spacer(minLength: 0)
                     Image(systemName: "chevron.down")
-                        .font(.system(size: 9, weight: .medium))
+                        .font(.system(size: 10, weight: .semibold))
                         .rotationEffect(.degrees(expanded == field ? 180 : 0))
                         .foregroundStyle(palette.muted)
                 }
                 .padding(.horizontal, 14)
                 .frame(minHeight: 44)
-                .background(expanded == field ? palette.tint : palette.canvas, in: RoundedRectangle(cornerRadius: 10))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 10)
-                        .strokeBorder(expanded == field ? palette.tintLine : palette.line)
-                        .allowsHitTesting(false)
-                }
-                .contentShape(Rectangle())
+                .background(
+                    expanded == field
+                        ? palette.accent.opacity(colorScheme == .dark ? 0.24 : 0.14)
+                        : palette.ink.opacity(colorScheme == .dark ? 0.09 : 0.05),
+                    in: RoundedRectangle(cornerRadius: 13, style: .continuous)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
             }
             .buttonStyle(.plain)
             .accessibilityLabel(title)
@@ -156,7 +159,7 @@ struct NaroSettingsView: View {
     private func dropdown(_ field: Field, in bounds: CGRect, viewportHeight: CGFloat) -> some View {
         let options = choices(field)
         let selected = selectedID(field)
-        let idealHeight = CGFloat(options.count) * 46 + 8
+        let idealHeight = CGFloat(options.count) * 46 + 10
         let below = max(0, viewportHeight - bounds.maxY - 12)
         let above = max(0, bounds.minY - 12)
         let opensUp = below < idealHeight && above > below
@@ -177,10 +180,13 @@ struct NaroSettingsView: View {
                                     .foregroundStyle(palette.accent)
                             }
                         }
-                        .padding(.horizontal, 10)
+                        .padding(.horizontal, 12)
                         .frame(minHeight: 44)
-                        .background(choice.id == selected ? palette.tint : .clear, in: RoundedRectangle(cornerRadius: 8))
-                        .contentShape(Rectangle())
+                        .background(
+                            choice.id == selected ? palette.accent.opacity(colorScheme == .dark ? 0.24 : 0.14) : .clear,
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
                     .buttonStyle(.plain)
                     .accessibilityAddTraits(choice.id == selected ? .isSelected : [])
@@ -191,13 +197,11 @@ struct NaroSettingsView: View {
         }
         .foregroundStyle(palette.ink)
         .frame(width: bounds.width, height: height)
-        .background(palette.paper, in: RoundedRectangle(cornerRadius: 12))
-        .overlay {
-            RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(palette.line)
-                .allowsHitTesting(false)
-        }
-        .shadow(color: .black.opacity(colorScheme == .dark ? 0.31 : 0.10), radius: 14, y: 5)
+        .naroGlass(
+            in: RoundedRectangle(cornerRadius: 18, style: .continuous),
+            fallbackFill: palette.paper,
+            fallbackStroke: palette.line
+        )
         .position(x: bounds.midX, y: opensUp ? bounds.minY - 6 - height / 2 : bounds.maxY + 6 + height / 2)
     }
 

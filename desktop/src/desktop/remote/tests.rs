@@ -9,6 +9,7 @@ use axum::{
 const ID: &str = "0123456789abcdef0123456789abcdef";
 const COOKIE: &str = "narolink_device=scoped-token";
 const FILE_KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const DENIED_FILE_KEY: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
 const LINK_TARGET: &str = "/Users/mac/WorkSpace/%E8%AF%B4%E6%98%8E.md:2";
 
 #[test]
@@ -137,6 +138,28 @@ fn remote_client_uses_scoped_cookie_and_existing_control_endpoints() {
         BTreeMap::from([("docs/details.md".into(), FILE_KEY.into())])
     );
     assert!(client.file_preview("../../logout").is_err());
+    assert!(
+        matches!(client.file_preview(DENIED_FILE_KEY), Err(error) if error == REMOTE_FILE_ACCESS_DENIED)
+    );
+    assert_eq!(
+        client.preview("denied").unwrap_err(),
+        REMOTE_FILE_ACCESS_DENIED
+    );
+    let workspace = std::path::Path::new("/workspace");
+    assert_eq!(
+        client.git_status(workspace).unwrap_err(),
+        web::REMOTE_GIT_ACCESS_DENIED
+    );
+    assert_eq!(
+        client
+            .git_action(workspace, &crate::git::GitAction::Fetch)
+            .unwrap_err(),
+        web::REMOTE_GIT_ACCESS_DENIED,
+    );
+    assert_eq!(
+        client.preview("other-forbidden").unwrap_err(),
+        "其他权限错误"
+    );
     client.stop("active").unwrap();
 
     shutdown.send(()).unwrap();
@@ -182,6 +205,22 @@ async fn device_api(request: Request) -> AxumResponse {
             .header(header::CONTENT_TYPE, "image/png")
             .body(Body::from("test png"))
             .unwrap(),
+        path if path.strip_prefix("api/file-previews/") == Some(DENIED_FILE_KEY)
+            || path == "api/previews/denied" => (
+                StatusCode::FORBIDDEN,
+                Json(json!({"code": "remote_file_access_disabled", "error": "Host-language message"})),
+            )
+            .into_response(),
+        "api/git/status" | "api/git/action" => (
+            StatusCode::FORBIDDEN,
+            Json(json!({"code": "remote_git_access_disabled", "error": "Host-language message"})),
+        )
+            .into_response(),
+        "api/previews/other-forbidden" => (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "其他权限错误"})),
+        )
+            .into_response(),
         path if path.strip_prefix("api/file-previews/") == Some(FILE_KEY) => {
             assert_eq!(request.method(), Method::GET);
             Json(json!({

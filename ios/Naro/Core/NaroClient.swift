@@ -3,14 +3,34 @@ import Observation
 
 struct NaroProblem: LocalizedError, Sendable {
     let status: Int?
+    let code: String?
     let message: String
+    let offline: Bool
 
-    init(_ message: String, status: Int? = nil) {
+    init(_ message: String, status: Int? = nil, code: String? = nil, offline: Bool = false) {
         self.status = status
+        self.code = code
         self.message = message
+        self.offline = offline
     }
 
-    var errorDescription: String? { message }
+    var remoteFileAccessDisabled: Bool {
+        status == 403 && code == "remote_file_access_disabled"
+    }
+
+    var remoteGitAccessDisabled: Bool {
+        status == 403 && code == "remote_git_access_disabled"
+    }
+
+    var errorDescription: String? {
+        if remoteFileAccessDisabled {
+            return "远程文件访问已关闭。请在被连接的电脑上打开 Naro，前往「设置 → 隐私 → 允许远程访问文件」。"
+        }
+        if remoteGitAccessDisabled {
+            return "远程 Git 访问已关闭。请在被连接的电脑上打开 Naro，前往「设置 → 隐私 → 允许远程访问 Git」。"
+        }
+        return message
+    }
 }
 
 struct NaroEvent: Sendable {
@@ -25,15 +45,22 @@ final class NaroClient {
     let address: URL
     private(set) var online = false
     private(set) var paired = false
+    var conversationOutbox: [ConversationOutboxKey: [ConversationOutgoing]] = [:]
+    var unsentFollowUps: [ConversationOutboxKey: [ConversationUnsentFollowUp]] = [:]
+    @ObservationIgnored private(set) var historyCacheScope: String?
     @ObservationIgnored private var credential: PairingCredential?
     @ObservationIgnored private var authenticationRevision = 0
     @ObservationIgnored private let session: URLSession
+    private(set) var modelCatalogs: ModelCatalogCache
 
     init(address: URL) {
         self.address = address
         let saved = PairingCredential.read(for: address)
         credential = saved
         paired = saved != nil
+        let scope = saved.map { ConversationHistoryCache.scope(address: address, pairing: $0.header) }
+        historyCacheScope = scope
+        modelCatalogs = ModelCatalogCache.forScope(scope)
         let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
         config.httpCookieStorage = nil
@@ -51,9 +78,31 @@ final class NaroClient {
         return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? ""
     }
 
-    func request(_ path: String, body: [String: JSON]? = nil, query: [String: String] = [:]) async throws -> JSON {
-        let (data, _) = try await response(path, body: body, query: query)
+    func request(_ path: String, body: [String: JSON]? = nil, query: [String: String] = [:], quiet: Bool = false) async throws -> JSON {
+        let (data, _) = try await response(path, body: body, query: query, quiet: quiet)
         return data.isEmpty ? .null : try JSONDecoder().decode(JSON.self, from: data)
+    }
+
+    func loadModelCatalog(_ provider: String, refresh: Bool = false) async throws -> JSON {
+        let scope = historyCacheScope
+        let cache = modelCatalogs
+        let response = try await cache.load(provider, refresh: refresh) { [self] in
+            // The service also caches indefinitely; each app launch must actually revalidate it.
+            try await request("/models/\(provider)", query: ["settings": "true", "refresh": "true"], quiet: true)
+        }
+        guard scope == historyCacheScope, cache === modelCatalogs else { throw CancellationError() }
+        return response
+    }
+
+    func warmModelCatalogs() async {
+        guard paired else { return }
+        await withTaskGroup(of: Void.self) { group in
+            for provider in ModelCatalogCache.providers {
+                group.addTask { @MainActor [self] in
+                    _ = try? await loadModelCatalog(provider)
+                }
+            }
+        }
     }
 
     func data(_ path: String, query: [String: String] = [:]) async throws -> (Data, HTTPURLResponse) {
@@ -98,19 +147,43 @@ final class NaroClient {
         }
     }
 
-    private func response(_ path: String, body: [String: JSON]?, query: [String: String]) async throws -> (Data, HTTPURLResponse) {
+    private func response(_ path: String, body: [String: JSON]?, query: [String: String], quiet: Bool = false) async throws -> (Data, HTTPURLResponse) {
         let urlRequest = try makeRequest(path, body: body, query: query)
-        let revision = authenticationRevision
-        let (data, response): (Data, URLResponse)
-        do {
-            (data, response) = try await session.data(for: urlRequest)
-        } catch {
-            if Task.isCancelled || (error as? URLError)?.code == .cancelled { throw CancellationError() }
-            if revision == authenticationRevision && online { online = false }
-            throw NaroProblem("无法连接电脑。请确认 Naro 和远程网络仍在运行。")
+        let endpoint = path.hasPrefix("/api/") ? String(path.dropFirst(4)) : path
+        // HTTP 503 with online=false from the relay is returned strictly before the request is
+        // dispatched to the desktop WebSocket, so a brief retry safely rides out WS reconnects.
+        let retryDelays: [Duration] = endpoint == "/access" || endpoint == "/logout"
+            ? []
+            : [.milliseconds(700), .milliseconds(1200)]
+        var attempt = 0
+        while true {
+            let revision = authenticationRevision
+            let (data, response): (Data, URLResponse)
+            do {
+                (data, response) = try await session.data(for: urlRequest)
+            } catch {
+                if Task.isCancelled || (error as? URLError)?.code == .cancelled { throw CancellationError() }
+                if body == nil, (error as? URLError)?.code == .networkConnectionLost, attempt == 0 {
+                    attempt += 1
+                    try await Task.sleep(for: .milliseconds(300))
+                    continue
+                }
+                if !quiet, revision == authenticationRevision && online { online = false }
+                throw NaroProblem("无法连接电脑。请确认 Naro 和远程网络仍在运行。", offline: true)
+            }
+            if let http = response as? HTTPURLResponse,
+               http.statusCode == 503,
+               attempt < retryDelays.count,
+               let parsed = try? JSONDecoder().decode(JSON.self, from: data),
+               parsed["online"].optionalBool == false {
+                let delay = retryDelays[attempt]
+                attempt += 1
+                try await Task.sleep(for: delay)
+                continue
+            }
+            let http = try checked(response, data: data, path: path, revision: revision, quiet: quiet)
+            return (data, http)
         }
-        let http = try checked(response, data: data, path: path, revision: revision)
-        return (data, http)
     }
 
     private func makeRequest(_ path: String, body: [String: JSON]?, query: [String: String]) throws -> URLRequest {
@@ -146,7 +219,7 @@ final class NaroClient {
         return request
     }
 
-    private func checked(_ response: URLResponse, data: Data, path: String, revision: Int) throws -> HTTPURLResponse {
+    private func checked(_ response: URLResponse, data: Data, path: String, revision: Int, quiet: Bool = false) throws -> HTTPURLResponse {
         guard let http = response as? HTTPURLResponse else { throw NaroProblem("电脑端响应无效") }
         let endpoint = path.hasPrefix("/api/") ? String(path.dropFirst(4)) : path
         let succeeded = (200..<300).contains(http.statusCode)
@@ -155,12 +228,18 @@ final class NaroClient {
             : .null
         if revision == authenticationRevision {
             let available = result["online"].optionalBool ?? true
-            if online != available { online = available }
+            if !quiet, online != available { online = available }
             if http.statusCode == 401 && endpoint != "/pair" { clearCredential() }
         }
         guard succeeded else {
             let fallback = "电脑端返回错误（" + String(http.statusCode) + "）"
-            throw NaroProblem(result["error"].optionalString ?? fallback, status: http.statusCode)
+            let offline = result["online"].optionalBool == false
+            throw NaroProblem(
+                result["error"].optionalString ?? fallback,
+                status: http.statusCode,
+                code: result["code"].optionalString,
+                offline: offline
+            )
         }
         if revision == authenticationRevision {
             if endpoint == "/pair" {
@@ -177,6 +256,13 @@ final class NaroClient {
                     expires: cookie.expiresDate ?? .now.addingTimeInterval(30 * 24 * 60 * 60)
                 )
                 try newCredential.save(for: address)
+                let scope = ConversationHistoryCache.scope(address: address, pairing: newCredential.header)
+                if scope != historyCacheScope {
+                    removeCachedHistory()
+                    modelCatalogs.remove()
+                    modelCatalogs = ModelCatalogCache.forScope(scope)
+                }
+                historyCacheScope = scope
                 credential = newCredential
                 authenticationRevision += 1
                 paired = true
@@ -196,8 +282,19 @@ final class NaroClient {
     func clearCredential() {
         authenticationRevision += 1
         PairingCredential.clear(for: address)
+        removeCachedHistory()
+        modelCatalogs.remove()
+        modelCatalogs = ModelCatalogCache.forScope(nil)
+        conversationOutbox.removeAll()
+        unsentFollowUps.removeAll()
         credential = nil
         paired = false
+    }
+
+    private func removeCachedHistory() {
+        guard let scope = historyCacheScope else { return }
+        historyCacheScope = nil
+        Task { await ConversationHistoryCache.shared.remove(scope: scope) }
     }
 }
 

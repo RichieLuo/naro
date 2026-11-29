@@ -1169,7 +1169,7 @@ pub(super) fn run(request: &TurnRequest, turn: &Turn<'_>) -> Result<(), String> 
                 process.send(control_response(id, decision))?;
             }
             "control_cancel_request" => {
-                turn.send(Event::ResolveQuestion(frame["request_id"].clone()));
+                turn.send(Event::ResolveRequest(frame["request_id"].clone()));
             }
             "result" if frame["is_error"] == true || frame["subtype"] != "success" => {
                 return Err(format!(

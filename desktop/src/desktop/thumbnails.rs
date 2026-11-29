@@ -1,4 +1,8 @@
-use super::{Language, remote::RemoteClient, style::*};
+use super::{
+    Language,
+    remote::{REMOTE_FILE_ACCESS_DENIED, RemoteClient},
+    style::*,
+};
 use crate::engine::{
     Role,
     attachments::{HistoryImage, ImageAttachment, InlineImage},
@@ -41,6 +45,14 @@ enum ImageKey {
     RemotePreview(String, String),
 }
 
+#[derive(Clone, Copy, Debug)]
+enum ImageLoadError {
+    Unavailable,
+    RemoteFileAccessDenied,
+}
+
+type ImageLoad<T> = Result<T, ImageLoadError>;
+
 impl<'a> ThumbnailSource<'a> {
     pub(super) fn history(
         image: &'a HistoryImage,
@@ -70,46 +82,50 @@ impl<'a> ThumbnailSource<'a> {
         }
     }
 
-    fn load(&self) -> Box<dyn FnOnce() -> Option<ImageAttachment> + Send> {
+    fn load(&self) -> Box<dyn FnOnce() -> ImageLoad<ImageAttachment> + Send> {
         match self {
             Self::Local(path) => {
                 let path = path.to_path_buf();
                 Box::new(move || {
                     // Only an explicit image from local conversation history can reach this path.
                     if !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
-                        return None;
+                        return Err(ImageLoadError::Unavailable);
                     }
-                    ImageAttachment::from_file(path).ok()
+                    ImageAttachment::from_file(path).map_err(|_| ImageLoadError::Unavailable)
                 })
             }
             Self::Inline(image) => {
                 let image = (*image).clone();
-                Box::new(move || image.decode().ok())
+                Box::new(move || image.decode().map_err(|_| ImageLoadError::Unavailable))
             }
             Self::Sent(image) => {
                 let image = image.clone();
-                Box::new(move || Some(image))
+                Box::new(move || Ok(image))
             }
             Self::Remote(client, RemoteImage::Run(id, index)) => {
                 let (client, id, index) = ((*client).clone(), (*id).to_owned(), *index);
-                Box::new(move || {
-                    ImageAttachment::from_bytes("image", &client.image(&id, index).ok()?).ok()
-                })
+                Box::new(move || decode_remote_image(client.image(&id, index)))
             }
             Self::Remote(client, RemoteImage::Preview(key)) => {
                 let (client, key) = ((*client).clone(), (*key).to_owned());
-                Box::new(move || {
-                    ImageAttachment::from_bytes("image", &client.preview(&key).ok()?).ok()
-                })
+                Box::new(move || decode_remote_image(client.preview(&key)))
             }
         }
     }
 }
 
+fn decode_remote_image(bytes: Result<Vec<u8>, String>) -> ImageLoad<ImageAttachment> {
+    let bytes = bytes.map_err(|error| match error.as_str() {
+        REMOTE_FILE_ACCESS_DENIED => ImageLoadError::RemoteFileAccessDenied,
+        _ => ImageLoadError::Unavailable,
+    })?;
+    ImageAttachment::from_bytes("image", &bytes).map_err(|_| ImageLoadError::Unavailable)
+}
+
 #[derive(Default)]
 pub(super) struct Thumbnails {
-    cached: VecDeque<(ImageKey, Option<TextureHandle>)>,
-    pending: Option<(ImageKey, Receiver<Option<ColorImage>>)>,
+    cached: VecDeque<(ImageKey, ImageLoad<TextureHandle>)>,
+    pending: Option<(ImageKey, Receiver<ImageLoad<ColorImage>>)>,
     preview: Option<ImagePreview>,
 }
 
@@ -119,9 +135,9 @@ struct ImagePreview {
 }
 
 enum PreviewState {
-    Loading(Receiver<Option<ColorImage>>),
+    Loading(Receiver<ImageLoad<ColorImage>>),
     Ready(TextureHandle),
-    Unavailable,
+    Unavailable(ImageLoadError),
 }
 
 impl Thumbnails {
@@ -138,8 +154,8 @@ impl Thumbnails {
             && let Some(texture) = poll_texture(ctx, inbox)
         {
             preview.state = match texture {
-                Some(texture) => PreviewState::Ready(texture),
-                None => PreviewState::Unavailable,
+                Ok(texture) => PreviewState::Ready(texture),
+                Err(error) => PreviewState::Unavailable(error),
             };
         }
 
@@ -173,12 +189,16 @@ impl Thumbnails {
                         ui.add(egui::Spinner::new().size(24.).color(palette.accent));
                         ui.add_space(42.);
                     }
-                    PreviewState::Unavailable => {
+                    PreviewState::Unavailable(error) => {
                         ui.add_space(42.);
-                        ui.label(
-                            language
+                        let message = match error {
+                            ImageLoadError::RemoteFileAccessDenied => {
+                                language.text(REMOTE_FILE_ACCESS_DENIED).to_owned()
+                            }
+                            ImageLoadError::Unavailable => language
                                 .format("{name} · 暂不可预览", &[("name", preview.name.as_str())]),
-                        );
+                        };
+                        ui.label(message);
                         ui.add_space(42.);
                     }
                 });
@@ -247,7 +267,7 @@ impl Thumbnails {
                 None
             }
         });
-        if let Some(Some(texture)) = &cached {
+        if let Some(Ok(texture)) = &cached {
             let size = texture.size_vec2();
             let scale = (rect.width() / size.x).min(rect.height() / size.y);
             let left = match role {
@@ -268,12 +288,17 @@ impl Thumbnails {
 
         let language = Language::in_ui(ui);
         let (response, description, widget_type) = if let Some(source) = &image.source
-            && !matches!(cached, Some(None))
+            && !matches!(cached, Some(Err(ImageLoadError::Unavailable)))
         {
+            let access_denied = matches!(cached, Some(Err(ImageLoadError::RemoteFileAccessDenied)));
             let response = response
                 .interact(egui::Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             if response.clicked() {
+                if access_denied {
+                    let key = source.key();
+                    self.cached.retain(|(cached, _)| cached != &key);
+                }
                 let max_side = ui.input(|input| input.max_texture_side as u32);
                 let limit = max_side.min(MAX_PREVIEW_EDGE);
                 self.preview = Some(ImagePreview {
@@ -283,7 +308,11 @@ impl Thumbnails {
             }
             (
                 response,
-                language.format("{name} · 查看大图", &[("name", image.name)]),
+                if access_denied {
+                    language.text(REMOTE_FILE_ACCESS_DENIED).to_owned()
+                } else {
+                    language.format("{name} · 查看大图", &[("name", image.name)])
+                },
                 egui::WidgetType::Button,
             )
         } else {
@@ -335,14 +364,14 @@ fn preview_close_button(ui: &mut Ui, viewport: Rect, name: &str) -> egui::Respon
 
 fn poll_texture(
     ctx: &egui::Context,
-    inbox: &Receiver<Option<ColorImage>>,
-) -> Option<Option<TextureHandle>> {
+    inbox: &Receiver<ImageLoad<ColorImage>>,
+) -> Option<ImageLoad<TextureHandle>> {
     match inbox.try_recv() {
         Ok(image) => {
             Some(image.map(|image| ctx.load_texture("prompt image", image, Default::default())))
         }
         Err(TryRecvError::Empty) => None,
-        Err(TryRecvError::Disconnected) => Some(None),
+        Err(TryRecvError::Disconnected) => Some(Err(ImageLoadError::Unavailable)),
     }
 }
 
@@ -350,27 +379,26 @@ fn load_image(
     ctx: &egui::Context,
     source: &ThumbnailSource<'_>,
     [width, height]: [u32; 2],
-) -> Receiver<Option<ColorImage>> {
+) -> Receiver<ImageLoad<ColorImage>> {
     let load = source.load();
     let ctx = ctx.clone();
     let (outbox, inbox) = mpsc::channel();
     std::thread::spawn(move || {
-        let image = (|| {
-            let image = load()?;
+        let image = load().and_then(|image| {
             let decoded =
                 image::load_from_memory_with_format(image.png_bytes(), image::ImageFormat::Png)
-                    .ok()?;
+                    .map_err(|_| ImageLoadError::Unavailable)?;
             let pixels = if decoded.width() > width || decoded.height() > height {
                 decoded.thumbnail(width, height)
             } else {
                 decoded
             }
             .into_rgba8();
-            Some(ColorImage::from_rgba_unmultiplied(
+            Ok(ColorImage::from_rgba_unmultiplied(
                 [pixels.width() as usize, pixels.height() as usize],
                 pixels.as_raw(),
             ))
-        })();
+        });
         let _ = outbox.send(image);
         ctx.request_repaint();
     });
@@ -397,7 +425,7 @@ mod tests {
     #[test]
     fn preview_close_stays_in_the_window_corner_and_handles_clicks() {
         let ctx = egui::Context::default();
-        let (_outbox, inbox) = mpsc::channel();
+        let (outbox, inbox) = mpsc::channel();
         let mut thumbnails = Thumbnails {
             preview: Some(ImagePreview {
                 name: "photo.png".into(),
@@ -422,6 +450,16 @@ mod tests {
         frame(&mut thumbnails, 1000., vec![]);
         let expected = Rect::from_min_size(egui::pos2(940., 16.), vec2(44., 44.));
         assert_eq!(ctx.read_response(close_id).unwrap().rect, expected);
+
+        outbox
+            .send(Err(ImageLoadError::RemoteFileAccessDenied))
+            .unwrap();
+        let denied = frame(&mut thumbnails, 1000., vec![]);
+        let instruction = Language::English.text(REMOTE_FILE_ACCESS_DENIED);
+        assert!(denied.shapes.iter().any(|clipped| {
+            matches!(&clipped.shape, egui::Shape::Text(text) if text.galley.text() == instruction)
+        }));
+
         for size in [[80, 56], [740, 490]] {
             let texture = ctx.load_texture(
                 "test photo",
@@ -472,7 +510,7 @@ mod tests {
             let id = texture.id();
             thumbnails
                 .cached
-                .push_back((image.source.as_ref().unwrap().key(), Some(texture)));
+                .push_back((image.source.as_ref().unwrap().key(), Ok(texture)));
             id
         });
 
@@ -586,7 +624,7 @@ mod tests {
                     assert!(Instant::now() < deadline, "preview did not load");
                     std::thread::sleep(Duration::from_millis(1));
                 }
-                PreviewState::Unavailable => panic!("preview was unavailable"),
+                PreviewState::Unavailable(error) => panic!("preview was unavailable: {error:?}"),
             }
         }
 

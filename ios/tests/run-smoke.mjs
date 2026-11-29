@@ -15,6 +15,10 @@ const destination = process.argv[4] ?? "platform=iOS Simulator,name=iPhone 18 Pr
 const temporary = await mkdtemp(path.join(os.tmpdir(), "naro-ios-smoke-"));
 const children = new Set();
 let control;
+const controlPort = 19743;
+let releaseHistory;
+let releaseSend;
+let releaseModels;
 
 function launch(program, args, env = {}) {
   const child = spawn(program, args, {env: {...process.env, ...env}, stdio: "inherit"});
@@ -61,6 +65,8 @@ async function start() {
     const deviceRoot = path.join(temporary, String(index));
     const cwd = path.join(deviceRoot, "worktree");
     const state = path.join(deviceRoot, "state");
+    const remoteFileAccess = path.join(state, "remote-file-access");
+    const remoteGitAccess = path.join(state, "remote-git-access");
     const codexHome = path.join(deviceRoot, "codex");
     await Promise.all([mkdir(cwd, {recursive: true}), mkdir(state, {recursive: true}), mkdir(path.join(codexHome, "sessions"), {recursive: true}),
       mkdir(path.join(deviceRoot, "shared workspace"), {recursive: true})]);
@@ -78,6 +84,7 @@ async function start() {
     git(cwd, "add", "README.md");
     git(cwd, "-c", "user.name=Naro Tests", "-c", "user.email=naro@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "Seed workspace");
     await writeFile(readme, "# Native workspace\n\nUpdated preview.\n");
+    if (index === 0) await Promise.all([writeFile(remoteFileAccess, "true"), writeFile(remoteGitAccess, "true")]);
 
     const cli = path.join(root, "tests/mock-cli.mjs");
     launch(desktop, ["--web-only"], {
@@ -100,13 +107,13 @@ async function start() {
     const address = base + "/devices/" + id + "/";
     await waitFor(async () => (await (await fetch(address + "api/access")).json()).online);
     return {
-      name, address, cwd, deviceRoot,
+      name, address, cwd, deviceRoot, remoteFileAccess, remoteGitAccess,
       code: () => String(createHmac("sha256", key).update("pair:" + Math.floor(Date.now() / 300000))
         .digest().readBigUInt64BE() % 100000000n).padStart(8, "0"),
     };
   }));
 
-  async function startRun(device) {
+  async function startRun(device, options = {}) {
     const headers = {Origin: base, "Content-Type": "application/json"};
     const pair = await fetch(device.address + "api/pair", {
       method: "POST", headers, body: JSON.stringify({code: device.code()}),
@@ -118,21 +125,134 @@ async function start() {
         provider: "codex", cwd: device.cwd, session_id: "d637f227-050d-484d-bfa7-d43678be869a",
         prompt: "wait until cancelled", model: "model-two", reasoning_effort: "high", fast_mode: true,
         images: [{name: "smoke.png", data: icon.toString("base64")}],
+        ...options,
       }),
     });
     if (!result.ok) throw new Error(await result.text());
     return result.json();
   }
 
+  const historyDevice = devices[0];
+  const devicePath = new URL(historyDevice.address).pathname;
+  const codexHistoryPath = devicePath + "api/sessions/codex/d637f227-050d-484d-bfa7-d43678be869a";
+  let historyGate;
+  let heldRevisions = [];
+  let sendGate;
+  let heldSends = 0;
+  let modelsGate;
+  let heldModels = 0;
+  let modelRequests = 0;
+
   control = http.createServer(async (request, response) => {
     try {
+      const url = new URL(request.url, base);
+      if (url.origin === base && url.pathname.startsWith(devicePath)) {
+        if (request.method === "GET" && url.pathname.startsWith(devicePath + "api/models/")) {
+          modelRequests++;
+          if (modelsGate) {
+            heldModels++;
+            await modelsGate;
+            if (response.destroyed) return;
+          }
+        }
+        if (request.method === "POST" && sendGate && url.pathname.startsWith(devicePath + "api/") &&
+            /^runs(?:\/[^/]+\/messages)?$/.test(url.pathname.slice((devicePath + "api/").length))) {
+          heldSends++;
+          const rejected = await sendGate;
+          if (response.destroyed) return;
+          if (rejected) {
+            request.resume();
+            response.writeHead(400, {"Content-Type": "application/json"})
+              .end(JSON.stringify({error: "The test host rejected this message"}));
+            return;
+          }
+        }
+        if (request.method === "GET" && url.pathname === codexHistoryPath && historyGate) {
+          heldRevisions.push(url.searchParams.get("since") ?? "");
+          await historyGate;
+          if (response.destroyed) return;
+        }
+        const headers = {...request.headers, host: url.host};
+        if (headers.origin) headers.origin = url.origin;
+        const upstream = http.request(url, {method: request.method, headers}, reply => {
+          response.writeHead(reply.statusCode, reply.headers);
+          reply.pipe(response);
+        });
+        upstream.on("error", () => { if (!response.destroyed) response.destroy(); });
+        response.on("close", () => upstream.destroy());
+        request.pipe(upstream);
+        return;
+      }
       let data;
       if (request.method === "GET" && request.url === "/fixture") {
-        data = devices.map(({name, address, code}) => ({name, address, code: code()}));
+        data = devices.map(({name, address, cwd, code}) => ({name, address, cwd, code: code()}));
+      } else if (request.method === "POST" && request.url === "/second-device/enable-file-access") {
+        await writeFile(devices[1].remoteFileAccess, "true");
+        data = {};
+      } else if (request.method === "POST" && request.url === "/second-device/enable-git-access") {
+        await writeFile(devices[1].remoteGitAccess, "true");
+        data = {};
+      } else if (request.method === "GET" && request.url === "/history/fixture") {
+        data = {address: "http://127.0.0.1:" + controlPort + devicePath, code: historyDevice.code()};
+      } else if (request.method === "GET" && request.url === "/models/count") {
+        data = modelRequests;
+      } else if (request.method === "POST" && request.url === "/models/hold") {
+        heldModels = 0;
+        modelsGate ??= new Promise(resolve => { releaseModels = resolve; });
+        data = {};
+      } else if (request.method === "GET" && request.url === "/models/held") {
+        data = heldModels;
+      } else if (request.method === "POST" && request.url === "/models/release") {
+        releaseModels?.();
+        releaseModels = undefined;
+        modelsGate = undefined;
+        data = {};
+      } else if (request.method === "POST" && ["/history/long", "/history/long/update"].includes(request.url)) {
+        const count = request.url.endsWith("/update") ? 37 : 36;
+        await writeFile(path.join(historyDevice.deviceRoot, "ios-long-history"), String(count));
+        await writeFile(path.join(historyDevice.cwd, "mock-rollout.jsonl"), `long history ${count}\n`);
+        data = {};
+      } else if (request.method === "POST" && request.url === "/history/long/clear") {
+        releaseHistory?.();
+        releaseHistory = undefined;
+        historyGate = undefined;
+        await rm(path.join(historyDevice.deviceRoot, "ios-long-history"), {force: true});
+        await writeFile(path.join(historyDevice.cwd, "mock-rollout.jsonl"), "history\n");
+        data = {};
+      } else if (request.method === "POST" && request.url === "/history/hold") {
+        heldRevisions = [];
+        if (!historyGate) historyGate = new Promise(resolve => { releaseHistory = resolve; });
+        data = {};
+      } else if (request.method === "GET" && request.url === "/history/held") {
+        data = heldRevisions;
+      } else if (request.method === "POST" && request.url === "/send/hold") {
+        heldSends = 0;
+        sendGate ??= new Promise(resolve => { releaseSend = resolve; });
+        data = {};
+      } else if (request.method === "GET" && request.url === "/send/held") {
+        data = heldSends;
+      } else if (request.method === "POST" && (request.url === "/send/reject" || request.url === "/send/accept")) {
+        releaseSend?.(request.url === "/send/reject");
+        releaseSend = undefined;
+        sendGate = undefined;
+        data = {};
+      } else if (request.method === "POST" && request.url === "/history/update-and-release") {
+        await writeFile(path.join(historyDevice.cwd, "mock-rollout.jsonl"), "history\nexternal update\n");
+        releaseHistory?.();
+        releaseHistory = undefined;
+        historyGate = undefined;
+        data = {};
       } else if (request.method === "POST" && request.url === "/run") {
         data = await startRun(devices[0]);
+      } else if (request.method === "POST" && request.url === "/run/antigravity-approval") {
+        data = await startRun(devices[0], {
+          provider: "antigravity", prompt: "Check the Git status", fast_mode: null, permission_mode: "accept-edits",
+        });
       } else if (request.method === "POST" && request.url === "/delta") {
         await writeFile(path.join(devices[0].deviceRoot, "codex-stream-next"), "");
+        data = {};
+      } else if (request.method === "POST" && ["/ios-short-reply-first", "/ios-short-reply-second"].includes(url.pathname)) {
+        await writeFile(path.join(devices[0].deviceRoot, url.pathname.slice(1)), "");
         data = {};
       } else {
         response.writeHead(404).end();
@@ -145,7 +265,7 @@ async function start() {
   });
   await new Promise((resolve, reject) => {
     control.once("error", reject);
-    control.listen(19743, "127.0.0.1", resolve);
+    control.listen(controlPort, "127.0.0.1", resolve);
   });
 
   const test = launch("xcodebuild", [
@@ -164,6 +284,9 @@ async function start() {
 try {
   await start();
 } finally {
+  releaseHistory?.();
+  releaseSend?.();
+  releaseModels?.();
   control?.close();
   await Promise.all([...children].map(child => new Promise(resolve => {
     if (child.exitCode !== null || child.signalCode !== null) return resolve();

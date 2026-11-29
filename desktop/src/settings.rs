@@ -10,6 +10,8 @@ use url::Url;
 // The existing ID keeps desktop preferences and pairing data in the same location.
 pub const STATE_APP_ID: &str = "NaroLink";
 const CLI_PATHS_FILE: &str = "cli-paths.json";
+const REMOTE_FILE_ACCESS_FILE: &str = "remote-file-access";
+const REMOTE_GIT_ACCESS_FILE: &str = "remote-git-access";
 
 pub type CliPaths = HashMap<Provider, String>;
 
@@ -26,6 +28,46 @@ pub fn state_dir() -> Result<PathBuf, String> {
                 .map(|dirs| dirs.data_local_dir().to_owned())
         })
         .ok_or_else(|| "无法定位 Naro 的本机数据目录".into())
+}
+
+pub fn remote_file_access() -> bool {
+    remote_access_enabled(REMOTE_FILE_ACCESS_FILE)
+}
+
+pub fn save_remote_file_access(enabled: bool) -> Result<(), String> {
+    save_remote_access(
+        REMOTE_FILE_ACCESS_FILE,
+        enabled,
+        "无法保存远程文件访问设置。",
+    )
+}
+
+pub fn remote_git_access() -> bool {
+    remote_access_enabled(REMOTE_GIT_ACCESS_FILE)
+}
+
+pub fn save_remote_git_access(enabled: bool) -> Result<(), String> {
+    save_remote_access(
+        REMOTE_GIT_ACCESS_FILE,
+        enabled,
+        "无法保存远程 Git 访问设置。",
+    )
+}
+
+fn remote_access_enabled(name: &str) -> bool {
+    state_dir()
+        .ok()
+        .and_then(|directory| fs::read_to_string(directory.join(name)).ok())
+        .is_some_and(|value| value.trim() == "true")
+}
+
+fn save_remote_access(name: &str, enabled: bool, error: &str) -> Result<(), String> {
+    save_setting(
+        &state_dir()?,
+        name,
+        if enabled { b"true" } else { b"false" },
+    )
+    .map_err(|_| error.into())
 }
 
 pub fn cli_proxy() -> Result<Option<Url>, String> {

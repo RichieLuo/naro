@@ -4,28 +4,129 @@ struct ConversationSetupSheet: View {
     @Environment(\.naroLanguage) private var language
     @Environment(\.dismiss) private var dismiss
     let model: ConversationModel
+    let inventory: SessionInventory?
+
+    init(model: ConversationModel, inventory: SessionInventory? = nil) {
+        self.model = model
+        self.inventory = inventory
+    }
+
+    private var fileSearchRoots: [String] {
+        var roots: [String] = []
+        if !model.cwd.isEmpty { roots.append(model.cwd) }
+        roots.append(contentsOf: model.draft.setup.directoryList)
+        return roots
+    }
 
     var body: some View {
         @Bindable var model = model
+        let directoriesBinding = Binding<[String]>(
+            get: { model.draft.setup.directoryList },
+            set: { model.draft.setup.directoryList = $0 }
+        )
+        let filesBinding = Binding<[String]>(
+            get: { model.draft.setup.fileList },
+            set: { model.draft.setup.fileList = $0 }
+        )
         return NavigationStack {
             Form {
-                Section(language("附加目录")) {
-                    TextField(language("电脑上的绝对路径，每行一个目录"), text: $model.draft.setup.directories, axis: .vertical)
-                        .lineLimit(2...6)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
+                Section {
+                    ForEach(model.draft.setup.directoryList, id: \.self) { path in
+                        selectedPathRow(
+                            icon: "folder.fill",
+                            title: SessionInventory.folderName(path),
+                            subtitle: path
+                        ) {
+                            var list = model.draft.setup.directoryList
+                            list.removeAll { $0 == path }
+                            model.draft.setup.directoryList = list
+                        }
+                    }
+                    NavigationLink {
+                        RemoteDirectoryPickerView(
+                            client: model.client,
+                            inventory: inventory,
+                            currentCwd: model.cwd,
+                            selected: directoriesBinding
+                        )
+                    } label: {
+                        HStack {
+                            Label(language("选择电脑上的目录"), systemImage: "folder.badge.plus")
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            if !model.draft.setup.directoryList.isEmpty {
+                                Text("\(model.draft.setup.directoryList.count)")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .accessibilityIdentifier("setup.directories.pick")
+                } header: {
+                    Text(language("附加目录"))
+                } footer: {
+                    Text(language("让引擎可访问当前工作区之外的电脑目录。"))
                 }
-                Section(language("文件上下文")) {
-                    TextField(language("电脑上的绝对路径，每行一个文件"), text: $model.draft.setup.files, axis: .vertical)
-                        .lineLimit(2...6)
-                        .autocorrectionDisabled()
-                        .textInputAutocapitalization(.never)
+
+                Section {
+                    ForEach(model.draft.setup.fileList, id: \.self) { path in
+                        selectedPathRow(
+                            icon: "doc.text.fill",
+                            title: SessionInventory.folderName(path),
+                            subtitle: relativeDisplay(for: path)
+                        ) {
+                            var list = model.draft.setup.fileList
+                            list.removeAll { $0 == path }
+                            model.draft.setup.fileList = list
+                        }
+                    }
+                    NavigationLink {
+                        RemoteFilePickerView(
+                            client: model.client,
+                            roots: fileSearchRoots,
+                            selected: filesBinding
+                        )
+                    } label: {
+                        HStack {
+                            Label(language("选择电脑上的文件"), systemImage: "doc.badge.plus")
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            if !model.draft.setup.fileList.isEmpty {
+                                Text("\(model.draft.setup.fileList.count)")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .accessibilityIdentifier("setup.files.pick")
+                } header: {
+                    Text(language("文件上下文"))
+                } footer: {
+                    Text(language("在电脑工作区中搜索或浏览文件作为上下文，单个不超过 1 MiB。"))
                 }
+
                 if model.destination.provider != "codex" {
                     Section(language("Agent 名称")) {
-                        TextField(language("可选，使用 CLI 中已配置的名称"), text: $model.draft.setup.agent)
-                            .autocorrectionDisabled()
-                            .textInputAutocapitalization(.never)
+                        NavigationLink {
+                            RemoteAgentPickerView(
+                                client: model.client,
+                                provider: model.destination.provider,
+                                cwd: model.cwd,
+                                selected: $model.draft.setup.agent
+                            )
+                        } label: {
+                            HStack {
+                                Label(language("Agent"), systemImage: "person.crop.circle")
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                                Text(model.draft.setup.agent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                     ? language("默认")
+                                     : model.draft.setup.agent)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .accessibilityIdentifier("setup.agent.pick")
                     }
                 }
                 if model.destination.provider == "claude", model.newConversation {
@@ -44,6 +145,44 @@ struct ConversationSetupSheet: View {
                 }
             }
         }
+    }
+
+    private func selectedPathRow(
+        icon: String,
+        title: String,
+        subtitle: String,
+        onRemove: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: icon)
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 22)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer()
+            Button(action: onRemove) {
+                Image(systemName: "xmark.circle.fill")
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(language("移除"))
+        }
+    }
+
+    private func relativeDisplay(for path: String) -> String {
+        for root in fileSearchRoots {
+            let normalized = root.hasSuffix("/") ? root : root + "/"
+            if path.hasPrefix(normalized) {
+                return String(path.dropFirst(normalized.count))
+            }
+        }
+        return path
     }
 }
 

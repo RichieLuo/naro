@@ -1,3 +1,5 @@
+use super::SendFailure;
+pub(super) use crate::web::REMOTE_FILE_ACCESS_DENIED;
 use crate::{
     engine::{
         CodexQuotaResetOutcome, CollaborationMode, Inventory, Message, Model, ModelCatalog,
@@ -99,6 +101,12 @@ impl RemoteClient {
 
     pub fn address(&self) -> &str {
         self.0.address.as_str()
+    }
+
+    // Keep cached catalogs bound to both the device route and this authenticated pairing.
+    // Only one-way fingerprints leave the client; never persist the pairing cookie itself.
+    pub(super) fn model_catalog_scope(&self) -> super::ModelCatalogScope {
+        super::ModelCatalogScope::remote(self.address(), self.0.cookie.as_bytes())
     }
 
     pub fn inventory(&self, provider: Provider, force: bool) -> Result<Inventory, String> {
@@ -325,9 +333,9 @@ impl RemoteClient {
         &self,
         mut request: TurnRequest,
         images: Vec<ImageAttachment>,
-    ) -> Result<RunSummary, String> {
+    ) -> Result<RunSummary, SendFailure> {
         request.images = image_uploads(images);
-        read_json(self.post(&["runs"], &request)?)
+        read_json(self.post_message(&["runs"], &request)?).map_err(SendFailure::unconfirmed)
     }
 
     pub fn follow_up(
@@ -337,10 +345,12 @@ impl RemoteClient {
         prompt: String,
         images: Vec<ImageAttachment>,
         options: Option<ModelOptions>,
-    ) -> Result<(), String> {
-        self.post(
+        client_message_id: Option<uuid::Uuid>,
+    ) -> Result<(), SendFailure> {
+        self.post_message(
             &["runs", id, "messages"],
             &FollowUpRequest {
+                client_message_id,
                 mode,
                 prompt,
                 options,
@@ -359,6 +369,19 @@ impl RemoteClient {
         self.post(
             &["runs", id, "approval"],
             &json!({"approval_id": approval_id, "allow": allow}),
+        )?;
+        Ok(())
+    }
+
+    pub fn approve_option(
+        &self,
+        id: &str,
+        approval_id: &str,
+        option_id: &str,
+    ) -> Result<(), String> {
+        self.post(
+            &["runs", id, "approval"],
+            &json!({"approval_id": approval_id, "option_id": option_id}),
         )?;
         Ok(())
     }
@@ -443,11 +466,28 @@ impl RemoteClient {
     }
 
     fn post(&self, path: &[&str], body: &impl Serialize) -> Result<Response, String> {
-        send(
-            self.request(Method::POST, path)
-                .header(header::ORIGIN, self.0.origin.as_str())
-                .json(body),
-        )
+        send(self.post_request(path, body))
+    }
+
+    fn post_message(&self, path: &[&str], body: &impl Serialize) -> Result<Response, SendFailure> {
+        let response = self
+            .post_request(path, body)
+            .send()
+            .map_err(|_| SendFailure::unconfirmed(CONNECTION_ERROR.into()))?;
+        let rejected = response.status().is_client_error();
+        check_response(response).map_err(|detail| {
+            if rejected {
+                SendFailure::rejected(detail)
+            } else {
+                SendFailure::unconfirmed(detail)
+            }
+        })
+    }
+
+    fn post_request(&self, path: &[&str], body: &impl Serialize) -> RequestBuilder {
+        self.request(Method::POST, path)
+            .header(header::ORIGIN, self.0.origin.as_str())
+            .json(body)
     }
 
     fn request(&self, method: Method, path: &[&str]) -> RequestBuilder {
@@ -572,6 +612,16 @@ fn check_response(response: Response) -> Result<Response, String> {
     let reason: Option<ErrorResponse> = read_bytes(response, 8192)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let code = reason.as_ref().and_then(|reason| reason.code.as_deref());
+    match (status, code) {
+        (StatusCode::FORBIDDEN, Some(web::REMOTE_FILE_ACCESS_DISABLED_CODE)) => {
+            return Err(REMOTE_FILE_ACCESS_DENIED.into());
+        }
+        (StatusCode::FORBIDDEN, Some(web::REMOTE_GIT_ACCESS_DISABLED_CODE)) => {
+            return Err(web::REMOTE_GIT_ACCESS_DENIED.into());
+        }
+        _ => {}
+    }
     Err(reason
         .map(|reason| reason.error)
         .filter(|reason| !reason.trim().is_empty())
@@ -651,7 +701,9 @@ struct PairStatus {
 
 #[derive(Deserialize)]
 struct ErrorResponse {
+    #[serde(default)]
     error: String,
+    code: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -670,6 +722,10 @@ struct Catalog {
     default_permission_mode: Option<String>,
     #[serde(default)]
     collaboration_modes: Vec<CollaborationMode>,
+}
+
+pub(super) fn decode_model_catalog(json: &str) -> Result<ModelCatalog, serde_json::Error> {
+    serde_json::from_str::<Catalog>(json).map(ModelCatalog::from)
 }
 
 impl From<Catalog> for ModelCatalog {

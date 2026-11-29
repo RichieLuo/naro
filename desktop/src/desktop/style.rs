@@ -252,6 +252,27 @@ pub(super) fn setup(ctx: &egui::Context) {
     });
 }
 
+/// Theme the resize edge without changing the widgets inside the panel.
+pub(super) fn show_side_panel<R>(
+    ctx: &egui::Context,
+    panel: egui::SidePanel,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<R> {
+    let palette = Palette::from_context(ctx);
+    let style = ctx.style();
+    // egui paints the resize edge using the parent UI's widget foreground strokes.
+    ctx.style_mut(|style| {
+        let widgets = &mut style.visuals.widgets;
+        widgets.hovered.fg_stroke.color = palette.line;
+        widgets.active.fg_stroke.color = palette.tint_line;
+    });
+    panel.show(ctx, |ui| {
+        ctx.set_style(style.clone());
+        ui.set_style(style);
+        add_contents(ui)
+    })
+}
+
 pub(super) fn lerp_color(from: Color32, to: Color32, t: f32) -> Color32 {
     let t = t.clamp(0., 1.);
     let mix = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8;
@@ -718,6 +739,112 @@ mod tests {
                     });
                 },
             );
+        }
+    }
+
+    #[test]
+    fn side_panel_resize_edges_share_theme_colors_without_changing_content() {
+        use egui::containers::panel::Side;
+        use egui::{Event, Modifiers, PointerButton, Pos2, pos2};
+
+        for theme in [egui::ThemePreference::Light, egui::ThemePreference::Dark] {
+            for side in [Side::Left, Side::Right] {
+                let ctx = egui::Context::default();
+                setup(&ctx);
+                ctx.set_theme(theme);
+                let palette = Palette::from_context(&ctx);
+                let original = ctx.style();
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(1000., 700.));
+                let id = Id::new("themed side panel");
+                let render = |events| {
+                    ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            events,
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            show_side_panel(
+                                ctx,
+                                egui::SidePanel::new(side, id)
+                                    .default_width(280.)
+                                    .width_range(240. ..=400.)
+                                    .show_separator_line(false)
+                                    .frame(egui::Frame::new().fill(palette.paper)),
+                                |ui| {
+                                    ui.take_available_width();
+                                    assert_eq!(ui.visuals().widgets, original.visuals.widgets);
+                                    ui.label("Panel content");
+                                },
+                            );
+                            assert_eq!(ctx.style().visuals.widgets, original.visuals.widgets);
+                            egui::CentralPanel::default().show(ctx, |ui| {
+                                assert_eq!(ui.visuals().widgets, original.visuals.widgets);
+                            });
+                        },
+                    )
+                };
+                let edge = || {
+                    let rect = egui::containers::panel::PanelState::load(&ctx, id)
+                        .unwrap()
+                        .rect;
+                    match side {
+                        Side::Left => rect.right_center(),
+                        Side::Right => rect.left_center(),
+                    }
+                };
+                let assert_edge = |output: &egui::FullOutput, expected: Stroke| {
+                    let x = edge().x
+                        + match side {
+                            Side::Left => -0.5 * expected.width,
+                            Side::Right => 0.5 * expected.width,
+                        };
+                    assert!(
+                        output.shapes.iter().any(|clipped| {
+                            matches!(
+                                &clipped.shape,
+                                egui::Shape::LineSegment { points, stroke }
+                                    if (points[0].x - x).abs() < 0.01
+                                        && points[0].y == screen.top()
+                                        && points[1].y == screen.bottom()
+                                        && *stroke == expected
+                            )
+                        }),
+                        "{theme:?} {side:?}: missing resize edge {expected:?}"
+                    );
+                };
+                render(vec![]);
+                let start = edge();
+                let hovered = render(vec![Event::PointerMoved(start)]);
+                assert_edge(
+                    &hovered,
+                    Stroke::new(
+                        original.visuals.widgets.hovered.fg_stroke.width,
+                        palette.line,
+                    ),
+                );
+                render(vec![Event::PointerButton {
+                    pos: start,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                }]);
+                let end = pos2(start.x + 20., start.y);
+                let dragged = render(vec![Event::PointerMoved(end)]);
+                assert_edge(
+                    &dragged,
+                    Stroke::new(
+                        original.visuals.widgets.active.fg_stroke.width,
+                        palette.tint_line,
+                    ),
+                );
+                render(vec![Event::PointerButton {
+                    pos: end,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                }]);
+            }
         }
     }
 

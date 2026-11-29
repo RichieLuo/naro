@@ -1,10 +1,316 @@
 use super::*;
 use crate::engine::work::Step;
+use std::sync::mpsc;
+
+fn model_catalog(id: &str) -> ModelCatalog {
+    ModelCatalog {
+        default_model: Some(id.into()),
+        ..ModelCatalog::default()
+    }
+}
+
+fn model_catalog_id(result: Result<ModelCatalog, String>) -> String {
+    result.unwrap().default_model.unwrap()
+}
+
+fn expire_model_error(cache: &ModelCatalogCache, provider: Provider) {
+    cache
+        .state
+        .lock()
+        .unwrap()
+        .entries
+        .get_mut(&provider)
+        .unwrap()
+        .error
+        .as_mut()
+        .unwrap()
+        .0 = Instant::now() - MODEL_ERROR_RETRY - Duration::from_secs(1);
+}
+
+const MODEL_TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn wait_for_model_load_waiters(loading: &Arc<ModelCatalogLoad>, waiters: usize) {
+    let deadline = Instant::now() + MODEL_TEST_TIMEOUT;
+    // The cache, loader and this test own three references. Each joined caller
+    // retains one more, making overlap deterministic without sleeps or real CLIs.
+    while Arc::strong_count(loading) < 3 + waiters {
+        assert!(
+            Instant::now() < deadline,
+            "model requests did not join the load"
+        );
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn model_catalog_cache_reuses_success_until_force_or_invalidation() {
+    let service = Service::default();
+    let cache = &service.0.models;
+    assert_eq!(
+        model_catalog_id(cache.get(Provider::Codex, false, |_| Ok(model_catalog("first")))),
+        "first"
+    );
+    for _ in 0..3 {
+        assert_eq!(
+            model_catalog_id(cache.get(Provider::Codex, false, |_| panic!("cache miss"))),
+            "first"
+        );
+    }
+    assert_eq!(
+        model_catalog_id(cache.get(Provider::Antigravity, false, |_| Ok(model_catalog("other")))),
+        "other"
+    );
+    assert_eq!(
+        model_catalog_id(cache.get(Provider::Codex, true, |_| Ok(model_catalog("forced")))),
+        "forced"
+    );
+    assert_eq!(
+        model_catalog_id(cache.get(Provider::Codex, false, |_| panic!("cache miss"))),
+        "forced"
+    );
+    service.invalidate_cli_catalogs();
+    assert_eq!(
+        model_catalog_id(cache.get(Provider::Codex, false, |_| Ok(model_catalog(
+            "new settings"
+        )))),
+        "new settings"
+    );
+}
+
+#[test]
+fn model_catalog_cache_retains_success_on_failed_refresh_and_retries_after_backoff() {
+    let cache = ModelCatalogCache::default();
+    cache
+        .get(Provider::Codex, false, |_| Ok(model_catalog("saved")))
+        .unwrap();
+    assert_eq!(
+        model_catalog_id(cache.get(Provider::Codex, true, |_| Err("offline".into()))),
+        "saved"
+    );
+    for refresh in [false, true] {
+        assert_eq!(
+            model_catalog_id(cache.get(Provider::Codex, refresh, |_| panic!("error backoff"))),
+            "saved"
+        );
+    }
+    expire_model_error(&cache, Provider::Codex);
+    // A failed refresh does not give the successful catalog a timer: ordinary
+    // reads still reuse it; only another explicit refresh retries the CLI.
+    assert_eq!(
+        model_catalog_id(cache.get(Provider::Codex, false, |_| panic!("unexpected retry"))),
+        "saved"
+    );
+    assert_eq!(
+        model_catalog_id(cache.get(Provider::Codex, true, |_| Ok(model_catalog("recovered")))),
+        "recovered"
+    );
+    assert!(
+        cache.state.lock().unwrap().entries[&Provider::Codex]
+            .error
+            .is_none()
+    );
+    assert_eq!(
+        model_catalog_id(cache.get(Provider::Codex, false, |_| panic!("cache miss"))),
+        "recovered"
+    );
+}
+
+#[test]
+fn model_catalog_cache_briefly_caches_cold_errors() {
+    let cache = ModelCatalogCache::default();
+    assert_eq!(
+        cache
+            .get(Provider::Codex, false, |_| Err("offline".into()))
+            .unwrap_err(),
+        "offline"
+    );
+    for refresh in [false, true] {
+        assert_eq!(
+            cache
+                .get(Provider::Codex, refresh, |_| panic!("error backoff"))
+                .unwrap_err(),
+            "offline"
+        );
+    }
+    expire_model_error(&cache, Provider::Codex);
+    assert_eq!(
+        model_catalog_id(cache.get(Provider::Codex, false, |_| Ok(model_catalog("recovered")))),
+        "recovered"
+    );
+}
+
+fn check_model_catalog_single_flight(refresh: bool, fail: bool) {
+    let cache = &ModelCatalogCache::default();
+    if refresh {
+        cache
+            .get(Provider::Codex, false, |_| Ok(model_catalog("saved")))
+            .unwrap();
+    }
+    let reads = &AtomicU64::new(0);
+    let (started, started_rx) = mpsc::channel();
+    let (release, release_rx) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let first = scope.spawn(move || {
+            cache.get(Provider::Codex, refresh, |_| {
+                reads.fetch_add(1, Ordering::SeqCst);
+                started.send(()).unwrap();
+                release_rx.recv_timeout(MODEL_TEST_TIMEOUT).unwrap();
+                if fail {
+                    Err("offline".into())
+                } else {
+                    Ok(model_catalog("fresh"))
+                }
+            })
+        });
+        started_rx.recv_timeout(MODEL_TEST_TIMEOUT).unwrap();
+        let loading = cache.state.lock().unwrap().entries[&Provider::Codex]
+            .loading
+            .clone()
+            .unwrap();
+        let followers: Vec<_> = [false, true, true, false]
+            .into_iter()
+            .map(|refresh| {
+                scope.spawn(move || {
+                    cache.get(Provider::Codex, refresh, |_| {
+                        reads.fetch_add(1, Ordering::SeqCst);
+                        panic!("duplicate model load");
+                    })
+                })
+            })
+            .collect();
+        wait_for_model_load_waiters(&loading, followers.len());
+        assert!(loading.result.lock().unwrap().is_none());
+        // Another provider can complete while this one is blocked on the CLI.
+        assert_eq!(
+            model_catalog_id(
+                cache.get(Provider::Antigravity, true, |_| Ok(model_catalog("other")))
+            ),
+            "other"
+        );
+        release.send(()).unwrap();
+        let expected = if fail { "saved" } else { "fresh" };
+        assert_eq!(model_catalog_id(first.join().unwrap()), expected);
+        for follower in followers {
+            assert_eq!(model_catalog_id(follower.join().unwrap()), expected);
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        if fail {
+            assert_eq!(
+                model_catalog_id(cache.get(Provider::Codex, true, |_| panic!("error backoff"))),
+                "saved"
+            );
+        }
+    });
+}
+
+#[test]
+fn model_catalog_cache_concurrent_cold_requests_share_one_load() {
+    check_model_catalog_single_flight(false, false);
+}
+
+#[test]
+fn model_catalog_cache_concurrent_forced_requests_wait_for_one_fresh_load() {
+    check_model_catalog_single_flight(true, false);
+}
+
+#[test]
+fn model_catalog_cache_concurrent_failed_refresh_preserves_success() {
+    check_model_catalog_single_flight(true, true);
+}
+
+#[test]
+fn model_catalog_cache_invalidation_isolates_in_flight_generations() {
+    let service = Service::default();
+    let cache = &service.0.models;
+    cache
+        .get(Provider::Codex, false, |_| Ok(model_catalog("saved")))
+        .unwrap();
+    let (old_started, old_started_rx) = mpsc::channel();
+    let (old_release, old_release_rx) = mpsc::channel();
+    let (new_started, new_started_rx) = mpsc::channel();
+    let (new_release, new_release_rx) = mpsc::channel();
+    std::thread::scope(|scope| {
+        let old = scope.spawn(move || {
+            cache.get(Provider::Codex, true, |_| {
+                old_started.send(()).unwrap();
+                old_release_rx.recv_timeout(MODEL_TEST_TIMEOUT).unwrap();
+                Ok(model_catalog("outdated"))
+            })
+        });
+        old_started_rx.recv_timeout(MODEL_TEST_TIMEOUT).unwrap();
+        let old_loading = cache.state.lock().unwrap().entries[&Provider::Codex]
+            .loading
+            .clone()
+            .unwrap();
+        let old_follower =
+            scope.spawn(|| cache.get(Provider::Codex, true, |_| panic!("duplicate old load")));
+        wait_for_model_load_waiters(&old_loading, 1);
+        service.invalidate_cli_catalogs();
+        let new = scope.spawn(move || {
+            cache.get(Provider::Codex, false, |_| {
+                new_started.send(()).unwrap();
+                new_release_rx.recv_timeout(MODEL_TEST_TIMEOUT).unwrap();
+                Ok(model_catalog("new settings"))
+            })
+        });
+        new_started_rx.recv_timeout(MODEL_TEST_TIMEOUT).unwrap();
+        let new_loading = cache.state.lock().unwrap().entries[&Provider::Codex]
+            .loading
+            .clone()
+            .unwrap();
+        assert!(!Arc::ptr_eq(&old_loading, &new_loading));
+        old_release.send(()).unwrap();
+        // Pre-invalidation callers may finish with their old outcome, but cannot
+        // overwrite the new generation or clear its independent in-flight load.
+        assert_eq!(model_catalog_id(old.join().unwrap()), "outdated");
+        assert_eq!(model_catalog_id(old_follower.join().unwrap()), "outdated");
+        {
+            let state = cache.state.lock().unwrap();
+            let entry = &state.entries[&Provider::Codex];
+            assert!(entry.value.is_none());
+            assert!(entry.error.is_none());
+            assert!(Arc::ptr_eq(entry.loading.as_ref().unwrap(), &new_loading));
+        }
+        let new_follower =
+            scope.spawn(|| cache.get(Provider::Codex, true, |_| panic!("duplicate new load")));
+        wait_for_model_load_waiters(&new_loading, 1);
+        new_release.send(()).unwrap();
+        assert_eq!(model_catalog_id(new.join().unwrap()), "new settings");
+        assert_eq!(
+            model_catalog_id(new_follower.join().unwrap()),
+            "new settings"
+        );
+    });
+    assert_eq!(
+        model_catalog_id(cache.get(Provider::Codex, false, |_| panic!("cache miss"))),
+        "new settings"
+    );
+}
+
+#[test]
+fn model_catalog_cache_invalidation_discards_success_and_error_backoff() {
+    let service = Service::default();
+    let cache = &service.0.models;
+    cache
+        .get(Provider::Codex, false, |_| Ok(model_catalog("saved")))
+        .unwrap();
+    cache
+        .get(Provider::Codex, true, |_| Err("old error".into()))
+        .unwrap();
+    service.invalidate_cli_catalogs();
+    assert_eq!(
+        cache
+            .get(Provider::Codex, false, |_| Err("new error".into()))
+            .unwrap_err(),
+        "new error"
+    );
+}
 
 fn snapshot() -> Snapshot {
     Snapshot {
         run: RunSummary {
             id: "run".into(),
+            client_message_id: None,
             provider: Provider::Claude,
             session_id: None,
             title: "Test".into(),
@@ -29,6 +335,7 @@ fn snapshot() -> Snapshot {
 fn follow_up(id: &str, mode: SendMode) -> FollowUp {
     FollowUp {
         id: id.into(),
+        client_message_id: None,
         mode,
         delivery: Delivery::Sent,
         prompt: id.into(),
@@ -55,7 +362,7 @@ fn update_restart_waits_for_hosted_work_and_then_closes_admission() {
             next_image_index: 0,
             sent: 0,
             output_bytes: 0,
-            approval: None,
+            approvals: VecDeque::new(),
             questions: VecDeque::new(),
             finished: None,
         }),
@@ -152,7 +459,7 @@ fn tool_finishing_after_steering_updates_its_original_reply() {
         next_image_index: 0,
         sent: 1,
         output_bytes: 0,
-        approval: None,
+        approvals: VecDeque::new(),
         questions: VecDeque::new(),
         finished: None,
     };

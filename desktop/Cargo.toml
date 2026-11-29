@@ -1,6 +1,6 @@
 [package]
 name = "narolink"
-version = "0.0.0"
+version = "0.0.2"
 edition = "2024"
 rust-version = "1.89"
 description = "Naro — a workspace for local coding agents"
@@ -34,7 +34,7 @@ sha2 = "0.10"
 tempfile = "3"
 tokio = { version = "1", features = ["io-util", "net", "rt-multi-thread", "sync", "time"] }
 url = "2"
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "serde"] }
 winit = { version = "0.30", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]

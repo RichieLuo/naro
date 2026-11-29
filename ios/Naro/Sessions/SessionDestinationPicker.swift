@@ -138,6 +138,24 @@ private struct SessionLocationPicker: View {
     var body: some View {
         List {
             Section {
+                if matches(language("浏览电脑文件夹…")) {
+                    NavigationLink {
+                        RemoteDirectoryBrowserView(
+                            client: inventory.client,
+                            initialPath: working.cwd,
+                            mode: .singleDirectory { path in
+                                choose(path: path, projectID: nil)
+                            }
+                        )
+                    } label: {
+                        Label {
+                            Text(language("浏览电脑文件夹…")).foregroundStyle(Color.primary)
+                        } icon: {
+                            Image(systemName: "folder.badge.plus").foregroundStyle(Color.accentColor)
+                        }
+                    }
+                    .accessibilityIdentifier("destination.browse")
+                }
                 if matches(language("输入其他路径…")) {
                     Button {
                         working.projectID = nil

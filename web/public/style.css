@@ -271,6 +271,7 @@ button.primary, button.secondary {
 }
 .file-preview-scroll .notice { margin: 0 0 .6rem; }
 .file-preview-raw { margin: 0; font: .85rem/1.55 ui-monospace, monospace; tab-size: 4; }
+.file-preview-image { display: block; max-width: 100%; margin-inline: auto; }
 .file-preview-scroll .rendered-message h1 { font-size: 1.5rem; }
 @media (max-width: 740px) {
   .file-preview-dialog { width: 100%; border: 0; }
@@ -730,6 +731,13 @@ button.primary, button.secondary {
   min-width: 0; max-width: 100%;
   padding: .67rem .94rem; border-radius: 17px 17px 5px 17px; background: var(--soft);
 }
+.message-delivery {
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: .2rem .55rem;
+  color: var(--muted); font-size: .78rem; overflow-wrap: anywhere;
+}
+.message-text + .message-delivery { margin-top: .35rem; }
+.message-delivery-error { color: var(--danger); }
+.message-edit { padding: .2rem 0; background: transparent; color: var(--accent); text-decoration: underline; }
 .message-text { overflow-wrap: anywhere; white-space: pre-wrap; line-height: 1.65; }
 .rendered-message { white-space: normal; }
 .rendered-message a { color: var(--accent); text-underline-offset: .16em; }
@@ -876,6 +884,7 @@ code.step-text { font-size: .78rem; }
 }
 .reply-preview:hover { border-color: var(--tint-line); transform: translateY(-1px); }
 .reply-preview img { display: block; width: 100%; height: 100%; min-height: 0; object-fit: contain; }
+.reply-previews > .remote-image-access-notice { grid-column: 1/-1; }
 .activity {
   color: var(--muted); font-size: .86rem; line-height: 1.4;
   min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -884,7 +893,7 @@ code.step-text { font-size: .78rem; }
 .approval { padding: .95rem; min-width: 0; border: 1px solid var(--tint-line); border-radius: 12px; background: var(--notice); }
 .approval-mode { margin: .3rem 0 0; color: var(--muted); font-size: .86rem; }
 .approval pre { max-height: 25vh; }
-.approval button { margin-right: .35rem; }
+.approval-actions { display: flex; flex-wrap: wrap; gap: .35rem; }
 .notice { padding: .7rem .85rem; border-radius: 9px; background: var(--notice); color: var(--notice-ink); font-size: .89rem; }
 
 .composer-wrap {
@@ -1089,6 +1098,8 @@ code.step-text { font-size: .78rem; }
 .sent-images a { display: block; max-width: min(5.5rem,100%); min-width: 0; }
 .sent-images img { display: block; max-width: 100%; max-height: 4.5rem; object-fit: contain; border-radius: 7px; }
 .sent-image-unavailable { font-size: .8rem; color: var(--muted); overflow-wrap: anywhere; }
+.sent-images > .remote-image-access-notice { max-width: 100%; }
+.remote-image-access-retry { margin-inline-start: .4em; text-decoration: underline; }
 .sent-file {
   display: inline-flex; align-items: center; gap: .4rem; min-width: 0; max-width: 100%; min-height: 30px;
   padding: .25rem .52rem; border: 1px solid var(--line); border-radius: 9px; background: var(--canvas); font-size: .8rem;
@@ -1119,7 +1130,6 @@ code.step-text { font-size: .78rem; }
   overflow-wrap: anywhere; color: var(--ink); font-size: .87rem; line-height: 1.35;
 }
 .queue-status { margin-top: .15rem; color: var(--muted); font-size: .73rem; overflow-wrap: anywhere; }
-.queue-status.unsent { color: var(--danger); }
 .queue-row .sent-images { margin-top: .26rem; }
 .queue-row .sent-images img { width: 33px; height: 26px; object-fit: cover; }
 .queue-actions { display: flex; justify-content: end; flex-wrap: wrap; gap: .2rem; flex: 0 0 auto; max-width: 55%; }
@@ -1418,6 +1428,29 @@ code.step-text { font-size: .78rem; }
 .draft-settings-fields label { font-size: .81rem; }
 .draft-settings-fields p { font-size: .76rem; }
 .draft-settings-fields textarea { min-height: 44px; }
+.setup-path-chips { display: grid; gap: .38rem; }
+.setup-path-chip { display: flex; align-items: center; gap: .5rem; padding: .42rem .58rem; border: 1px solid var(--line); border-radius: 10px; background: var(--soft); min-width: 0; }
+.setup-path-copy { flex: 1; min-width: 0; display: grid; gap: .12rem; }
+.setup-path-copy strong { font-size: .82rem; font-weight: 560; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.setup-path-copy small { font-size: .73rem; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.setup-path-remove { flex: none; min-width: 28px; min-height: 28px; padding: 0; border: 0; border-radius: 7px; background: transparent; color: var(--muted); font-size: 1rem; line-height: 1; cursor: pointer; }
+.setup-path-remove:hover { background: var(--line); color: var(--ink); }
+.setup-pick-trigger { width: 100%; justify-content: center; min-height: 40px; font-size: .83rem; }
+.remote-path-dialog { display: grid; grid-template-rows: auto auto auto minmax(0, 1fr); max-height: min(38rem, calc(var(--viewport-height, 100dvh) - 2rem)); gap: .6rem; padding: 1rem; }
+.remote-path-dialog:not([open]) { display: none; }
+.remote-picker-tabs { display: flex; gap: .45rem; }
+.remote-picker-tabs button { flex: 1; min-height: 36px; font-size: .82rem; }
+.remote-picker-tabs button.is-active { background: var(--accent); color: #fff; border-color: var(--accent); }
+.remote-picker-summary { font-size: .78rem; color: var(--muted); }
+.remote-picker-body { display: grid; grid-template-rows: auto minmax(0, 1fr); gap: .55rem; min-height: 0; }
+.remote-browser-head { display: grid; gap: .45rem; }
+.remote-browser-head code { font-size: .76rem; color: var(--muted); overflow-wrap: anywhere; }
+.remote-picker-list { overflow: auto; display: grid; gap: .22rem; align-content: start; min-height: 10rem; max-height: 22rem; }
+.remote-picker-row.is-selected { background: var(--soft); }
+.remote-browser-row { display: flex; align-items: center; gap: .35rem; }
+.remote-browser-row .remote-picker-row { flex: 1; min-width: 0; }
+.remote-browser-chevron { color: var(--muted); font-size: 1rem; padding-inline: .2rem; }
+.remote-pick-btn { flex: none; min-width: 36px; min-height: 36px; padding: 0; font-size: .95rem; }
 
 /* Git workspace drawer */
 .git-trigger {

@@ -74,6 +74,9 @@ struct ConversationSidebarSwipe: UIViewRepresentable {
 
         fileprivate func updateAttachment() {
             let ancestor = target == .container ? window : enclosingScrollView
+            if let scroll = ancestor as? UIScrollView, scroll.delaysContentTouches {
+                scroll.delaysContentTouches = false
+            }
             guard recognizer.view !== ancestor else { return }
             recognizer.view?.removeGestureRecognizer(recognizer)
             ancestor?.addGestureRecognizer(recognizer)
@@ -120,8 +123,20 @@ private final class SidebarSwipeRecognizer: UIGestureRecognizer {
     }
 
     override func canBePrevented(by preventingGestureRecognizer: UIGestureRecognizer) -> Bool {
+        if let owner = preventingGestureRecognizer.view, isControlHierarchy(owner) {
+            return true
+        }
         // Keep text selection available until a rightward drag has started.
-        preventingGestureRecognizer is UILongPressGestureRecognizer && (direction == .left || !dragging)
+        return preventingGestureRecognizer is UILongPressGestureRecognizer && (direction == .left || !dragging)
+    }
+
+    private func isControlHierarchy(_ view: UIView) -> Bool {
+        var current: UIView? = view
+        while let node = current, node !== self.view {
+            if node is UIControl { return true }
+            current = node.superview
+        }
+        return false
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
@@ -243,6 +258,8 @@ private final class SidebarSwipeRecognizer: UIGestureRecognizer {
 
     private func isEditingControl(_ view: UIView) -> Bool {
         if view is UIControl { return true }
+        let name = NSStringFromClass(type(of: view))
+        if name.contains("Segmented") || name.contains("Slider") { return true }
         guard let input = view as? UITextInput else { return false }
         if direction == .left || input.selectedTextRange?.isEmpty == false { return true }
         if let textView = view as? UITextView { return textView.isEditable }

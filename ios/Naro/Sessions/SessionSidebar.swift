@@ -3,6 +3,7 @@ import SwiftUI
 struct SessionSidebar: View {
     @Environment(\.naroLanguage) private var language
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var searching: Bool
 
     let inventory: SessionInventory
@@ -34,10 +35,8 @@ struct SessionSidebar: View {
     var body: some View {
         VStack(spacing: 9) {
             brand
-            newSessionButton
             searchField
             providerFilter
-            projectsHeader
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 4) {
                     if !searchTerm.isEmpty && (provider == "all" || provider == "codex") { fullTextSearch }
@@ -48,6 +47,7 @@ struct SessionSidebar: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .animation(.easeInOut(duration: 0.18), value: expanded)
+            .naroSoftScrollEdges(.all)
             .refreshable { await inventory.refresh(force: true) }
             .scrollDismissesKeyboard(.interactively)
             .accessibilityIdentifier("sessions.list")
@@ -57,9 +57,7 @@ struct SessionSidebar: View {
         .padding(.top, 7)
         .padding(.bottom, 6)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background {
-            palette.canvas.ignoresSafeArea(.container, edges: [.top, .bottom, .leading])
-        }
+        .modifier(SidebarGlassSurface(palette: palette, colorScheme: colorScheme))
         .foregroundStyle(palette.ink)
         .tint(palette.accent)
         .accessibilityAction(.escape, onClose)
@@ -82,17 +80,26 @@ struct SessionSidebar: View {
             Image("Brand")
                 .resizable()
                 .frame(width: 34, height: 34)
-                .clipShape(.rect(cornerRadius: 9))
+                .clipShape(.rect(cornerRadius: 10, style: .continuous))
                 .accessibilityHidden(true)
             Text("Naro")
                 .font(.title3.weight(.bold))
                 .accessibilityAddTraits(.isHeader)
             Spacer()
+            newSessionButton
             Button(action: onClose) {
                 Image(systemName: "xmark")
-                    .font(.body.weight(.medium))
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(palette.ink)
+                    .frame(width: 36, height: 36)
+                    .naroGlass(
+                        in: Circle(),
+                        interactive: true,
+                        fallbackFill: palette.paper,
+                        fallbackStroke: palette.line
+                    )
                     .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(language("收起会话列表"))
@@ -106,16 +113,21 @@ struct SessionSidebar: View {
             let destination = current.cwd.isEmpty
                 ? inventory.defaultDestination(provider: selected)
                 : SessionDestination(provider: selected, cwd: current.cwd, projectID: selected == "codex" ? current.projectID : nil)
-            newConversation(destination)
+            onNew(destination)
         } label: {
-            Label(language("新建会话"), systemImage: "plus")
-                .font(.subheadline.weight(.semibold))
-                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                .padding(.horizontal, 12)
-                .background(palette.tint, in: .rect(cornerRadius: 10))
-                .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(palette.tintLine) }
+            Image(systemName: "plus")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(palette.accent)
+                .frame(width: 36, height: 36)
+                .background(
+                    palette.accent.opacity(colorScheme == .dark ? 0.20 : 0.12),
+                    in: Circle()
+                )
+                .frame(width: 44, height: 44)
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(language("新建会话"))
         .accessibilityIdentifier("sessions.new")
     }
 
@@ -148,105 +160,99 @@ struct SessionSidebar: View {
                 .accessibilityLabel(language("清空搜索", "Clear search", "検索を消去"))
             }
         }
-        .padding(.horizontal, 11)
+        .padding(.horizontal, 14)
         .frame(minHeight: 44)
-        .background(palette.paper, in: .rect(cornerRadius: 10))
-        .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(searching ? palette.tintLine : palette.line) }
-    }
-
-    private var projectsHeader: some View {
-        HStack {
-            Text(language("项目"))
-                .font(.footnote.weight(.semibold))
-                .accessibilityAddTraits(.isHeader)
-            Spacer()
-            Button {
-                Task { await inventory.refresh(force: true) }
-            } label: {
-                Image(systemName: "arrow.clockwise")
-                    .font(.subheadline.weight(.medium))
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
+        .background(palette.ink.opacity(colorScheme == .dark ? 0.09 : 0.05), in: Capsule())
+        .overlay {
+            if searching {
+                Capsule().strokeBorder(palette.accent.opacity(0.45), lineWidth: 1)
             }
-            .buttonStyle(.plain)
-            .disabled(inventory.loading)
-            .accessibilityLabel(language("刷新历史"))
         }
-        .padding(.leading, 5)
-        .foregroundStyle(palette.muted)
     }
 
     private var footer: some View {
-        VStack(spacing: 8) {
+        VStack(spacing: 4) {
             Rectangle()
-                .fill(palette.line)
+                .fill(palette.line.opacity(0.6))
                 .frame(height: 1)
-                .padding(.bottom, 3)
                 .accessibilityHidden(true)
-            HStack(spacing: 7) {
-                footerButton(language("用量"), icon: "chart.bar", action: onUsage)
+            HStack(spacing: 6) {
+                footerIcon(language("用量"), icon: "chart.bar", action: onUsage)
                     .accessibilityIdentifier("sessions.usage")
-                footerButton(language("设置"), icon: "slider.horizontal.3", action: onSettings)
+                footerIcon(language("设置"), icon: "slider.horizontal.3", action: onSettings)
                     .accessibilityIdentifier("sessions.settings")
-            }
-            HStack(spacing: 7) {
                 Circle()
                     .fill(online ? palette.online : palette.muted)
                     .frame(width: 7, height: 7)
+                    .padding(.leading, 4)
                     .accessibilityHidden(true)
                 Text(language(online ? "已连接电脑" : "电脑未连接"))
                     .font(.footnote.weight(.medium))
                     .lineLimit(1)
+                    .minimumScaleFactor(0.8)
                 Spacer(minLength: 0)
                 Button(action: onDevices) {
                     Text(language("切换设备"))
                         .font(.footnote.weight(.semibold))
                         .lineLimit(1)
                         .foregroundStyle(palette.accent)
-                        .padding(.horizontal, 10)
+                        .padding(.horizontal, 6)
                         .frame(minHeight: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("sessions.devices")
             }
-            .padding(.leading, 12)
-            .padding(.trailing, 4)
-            .background(palette.soft, in: .rect(cornerRadius: 10))
         }
     }
 
-    private func footerButton(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+    private func footerIcon(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Label(title, systemImage: icon)
-                .font(.subheadline.weight(.medium))
-                .lineLimit(1)
-                .frame(maxWidth: .infinity, minHeight: 44)
-                .background(palette.paper, in: .rect(cornerRadius: 10))
-                .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(palette.line) }
+            Image(systemName: icon)
+                .font(.system(size: 16, weight: .medium))
+                .frame(width: 40, height: 40)
+                .background(
+                    palette.ink.opacity(colorScheme == .dark ? 0.09 : 0.05),
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                )
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(title)
     }
 
     private var searchTerm: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
-    private var providerFilter: some View {
+    private var providerFilter: some View { providerChips }
+
+    private var providerChips: some View {
         ScrollView(.horizontal) {
-            HStack(spacing: 3) {
+            HStack(spacing: 5) {
                 ForEach(["all"] + SessionInventory.providers, id: \.self) { value in
+                    let selected = provider == value
                     Button {
-                        provider = value
+                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
+                            provider = value
+                        }
                     } label: {
                         Text(value == "all" ? language("全部") : SessionInventory.providerName(value, short: true))
-                            .font(.footnote.weight(provider == value ? .semibold : .regular))
+                            .font(.footnote.weight(selected ? .semibold : .medium))
                             .lineLimit(1)
-                            .padding(.horizontal, 7)
+                            .padding(.horizontal, 12)
+                            .frame(height: 34)
+                            .background(
+                                selected
+                                    ? palette.accent.opacity(colorScheme == .dark ? 0.24 : 0.14)
+                                    : palette.ink.opacity(colorScheme == .dark ? 0.06 : 0.04),
+                                in: Capsule()
+                            )
+                            .foregroundStyle(selected ? palette.ink : palette.muted)
                             .frame(minHeight: 44)
-                            .background(provider == value ? palette.tint : .clear, in: .rect(cornerRadius: 7))
-                            .foregroundStyle(provider == value ? palette.ink : palette.muted)
+                            .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityAddTraits(provider == value ? [.isSelected] : [])
+                    .accessibilityAddTraits(selected ? [.isSelected] : [])
                     .accessibilityIdentifier("sessions.filter." + value)
                 }
             }
@@ -271,7 +277,7 @@ struct SessionSidebar: View {
                 ForEach(runs, id: \.target.initialRunID) { choice in
                     let selected = isCurrent(choice.target)
                     Button {
-                        select(choice)
+                        onSelect(choice)
                     } label: {
                         HStack {
                             sessionLabel(choice.target)
@@ -323,7 +329,7 @@ struct SessionSidebar: View {
                                 let selected = isCurrent(row.choice.target)
                                 Button {
                                     expanded[group.id] = true
-                                    select(row.choice)
+                                    onSelect(row.choice)
                                 } label: {
                                     sessionLabel(row.choice.target, updated: row.updated)
                                         .padding(.horizontal, 8)
@@ -362,12 +368,8 @@ struct SessionSidebar: View {
 
     @ViewBuilder private func selectionFill(_ selected: Bool) -> some View {
         if selected {
-            RoundedRectangle(cornerRadius: 8)
-                .fill(palette.tint)
-                .overlay(alignment: .leading) {
-                    Rectangle().fill(palette.accent).frame(width: 2)
-                }
-                .clipShape(.rect(cornerRadius: 8))
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(palette.accent.opacity(colorScheme == .dark ? 0.22 : 0.13))
         }
     }
 
@@ -406,7 +408,7 @@ struct SessionSidebar: View {
             if !group.path.isEmpty {
                 Button {
                     let engine = provider == "all" ? current.provider : provider
-                    newConversation(group.destination(provider: engine))
+                    onNew(group.destination(provider: engine))
                 } label: {
                     Image(systemName: "plus")
                         .font(.subheadline.weight(.medium))
@@ -557,19 +559,40 @@ struct SessionSidebar: View {
         guard searchRevision == revision, !Task.isCancelled else { return }
         hitTask = nil
         openingHit = nil
-        select(SessionChoice(target: ConversationTarget(id: "codex:" + id, provider: "codex", sessionID: id,
-                                                        cwd: thread["cwd"].string, projectID: thread["projectId"].optionalString,
-                                                        title: title, initialRunID: nil),
-                             archived: archived, turnID: result?["data"].array.first?["turnId"].optionalString, searchTerm: term))
+        onSelect(SessionChoice(
+            target: ConversationTarget(id: "codex:" + id, provider: "codex", sessionID: id,
+                                       cwd: thread["cwd"].string, projectID: thread["projectId"].optionalString,
+                                       title: title, initialRunID: nil),
+            archived: archived, turnID: result?["data"].array.first?["turnId"].optionalString, searchTerm: term
+        ))
     }
+}
 
-    private func select(_ choice: SessionChoice) {
-        onSelect(choice)
-        onClose()
-    }
+private struct SidebarGlassSurface: ViewModifier {
+    let palette: NaroWorkspacePalette
+    let colorScheme: ColorScheme
 
-    private func newConversation(_ destination: SessionDestination) {
-        onNew(destination)
-        onClose()
+    func body(content: Content) -> some View {
+        content
+            .background {
+                Group {
+                    if colorScheme == .dark {
+                        ZStack {
+                            Rectangle().fill(.ultraThinMaterial)
+                            palette.canvas.opacity(0.42)
+                        }
+                    } else {
+                        palette.paper
+                    }
+                }
+                .ignoresSafeArea(.container, edges: [.top, .bottom, .leading])
+            }
+            .overlay(alignment: .trailing) {
+                Rectangle()
+                    .fill(palette.line.opacity(colorScheme == .dark ? 0.7 : 0.85))
+                    .frame(width: 0.5)
+                    .ignoresSafeArea(.container, edges: [.top, .bottom])
+                    .allowsHitTesting(false)
+            }
     }
 }

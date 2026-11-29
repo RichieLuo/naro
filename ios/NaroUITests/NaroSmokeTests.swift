@@ -6,11 +6,138 @@ final class NaroSmokeTests: XCTestCase {
         let name: String
         let address: String
         let code: String
+        let cwd: String
     }
 
     private struct Run: Decodable { let id: String }
 
     override func setUp() { continueAfterFailure = false }
+
+    func testRemoteFileAndGitAccessShowSeparateHostSettings() async throws {
+        let devices: [Fixture]
+        do {
+            devices = try await control("fixture")
+        } catch {
+            throw XCTSkip("Start the local Rust and Go fixture with ios/tests/run-smoke.mjs")
+        }
+        let device = try XCTUnwrap(devices.dropFirst().first)
+        let app = XCUIApplication()
+        app.launchArguments = ["-naro.ios.language", "en", "-naro.ios.selected-device", "unpaired"]
+        app.launch()
+        pair(device, in: app)
+
+        let location = app.buttons["conversation.destination"]
+        XCTAssertTrue(location.waitForExistence(timeout: 8))
+        location.tap()
+        app.buttons["destination.location"].tap()
+        app.buttons["destination.custom"].tap()
+        let path = app.descendants(matching: .any)["destination.path"].firstMatch
+        XCTAssertTrue(path.waitForExistence(timeout: 8))
+        path.tap()
+        path.typeText(device.cwd)
+        app.buttons["destination.done"].tap()
+
+        let settingsPath = "Settings → Privacy → Allow remote file access"
+        let instruction = app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", settingsPath))
+        let setup = app.buttons["conversation.setup"]
+        XCTAssertTrue(setup.waitForExistence(timeout: 8))
+        setup.tap()
+        app.buttons["setup.files.pick"].tap()
+        let fileContext = app.navigationBars["File context"]
+        XCTAssertTrue(fileContext.waitForExistence(timeout: 8))
+        XCTAssertTrue(instruction.firstMatch.waitForExistence(timeout: 8))
+
+        app.buttons["setup.files.browse"].tap()
+        let browser = app.navigationBars["Browse computer files"]
+        XCTAssertTrue(browser.waitForExistence(timeout: 8))
+        XCTAssertTrue(instruction.firstMatch.waitForExistence(timeout: 8))
+        XCTAssertFalse(app.staticTexts["README.md"].exists)
+
+        let _: Empty = try await control("second-device/enable-file-access", method: "POST")
+        app.buttons["Retry"].tap()
+        XCTAssertTrue(app.staticTexts["README.md"].waitForExistence(timeout: 8))
+        XCTAssertTrue(instruction.firstMatch.waitForNonExistence(timeout: 5))
+
+        browser.buttons.firstMatch.tap()
+        fileContext.buttons.firstMatch.tap()
+        app.buttons["Done"].tap()
+
+        app.buttons["home.git"].tap()
+        let gitSettingsPath = "Settings → Privacy → Allow remote Git access"
+        let gitInstruction = app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", gitSettingsPath)).firstMatch
+        XCTAssertTrue(gitInstruction.waitForExistence(timeout: 8))
+        let edited = app.descendants(matching: .any)["git.file.unstaged.README.md"].firstMatch
+        XCTAssertFalse(edited.exists)
+
+        let _: Empty = try await control("second-device/enable-git-access", method: "POST")
+        app.buttons["git.actions"].tap()
+        app.buttons["Refresh"].tap()
+        XCTAssertTrue(edited.waitForExistence(timeout: 8))
+        XCTAssertTrue(gitInstruction.waitForNonExistence(timeout: 5))
+    }
+
+    func testFirstMessageStartsAtTopAndStaysThereWhileStreaming() async throws {
+        let devices: [Fixture]
+        do {
+            devices = try await control("fixture")
+        } catch {
+            throw XCTSkip("Start the local Rust and Go fixture with ios/tests/run-smoke.mjs")
+        }
+        let app = XCUIApplication()
+        app.launchArguments = ["-naro.ios.language", "zh-CN", "-naro.ios.selected-device", "unpaired"]
+        app.launch()
+        let device = try XCTUnwrap(devices.first)
+        pair(device, in: app)
+
+        let toolbarButton = app.buttons["home.sessions"]
+        XCTAssertTrue(toolbarButton.waitForExistence(timeout: 8))
+        app.buttons["conversation.destination"].tap()
+        let provider = app.buttons["destination.engine.antigravity"]
+        XCTAssertTrue(provider.waitForExistence(timeout: 8))
+        provider.tap()
+        app.buttons["destination.location"].tap()
+        app.buttons["destination.custom"].tap()
+        let path = app.descendants(matching: .any)["destination.path"].firstMatch
+        XCTAssertTrue(path.waitForExistence(timeout: 8))
+        path.tap()
+        path.typeText(device.cwd)
+        app.buttons["destination.done"].tap()
+
+        let prompt = "Keep the first reply short"
+        let composer = app.descendants(matching: .any)["conversation.composer"].firstMatch
+        composer.tap()
+        composer.typeText(prompt)
+        let send = app.buttons["conversation.send"]
+        await fulfillment(
+            of: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: send)],
+            timeout: 8
+        )
+        send.tap()
+        let message = app.scrollViews["conversation.transcript"].staticTexts[prompt].firstMatch
+        XCTAssertTrue(message.waitForExistence(timeout: 8))
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
+
+        let initialGap = message.frame.minY - toolbarButton.frame.maxY
+        XCTAssertGreaterThanOrEqual(initialGap, 0)
+        XCTAssertLessThan(initialGap, 55)
+
+        let _: Empty = try await control("ios-short-reply-first", method: "POST")
+        XCTAssertTrue(app.staticTexts["Here is the first line."].firstMatch.waitForExistence(timeout: 8))
+        await fulfillment(
+            of: [XCTNSPredicateExpectation(
+                predicate: NSPredicate(format: "label == %@", "A short conversation"), object: app.staticTexts["home.title"]
+            )], timeout: 8
+        )
+        XCTAssertEqual(message.frame.minY - toolbarButton.frame.maxY, initialGap, accuracy: 2)
+
+        let _: Empty = try await control("ios-short-reply-second", method: "POST")
+        XCTAssertTrue(app.staticTexts["Here is the second line."].firstMatch.waitForExistence(timeout: 8))
+        XCTAssertEqual(message.frame.minY - toolbarButton.frame.maxY, initialGap, accuracy: 2)
+        let stop = app.buttons["conversation.stop"]
+        XCTAssertTrue(stop.isHittable)
+        stop.tap()
+        XCTAssertTrue(stop.waitForNonExistence(timeout: 8))
+    }
 
     func testPairSwitchResumeAndInspectWorkspace() async throws {
         let devices: [Fixture]
@@ -58,6 +185,13 @@ final class NaroSmokeTests: XCTestCase {
         running.tap()
         XCTAssertTrue(app.buttons["conversation.stop"].waitForExistence(timeout: 10))
         XCTAssertFalse(sidebar.isHittable)
+        let speed = app.buttons["conversation.fast"]
+        XCTAssertTrue(speed.waitForExistence(timeout: 8))
+        XCTAssertEqual(speed.label, "快速模式")
+        speed.tap()
+        XCTAssertEqual(speed.label, "标准速度")
+        speed.tap()
+        XCTAssertEqual(speed.label, "快速模式")
         let title = app.staticTexts["home.title"]
         let longTitle = "验证 Naro 的长会话标题在 iPhone 上会在末尾截断并为两侧按钮留出空间"
         await fulfillment(

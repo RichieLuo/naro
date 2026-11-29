@@ -34,6 +34,8 @@ await Promise.all([
   writeFile(path.join(root,"outside.txt"),"Outside the session directory\n"),
 ]);
 const keyDir = path.join(root,"auth");
+const remoteFileAccess = path.join(keyDir,"remote-file-access");
+const remoteGitAccess = path.join(keyDir,"remote-git-access");
 const proxy = "http://127.0.0.1:18080/";
 await mkdir(keyDir);
 await writeFile(path.join(keyDir,"cli-proxy"),proxy);
@@ -179,6 +181,18 @@ async function ok(response) {
 }
 const json = async response => (await ok(await response)).json();
 
+async function accessDenied(pending,code,message) {
+  const response = await pending;
+  assert.equal(response.status,403);
+  assert.equal(response.headers.get("cache-control"),"no-store");
+  assert.deepEqual(await response.json(),{code,error:message});
+}
+
+const fileAccessDenied = pending => accessDenied(pending,"remote_file_access_disabled",
+  "远程文件访问已关闭。请在被连接的电脑上打开 Naro，前往「设置 → 隐私 → 允许远程访问文件」。");
+const gitAccessDenied = pending => accessDenied(pending,"remote_git_access_disabled",
+  "远程 Git 访问已关闭。请在被连接的电脑上打开 Naro，前往「设置 → 隐私 → 允许远程访问 Git」。");
+
 function fileLink(html, label) {
   const match = html.match(new RegExp(`href="(/api/file-previews/[a-f0-9]{64})">${label}</a>`));
   assert.ok(match, `Expected a file preview link for ${label}`);
@@ -262,6 +276,30 @@ try {
   assert.equal(await json(phone.get("/api/permissions/claude")),null);
   assert.equal(await json(other.get(permissions)),null);
   assert.equal((await phone.post(permissions,{session_id:id,permission_mode:"acceptEdits"})).status,400);
+  const fileList = "/api/fs/list?" + new URLSearchParams({path:workspace});
+  const fileSearch = "/api/fs/search?" + new URLSearchParams({roots:workspace,q:"README.md"});
+  const gitStatus = "/api/git/status?" + new URLSearchParams({cwd:workspace});
+  assert.equal((await anonymous.get(fileList)).status,401);
+  await Promise.all([
+    fileAccessDenied(phone.get(fileList)),
+    fileAccessDenied(phone.get(fileSearch)),
+    gitAccessDenied(phone.get(gitStatus)),
+    gitAccessDenied(phone.get("/api/git/diff?" + new URLSearchParams({cwd:workspace,scope:"unstaged"}))),
+    gitAccessDenied(phone.post("/api/git/action",{cwd:workspace,action:"stage",paths:["README.md"]})),
+    gitAccessDenied(phone.post("/api/git/commit-message",{cwd:workspace})),
+    fileAccessDenied(phone.post("/api/runs",{
+      provider:"codex",session_id:id,cwd:workspace,prompt:"read attached file",context_files:[readmePath],
+    })),
+  ]);
+  assert.ok((await json(desktop.get(fileList))).entries.some(entry => entry.name === "README.md"));
+  assert.equal((await json(desktop.get(gitStatus))).is_repo,false);
+  await writeFile(remoteGitAccess,"true");
+  assert.equal((await json(phone.get(gitStatus))).is_repo,false);
+  await fileAccessDenied(phone.get(fileList));
+  await fileAccessDenied(phone.get(fileSearch));
+  await gitAccessDenied(other.get(gitStatus));
+  await writeFile(remoteGitAccess,"false");
+  await gitAccessDenied(phone.get(gitStatus));
   assert.match(phone.cookie(),/^narolink_device=/);
   const crossDevice = await fetch(phoneOrigin+second.scope+"/api/sessions/codex",{headers:{Cookie:phone.cookie()}});
   assert.equal(crossDevice.status,401);
@@ -396,7 +434,9 @@ try {
       assert.deepEqual(prompt.attachments.map(image => image.name),["照片 1.png","失效图片.png","图片 3"]);
       assert.equal(prompt.attachments[1].url,undefined);
       assert.doesNotMatch(JSON.stringify(prompt),/private-attachments|outside\.png|missing-screenshot|data:image/);
-      for (const attachment of [prompt.attachments[0], prompt.attachments[2]]) {
+      await fileAccessDenied(phone.get(prompt.attachments[0].url));
+      await ok(await desktop.get(prompt.attachments[0].url));
+      for (const attachment of [prompt.attachments[2]]) {
         assert.match(attachment.url,/^\/api\/previews\//);
         assert.equal((await anonymous.get(attachment.url)).status,401);
         const image = await ok(await phone.get(attachment.url));
@@ -422,15 +462,32 @@ try {
       const preview = reply.rendered.previews[0];
       assert.equal(preview.name,"preview file.png");
       assert.equal((await anonymous.get(preview.url)).status,401);
+      const readmeLink = fileLink(reply.rendered.html,"README");
+      await fileAccessDenied(phone.get(preview.url));
+      const imageHead = await phone.get(preview.url,{method:"HEAD"});
+      assert.equal(imageHead.status,403);
+      assert.equal(imageHead.headers.get("cache-control"),"no-store");
+      await fileAccessDenied(phone.get(readmeLink));
+      await writeFile(remoteFileAccess,"true");
+      assert.ok((await json(phone.get(fileList))).entries.some(entry => entry.name === "README.md"));
+      assert.ok((await json(phone.get(fileSearch))).items.some(entry => entry.name === "README.md"));
+      await gitAccessDenied(phone.get(gitStatus));
+      await writeFile(remoteGitAccess,"true");
+      assert.equal((await json(phone.get(gitStatus))).is_repo,false);
+      await writeFile(remoteGitAccess,"false");
+      await fileAccessDenied(other.get(fileList));
+      await ok(await phone.get(prompt.attachments[0].url));
       const asset = await ok(await phone.get(preview.url));
       assert.equal(asset.headers.get("content-type"),"image/png");
       assert.deepEqual(Buffer.from(await asset.arrayBuffer()).subarray(0,8),fixture.subarray(0,8));
-      const readmeLink = fileLink(reply.rendered.html,"README");
       assert.equal(fileLink(reply.rendered.html,"README relative"), readmeLink);
       assert.equal(fileLink(reply.rendered.html,"README file URL"), readmeLink);
       assert.doesNotMatch(reply.rendered.html,/href="[^"]+"[^>]*>Outside text/);
       assert.equal((await anonymous.get(readmeLink)).status,401);
+      await fileAccessDenied(other.get(readmeLink));
+      await writeFile(path.join(otherKeyDir,"remote-file-access"),"true");
       assert.equal((await other.get(readmeLink)).status,404);
+      await writeFile(path.join(otherKeyDir,"remote-file-access"),"false");
       const readmeResponse = await ok(await phone.get(readmeLink));
       assert.equal(readmeResponse.headers.get("cache-control"),"no-store");
       const document = await readmeResponse.json();
@@ -457,6 +514,14 @@ try {
       assert.deepEqual(english.file_links,{"../LICENSE":licenseLink.split("/").at(-1)});
       await writeFile(readmePath,readme+"\nUpdated file\n");
       assert.equal((await json(phone.get(readmeLink))).text,readme+"\nUpdated file\n");
+      await writeFile(remoteFileAccess,"false");
+      await fileAccessDenied(phone.get(readmeLink));
+      await fileAccessDenied(phone.get(preview.url));
+      await fileAccessDenied(phone.get(fileList));
+      await writeFile(remoteFileAccess,"invalid");
+      await fileAccessDenied(phone.get(fileSearch));
+      assert.equal(await json(phone.get(sessionPermission(id))),"full-access");
+      console.log("remote access: Git and filesystem defaults, independent opt-in and revocation, local access, device isolation and separate agent permissions verified");
       const watch = endpoint + "?since=" + encodeURIComponent(native.transcript.revision);
       assert.ok(native.transcript.revision);
       assert.equal((await json(phone.get(watch))).transcript,null);
@@ -510,17 +575,26 @@ try {
       assert.deepEqual(permissionIds,["manual","acceptEdits","plan","dontAsk","auto","bypassPermissions"]);
     } else {
       assert.deepEqual(permissionIds,["default","accept-edits","auto","plan"]);
+      const fixed = catalog.models.find(entry => entry.id === "model-fixed");
+      assert.equal(fixed.reasoning_efforts, undefined);
+      assert.equal(fixed.default_reasoning_effort, undefined);
+      const third = catalog.models.find(entry => entry.id === "model-three");
+      assert.deepEqual(third.reasoning_efforts.map(effort => effort.id), ["low", "medium"]);
+      assert.equal(third.default_reasoning_effort, "medium");
     }
-    const request = {provider,session_id:id,cwd:"/",model:"model-two",images,
+    const clientMessageId = randomUUID();
+    const request = {provider,session_id:id,cwd:"/",model:"model-two",images,client_message_id:clientMessageId,
       reasoning_effort:"high",fast_mode:model.fast_mode ? true : null,permission_mode:permissionMode,
       prompt:provider === "codex" ? "wait until cancelled" : "continue the original session"};
     const task = await json(phone.post("/api/runs",request));
+    assert.equal(task.client_message_id,clientMessageId);
     const runRoute = "/api/runs/"+task.id;
     if (provider === "codex") assert.equal((await other.get(runRoute)).status,404);
     const inflight = await waitFor(() => json(desktop.get(runRoute)),snapshot =>
       snapshot.session_id===id && (provider === "codex"
         ? snapshot.replies?.[0]?.text.includes("model-two")
         : snapshot.output.includes("model-two") && Boolean(snapshot.approval || snapshot.question)), provider+" streaming resume");
+    assert.equal(inflight.client_message_id,clientMessageId);
     assert.equal(inflight.model,"model-two");
     assert.deepEqual(inflight.images,["Screenshot.png"]);
     const image = await ok(await phone.get(runRoute+"/images/0"));
@@ -545,7 +619,8 @@ try {
       const signal = AbortSignal.any([AbortSignal.timeout(10000),controller.signal]);
       const localEvents = await replyEvents(desktop,runRoute,signal);
       const streams = await Promise.all(Array.from({length:4},() => replyEvents(phone,runRoute,signal)));
-      await Promise.all([localEvents,...streams].map(events => events("snapshot",initial)));
+      const startingSnapshots = await Promise.all([localEvents,...streams].map(events => events("snapshot",initial)));
+      assert.ok(startingSnapshots.every(snapshot => snapshot.client_message_id === clientMessageId));
       await writeFile(path.join(root,"codex-stream-next"),"");
       await Promise.all([localEvents,...streams].map(async events => {
         const delta = await events("delta",() => true);
@@ -556,10 +631,20 @@ try {
       const reconnected = await replyEvents(phone,runRoute,AbortSignal.any([signal,reconnectController.signal]));
       await reconnected("snapshot", snapshot => snapshot.replies[0]?.text === "Model model-two · 第二段🙂");
       reconnectController.abort();
-      await ok(await phone.post(runRoute+"/messages",{mode:"queue",prompt:"stop before this"}));
+      const queuedIds = [randomUUID(),randomUUID()];
+      for (const [index, target] of [phone, desktop].entries()) {
+        const response = await target.post(runRoute+"/messages",{
+          mode:"queue", prompt:"stop before this", client_message_id:queuedIds[index],
+        });
+        assert.equal(response.status,204);
+      }
       await ok(await phone.post(runRoute+"/stop",{}));
       const snapshots = await Promise.all(streams.map(events => events("snapshot", snapshot => snapshot.status === "stopped")));
-      assert.ok(snapshots.every(snapshot => snapshot.follow_ups[0].delivery === "unsent"));
+      for (const snapshot of snapshots) {
+        assert.deepEqual(snapshot.follow_ups.map(entry => [entry.client_message_id,entry.prompt,entry.delivery]),
+          queuedIds.map(clientId => [clientId,"stop before this","unsent"]));
+        assert.equal(new Set(snapshot.follow_ups.map(entry => entry.id)).size,queuedIds.length);
+      }
       controller.abort();
       console.log("reply stream: UTF-8 deltas, reconnect, pairing and concurrent control requests verified");
       const stopped = await waitFor(() => json(desktop.get(runRoute)),snapshot => snapshot.status==="stopped","Codex cancellation");
@@ -568,6 +653,9 @@ try {
       assert.equal(stopped.replies[0].work.agents[0].status,"interrupted");
       assert.equal((await json(phone.get(endpoint))).session.project_id,projectId);
     } else {
+      assert.ok(inflight.approval);
+      assert.equal(inflight.question,undefined);
+      const approval = inflight.approval;
       if (provider === "claude") {
         assert.deepEqual(inflight.replies[0].work.steps.map(step => [step.kind,step.status,step.text]),[
           ["thinking","complete","Choosing a command"],["command","complete","git status --short"],
@@ -575,21 +663,28 @@ try {
         ]);
         assert.equal(inflight.activity,"正在使用工具");
         assert.doesNotMatch(JSON.stringify(inflight.replies),/private/);
+        await ok(await desktop.post(runRoute+"/approval",{approval_id:approval.id,allow:false}));
+        assert.equal((await phone.post(runRoute+"/approval",{approval_id:approval.id,allow:true})).status,409);
       } else {
-        assert.deepEqual(inflight.replies[0].work.steps.map(step => [step.kind,step.status,step.text]),[
-          ["thinking","complete","Considering the requested change"],
+        const thought = inflight.replies[0].work.steps[0];
+        assert.deepEqual([thought.kind,thought.status,thought.text],["thinking","complete","Considering the requested change"]);
+        assert.match(approval.title,/Run git status/);
+        assert.match(approval.details,/git status --short/);
+        assert.deepEqual(approval.options.map(({id,label,kind}) => [id,label,kind]),[
+          ["permit-1","Allow once","allow_once"],
+          ["trust-status","Always allow git status","allow_always"],
+          ["deny-1","Reject once","reject_once"],
+          ["deny-status","Always reject git status","reject_always"],
         ]);
-      }
-      if (inflight.question) {
-        const question = inflight.question;
-        const label = question.questions[0].options.find(option => option.label.includes("[yes]")).label;
-        await ok(await phone.post(runRoute+"/answer",{question_id:question.id,answers:{decision:[label]}}));
-        assert.equal((await desktop.post(runRoute+"/answer",{question_id:question.id,answers:{decision:[label]}})).status,409);
-      } else {
-        await ok(await desktop.post(runRoute+"/approval",{approval_id:inflight.approval.id,allow:false}));
-        assert.equal((await phone.post(runRoute+"/approval",{approval_id:inflight.approval.id,allow:true})).status,409);
+        const decision = {approval_id:approval.id,option_id:"permit-1"};
+        assert.equal((await phone.post(runRoute+"/approval",{...decision,approval_id:randomUUID()})).status,409);
+        assert.ok(!(await phone.post(runRoute+"/approval",{...decision,option_id:"unknown"})).ok);
+        assert.equal((await json(desktop.get(runRoute))).approval.id,approval.id);
+        await ok(await phone.post(runRoute+"/approval",decision));
+        assert.equal((await desktop.post(runRoute+"/approval",decision)).status,409);
       }
       const completed = await waitFor(() => json(phone.get(runRoute)),snapshot => snapshot.status==="complete",provider+" completion");
+      assert.equal(completed.approval,null);
       assert.match(completed.output,provider==="claude" ? /Model model-two\n\ndeclined/ : /Model model-two approved/);
       if (provider === "claude") {
         assert.deepEqual(completed.replies[0].work.steps.map(step => step.status),["complete","complete","failed"]);
@@ -599,6 +694,24 @@ try {
     assert.ok(recent.finished.some(run => run.id === task.id));
     console.log(provider + ": native history, model options and resume with image uploaded through Go relay verified");
   }
+
+  const stoppedApprovalRun = await json(desktop.post("/api/runs",{
+    provider:"antigravity",session_id:id,cwd:workspace,model:"model-two",reasoning_effort:"high",
+    permission_mode:"accept-edits",prompt:"stop at command approval",images,
+  }));
+  const stoppedApprovalRoute = "/api/runs/" + stoppedApprovalRun.id;
+  const pendingApproval = await waitFor(() => json(phone.get(stoppedApprovalRoute)),
+    run => run.approval,"Antigravity approval before stopping");
+  await ok(await phone.post(stoppedApprovalRoute+"/stop",{}));
+  const stoppedApproval = await waitFor(() => json(desktop.get(stoppedApprovalRoute)),
+    run => run.status === "stopped","Antigravity stopped with an unanswered command approval");
+  assert.equal(stoppedApproval.approval,null);
+  assert.equal((await phone.post(stoppedApprovalRoute+"/approval",{
+    approval_id:pendingApproval.approval.id,option_id:"permit-1",
+  })).status,409);
+  await waitFor(() => readFile(path.join(root,"agy-permission-cancelled"),"utf8"),
+    outcome => outcome === "cancelled","Antigravity receives the cancelled permission outcome");
+  console.log("antigravity: stopping cancels the pending ACP permission without selecting an option");
 
   const fileRun = await json(phone.post("/api/runs",{
     provider:"codex",session_id:id,cwd:workspace,model:"model-two",reasoning_effort:"high",
@@ -610,8 +723,11 @@ try {
   const liveReply = fileTurn.replies[0].rendered;
   const liveReadmeLink = fileLink(liveReply.html,"README");
   assert.deepEqual(liveReply.file_links,{"README.md":liveReadmeLink.split("/").at(-1)});
+  await fileAccessDenied(phone.get(liveReadmeLink));
+  await writeFile(remoteFileAccess,"true");
   const fileFromReply = await json(phone.get(liveReadmeLink));
   assert.equal(fileFromReply.text,readme+"\nUpdated file\n");
+  await writeFile(remoteFileAccess,"false");
   console.log("file preview: history and live replies, local and paired access, Markdown links, and reload verified");
 
   for (const [provider, settings, answers] of [
@@ -689,15 +805,15 @@ try {
     if (title) {
       const requested = await waitFor(() => json(desktop.get(route)),snapshot => snapshot.approval || snapshot.question,
         "Codex approval in " + mode);
-      if (requested.question) {
-        const question = requested.question;
-        assert.match(question.questions[0].text,details);
-        assert.ok(question.questions[0].options.some(option => option.label === "acceptForSession"));
-        await ok(await phone.post(route+"/answer",{question_id:question.id,answers:{decision:[allow ? "accept" : "decline"]}}));
+      assert.equal(requested.question,undefined);
+      const approval = requested.approval;
+      assert.equal(approval.title,title);
+      assert.match(approval.details,details);
+      if (prompt === "check network permission") {
+        assert.deepEqual(approval.options.map(option => option.id),["accept","acceptForSession","decline","cancel"]);
+        await ok(await phone.post(route+"/approval",{approval_id:approval.id,option_id:allow ? "accept" : "decline"}));
       } else {
-        assert.equal(requested.approval.title,title);
-        assert.match(requested.approval.details,details);
-        await ok(await phone.post(route+"/approval",{approval_id:requested.approval.id,allow}));
+        await ok(await phone.post(route+"/approval",{approval_id:approval.id,allow}));
       }
     }
     const completed = await waitFor(() => json(desktop.get(route)),snapshot => snapshot.status !== "running",
@@ -835,9 +951,13 @@ try {
   const newRequest = {provider:"codex",project_id:projectId,cwd:workspace,model:"model-two",
     reasoning_effort:"high",fast_mode:true,prompt:"start a conversation in the project",images,
     permission_mode:await json(phone.get(permissions))};
-  const invalid = await json(phone.post("/api/runs",{...newRequest,cwd:root}));
+  const rejectedMessageId = randomUUID();
+  const invalid = await json(phone.post("/api/runs",{...newRequest,cwd:root,client_message_id:rejectedMessageId}));
+  assert.equal(invalid.client_message_id,rejectedMessageId);
   const rejected = await waitFor(() => json(phone.get("/api/runs/"+invalid.id)),run =>
     run.status === "failed","reject a workspace outside the selected project");
+  assert.equal(rejected.client_message_id,rejectedMessageId);
+  assert.equal(rejected.prompt,newRequest.prompt);
   assert.equal(rejected.session_id,null);
   assert.match(rejected.error,/重新选择项目/);
   const task = await json(phone.post("/api/runs",newRequest));
@@ -847,6 +967,7 @@ try {
   const result = await waitFor(() => json(phone.get(runPath)),run =>
     run.status !== "running","slow Codex project startup",30000);
   assert.equal(result.status,"complete",result.error);
+  assert.equal(result.client_message_id,undefined);
   assert.equal(result.session_id,newId);
   assert.equal(await json(desktop.get(sessionPermission(newId))),"custom");
   assert.equal(result.title,newRequest.prompt);

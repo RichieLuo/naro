@@ -1,4 +1,4 @@
-use super::{ComposerDraft, RemoteClient, RunCommand};
+use super::{ComposerDraft, RemoteClient, RunCommand, SendFailure};
 use crate::{
     engine::{
         self, CodexQuotaResetOutcome, Inventory, ModelCatalog, Provider, Quota, Session,
@@ -166,22 +166,35 @@ impl Workspace {
         mode: SendMode,
         request: TurnRequest,
         images: Vec<ImageAttachment>,
-    ) -> Result<Option<RunSummary>, String> {
+    ) -> Result<Option<RunSummary>, SendFailure> {
         match (self, run_id) {
-            (Self::Local(service), None) => service.start_with_images(request, images).map(Some),
+            (Self::Local(service), None) => service
+                .start_with_images(request, images)
+                .map(Some)
+                .map_err(SendFailure::rejected),
             (Self::Remote(remote), None) => remote.start_with_images(request, images).map(Some),
             (Self::Local(service), Some(id)) => service
-                .run(id)?
+                .run(id)
+                .map_err(SendFailure::rejected)?
                 .follow_up_with_attachments(
                     mode,
                     request.prompt,
                     images,
                     request.local_files,
                     Some(request.options),
+                    request.client_message_id,
                 )
-                .map(|()| None),
+                .map(|()| None)
+                .map_err(SendFailure::rejected),
             (Self::Remote(remote), Some(id)) => remote
-                .follow_up(id, mode, request.prompt, images, Some(request.options))
+                .follow_up(
+                    id,
+                    mode,
+                    request.prompt,
+                    images,
+                    Some(request.options),
+                    request.client_message_id,
+                )
                 .map(|()| None),
         }
     }
@@ -199,6 +212,10 @@ impl Workspace {
                     RunCommand::Approve { approval_id, allow } => {
                         run.approve(approval_id, *allow)?
                     }
+                    RunCommand::ApproveOption {
+                        approval_id,
+                        option_id,
+                    } => run.approve_option(approval_id, option_id)?,
                     RunCommand::Answer {
                         question_id,
                         answers,
@@ -221,6 +238,10 @@ impl Workspace {
                 RunCommand::Approve { approval_id, allow } => {
                     remote.approve(id, approval_id, *allow)?
                 }
+                RunCommand::ApproveOption {
+                    approval_id,
+                    option_id,
+                } => remote.approve_option(id, approval_id, option_id)?,
                 RunCommand::Answer {
                     question_id,
                     answers,

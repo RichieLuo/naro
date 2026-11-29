@@ -1795,7 +1795,7 @@ impl Output {
                 }
             }
             "serverRequest/resolved" if params["threadId"] == id => {
-                turn.send(Event::ResolveQuestion(params["requestId"].clone()));
+                turn.send(Event::ResolveRequest(params["requestId"].clone()));
             }
             "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
                 let Some(request_id) = frame.get("id") else {
@@ -1810,11 +1810,23 @@ impl Output {
                     let choices = decisions
                         .iter()
                         .map(|value| {
+                            let id = value
+                                .as_str()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| value.to_string());
+                            let (label, kind) = match id.as_str() {
+                                "accept" => ("允许一次", "allow_once"),
+                                "acceptForSession" => ("本次会话内允许", "allow_session"),
+                                "decline" => ("拒绝", "reject_once"),
+                                "cancel" => ("取消本轮", "cancel"),
+                                _ => (id.as_str(), "other"),
+                            };
                             (
-                                value
-                                    .as_str()
-                                    .map(str::to_owned)
-                                    .unwrap_or_else(|| value.to_string()),
+                                ApprovalOption {
+                                    label: label.into(),
+                                    kind: kind.into(),
+                                    id,
+                                },
                                 value.clone(),
                             )
                         })

@@ -7,7 +7,9 @@ struct ConversationView: View {
     @Environment(\.naroLanguage) private var language
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let client: NaroClient
+    let inventory: SessionInventory?
     let target: ConversationTarget
     var running: [JSON]
     var pendingBehavior: String
@@ -34,11 +36,15 @@ struct ConversationView: View {
     @State private var showJump = false
     @State private var search: ConversationStaging?
     @State private var positionedSearch = false
+    @State private var viewportHeight: CGFloat = 600
+    @State private var contentHeight: CGFloat = 0
+    @State private var selectedProvider: String
+    @State private var userScrolling = false
 
     private var palette: NaroWorkspacePalette { NaroWorkspacePalette(colorScheme) }
 
     init(
-        client: NaroClient, target: ConversationTarget, running: [JSON], pendingBehavior: String,
+        client: NaroClient, inventory: SessionInventory? = nil, target: ConversationTarget, running: [JSON], pendingBehavior: String,
         staged: Binding<ConversationStaging?> = .constant(nil), refreshRevision: Int = 0,
         destinationTitle: String = "",
         sidebarSwipeEnabled: Bool = false,
@@ -50,6 +56,7 @@ struct ConversationView: View {
         onContext: @escaping (ConversationContext) -> Void = { _ in }
     ) {
         self.client = client
+        self.inventory = inventory
         self.target = target
         self.running = running
         self.pendingBehavior = pendingBehavior
@@ -62,36 +69,44 @@ struct ConversationView: View {
         self.onChooseProvider = onChooseProvider
         self.onSession = onSession
         self.onContext = onContext
-        _model = State(initialValue: ConversationModel(client: client, target: target, onChange: onChange))
+        _selectedProvider = State(initialValue: target.provider)
+        _model = State(initialValue: ConversationModel(client: client, target: target, onChange: onChange) {
+            guard UIApplication.shared.applicationState == .active else { return }
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+        })
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            transcript
-            composer
-        }
-        .foregroundStyle(palette.ink)
-        .tint(palette.accent)
-        .background(palette.paper)
-        .overlayPreferenceValue(ConversationComposerBounds.self) { anchor in
-            if let composerPanel, let anchor {
-                GeometryReader { proxy in
-                    let bounds = proxy[anchor]
-                    let panelBottom = max(0, bounds.minY - 8)
-                    ZStack(alignment: .topLeading) {
-                        Color.clear
-                            .frame(height: bounds.minY)
-                            .contentShape(Rectangle())
-                            .onTapGesture { self.composerPanel = nil }
-                            .accessibilityHidden(true)
-                        composerPanelView(composerPanel, maxHeight: min(496, max(1, panelBottom - 8)))
-                        .frame(width: composerPanel == .models ? bounds.width : min(272, bounds.width))
-                        .frame(height: panelBottom, alignment: .bottom)
-                        .offset(x: bounds.minX)
+        transcript
+            .naroSafeAreaBar(edge: .bottom, spacing: 0) {
+                composer
+            }
+            .foregroundStyle(palette.ink)
+            .tint(palette.accent)
+            .overlayPreferenceValue(ConversationComposerBounds.self) { anchor in
+                if let composerPanel, let anchor {
+                    GeometryReader { proxy in
+                        let bounds = proxy[anchor]
+                        let panelBottom = max(0, bounds.minY - 10)
+                        ZStack(alignment: .topLeading) {
+                            Color.clear
+                                .frame(height: bounds.minY)
+                                .contentShape(Rectangle())
+                                .onTapGesture { self.composerPanel = nil }
+                                .accessibilityHidden(true)
+                            composerPanelView(composerPanel, maxHeight: min(496, max(1, panelBottom - 8)))
+                                .frame(width: composerPanel == .models ? bounds.width : min(280, bounds.width))
+                                .frame(height: panelBottom, alignment: .bottom)
+                                .offset(x: bounds.minX)
+                                .transition(
+                                    .scale(scale: 0.94, anchor: .bottom)
+                                        .combined(with: .opacity)
+                                )
+                        }
                     }
                 }
             }
-        }
+            .animation(reduceMotion ? nil : .snappy(duration: 0.28), value: composerPanel)
         .task(id: target.provider) {
             model.setDestination(target)
             model.acceptRunning(running)
@@ -110,9 +125,15 @@ struct ConversationView: View {
         }
         .onChange(of: target) { _, value in
             composerPanel = nil
+            if selectedProvider != value.provider { selectedProvider = value.provider }
             model.setDestination(value)
         }
         .onChange(of: running) { _, value in model.acceptRunning(value) }
+        .onChange(of: client.online) { wasOnline, isOnline in
+            if !wasOnline && isOnline {
+                Task { await model.handleOnlineRecovered() }
+            }
+        }
         .onChange(of: refreshRevision) { _, _ in Task { await model.loadHistory(refresh: true) } }
         .onChange(of: model.context, initial: true) { _, value in onContext(value) }
         .onChange(of: model.session, initial: true) { _, value in if let value { onSession(value) } }
@@ -165,12 +186,12 @@ struct ConversationView: View {
     }
 
     private var transcript: some View {
-        GeometryReader { viewport in
-            ScrollViewReader { reader in
-                ScrollView {
+        ScrollViewReader { reader in
+            ScrollView {
+                VStack(spacing: 0) {
                     LazyVStack(alignment: .leading, spacing: 17) {
-                        if model.history.isEmpty, model.snapshot == nil {
-                            emptyTranscript(viewportHeight: viewport.size.height)
+                    if model.history.isEmpty, model.snapshot == nil, model.outgoingMessages.isEmpty, model.earlierUnsent.isEmpty {
+                            emptyTranscript(viewportHeight: viewportHeight)
                         }
                         ForEach(Array(model.historyForDisplay.enumerated()), id: \.offset) { index, entry in
                             message(entry, searchTerm: highlight(for: entry))
@@ -182,7 +203,13 @@ struct ConversationView: View {
                                 .foregroundStyle(.secondary)
                                 .textSelection(.enabled)
                         }
-                        if let snapshot = model.snapshot { liveTranscript(snapshot) }
+                    ForEach(model.earlierUnsent) { failed in
+                        unsettledMessage(failed.entry, runID: failed.runID)
+                    }
+                    if let snapshot = model.snapshot { liveTranscript(snapshot) }
+                    ForEach(model.outgoingMessages) { outgoing in
+                        outgoingMessage(outgoing)
+                    }
                         if let question = model.question {
                             Button {
                                 activeSheet = .question(question["id"].string, question)
@@ -190,70 +217,97 @@ struct ConversationView: View {
                                 Label(language("需要你的回答", "Answer requested", "回答が必要です"), systemImage: "questionmark.bubble")
                                     .frame(maxWidth: .infinity)
                             }
-                            .buttonStyle(.borderedProminent)
+                            .naroGlassButton(prominent: true)
                         }
-                        Color.clear
-                            .frame(height: 2)
-                            .id("conversation-bottom")
-                            .background {
-                                GeometryReader { anchor in
-                                    Color.clear.preference(key: ConversationBottomKey.self, value: anchor.frame(in: .named("conversation-scroll")).maxY)
-                                }
-                            }
                     }
                     .padding(.horizontal, 16)
                     .padding(.top, 12)
-                    .padding(.bottom, 9)
+                    .padding(.bottom, 17)
                     .frame(maxWidth: 760)
                     .frame(maxWidth: .infinity)
-                    .background {
-                        ConversationSidebarSwipe(
-                            enabled: sidebarSwipeEnabled && composerPanel == nil && activeSheet == nil
-                                && imagePreview == nil && !choosePhotos && !chooseFiles,
-                            onDrag: onSidebarDrag
-                        )
-                    }
-                }
-                .accessibilityIdentifier("conversation.transcript")
-                .coordinateSpace(name: "conversation-scroll")
-                .scrollDismissesKeyboard(.interactively)
-                .refreshable {
-                    if model.sessionID != nil { await model.loadHistory(refresh: true) }
-                    else { await model.loadModels(refresh: true) }
-                }
-                .simultaneousGesture(DragGesture(minimumDistance: 16).onChanged { value in
-                    if value.translation.height > 22, abs(value.translation.height) > abs(value.translation.width) {
-                        followLatest = false
-                        showJump = true
-                    }
-                })
-                .onPreferenceChange(ConversationBottomKey.self) { position in
-                    guard let position else { return }
-                    let distance = position - viewport.size.height
-                    showJump = distance > 110
-                    if search == nil, distance < 26 { followLatest = true }
-                }
-                .overlay(alignment: .bottomTrailing) {
-                    if showJump && !model.newConversation {
-                        Button {
-                            search = nil
-                            followLatest = true
-                            withAnimation(.snappy) { reader.scrollTo("conversation-bottom", anchor: .bottom) }
-                        } label: {
-                            Image(systemName: "arrow.down")
-                                .font(.headline)
-                                .frame(width: 44, height: 44)
-                                .background(.regularMaterial, in: Circle())
-                                .overlay(Circle().strokeBorder(.quaternary))
+
+                    Color.clear
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 14)
+                        .id("conversation-bottom")
+                        .background {
+                            GeometryReader { anchor in
+                                Color.clear.preference(key: ConversationBottomKey.self, value: anchor.frame(in: .named("conversation-scroll")).maxY)
+                            }
                         }
-                        .padding()
-                        .accessibilityLabel(language("滚动到底部", "Jump to latest", "最新に移動"))
-                    }
                 }
-                .onChange(of: model.historyForDisplay, initial: true) { _, _ in position(reader) }
-                .onChange(of: model.snapshot) { _, _ in position(reader) }
-                .onChange(of: search) { _, _ in position(reader) }
-                .onChange(of: viewport.size.height) { _, _ in if followLatest { position(reader) } }
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.size.height
+                } action: { height in
+                    contentHeight = height
+                }
+                .background {
+                    ConversationSidebarSwipe(
+                        enabled: sidebarSwipeEnabled && composerPanel == nil && activeSheet == nil
+                            && imagePreview == nil && !choosePhotos && !chooseFiles,
+                        onDrag: onSidebarDrag
+                    )
+                }
+            }
+            .modifier(ConversationScrollAnchor(followLatest: followLatest && search == nil && !model.newConversation))
+            .naroSoftScrollEdges(.all)
+            .accessibilityIdentifier("conversation.transcript")
+            .coordinateSpace(name: "conversation-scroll")
+            .scrollDismissesKeyboard(.interactively)
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.height
+            } action: { height in
+                viewportHeight = height
+            }
+            .refreshable {
+                if model.sessionID != nil { await model.loadHistory(refresh: true) }
+                else { await model.loadModels(refresh: true) }
+            }
+            .modifier(ConversationUserScrollTracker(userScrolling: $userScrolling) {
+                followLatest = false
+                showJump = true
+            })
+            .onPreferenceChange(ConversationBottomKey.self) { position in
+                guard let position else { return }
+                let distance = position - viewportHeight
+                showJump = distance > 110
+                if search == nil, distance < 26 { followLatest = true }
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if showJump && !model.newConversation {
+                    Button {
+                        search = nil
+                        followLatest = true
+                        withAnimation(.snappy) { scrollToLatest(reader) }
+                    } label: {
+                        Image(systemName: "arrow.down")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(palette.ink)
+                            .frame(width: 44, height: 44)
+                            .naroGlass(
+                                in: Circle(),
+                                interactive: true,
+                                fallbackStroke: palette.line
+                            )
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.trailing, 16)
+                    .padding(.bottom, 12)
+                    .transition(.scale(scale: 0.8).combined(with: .opacity))
+                    .accessibilityLabel(language("滚动到底部", "Jump to latest", "最新に移動"))
+                }
+            }
+            .animation(reduceMotion ? nil : .snappy(duration: 0.24), value: showJump)
+            .onChange(of: model.historyForDisplay, initial: true) { _, _ in position(reader) }
+            .onChange(of: model.snapshot) { _, _ in position(reader) }
+            .onChange(of: model.outgoingMessages.map(\.delivery)) { _, _ in position(reader) }
+            .onChange(of: search) { _, _ in position(reader) }
+            .onChange(of: viewportHeight) { _, _ in if followLatest { position(reader) } }
+            .onChange(of: contentHeight) { _, _ in
+                // Lazy rows settle after the history update; keep following their actual layout,
+                // but never pull someone away from a search result or a manual scroll.
+                if followLatest, search == nil, !userScrolling { position(reader) }
             }
         }
     }
@@ -277,16 +331,24 @@ struct ConversationView: View {
     }
 
     private var newConversationWelcome: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text(language("新建会话"))
-                .font(.title.weight(.semibold))
-                .accessibilityAddTraits(.isHeader)
-                .padding(.bottom, 3)
-            VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(spacing: 12) {
+                Image("Brand")
+                    .resizable()
+                    .frame(width: 40, height: 40)
+                    .clipShape(.rect(cornerRadius: 11, style: .continuous))
+                    .shadow(color: palette.accent.opacity(colorScheme == .dark ? 0.28 : 0.16), radius: 12, y: 4)
+                    .accessibilityHidden(true)
+                Text(language("新建会话"))
+                    .font(.title.weight(.bold))
+                    .accessibilityAddTraits(.isHeader)
+            }
+            .padding(.bottom, 2)
+            VStack(alignment: .leading, spacing: 8) {
                 welcomeLabel(language("工作目录"))
                 destinationButton
             }
-            VStack(alignment: .leading, spacing: 7) {
+            VStack(alignment: .leading, spacing: 8) {
                 welcomeLabel(language("引擎"))
                 engineChoices
             }
@@ -294,17 +356,28 @@ struct ConversationView: View {
                 composing = false
                 activeSheet = .setup
             } label: {
-                HStack(spacing: 7) {
+                HStack(spacing: 6) {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.caption.weight(.semibold))
+                    Text(language("更多设置"))
+                        .font(.footnote.weight(.medium))
                     Image(systemName: "chevron.right")
                         .font(.caption2.weight(.semibold))
-                    Text(language("更多设置"))
-                        .font(.footnote)
+                        .foregroundStyle(palette.muted)
                 }
-                .foregroundStyle(palette.muted)
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
+                .foregroundStyle(palette.ink)
+                .padding(.horizontal, 14)
+                .frame(minHeight: 40)
+                .naroGlass(
+                    in: Capsule(),
+                    interactive: true,
+                    fallbackFill: palette.soft,
+                    fallbackStroke: palette.line
+                )
+                .contentShape(Capsule())
             }
             .buttonStyle(.plain)
+            .padding(.top, 2)
             .accessibilityIdentifier("conversation.setup")
         }
         .disabled(model.submitting)
@@ -314,6 +387,7 @@ struct ConversationView: View {
         Text(title)
             .font(.footnote.weight(.semibold))
             .foregroundStyle(palette.muted)
+            .padding(.leading, 4)
     }
 
     private var destinationButton: some View {
@@ -323,23 +397,27 @@ struct ConversationView: View {
             onChooseDestination()
         } label: {
             HStack(spacing: 10) {
-                Image(systemName: "folder")
+                Image(systemName: "folder.fill")
                     .font(.subheadline)
-                    .foregroundStyle(palette.muted)
+                    .foregroundStyle(palette.accent)
                 Text(name.isEmpty ? language("选择项目或文件夹") : name)
-                    .font(.subheadline)
+                    .font(.subheadline.weight(.medium))
                     .foregroundStyle(name.isEmpty ? palette.muted : palette.ink)
                     .lineLimit(1)
                 Spacer(minLength: 0)
-                Image(systemName: "chevron.down")
+                Image(systemName: "chevron.up.chevron.down")
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(palette.muted)
             }
-            .padding(.horizontal, 13)
-            .frame(minHeight: 46)
-            .background(palette.paper, in: .rect(cornerRadius: 10))
-            .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(palette.line) }
-            .contentShape(Rectangle())
+            .padding(.horizontal, 16)
+            .frame(minHeight: 48)
+            .naroGlass(
+                in: RoundedRectangle(cornerRadius: 16, style: .continuous),
+                interactive: true,
+                fallbackFill: palette.paper,
+                fallbackStroke: palette.line
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
         .buttonStyle(.plain)
         .accessibilityLabel(language("工作目录"))
@@ -348,33 +426,20 @@ struct ConversationView: View {
     }
 
     private var engineChoices: some View {
-        HStack(spacing: 4) {
+        Picker(language("引擎"), selection: $selectedProvider) {
             ForEach(SessionInventory.providers, id: \.self) { provider in
-                let selected = model.destination.provider == provider
-                Button {
-                    if !selected { onChooseProvider(provider) }
-                } label: {
-                    Text(SessionInventory.providerName(provider))
-                        .font(.footnote.weight(.semibold))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.75)
-                        .padding(.horizontal, 4)
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .foregroundStyle(selected ? palette.ink : palette.muted)
-                        .background(selected ? palette.paper : .clear, in: .rect(cornerRadius: 9))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 9)
-                                .strokeBorder(selected ? palette.tintLine : .clear)
-                        }
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(selected ? .isSelected : [])
-                .accessibilityIdentifier("conversation.engine." + provider)
+                Text(SessionInventory.providerName(provider))
+                    .tag(provider)
+                    .accessibilityIdentifier("conversation.engine." + provider)
             }
         }
-        .padding(4)
-        .background(palette.soft, in: .rect(cornerRadius: 12))
+        .pickerStyle(.segmented)
+        .controlSize(.large)
+        .onChange(of: selectedProvider) { _, next in
+            if next != model.destination.provider {
+                onChooseProvider(next)
+            }
+        }
     }
 
     private var composer: some View {
@@ -408,33 +473,24 @@ struct ConversationView: View {
                 .font(.system(size: 16))
                 .lineLimit(2...5)
                 .focused($composing)
-                .padding(.horizontal, 9)
+                .padding(.horizontal, 8)
                 .padding(.top, 12)
                 .padding(.bottom, 11)
                 .accessibilityLabel(language("消息", "Message", "メッセージ"))
                 .accessibilityIdentifier("conversation.composer")
-            HStack(spacing: 5) {
-                attachButton
-                if !model.permissions.isEmpty { permissionButton }
-                Spacer(minLength: 0)
-                if model.supportsFast {
-                    Button {
-                        composerPanel = nil
-                        model.toggleFast()
-                    } label: {
-                        Image(systemName: model.effectiveFast ? "bolt.fill" : "bolt")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(model.effectiveFast ? palette.accent : palette.muted)
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(language(model.effectiveFast ? "快速模式" : "标准速度"))
-                    .accessibilityAddTraits(model.effectiveFast ? .isSelected : [])
-                    .accessibilityIdentifier("conversation.fast")
+            HStack(spacing: 0) {
+                HStack(spacing: 6) {
+                    attachButton
+                    if !model.permissions.isEmpty { permissionButton }
                 }
-                modelButton.layoutPriority(1)
-                composeAction
+                .fixedSize()
+                Spacer(minLength: 4)
+                HStack(spacing: 5) {
+                    if model.supportsFast { fastButton }
+                    modelButton.layoutPriority(1)
+                    composeAction
+                }
+                .layoutPriority(1)
             }
             if !model.notice.isEmpty {
                 HStack(alignment: .top) {
@@ -455,35 +511,67 @@ struct ConversationView: View {
                 .padding(.top, 5)
             }
         }
-        .padding(.horizontal, 7)
-        .padding(.top, 5)
-        .padding(.bottom, 7)
-        .frame(maxWidth: 736)
-        .background(palette.paper, in: RoundedRectangle(cornerRadius: 22))
-        .overlay {
-            RoundedRectangle(cornerRadius: 22)
-                .strokeBorder(composing || composerPanel != nil ? palette.tintLine : palette.line)
-                .allowsHitTesting(false)
-        }
-        .shadow(color: composing ? palette.focusShadow : palette.shadowFaint, radius: composing ? 10 : 8, y: 3)
-        .anchorPreference(key: ConversationComposerBounds.self, value: .bounds) { $0 }
-        .padding(.horizontal, 11)
-        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 10)
         .padding(.top, 6)
-        .padding(.bottom, 5)
-        .background(palette.paper)
+        .padding(.bottom, 6)
+        .frame(maxWidth: 736)
+        .naroGlass(
+            in: RoundedRectangle(cornerRadius: 26, style: .continuous),
+            tint: composing || composerPanel != nil ? palette.accent.opacity(colorScheme == .dark ? 0.08 : 0.04) : nil,
+            fallbackFill: palette.paper,
+            fallbackStroke: composing || composerPanel != nil ? palette.tintLine : palette.line
+        )
+        .anchorPreference(key: ConversationComposerBounds.self, value: .bounds) { $0 }
+        .padding(.horizontal, 12)
+        .frame(maxWidth: .infinity)
+        .padding(.top, 4)
+        .padding(.bottom, 6)
+    }
+
+    private var fastButton: some View {
+        Button {
+            composerPanel = nil
+            let wasFast = model.effectiveFast
+            model.toggleFast()
+            if model.effectiveFast != wasFast {
+                UISelectionFeedbackGenerator().selectionChanged()
+            }
+        } label: {
+            Image(systemName: model.effectiveFast ? "bolt.fill" : "bolt")
+                .font(.system(size: 14.5, weight: .semibold))
+                .foregroundStyle(model.effectiveFast ? palette.accent : palette.muted)
+                .frame(width: 34, height: 34)
+                .background(
+                    model.effectiveFast
+                        ? palette.accent.opacity(colorScheme == .dark ? 0.22 : 0.14)
+                        : .clear,
+                    in: Circle()
+                )
+                .frame(width: 34, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(language(model.effectiveFast ? "快速模式" : "标准速度"))
+        .accessibilityAddTraits(model.effectiveFast ? .isSelected : [])
+        .accessibilityIdentifier("conversation.fast")
     }
 
     private var permissionButton: some View {
         let permission = ConversationPermissionPresentation(model: model, language: language)
+        let danger = permission.icon == "lock.open"
+        let expanded = composerPanel == .permissions
+        let pillFill: Color = expanded
+            ? palette.accent.opacity(colorScheme == .dark ? 0.22 : 0.14)
+            : (danger ? palette.danger.opacity(colorScheme == .dark ? 0.20 : 0.12) : .clear)
         return Button {
             togglePanel(.permissions)
         } label: {
             Image(systemName: permission.icon)
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(permission.icon == "lock.open" ? palette.danger : palette.muted)
-                .frame(width: 44, height: 44)
-                .background(composerPanel == .permissions ? palette.soft : .clear, in: RoundedRectangle(cornerRadius: 9))
+                .font(.system(size: 14.5, weight: .semibold))
+                .foregroundStyle(danger ? palette.danger : (expanded ? palette.accent : palette.muted))
+                .frame(width: 34, height: 34)
+                .background(pillFill, in: Circle())
+                .frame(width: 34, height: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -535,11 +623,12 @@ struct ConversationView: View {
             }
         } label: {
             Image(systemName: "plus")
-                .font(.system(size: 17, weight: .medium))
-                .foregroundStyle(palette.muted)
-                .frame(width: 44, height: 44)
-                .background(Circle().strokeBorder(palette.line))
-                .contentShape(Circle())
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(palette.ink)
+                .frame(width: 34, height: 34)
+                .background(palette.ink.opacity(colorScheme == .dark ? 0.10 : 0.06), in: Circle())
+                .frame(width: 34, height: 44)
+                .contentShape(Rectangle())
         }
         .accessibilityLabel(language("附件与会话配置", "Attachments and setup", "添付ファイルと設定"))
         .accessibilityIdentifier("conversation.attach")
@@ -557,19 +646,27 @@ struct ConversationView: View {
         return Button {
             togglePanel(.models)
         } label: {
-            HStack(spacing: 5) {
+            HStack(spacing: 4) {
                 Text(summary)
-                    .font(.subheadline.weight(.semibold))
+                    .font(.system(size: 13.5, weight: .semibold))
                     .lineLimit(1)
+                    .allowsTightening(true)
+                    .minimumScaleFactor(0.82)
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 8, weight: .semibold))
+                    .font(.system(size: 9, weight: .bold))
                     .rotationEffect(.degrees(expanded ? 180 : 0))
             }
             .foregroundStyle(expanded ? palette.ink : palette.muted)
-            .padding(.horizontal, 6)
+            .padding(.horizontal, 9)
+            .frame(height: 34)
+            .background(
+                expanded
+                    ? palette.accent.opacity(colorScheme == .dark ? 0.24 : 0.14)
+                    : palette.ink.opacity(colorScheme == .dark ? 0.08 : 0.05),
+                in: Capsule()
+            )
             .frame(minHeight: 44)
-            .background(expanded ? palette.soft : .clear, in: RoundedRectangle(cornerRadius: 9))
-            .contentShape(Rectangle())
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(language("模型设置"))
@@ -581,7 +678,9 @@ struct ConversationView: View {
         let stop = model.runID != nil && !model.draft.hasContent
         let inProgress = model.submitting || model.stopping
         let foreground = stop ? palette.danger : (model.canSend ? palette.onAccent : palette.muted)
-        let background = stop ? palette.dangerSurface : (model.canSend ? palette.accent : palette.soft)
+        let background = stop
+            ? palette.danger.opacity(colorScheme == .dark ? 0.24 : 0.16)
+            : (model.canSend ? palette.accent : palette.ink.opacity(colorScheme == .dark ? 0.10 : 0.06))
         return Button {
             composerPanel = nil
             if stop {
@@ -597,15 +696,22 @@ struct ConversationView: View {
                 if inProgress {
                     ProgressView().tint(foreground).controlSize(.small)
                 } else if stop {
-                    RoundedRectangle(cornerRadius: 2).frame(width: 11, height: 11)
+                    RoundedRectangle(cornerRadius: 2.5).frame(width: 11, height: 11)
                 } else {
-                    Image(systemName: "arrow.up").font(.system(size: 17, weight: .semibold))
+                    Image(systemName: "arrow.up").font(.system(size: 15.5, weight: .bold))
                 }
             }
             .foregroundStyle(foreground)
-            .frame(width: 44, height: 44)
+            .frame(width: 36, height: 36)
             .background(background, in: Circle())
-            .contentShape(Circle())
+            .overlay {
+                if model.canSend && !stop {
+                    Circle()
+                        .strokeBorder(.white.opacity(colorScheme == .dark ? 0.22 : 0.35), lineWidth: 0.75)
+                }
+            }
+            .frame(width: 36, height: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(inProgress || (!stop && !model.canSend))
@@ -656,14 +762,23 @@ struct ConversationView: View {
         let runID = snapshot["id"].string
         let followUps = snapshot["follow_ups"].array
         let sent = followUps.filter { $0["delivery"].string == "sent" }
-        let queued = followUps.filter { $0["delivery"].string != "sent" }
+        let queued = followUps.filter { $0["delivery"].string == "pending" && $0["mode"].string == "queue" }
+        let unsettled = followUps.filter { $0["delivery"].string == "unsent"
+            || ($0["delivery"].string == "pending" && $0["mode"].string == "steer") }
         let replies = snapshot["replies"].array
         let running = snapshot["status"].string == "running"
+        let startupFailed = snapshot["status"].string == "failed" && snapshot["session_id"].isNull
         return VStack(alignment: .leading, spacing: 17) {
-            liveTurn(snapshot, after: nil, runID: runID, replies: replies, running: running && sent.isEmpty)
+            liveTurn(snapshot, after: nil, runID: runID, replies: replies, running: running && sent.isEmpty,
+                     delivery: startupFailed ? ConversationDeliveryNotice(
+                        label: "发送未确认", error: snapshot["error"].optionalString
+                     ) : nil)
             ForEach(sent, id: \.chatID) { entry in
                 liveTurn(entry, after: entry["id"].optionalString, runID: runID, replies: replies,
                          running: running && entry.chatID == sent.last?.chatID)
+            }
+            ForEach(unsettled, id: \.chatID) { entry in
+                unsettledMessage(entry, runID: runID)
             }
             if snapshot["status"].string == "running" || snapshot["status"].string == "stopped" {
                 HStack(spacing: 8) {
@@ -675,7 +790,7 @@ struct ConversationView: View {
                 }
                 .accessibilityIdentifier("conversation.activity")
             }
-            if let error = snapshot["error"].optionalString {
+            if !startupFailed, let error = snapshot["error"].optionalString {
                 Text(language(error))
                     .font(.footnote)
                     .foregroundStyle(.red)
@@ -690,14 +805,28 @@ struct ConversationView: View {
                         queueRow(entry, runID: runID)
                     }
                 }
-                .padding(12)
+                .padding(14)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(palette.canvas, in: RoundedRectangle(cornerRadius: 16))
+                .naroGlass(
+                    in: RoundedRectangle(cornerRadius: 20, style: .continuous),
+                    fallbackFill: palette.canvas,
+                    fallbackStroke: palette.line
+                )
             }
         }
     }
 
-    private func liveTurn(_ entry: JSON, after: String?, runID: String, replies: [JSON], running: Bool) -> some View {
+    private func unsettledMessage(_ entry: JSON, runID: String) -> some View {
+        let waiting = entry["delivery"].string == "pending"
+        let status = waiting ? "正在引导" : entry["mode"].string == "steer" ? "引导未确认" : "未发送"
+        return liveTurn(entry, after: entry["id"].optionalString, runID: runID, replies: [], running: false,
+                        delivery: ConversationDeliveryNotice(label: status, error: entry["error"].optionalString, sending: waiting))
+    }
+
+    private func liveTurn(
+        _ entry: JSON, after: String?, runID: String, replies: [JSON], running: Bool,
+        delivery: ConversationDeliveryNotice? = nil
+    ) -> some View {
         VStack(alignment: .leading, spacing: 16) {
             let attachments: [JSON] = runImages(runID, entry: entry).map { image in
                 ["name": .text(image.name), "url": image.path.map(JSON.text) ?? .null]
@@ -707,16 +836,45 @@ struct ConversationView: View {
                 "text": entry["prompt"],
                 "local_files": entry["local_files"],
                 "attachments": .list(attachments)
-            ])
+            ], delivery: delivery)
             if let reply = replies.first(where: { $0["after"].optionalString == after }) {
                 message(reply, running: running)
             }
         }
     }
 
-    private func message(_ entry: JSON, searchTerm: String? = nil, running: Bool = false) -> some View {
+    private func outgoingMessage(_ outgoing: ConversationOutgoing) -> some View {
+        let delivery: ConversationDeliveryNotice
+        switch outgoing.delivery {
+        case .sending:
+            delivery = ConversationDeliveryNotice(label: "发送中", sending: true)
+        case .failed(let error):
+            delivery = ConversationDeliveryNotice(label: "发送失败", error: error)
+        case .unconfirmed(let error):
+            delivery = ConversationDeliveryNotice(label: "发送未确认", error: error)
+        }
+        let images = outgoing.draft.images.map {
+            ConversationImageReference(name: $0.name, data: $0.data, localID: $0.id)
+        }
+        let onEdit: (() -> Void)? = delivery.sending || model.submitting ? nil : {
+            model.editOutgoing(outgoing)
+            composing = true
+        }
+        let files: [JSON] = outgoing.followUpRunID == nil ? outgoing.draft.setup.fileList.map {
+            ["name": .text(URL(fileURLWithPath: $0).lastPathComponent), "directory": false]
+        } : []
+        return message(["role": "user", "text": .text(outgoing.draft.prompt), "local_files": .list(files)],
+                       delivery: delivery, localImages: images, onEdit: onEdit)
+    }
+
+    private func message(
+        _ entry: JSON, searchTerm: String? = nil, running: Bool = false,
+        delivery: ConversationDeliveryNotice? = nil, localImages: [ConversationImageReference] = [],
+        onEdit: (() -> Void)? = nil
+    ) -> some View {
         ConversationMessage(
             client: client, entry: entry, searchTerm: searchTerm, isRunning: running,
+            localImages: localImages, delivery: delivery, onEdit: onEdit,
             onImage: { imagePreview = $0 },
             onFile: { path in
                 composing = false
@@ -751,7 +909,7 @@ struct ConversationView: View {
                     }
                     Button(language("引导会话")) { Task { await model.steer(id) } }
                 }
-                .buttonStyle(.bordered)
+                .naroGlassButton()
                 .controlSize(.small)
                 .disabled(model.submitting || model.acting != nil)
             }
@@ -772,24 +930,50 @@ struct ConversationView: View {
             Text(approval["details"].string)
                 .font(.footnote.monospaced())
                 .textSelection(.enabled)
-            HStack(spacing: 10) {
-                Button(language("允许一次")) { Task { await model.decide(true, approval: approval) } }
-                    .buttonStyle(.borderedProminent)
-                Button(language("拒绝"), role: .destructive) { Task { await model.decide(false, approval: approval) } }
-                    .buttonStyle(.bordered)
+            let options = approval["options"].array
+            Group {
+                if options.isEmpty {
+                    HStack(spacing: 10) {
+                        Button(language("允许一次")) { Task { await model.decide(.allow(true), approval: approval) } }
+                            .naroGlassButton(prominent: true)
+                        Button(language("拒绝"), role: .destructive) { Task { await model.decide(.allow(false), approval: approval) } }
+                            .naroGlassButton()
+                    }
+                } else {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 10) { approvalButtons(options, approval: approval) }
+                            .fixedSize(horizontal: true, vertical: false)
+                        VStack(alignment: .leading, spacing: 8) { approvalButtons(options, approval: approval) }
+                    }
+                }
             }
             .disabled(model.acting != nil)
         }
-        .padding(13)
+        .padding(15)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(palette.tint, in: RoundedRectangle(cornerRadius: 15))
+        .naroGlass(
+            in: RoundedRectangle(cornerRadius: 20, style: .continuous),
+            tint: palette.accent.opacity(colorScheme == .dark ? 0.16 : 0.10),
+            fallbackFill: palette.tint,
+            fallbackStroke: palette.tintLine
+        )
+    }
+
+    private func approvalButtons(_ options: [JSON], approval: JSON) -> some View {
+        ForEach(Array(options.enumerated()), id: \.offset) { _, option in
+            let kind = option["kind"].string
+            Button(language(option["label"].string), role: kind.hasPrefix("reject_") ? .destructive : nil) {
+                Task { await model.decide(.option(option["id"].string), approval: approval) }
+            }
+            .naroGlassButton(prominent: kind == "allow_once")
+        }
     }
 
     @ViewBuilder
     private func sheet(_ sheet: ConversationSheet) -> some View {
         switch sheet {
         case .setup:
-            ConversationSetupSheet(model: model)
+            ConversationSetupSheet(model: model, inventory: inventory)
         case .question(let id, let request):
             ConversationQuestionSheet(id: id, request: request, submit: model.answer, draft: $questionDraft)
         case .file(let path):
@@ -827,7 +1011,7 @@ struct ConversationView: View {
     }
 
     private func position(_ reader: ScrollViewProxy) {
-        guard !model.newConversation else { return }
+        guard !model.newConversation || !model.outgoingMessages.isEmpty else { return }
         if let search, !positionedSearch {
             let matches = model.history.indices.filter { index in
                 search.showTurnID == nil || model.history[index]["turn_id"].optionalString == search.showTurnID
@@ -841,9 +1025,16 @@ struct ConversationView: View {
                 followLatest = false
                 reader.scrollTo(historyID(best), anchor: .center)
             }
-        } else if followLatest {
-            reader.scrollTo("conversation-bottom", anchor: .bottom)
+        } else if followLatest, !userScrolling {
+            scrollToLatest(reader)
         }
+    }
+
+    private func scrollToLatest(_ reader: ScrollViewProxy) {
+        // An explicit anchor pins long threads to the end instead of merely revealing the
+        // sentinel's estimated frame. Leave short threads at the top.
+        let anchor: UnitPoint? = contentHeight > viewportHeight ? .bottom : nil
+        reader.scrollTo("conversation-bottom", anchor: anchor)
     }
 
     private func runImages(_ id: String, entry: JSON) -> [ConversationImageReference] {
@@ -917,6 +1108,49 @@ private struct ConversationBottomKey: PreferenceKey {
     static let defaultValue: CGFloat? = nil
     static func reduce(value: inout CGFloat?, nextValue: () -> CGFloat?) {
         value = nextValue() ?? value
+    }
+}
+
+private struct ConversationScrollAnchor: ViewModifier {
+    let followLatest: Bool
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18, *) {
+            content
+                .defaultScrollAnchor(followLatest ? .bottom : nil, for: .initialOffset)
+                .defaultScrollAnchor(followLatest ? .bottom : nil, for: .sizeChanges)
+                .defaultScrollAnchor(.top, for: .alignment)
+        } else {
+            content
+        }
+    }
+}
+
+private struct ConversationUserScrollTracker: ViewModifier {
+    @Binding var userScrolling: Bool
+    let onScrollUp: () -> Void
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18, *) {
+            content
+                .onScrollPhaseChange { _, phase in
+                    userScrolling = phase == .interacting
+                }
+                .onScrollGeometryChange(for: CGFloat.self) { geometry in
+                    geometry.contentOffset.y
+                } action: { oldValue, newValue in
+                    if userScrolling && newValue < oldValue - 6 {
+                        onScrollUp()
+                    }
+                }
+        } else {
+            content
+                .simultaneousGesture(DragGesture(minimumDistance: 16).onChanged { value in
+                    if value.translation.height > 22, abs(value.translation.height) > abs(value.translation.width) {
+                        onScrollUp()
+                    }
+                })
+        }
     }
 }
 

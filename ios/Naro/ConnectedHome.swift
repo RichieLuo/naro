@@ -3,8 +3,10 @@ import SwiftUI
 import UIKit
 
 @Observable
+@MainActor
 private final class SidebarDragPosition {
     var distance: CGFloat?
+    let feedback = UIImpactFeedbackGenerator(style: .light)
 }
 
 struct ConnectedHome: View {
@@ -29,6 +31,7 @@ struct ConnectedHome: View {
     @State private var route: Route?
     @State private var notice: String?
     @State private var sidebarOpen = false
+    @State private var sidebarMounted = false
     @State private var sidebarWidth: CGFloat = 0
     @State private var sidebarDrag = SidebarDragPosition()
 
@@ -56,38 +59,46 @@ struct ConnectedHome: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                topBar
-                if !client.online {
-                    Label(language("电脑未连接"), systemImage: "wifi.slash")
-                        .font(.footnote.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                        .background(.thinMaterial)
-                        .accessibilityIdentifier("home.offline")
+            ConversationView(
+                client: client, inventory: inventory, target: target, running: inventory.running, pendingBehavior: pendingBehavior,
+                staged: $staged, refreshRevision: refreshRevision,
+                destinationTitle: projectTitle,
+                sidebarSwipeEnabled: !sidebarOpen && route == nil && !settingsPresented,
+                onSidebarDrag: { handleSidebarDrag($0, opening: true) },
+                onChooseDestination: { route = .destination },
+                onChooseProvider: changeProvider,
+                onChange: { await inventory.poll() },
+                onSession: { session in
+                    inventory.remember(SessionDestination(
+                        provider: target.provider,
+                        cwd: session["cwd"].optionalString ?? effective.cwd,
+                        projectID: session["project_id"].optionalString ?? effective.projectID
+                    ))
+                },
+                onContext: { context = $0 }
+            )
+            .id(target.id)
+            .naroSafeAreaBar(edge: .top, spacing: 0) {
+                VStack(spacing: 6) {
+                    topBar
+                    if !client.online {
+                        Label(language("电脑未连接"), systemImage: "wifi.slash")
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(palette.danger)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .naroGlass(
+                                in: Capsule(),
+                                tint: palette.danger.opacity(0.14),
+                                fallbackFill: palette.dangerSurface,
+                                fallbackStroke: palette.danger.opacity(0.25)
+                            )
+                            .accessibilityIdentifier("home.offline")
+                    }
                 }
-                ConversationView(
-                    client: client, target: target, running: inventory.running, pendingBehavior: pendingBehavior,
-                    staged: $staged, refreshRevision: refreshRevision,
-                    destinationTitle: projectTitle,
-                    sidebarSwipeEnabled: !sidebarOpen && route == nil && !settingsPresented,
-                    onSidebarDrag: { handleSidebarDrag($0, opening: true) },
-                    onChooseDestination: { route = .destination },
-                    onChooseProvider: changeProvider,
-                    onChange: { await inventory.poll() },
-                    onSession: { session in
-                        inventory.remember(SessionDestination(
-                            provider: target.provider,
-                            cwd: session["cwd"].optionalString ?? effective.cwd,
-                            projectID: session["project_id"].optionalString ?? effective.projectID
-                        ))
-                    },
-                    onContext: { context = $0 }
-                )
-                .id(target.id)
+                .padding(.bottom, 4)
             }
-            .background(palette.canvas.ignoresSafeArea())
+            .background(NaroAmbientBackdrop(baseColor: palette.paper, intensity: 0.75))
             .toolbar(.hidden, for: .navigationBar)
             .sheet(item: $route, content: sheet)
             .overlay(alignment: .top) {
@@ -95,12 +106,21 @@ struct ConnectedHome: View {
                     Button { self.notice = nil } label: {
                         Label(language(notice), systemImage: "checkmark.circle.fill")
                             .font(.subheadline.weight(.medium))
-                            .padding(12)
-                            .background(.regularMaterial, in: Capsule())
-                            .padding(.top, 8)
+                            .foregroundStyle(palette.ink)
+                            .symbolRenderingMode(.hierarchical)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 11)
+                            .naroGlass(
+                                in: Capsule(),
+                                interactive: true,
+                                tint: palette.accent.opacity(0.14),
+                                fallbackStroke: palette.line
+                            )
+                            .padding(.top, 10)
                             .padding(.horizontal, 12)
                     }
                     .buttonStyle(.plain)
+                    .transition(.move(edge: .top).combined(with: .opacity))
                     .accessibilityHint(language("点按关闭", "Tap to dismiss", "タップして閉じる"))
                     .task(id: notice) {
                         try? await Task.sleep(for: .seconds(3))
@@ -108,6 +128,7 @@ struct ConnectedHome: View {
                     }
                 }
             }
+            .animation(reduceMotion ? nil : .snappy(duration: 0.28), value: notice)
             .accessibilityHidden(sidebarOpen)
         }
         .overlay(alignment: .leading) { sidebarOverlay }
@@ -139,44 +160,54 @@ struct ConnectedHome: View {
         }
     }
 
+    @ViewBuilder
     private var sidebarOverlay: some View {
-        GeometryReader { available in
-            let width = Self.sidebarWidth(in: available.size.width)
-            let distance = min(width, max(0, sidebarDrag.distance ?? (sidebarOpen ? width : 0)))
-            let progress = width > 0 ? distance / width : 0
-            ZStack(alignment: .leading) {
-                palette.backdrop
-                    .opacity(progress)
-                    .ignoresSafeArea()
-                    .onTapGesture { setSidebar(open: false) }
-                    .accessibilityHidden(true)
-                SessionSidebar(
-                    inventory: inventory, current: effective, online: client.online, isPresented: sidebarOpen,
-                    onClose: { setSidebar(open: false) },
-                    onSelect: select, onNew: startNew,
-                    onUsage: { openSidebarTool(.usage) },
-                    onSettings: openSettings,
-                    onDevices: { openSidebarTool(.devices) }
-                )
-                .frame(width: width)
-                .shadow(color: .black.opacity(progress * (colorScheme == .dark ? 0.31 : 0.10)), radius: 20, x: 12)
-                .offset(x: distance - width)
-                .accessibilityHidden(!sidebarOpen)
+        if sidebarMounted || sidebarOpen || sidebarDrag.distance != nil {
+            GeometryReader { available in
+                let width = Self.sidebarWidth(in: available.size.width)
+                let distance = min(width, max(0, sidebarDrag.distance ?? (sidebarOpen ? width : 0)))
+                let progress = width > 0 ? distance / width : 0
+                ZStack(alignment: .leading) {
+                    palette.backdrop
+                        .opacity(progress)
+                        .ignoresSafeArea()
+                        .onTapGesture { setSidebar(open: false, feedback: true) }
+                        .accessibilityHidden(true)
+                    SessionSidebar(
+                        inventory: inventory, current: effective, online: client.online, isPresented: sidebarOpen,
+                        onClose: { setSidebar(open: false, feedback: true) },
+                        onSelect: { choice in
+                            select(choice)
+                            setSidebar(open: false)
+                        },
+                        onNew: { destination in
+                            startNew(destination)
+                            setSidebar(open: false)
+                        },
+                        onUsage: { openSidebarTool(.usage) },
+                        onSettings: openSettings,
+                        onDevices: { openSidebarTool(.devices) }
+                    )
+                    .frame(width: width)
+                    .shadow(color: .black.opacity(progress * (colorScheme == .dark ? 0.24 : 0.08)), radius: 24, x: 10)
+                    .offset(x: distance - width)
+                    .accessibilityHidden(!sidebarOpen)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                Self.sidebarWidth(in: proxy.size.width)
+            } action: { width in
+                sidebarWidth = width
+            }
+            .background {
+                ConversationSidebarSwipe(
+                    enabled: sidebarOpen && route == nil && !settingsPresented, direction: .left, target: .container,
+                    onDrag: { handleSidebarDrag($0, opening: false) }
+                )
+            }
+            .allowsHitTesting(sidebarOpen)
         }
-        .onGeometryChange(for: CGFloat.self) { proxy in
-            Self.sidebarWidth(in: proxy.size.width)
-        } action: { width in
-            sidebarWidth = width
-        }
-        .background {
-            ConversationSidebarSwipe(
-                enabled: sidebarOpen && route == nil && !settingsPresented, direction: .left, target: .container,
-                onDrag: { handleSidebarDrag($0, opening: false) }
-            )
-        }
-        .allowsHitTesting(sidebarOpen)
     }
 
     private static func sidebarWidth(in viewportWidth: CGFloat) -> CGFloat {
@@ -188,28 +219,44 @@ struct ConnectedHome: View {
         let settle = Animation.snappy(duration: 0.30, extraBounce: 0)
         switch drag {
         case .changed(let distance):
-            sidebarDrag.distance = opening ? distance : sidebarWidth - distance
+            if sidebarDrag.distance == nil { sidebarDrag.feedback.prepare() }
+            if !sidebarMounted { sidebarMounted = true }
+            let width = sidebarWidth > 0 ? sidebarWidth : Self.sidebarWidth(in: UIScreen.main.bounds.width)
+            sidebarDrag.distance = opening ? distance : width - distance
         case .ended(let distance, let velocity):
             guard sidebarDrag.distance != nil else { return }
-            let traveled = min(sidebarWidth, max(0, distance))
-            let momentum = min(sidebarWidth / 2, max(-sidebarWidth / 2, velocity * 0.18))
-            let completionDistance = opening ? min(80, sidebarWidth * 0.28) : sidebarWidth / 2
-            let completed = sidebarWidth > 0 && traveled >= 24 && traveled + momentum >= completionDistance
-            setSidebar(open: completed ? opening : !opening, animation: settle)
+            let width = sidebarWidth > 0 ? sidebarWidth : Self.sidebarWidth(in: UIScreen.main.bounds.width)
+            let traveled = min(width, max(0, distance))
+            let momentum = min(width / 2, max(-width / 2, velocity * 0.18))
+            let completionDistance = opening ? min(80, width * 0.28) : width / 2
+            let completed = width > 0 && traveled >= 24 && traveled + momentum >= completionDistance
+            setSidebar(open: completed ? opening : !opening, feedback: true, animation: settle)
         case .cancelled:
             guard sidebarDrag.distance != nil else { return }
             setSidebar(open: !opening, animation: settle)
         }
     }
 
-    private func setSidebar(open: Bool, animation: Animation = .easeOut(duration: 0.26)) {
+    private func setSidebar(open: Bool, feedback: Bool = false, animation: Animation = .easeOut(duration: 0.26)) {
         guard open != sidebarOpen || sidebarDrag.distance != nil else { return }
+        if feedback && open != sidebarOpen { sidebarDrag.feedback.impactOccurred() }
         if open && !sidebarOpen {
+            sidebarMounted = true
             _ = UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         }
-        withAnimation(reduceMotion ? nil : animation) {
+        let apply = {
             sidebarOpen = open
             sidebarDrag.distance = nil
+        }
+        if reduceMotion {
+            apply()
+            if !open { sidebarMounted = false }
+        } else {
+            withAnimation(animation, apply) {
+                if !sidebarOpen && sidebarDrag.distance == nil {
+                    sidebarMounted = false
+                }
+            }
         }
     }
 
@@ -242,51 +289,61 @@ struct ConnectedHome: View {
     private var palette: NaroWorkspacePalette { NaroWorkspacePalette(colorScheme) }
 
     private var topBar: some View {
-        HStack(spacing: 5) {
-            headerButton(language("打开会话列表"), icon: "line.3.horizontal", id: "home.sessions") {
-                setSidebar(open: true)
-            }
-            header
-                .padding(.horizontal, 5)
-                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-            if !effective.cwd.isEmpty {
-                headerButton(language("Git 管理"), icon: "git", id: "home.git") {
-                    route = .git
+        NaroGlassContainer(spacing: 2) {
+            HStack(spacing: 8) {
+                headerButton(language("打开会话列表"), icon: "line.3.horizontal", id: "home.sessions") {
+                    setSidebar(open: true, feedback: true)
+                }
+                header
+                    .padding(.horizontal, 6)
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                if !effective.cwd.isEmpty {
+                    headerButton(language("Git 管理"), icon: "git", id: "home.git") {
+                        route = .git
+                    }
+                }
+                if effective.sessionID != nil { sessionMenu }
+                headerButton(language("新建会话"), icon: "plus", id: "home.new") {
+                    startNew(destination)
                 }
             }
-            if effective.sessionID != nil { sessionMenu }
-            headerButton(language("新建会话"), icon: "plus", id: "home.new") {
-                startNew(destination)
-            }
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
         .frame(minHeight: 56)
-        .background(alignment: .top) { palette.paper.ignoresSafeArea(edges: .top) }
-        .overlay(alignment: .bottom) { Rectangle().fill(palette.line).frame(height: 1) }
     }
 
-    private func headerButton(_ title: String, icon: String, id: String, action: @escaping () -> Void) -> some View {
+    private func headerButton(
+        _ title: String,
+        icon: String,
+        id: String,
+        action: @escaping () -> Void
+    ) -> some View {
         Button(action: action) {
             Group {
                 switch icon {
                 case "line.3.horizontal":
                     VStack(alignment: .leading, spacing: 5) {
-                        Capsule().frame(width: 16, height: 1.7)
-                        Capsule().frame(width: 12, height: 1.7)
+                        Capsule().frame(width: 16, height: 1.8)
+                        Capsule().frame(width: 11, height: 1.8)
                     }
                     .foregroundStyle(palette.ink)
                 case "git":
                     gitGlyph
-                        .frame(width: 34, height: 32)
-                        .background(RoundedRectangle(cornerRadius: 9).strokeBorder(palette.line))
                 default:
                     Image(systemName: icon)
-                        .font(.system(size: 19, weight: .medium))
+                        .font(.system(size: 18, weight: .semibold))
                         .foregroundStyle(palette.ink)
                 }
             }
             .frame(width: 44, height: 44)
-            .contentShape(Rectangle())
+            .naroGlass(
+                in: Circle(),
+                interactive: true,
+                fallbackFill: palette.paper,
+                fallbackStroke: palette.line
+            )
+            .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(title)
@@ -310,7 +367,7 @@ struct ConnectedHome: View {
             )
             path.addLine(to: CGPoint(x: 6.25, y: 10.75))
         }
-        .stroke(palette.muted, style: StrokeStyle(lineWidth: 1.45, lineCap: .round, lineJoin: .round))
+        .stroke(palette.ink, style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
         .frame(width: 16, height: 16)
         .accessibilityHidden(true)
     }

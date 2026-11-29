@@ -1,7 +1,7 @@
 //! Desktop workspace directory tree, shown as a right-hand split panel.
 use super::{
     Language, git::status_color, markdown,
-    style::{Icon, Palette},
+    style::{Icon, Palette, show_side_panel},
 };
 use crate::git::GitStatus;
 use eframe::egui::{
@@ -184,13 +184,15 @@ impl FileTree {
         let selected = &self.selected;
         let root = self.root.clone();
 
-        egui::SidePanel::right("file tree split")
-            .default_width((available * 0.34).clamp(280., 420.))
-            .width_range(260. ..=max_width)
-            .resizable(true)
-            .show_separator_line(false)
-            .frame(egui::Frame::new().fill(palette.paper))
-            .show(ctx, |ui| {
+        show_side_panel(
+            ctx,
+            egui::SidePanel::right("file tree split")
+                .default_width((available * 0.34).clamp(280., 420.))
+                .width_range(260. ..=max_width)
+                .resizable(true)
+                .show_separator_line(false)
+                .frame(egui::Frame::new().fill(palette.paper)),
+            |ui| {
                 // Keep overflowing content from changing the persisted panel width.
                 ui.take_available_width();
                 let ui = &mut ui.new_child(egui::UiBuilder::new());
@@ -381,7 +383,8 @@ impl FileTree {
                             }
                         }
                     });
-            });
+            },
+        );
 
         if let Some(path) = select {
             self.selected = Some(path);

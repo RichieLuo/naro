@@ -9,8 +9,9 @@ use crate::engine::attachments::{self, ImageAttachment};
 use crate::engine::usage::{UsageCache, UsageReport};
 use crate::engine::work::{StepKind, StepStatus, Work};
 use crate::engine::{
-    self, Event, FollowUpInput, Inventory, ModelCatalog, ModelOptions, PermissionChoice, Provider,
-    Question, QuestionAnswers, QuestionReply, Role, Session, Transcript, Turn, TurnRequest,
+    self, ApprovalOption, ApprovalReply, Event, FollowUpInput, Inventory, ModelCatalog,
+    ModelOptions, PermissionChoice, Provider, Question, QuestionAnswers, QuestionReply, Role,
+    Session, Transcript, Turn, TurnRequest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -20,7 +21,7 @@ use std::{
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::SyncSender,
     },
@@ -47,6 +48,112 @@ impl<T> Catalog<T> {
     }
 }
 
+const MODEL_ERROR_RETRY: Duration = Duration::from_secs(3);
+
+#[derive(Default)]
+struct ModelCatalogCache {
+    state: Mutex<ModelCatalogState>,
+}
+
+#[derive(Default)]
+struct ModelCatalogState {
+    generation: u64,
+    entries: HashMap<Provider, ModelCatalogEntry>,
+}
+
+#[derive(Default)]
+struct ModelCatalogEntry {
+    // Successful catalogs live until explicit refresh or CLI settings invalidation.
+    value: Option<ModelCatalog>,
+    error: Option<Timed<String>>,
+    loading: Option<Arc<ModelCatalogLoad>>,
+}
+
+#[derive(Default)]
+struct ModelCatalogLoad {
+    result: Mutex<Option<Result<ModelCatalog, String>>>,
+    ready: Condvar,
+}
+
+impl ModelCatalogLoad {
+    fn wait(&self) -> Result<ModelCatalog, String> {
+        let result = self.result.lock().unwrap();
+        self.ready
+            .wait_while(result, |result| result.is_none())
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .clone()
+    }
+}
+
+impl ModelCatalogCache {
+    fn invalidate(&self) {
+        let mut cache = self.state.lock().unwrap();
+        cache.generation += 1;
+        cache.entries.clear();
+        // Old callers still receive their own load's result, but new callers cannot
+        // join it and its completion cannot overwrite the new settings' catalog.
+    }
+
+    fn get(
+        &self,
+        provider: Provider,
+        refresh: bool,
+        read: impl FnOnce(Provider) -> Result<ModelCatalog, String>,
+    ) -> Result<ModelCatalog, String> {
+        let (generation, loading, previous) = {
+            let mut cache = self.state.lock().unwrap();
+            let generation = cache.generation;
+            let entry = cache.entries.entry(provider).or_default();
+            if let Some(loading) = &entry.loading {
+                let loading = loading.clone();
+                drop(cache);
+                // Even refresh=true joins an existing load and waits for its fresh
+                // outcome, never returning the pre-refresh catalog early.
+                return loading.wait();
+            }
+            if let Some((at, error)) = &entry.error
+                && at.elapsed() < MODEL_ERROR_RETRY
+            {
+                // Force bypasses successful cache hits, not the error backoff.
+                return entry.value.clone().ok_or_else(|| error.clone());
+            }
+            if !refresh && let Some(value) = &entry.value {
+                return Ok(value.clone());
+            }
+            let loading = Arc::new(ModelCatalogLoad::default());
+            entry.loading = Some(loading.clone());
+            (generation, loading, entry.value.clone())
+        };
+
+        // Never hold the cache lock while invoking a CLI or waiting for another
+        // provider. A failed refresh keeps the last successful catalog intact.
+        let outcome = read(provider);
+        let result = match &outcome {
+            Ok(value) => Ok(value.clone()),
+            Err(error) => previous.ok_or_else(|| error.clone()),
+        };
+        let mut cache = self.state.lock().unwrap();
+        if cache.generation == generation {
+            let entry = cache.entries.get_mut(&provider).unwrap();
+            match outcome {
+                Ok(value) => {
+                    entry.value = Some(value);
+                    entry.error = None;
+                }
+                Err(error) => entry.error = Some((Instant::now(), error)),
+            }
+            entry.loading = None;
+        }
+        // Publish before another refresh can start. Each waiter owns this load,
+        // so a subsequent refresh cannot make it wait for a different outcome.
+        *loading.result.lock().unwrap() = Some(result.clone());
+        loading.ready.notify_all();
+        result
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Service(Arc<Shared>);
 
@@ -54,7 +161,7 @@ pub struct Service(Arc<Shared>);
 struct Shared {
     permissions: Mutex<Option<rusqlite::Connection>>,
     inventory: Mutex<Catalog<Inventory>>,
-    models: Mutex<Catalog<ModelCatalog>>,
+    models: ModelCatalogCache,
     recent_sessions: Mutex<HashMap<SessionKey, Session>>,
     transcripts: Mutex<HashMap<SessionKey, Timed<Transcript>>>,
     runs: Mutex<HashMap<String, Arc<Run>>>,
@@ -116,7 +223,7 @@ struct State {
     next_image_index: usize,
     sent: usize, // Delivered entries form a prefix in conversation order.
     output_bytes: usize,
-    approval: Option<SyncSender<bool>>,
+    approvals: VecDeque<PendingApproval>,
     questions: VecDeque<PendingQuestion>,
     finished: Option<Instant>,
 }
@@ -150,6 +257,8 @@ impl SendMode {
 #[derive(Deserialize, Serialize)]
 pub struct FollowUpRequest {
     pub mode: SendMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_message_id: Option<uuid::Uuid>,
     pub prompt: String,
     pub options: Option<ModelOptions>,
     #[serde(default)]
@@ -167,6 +276,8 @@ pub enum Delivery {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct FollowUp {
     pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_message_id: Option<uuid::Uuid>,
     pub mode: SendMode,
     pub delivery: Delivery,
     pub prompt: String,
@@ -333,6 +444,8 @@ impl Snapshot {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RunSummary {
     pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_message_id: Option<uuid::Uuid>,
     pub provider: Provider,
     pub session_id: Option<String>,
     pub title: String,
@@ -351,6 +464,21 @@ pub struct Approval {
     pub id: String,
     pub title: String,
     pub details: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<ApprovalOption>,
+}
+
+struct PendingApproval {
+    display: Approval,
+    reply: PendingApprovalReply,
+}
+
+enum PendingApprovalReply {
+    Binary(SyncSender<bool>),
+    Options {
+        request_id: Value,
+        reply: ApprovalReply,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -372,7 +500,7 @@ impl Service {
 
     pub fn invalidate_cli_catalogs(&self) {
         self.0.inventory.lock().unwrap().invalidate();
-        self.0.models.lock().unwrap().invalidate();
+        self.0.models.invalidate();
     }
 
     pub fn inventory(&self, provider: Provider, refresh: bool) -> Result<Inventory, String> {
@@ -415,13 +543,7 @@ impl Service {
     }
 
     pub fn models(&self, provider: Provider, refresh: bool) -> Result<ModelCatalog, String> {
-        cached(
-            &self.0.models,
-            provider,
-            refresh,
-            Duration::from_secs(90),
-            engine::models,
-        )
+        self.0.models.get(provider, refresh, engine::models)
     }
 
     pub fn session(&self, provider: Provider, id: &str) -> Result<Session, String> {
@@ -658,6 +780,7 @@ impl Service {
         }
         let summary = RunSummary {
             id: uuid::Uuid::new_v4().to_string(),
+            client_message_id: request.client_message_id,
             provider: request.provider,
             session_id: request.session_id.clone(),
             model: request
@@ -694,7 +817,7 @@ impl Service {
                 next_image_index: images.len(),
                 sent: 0,
                 output_bytes: 0,
-                approval: None,
+                approvals: VecDeque::new(),
                 questions: VecDeque::new(),
                 finished: None,
             }),
@@ -920,12 +1043,37 @@ impl Service {
                     answer,
                 } => {
                     let mut state = run.edit(false);
-                    state.info.approval = Some(Approval {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        title,
-                        details,
+                    state.approvals.push_back(PendingApproval {
+                        display: Approval {
+                            id: uuid::Uuid::new_v4().to_string(),
+                            title,
+                            details,
+                            options: Vec::new(),
+                        },
+                        reply: PendingApprovalReply::Binary(answer),
                     });
-                    state.approval = Some(answer);
+                }
+                Event::ApproveOptions {
+                    request_id,
+                    title,
+                    details,
+                    options,
+                    reply,
+                } => {
+                    let mut state = run.edit(false);
+                    if !state.approvals.iter().any(|item| {
+                        matches!(&item.reply, PendingApprovalReply::Options { request_id: id, .. } if *id == request_id)
+                    }) {
+                        state.approvals.push_back(PendingApproval {
+                            display: Approval {
+                                id: uuid::Uuid::new_v4().to_string(),
+                                title,
+                                details,
+                                options,
+                            },
+                            reply: PendingApprovalReply::Options { request_id, reply },
+                        });
+                    }
                 }
                 Event::Ask {
                     request_id,
@@ -948,10 +1096,12 @@ impl Service {
                         });
                     }
                 }
-                Event::ResolveQuestion(request_id) => {
-                    run.edit(false)
-                        .questions
-                        .retain(|item| item.request_id != request_id);
+                Event::ResolveRequest(request_id) => {
+                    let mut state = run.edit(false);
+                    state.questions.retain(|item| item.request_id != request_id);
+                    state.approvals.retain(|item| {
+                        !matches!(&item.reply, PendingApprovalReply::Options { request_id: id, .. } if *id == request_id)
+                    });
                 }
             };
             let next_steering = || {
@@ -974,7 +1124,7 @@ impl Service {
             for entry in &mut state.info.follow_ups {
                 entry.work.finish(cancelled);
             }
-            state.clear_approval();
+            state.approvals.clear();
             state.questions.clear();
             state.close_steering();
             if result.is_ok()
@@ -1203,6 +1353,7 @@ impl Run {
     fn snapshot_from(&self, state: &State) -> Snapshot {
         let mut snapshot = state.info.clone();
         if !self.cancel.load(Ordering::Acquire) {
+            snapshot.approval = state.approvals.front().map(|item| item.display.clone());
             snapshot.question = state.questions.front().map(|item| item.display.clone());
         }
         snapshot
@@ -1217,6 +1368,7 @@ impl Run {
             images,
             Vec::new(),
             request.options,
+            request.client_message_id,
         )
     }
 
@@ -1227,6 +1379,7 @@ impl Run {
         images: Vec<ImageAttachment>,
         local_files: Vec<attachments::LocalAttachment>,
         options: Option<ModelOptions>,
+        client_message_id: Option<uuid::Uuid>,
     ) -> Result<(), String> {
         validate_message(&mut prompt, &images, &local_files)?;
         let options = options.filter(|_| mode == SendMode::Queue);
@@ -1262,6 +1415,7 @@ impl Run {
         let image_start = state.next_image_index;
         state.info.follow_ups.push(FollowUp {
             id: uuid::Uuid::new_v4().to_string(),
+            client_message_id,
             mode,
             delivery: Delivery::Pending,
             prompt: prompt.to_owned(),
@@ -1338,20 +1492,56 @@ impl Run {
     }
 
     pub fn approve(&self, approval: &str, allow: bool) -> Result<(), String> {
+        self.respond_to_approval(approval, |pending| match &pending.reply {
+            PendingApprovalReply::Binary(send) => send
+                .try_send(allow)
+                .map_err(|_| "CLI 已结束这次请求".into()),
+            PendingApprovalReply::Options { reply, .. } => {
+                // Older clients only expose Allow and Decline. Never expand the scope.
+                let kind = if allow { "allow_once" } else { "reject_once" };
+                let mut matching = pending
+                    .display
+                    .options
+                    .iter()
+                    .filter(|option| option.kind == kind);
+                let option = matching
+                    .next()
+                    .filter(|_| matching.next().is_none())
+                    .ok_or("请在新版 Naro 中选择具体的审批选项。")?;
+                reply(&option.id)
+            }
+        })
+    }
+
+    pub fn approve_option(&self, approval: &str, option_id: &str) -> Result<(), String> {
+        self.respond_to_approval(approval, |pending| {
+            if let PendingApprovalReply::Options { reply, .. } = &pending.reply
+                && pending
+                    .display
+                    .options
+                    .iter()
+                    .any(|option| option.id == option_id)
+            {
+                return reply(option_id);
+            }
+            Err("请选择有效的审批选项。".into())
+        })
+    }
+
+    fn respond_to_approval(
+        &self,
+        approval: &str,
+        respond: impl FnOnce(&PendingApproval) -> Result<(), String>,
+    ) -> Result<(), String> {
         let mut state = self.edit(false);
-        if state
-            .info
-            .approval
-            .as_ref()
-            .is_none_or(|item| item.id != approval)
-            || self.cancel.load(Ordering::Acquire)
-        {
-            return Err("这个操作已经处理".into());
-        }
-        let send = state.approval.take().ok_or("这个操作已经处理")?;
-        state.info.approval = None;
-        send.try_send(allow)
-            .map_err(|_| "CLI 已结束这次请求".into())
+        let pending = state
+            .approvals
+            .front()
+            .filter(|item| item.display.id == approval && !self.cancel.load(Ordering::Acquire))
+            .ok_or("这个操作已经处理")?;
+        respond(pending)?;
+        state.approvals.pop_front();
+        Ok(())
     }
 
     pub fn answer(&self, question_id: &str, answers: QuestionAnswers) -> Result<(), String> {
@@ -1455,11 +1645,6 @@ impl State {
         self.output_bytes += text.len();
         self.output().push_str(text);
         self.info.activity = "正在回复".into();
-    }
-
-    fn clear_approval(&mut self) {
-        self.info.approval = None;
-        self.approval = None;
     }
 
     fn close_steering(&mut self) {

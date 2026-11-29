@@ -2,7 +2,7 @@
 use super::{
     Language,
     git_diff::{DiffModalContext, DiffModalOutcome, DiffModalState, show_diff_modal},
-    style::{Icon, Palette, solid, surface},
+    style::{Icon, Palette, show_side_panel, solid, surface},
 };
 use crate::git::{
     GitAction, GitActionResult, GitDiff, GitDiffRequest, GitDiffScope, GitFileChange, GitStatus,
@@ -317,13 +317,15 @@ impl GitPanel {
         let max_width = (available - chat_width).max(320.);
         let mut command = None;
 
-        egui::SidePanel::right("git panel split")
-            .default_width((available * 0.44).clamp(340., 540.))
-            .width_range(320. ..=max_width)
-            .resizable(true)
-            .show_separator_line(false)
-            .frame(egui::Frame::new().fill(palette.paper))
-            .show(ctx, |ui| {
+        show_side_panel(
+            ctx,
+            egui::SidePanel::right("git panel split")
+                .default_width((available * 0.44).clamp(340., 540.))
+                .width_range(320. ..=max_width)
+                .resizable(true)
+                .show_separator_line(false)
+                .frame(egui::Frame::new().fill(palette.paper)),
+            |ui| {
                 // SidePanel persists its measured width. Keep overflowing content
                 // from changing the width set by the resize handle.
                 ui.take_available_width();
@@ -531,7 +533,7 @@ impl GitPanel {
                                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                         ui.add(
                                             Label::new(
-                                                RichText::new(error)
+                                                RichText::new(language.text(&error))
                                                     .size(12.)
                                                     .color(palette.danger),
                                             )
@@ -658,7 +660,8 @@ impl GitPanel {
                                 }
                             });
                     });
-            });
+            },
+        );
 
         // Cmd/Ctrl+D opens the Rider-style diff comparison modal for the selected item.
         if command.is_none()
@@ -1505,7 +1508,11 @@ impl GitPanel {
                 return;
             }
             if let Some(error) = &self.diff_error {
-                ui.label(RichText::new(error).size(12.).color(palette.danger));
+                ui.label(
+                    RichText::new(language.text(error))
+                        .size(12.)
+                        .color(palette.danger),
+                );
                 return;
             }
             let Some(diff) = &self.diff else {

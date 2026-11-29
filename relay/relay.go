@@ -82,6 +82,8 @@ type relay struct {
 	streams chan struct{}
 	uploads chan struct{}
 
+	wsReadTimeout time.Duration
+
 	mu      sync.Mutex
 	devices map[string]*desktop
 }
@@ -176,6 +178,8 @@ func newRelay(publicURL, token string) (*relay, error) {
 		streams: make(chan struct{}, globalStreamsLimit),
 		uploads: make(chan struct{}, globalUploadsLimit),
 		devices: make(map[string]*desktop),
+
+		wsReadTimeout: wsReadTimeout,
 	}, nil
 }
 

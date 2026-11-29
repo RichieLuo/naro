@@ -362,7 +362,7 @@ func (r *relay) desktopWS(w http.ResponseWriter, req *http.Request, id string, d
 	}
 
 	go session.writeLoop()
-	session.readLoop()
+	session.readLoop(r.wsReadTimeout)
 	target.detachWS(session)
 	session.close()
 }
@@ -397,12 +397,15 @@ func (d *desktop) detachWS(session *wsSession) {
 	}
 }
 
-func (s *wsSession) readLoop() {
+func (s *wsSession) readLoop(readTimeout time.Duration) {
 	for {
-		if err := s.conn.SetReadDeadline(time.Now().Add(wsReadTimeout)); err != nil {
+		if err := s.conn.SetReadDeadline(time.Now().Add(readTimeout)); err != nil {
 			return
 		}
 		op, payload, err := readWSMessage(s.brw.Reader, wsMaxBinaryBytes, func(ping []byte) error {
+			if err := s.conn.SetReadDeadline(time.Now().Add(readTimeout)); err != nil {
+				return err
+			}
 			s.trySendHigh(wsFrame{opcode: wsOpPong, payload: ping})
 			return nil
 		})

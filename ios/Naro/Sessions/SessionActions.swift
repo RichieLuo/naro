@@ -48,53 +48,63 @@ struct SessionActionsMenu: View {
 
     private var menuHeight: CGFloat {
         let rows = actions.count + 1 + advancedCount
-        return 54 + CGFloat(rows) * 50 + (advancedCount == 0 ? 0 : 31) + (unavailable ? 30 : 0)
+        return 68 + CGFloat(rows) * 50 + (advancedCount == 0 ? 0 : 31) + (unavailable ? 30 : 0)
     }
 
     var body: some View {
         if target.sessionID != nil {
-            Button {
-                menuPresented = true
-            } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 19, weight: .medium))
-                    .foregroundStyle(palette.muted)
-                    .frame(width: 44, height: 44)
-                    .background(menuPresented ? palette.soft : .clear, in: .rect(cornerRadius: 9))
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(language("更多会话操作"))
-            .accessibilityIdentifier("home.sessionActions")
-            .sheet(isPresented: $menuPresented, onDismiss: presentDestination) {
-                menu
-                    .presentationDetents([.height(menuHeight)])
-                    .presentationBackground(palette.paper)
-                    .presentationCornerRadius(20)
-                    .presentationDragIndicator(.hidden)
-            }
-            .sheet(item: $action) { kind in
-                SessionActionSheet(
-                    kind: kind, client: client, target: target, busy: unavailable, context: loadedContext ?? context,
-                    onContext: { loadedContext = $0 }, onAction: finish, onCommand: onCommand
-                )
-            }
-            .onChange(of: target.id) { _, _ in
-                menuPresented = false
-                pendingDestination = nil
-                action = nil
-                loadedContext = nil
-            }
+            menuButton
+                .sheet(isPresented: $menuPresented, onDismiss: presentDestination) {
+                    menu
+                        .presentationDetents([.height(menuHeight)])
+                        .naroGlassSheetBackground(fallback: palette.paper)
+                        .presentationCornerRadius(28)
+                        .presentationDragIndicator(.visible)
+                }
+                .sheet(item: $action) { kind in
+                    SessionActionSheet(
+                        kind: kind, client: client, target: target, busy: unavailable, context: loadedContext ?? context,
+                        onContext: { loadedContext = $0 }, onAction: finish, onCommand: onCommand
+                    )
+                }
+                .onChange(of: target.id) { _, _ in
+                    menuPresented = false
+                    pendingDestination = nil
+                    action = nil
+                    loadedContext = nil
+                }
         }
+    }
+
+    private var menuButton: some View {
+        Button {
+            menuPresented = true
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(menuPresented ? palette.accent : palette.ink)
+                .frame(width: 44, height: 44)
+                .naroGlass(
+                    in: Circle(),
+                    interactive: true,
+                    tint: menuPresented ? palette.accent.opacity(0.22) : nil,
+                    fallbackFill: menuPresented ? palette.soft : palette.paper,
+                    fallbackStroke: palette.line
+                )
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(language("更多会话操作"))
+        .accessibilityIdentifier("home.sessionActions")
     }
 
     private var menu: some View {
         VStack(spacing: 0) {
             HStack {
                 Text(language("会话"))
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(palette.muted)
-                    .padding(.leading, 10)
+                    .padding(.leading, 12)
                     .accessibilityAddTraits(.isHeader)
                     .accessibilityIdentifier("session.menu.title")
                 Spacer()
@@ -102,62 +112,77 @@ struct SessionActionsMenu: View {
                     Image(systemName: "xmark")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(palette.ink)
+                        .frame(width: 34, height: 34)
+                        .naroGlass(
+                            in: Circle(),
+                            interactive: true,
+                            fallbackFill: palette.soft,
+                            fallbackStroke: palette.line
+                        )
                         .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(language("关闭"))
             }
+            .padding(.top, 6)
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(actions) { kind in
-                        choice(kind.rawValue, destination: .action(kind), disabled: unavailable && kind != .context)
+                        choice(kind.rawValue, icon: kind.icon, destination: .action(kind), disabled: unavailable && kind != .context)
                     }
-                    choice("本轮设置", destination: .setup, disabled: unavailable)
+                    choice("本轮设置", icon: "slider.horizontal.3", destination: .setup, disabled: unavailable)
                     if advancedCount > 0 {
                         VStack(alignment: .leading, spacing: 8) {
-                            Rectangle().fill(palette.line).frame(height: 1)
+                            Rectangle().fill(palette.line.opacity(0.6)).frame(height: 1)
                             Text(language("高级操作"))
-                                .font(.system(size: 12))
+                                .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(palette.muted)
                                 .accessibilityAddTraits(.isHeader)
                         }
-                        .padding(.horizontal, 10)
+                        .padding(.horizontal, 12)
                         .frame(height: 29, alignment: .bottomLeading)
                         if target.provider != "antigravity" {
-                            choice(SessionActionKind.extensions.rawValue, destination: .action(.extensions), disabled: unavailable)
+                            choice(SessionActionKind.extensions.rawValue, icon: SessionActionKind.extensions.icon, destination: .action(.extensions), disabled: unavailable)
                         }
                         if onWorkspace != nil {
-                            choice("工作目录", destination: .workspace)
+                            choice("工作目录", icon: "folder", destination: .workspace)
                         }
                     }
                     if unavailable {
                         Text(language("运行结束后可用"))
                             .font(.system(size: 13))
                             .foregroundStyle(palette.muted)
-                            .padding(.horizontal, 10)
+                            .padding(.horizontal, 12)
                             .frame(minHeight: 28, alignment: .leading)
                     }
                 }
             }
             .scrollBounceBehavior(.basedOnSize)
         }
-        .padding(.horizontal, 11)
+        .padding(.horizontal, 12)
         .padding(.vertical, 6)
         .accessibilityAction(.escape) { menuPresented = false }
     }
 
-    private func choice(_ source: String, destination: MenuDestination, disabled: Bool = false) -> some View {
+    private func choice(_ source: String, icon: String, destination: MenuDestination, disabled: Bool = false) -> some View {
         Button {
             pendingDestination = destination
             menuPresented = false
         } label: {
-            Text(language(source))
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(disabled ? palette.muted : palette.ink)
-                .padding(.horizontal, 10)
-                .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
-                .contentShape(Rectangle())
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(disabled ? palette.muted : palette.accent)
+                    .frame(width: 22)
+                Text(language(source))
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(disabled ? palette.muted : palette.ink)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12)
+            .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .buttonStyle(.plain)
         .disabled(disabled)
@@ -231,6 +256,20 @@ private enum SessionActionKind: String, Identifiable {
     case extensions = "MCP 与扩展"
 
     var id: String { rawValue }
+
+    var icon: String {
+        switch self {
+        case .context: "gauge.with.dots.needle.33percent"
+        case .rename: "pencil"
+        case .fork: "arrow.triangle.branch"
+        case .goal: "target"
+        case .review: "doc.text.magnifyingglass"
+        case .archive: "archivebox"
+        case .unarchive: "tray.and.arrow.up"
+        case .rewind: "clock.arrow.circlepath"
+        case .extensions: "puzzlepiece.extension"
+        }
+    }
 }
 
 private struct SessionActionError: LocalizedError {

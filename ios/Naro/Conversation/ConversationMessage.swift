@@ -6,7 +6,14 @@ struct ConversationImageReference: Identifiable {
     let name: String
     var path: String? = nil
     var data: Data? = nil
-    var id: String { path ?? name }
+    var localID: UUID? = nil
+    var id: String { path ?? localID?.uuidString ?? name }
+}
+
+struct ConversationDeliveryNotice {
+    let label: String
+    var error: String? = nil
+    var sending = false
 }
 
 struct ConversationMessage: View {
@@ -19,6 +26,9 @@ struct ConversationMessage: View {
     let entry: JSON
     var searchTerm: String?
     var isRunning = false
+    var localImages: [ConversationImageReference] = []
+    var delivery: ConversationDeliveryNotice? = nil
+    var onEdit: (() -> Void)? = nil
     var onImage: (ConversationImageReference) -> Void
     var onFile: (String) -> Void
 
@@ -38,7 +48,7 @@ struct ConversationMessage: View {
 
     private var userMessage: some View {
         VStack(alignment: .trailing, spacing: 6) {
-            let images = entry["attachments"].array.map {
+            let images = localImages + entry["attachments"].array.map {
                 ConversationImageReference(name: $0["name"].string, path: $0["url"].optionalString)
             }
             if !images.isEmpty {
@@ -53,25 +63,53 @@ struct ConversationMessage: View {
                     .background(.quaternary, in: Capsule())
                     .textSelection(.enabled)
             }
-            if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                Text(userText)
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 15)
-                    .padding(.vertical, 11)
-                    .background(
-                        palette.soft,
-                        in: UnevenRoundedRectangle(
-                            topLeadingRadius: 17, bottomLeadingRadius: 17,
-                            bottomTrailingRadius: 5, topTrailingRadius: 17
-                        )
+            let hasText = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if hasText || delivery != nil {
+                VStack(alignment: .trailing, spacing: 6) {
+                    if hasText { Text(userText).textSelection(.enabled) }
+                    if let delivery { deliveryStatus(delivery) }
+                }
+                .padding(.horizontal, 15)
+                .padding(.vertical, 11)
+                .background(
+                    palette.soft,
+                    in: UnevenRoundedRectangle(
+                        topLeadingRadius: 17, bottomLeadingRadius: 17,
+                        bottomTrailingRadius: 5, topTrailingRadius: 17
                     )
-                ConversationCopy(text: text)
+                )
             }
+            if hasText { ConversationCopy(text: text) }
         }
         .frame(maxWidth: .infinity, alignment: .trailing)
         .padding(.leading, 26)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(language("你的消息", "Your message", "あなたのメッセージ"))
+    }
+
+    private func deliveryStatus(_ notice: ConversationDeliveryNotice) -> some View {
+        VStack(alignment: .trailing, spacing: 4) {
+            HStack(spacing: 6) {
+                if notice.sending { ProgressView().controlSize(.mini) }
+                Text(language(notice.label))
+                    .accessibilityIdentifier("conversation.sendStatus")
+            }
+            .foregroundStyle(notice.sending ? palette.muted : palette.danger)
+            if let error = notice.error, !error.isEmpty {
+                Text(language(error))
+                    .foregroundStyle(palette.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+            if let onEdit {
+                Button(language("编辑消息"), action: onEdit)
+                    .buttonStyle(.plain)
+                    .foregroundStyle(palette.accent)
+                    .padding(.vertical, 5)
+            }
+        }
+        .font(.footnote)
+        .multilineTextAlignment(.trailing)
     }
 
     private var userText: AttributedString {

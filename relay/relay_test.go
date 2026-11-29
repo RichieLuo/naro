@@ -179,7 +179,7 @@ func (c *testWSClient) readFrame() (byte, []byte, error) {
 	return op, payload, nil
 }
 
-func liveRelayForTest(t *testing.T) (*relay, *httptest.Server, string) {
+func liveRelayForTest(t *testing.T, readTimeout ...time.Duration) (*relay, *httptest.Server, string) {
 	t.Helper()
 	token := strings.Repeat("x", 64)
 	var r *relay
@@ -191,6 +191,9 @@ func liveRelayForTest(t *testing.T) (*relay, *httptest.Server, string) {
 	if err != nil {
 		srv.Close()
 		t.Fatal(err)
+	}
+	if len(readTimeout) > 0 {
+		r.wsReadTimeout = readTimeout[0]
 	}
 	t.Cleanup(srv.Close)
 	return r, srv, token
@@ -741,4 +744,26 @@ func TestWSMultiDeviceCookieIsolation(t *testing.T) {
 		t.Fatalf("expected 401 for cross-device cookie, got err=%v resp=%v", err, crossResp)
 	}
 	crossResp.Body.Close()
+}
+
+func TestWSIdlePingRefreshesReadDeadline(t *testing.T) {
+	r, srv, token := liveRelayForTest(t, 180*time.Millisecond)
+	id, key := testDeviceIdentity("idle-ping-deadline")
+	ws, _ := dialTestWS(t, srv.URL, token, id, key, "Idle Host")
+	defer ws.close()
+
+	for i := range 5 {
+		time.Sleep(70 * time.Millisecond)
+		ping := []byte(fmt.Sprintf("beat-%d", i))
+		if err := ws.writeMasked(wsOpPing, ping); err != nil {
+			t.Fatalf("ping %d write failed: %v", i, err)
+		}
+		op, payload, err := ws.readFrame()
+		if err != nil || op != wsOpPong || string(payload) != string(ping) {
+			t.Fatalf("ping %d pong mismatch: op=%d payload=%q err=%v", i, op, string(payload), err)
+		}
+	}
+	if got := r.activeWSCount(); got != 1 {
+		t.Fatalf("expected idle connection to stay alive across read timeout via pings, active=%d", got)
+	}
 }

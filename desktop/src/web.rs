@@ -12,7 +12,7 @@ use crate::{
 };
 use auth::Auth;
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::{HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
@@ -27,6 +27,13 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+
+pub(crate) const REMOTE_FILE_ACCESS_DISABLED_CODE: &str = "remote_file_access_disabled";
+pub(crate) const REMOTE_FILE_ACCESS_DENIED: &str =
+    "远程文件访问已关闭。请在被连接的电脑上打开 Naro，前往「设置 → 隐私 → 允许远程访问文件」。";
+pub(crate) const REMOTE_GIT_ACCESS_DISABLED_CODE: &str = "remote_git_access_disabled";
+pub(crate) const REMOTE_GIT_ACCESS_DENIED: &str =
+    "远程 Git 访问已关闭。请在被连接的电脑上打开 Naro，前往「设置 → 隐私 → 允许远程访问 Git」。";
 
 pub struct Options {
     port: u16,
@@ -281,7 +288,6 @@ fn routes(web: Web) -> Router {
         )
         .route("/api/sessions/{provider}/{id}", get(transcript))
         .route("/api/previews/{key}", get(preview))
-        .route("/api/file-previews/{key}", get(file_preview))
         .route("/api/models/{provider}", get(models))
         .route(
             "/api/permissions/{provider}",
@@ -290,10 +296,22 @@ fn routes(web: Web) -> Router {
         .route("/api/quotas/{provider}", get(quota))
         .route("/api/quotas/codex/reset", post(reset_codex_quota))
         .route("/api/usage", get(token_usage))
-        .route("/api/git/status", get(git_status))
-        .route("/api/git/diff", get(git_diff))
-        .route("/api/git/action", post(git_action))
-        .route("/api/git/commit-message", post(git_commit_message))
+        .route("/api/agents/{provider}", get(agents))
+        .merge(
+            Router::new()
+                .route("/api/file-previews/{key}", get(file_preview))
+                .route("/api/fs/list", get(fs_list))
+                .route("/api/fs/search", get(fs_search))
+                .route_layer(middleware::from_fn(require_file_access)),
+        )
+        .merge(
+            Router::new()
+                .route("/api/git/status", get(git_status))
+                .route("/api/git/diff", get(git_diff))
+                .route("/api/git/action", post(git_action))
+                .route("/api/git/commit-message", post(git_commit_message))
+                .route_layer(middleware::from_fn(require_git_access)),
+        )
         .route("/api/runs", get(running).post(start_turn))
         .route("/api/runs/{id}", get(turn))
         .route("/api/runs/{id}/events", get(stream::events))
@@ -329,7 +347,41 @@ fn asset(content_type: &'static str, bytes: &'static [u8]) -> Response {
         .into_response()
 }
 
-async fn guard(State(web): State<Web>, request: Request, next: Next) -> Response {
+#[derive(Clone, Copy)]
+enum RequestSource {
+    Local,
+    Remote,
+}
+
+impl RequestSource {
+    fn allows_file_access(self) -> bool {
+        matches!(self, Self::Local) || crate::settings::remote_file_access()
+    }
+}
+
+async fn require_file_access(
+    Extension(source): Extension<RequestSource>,
+    request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    if !source.allows_file_access() {
+        return Err(ApiError::RemoteFileAccessDisabled);
+    }
+    Ok(next.run(request).await)
+}
+
+async fn require_git_access(
+    Extension(source): Extension<RequestSource>,
+    request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    if matches!(source, RequestSource::Remote) && !crate::settings::remote_git_access() {
+        return Err(ApiError::RemoteGitAccessDisabled);
+    }
+    Ok(next.run(request).await)
+}
+
+async fn guard(State(web): State<Web>, mut request: Request, next: Next) -> Response {
     let host = request
         .headers()
         .get(header::HOST)
@@ -347,7 +399,8 @@ async fn guard(State(web): State<Web>, request: Request, next: Next) -> Response
         })
     };
     let Some(origin) = expected else {
-        return ApiError(StatusCode::MISDIRECTED_REQUEST, "此地址未配置".into()).into_response();
+        return ApiError::Message(StatusCode::MISDIRECTED_REQUEST, "此地址未配置".into())
+            .into_response();
     };
     let method = request.method();
     if method != Method::GET
@@ -358,7 +411,7 @@ async fn guard(State(web): State<Web>, request: Request, next: Next) -> Response
             .and_then(|value| value.to_str().ok())
             != Some(origin)
     {
-        return ApiError(StatusCode::FORBIDDEN, "请求来源不匹配".into()).into_response();
+        return ApiError::Message(StatusCode::FORBIDDEN, "请求来源不匹配".into()).into_response();
     }
     let path = request.uri().path();
     let is_api = path.starts_with("/api/");
@@ -366,9 +419,15 @@ async fn guard(State(web): State<Web>, request: Request, next: Next) -> Response
         && !matches!(path, "/api/access" | "/api/pair")
         && !web.auth.authorized(request.headers())
     {
-        return ApiError(StatusCode::UNAUTHORIZED, "先和电脑配对".into()).into_response();
+        return ApiError::Message(StatusCode::UNAUTHORIZED, "先和电脑配对".into()).into_response();
     }
     let secure = origin.starts_with("https:");
+    let source = if host == local {
+        RequestSource::Local
+    } else {
+        RequestSource::Remote
+    };
+    request.extensions_mut().insert(source);
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
     if is_api {
@@ -415,7 +474,7 @@ async fn pair(
 ) -> Result<Response, ApiError> {
     web.auth
         .pair(&pair.code)
-        .map_err(|(status, error)| ApiError(status, error.into()))?;
+        .map_err(|(status, error)| ApiError::Message(status, error.into()))?;
     Ok((
         [(header::SET_COOKIE, web.auth.cookie(is_https(&headers)))],
         Json(json!({"paired":true})),
@@ -498,6 +557,71 @@ async fn quota(Path(provider): Path<Provider>) -> Result<Json<Quota>, ApiError> 
 
 async fn token_usage(State(web): State<Web>) -> Result<Json<UsageReport>, ApiError> {
     blocking(move || Ok(web.service.token_usage())).await
+}
+
+#[derive(Deserialize)]
+struct FsListQuery {
+    path: Option<String>,
+    #[serde(default)]
+    only_dirs: bool,
+    #[serde(default)]
+    include_hidden: bool,
+}
+
+async fn fs_list(
+    Query(query): Query<FsListQuery>,
+) -> Result<Json<crate::fs_browse::BrowseResponse>, ApiError> {
+    blocking(move || {
+        crate::fs_browse::list_directory(
+            query.path.as_deref(),
+            query.only_dirs,
+            query.include_hidden,
+        )
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct FsSearchQuery {
+    #[serde(default)]
+    roots: String,
+    #[serde(default)]
+    q: String,
+    limit: Option<usize>,
+}
+
+async fn fs_search(
+    Query(query): Query<FsSearchQuery>,
+) -> Result<Json<crate::fs_browse::SearchResponse>, ApiError> {
+    let roots: Vec<String> = query
+        .roots
+        .lines()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .collect();
+    blocking(move || crate::fs_browse::search_files(&roots, &query.q, query.limit)).await
+}
+
+#[derive(Deserialize)]
+struct AgentsQuery {
+    cwd: Option<String>,
+}
+
+async fn agents(
+    Path(provider): Path<Provider>,
+    Query(query): Query<AgentsQuery>,
+) -> Result<Json<crate::fs_browse::AgentsResponse>, ApiError> {
+    blocking(move || {
+        let cwd = query
+            .cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(std::path::PathBuf::from);
+        Ok(crate::fs_browse::list_agents(provider, cwd.as_deref()))
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -601,7 +725,7 @@ async fn reset_codex_quota(
     let idempotency_key = uuid::Uuid::parse_str(&request.idempotency_key)
         .ok()
         .filter(|key| !key.is_nil())
-        .ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "无效的重置请求标识。".into()))?;
+        .ok_or_else(|| ApiError::Message(StatusCode::BAD_REQUEST, "无效的重置请求标识。".into()))?;
     blocking(move || {
         let outcome = engine::reset_codex_quota(idempotency_key)?;
         Ok(QuotaResetResponse {
@@ -767,8 +891,12 @@ async fn transcript(
 
 async fn start_turn(
     State(web): State<Web>,
+    Extension(source): Extension<RequestSource>,
     Json(request): Json<TurnRequest>,
 ) -> Result<Json<RunSummary>, ApiError> {
+    if !request.context_files.is_empty() && !source.allows_file_access() {
+        return Err(ApiError::RemoteFileAccessDisabled);
+    }
     blocking(move || web.service.start(request)).await
 }
 
@@ -838,7 +966,7 @@ async fn steer_queued(
 ) -> Result<StatusCode, ApiError> {
     let run = web.service.run(&id).map_err(ApiError::missing)?;
     run.steer_queued(&message_id)
-        .map_err(|error| ApiError(StatusCode::CONFLICT, error))?;
+        .map_err(|error| ApiError::Message(StatusCode::CONFLICT, error))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -861,7 +989,7 @@ async fn withdraw_queued(
     let run = web.service.run(&id).map_err(ApiError::missing)?;
     let draft = run
         .withdraw_queued(&message_id, false)
-        .map_err(|error| ApiError(StatusCode::CONFLICT, error))?;
+        .map_err(|error| ApiError::Message(StatusCode::CONFLICT, error))?;
     Ok(Json(WithdrawnMessage {
         prompt: draft.prompt,
         images: draft
@@ -889,12 +1017,18 @@ async fn image(
     )
         .into_response())
 }
-async fn preview(State(web): State<Web>, Path(key): Path<String>) -> Result<Response, ApiError> {
-    let image = tokio::task::spawn_blocking(move || web.previews.image(&key))
-        .await
-        .ok()
-        .flatten()
-        .ok_or_else(|| ApiError::missing("原图不存在或暂时无法预览".into()))?;
+async fn preview(
+    State(web): State<Web>,
+    Extension(source): Extension<RequestSource>,
+    Path(key): Path<String>,
+) -> Result<Response, ApiError> {
+    let image =
+        tokio::task::spawn_blocking(move || web.previews.image(&key, source.allows_file_access()))
+            .await
+            .map_err(|_| {
+                ApiError::Message(StatusCode::INTERNAL_SERVER_ERROR, "本机任务失败".into())
+            })??
+            .ok_or_else(|| ApiError::missing("原图不存在或暂时无法预览".into()))?;
     Ok((
         [(header::CONTENT_TYPE, image.media_type())],
         image.png_bytes().to_vec(),
@@ -908,10 +1042,10 @@ async fn file_preview(
 ) -> Result<Json<reply::FilePreview>, ApiError> {
     tokio::task::spawn_blocking(move || web.previews.file(&key))
         .await
-        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "本机任务失败".into()))?
+        .map_err(|_| ApiError::Message(StatusCode::INTERNAL_SERVER_ERROR, "本机任务失败".into()))?
         .ok_or_else(|| ApiError::missing("文件预览已失效，请刷新会话。".into()))?
         .map(Json)
-        .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error.into()))
+        .map_err(|error| ApiError::Message(StatusCode::BAD_REQUEST, error.into()))
 }
 
 async fn stop_turn(State(web): State<Web>, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
@@ -922,7 +1056,8 @@ async fn stop_turn(State(web): State<Web>, Path(id): Path<String>) -> Result<Sta
 #[derive(Deserialize)]
 struct Decision {
     approval_id: String,
-    allow: bool,
+    allow: Option<bool>,
+    option_id: Option<String>,
 }
 
 async fn approve(
@@ -931,8 +1066,17 @@ async fn approve(
     Json(decision): Json<Decision>,
 ) -> Result<StatusCode, ApiError> {
     let run = web.service.run(&id).map_err(ApiError::missing)?;
-    run.approve(&decision.approval_id, decision.allow)
-        .map_err(|error| ApiError(StatusCode::CONFLICT, error))?;
+    match (decision.allow, decision.option_id) {
+        (Some(allow), None) => run.approve(&decision.approval_id, allow),
+        (None, Some(option)) => run.approve_option(&decision.approval_id, &option),
+        _ => {
+            return Err(ApiError::Message(
+                StatusCode::BAD_REQUEST,
+                "请选择一个审批决定。".into(),
+            ));
+        }
+    }
+    .map_err(|error| ApiError::Message(StatusCode::CONFLICT, error))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -949,7 +1093,7 @@ async fn answer(
 ) -> Result<StatusCode, ApiError> {
     let run = web.service.run(&id).map_err(ApiError::missing)?;
     run.answer(&request.question_id, request.answers)
-        .map_err(|error| ApiError(StatusCode::CONFLICT, error))?;
+        .map_err(|error| ApiError::Message(StatusCode::CONFLICT, error))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -958,26 +1102,42 @@ async fn blocking<T: Serialize + Send + 'static>(
 ) -> Result<Json<T>, ApiError> {
     tokio::task::spawn_blocking(callback)
         .await
-        .map_err(|_| ApiError(StatusCode::INTERNAL_SERVER_ERROR, "本机任务失败".into()))?
+        .map_err(|_| ApiError::Message(StatusCode::INTERNAL_SERVER_ERROR, "本机任务失败".into()))?
         .map(Json)
-        .map_err(|error| ApiError(StatusCode::BAD_REQUEST, error))
+        .map_err(|error| ApiError::Message(StatusCode::BAD_REQUEST, error))
 }
 
-struct ApiError(StatusCode, String);
+enum ApiError {
+    Message(StatusCode, String),
+    RemoteFileAccessDisabled,
+    RemoteGitAccessDisabled,
+}
 
 impl ApiError {
     fn missing(error: String) -> Self {
-        Self(StatusCode::NOT_FOUND, error)
+        Self::Message(StatusCode::NOT_FOUND, error)
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (
-            self.0,
-            [(header::CACHE_CONTROL, "no-store")],
-            Json(json!({"error":self.1})),
-        )
-            .into_response()
+        let (status, body) = match self {
+            Self::Message(status, error) => (status, json!({"error":error})),
+            Self::RemoteFileAccessDisabled => (
+                StatusCode::FORBIDDEN,
+                json!({
+                    "code": REMOTE_FILE_ACCESS_DISABLED_CODE,
+                    "error": REMOTE_FILE_ACCESS_DENIED,
+                }),
+            ),
+            Self::RemoteGitAccessDisabled => (
+                StatusCode::FORBIDDEN,
+                json!({
+                    "code": REMOTE_GIT_ACCESS_DISABLED_CODE,
+                    "error": REMOTE_GIT_ACCESS_DENIED,
+                }),
+            ),
+        };
+        (status, [(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
     }
 }

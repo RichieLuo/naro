@@ -53,23 +53,47 @@ struct ConversationImage: Identifiable, Equatable {
 }
 
 struct ConversationSetup: Equatable {
+    static let maxPaths = 16
+
     var directories = ""
     var files = ""
     var agent = ""
     var worktree = ""
 
+    var directoryList: [String] {
+        get { Self.parsePaths(directories) }
+        set { directories = Self.normalized(newValue).joined(separator: "\n") }
+    }
+
+    var fileList: [String] {
+        get { Self.parsePaths(files) }
+        set { files = Self.normalized(newValue).joined(separator: "\n") }
+    }
+
     var parameters: [String: JSON] {
         [
-            "additional_directories": .list(paths(directories)),
-            "context_files": .list(paths(files))
+            "additional_directories": .list(directoryList.map(JSON.text)),
+            "context_files": .list(fileList.map(JSON.text))
         ]
     }
 
-    private func paths(_ input: String) -> [JSON] {
-        input.split(whereSeparator: \.isNewline)
-            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .map(JSON.text)
+    static func parsePaths(_ input: String) -> [String] {
+        normalized(
+            input.split(whereSeparator: \.isNewline)
+                .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+        )
+    }
+
+    static func normalized(_ items: [String]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for item in items {
+            let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { continue }
+            result.append(trimmed)
+            if result.count >= maxPaths { break }
+        }
+        return result
     }
 }
 
@@ -89,6 +113,34 @@ struct ConversationDraft: Equatable {
     }
 }
 
+struct ConversationOutgoing: Identifiable, Equatable {
+    enum Delivery: Equatable {
+        case sending
+        case failed(String)
+        case unconfirmed(String)
+    }
+
+    let id = UUID().uuidString.lowercased()
+    let draft: ConversationDraft
+    let followUpRunID: String?
+    var priorFollowUps: Set<String>
+    var delivery = Delivery.sending
+    var acknowledged = false
+    var startedRunID: String?
+}
+
+struct ConversationOutboxKey: Hashable {
+    let provider: String
+    let sessionID: String?
+    let draftID: String?
+}
+
+struct ConversationUnsentFollowUp: Identifiable {
+    let runID: String
+    let entry: JSON
+    var id: String { entry["id"].string }
+}
+
 @MainActor
 @Observable
 final class ConversationModel {
@@ -104,7 +156,7 @@ final class ConversationModel {
     var snapshot: JSON?
     var history: [JSON] = []
     var historyLoading = false
-    var catalog: JSON?
+    var catalog: JSON? { client.modelCatalogs.catalogs[destination.provider] }
     var model: String?
     var effort: String?
     var fast: Bool?
@@ -117,28 +169,37 @@ final class ConversationModel {
     var stopping = false
     var acting: String?
     var notice = ""
-    var historyWarning = ""
+    var historyWarning: String { historyRequestWarning.isEmpty ? transcriptWarning : historyRequestWarning }
     var dismissedApproval: String?
     var submittedQuestion: String?
     var transcriptRevision: String?
     private var historyModel: String?
+    private var transcriptWarning = ""
+    private var historyRequestWarning = ""
+    @ObservationIgnored private var cachedHistoryReport: JSON?
     private var permissionLoaded = false
     private var permissionPersistent = true
     private var lastFinished: String?
     private var locallyStartedRun: String?
     private var localHistoryCount = 0
     private var historyEpoch = 0
+    private var restoredHistory = false
     private var optionsRevision = 0
+    @ObservationIgnored private var modelsRequestRevision: Int?
     private var setupsByLocation: [String: ConversationSetup] = [:]
+    private var offlineNotice = false
 
     let onChange: () async -> Void
+    private let onReplyCompleted: () -> Void
 
-    init(client: NaroClient, target: ConversationTarget, onChange: @escaping () async -> Void) {
+    init(client: NaroClient, target: ConversationTarget, onChange: @escaping () async -> Void,
+         onReplyCompleted: @escaping () -> Void) {
         self.client = client
         self.destination = target
         self.sessionID = target.sessionID
         self.runID = target.initialRunID
         self.onChange = onChange
+        self.onReplyCompleted = onReplyCompleted
         if target.sessionID == nil {
             restoreModel()
         }
@@ -186,9 +247,21 @@ final class ConversationModel {
     var effectivePermission: String? { permission ?? catalog?["default_permission_mode"].optionalString }
     var newConversation: Bool { runID == nil && sessionID == nil && snapshot == nil }
 
+    private var outboxKey: ConversationOutboxKey {
+        ConversationOutboxKey(provider: destination.provider, sessionID: sessionID, draftID: sessionID == nil ? destination.id : nil)
+    }
+
+    var outgoingMessages: [ConversationOutgoing] { client.conversationOutbox[outboxKey] ?? [] }
+
+    var earlierUnsent: [ConversationUnsentFollowUp] {
+        let current = snapshot?["id"].optionalString
+        return (client.unsentFollowUps[outboxKey] ?? []).filter { $0.runID != current }
+    }
+
     var canSend: Bool {
         draft.hasContent && (runID != nil || sessionID != nil || !cwd.isEmpty)
             && !submitting && !stopping && acting == nil && !permissionLoading && !permissionWriting
+            && !outgoingMessages.contains { $0.delivery == .sending && !$0.acknowledged && $0.startedRunID == nil }
     }
 
     var hasPending: Bool {
@@ -216,7 +289,6 @@ final class ConversationModel {
         destination = value
         guard providerChanged else { return }
         optionsRevision += 1
-        catalog = nil
         model = nil
         effort = nil
         fast = nil
@@ -227,12 +299,15 @@ final class ConversationModel {
         permissionLoaded = false
         permissionPersistent = true
         modelsLoading = false
+        modelsRequestRevision = nil
         notice = ""
         restoreModel()
     }
 
     func acceptRunning(_ running: [JSON]) {
-        guard runID == nil, !submitting, let sessionID else { return }
+        guard runID == nil, !submitting else { return }
+        if attachMatchingOutgoingRun(running) { return }
+        guard let sessionID else { return }
         if let run = running.first(where: {
             $0["provider"].string == destination.provider && $0["session_id"].string == sessionID
                 && $0["id"].string != lastFinished
@@ -245,22 +320,32 @@ final class ConversationModel {
         async let models: Void = loadModels()
         async let permissions: Bool = loadPermission()
         await loadHistory()
+        await recoverOutgoingRuns()
         _ = await (models, permissions)
     }
 
     func loadModels(refresh: Bool = false) async {
-        guard !modelsLoading else { return }
         let revision = optionsRevision
-        modelsLoading = true
-        defer { if revision == optionsRevision { modelsLoading = false } }
-        var query = ["settings": "true"]
-        if refresh { query["refresh"] = "true" }
+        if modelsRequestRevision == revision {
+            if refresh { modelsLoading = true }
+            return
+        }
+        modelsRequestRevision = revision
+        let previous = catalog
+        // A warm automatic refresh is invisible. Only cold loads and the small manual
+        // refresh control show progress; the current list remains interactive.
+        modelsLoading = refresh || previous == nil
+        defer {
+            if revision == optionsRevision {
+                modelsLoading = false
+                modelsRequestRevision = nil
+            }
+        }
         do {
-            let response = try await client.request("/models/\(destination.provider)", query: query)
+            let response = try await client.loadModelCatalog(destination.provider, refresh: refresh)
             try Task.checkCancellation()
-            guard revision == optionsRevision else { return }
-            catalog = response.array.isEmpty ? response : ["models": response]
-            if newConversation {
+            guard revision == optionsRevision, response != previous else { return }
+            if newConversation, previous == nil {
                 if let model, !availableModels.contains(where: { $0["id"].string == model }) {
                     self.model = nil
                     effort = nil
@@ -272,7 +357,7 @@ final class ConversationModel {
                 if !supportsFast { fast = nil }
             }
         } catch {
-            if revision == optionsRevision { report(error) }
+            if revision == optionsRevision, catalog == nil { report(error) }
         }
     }
 
@@ -280,31 +365,86 @@ final class ConversationModel {
         guard let id = sessionID, !historyLoading || refresh else { return }
         historyEpoch += 1
         let epoch = historyEpoch
+        let provider = destination.provider
+        let scope = client.historyCacheScope
+        let key = scope.map { ConversationHistoryCache.Key(scope: $0, provider: provider, sessionID: id) }
+        let cache = ConversationHistoryCache.shared
         historyLoading = true
         defer { if epoch == historyEpoch { historyLoading = false } }
+        if !restoredHistory, let key {
+            let cached = await cache.read(key)
+            guard !Task.isCancelled, epoch == historyEpoch, id == sessionID, client.historyCacheScope == scope else { return }
+            restoredHistory = true
+            if let cached {
+                cachedHistoryReport = cached
+                historyModel = cached["model"].optionalString
+                transcriptWarning = cached["warning"].string
+                reconcile(cached["messages"].array, revision: cached["revision"].optionalString)
+            }
+        }
+        let cacheRequest: UUID?
+        if let key { cacheRequest = await cache.begin(key) }
+        else { cacheRequest = nil }
+        var update = ConversationHistoryCache.Update.unchanged
         var query: [String: String] = [:]
         if refresh { query["refresh"] = "true" }
         else if let transcriptRevision { query["since"] = transcriptRevision }
         do {
-            let value = try await client.request("/sessions/\(destination.provider)/\(NaroClient.segment(id))", query: query)
             try Task.checkCancellation()
-            guard epoch == historyEpoch, id == sessionID else { return }
+            if epoch != historyEpoch || client.historyCacheScope != scope { throw CancellationError() }
+            let value = try await client.request("/sessions/\(provider)/\(NaroClient.segment(id))", query: query)
+            try Task.checkCancellation()
+            if epoch != historyEpoch || sessionID != id || client.historyCacheScope != scope { throw CancellationError() }
+            clearOfflineNotice()
             session = value["session"]
             let report = value["transcript"]
-            if !report.isNull {
-                historyWarning = report["warning"].string
-                historyModel = report["model"].optionalString
-                reconcile(report["messages"].array, revision: report["revision"].optionalString)
-            }
             let active = value["active"]
+            historyRequestWarning = ""
+            if !report.isNull {
+                let messages = report["messages"].array
+                let revision = report["revision"].optionalString
+                let warning = report["warning"].string
+                // An active run or a failed history read can return an empty report.
+                if messages.isEmpty, warning == "Claude Code 的原始会话文件已经移动或清理" {
+                    clearHistory()
+                    historyRequestWarning = warning
+                    update = .remove
+                } else if !messages.isEmpty || revision != nil || (warning.isEmpty && active.isNull) {
+                    historyModel = report["model"].optionalString
+                    transcriptWarning = warning
+                    reconcile(messages, revision: revision)
+                    if report != cachedHistoryReport {
+                        cachedHistoryReport = report
+                        update = .replace(report)
+                    }
+                } else {
+                    historyRequestWarning = warning
+                }
+            }
             if !active.isNull, runID == nil, !submitting, active["id"].string != lastFinished {
                 attach(active)
             }
         } catch {
-            if !(error is CancellationError), !Task.isCancelled, epoch == historyEpoch {
-                historyWarning = error.localizedDescription
+            if !(error is CancellationError), !Task.isCancelled, epoch == historyEpoch,
+               sessionID == id, client.historyCacheScope == scope {
+                historyRequestWarning = error.localizedDescription
+                let status = Self.status(error)
+                if status == 404 || status == 410 ||
+                    (status == 400 && historyRequestWarning == "找不到这个原始会话，请刷新历史") {
+                    clearHistory()
+                    update = .remove
+                }
             }
         }
+        if let key, let cacheRequest { await cache.finish(key, request: cacheRequest, update: update) }
+    }
+
+    private func clearHistory() {
+        cachedHistoryReport = nil
+        history = []
+        historyModel = nil
+        transcriptWarning = ""
+        transcriptRevision = nil
     }
 
     private func reconcile(_ messages: [JSON], revision: String?) {
@@ -508,11 +648,24 @@ final class ConversationModel {
 
     func send(behavior: String) async {
         guard canSend else { return }
-        if !permissionLoaded, !(await loadPermission()) { return }
-        guard canSend else { return }
         notice = ""
         let outgoing = draft
         let activeRun = runID
+        let key = outboxKey
+        let attempt = ConversationOutgoing(
+            draft: outgoing, followUpRunID: activeRun,
+            priorFollowUps: Set(snapshot?["follow_ups"].array.map { $0["id"].string } ?? [])
+        )
+        let scope = client.historyCacheScope
+        client.conversationOutbox[key, default: []].append(attempt)
+        submitting = true
+        draft.clearContent()
+        defer { submitting = false }
+        if !permissionLoaded, !(await loadPermission()) {
+            updateOutgoing(attempt.id, scope: scope) { $0.delivery = .failed(notice) }
+            notice = ""
+            return
+        }
         let options: [String: JSON] = [
             "model": selectedModel.map(JSON.text) ?? .null,
             "reasoning_effort": effort.map(JSON.text) ?? .null,
@@ -521,12 +674,10 @@ final class ConversationModel {
             "collaboration_mode": collaboration.map(JSON.text) ?? .null
         ]
         let message: [String: JSON] = [
+            "client_message_id": .text(attempt.id),
             "prompt": .text(outgoing.prompt),
             "images": .list(outgoing.images.map(\.upload))
         ]
-        submitting = true
-        draft.clearContent()
-        defer { submitting = false }
         do {
             if let activeRun {
                 let mode = behavior == "steer" && !outgoing.withdrawn ? "steer" : "queue"
@@ -534,6 +685,12 @@ final class ConversationModel {
                 payload["mode"] = .text(mode)
                 if mode == "queue" { payload["options"] = .record(options) }
                 _ = try await client.request(runPath(activeRun) + "/messages", body: payload)
+                updateOutgoing(attempt.id, scope: scope) { $0.acknowledged = true }
+                if let snapshot, snapshot["id"].string == activeRun {
+                    reconcileOutgoing(snapshot)
+                } else if runID != activeRun {
+                    await recoverOutgoingRuns()
+                }
             } else {
                 var payload = message.merging(options) { first, _ in first }
                 for (key, value) in outgoing.setup.parameters { payload[key] = value }
@@ -547,28 +704,139 @@ final class ConversationModel {
                 }
                 let historyCount = history.count
                 let run = try await client.request("/runs", body: payload)
+                guard let id = run["id"].optionalString else { throw NaroProblem("电脑端响应无效") }
                 if sessionID == nil { startupDraft = outgoing }
                 localHistoryCount = historyCount
-                locallyStartedRun = run["id"].optionalString
+                locallyStartedRun = id
+                updateOutgoing(attempt.id, scope: scope) { $0.startedRunID = id }
                 attach(run)
                 Task { await onChange() }
             }
             if !draft.hasContent, !parkedDrafts.isEmpty { draft = parkedDrafts.removeFirst() }
         } catch {
-            var recovered = outgoing
-            if draft.hasContent {
-                if recovered.images.count + draft.images.count <= 4,
-                   (recovered.images + draft.images).reduce(0, { $0 + $1.data.count }) <= 12 * 1024 * 1024 {
-                    recovered.text = [outgoing.text, draft.text].filter { !$0.isEmpty }.joined(separator: "\n\n")
-                    recovered.images += draft.images
-                    draft = recovered
-                } else {
-                    insertDraft(recovered)
-                }
-            } else {
-                draft = recovered
+            let status = Self.status(error)
+            let unconfirmed = status == nil || status == 408 || status == 502 || status == 504
+                || (status == 503 && (error as? NaroProblem)?.offline != true)
+            updateOutgoing(attempt.id, scope: scope) {
+                $0.delivery = unconfirmed ? .unconfirmed(error.localizedDescription) : .failed(error.localizedDescription)
             }
-            report(error)
+            if unconfirmed, activeRun == nil, let activity = try? await client.request("/activity") {
+                _ = attachMatchingOutgoingRun(activity["running"].array + activity["finished"].array)
+            }
+        }
+    }
+
+    private func updateOutgoing(_ id: String, scope: String?, _ update: (inout ConversationOutgoing) -> Void) {
+        guard client.historyCacheScope == scope else { return }
+        let key = outboxKey
+        guard let index = client.conversationOutbox[key]?.firstIndex(where: { $0.id == id }) else { return }
+        if var item = client.conversationOutbox[key]?[index] {
+            update(&item)
+            client.conversationOutbox[key]?[index] = item
+        }
+    }
+
+    func editOutgoing(_ message: ConversationOutgoing) {
+        guard message.delivery != .sending, !submitting else { return }
+        client.conversationOutbox[outboxKey]?.removeAll { $0.id == message.id }
+        insertDraft(message.draft)
+    }
+
+    private func attachMatchingOutgoingRun(_ summaries: [JSON]) -> Bool {
+        guard let run = summaries.first(where: { summary in
+            let id = summary["id"].optionalString
+            let token = summary["client_message_id"].optionalString
+            return id != nil && outgoingMessages.contains { item in
+                item.followUpRunID == nil && (item.id == token || item.startedRunID == id)
+            }
+        }) else { return false }
+        localHistoryCount = history.count
+        locallyStartedRun = run["id"].optionalString
+        if let token = run["client_message_id"].optionalString {
+            updateOutgoing(token, scope: client.historyCacheScope) { $0.startedRunID = locallyStartedRun }
+        }
+        attach(run)
+        return true
+    }
+
+    private func reconcileOutgoing(_ value: JSON) {
+        let run = value["id"].optionalString
+        let token = value["client_message_id"].optionalString
+        let followUps = value["follow_ups"].array
+        let finished = value["status"].string != "running"
+        let key = outboxKey
+        guard var entries = client.conversationOutbox[key], !entries.isEmpty else { return }
+        var claimed = Set<String>()
+        entries.removeAll { item in
+            if let expected = item.followUpRunID {
+                guard expected == run else { return false }
+                if followUps.contains(where: { $0["client_message_id"].string == item.id }) { return true }
+                guard item.acknowledged else { return false }
+                // Older hosts omit the request ID. Wait for their acknowledgement before matching a new entry.
+                let prompt = item.draft.prompt.isEmpty ? "请查看所附图片。" : item.draft.prompt
+                guard let legacy = followUps.first(where: {
+                    $0["client_message_id"].isNull && !item.priorFollowUps.contains($0["id"].string)
+                        && !claimed.contains($0["id"].string) && $0["prompt"].string == prompt
+                        && $0["images"].array.map(\.string) == item.draft.images.map(\.name)
+                }) else { return false }
+                claimed.insert(legacy["id"].string)
+                return true
+            }
+            return token == item.id || (item.startedRunID != nil && item.startedRunID == run)
+        }
+        for index in entries.indices where entries[index].followUpRunID == run {
+            entries[index].priorFollowUps.formUnion(claimed)
+            if finished, entries[index].acknowledged, entries[index].delivery == .sending {
+                entries[index].delivery = .unconfirmed("")
+            }
+        }
+        client.conversationOutbox[key] = entries.isEmpty ? nil : entries
+    }
+
+    private func recoverOutgoingRuns() async {
+        var checked = Set<String>()
+        for message in outgoingMessages.reversed() {
+            if case .failed = message.delivery { continue }
+            guard let id = message.followUpRunID ?? message.startedRunID, id != runID,
+                  checked.insert(id).inserted else { continue }
+            do {
+                let value = try await client.request(runPath(id))
+                try Task.checkCancellation()
+                guard value["id"].string == id, id != runID else { continue }
+                if runID == nil, snapshot == nil, id != lastFinished {
+                    if value["status"].string == "running" { attach(value) }
+                    applySnapshot(value)
+                } else {
+                    reconcileOutgoing(value)
+                    rememberUnsent(value, runID: id)
+                }
+            } catch {
+                if Self.status(error) == 404 {
+                    markRunUnavailable(id, error: error)
+                }
+            }
+        }
+    }
+
+    private func markRunUnavailable(_ id: String, error: Error) {
+        let key = outboxKey
+        guard var entries = client.conversationOutbox[key] else { return }
+        for index in entries.indices where entries[index].startedRunID == id || entries[index].followUpRunID == id {
+            if entries[index].delivery == .sending { entries[index].delivery = .unconfirmed(error.localizedDescription) }
+        }
+        client.conversationOutbox[key] = entries
+    }
+
+    private func rememberUnsent(_ value: JSON, runID: String) {
+        let key = outboxKey
+        let known = Set(client.unsentFollowUps[key]?.map(\.id) ?? [])
+        let unsent = value["follow_ups"].array.filter {
+            $0["delivery"].string == "unsent" && !known.contains($0["id"].string)
+        }
+        if !unsent.isEmpty {
+            client.unsentFollowUps[key, default: []].append(contentsOf: unsent.map {
+                ConversationUnsentFollowUp(runID: runID, entry: $0)
+            })
         }
     }
 
@@ -628,9 +896,12 @@ final class ConversationModel {
                         lastFinished = id
                         runID = nil
                         stopping = false
+                        markRunUnavailable(id, error: error)
                         if let original = startupDraft {
                             startupDraft = nil
-                            if sessionID == nil { insertDraft(original) }
+                            if sessionID == nil, !outgoingMessages.contains(where: { $0.startedRunID == id }) {
+                                insertDraft(original)
+                            }
                         }
                         Task { await onChange() }
                     }
@@ -642,12 +913,22 @@ final class ConversationModel {
     }
 
     private func applySnapshot(_ value: JSON) {
+        let previous = snapshot
+        let id = value["id"].optionalString
+        let status = value["status"].string
         let hadSession = sessionID != nil
-        let wasFirst = snapshot == nil
         snapshot = value
+        reconcileOutgoing(value)
         runModel = value["model"].optionalString ?? runModel
         if sessionID == nil, let id = value["session_id"].optionalString {
+            let draftKey = outboxKey
             sessionID = id
+            if let messages = client.conversationOutbox.removeValue(forKey: draftKey) {
+                client.conversationOutbox[outboxKey, default: []].append(contentsOf: messages)
+            }
+            if let messages = client.unsentFollowUps.removeValue(forKey: draftKey) {
+                client.unsentFollowUps[outboxKey, default: []].append(contentsOf: messages)
+            }
             var metadata = session?.object ?? [:]
             metadata["id"] = .text(id)
             metadata["provider"] = .text(destination.provider)
@@ -660,18 +941,29 @@ final class ConversationModel {
             metadata["title"] = value["title"]
             session = .record(metadata)
         }
-        if wasFirst, locallyStartedRun != value["id"].optionalString, !history.isEmpty {
+        if previous == nil, locallyStartedRun != id, !history.isEmpty {
             reconcile(history, revision: transcriptRevision)
         }
-        if let original = startupDraft, sessionID != nil || value["status"].string != "running" {
+        if let original = startupDraft, sessionID != nil || status != "running" {
             startupDraft = nil
             if sessionID == nil { insertDraft(original) }
         }
         if !hadSession, sessionID != nil {
             Task { await onChange() }
         }
-        if value["status"].string != "running" {
-            lastFinished = value["id"].optionalString
+        if let id {
+            rememberUnsent(value, runID: id)
+            let wasRunning = previous?["id"].optionalString == id && previous?["status"].string == "running"
+            if status == "complete", wasRunning || locallyStartedRun == id {
+                onReplyCompleted()
+            } else if status == "running", wasRunning, let previous,
+                      Self.sentQueueCount(value) > Self.sentQueueCount(previous) {
+                // The service only dispatches a queued message after the preceding reply succeeds.
+                onReplyCompleted()
+            }
+        }
+        if status != "running" {
+            lastFinished = id
             runID = nil
             stopping = false
             Task {
@@ -679,6 +971,12 @@ final class ConversationModel {
                 await onChange()
             }
         }
+    }
+
+    private static func sentQueueCount(_ snapshot: JSON) -> Int {
+        snapshot["follow_ups"].array.filter { entry in
+            entry["mode"].string == "queue" && entry["delivery"].string == "sent"
+        }.count
     }
 
     private func applyDelta(_ value: JSON) {
@@ -749,13 +1047,22 @@ final class ConversationModel {
         }
     }
 
-    func decide(_ allow: Bool, approval: JSON) async {
+    enum ApprovalDecision {
+        case allow(Bool)
+        case option(String)
+    }
+
+    func decide(_ decision: ApprovalDecision, approval: JSON) async {
         guard let runID, acting == nil else { return }
         let id = approval["id"].string
         acting = id
         defer { acting = nil }
+        let body: [String: JSON] = switch decision {
+        case .allow(let allow): ["approval_id": .text(id), "allow": .flag(allow)]
+        case .option(let option): ["approval_id": .text(id), "option_id": .text(option)]
+        }
         do {
-            _ = try await client.request(runPath(runID) + "/approval", body: ["approval_id": .text(id), "allow": .flag(allow)])
+            _ = try await client.request(runPath(runID) + "/approval", body: body)
             dismissedApproval = id
         } catch {
             report(error)
@@ -773,8 +1080,32 @@ final class ConversationModel {
 
     var historyForDisplay: [JSON] { history }
 
+    func handleOnlineRecovered() async {
+        clearOfflineNotice()
+        if runID == nil, !submitting {
+            if outgoingMessages.contains(where: { $0.followUpRunID == nil }),
+               let activity = try? await client.request("/activity") {
+                _ = attachMatchingOutgoingRun(activity["running"].array + activity["finished"].array)
+            }
+            await loadHistory()
+            await recoverOutgoingRuns()
+        }
+        if catalog == nil { await loadModels() }
+        if !permissionLoaded { _ = await loadPermission() }
+    }
+
+    private func clearOfflineNotice() {
+        if offlineNotice {
+            notice = ""
+            offlineNotice = false
+        }
+    }
+
     func report(_ error: Error) {
-        if !(error is CancellationError), !Task.isCancelled { notice = error.localizedDescription }
+        if !(error is CancellationError), !Task.isCancelled {
+            notice = error.localizedDescription
+            offlineNotice = (error as? NaroProblem)?.offline == true
+        }
     }
 
     private static func status(_ error: Error) -> Int? {
