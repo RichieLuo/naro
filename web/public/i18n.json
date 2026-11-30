@@ -1,4 +1,5 @@
 {
+  "自动查找可用的 CLI，可手动指定路径。Windows Codex 会跳过不完整安装，并重新定位失效的受管路径。": ["Find an available CLI automatically, or specify a path. On Windows, Codex skips incomplete installations and resolves outdated managed paths again.", "利用可能な CLI を自動検索します。パスの指定も可能です。Windows の Codex では不完全なインストールを除外し、無効になった管理対象パスを再検索します。"],
   "accept": ["Allow once", "今回のみ許可"],
   "acceptForSession": ["Allow for this session", "このセッションで許可"],
   "decline": ["Decline", "拒否"],

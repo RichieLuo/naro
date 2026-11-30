@@ -98,6 +98,13 @@ pub fn cli_paths() -> Result<CliPaths, String> {
 }
 
 pub fn fill_detected_cli_paths(paths: &mut CliPaths) {
+    for (&provider, value) in paths.iter_mut() {
+        if let Some(path) = engine::recovered_cli_path(provider, Path::new(value))
+            && let Some(path) = path.to_str()
+        {
+            *value = path.to_owned();
+        }
+    }
     fill_missing_cli_paths(paths, engine::detected_cli_path);
 }
 

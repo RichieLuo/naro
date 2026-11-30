@@ -13,6 +13,8 @@ use std::time::Duration;
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests;
+#[cfg(windows)]
+mod windows_codex;
 
 /// Upper bound for each serialized CLI frame.
 const MAX_INPUT_FRAME: usize = 24 * 1024 * 1024;
@@ -20,7 +22,12 @@ const MAX_INPUT_FRAME: usize = 24 * 1024 * 1024;
 /// Resolve known npm packages without passing user input to cmd.exe or a shell.
 pub(super) fn cli_command(provider: Provider) -> Result<Command, String> {
     let path = cli_search_path()?;
-    if let Some(executable) = crate::settings::cli_paths()?.get(&provider) {
+    let paths = crate::settings::cli_paths()?;
+    #[cfg(windows)]
+    if provider == Provider::Codex {
+        return windows_codex::command(paths.get(&provider).map(Path::new), &path);
+    }
+    if let Some(executable) = paths.get(&provider) {
         return configured_cli_command(provider, Path::new(executable), path);
     }
     let executable = auto_cli_executable(provider, &path)
@@ -32,6 +39,10 @@ pub(super) fn cli_command(provider: Provider) -> Result<Command, String> {
 /// Keep the launcher path rather than the command's program (which may be Node.js).
 pub fn detected_cli_path(provider: Provider) -> Option<PathBuf> {
     let path = cli_search_path().ok()?;
+    #[cfg(windows)]
+    if provider == Provider::Codex {
+        return windows_codex::detected_path(&path);
+    }
     let executable = std::path::absolute(auto_cli_executable(provider, &path)?).ok()?;
     configured_cli_command(provider, &executable, path).ok()?;
     Some(executable)
@@ -55,7 +66,21 @@ fn auto_cli_executable(provider: Provider, path: &OsStr) -> Option<PathBuf> {
         })
 }
 
+/// Refresh only known, managed Codex aliases/version paths. Custom paths stay explicit.
+pub fn recovered_cli_path(provider: Provider, executable: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    if provider == Provider::Codex {
+        return windows_codex::recovered_path(executable, &cli_search_path().ok()?);
+    }
+    let _ = (provider, executable);
+    None
+}
+
 pub fn validate_cli_path(provider: Provider, executable: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    if provider == Provider::Codex {
+        return windows_codex::validate_path(executable, &cli_search_path()?);
+    }
     configured_cli_command(provider, executable, cli_search_path()?).map(|_| ())
 }
 
@@ -104,18 +129,6 @@ fn command_for_executable(
     executable: PathBuf,
     path: OsString,
 ) -> Result<Command, String> {
-    #[cfg(windows)]
-    let executable = if provider == Provider::Codex {
-        let desktop_bin = directories::BaseDirs::new().map(|dirs| {
-            dirs.data_local_dir()
-                .join("OpenAI")
-                .join("Codex")
-                .join("bin")
-        });
-        codex_with_tool_host(executable, &path, desktop_bin.as_deref())
-    } else {
-        executable
-    };
     if executable.extension().is_some_and(|ext| {
         ext.eq_ignore_ascii_case("cmd")
             || ext.eq_ignore_ascii_case("bat")
@@ -217,42 +230,6 @@ fn executable_on_path(name: &str, path: &OsStr) -> Option<PathBuf> {
             })
         })
         .find(|candidate| candidate.is_file())
-}
-
-#[cfg(windows)]
-fn codex_with_tool_host(executable: PathBuf, path: &OsStr, desktop_bin: Option<&Path>) -> PathBuf {
-    const HOST: &str = "codex-code-mode-host.exe";
-    if !executable
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-        || executable.with_file_name(HOST).is_file()
-    {
-        return executable;
-    }
-    if let Ok(target) = executable.canonicalize()
-        && target.with_file_name(HOST).is_file()
-    {
-        return target;
-    }
-    let Some(file_id) = windows_file_id(&executable) else {
-        return executable;
-    };
-
-    // The Desktop CLI alias and its installation can be hard links to one file.
-    let desktop_installs = desktop_bin
-        .and_then(|root| root.read_dir().ok())
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .map(|entry| entry.path());
-    std::env::split_paths(path)
-        .chain(desktop_installs)
-        .map(|dir| dir.join("codex.exe"))
-        .find(|candidate| {
-            candidate.with_file_name(HOST).is_file() && windows_file_id(candidate) == Some(file_id)
-        })
-        .unwrap_or(executable)
 }
 
 #[cfg(windows)]

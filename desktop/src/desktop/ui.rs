@@ -5962,7 +5962,7 @@ fn cli_path_settings(ui: &mut Ui, page: &mut SettingsPage, language: Language) -
     let palette = Palette::of(ui);
     ui.label(
         RichText::new(
-            language.text("打开设置时自动补全空白路径；多个结果只选第一个，可手动修改。"),
+            language.text("自动查找可用的 CLI，可手动指定路径。Windows Codex 会跳过不完整安装，并重新定位失效的受管路径。"),
         )
         .color(palette.muted),
     );
