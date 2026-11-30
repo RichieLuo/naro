@@ -1238,14 +1238,18 @@ code.step-text { font-size: .78rem; }
   .rail {
     position: absolute; z-index: 6; inset: 0 auto 0 0; width: min(88%, 21rem); border-right: 0;
     padding-left: max(1rem, env(safe-area-inset-left)); visibility: hidden; transform: translateX(-100%);
-    box-shadow: 16px 0 40px #33415500;
-    transition: transform var(--t-slow) var(--ease-spring), box-shadow var(--t-slow) var(--ease-out),
-      visibility 0s var(--t-slow);
+    transition: transform var(--t-slow) var(--ease-spring), visibility 0s var(--t-slow);
   }
   .rail.open {
-    visibility: visible; transform: translateX(0); box-shadow: 16px 0 40px var(--shadow);
+    visibility: visible; transform: translateX(0);
     transition-delay: 0s;
   }
+  .rail::after {
+    content: ""; position: absolute; inset: 0; pointer-events: none;
+    box-shadow: 16px 0 40px var(--shadow); opacity: 0;
+    transition: opacity var(--t-slow) var(--ease-out);
+  }
+  .rail.open::after { opacity: 1; }
   .blanket {
     display: block; position: absolute; inset: 0; z-index: 5; background: var(--backdrop); border: 0;
     opacity: 1; transition: opacity var(--t-med) var(--ease-out);
@@ -1341,7 +1345,7 @@ code.step-text { font-size: .78rem; }
     animation-iteration-count: 1 !important;
     transition-duration: .01ms !important;
   }
-  .rail { transition: none; }
+  .rail, .rail::after { transition: none; }
   .running-spinner { transform: none; }
   .icon.is-spinning > .refresh-mark, .connection::before { animation: none; }
 }
@@ -1646,3 +1650,61 @@ code.step-text { font-size: .78rem; }
   .session-menu { max-width: 100%; border-inline: 0; }
   .draft-settings-fields { max-height: none; overflow: visible; padding-right: 0; }
 }
+
+/* Account login, v2 pairing, and privacy dialog */
+.auth-login-section, .remote-pair-section, .local-pair-section, #remote-invite-controls {
+  display: grid;
+  gap: .65rem;
+}
+.oauth-buttons { display: grid; gap: .48rem; }
+.oauth-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-height: 44px; padding: .55rem 1rem; border-radius: 12px;
+  font-weight: 620; text-decoration: none; text-align: center;
+}
+.auth-privacy-note {
+  margin: .1rem 0 0; color: var(--muted); font-size: .82rem; line-height: 1.5;
+}
+.link-btn {
+  justify-self: start; padding: .2rem 0; border: 0; background: transparent;
+  color: var(--muted); font-size: .84rem; font-weight: 500; text-decoration: none;
+}
+.link-btn:hover { color: var(--ink); text-decoration: underline; }
+.auth-footer {
+  display: flex; align-items: center; justify-content: space-between; gap: .75rem;
+  margin-top: .35rem; padding-top: .65rem; border-top: 1px solid var(--line);
+}
+.gate-lang-switcher {
+  display: inline-flex; align-items: center; gap: 2px;
+  padding: 2px; border-radius: 999px; background: var(--soft); border: 1px solid var(--line);
+}
+.gate-lang-btn {
+  min-width: 30px; height: 26px; padding: 0 .48rem; border: 0; border-radius: 999px;
+  background: transparent; color: var(--muted); font-size: .78rem; font-weight: 600;
+}
+.gate-lang-btn[aria-pressed="true"] {
+  background: var(--paper); color: var(--ink); box-shadow: 0 1px 2px var(--shadow);
+}
+.section-sublabel {
+  margin: 0 0 .35rem; color: var(--muted); font-size: .82rem; font-weight: 620;
+}
+.pair-verify-card {
+  display: grid; gap: .45rem; padding: .9rem;
+  border: 1px solid var(--tint-line); border-radius: 14px; background: var(--tint);
+}
+.pair-verify-code {
+  font: 700 1.65rem/1.2 ui-monospace, monospace; letter-spacing: .12em; color: var(--accent);
+}
+.pair-verify-card p { margin: 0; color: var(--muted); font-size: .84rem; line-height: 1.45; }
+.settings-account-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
+.danger-btn { color: var(--danger); background: var(--danger-surface); }
+.danger-btn:hover:not(:disabled) { background: var(--danger-hover); }
+.delete-confirm-box {
+  display: grid; gap: .55rem; margin-top: .5rem; padding: .75rem;
+  border: 1px solid var(--danger); border-radius: 10px; background: var(--danger-surface);
+}
+.privacy-body {
+  display: grid; gap: .55rem; overflow: auto; font-size: .86rem; line-height: 1.55; color: var(--ink);
+}
+.privacy-body p, .privacy-body ul { margin: 0; }
+.privacy-body ul { padding-inline-start: 1.2rem; display: grid; gap: .25rem; color: var(--muted); }

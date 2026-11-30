@@ -1,4 +1,4 @@
-mod auth;
+pub mod auth;
 mod remote;
 mod reply;
 mod stream;
@@ -8,9 +8,15 @@ use crate::{
         self, Inventory, Message, Model, ModelCatalog, Provider, QuestionAnswers, Quota, Role,
         Session, Transcript, TurnRequest, usage::UsageReport, work::Work,
     },
-    service::{Activity, FollowUpRequest, PermissionTarget, RunSummary, Service, Snapshot},
+    service::{
+        Activity, FollowUpRequest, PermissionTarget, RunSummary, Service, Snapshot,
+        StoppedRunOutcome,
+    },
 };
 use auth::Auth;
+pub use auth::{
+    AuthorizedClient, DEFAULT_PAIRING_WINDOW_SECS, PairingWindowStatus, RemoteAccount,
+};
 use axum::{
     Extension, Json, Router,
     extract::{DefaultBodyLimit, Path, Query, RawQuery, Request, State},
@@ -30,10 +36,19 @@ use std::{
 
 pub(crate) const REMOTE_FILE_ACCESS_DISABLED_CODE: &str = "remote_file_access_disabled";
 pub(crate) const REMOTE_FILE_ACCESS_DENIED: &str =
-    "远程文件访问已关闭。请在被连接的电脑上打开 Naro，前往「设置 → 隐私 → 允许远程访问文件」。";
+    "远程文件访问已关闭。请在被连接的电脑上打开 Naro，前往「设置 → 登录与隐私 → 允许远程访问文件」。";
 pub(crate) const REMOTE_GIT_ACCESS_DISABLED_CODE: &str = "remote_git_access_disabled";
 pub(crate) const REMOTE_GIT_ACCESS_DENIED: &str =
-    "远程 Git 访问已关闭。请在被连接的电脑上打开 Naro，前往「设置 → 隐私 → 允许远程访问 Git」。";
+    "远程 Git 访问已关闭。请在被连接的电脑上打开 Naro，前往「设置 → 登录与隐私 → 允许远程访问 Git」。";
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct RevocationReport {
+    pub revoked_clients: usize,
+    pub closed_streams: usize,
+    pub cancelled_queued: usize,
+    pub cancelled_approvals: usize,
+    pub stopped_runs: Vec<StoppedRunOutcome>,
+}
 
 pub struct Options {
     port: u16,
@@ -74,6 +89,7 @@ struct Web {
     remote: remote::Remote,
     previews: Arc<reply::Previews>,
     local: String,
+    bridge_secret: String,
 }
 
 pub struct Gateway {
@@ -82,11 +98,15 @@ pub struct Gateway {
     stop: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
-pub use remote::device_url;
+pub use remote::{Config as RemoteConfig, device_url, normalize as normalize_relay_url};
 
 impl Gateway {
     pub fn start(service: Service, options: Options) -> Result<Self, String> {
         let auth = Arc::new(Auth::load()?);
+        let auth_check = auth.clone();
+        service.set_client_auth_checker(Arc::new(move |client_id| {
+            auth_check.is_client_active(client_id)
+        }));
         let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, options.port))
             .map_err(|error| format!("无法启动 Naro 网页服务。请检查是否已经打开。\n{error}"))?;
         listener
@@ -100,20 +120,31 @@ impl Gateway {
             .build()
             .map_err(|error| error.to_string())?;
         let local = format!("http://{address}");
-        let remote =
-            remote::Remote::new(local.clone(), options.public_url, auth.relay_device_key());
+        let bridge_secret = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let remote = remote::Remote::new(
+            local.clone(),
+            options.public_url,
+            auth.relay_device_key(),
+            bridge_secret.clone(),
+        );
         let web = Web {
             service,
             auth,
             remote,
             previews: Arc::new(reply::Previews::new()),
             local,
+            bridge_secret,
         };
         let listener = {
             let _runtime = runtime.enter();
             tokio::net::TcpListener::from_std(listener).map_err(|error| error.to_string())?
         };
-        web.remote.configure_from_environment()?;
+        web.remote
+            .configure_from_account_or_environment(web.auth.remote_account().as_ref())?;
         let router = routes(web.clone());
         let (stop, shutdown) = tokio::sync::oneshot::channel();
         runtime.spawn(async move {
@@ -138,8 +169,69 @@ impl Gateway {
         self.web.auth.code()
     }
 
+    pub fn device_id(&self) -> String {
+        self.web.auth.device_id()
+    }
+
+    pub fn device_name(&self) -> &str {
+        self.web.remote.device_name()
+    }
+
     pub fn remote(&self) -> &remote::Remote {
         &self.web.remote
+    }
+
+    pub fn remote_account(&self) -> Option<RemoteAccount> {
+        self.web.auth.remote_account()
+    }
+
+    pub fn bind_remote_account(&self, account: RemoteAccount) -> Result<(), String> {
+        self.web.auth.save_remote_account(account.clone())?;
+        self.web
+            .remote
+            .connect(&account.relay_url, account.relay_token)
+    }
+
+    pub fn unbind_remote_account(&self) {
+        self.web.auth.cancel_pairing_window();
+        self.web.remote.disconnect();
+        self.web.auth.clear_remote_account();
+    }
+
+    pub fn open_pairing_window(&self) -> Result<PairingWindowStatus, String> {
+        let device_url = self.web.remote.status().device_url;
+        self.web
+            .auth
+            .open_pairing_window(DEFAULT_PAIRING_WINDOW_SECS, device_url.as_deref())
+    }
+
+    pub fn cancel_pairing_window(&self) {
+        self.web.auth.cancel_pairing_window();
+    }
+
+    pub fn pairing_window_status(&self) -> PairingWindowStatus {
+        let device_url = self.web.remote.status().device_url;
+        self.web.auth.pairing_window_status(device_url.as_deref())
+    }
+
+    pub fn approve_pending_pairing(&self, request_id: &str) -> Result<AuthorizedClient, String> {
+        self.web.auth.approve_pending_pairing(request_id)
+    }
+
+    pub fn deny_pending_pairing(&self, request_id: &str) -> Result<(), String> {
+        self.web.auth.deny_pending_pairing(request_id)
+    }
+
+    pub fn authorized_clients(&self) -> Vec<AuthorizedClient> {
+        self.web.auth.list_clients()
+    }
+
+    pub fn revoke_client(&self, client_id: &str) -> Result<RevocationReport, String> {
+        revoke_client_impl(&self.web, client_id)
+    }
+
+    pub fn revoke_all_clients(&self) -> Result<RevocationReport, String> {
+        revoke_all_clients_impl(&self.web)
     }
 
     pub fn wait(&self) {
@@ -147,6 +239,35 @@ impl Gateway {
             std::thread::park();
         }
     }
+}
+
+fn revoke_client_impl(web: &Web, client_id: &str) -> Result<RevocationReport, String> {
+    let revoked = web.auth.revoke_client(client_id)?;
+    let closed_streams = web.remote.notify_client_revoked(client_id);
+    let work = web.service.revoke_client_work(client_id);
+    Ok(RevocationReport {
+        revoked_clients: usize::from(revoked),
+        closed_streams,
+        cancelled_queued: work.cancelled_queued,
+        cancelled_approvals: work.cancelled_approvals,
+        stopped_runs: work.stopped_runs,
+    })
+}
+
+fn revoke_all_clients_impl(web: &Web) -> Result<RevocationReport, String> {
+    let ids = web.auth.revoke_all_clients()?;
+    let mut report = RevocationReport {
+        revoked_clients: ids.len(),
+        ..RevocationReport::default()
+    };
+    for id in ids {
+        report.closed_streams += web.remote.notify_client_revoked(&id);
+        let work = web.service.revoke_client_work(&id);
+        report.cancelled_queued += work.cancelled_queued;
+        report.cancelled_approvals += work.cancelled_approvals;
+        report.stopped_runs.extend(work.stopped_runs);
+    }
+    Ok(report)
 }
 
 impl Drop for Gateway {
@@ -275,7 +396,27 @@ fn routes(web: Web) -> Router {
         .route("/api/access", get(access))
         .route("/api/activity", get(activity))
         .route("/api/pair", post(pair))
+        .route("/api/pair/challenge", post(pair_challenge))
+        .route("/api/pair/request", post(pair_request))
+        .route("/api/pair/complete", post(pair_complete))
+        .route("/api/auth/renew/challenge", post(renew_challenge))
+        .route("/api/auth/renew", post(renew_complete))
         .route("/api/logout", post(logout))
+        .merge(
+            Router::new()
+                .route("/api/local/pairing/open", post(local_pairing_open))
+                .route("/api/local/pairing/cancel", post(local_pairing_cancel))
+                .route("/api/local/pairing/status", get(local_pairing_status))
+                .route("/api/local/pairing/approve", post(local_pairing_approve))
+                .route("/api/local/pairing/deny", post(local_pairing_deny))
+                .route("/api/local/clients", get(local_list_clients))
+                .route("/api/local/clients/{id}/revoke", post(local_revoke_client))
+                .route("/api/local/clients/revoke-all", post(local_revoke_all_clients))
+                .route("/api/local/remote/bind", post(local_remote_bind))
+                .route("/api/local/remote/unbind", post(local_remote_unbind))
+                .route("/api/local/remote/status", get(local_remote_status))
+                .route_layer(middleware::from_fn(require_local_only)),
+        )
         .route("/api/sessions/{provider}", get(sessions))
         .route("/api/search/{provider}", get(search_sessions))
         .route(
@@ -347,16 +488,51 @@ fn asset(content_type: &'static str, bytes: &'static [u8]) -> Response {
         .into_response()
 }
 
-#[derive(Clone, Copy)]
-enum RequestSource {
+#[derive(Clone)]
+pub(super) enum RequestSource {
     Local,
-    Remote,
+    Remote {
+        user_id: String,
+        client_id: Option<String>,
+    },
 }
 
 impl RequestSource {
-    fn allows_file_access(self) -> bool {
+    fn allows_file_access(&self) -> bool {
         matches!(self, Self::Local) || crate::settings::remote_file_access()
     }
+
+    fn is_remote(&self) -> bool {
+        matches!(self, Self::Remote { .. })
+    }
+
+    pub(super) fn client_id(&self) -> Option<&str> {
+        match self {
+            Self::Local => None,
+            Self::Remote { client_id, .. } => client_id.as_deref(),
+        }
+    }
+
+    fn remote_user_id(&self) -> Option<&str> {
+        match self {
+            Self::Local => None,
+            Self::Remote { user_id, .. } => Some(user_id.as_str()),
+        }
+    }
+}
+
+async fn require_local_only(
+    Extension(source): Extension<RequestSource>,
+    request: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    if source.is_remote() {
+        return Err(ApiError::Message(
+            StatusCode::FORBIDDEN,
+            "此操作仅允许在目标电脑本机执行".into(),
+        ));
+    }
+    Ok(next.run(request).await)
 }
 
 async fn require_file_access(
@@ -375,10 +551,23 @@ async fn require_git_access(
     request: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
-    if matches!(source, RequestSource::Remote) && !crate::settings::remote_git_access() {
+    if source.is_remote() && !crate::settings::remote_git_access() {
         return Err(ApiError::RemoteGitAccessDisabled);
     }
     Ok(next.run(request).await)
+}
+
+fn is_remote_unpaired_allowed(path: &str) -> bool {
+    matches!(
+        path,
+        "/api/access"
+            | "/api/pair"
+            | "/api/pair/challenge"
+            | "/api/pair/request"
+            | "/api/pair/complete"
+            | "/api/auth/renew/challenge"
+            | "/api/auth/renew"
+    )
 }
 
 async fn guard(State(web): State<Web>, mut request: Request, next: Next) -> Response {
@@ -390,7 +579,8 @@ async fn guard(State(web): State<Web>, mut request: Request, next: Next) -> Resp
     let local = web.local.strip_prefix("http://").unwrap_or_default();
 
     let remote = web.remote.status().url;
-    let expected = if host == local {
+    let is_local_host = host == local;
+    let expected = if is_local_host {
         Some(web.local.as_str())
     } else {
         remote.as_deref().filter(|url| {
@@ -413,20 +603,69 @@ async fn guard(State(web): State<Web>, mut request: Request, next: Next) -> Resp
     {
         return ApiError::Message(StatusCode::FORBIDDEN, "请求来源不匹配".into()).into_response();
     }
-    let path = request.uri().path();
+    let path = request.uri().path().to_owned();
     let is_api = path.starts_with("/api/");
-    if is_api
-        && !matches!(path, "/api/access" | "/api/pair")
-        && !web.auth.authorized(request.headers())
-    {
-        return ApiError::Message(StatusCode::UNAUTHORIZED, "先和电脑配对".into()).into_response();
-    }
-    let secure = origin.starts_with("https:");
-    let source = if host == local {
+
+    let source = if is_local_host {
+        if is_api
+            && !matches!(path.as_str(), "/api/access" | "/api/pair")
+            && !web.auth.authorized_local(request.headers())
+        {
+            return ApiError::Message(StatusCode::UNAUTHORIZED, "先和电脑配对".into())
+                .into_response();
+        }
         RequestSource::Local
     } else {
-        RequestSource::Remote
+        // Remote traffic must arrive through the internal WSS bridge with verified relay user identity.
+        let bridge_ok = request
+            .headers()
+            .get(remote::BRIDGE_SECRET_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v == web.bridge_secret);
+        let user_id = request
+            .headers()
+            .get(remote::RELAY_USER_ID_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned);
+        if !bridge_ok {
+            return ApiError::Message(StatusCode::FORBIDDEN, "未通过安全中继通道访问".into())
+                .into_response();
+        }
+        let Some(user_id) = user_id else {
+            return ApiError::Coded(
+                StatusCode::UNAUTHORIZED,
+                "login_required",
+                "请先登录 Naro 账号".into(),
+            )
+            .into_response();
+        };
+        if path.starts_with("/api/local/") {
+            return ApiError::Message(StatusCode::FORBIDDEN, "此操作仅允许在目标电脑本机执行".into())
+                .into_response();
+        }
+        let client_id = if is_api && !is_remote_unpaired_allowed(&path) {
+            match web.auth.authorized_remote(request.headers(), &user_id) {
+                Ok(cid) => Some(cid),
+                Err(err) => {
+                    return ApiError::Coded(
+                        StatusCode::UNAUTHORIZED,
+                        err.code(),
+                        err.message().into(),
+                    )
+                    .into_response();
+                }
+            }
+        } else if is_api {
+            web.auth.authorized_remote(request.headers(), &user_id).ok()
+        } else {
+            None
+        };
+        RequestSource::Remote { user_id, client_id }
     };
+
+    let secure = origin.starts_with("https:");
     request.extensions_mut().insert(source);
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
@@ -458,8 +697,25 @@ async fn guard(State(web): State<Web>, mut request: Request, next: Next) -> Resp
     response
 }
 
-async fn access(State(web): State<Web>, headers: axum::http::HeaderMap) -> Json<Value> {
-    Json(json!({"paired":web.auth.authorized(&headers)}))
+async fn access(
+    State(web): State<Web>,
+    Extension(source): Extension<RequestSource>,
+    headers: axum::http::HeaderMap,
+) -> Json<Value> {
+    match source {
+        RequestSource::Local => Json(json!({
+            "paired": web.auth.authorized_local(&headers),
+            "local": true,
+            "remote": false,
+        })),
+        RequestSource::Remote { client_id, .. } => Json(json!({
+            "paired": client_id.is_some(),
+            "client_id": client_id,
+            "local": false,
+            "remote": true,
+            "protocol_version": 2,
+        })),
+    }
 }
 
 #[derive(Deserialize)]
@@ -469,22 +725,250 @@ struct Pair {
 
 async fn pair(
     State(web): State<Web>,
+    Extension(source): Extension<RequestSource>,
     headers: axum::http::HeaderMap,
     Json(pair): Json<Pair>,
 ) -> Result<Response, ApiError> {
+    if source.is_remote() {
+        return Err(ApiError::Coded(
+            StatusCode::UPGRADE_REQUIRED,
+            "upgrade_required",
+            "旧版 8 位配对码已停止用于远程连接，请升级 Naro 并通过目标电脑确认重新配对。".into(),
+        ));
+    }
     web.auth
-        .pair(&pair.code)
+        .pair_local(&pair.code)
         .map_err(|(status, error)| ApiError::Message(status, error.into()))?;
     Ok((
-        [(header::SET_COOKIE, web.auth.cookie(is_https(&headers)))],
+        [(header::SET_COOKIE, web.auth.local_cookie(is_https(&headers)))],
         Json(json!({"paired":true})),
     )
         .into_response())
 }
 
+async fn pair_challenge(
+    State(web): State<Web>,
+    Extension(source): Extension<RequestSource>,
+    Json(req): Json<auth::PairChallengeRequest>,
+) -> Result<Json<auth::PairChallengeResponse>, ApiError> {
+    let Some(user_id) = source.remote_user_id() else {
+        return Err(ApiError::Message(
+            StatusCode::BAD_REQUEST,
+            "此接口仅用于远程配对".into(),
+        ));
+    };
+    web.auth
+        .pair_challenge(user_id, req)
+        .map(Json)
+        .map_err(|(status, msg)| ApiError::Message(status, msg.into()))
+}
+
+async fn pair_request(
+    State(web): State<Web>,
+    Extension(source): Extension<RequestSource>,
+    Json(req): Json<auth::PairSubmitRequest>,
+) -> Result<Json<auth::PairSubmitResponse>, ApiError> {
+    let Some(user_id) = source.remote_user_id() else {
+        return Err(ApiError::Message(
+            StatusCode::BAD_REQUEST,
+            "此接口仅用于远程配对".into(),
+        ));
+    };
+    web.auth
+        .pair_submit(user_id, req)
+        .map(Json)
+        .map_err(|(status, msg)| ApiError::Message(status, msg.into()))
+}
+
+async fn pair_complete(
+    State(web): State<Web>,
+    Extension(source): Extension<RequestSource>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<auth::PairCompleteRequest>,
+) -> Result<Response, ApiError> {
+    let Some(user_id) = source.remote_user_id() else {
+        return Err(ApiError::Message(
+            StatusCode::BAD_REQUEST,
+            "此接口仅用于远程配对".into(),
+        ));
+    };
+    match web
+        .auth
+        .pair_complete(user_id, req, is_https(&headers))
+        .map_err(|(status, msg)| ApiError::Message(status, msg.into()))?
+    {
+        auth::PairCompleteOutcome::Pending { verification_code } => Ok(Json(json!({
+            "status": "pending",
+            "verification_code": verification_code,
+        }))
+        .into_response()),
+        auth::PairCompleteOutcome::Approved {
+            client_id,
+            set_cookie,
+            expires_at,
+        } => Ok((
+            [(header::SET_COOKIE, set_cookie)],
+            Json(json!({
+                "status": "approved",
+                "paired": true,
+                "client_id": client_id,
+                "name": web.remote.device_name(),
+                "expires_at": expires_at,
+            })),
+        )
+            .into_response()),
+    }
+}
+
+async fn renew_challenge(
+    State(web): State<Web>,
+    Extension(source): Extension<RequestSource>,
+    Json(req): Json<auth::RenewChallengeRequest>,
+) -> Result<Json<auth::RenewChallengeResponse>, ApiError> {
+    let Some(user_id) = source.remote_user_id() else {
+        return Err(ApiError::Message(
+            StatusCode::BAD_REQUEST,
+            "此接口仅用于远程设备续期".into(),
+        ));
+    };
+    web.auth
+        .renew_challenge(user_id, req)
+        .map(Json)
+        .map_err(|(status, code, msg)| ApiError::Coded(status, code, msg.into()))
+}
+
+async fn renew_complete(
+    State(web): State<Web>,
+    Extension(source): Extension<RequestSource>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<auth::RenewCompleteRequest>,
+) -> Result<Response, ApiError> {
+    let Some(user_id) = source.remote_user_id() else {
+        return Err(ApiError::Message(
+            StatusCode::BAD_REQUEST,
+            "此接口仅用于远程设备续期".into(),
+        ));
+    };
+    let (client_id, set_cookie, expires_at) = web
+        .auth
+        .renew_complete(user_id, req, is_https(&headers))
+        .map_err(|(status, code, msg)| ApiError::Coded(status, code, msg.into()))?;
+    Ok((
+        [(header::SET_COOKIE, set_cookie)],
+        Json(json!({
+            "paired": true,
+            "client_id": client_id,
+            "name": web.remote.device_name(),
+            "expires_at": expires_at,
+        })),
+    )
+        .into_response())
+}
+
+async fn local_pairing_open(State(web): State<Web>) -> Result<Json<PairingWindowStatus>, ApiError> {
+    let device_url = web.remote.status().device_url;
+    web.auth
+        .open_pairing_window(DEFAULT_PAIRING_WINDOW_SECS, device_url.as_deref())
+        .map(Json)
+        .map_err(|err| ApiError::Message(StatusCode::INTERNAL_SERVER_ERROR, err))
+}
+
+async fn local_pairing_cancel(State(web): State<Web>) -> StatusCode {
+    web.auth.cancel_pairing_window();
+    StatusCode::NO_CONTENT
+}
+
+async fn local_pairing_status(State(web): State<Web>) -> Json<PairingWindowStatus> {
+    let device_url = web.remote.status().device_url;
+    Json(web.auth.pairing_window_status(device_url.as_deref()))
+}
+
+#[derive(Deserialize)]
+struct LocalPairingDecision {
+    request_id: String,
+}
+
+async fn local_pairing_approve(
+    State(web): State<Web>,
+    Json(req): Json<LocalPairingDecision>,
+) -> Result<Json<AuthorizedClient>, ApiError> {
+    web.auth
+        .approve_pending_pairing(&req.request_id)
+        .map(Json)
+        .map_err(|err| ApiError::Message(StatusCode::CONFLICT, err))
+}
+
+async fn local_pairing_deny(
+    State(web): State<Web>,
+    Json(req): Json<LocalPairingDecision>,
+) -> Result<StatusCode, ApiError> {
+    web.auth
+        .deny_pending_pairing(&req.request_id)
+        .map(|()| StatusCode::NO_CONTENT)
+        .map_err(|err| ApiError::Message(StatusCode::CONFLICT, err))
+}
+
+async fn local_list_clients(State(web): State<Web>) -> Json<Vec<AuthorizedClient>> {
+    Json(web.auth.list_clients())
+}
+
+async fn local_revoke_client(
+    State(web): State<Web>,
+    Path(id): Path<String>,
+) -> Result<Json<RevocationReport>, ApiError> {
+    revoke_client_impl(&web, &id)
+        .map(Json)
+        .map_err(|err| ApiError::Message(StatusCode::INTERNAL_SERVER_ERROR, err))
+}
+
+async fn local_revoke_all_clients(
+    State(web): State<Web>,
+) -> Result<Json<RevocationReport>, ApiError> {
+    revoke_all_clients_impl(&web)
+        .map(Json)
+        .map_err(|err| ApiError::Message(StatusCode::INTERNAL_SERVER_ERROR, err))
+}
+
+async fn local_remote_bind(
+    State(web): State<Web>,
+    Json(account): Json<RemoteAccount>,
+) -> Result<Json<Value>, ApiError> {
+    web.auth
+        .save_remote_account(account.clone())
+        .map_err(|err| ApiError::Message(StatusCode::INTERNAL_SERVER_ERROR, err))?;
+    web.remote
+        .connect(&account.relay_url, account.relay_token)
+        .map_err(|err| ApiError::Message(StatusCode::BAD_REQUEST, err))?;
+    Ok(Json(json!({
+        "bound": true,
+        "device_id": web.auth.device_id(),
+        "device_url": web.remote.status().device_url,
+    })))
+}
+
+async fn local_remote_unbind(State(web): State<Web>) -> StatusCode {
+    web.auth.cancel_pairing_window();
+    web.remote.disconnect();
+    web.auth.clear_remote_account();
+    StatusCode::NO_CONTENT
+}
+
+async fn local_remote_status(State(web): State<Web>) -> Json<Value> {
+    let status = web.remote.status();
+    Json(json!({
+        "device_id": web.auth.device_id(),
+        "device_name": web.remote.device_name(),
+        "connected": status.connected,
+        "url": status.url,
+        "device_url": status.device_url,
+        "detail": status.detail,
+        "migration_notice": status.migration_notice,
+    }))
+}
+
 async fn logout(headers: axum::http::HeaderMap) -> Response {
     (
-        [(header::SET_COOKIE, Auth::clear_cookie(is_https(&headers)))],
+        [(header::SET_COOKIE, Auth::clear_local_cookie(is_https(&headers)))],
         StatusCode::NO_CONTENT,
     )
         .into_response()
@@ -897,7 +1381,8 @@ async fn start_turn(
     if !request.context_files.is_empty() && !source.allows_file_access() {
         return Err(ApiError::RemoteFileAccessDisabled);
     }
-    blocking(move || web.service.start(request)).await
+    let client_id = source.client_id().map(str::to_owned);
+    blocking(move || web.service.start_for_client(request, client_id)).await
 }
 
 #[derive(Serialize)]
@@ -973,11 +1458,13 @@ fn live_snapshot(web: &Web, cwd: &std::path::Path, snapshot: Snapshot) -> LiveSn
 
 async fn follow_up(
     State(web): State<Web>,
+    Extension(source): Extension<RequestSource>,
     Path(id): Path<String>,
     Json(request): Json<FollowUpRequest>,
 ) -> Result<StatusCode, ApiError> {
     let run = web.service.run(&id).map_err(ApiError::missing)?;
-    let _ = blocking(move || run.follow_up(request)).await?;
+    let client_id = source.client_id().map(str::to_owned);
+    let _ = blocking(move || run.follow_up_for_client(request, client_id)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1130,6 +1617,7 @@ async fn blocking<T: Serialize + Send + 'static>(
 
 enum ApiError {
     Message(StatusCode, String),
+    Coded(StatusCode, &'static str, String),
     RemoteFileAccessDisabled,
     RemoteGitAccessDisabled,
 }
@@ -1144,6 +1632,7 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, body) = match self {
             Self::Message(status, error) => (status, json!({"error":error})),
+            Self::Coded(status, code, error) => (status, json!({"code":code,"error":error})),
             Self::RemoteFileAccessDisabled => (
                 StatusCode::FORBIDDEN,
                 json!({

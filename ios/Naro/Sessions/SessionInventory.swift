@@ -7,7 +7,7 @@ struct SessionDestination: Equatable {
     var projectID: String?
 }
 
-struct SessionChoice {
+struct SessionChoice: Sendable {
     let target: ConversationTarget
     var archived = false
     var turnID: String?
@@ -28,7 +28,7 @@ struct NaroProject: Identifiable, Equatable {
     }
 }
 
-struct NaroSessionRow: Identifiable {
+struct NaroSessionRow: Identifiable, Sendable {
     let choice: SessionChoice
     let updated: Date?
     var id: String { choice.target.id }
@@ -72,19 +72,18 @@ final class SessionInventory {
     private var activityInFlight = false
     private var lastCompletion: String?
     private var titleRevision = 0
+    @ObservationIgnored private var rowsBySource: [String: [NaroSessionRow]] = [:]
+    @ObservationIgnored private var deferListUpdates = false
+    @ObservationIgnored private var deferredReplies: [String: InventoryReply] = [:]
+    private var sessionsByID: [String: SessionChoice] = [:]
     private(set) var loading = false
+    private(set) var rows: [NaroSessionRow] = []
+    private(set) var projects: [NaroProject] = []
     private(set) var running: [JSON] = []
     private(set) var finished: [JSON] = []
 
     init(client: NaroClient) {
         self.client = client
-    }
-
-    var projects: [NaroProject] { lists["codex"]?["projects"].array.compactMap(NaroProject.init) ?? [] }
-
-    var rows: [NaroSessionRow] {
-        Self.providers.flatMap { lists[$0]?["sessions"].array.compactMap(NaroSessionRow.init) ?? [] }
-            .sorted { ($0.updated ?? .distantPast) > ($1.updated ?? .distantPast) }
     }
 
     var folders: [String] {
@@ -113,7 +112,7 @@ final class SessionInventory {
     }
 
     func session(provider: String, id: String) -> SessionChoice? {
-        rows.first { $0.choice.target.provider == provider && $0.choice.target.sessionID == id }?.choice
+        sessionsByID["\(provider):\(id)"]
     }
 
     func activeChoice(_ run: JSON) -> SessionChoice? {
@@ -152,6 +151,7 @@ final class SessionInventory {
 
     func groups(provider: String, query: String) -> [NaroSessionGroup] {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let projects = self.projects
         let catalog = Dictionary(projects.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let ownership = Dictionary(grouping: projects.flatMap { project in
             project.roots.map { (path: $0, project: project) }
@@ -168,8 +168,10 @@ final class SessionInventory {
             } else {
                 project = (target.provider == "codex" || provider == "all") && owners.count == 1 ? owners.first?.project : nil
             }
-            let matches = [target.title, target.cwd, project?.name ?? "", Self.providerName(target.provider)]
-            guard term.isEmpty || matches.contains(where: { $0.localizedCaseInsensitiveContains(term) }) else { continue }
+            if !term.isEmpty {
+                let fields = [target.title, target.cwd, project?.name ?? "", Self.providerName(target.provider)]
+                guard fields.contains(where: { $0.localizedCaseInsensitiveContains(term) }) else { continue }
+            }
 
             let root = project?.roots.first ?? target.cwd
             let id = project.map { "project:" + $0.id } ?? "folder:" + root
@@ -221,20 +223,55 @@ final class SessionInventory {
         defer { if revision == inventoryRevision { loading = false } }
         await withTaskGroup(of: InventoryReply.self) { group in
             for provider in Self.providers {
-                group.addTask { @MainActor [client] in
-                    do {
-                        let value = try await client.request("/sessions/" + provider, query: force ? ["refresh": "true"] : [:])
-                        return InventoryReply(provider: provider, data: value)
-                    } catch {
-                        return InventoryReply(provider: provider, problem: error.localizedDescription)
-                    }
+                group.addTask { [client] in
+                    await Self.fetchList(client: client, provider: provider, force: force)
                 }
             }
             for await reply in group where revision == inventoryRevision && !Task.isCancelled {
-                if let data = reply.data { lists[reply.provider] = data }
-                issues[reply.provider] = reply.problem
+                if deferListUpdates {
+                    if reply.data == nil, var pending = deferredReplies[reply.provider] {
+                        pending.problem = reply.problem
+                        deferredReplies[reply.provider] = pending
+                    } else {
+                        deferredReplies[reply.provider] = reply
+                    }
+                } else {
+                    updateList(reply)
+                }
             }
         }
+    }
+
+    private nonisolated static func fetchList(client: NaroClient, provider: String, force: Bool) async -> InventoryReply {
+        do {
+            let (data, _) = try await client.data("/sessions/" + provider, query: force ? ["refresh": "true"] : [:])
+            let value = data.isEmpty ? JSON.null : try JSONDecoder().decode(JSON.self, from: data)
+            let rows = value["sessions"].array.compactMap(NaroSessionRow.init)
+            return InventoryReply(provider: provider, data: value, rows: rows)
+        } catch {
+            return InventoryReply(provider: provider, problem: error.localizedDescription)
+        }
+    }
+
+    func deferSessionListUpdates(_ deferred: Bool) {
+        guard deferListUpdates != deferred else { return }
+        deferListUpdates = deferred
+        guard !deferred else { return }
+        for provider in Self.providers {
+            if let reply = deferredReplies.removeValue(forKey: provider) { updateList(reply) }
+        }
+    }
+
+    private func updateList(_ reply: InventoryReply) {
+        let provider = reply.provider
+        issues[provider] = reply.problem
+        guard let data = reply.data else { return }
+        lists[provider] = data
+        if provider == "codex" { projects = data["projects"].array.compactMap(NaroProject.init) }
+        rowsBySource[provider] = reply.rows
+        rows = Self.providers.flatMap { rowsBySource[$0] ?? [] }
+            .sorted { ($0.updated ?? .distantPast) > ($1.updated ?? .distantPast) }
+        sessionsByID = Dictionary(rows.map { ($0.id, $0.choice) }, uniquingKeysWith: { first, _ in first })
     }
 
     func poll() async {
@@ -262,6 +299,7 @@ final class SessionInventory {
     private struct InventoryReply: Sendable {
         let provider: String
         var data: JSON?
+        var rows: [NaroSessionRow] = []
         var problem: String?
     }
 }

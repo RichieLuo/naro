@@ -214,6 +214,74 @@ final class ConversationFlowUITests: XCTestCase {
         XCTFail("The simulator did not make a send request")
     }
 
+    func testLongAntigravityHistoryStaysVisibleWhileSendingAndStreaming() async throws {
+        let device: Device
+        do {
+            device = try await control("history/fixture")
+        } catch {
+            throw XCTSkip("Start the local Rust and Go fixture with ios/tests/run-smoke.mjs")
+        }
+        let _: Empty = try await control("history/long", method: "POST")
+        addTeardownBlock {
+            let _: Empty = try await self.control("send/accept", method: "POST")
+            let _: Empty = try await self.control("history/long/clear", method: "POST")
+        }
+        let app = XCUIApplication()
+        app.launchArguments = ["-naro.ios.language", "zh-CN", "-naro.ios.selected-device", "unpaired"]
+        app.launch()
+        if app.buttons["home.sessions"].exists {
+            app.buttons["home.sessions"].tap()
+            app.buttons["sessions.devices"].tap()
+        }
+        let address = app.textFields["pairing.address"]
+        XCTAssertTrue(address.waitForExistence(timeout: 8))
+        address.tap()
+        address.typeText(device.address)
+        let code = app.textFields["pairing.code"]
+        code.tap()
+        code.typeText(device.code)
+        app.buttons["pairing.connect"].tap()
+        XCTAssertTrue(app.buttons["home.sessions"].waitForExistence(timeout: 10))
+        selectSession("d637f227-050d-484d-bfa7-d43678be8693", provider: "antigravity", in: app)
+
+        let transcript = app.scrollViews["conversation.transcript"]
+        func expectVisible(_ text: String, file: StaticString = #filePath, line: UInt = #line) async {
+            let message = transcript.staticTexts[text].firstMatch
+            let visible = XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == true"), object: message)
+            await fulfillment(of: [visible], timeout: 12)
+            let frame = message.frame
+            XCTAssertTrue(transcript.frame.contains(CGPoint(x: frame.midX, y: frame.midY)), text, file: file, line: line)
+        }
+
+        let history = "End of the previous reply."
+        let prompt = "Continue this long conversation"
+        let fragment = "Here is the first part."
+        await expectVisible(history)
+        let _: Empty = try await control("send/hold", method: "POST")
+        let composer = app.descendants(matching: .any)["conversation.composer"].firstMatch
+        composer.tap()
+        composer.typeText(prompt)
+        app.buttons["conversation.send"].tap()
+        await expectVisible(prompt)
+        await expectVisible(history)
+        XCTAssertTrue(app.staticTexts["conversation.sendStatus"].isHittable)
+
+        try await resolveHeldSend("accept")
+        await expectVisible(fragment)
+        await expectVisible(prompt)
+        await expectVisible(history)
+        let stop = app.buttons["conversation.stop"]
+        XCTAssertTrue(stop.isHittable)
+        capture("long-antigravity-streaming", in: app)
+
+        let _: Empty = try await control("ios-resumed-reply-finish", method: "POST")
+        XCTAssertTrue(stop.waitForNonExistence(timeout: 10))
+        await expectVisible("The reply is complete.")
+        await expectVisible(fragment)
+        await expectVisible(prompt)
+        await expectVisible(history)
+    }
+
     func testLongHistoryOpensAtLatestAndRespectsManualScroll() async throws {
         let device: Device
         do {

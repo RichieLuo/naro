@@ -45,37 +45,220 @@ struct Connection {
     address: Url,
     origin: String,
     name: String,
+    session_token: Option<HeaderValue>,
     cookie: HeaderValue,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct PendingRemotePairing {
+    pub address: Url,
+    pub origin: String,
+    pub request_id: String,
+    pub verification_code: String,
+    pub session_token: String,
+}
+
+pub(super) enum PairingPollResult {
+    Pending(String),
+    Approved(RemoteClient),
+}
+
 impl RemoteClient {
-    pub fn connect(address: &str, code: &str) -> Result<Self, String> {
-        let (address, code) = pairing_input(address, code)?;
+    pub fn start_pairing(
+        invite_text: &str,
+        session_token: &str,
+        client_name: &str,
+    ) -> Result<PendingRemotePairing, String> {
+        let (address, invite_id, invite_secret) = parse_invite_input(invite_text)?;
+        Self::start_pairing_with_params(address, invite_id, invite_secret, session_token, client_name)
+    }
+
+    pub fn start_direct_pairing(
+        device_url_str: &str,
+        session_token: &str,
+        client_name: &str,
+    ) -> Result<PendingRemotePairing, String> {
+        let address = web::device_url(device_url_str)?;
+        Self::start_pairing_with_params(address, String::new(), String::new(), session_token, client_name)
+    }
+
+    fn start_pairing_with_params(
+        address: Url,
+        invite_id: String,
+        invite_secret: String,
+        session_token: &str,
+        client_name: &str,
+    ) -> Result<PendingRemotePairing, String> {
         let origin = address.origin().ascii_serialization();
-        let http = Client::builder()
-            .connect_timeout(Duration::from_secs(8))
-            .timeout(Duration::from_secs(36))
-            .redirect(Policy::none())
-            .build()
-            .map_err(|_| CONNECTION_ERROR)?;
+        let http = build_http_client()?;
+        let identity = super::account::DesktopClientIdentity::load_or_create()?;
+
+        let ch_resp: ChallengeReply = read_json(send(
+            http.post(endpoint(&address, &["pair", "challenge"]))
+                .bearer_auth(session_token)
+                .header(header::ORIGIN, origin.as_str())
+                .json(&json!({
+                    "invite_id": invite_id,
+                    "invite_secret": invite_secret,
+                    "client_name": client_name,
+                    "client_type": "desktop",
+                    "public_key_alg": "ed25519",
+                    "public_key": identity.public_key_b64(),
+                })),
+        )?)?;
+
+        let sign_msg = web::auth::pairing_sign_message(
+            &ch_resp.device_id,
+            &invite_id,
+            &ch_resp.challenge_nonce,
+            identity.public_key_bytes(),
+        );
+        let signature = identity.sign_b64(&sign_msg);
+
+        let submit_resp: SubmitReply = read_json(send(
+            http.post(endpoint(&address, &["pair", "request"]))
+                .bearer_auth(session_token)
+                .header(header::ORIGIN, origin.as_str())
+                .json(&json!({
+                    "request_id": ch_resp.request_id,
+                    "invite_id": invite_id,
+                    "invite_secret": invite_secret,
+                    "signature": signature,
+                })),
+        )?)?;
+
+        Ok(PendingRemotePairing {
+            address,
+            origin,
+            request_id: submit_resp.request_id,
+            verification_code: submit_resp.verification_code,
+            session_token: session_token.to_owned(),
+        })
+    }
+
+    pub fn poll_pairing(pending: &PendingRemotePairing) -> Result<PairingPollResult, String> {
+        let http = build_http_client()?;
+        let identity = super::account::DesktopClientIdentity::load_or_create()?;
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let msg = web::auth::pairing_complete_message(&pending.request_id, ts);
+        let signature = identity.sign_b64(&msg);
 
         let response = send(
-            http.post(endpoint(&address, &["pair"]))
+            http.post(endpoint(&pending.address, &["pair", "complete"]))
+                .bearer_auth(&pending.session_token)
+                .header(header::ORIGIN, pending.origin.as_str())
+                .json(&json!({
+                    "request_id": pending.request_id,
+                    "timestamp": ts,
+                    "signature": signature,
+                })),
+        )?;
+        let cookie_opt = pairing_cookie(&response, &pending.address).ok();
+        let status: CompleteReply = read_json(response)?;
+        if status.status.as_deref() == Some("pending") {
+            return Ok(PairingPollResult::Pending(
+                status
+                    .verification_code
+                    .unwrap_or_else(|| pending.verification_code.clone()),
+            ));
+        }
+        let cookie = cookie_opt.ok_or_else(|| "电脑没有返回授权凭证".to_owned())?;
+        if let Some(cid) = &status.client_id {
+            super::account::save_client_id(pending.address.as_str(), cid);
+        }
+        Self::finish_connection(
+            http,
+            pending.address.clone(),
+            pending.origin.clone(),
+            Some(pending.session_token.as_str()),
+            cookie,
+            status.name,
+        )
+        .map(PairingPollResult::Approved)
+    }
+
+    pub fn reconnect_authorized(
+        device_url_str: &str,
+        session_token: &str,
+        client_id: &str,
+    ) -> Result<Self, String> {
+        let identity = super::account::DesktopClientIdentity::load_or_create()?;
+        Self::reconnect_authorized_with_identity(device_url_str, session_token, client_id, &identity)
+    }
+
+    pub(super) fn reconnect_authorized_with_identity(
+        device_url_str: &str,
+        session_token: &str,
+        client_id: &str,
+        identity: &super::account::DesktopClientIdentity,
+    ) -> Result<Self, String> {
+        let address = web::device_url(device_url_str)?;
+        let origin = address.origin().ascii_serialization();
+        let http = build_http_client()?;
+
+        let ch_resp: RenewChallengeReply = read_json(send(
+            http.post(endpoint(&address, &["auth", "renew", "challenge"]))
+                .bearer_auth(session_token)
                 .header(header::ORIGIN, origin.as_str())
-                .json(&json!({"code": code})),
+                .json(&json!({"client_id": client_id})),
+        )?)?;
+
+        let device_id = address
+            .path()
+            .strip_prefix("/devices/")
+            .and_then(|rest| rest.strip_suffix('/'))
+            .unwrap_or_default();
+        let msg = web::auth::renew_sign_message(device_id, client_id, &ch_resp.challenge_nonce);
+        let signature = identity.sign_b64(&msg);
+
+        let response = send(
+            http.post(endpoint(&address, &["auth", "renew"]))
+                .bearer_auth(session_token)
+                .header(header::ORIGIN, origin.as_str())
+                .json(&json!({
+                    "client_id": client_id,
+                    "challenge_id": ch_resp.challenge_id,
+                    "signature": signature,
+                })),
         )?;
         let cookie = pairing_cookie(&response, &address)?;
-        let pair: PairStatus = read_json(response)?;
-        if !pair.paired {
-            return Err("电脑没有完成配对".into());
+        let status: PairStatus = read_json(response)?;
+        if !status.paired {
+            return Err("无法续期设备授权，请重新配对".into());
         }
+        Self::finish_connection(http, address, origin, Some(session_token), cookie, status.name)
+    }
 
-        let access: PairStatus = read_json(send(
-            http.get(endpoint(&address, &["access"]))
-                .header(header::COOKIE, cookie.clone()),
-        )?)?;
+    fn finish_connection(
+        http: Client,
+        address: Url,
+        origin: String,
+        session_token: Option<&str>,
+        cookie: HeaderValue,
+        fallback_name: Option<String>,
+    ) -> Result<Self, String> {
+        let auth_header = session_token
+            .filter(|t| !t.is_empty())
+            .map(|t| {
+                let mut val = HeaderValue::from_str(&format!("Bearer {t}"))
+                    .map_err(|_| "登录凭证格式无效".to_owned())?;
+                val.set_sensitive(true);
+                Ok::<_, String>(val)
+            })
+            .transpose()?;
+
+        let mut access_req = http
+            .get(endpoint(&address, &["access"]))
+            .header(header::COOKIE, cookie.clone());
+        if let Some(auth) = &auth_header {
+            access_req = access_req.header(header::AUTHORIZATION, auth.clone());
+        }
+        let access: PairStatus = read_json(send(access_req)?)?;
         if !access.paired {
-            return Err("电脑没有完成配对".into());
+            return Err("电脑没有完成授权".into());
         }
         if access.online == Some(false) {
             return Err("电脑未连接。请打开 Naro。".into());
@@ -83,7 +266,7 @@ impl RemoteClient {
         let name = access
             .name
             .into_iter()
-            .chain(pair.name)
+            .chain(fallback_name)
             .map(|name| {
                 name.trim()
                     .chars()
@@ -98,6 +281,7 @@ impl RemoteClient {
             address,
             origin,
             name,
+            session_token: auth_header,
             cookie,
         })))
     }
@@ -498,54 +682,54 @@ impl RemoteClient {
     }
 
     fn request(&self, method: Method, path: &[&str]) -> RequestBuilder {
-        self.0
+        let mut req = self
+            .0
             .http
             .request(method, endpoint(&self.0.address, path))
-            .header(header::COOKIE, self.0.cookie.clone())
+            .header(header::COOKIE, self.0.cookie.clone());
+        if let Some(auth) = &self.0.session_token {
+            req = req.header(header::AUTHORIZATION, auth.clone());
+        }
+        req
     }
 }
 
-fn pairing_input(address: &str, code: &str) -> Result<(Url, String), String> {
-    let address = address.trim();
-    let invalid_address = "请粘贴目标电脑上的设备地址";
-    let mut url = Url::parse(address).map_err(|_| invalid_address)?;
-    if address.chars().any(char::is_control) {
-        return Err(invalid_address.into());
+fn build_http_client() -> Result<Client, String> {
+    Client::builder()
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(36))
+        .redirect(Policy::none())
+        .build()
+        .map_err(|_| CONNECTION_ERROR.to_owned())
+}
+
+pub(super) fn parse_invite_input(input: &str) -> Result<(Url, String, String), String> {
+    let input = input.trim();
+    let invalid = "请粘贴目标电脑「添加设备」生成的完整邀请链接";
+    let mut url = Url::parse(input).map_err(|_| invalid)?;
+    if input.chars().any(char::is_control) {
+        return Err(invalid.into());
     }
     #[cfg(not(test))]
     if url.scheme() != "https" {
-        return Err(invalid_address.into());
+        return Err(invalid.into());
     }
-    let fragment_code = url
-        .fragment()
-        .map(|fragment| {
-            fragment
-                .strip_prefix("pair=")
-                .filter(|code| is_pairing_code(code))
-                .map(str::to_owned)
-                .ok_or(invalid_address)
-        })
-        .transpose()?;
+    let fragment = url.fragment().ok_or(invalid)?;
+    let token = fragment.strip_prefix("invite=").ok_or(invalid)?;
+    let parts: Vec<&str> = token.split('.').collect();
+    if parts.len() != 3 || parts[0] != "v2" || parts[1].len() != 32 || parts[2].len() < 32 {
+        return Err(invalid.into());
+    }
+    let invite_id = parts[1].to_owned();
+    let invite_secret = parts[2].to_owned();
     url.set_fragment(None);
     if url.path().starts_with("/devices/") && !url.path().ends_with('/') {
         url.path_segments_mut()
-            .map_err(|_| invalid_address)?
+            .map_err(|_| invalid)?
             .push("");
     }
     let url = web::device_url(url.as_str())?;
-    let code = if code.trim().is_empty() {
-        fragment_code.unwrap_or_default()
-    } else {
-        code.trim().to_owned()
-    };
-    if !is_pairing_code(&code) {
-        return Err("请输入目标电脑的 8 位配对码".into());
-    }
-    Ok((url, code))
-}
-
-fn is_pairing_code(code: &str) -> bool {
-    code.len() == 8 && code.bytes().all(|byte| byte.is_ascii_digit())
+    Ok((url, invite_id, invite_secret))
 }
 
 fn endpoint(address: &Url, path: &[&str]) -> Url {
@@ -560,9 +744,9 @@ fn endpoint(address: &Url, path: &[&str]) -> Url {
 
 fn pairing_cookie(response: &Response, address: &Url) -> Result<HeaderValue, String> {
     let allowed_names: &[&str] = if address.path() == "/" {
-        &["narolink", "narolink_remote"]
+        &["narolink_v2", "narolink"]
     } else {
-        &["narolink_device"]
+        &["naro_device_v2"]
     };
     for raw in response.headers().get_all(header::SET_COOKIE) {
         let Ok(raw) = raw.to_str() else { continue };
@@ -586,7 +770,7 @@ fn pairing_cookie(response: &Response, address: &Url) -> Result<HeaderValue, Str
             && scope == Some(address.path())
             && (address.scheme() != "https" || secure)
             && !value.is_empty()
-            && value.len() <= 256
+            && value.len() <= 512
             && value
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
@@ -596,7 +780,7 @@ fn pairing_cookie(response: &Response, address: &Url) -> Result<HeaderValue, Str
             return Ok(cookie);
         }
     }
-    Err("电脑没有完成配对".into())
+    Err("电脑没有完成授权".into())
 }
 
 fn provider_name(provider: Provider) -> &'static str {
@@ -704,6 +888,33 @@ struct PairStatus {
     paired: bool,
     online: Option<bool>,
     name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ChallengeReply {
+    request_id: String,
+    challenge_nonce: String,
+    device_id: String,
+}
+
+#[derive(Deserialize)]
+struct SubmitReply {
+    request_id: String,
+    verification_code: String,
+}
+
+#[derive(Deserialize)]
+struct CompleteReply {
+    status: Option<String>,
+    verification_code: Option<String>,
+    client_id: Option<String>,
+    name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RenewChallengeReply {
+    challenge_id: String,
+    challenge_nonce: String,
 }
 
 #[derive(Deserialize)]

@@ -141,7 +141,8 @@ private final class SidebarSwipeRecognizer: UIGestureRecognizer {
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
         guard tracking == nil, touches.count == 1, let touch = touches.first, touch.type == .direct,
-              !hasOtherActiveTouches(in: event, besides: touch), accepts(touch) else {
+              !hasOtherActiveTouches(in: event, besides: touch), accepts(touch),
+              !textSelectionOwns(touch) else {
             failDrag()
             return
         }
@@ -166,6 +167,11 @@ private final class SidebarSwipeRecognizer: UIGestureRecognizer {
         let minimumDistance: CGFloat = opening ? 10 : 12
         let horizontalRatio: CGFloat = opening ? 1.25 : 1.5
         guard dragging || (dx >= minimumDistance && dx >= horizontalRatio * dy) else { return }
+        if opening, !dragging, textSelectionOwns(tracking) ||
+            view?.window.map({ hasSelectionHandle(near: origin, in: $0) }) == true {
+            failDrag()
+            return
+        }
         let wasDragging = dragging
         dragging = true
         if container != nil {
@@ -257,13 +263,48 @@ private final class SidebarSwipeRecognizer: UIGestureRecognizer {
     }
 
     private func isEditingControl(_ view: UIView) -> Bool {
-        if view is UIControl { return true }
+        if view is UIControl || view is any UITextSelectionHandleView { return true }
         let name = NSStringFromClass(type(of: view))
         if name.contains("Segmented") || name.contains("Slider") { return true }
         guard let input = view as? UITextInput else { return false }
         if direction == .left || input.selectedTextRange?.isEmpty == false { return true }
         if let textView = view as? UITextView { return textView.isEditable }
         return view.isFirstResponder
+    }
+
+    private func textSelectionOwns(_ touch: UITouch) -> Bool {
+        guard direction == .right else { return false }
+        // SwiftUI and UIKit can route a handle's touch through another view in the text interaction.
+        var candidates = touch.gestureRecognizers?.compactMap(\.view) ?? []
+        if let touchedView = touch.view { candidates.append(touchedView) }
+        var visited = Set<ObjectIdentifier>()
+        for candidate in candidates {
+            var ancestor: UIView? = candidate
+            while let view = ancestor, visited.insert(ObjectIdentifier(view)).inserted {
+                if view is any UITextSelectionHandleView { return true }
+                if let input = view as? any UITextInput, input.selectedTextRange?.isEmpty == false { return true }
+                for interaction in view.interactions {
+                    if let selection = interaction as? UITextSelectionDisplayInteraction,
+                       selection.isActivated,
+                       selection.handleViews.contains(where: { handle in
+                           !handle.isHidden && handle.window != nil &&
+                           handle.bounds.insetBy(dx: -12, dy: -12).contains(touch.location(in: handle))
+                       }) { return true }
+                    if let text = interaction as? UITextInteraction,
+                       text.textInput?.selectedTextRange?.isEmpty == false { return true }
+                }
+                ancestor = view.superview
+            }
+        }
+        return false
+    }
+
+    private func hasSelectionHandle(near point: CGPoint, in view: UIView) -> Bool {
+        // A visible handle can be a sibling of the view UIKit returned for this touch.
+        guard !view.isHidden, view.alpha > 0.01,
+              view.bounds.insetBy(dx: -12, dy: -12).contains(view.convert(point, from: nil)) else { return false }
+        if view is any UITextSelectionHandleView { return true }
+        return view.subviews.contains { hasSelectionHandle(near: point, in: $0) }
     }
 
     private func presentationRoot(of view: UIView) -> UIViewController? {

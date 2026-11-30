@@ -81,6 +81,9 @@ type wsTextMsg struct {
 	Origin         string `json:"origin,omitempty"`
 	ContentType    string `json:"content_type,omitempty"`
 	Cookie         string `json:"cookie,omitempty"`
+	UserID         string `json:"user_id,omitempty"`
+	UserProvider   string `json:"user_provider,omitempty"`
+	ClientID       string `json:"client_id,omitempty"`
 	Stream         bool   `json:"stream,omitempty"`
 	BodyLen        int    `json:"body_len,omitempty"`
 	Status         int    `json:"status,omitempty"`
@@ -200,15 +203,17 @@ func (s *wsSession) sendAck(id string, n int) {
 func (s *wsSession) dispatch(ctx context.Context, job *waiting, rawID [16]byte) error {
 	body := []byte(job.work.Body)
 	start := wsTextMsg{
-		Type:        "req_start",
-		ID:          job.work.ID,
-		Method:      job.work.Method,
-		Path:        job.work.Path,
-		Origin:      job.work.Origin,
-		ContentType: job.work.ContentType,
-		Cookie:      job.work.Cookie,
-		Stream:      job.work.Stream,
-		BodyLen:     len(body),
+		Type:         "req_start",
+		ID:           job.work.ID,
+		Method:       job.work.Method,
+		Path:         job.work.Path,
+		Origin:       job.work.Origin,
+		ContentType:  job.work.ContentType,
+		Cookie:       job.work.Cookie,
+		UserID:       job.work.UserID,
+		UserProvider: job.work.UserProvider,
+		Stream:       job.work.Stream,
+		BodyLen:      len(body),
 	}
 	if !s.sendJSON(ctx, start, true) {
 		return errors.New("ws session unavailable")
@@ -280,7 +285,7 @@ func (s *wsSession) writeOne(frame wsFrame) error {
 	return writeWSFrame(s.conn, frame.opcode, frame.payload)
 }
 
-func (r *relay) desktopWS(w http.ResponseWriter, req *http.Request, id string, deviceKey [32]byte) {
+func (r *relay) desktopWS(w http.ResponseWriter, req *http.Request, id string, deviceKey [32]byte, ownerID string) {
 	w.Header().Set("X-Naro-Relay-WS", "1")
 	key := strings.TrimSpace(req.Header.Get("Sec-WebSocket-Key"))
 	if !isWebSocketUpgrade(req, key) {
@@ -331,7 +336,7 @@ func (r *relay) desktopWS(w http.ResponseWriter, req *http.Request, id string, d
 		_ = conn.Close()
 		return
 	}
-	target := r.registerDevice(id, deviceKey)
+	target := r.registerDevice(id, deviceKey, ownerID)
 	session := newWSSession(conn, brw, target)
 	ack := wsTextMsg{
 		Type:           "hello_ack",
@@ -356,6 +361,7 @@ func (r *relay) desktopWS(w http.ResponseWriter, req *http.Request, id string, d
 	if len(name) > 256 {
 		name = string([]rune(name)[:80])
 	}
+	r.store.TouchDevice(id, name)
 	old := target.attachWS(session, name, hello.Streaming)
 	if old != nil {
 		old.close()
@@ -484,6 +490,10 @@ func (s *wsSession) handleText(msg wsTextMsg) {
 			return
 		}
 		job.finishWSStream()
+	case "client_revoked":
+		if msg.ClientID != "" {
+			s.target.abortClientJobs(msg.ClientID, "此设备已被目标电脑撤销授权")
+		}
 	}
 }
 

@@ -345,6 +345,7 @@ fn follow_up(id: &str, mode: SendMode) -> FollowUp {
         local_files: vec![],
         image_start: 0,
         options: None,
+        origin_client_id: None,
         error: None,
     }
 }
@@ -352,6 +353,7 @@ fn follow_up(id: &str, mode: SendMode) -> FollowUp {
 fn test_run(cwd: PathBuf) -> Run {
     Run {
         cwd,
+        origin_client_id: None,
         view: Mutex::new(State {
             info: snapshot(),
             composer_permission: None,
@@ -577,4 +579,67 @@ fn tool_finishing_after_steering_updates_its_original_reply() {
     assert_eq!(state.info.work.steps[0].after, None);
     assert!(state.work().steps.is_empty());
     assert!(state.work_for_step("new-tool").steps.is_empty());
+}
+
+#[test]
+fn revoking_client_cancels_queue_approvals_and_stops_runs_without_affecting_other_clients() {
+    let service = Service::default();
+    let (approval_tx, approval_rx) = mpsc::sync_channel(1);
+    let mut run_a = test_run(PathBuf::from("/tmp"));
+    run_a.origin_client_id = Some("phone-a".into());
+    {
+        let mut s = run_a.edit(false);
+        s.info.run.id = "run-a".into();
+        s.approvals.push_back(PendingApproval {
+            display: Approval {
+                id: "app-1".into(),
+                title: "Run cmd".into(),
+                details: "rm -rf".into(),
+                options: vec![],
+            },
+            reply: PendingApprovalReply::Binary(approval_tx),
+        });
+        let mut q = follow_up("q-a", SendMode::Queue);
+        q.delivery = Delivery::Pending;
+        q.origin_client_id = Some("phone-a".into());
+        s.info.follow_ups.push(q);
+    }
+
+    let mut run_b = test_run(PathBuf::from("/tmp"));
+    run_b.origin_client_id = Some("phone-b".into());
+    {
+        let mut s = run_b.edit(false);
+        s.info.run.id = "run-b".into();
+        let mut q_from_a = follow_up("q-a-on-b", SendMode::Queue);
+        q_from_a.delivery = Delivery::Pending;
+        q_from_a.origin_client_id = Some("phone-a".into());
+        let mut q_from_b = follow_up("q-b-on-b", SendMode::Queue);
+        q_from_b.delivery = Delivery::Pending;
+        q_from_b.origin_client_id = Some("phone-b".into());
+        s.info.follow_ups.push(q_from_a);
+        s.info.follow_ups.push(q_from_b);
+    }
+
+    let run_a = Arc::new(run_a);
+    let run_b = Arc::new(run_b);
+    {
+        let mut runs = service.0.runs.lock().unwrap();
+        runs.insert("run-a".into(), run_a.clone());
+        runs.insert("run-b".into(), run_b.clone());
+    }
+
+    let report = service.revoke_client_work("phone-a");
+    assert_eq!(report.cancelled_queued, 2);
+    assert_eq!(report.cancelled_approvals, 1);
+    assert_eq!(report.stopped_runs.len(), 1);
+    assert_eq!(report.stopped_runs[0].run_id, "run-a");
+    assert!(report.stopped_runs[0].stop_requested);
+    assert!(run_a.cancel.load(Ordering::Acquire));
+    assert_eq!(approval_rx.try_recv().unwrap(), false);
+
+    // Client B's run and queued follow-up are completely untouched!
+    assert!(!run_b.cancel.load(Ordering::Acquire));
+    let snap_b = run_b.snapshot();
+    assert_eq!(snap_b.follow_ups[0].delivery, Delivery::Unsent);
+    assert_eq!(snap_b.follow_ups[1].delivery, Delivery::Pending);
 }

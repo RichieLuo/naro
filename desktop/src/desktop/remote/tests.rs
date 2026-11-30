@@ -7,26 +7,31 @@ use axum::{
 };
 
 const ID: &str = "0123456789abcdef0123456789abcdef";
-const COOKIE: &str = "narolink_device=scoped-token";
+const COOKIE: &str = "naro_device_v2=scoped-v2-token";
+const SESSION_TOKEN: &str = "user-session-token-1234567890abcdef";
 const FILE_KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const DENIED_FILE_KEY: &str = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
 const LINK_TARGET: &str = "/Users/mac/WorkSpace/%E8%AF%B4%E6%98%8E.md:2";
 
 #[test]
-fn pairing_input_keeps_only_the_device_address_and_valid_code() {
+fn invite_input_accepts_only_valid_v2_invite_links() {
     let base = format!("https://example.test/devices/{ID}");
-    let (address, code) = pairing_input(&format!("{base}#pair=00123456"), "").unwrap();
+    let secret = "a".repeat(43);
+    let (address, inv_id, inv_sec) =
+        parse_invite_input(&format!("{base}#invite=v2.{ID}.{secret}")).unwrap();
     assert_eq!(address.as_str(), format!("{base}/"));
-    assert_eq!(code, "00123456");
+    assert_eq!(inv_id, ID);
+    assert_eq!(inv_sec, secret);
     assert_eq!(
         endpoint(&address, &["sessions", "codex", "id/behind?query"]).as_str(),
         format!("{base}/api/sessions/codex/id%2Fbehind%3Fquery"),
     );
-    assert!(pairing_input(&base, "").is_err());
-    assert!(pairing_input(&format!("{base}#pair=abcdef12"), "").is_err());
-    assert!(pairing_input(&format!("{base}?name=mac"), "00123456").is_err());
-    assert!(pairing_input("https://user@example.test/", "00123456").is_err());
-    assert!(pairing_input("http://192.168.1.2/", "00123456").is_err());
+    // Legacy 8-digit #pair= links must be rejected!
+    assert!(parse_invite_input(&format!("{base}#pair=00123456")).is_err());
+    assert!(parse_invite_input(&base).is_err());
+    assert!(parse_invite_input(&format!("{base}?name=mac#invite=v2.{ID}.{secret}")).is_err());
+    assert!(parse_invite_input(&format!("https://user@example.test/#invite=v2.{ID}.{secret}")).is_err());
+    assert!(parse_invite_input(&format!("http://192.168.1.2/#invite=v2.{ID}.{secret}")).is_err());
 }
 
 #[test]
@@ -95,7 +100,7 @@ fn remote_wire_preserves_work_and_never_converts_host_files_into_local_paths() {
 }
 
 #[test]
-fn remote_client_uses_scoped_cookie_and_existing_control_endpoints() {
+fn remote_client_uses_v2_renewal_and_existing_control_endpoints() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     listener.set_nonblocking(true).unwrap();
@@ -116,8 +121,15 @@ fn remote_client_uses_scoped_cookie_and_existing_control_endpoints() {
             });
     });
 
+    let temp = tempfile::tempdir().unwrap();
+    let identity = super::super::account::DesktopClientIdentity::load_or_create_in(
+        temp.path().to_path_buf(),
+    )
+    .unwrap();
     let address = format!("{origin}/devices/{ID}/");
-    let client = RemoteClient::connect(&address, "00123456").unwrap();
+    let client =
+        RemoteClient::reconnect_authorized_with_identity(&address, SESSION_TOKEN, "client-1", &identity)
+            .unwrap();
     assert_eq!(client.name(), "Test Mac");
     assert_eq!(client.address(), address);
     assert!(
@@ -169,20 +181,34 @@ fn remote_client_uses_scoped_cookie_and_existing_control_endpoints() {
 async fn device_api(request: Request) -> AxumResponse {
     let scope = format!("/devices/{ID}/");
     let path = request.uri().path().strip_prefix(&scope).unwrap();
+    let auth = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    assert_eq!(auth, Some(&format!("Bearer {SESSION_TOKEN}")[..]));
     let cookie = request.headers().get(header::COOKIE);
-    if path == "api/pair" {
-        assert!(cookie.is_none());
+    if path == "api/auth/renew/challenge" {
         assert_eq!(request.method(), Method::POST);
         assert_origins_match(&request);
         let body = to_bytes(request.into_body(), 4096).await.unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&body).unwrap(),
-            json!({"code": "00123456"})
+            json!({"client_id": "client-1"})
         );
+        return Json(json!({
+            "challenge_id": "ch-1",
+            "challenge_nonce": "nonce-1",
+            "expires_in": 30
+        }))
+        .into_response();
+    }
+    if path == "api/auth/renew" {
+        assert_eq!(request.method(), Method::POST);
+        assert_origins_match(&request);
         let cookie = format!("{COOKIE}; Path={scope}; Max-Age=2592000; HttpOnly; SameSite=Strict");
         return (
             [(header::SET_COOKIE, cookie)],
-            Json(json!({"paired": true})),
+            Json(json!({"paired": true, "client_id": "client-1", "name": "Test Mac"})),
         )
             .into_response();
     }

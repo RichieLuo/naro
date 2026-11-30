@@ -238,6 +238,7 @@ async function start() {
         releaseHistory = undefined;
         historyGate = undefined;
         await rm(path.join(historyDevice.deviceRoot, "ios-long-history"), {force: true});
+        await rm(path.join(historyDevice.deviceRoot, "ios-resumed-reply-finish"), {force: true});
         await writeFile(path.join(historyDevice.cwd, "mock-rollout.jsonl"), "history\n");
         data = {};
       } else if (request.method === "POST" && request.url === "/history/hold") {
@@ -273,7 +274,7 @@ async function start() {
         await writeFile(path.join(devices[0].deviceRoot, "codex-stream-next"), "");
         data = {};
       } else if (request.method === "POST" &&
-                 ["/ios-short-reply-first", "/ios-short-reply-second", "/ios-short-reply-finish"].includes(url.pathname)) {
+                 ["/ios-short-reply-first", "/ios-short-reply-second", "/ios-short-reply-finish", "/ios-resumed-reply-finish"].includes(url.pathname)) {
         await writeFile(path.join(devices[0].deviceRoot, url.pathname.slice(1)), "");
         data = {};
       } else {

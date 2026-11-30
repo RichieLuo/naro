@@ -739,7 +739,7 @@ impl SettingsTab {
         match self {
             Self::General => "通用",
             Self::Session => "会话",
-            Self::Privacy => "隐私",
+            Self::Privacy => "登录与隐私",
             Self::Cli => "CLI",
             Self::Updates => "软件更新",
         }
@@ -999,6 +999,8 @@ impl Desktop {
                 }
             });
         self.devices(ctx);
+        self.privacy_modal(ctx);
+        self.pending_pairing_modal(ctx);
         if self.quota_dialog {
             self.paint_quota_dialog(ctx);
         } else {
@@ -3519,6 +3521,10 @@ impl Desktop {
         let mut save = false;
         let mut save_paths = false;
         let mut restart = false;
+        let mut refresh_account = false;
+        let mut open_privacy = false;
+        let mut do_logout = false;
+        let mut do_delete_account = false;
         let has_update = self.updates.has_update();
         egui::SidePanel::left("settings-tabs")
             .exact_width(196.)
@@ -3632,7 +3638,137 @@ impl Desktop {
                                 });
                             }
                             SettingsTab::Privacy => {
-                                settings_group(ui, language.text("隐私"), |ui| {
+                                let acct = self.gateway.remote_account();
+                                settings_group(ui, language.text("登录与云端数据"), |ui| {
+                                    if let Some(acct) = &acct {
+                                        ui.label(
+                                            RichText::new(language.format(
+                                                "当前登录方式：{provider}",
+                                                &[("provider", super::account::provider_display_name(&acct.provider))],
+                                            ))
+                                            .strong(),
+                                        );
+                                        ui.label(
+                                            RichText::new(language.format(
+                                                "当前中继：{url}",
+                                                &[("url", &acct.relay_url)],
+                                            ))
+                                            .color(palette.muted)
+                                            .size(12.5),
+                                        );
+                                        if let Some(info) = &self.account_info {
+                                            ui.add_space(6.);
+                                            ui.label(
+                                                RichText::new(language.format(
+                                                    "名下电脑（{count} 台）",
+                                                    &[("count", &info.devices.len().to_string())],
+                                                ))
+                                                .size(13.)
+                                                .strong(),
+                                            );
+                                            for dev in &info.devices {
+                                                let state_label = if dev.online {
+                                                    language.text("在线")
+                                                } else {
+                                                    language.text("离线")
+                                                };
+                                                ui.label(
+                                                    RichText::new(format!("• {} ({})", dev.name, state_label))
+                                                        .size(12.5)
+                                                        .color(palette.muted),
+                                                );
+                                            }
+                                        }
+                                        ui.add_space(8.);
+                                        ui.horizontal_wrapped(|ui| {
+                                            if ui.button(language.text("刷新账号信息")).clicked() {
+                                                refresh_account = true;
+                                            }
+                                            if ui.button(language.text("数据与隐私")).clicked() {
+                                                open_privacy = true;
+                                            }
+                                            if ui.button(language.text("退出登录")).clicked() {
+                                                do_logout = true;
+                                            }
+                                        });
+                                        ui.label(
+                                            RichText::new(language.text(
+                                                "退出登录仅断开云端账号会话，不影响本机工作台；如需撤销某台已授权手机或电脑，请前往「设备连接 → 已授权设备」。",
+                                            ))
+                                            .color(palette.muted)
+                                            .size(12.),
+                                        );
+                                        ui.add_space(10.);
+                                        ui.separator();
+                                        ui.add_space(6.);
+                                        if !self.delete_account_confirm {
+                                            if ui
+                                                .button(
+                                                    RichText::new(language.text("删除 Naro 账号及云端数据"))
+                                                        .color(palette.warn),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.delete_account_confirm = true;
+                                                self.delete_account_error = None;
+                                            }
+                                        } else {
+                                            ui.label(
+                                                RichText::new(language.text("确认删除 Naro 账号及云端数据？"))
+                                                    .strong()
+                                                    .color(palette.warn),
+                                            );
+                                            ui.label(
+                                                RichText::new(language.text(
+                                                    "将立即删除云端内部用户 ID、第三方登录关联、名下电脑绑定与活跃会话，并立即切断所有远程接入。反代访问日志与备份将按对应中继部署的保留规则自然清除。本机项目文件与 CLI 历史不会被删除。",
+                                                ))
+                                                .size(12.5)
+                                                .color(palette.muted),
+                                            );
+                                            ui.add_space(6.);
+                                            ui.horizontal(|ui| {
+                                                if ui
+                                                    .add_enabled(
+                                                        !self.delete_account_pending,
+                                                        Button::new(
+                                                            RichText::new(language.text("确认永久删除"))
+                                                                .color(palette.warn),
+                                                        ),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    do_delete_account = true;
+                                                }
+                                                if ui
+                                                    .add_enabled(
+                                                        !self.delete_account_pending,
+                                                        Button::new(language.text("取消")),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.delete_account_confirm = false;
+                                                    self.delete_account_error = None;
+                                                }
+                                            });
+                                        }
+                                        if let Some(err) = &self.delete_account_error {
+                                            ui.label(RichText::new(language.text(err)).color(palette.warn));
+                                        }
+                                    } else {
+                                        ui.label(
+                                            RichText::new(language.text(
+                                                "当前未登录云端账号。本机工作台可完全离线使用，无需登录。",
+                                            ))
+                                            .color(palette.muted),
+                                        );
+                                        ui.add_space(6.);
+                                        if ui.button(language.text("数据与隐私")).clicked() {
+                                            open_privacy = true;
+                                        }
+                                    }
+                                });
+                                ui.add_space(12.);
+                                settings_group(ui, language.text("远程权限"), |ui| {
                                     remote_access_setting(
                                         ui,
                                         language,
@@ -3686,6 +3822,18 @@ impl Desktop {
             self.save_cli_path_settings(ctx);
         } else if save {
             self.save_proxy_settings(ctx);
+        }
+        if refresh_account {
+            self.refresh_account_info(ctx);
+        }
+        if open_privacy {
+            self.open_privacy_dialog(ctx);
+        }
+        if do_logout {
+            self.logout_cloud_account(ctx);
+        }
+        if do_delete_account {
+            self.delete_cloud_account(ctx);
         }
     }
 
@@ -4008,7 +4156,6 @@ impl Desktop {
     }
 
     fn devices(&mut self, ctx: &egui::Context) {
-        let palette = Palette::from_context(ctx);
         let language = self.language;
         let backdrop_id = egui::Id::new("device connection backdrop");
         if !self.pair_dialog {
@@ -4017,17 +4164,16 @@ impl Desktop {
         }
         let open_t = ctx.animate_bool_with_time(backdrop_id, true, 0.18);
         let remote = self.gateway.remote().status();
-        let device_url = remote.device_url.as_deref().filter(|_| remote.connected);
-        let code = self.gateway.pairing_code();
-        if let Some(address) = device_url {
-            let link = pairing_link(address, &code);
+        let pairing = self.gateway.pairing_window_status();
+        if let Some(link) = pairing.invite_link.as_deref() {
             if self.pairing_qr.as_ref().is_none_or(|qr| qr.link != link) {
-                self.pairing_qr = Some(PairingQr::new(ctx, link));
+                self.pairing_qr = Some(PairingQr::new(ctx, link.to_owned()));
             }
         } else {
             self.pairing_qr = None;
         }
-        let local_link = pairing_link(self.gateway.local_url(), &code);
+        let local_code = self.gateway.pairing_code();
+        let local_link = pairing_link(self.gateway.local_url(), &local_code);
         let mut tab = self.device_tab;
         let modal = show_device_modal(
             ctx,
@@ -4035,42 +4181,9 @@ impl Desktop {
             remote.connected,
             &remote.detail,
             open_t,
-            |ui, tab| match (tab, device_url) {
-                (DeviceTab::Connect, _) => self.connect_to_device(ui),
-                (DeviceTab::PairThisComputer, Some(address)) => {
-                    pairing_card(
-                        ui,
-                        self.pairing_qr.as_ref().and_then(|qr| qr.texture.as_ref()),
-                        address,
-                        &code,
-                    );
-                    ui.add_space(4.);
-                    egui::CollapsingHeader::new(language.text("中继设置"))
-                        .id_salt("relay server")
-                        .show(ui, |ui| self.relay_fields(ui));
-                }
-                (DeviceTab::PairThisComputer, None) => {
-                    surface(palette, palette.canvas, Margin::same(14)).show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(
-                            RichText::new(language.text("让其他设备连接本机"))
-                                .size(16.)
-                                .strong(),
-                        );
-                        ui.label(
-                            RichText::new(language.text("连接中继服务器后即可显示配对二维码。"))
-                                .color(palette.muted)
-                                .size(13.),
-                        );
-                        ui.label(
-                            RichText::new(language.text(&remote.detail))
-                                .color(palette.warn)
-                                .size(13.),
-                        );
-                        ui.add_space(4.);
-                        self.relay_fields(ui);
-                    });
-                }
+            |ui, tab| match tab {
+                DeviceTab::Connect => self.connect_to_device(ui),
+                DeviceTab::PairThisComputer => self.pair_this_computer(ui, &remote, &pairing),
             },
             |ui| {
                 if ui.button(language.text("打开本机网页")).clicked() {
@@ -4085,9 +4198,405 @@ impl Desktop {
         );
         self.device_tab = tab;
         if modal.inner || modal.should_close() {
+            self.gateway.cancel_pairing_window();
             self.pair_dialog = false;
             self.pairing_qr = None;
         }
+    }
+
+    fn pair_this_computer(
+        &mut self,
+        ui: &mut Ui,
+        remote: &crate::web::RemoteConfig,
+        pairing: &crate::web::PairingWindowStatus,
+    ) {
+        let palette = Palette::of(ui);
+        let language = Language::in_ui(ui);
+
+        if let Some(notice) = &remote.migration_notice {
+            surface(palette, palette.canvas, Margin::same(12)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(Label::new(RichText::new(language.text(notice)).color(palette.warn).size(12.5)).wrap());
+            });
+            ui.add_space(6.);
+        }
+
+        let Some(acct) = self.gateway.remote_account() else {
+            self.render_login_gate(ui, "让其他设备连接这台电脑");
+            return;
+        };
+
+        // 1. Local confirmation card whenever a client is waiting for approval
+        if let Some(pending) = &pairing.pending {
+            surface(palette, palette.tint, Margin::same(14))
+                .stroke(Stroke::new(1.5, palette.accent))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(language.text("新设备请求连接这台电脑"))
+                            .size(16.)
+                            .strong(),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "{} ({})",
+                            pending.client_name, pending.client_type
+                        ))
+                        .size(14.)
+                        .strong(),
+                    );
+                    ui.add_space(4.);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(language.text("两端核对码")).color(palette.muted));
+                        ui.label(
+                            RichText::new(&pending.verification_code)
+                                .monospace()
+                                .size(22.)
+                                .strong()
+                                .color(palette.accent),
+                        );
+                    });
+                    ui.add_space(4.);
+                    ui.add(
+                        Label::new(
+                            RichText::new(language.text(
+                                "允许后，该设备可以远程查看会话并发起任务。请确认核对码与对方设备一致。",
+                            ))
+                            .size(12.5)
+                            .color(palette.warn),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(8.);
+                    ui.horizontal(|ui| {
+                        if solid(ui, palette.accent, palette.accent_hover, |ui| {
+                            ui.add(
+                                Button::new(
+                                    RichText::new(language.text("允许")).color(palette.on_accent),
+                                )
+                                .min_size(vec2(84., 32.)),
+                            )
+                        })
+                        .clicked()
+                        {
+                            if let Err(err) = self.gateway.approve_pending_pairing(&pending.request_id) {
+                                self.relay_note = Some(err);
+                            } else {
+                                self.relay_note = None;
+                            }
+                        }
+                        if ui
+                            .add(Button::new(language.text("拒绝")).min_size(vec2(84., 32.)))
+                            .clicked()
+                        {
+                            let _ = self.gateway.deny_pending_pairing(&pending.request_id);
+                        }
+                    });
+                });
+            ui.add_space(8.);
+        }
+
+        // 2. Active pairing window (default closed; opened on demand via "添加设备")
+        surface(palette, palette.canvas, Margin::same(14)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(language.text("添加设备")).size(15.5).strong());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if pairing.active {
+                        if ui.button(language.text("取消")).clicked() {
+                            self.gateway.cancel_pairing_window();
+                        }
+                    } else if solid(ui, palette.accent, palette.accent_hover, |ui| {
+                        ui.add(
+                            Button::new(
+                                RichText::new(language.text("添加设备")).color(palette.on_accent),
+                            )
+                            .min_size(vec2(0., 30.)),
+                        )
+                    })
+                    .clicked()
+                    {
+                        self.relay_note = self.gateway.open_pairing_window().err();
+                    }
+                });
+            });
+            if pairing.active {
+                ui.label(
+                    RichText::new(language.format(
+                        "一次性邀请有效中，剩余 {secs} 秒。关闭窗口或重启后立即失效。",
+                        &[("secs", &pairing.remaining_secs.to_string())],
+                    ))
+                    .size(12.5)
+                    .color(palette.muted),
+                );
+                ui.add_space(6.);
+                if let Some(link) = &pairing.invite_link {
+                    invite_card(
+                        ui,
+                        self.pairing_qr.as_ref().and_then(|qr| qr.texture.as_ref()),
+                        link,
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(language.text("正在等待中继上线以生成完整邀请链接…"))
+                            .color(palette.warn)
+                            .size(12.5),
+                    );
+                }
+            } else {
+                ui.label(
+                    RichText::new(language.text(
+                        "平时关闭配对。点击「添加设备」生成 2 分钟有效的一次性邀请，新客户端请求连接时需在本机点击确认。",
+                    ))
+                    .size(12.5)
+                    .color(palette.muted),
+                );
+            }
+        });
+
+        ui.add_space(8.);
+
+        // 3. Authorized devices list & revocation (only show active devices; revoked records remain in SQLite for enforcement)
+        let clients: Vec<_> = self
+            .gateway
+            .authorized_clients()
+            .into_iter()
+            .filter(|c| c.status == "active")
+            .collect();
+        let active_count = clients.len();
+        surface(palette, palette.canvas, Margin::same(14)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(language.format(
+                        "已授权设备（{count}）",
+                        &[("count", &active_count.to_string())],
+                    ))
+                    .size(15.5)
+                    .strong(),
+                );
+                if active_count > 0 {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .button(RichText::new(language.text("全部撤销")).color(palette.warn))
+                            .clicked()
+                        {
+                            match self.gateway.revoke_all_clients() {
+                                Ok(report) => {
+                                    self.revocation_report = Some(report);
+                                    self.revocation_error = None;
+                                }
+                                Err(err) => self.revocation_error = Some(err),
+                            }
+                        }
+                    });
+                }
+            });
+            if clients.is_empty() {
+                ui.label(
+                    RichText::new(language.text("暂无已授权的远程客户端。"))
+                        .size(12.5)
+                        .color(palette.muted),
+                );
+            } else {
+                for client in &clients {
+                    ui.add_space(6.);
+                    ui.separator();
+                    ui.add_space(4.);
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} · {} · {}",
+                                    client.name,
+                                    client.client_type,
+                                    language.text("已授权"),
+                                ))
+                                .strong()
+                                .size(13.),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}: {}  |  {}: {}",
+                                    language.text("授权时间"),
+                                    format_unix_time(client.authorized_at),
+                                    language.text("最近使用"),
+                                    format_unix_time(client.last_used_at),
+                                ))
+                                .size(11.5)
+                                .color(palette.muted),
+                            );
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .button(RichText::new(language.text("撤销")).color(palette.warn))
+                                .clicked()
+                            {
+                                match self.gateway.revoke_client(&client.client_id) {
+                                    Ok(report) => {
+                                        self.revocation_report = Some(report);
+                                        self.revocation_error = None;
+                                    }
+                                    Err(err) => self.revocation_error = Some(err),
+                                }
+                            }
+                        });
+                    });
+                }
+            }
+            if let Some(report) = &self.revocation_report {
+                ui.add_space(6.);
+                let stopped = report
+                    .stopped_runs
+                    .iter()
+                    .filter(|r| r.stop_requested)
+                    .count();
+                let already = report
+                    .stopped_runs
+                    .iter()
+                    .filter(|r| r.already_finished)
+                    .count();
+                let summary = format!(
+                    "已撤销 {} 台设备：断开 {} 条实时连接，取消 {} 条排队消息与 {} 条待审批动作，向 {} 个运行中任务发送停止请求（{} 个已结束）。已写入本地的文件或已完成的 Git 操作不会回滚。",
+                    report.revoked_clients,
+                    report.closed_streams,
+                    report.cancelled_queued,
+                    report.cancelled_approvals,
+                    stopped,
+                    already,
+                );
+                ui.add(Label::new(RichText::new(summary).size(12.).color(palette.muted)).wrap());
+            }
+            if let Some(err) = &self.revocation_error {
+                ui.label(RichText::new(language.text(err)).color(palette.warn));
+            }
+        });
+
+        ui.add_space(8.);
+
+        // 4. Relay & account details
+        egui::CollapsingHeader::new(language.text("中继与账号"))
+            .id_salt("relay server")
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{}: {} ({})",
+                        language.text("已登录"),
+                        super::account::provider_display_name(&acct.provider),
+                        acct.relay_url
+                    ))
+                    .size(12.5)
+                    .color(palette.muted),
+                );
+                ui.add(
+                    Label::new(
+                        RichText::new(language.text(
+                            "任务内容、附件与文件预览通过此中继转发，中继服务器可读取转发内容。",
+                        ))
+                        .size(12.)
+                        .color(palette.muted),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(6.);
+                ui.horizontal(|ui| {
+                    if ui.button(language.text("数据与隐私")).clicked() {
+                        self.open_privacy_dialog(ui.ctx());
+                    }
+                    if ui.button(language.text("退出登录")).clicked() {
+                        self.logout_cloud_account(ui.ctx());
+                    }
+                });
+            });
+    }
+
+    fn render_login_gate(&mut self, ui: &mut Ui, heading: &str) {
+        let palette = Palette::of(ui);
+        let language = Language::in_ui(ui);
+        surface(palette, palette.canvas, Margin::same(14)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(language.text(heading)).size(16.).strong());
+            ui.add_space(4.);
+            ui.label(
+                RichText::new(language.text("中继服务器地址"))
+                    .color(palette.muted)
+                    .size(12.5),
+            );
+            input::text_edit(
+                ui,
+                TextEdit::singleline(&mut self.relay_url)
+                    .desired_width(f32::INFINITY)
+                    .margin(Margin::symmetric(9, 7))
+                    .hint_text("https://relay.naro.chat"),
+                false,
+            );
+            let normalized = crate::web::normalize_relay_url(&self.relay_url).ok();
+            let needs_ack = normalized.as_deref().is_some_and(|u| {
+                self.relay_acknowledged_url.as_deref() != Some(u)
+            });
+            if let Some(target_url) = &normalized {
+                ui.add_space(6.);
+                surface(palette, palette.tint, Margin::same(10)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(
+                        Label::new(
+                            RichText::new(language.format(
+                                "将连接中继：{url}。任务内容、附件和文件预览会经过这台服务器转发，当前中继可以读取转发内容。官方服务和自托管实例分别遵循各自的日志与保留规则。",
+                                &[("url", target_url)],
+                            ))
+                            .size(12.)
+                            .color(palette.muted),
+                        )
+                        .wrap(),
+                    );
+                    if needs_ack {
+                        ui.add_space(4.);
+                        if ui.button(language.text("我已知晓并继续使用此中继")).clicked() {
+                            self.relay_acknowledged_url = Some(target_url.clone());
+                        }
+                    }
+                });
+            }
+            ui.add_space(8.);
+            let can_login = normalized.is_some() && !needs_ack && self.login_pending.is_none();
+            for (provider_id, label) in [
+                ("google", "使用 Google 继续"),
+                ("github", "使用 GitHub 继续"),
+                ("apple", "使用 Apple 继续"),
+                ("x", "使用 X 继续"),
+            ] {
+                if ui
+                    .add_enabled(
+                        can_login,
+                        Button::new(RichText::new(language.text(label)).strong())
+                            .min_size(vec2(ui.available_width(), 34.)),
+                    )
+                    .clicked()
+                {
+                    self.start_relay_login(ui.ctx(), provider_id);
+                }
+                ui.add_space(4.);
+            }
+            ui.add_space(4.);
+            if ui.link(language.text("数据与隐私")).clicked() {
+                self.open_privacy_dialog(ui.ctx());
+            }
+            if self.login_pending.is_some() {
+                ui.add_space(6.);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(language.text("正在等待浏览器完成登录…"));
+                    if ui.button(language.text("取消")).clicked() {
+                        self.login_pending = None;
+                        self.relay_note = None;
+                    }
+                });
+            }
+            if let Some(note) = &self.relay_note {
+                ui.add_space(4.);
+                ui.add(Label::new(RichText::new(language.text(note)).color(palette.warn)).wrap());
+            }
+        });
     }
 
     fn connect_to_device(&mut self, ui: &mut Ui) {
@@ -4095,6 +4604,10 @@ impl Desktop {
         let language = Language::in_ui(ui);
         let pending = self.target_device_pending;
         let can_switch = self.can_switch_workspace();
+        if self.gateway.remote_account().is_none() {
+            self.render_login_gate(ui, "登录后访问你的远程电脑");
+            return;
+        }
         surface(palette, palette.canvas, Margin::same(14)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             if let Some(device) = &self.remote {
@@ -4135,71 +4648,371 @@ impl Desktop {
                 ui.add_space(5.);
                 ui.separator();
             }
-            if remote_pairing_form(
+
+            // My computers from relay
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(language.text("我的电脑")).strong());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add_enabled(!self.account_loading, Button::new(language.text("刷新")))
+                        .clicked()
+                    {
+                        self.refresh_account_info(ui.ctx());
+                    }
+                });
+            });
+            let my_device_id = self.gateway.device_id();
+            let mut clicked_device_url = None;
+            if let Some(info) = &self.account_info {
+                let others: Vec<_> = info
+                    .devices
+                    .iter()
+                    .filter(|d| d.id != my_device_id)
+                    .collect();
+                if others.is_empty() {
+                    ui.label(
+                        RichText::new(language.text("账号下还没有其他已绑定电脑。"))
+                            .size(12.5)
+                            .color(palette.muted),
+                    );
+                } else {
+                    for dev in others {
+                        ui.horizontal(|ui| {
+                            let status = if dev.online {
+                                language.text("在线")
+                            } else {
+                                language.text("离线")
+                            };
+                            ui.label(format!("{} ({})", dev.name, status));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add_enabled(
+                                        dev.online && can_switch && !pending,
+                                        Button::new(language.text("连接")),
+                                    )
+                                    .clicked()
+                                {
+                                    clicked_device_url = Some(dev.device_url.clone());
+                                }
+                            });
+                        });
+                    }
+                }
+            } else if !self.account_loading {
+                self.refresh_account_info(ui.ctx());
+            }
+            if let Some(url) = clicked_device_url {
+                self.connect_known_device(ui.ctx(), url);
+            }
+
+            ui.add_space(8.);
+            ui.separator();
+            ui.add_space(8.);
+
+            // Pending local confirmation status
+            if let Some(code) = self
+                .pending_remote_pairing
+                .as_ref()
+                .map(|w| w.verification_code.clone())
+            {
+                let mut cancel_wait = false;
+                surface(palette, palette.tint, Margin::same(12)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new(language.text("等待目标电脑确认…")).strong());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(language.text("核对码")).color(palette.muted));
+                        ui.label(
+                            RichText::new(&code)
+                                .monospace()
+                                .size(22.)
+                                .strong()
+                                .color(palette.accent),
+                        );
+                    });
+                    ui.label(
+                        RichText::new(language.text("请在目标电脑核对上方验证码并点击「允许」。"))
+                            .size(12.5)
+                            .color(palette.muted),
+                    );
+                    if ui.button(language.text("取消")).clicked() {
+                        cancel_wait = true;
+                    }
+                });
+                if cancel_wait {
+                    self.pending_remote_pairing = None;
+                }
+                return;
+            }
+
+            // Invite link form for first-time authorization
+            ui.add(
+                Label::new(
+                    RichText::new(language.text(
+                        "首次连接新电脑：请在目标电脑打开「设备连接 → 本机配对」，点击「添加设备」并粘贴完整邀请链接。",
+                    ))
+                    .size(12.5)
+                    .color(palette.muted),
+                )
+                .wrap(),
+            );
+            ui.add_space(4.);
+            let invite_input = ui
+                .add_enabled_ui(!pending, |ui| {
+                    input::text_edit(
+                        ui,
+                        TextEdit::singleline(&mut self.target_device_url)
+                            .desired_width(f32::INFINITY)
+                            .margin(Margin::symmetric(9, 7))
+                            .hint_text(
+                                RichText::new("https://…/devices/…/#invite=v2.…")
+                                    .color(palette.muted),
+                            ),
+                        false,
+                    )
+                })
+                .inner;
+            if invite_input.changed() {
+                self.target_device_error = None;
+            }
+            let can_pair = can_switch && !self.target_device_url.trim().is_empty() && !pending;
+            ui.add_space(6.);
+            if action_dialog_primary(
                 ui,
-                &mut self.target_device_url,
-                &mut self.target_device_code,
-                &mut self.target_device_error,
-                pending,
-                can_switch,
+                language.text(if pending { "正在申请配对…" } else { "申请配对连接" }),
+                can_pair,
             ) {
-                self.connect_device(ui.ctx());
+                self.connect_device_by_invite(ui.ctx());
+            }
+            if let Some(error) = &self.target_device_error {
+                ui.add_space(4.);
+                ui.add(Label::new(RichText::new(language.text(error)).color(palette.warn)).wrap());
             }
         });
     }
 
-    fn relay_fields(&mut self, ui: &mut Ui) {
-        let palette = Palette::of(ui);
-        let language = Language::in_ui(ui);
-        ui.label(
-            RichText::new(language.text("服务器地址"))
-                .color(palette.muted)
-                .size(12.5),
-        );
-        input::text_edit(
-            ui,
-            TextEdit::singleline(&mut self.relay_url)
-                .desired_width(f32::INFINITY)
-                .margin(Margin::symmetric(9, 7))
-                .hint_text("https://naro.example.com"),
-            false,
-        );
-        ui.label(
-            RichText::new(language.text("连接密钥"))
-                .color(palette.muted)
-                .size(12.5),
-        );
-        input::text_edit(
-            ui,
-            TextEdit::singleline(&mut self.relay_token)
-                .desired_width(f32::INFINITY)
-                .margin(Margin::symmetric(9, 7)),
-            true,
-        );
-        let connect = if cfg!(windows) {
-            language.text("保存并连接")
-        } else {
-            language.text("连接")
-        };
-        if solid(ui, palette.accent, palette.accent_hover, |ui| {
-            ui.add(
-                Button::new(RichText::new(connect).color(palette.on_accent))
-                    .min_size(vec2(0., 33.)),
-            )
-        })
-        .clicked()
-        {
-            let token = std::mem::take(&mut self.relay_token);
-            self.relay_note = self
-                .gateway
-                .remote()
-                .connect_from_desktop(&self.relay_url, token)
-                .err();
+    fn pending_pairing_modal(&mut self, ctx: &egui::Context) {
+        if self.gateway.remote().status().connected {
+            ctx.request_repaint_after(Duration::from_millis(600));
         }
-        if let Some(note) = &self.relay_note {
-            ui.label(RichText::new(language.text(note)).color(palette.warn));
+        let Some(pending) = self.gateway.pairing_window_status().pending else {
+            return;
+        };
+        let palette = Palette::from_context(ctx);
+        let language = self.language;
+        egui::Modal::new(egui::Id::new("naro pending pairing modal"))
+            .frame(popup(palette, Margin::same(22)).corner_radius(18))
+            .show(ctx, |ui| {
+                ui.set_width((ctx.content_rect().width() - 64.).clamp(300., 420.));
+                ui.label(
+                    RichText::new(language.text("新设备请求连接这台电脑"))
+                        .size(18.)
+                        .strong(),
+                );
+                ui.add_space(6.);
+                ui.label(
+                    RichText::new(format!("{} ({})", pending.client_name, pending.client_type))
+                        .size(14.)
+                        .color(palette.ink),
+                );
+                ui.add_space(10.);
+                ui.label(RichText::new(language.text("两端核对码")).size(12.).color(palette.muted));
+                ui.label(
+                    RichText::new(&pending.verification_code)
+                        .monospace()
+                        .size(28.)
+                        .strong()
+                        .color(palette.accent),
+                );
+                ui.add_space(8.);
+                ui.add(
+                    Label::new(
+                        RichText::new(language.text(
+                            "允许后，该设备可以远程查看会话并发起任务。请确认核对码与对方设备一致。",
+                        ))
+                        .size(12.5)
+                        .color(palette.muted),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(14.);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            Button::new(
+                                RichText::new(language.text("允许"))
+                                    .strong()
+                                    .color(palette.on_accent),
+                            )
+                            .fill(palette.accent)
+                            .min_size(vec2(104., 36.)),
+                        )
+                        .clicked()
+                    {
+                        match self.gateway.approve_pending_pairing(&pending.request_id) {
+                            Ok(client) => {
+                                self.relay_note = Some(format!("已授权设备：{}", client.name));
+                            }
+                            Err(err) => self.relay_note = Some(err),
+                        }
+                    }
+                    ui.add_space(8.);
+                    if ui
+                        .add(Button::new(language.text("拒绝")).min_size(vec2(96., 36.)))
+                        .clicked()
+                    {
+                        let _ = self.gateway.deny_pending_pairing(&pending.request_id);
+                        self.relay_note = Some("已拒绝该设备的配对请求。".into());
+                    }
+                });
+            });
+    }
+
+    fn privacy_modal(&mut self, ctx: &egui::Context) {
+        if !self.privacy_dialog {
+            return;
+        }
+        let palette = Palette::from_context(ctx);
+        let language = self.language;
+        let modal = egui::Modal::new(egui::Id::new("naro privacy modal"))
+            .frame(popup(palette, Margin::same(20)).corner_radius(18))
+            .show(ctx, |ui| {
+                ui.set_width((ctx.content_rect().width() - 64.).clamp(300., 520.));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(language.text("数据与隐私")).size(19.).strong());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        Icon::Close
+                            .button(ui, language.text("关闭"), palette.muted)
+                            .clicked()
+                    })
+                    .inner
+                })
+                .inner
+                .then_some(true)
+                .unwrap_or_else(|| {
+                    ui.add_space(8.);
+                    ui.add(
+                        Label::new(
+                            RichText::new(language.text(
+                                "Naro 会保存你的登录方式和平台提供的用户标识，用于识别你。连接电脑后，还会保存这台电脑与你的关联。",
+                            ))
+                            .strong(),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(8.);
+                    let relay_url = self
+                        .privacy_info
+                        .as_ref()
+                        .map(|p| p.relay_url.as_str())
+                        .unwrap_or(self.relay_url.as_str());
+                    ui.label(
+                        RichText::new(language.format("中继服务器：{url}", &[("url", relay_url)]))
+                            .size(12.5)
+                            .color(palette.muted),
+                    );
+                    ui.add_space(6.);
+                    ui.add(
+                        Label::new(
+                            RichText::new(language.text(
+                                "• 云端保存：内部用户 ID、第三方登录方式与稳定用户标识（默认不保存邮箱、姓名或头像）、名下电脑归属与可撤销接入凭证哈希、活跃登录会话哈希。",
+                            ))
+                            .size(12.5),
+                        )
+                        .wrap(),
+                    );
+                    ui.add(
+                        Label::new(
+                            RichText::new(language.text(
+                                "• 会话内容转发：任务提示词、回复、附件与文件预览通过 WSS 内存转发，不写入中继存储，但中继服务器在转发过程中可读取明文流量。",
+                            ))
+                            .size(12.5),
+                        )
+                        .wrap(),
+                    );
+                    let log_text = self
+                        .privacy_info
+                        .as_ref()
+                        .map(|p| p.proxy_logs.as_str())
+                        .unwrap_or(
+                            "• 代理访问日志：官方与自托管反向代理按各自配置保留标准访问日志；应用与代理不记录密码、令牌、Cookie、授权码、邀请秘密、任务正文或附件内容。",
+                        );
+                    ui.add(Label::new(RichText::new(log_text).size(12.5)).wrap());
+                    ui.add(
+                        Label::new(
+                            RichText::new(language.text(
+                                "• 账号删除：在「设置 → 登录与隐私」可随时删除 Naro 账号及云端数据并切断远程连接；本机项目文件与 CLI 历史不受影响。",
+                            ))
+                            .size(12.5),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(10.);
+                    ui.button(language.text("知道了")).clicked()
+                })
+            });
+        if modal.inner || modal.should_close() {
+            self.privacy_dialog = false;
         }
     }
+}
+
+fn invite_card(ui: &mut Ui, qr: Option<&egui::TextureHandle>, link: &str) {
+    let palette = Palette::of(ui);
+    let language = Language::in_ui(ui);
+    surface(palette, palette.tint, Margin::same(12))
+        .stroke(Stroke::new(1., palette.tint_line))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let height = if qr.is_some() { QR_DISPLAY_SIZE } else { 52. };
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), height),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    if let Some(texture) = qr {
+                        PairingQr::paint(texture, ui);
+                        ui.add_space(12.);
+                    }
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(language.text("扫码或复制完整邀请"))
+                                .size(15.5)
+                                .strong(),
+                        );
+                        ui.add(
+                            Label::new(
+                                RichText::new(language.text(
+                                    "新设备登录同一账号后扫码或粘贴下方完整邀请，然后在本机点击「允许」。",
+                                ))
+                                .size(12.5)
+                                .color(palette.muted),
+                            )
+                            .wrap(),
+                        );
+                    });
+                },
+            );
+            ui.add_space(6.);
+            ui.horizontal(|ui| {
+                if ui.button(language.text("复制完整邀请")).clicked() {
+                    ui.ctx().copy_text(link.to_owned());
+                }
+            });
+            ui.add(
+                Label::new(
+                    RichText::new(link)
+                        .monospace()
+                        .size(11.)
+                        .color(palette.muted),
+                )
+                .wrap(),
+            );
+        });
+}
+
+fn format_unix_time(ts: u64) -> String {
+    chrono::DateTime::from_timestamp(ts as i64, 0)
+        .map(|dt| dt.format("%Y-%m-%d %H:%M UTC").to_string())
+        .unwrap_or_else(|| ts.to_string())
 }
 
 fn show_device_modal(

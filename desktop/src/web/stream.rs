@@ -1,6 +1,7 @@
-use super::{ApiError, Web, live_snapshot};
+use super::{ApiError, RequestSource, Web, live_snapshot};
 use crate::service::{Run, RunRevision, Status};
 use axum::{
+    Extension,
     extract::{Path, State},
     http::{HeaderMap, StatusCode, header},
     response::{
@@ -16,6 +17,8 @@ use tokio::sync::watch;
 struct RunStream {
     web: Web,
     run: Arc<Run>,
+    client_id: Option<String>,
+    revocation: watch::Receiver<u64>,
     changes: watch::Receiver<RunRevision>,
     previous: Option<RunRevision>,
     text: String,
@@ -31,6 +34,7 @@ struct Delta<'a> {
 
 pub(super) async fn events(
     State(web): State<Web>,
+    Extension(source): Extension<RequestSource>,
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
@@ -50,10 +54,14 @@ pub(super) async fn events(
     }
     let run = web.service.run(&id).map_err(ApiError::missing)?;
     let changes = run.subscribe();
+    let revocation = web.auth.subscribe_revocation();
+    let client_id = source.client_id().map(str::to_owned);
     let stream = unfold(
         RunStream {
             web,
             run,
+            client_id,
+            revocation,
             changes,
             previous: None,
             text: String::new(),
@@ -69,17 +77,48 @@ pub(super) async fn events(
 }
 
 impl RunStream {
+    fn is_revoked(&self) -> bool {
+        self.client_id
+            .as_deref()
+            .is_some_and(|id| !self.web.auth.is_client_active(id))
+    }
+
     async fn next(&mut self) -> Option<Result<Event, axum::Error>> {
-        if self.finished {
+        if self.finished || self.is_revoked() {
             return None;
         }
         if let Some(previous) = self.previous {
             let unchanged = *self.changes.borrow_and_update() == previous;
             if unchanged {
-                self.changes.changed().await.ok()?;
+                loop {
+                    tokio::select! {
+                        changed = self.changes.changed() => {
+                            changed.ok()?;
+                            break;
+                        }
+                        rev = self.revocation.changed() => {
+                            if rev.is_err() || self.is_revoked() {
+                                return None;
+                            }
+                        }
+                    }
+                }
+            }
+            if self.is_revoked() {
+                return None;
             }
             // Group fragments that arrive within the same short burst.
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                rev = self.revocation.changed() => {
+                    if rev.is_err() || self.is_revoked() {
+                        return None;
+                    }
+                }
+            }
+        }
+        if self.is_revoked() {
+            return None;
         }
         let (revision, snapshot) = self.run.stream_snapshot();
         self.finished = snapshot.status != Status::Running;

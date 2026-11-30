@@ -321,6 +321,21 @@ final class NaroSmokeTests: XCTestCase {
         await expectSidebar(sidebar, visible: true)
         sidebar.tap()
         capture("03-live-conversation", app)
+
+        if #available(iOS 27, *) {
+            promptStart.press(forDuration: 0.9)
+            // Drag the trailing selection handle of the first word, "wait".
+            let selectedPromptFrame = prompt.frame
+            let selectionHandle = prompt.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(
+                dx: selectedPromptFrame.width * 0.21, dy: selectedPromptFrame.height * 1.25
+            ))
+            selectionHandle.press(
+                forDuration: 0.01, thenDragTo: selectionHandle.withOffset(CGVector(dx: 96, dy: 0)),
+                withVelocity: .slow, thenHoldForDuration: 0.2
+            )
+            await expectSidebar(sidebar, visible: false)
+        }
+
         app.buttons["conversation.stop"].tap()
         XCTAssertTrue(app.staticTexts["已停止"].waitForExistence(timeout: 8))
 

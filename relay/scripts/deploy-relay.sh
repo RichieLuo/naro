@@ -9,7 +9,7 @@ image="narolink-relay:$version"
 release="/opt/narolink/releases/$version"
 backup="/opt/narolink/.backups/compose-$version"
 preflight="naro-preflight-$version"
-domain="${3:-naro.bato.chat}"
+domain="${3:-relay.naro.chat}"
 [[ "$domain" =~ ^[a-zA-Z0-9.-]+$ ]]
 cd /opt/narolink
 exec 9>.deploy.lock

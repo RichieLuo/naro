@@ -6,8 +6,12 @@ struct NaroSettingsView: View {
     @Binding var language: NaroLanguage
     @Binding var appearance: NaroAppearance
     @Binding var pendingBehavior: String
+    let directory: DeviceDirectory
     let onDismiss: () -> Void
     @State private var expanded: Field?
+    @State private var showPrivacy = false
+    @State private var confirmDeleteAccount = false
+    @State private var accountError = ""
 
     private enum Field: String {
         case language, appearance, sendMode
@@ -96,6 +100,67 @@ struct NaroSettingsView: View {
                 field(.sendMode, title: language("回复期间的发送方式"),
                       hint: language("加入队列会在当前回复结束后发送。引导会话会把消息送入正在回复的当前轮。"))
             }
+            section(language("登录与隐私")) {
+                VStack(alignment: .leading, spacing: 10) {
+                    if let account = directory.account {
+                        Text(language("当前登录方式：{provider}", ["provider": account.provider.uppercased()]))
+                            .font(.system(size: 13.5, weight: .semibold))
+                        Text(language("名下电脑：{count} 台", ["count": String(directory.cloudDevices.count)]))
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(palette.muted)
+                        HStack(spacing: 10) {
+                            Button(language("数据与隐私")) { showPrivacy = true }
+                                .font(.system(size: 13, weight: .semibold))
+                            Spacer()
+                            Button(language("退出登录")) {
+                                Task { await directory.logoutCloudAccount() }
+                            }
+                            .font(.system(size: 13, weight: .semibold))
+                        }
+                        if confirmDeleteAccount {
+                            Text(language("将立即删除云端内部用户 ID、第三方登录关联、名下电脑绑定与活跃会话，并立即切断所有远程接入。反代访问日志与备份将按对应中继部署的保留规则自然清除。本机项目文件与 CLI 历史不会被删除。"))
+                                .font(.system(size: 12))
+                                .foregroundStyle(palette.muted)
+                            HStack(spacing: 10) {
+                                Button(language("取消")) { confirmDeleteAccount = false }
+                                    .font(.system(size: 13))
+                                Spacer()
+                                Button(language("确认永久删除"), role: .destructive) {
+                                    Task {
+                                        do {
+                                            try await directory.deleteCloudAccount()
+                                            confirmDeleteAccount = false
+                                        } catch {
+                                            accountError = error.localizedDescription
+                                        }
+                                    }
+                                }
+                                .font(.system(size: 13, weight: .semibold))
+                            }
+                        } else {
+                            Button(language("删除 Naro 账号及云端数据"), role: .destructive) {
+                                confirmDeleteAccount = true
+                                accountError = ""
+                            }
+                            .font(.system(size: 13, weight: .semibold))
+                        }
+                        if !accountError.isEmpty {
+                            Text(accountError).font(.caption).foregroundStyle(.red)
+                        }
+                    } else {
+                        Text(language("尚未登录 Naro 账号。"))
+                            .font(.system(size: 13))
+                            .foregroundStyle(palette.muted)
+                        RelayLoginSection(directory: directory, showPrivacy: { showPrivacy = true }, issue: $accountError)
+                        if !accountError.isEmpty {
+                            Text(accountError).font(.caption).foregroundStyle(.red)
+                        }
+                    }
+                }
+            }
+        }
+        .sheet(isPresented: $showPrivacy) {
+            NaroPrivacySheet(relayURL: directory.relayURLString)
         }
     }
 

@@ -6,7 +6,6 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -27,10 +26,12 @@ import (
 )
 
 const (
-	webLimit       = 18 << 20
-	maxWireBody    = 24 << 20
-	cookieDuration = 30 * 24 * 60 * 60
-	scopedCookie   = "narolink_device"
+	webLimit         = 18 << 20
+	maxWireBody      = 24 << 20
+	cookieDuration   = 30 * 24 * 60 * 60
+	scopedCookieV2   = "naro_device_v2"
+	legacyCookieName = "narolink_device"
+	desktopCookieV2  = "narolink_v2"
 
 	globalSlotsLimit   = 64
 	globalStreamsLimit = 64
@@ -42,19 +43,22 @@ const (
 )
 
 type command struct {
-	ID          string          `json:"id"`
-	Method      string          `json:"method"`
-	Path        string          `json:"path"`
-	Origin      string          `json:"origin,omitempty"`
-	ContentType string          `json:"content_type,omitempty"`
-	Cookie      string          `json:"cookie,omitempty"`
-	Body        json.RawMessage `json:"body,omitempty"`
-	Stream      bool            `json:"stream,omitempty"`
+	ID           string          `json:"id"`
+	Method       string          `json:"method"`
+	Path         string          `json:"path"`
+	Origin       string          `json:"origin,omitempty"`
+	ContentType  string          `json:"content_type,omitempty"`
+	Cookie       string          `json:"cookie,omitempty"`
+	UserID       string          `json:"user_id,omitempty"`
+	UserProvider string          `json:"user_provider,omitempty"`
+	Body         json.RawMessage `json:"body,omitempty"`
+	Stream       bool            `json:"stream,omitempty"`
 }
 
 type waiting struct {
-	work    command
-	context context.Context
+	work     command
+	clientID string
+	context  context.Context
 
 	session          *wsSession
 	wsHead           chan wsResponseHead
@@ -72,12 +76,30 @@ type waiting struct {
 	wsStreamClosed   bool
 }
 
+type relayOptions struct {
+	DatabaseURL      string
+	AllowMemoryStore bool
+	SessionSecret    string
+	TrustProxy       bool
+	RetentionNotice  string
+}
+
 type relay struct {
-	origin  string
-	host    string
-	secure  bool
-	token   [32]byte
-	assets  fs.FS
+	origin          string
+	host            string
+	secure          bool
+	sessionSecret   [32]byte
+	trustProxy      bool
+	retentionNotice string
+	assets          fs.FS
+	store           relayStore
+	oauth           *oauthManager
+
+	authLimiter     *rateLimiter
+	registerLimiter *rateLimiter
+	pairLimiter     *rateLimiter
+	wsLimiter       *rateLimiter
+
 	slots   chan struct{}
 	streams chan struct{}
 	uploads chan struct{}
@@ -90,6 +112,7 @@ type relay struct {
 
 type desktop struct {
 	key     [32]byte
+	ownerID string
 	slots   chan struct{}
 	streams chan struct{}
 	uploads chan struct{}
@@ -102,9 +125,10 @@ type desktop struct {
 	waiting   map[string]*waiting
 }
 
-func newDesktop(key [32]byte) *desktop {
+func newDesktop(key [32]byte, ownerID string) *desktop {
 	return &desktop{
 		key:      key,
+		ownerID:  ownerID,
 		slots:    make(chan struct{}, deviceSlotsLimit),
 		streams:  make(chan struct{}, deviceStreamsLimit),
 		uploads:  make(chan struct{}, deviceUploadsLimit),
@@ -121,14 +145,23 @@ func envVar(primary, legacy string) string {
 }
 
 func main() {
-	token := envVar("NARO_RELAY_TOKEN", "NAROLINK_RELAY_TOKEN")
-	if len(token) < 32 {
-		log.Fatal("NARO_RELAY_TOKEN must contain at least 32 characters")
+	if envVar("NARO_RELAY_TOKEN", "NAROLINK_RELAY_TOKEN") != "" {
+		log.Printf("WARNING: shared NARO_RELAY_TOKEN is deprecated and rejected for desktop WS connections; bind computers via user login instead")
 	}
-	gateway, err := newRelay(envVar("NARO_PUBLIC_URL", "NAROLINK_PUBLIC_URL"), token)
+	allowMemory := strings.EqualFold(strings.TrimSpace(os.Getenv("NARO_ALLOW_MEMORY_STORE")), "true") ||
+		strings.TrimSpace(os.Getenv("NARO_ALLOW_MEMORY_STORE")) == "1"
+	opts := relayOptions{
+		DatabaseURL:      strings.TrimSpace(envVar("NARO_DATABASE_URL", "DATABASE_URL")),
+		AllowMemoryStore: allowMemory,
+		SessionSecret:    strings.TrimSpace(os.Getenv("NARO_SESSION_SECRET")),
+		TrustProxy:       strings.EqualFold(strings.TrimSpace(os.Getenv("NARO_TRUST_PROXY")), "true") || strings.TrimSpace(os.Getenv("NARO_TRUST_PROXY")) == "1",
+		RetentionNotice:  strings.TrimSpace(os.Getenv("NARO_LOG_RETENTION_NOTICE")),
+	}
+	gateway, err := newRelayWithOptions(envVar("NARO_PUBLIC_URL", "NAROLINK_PUBLIC_URL"), opts)
 	if err != nil {
 		log.Fatal(err)
 	}
+	defer gateway.store.Close()
 	address := envVar("NARO_RELAY_ADDR", "NAROLINK_RELAY_ADDR")
 	if address == "" {
 		address = "127.0.0.1:7319"
@@ -149,7 +182,11 @@ func main() {
 	log.Fatal(server.ListenAndServe())
 }
 
-func newRelay(publicURL, token string) (*relay, error) {
+func newRelay(publicURL string) (*relay, error) {
+	return newRelayWithOptions(publicURL, relayOptions{AllowMemoryStore: true})
+}
+
+func newRelayWithOptions(publicURL string, opts relayOptions) (*relay, error) {
 	origin, err := url.Parse(publicURL)
 	if err != nil || origin.Host == "" || origin.User != nil || (origin.Path != "" && origin.Path != "/") ||
 		origin.RawQuery != "" || origin.Fragment != "" || origin.ForceQuery {
@@ -167,17 +204,45 @@ func newRelay(publicURL, token string) (*relay, error) {
 	if err != nil {
 		return nil, err
 	}
-	key := sha256.Sum256([]byte(token))
+	var store relayStore
+	if strings.TrimSpace(opts.DatabaseURL) != "" {
+		store, err = newPostgresRelayStore(context.Background(), opts.DatabaseURL)
+		if err != nil {
+			return nil, err
+		}
+	} else if opts.AllowMemoryStore {
+		store = newMemoryRelayStore()
+	} else {
+		return nil, fmt.Errorf("set NARO_DATABASE_URL to a PostgreSQL connection string (or set NARO_ALLOW_MEMORY_STORE=true for ephemeral testing)")
+	}
+	secret, err := store.LoadOrCreateSessionSecret(opts.SessionSecret)
+	if err != nil {
+		store.Close()
+		return nil, err
+	}
+	retention := opts.RetentionNotice
+	if retention == "" {
+		retention = "反代与服务端访问日志的保留期限取决于当前部署配置；应用与代理不记录授权码、令牌、Cookie、邀请秘密、任务正文或附件内容。"
+	}
+	fullOrigin := origin.Scheme + "://" + origin.Host
 	return &relay{
-		origin:  origin.Scheme + "://" + origin.Host,
-		host:    origin.Host,
-		secure:  secure,
-		token:   key,
-		assets:  assets,
-		slots:   make(chan struct{}, globalSlotsLimit),
-		streams: make(chan struct{}, globalStreamsLimit),
-		uploads: make(chan struct{}, globalUploadsLimit),
-		devices: make(map[string]*desktop),
+		origin:          fullOrigin,
+		host:            origin.Host,
+		secure:          secure,
+		sessionSecret:   secret,
+		trustProxy:      opts.TrustProxy,
+		retentionNotice: retention,
+		assets:          assets,
+		store:           store,
+		oauth:           newOAuthManager(fullOrigin, secure),
+		authLimiter:     newRateLimiter(30, time.Minute),
+		registerLimiter: newRateLimiter(15, time.Minute),
+		pairLimiter:     newRateLimiter(20, time.Minute),
+		wsLimiter:       newRateLimiter(30, time.Minute),
+		slots:           make(chan struct{}, globalSlotsLimit),
+		streams:         make(chan struct{}, globalStreamsLimit),
+		uploads:         make(chan struct{}, globalUploadsLimit),
+		devices:         make(map[string]*desktop),
 
 		wsReadTimeout: wsReadTimeout,
 	}, nil
@@ -200,18 +265,71 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	if r.secure {
 		w.Header().Set("Strict-Transport-Security", "max-age=86400")
 	}
+	path := req.URL.Path
 	switch {
-	case strings.HasPrefix(req.URL.Path, "/relay/"):
+	case strings.HasPrefix(path, "/relay/"):
 		w.Header().Set("Cache-Control", "no-store")
 		r.desktop(w, req)
-	case strings.HasPrefix(req.URL.Path, "/api/"):
+	case path == "/api/privacy":
 		w.Header().Set("Cache-Control", "no-store")
-		r.browser(w, req, nil, "/")
-	case strings.HasPrefix(req.URL.Path, "/devices/"):
+		r.handlePrivacyInfo(w, req)
+	case path == "/api/auth/providers":
+		w.Header().Set("Cache-Control", "no-store")
+		r.handleAuthProviders(w, req)
+	case strings.HasPrefix(path, "/api/auth/login/"):
+		w.Header().Set("Cache-Control", "no-store")
+		r.handleWebAuthLogin(w, req, strings.TrimPrefix(path, "/api/auth/login/"))
+	case strings.HasPrefix(path, "/api/auth/callback/"):
+		w.Header().Set("Cache-Control", "no-store")
+		r.handleAuthCallback(w, req, strings.TrimPrefix(path, "/api/auth/callback/"))
+	case path == "/api/auth/native/start":
+		w.Header().Set("Cache-Control", "no-store")
+		r.handleNativeAuthStart(w, req)
+	case path == "/api/auth/native/exchange":
+		w.Header().Set("Cache-Control", "no-store")
+		r.handleNativeAuthExchange(w, req)
+	case path == "/api/auth/logout":
+		w.Header().Set("Cache-Control", "no-store")
+		r.handleAuthLogout(w, req)
+	case path == "/api/account" || strings.HasPrefix(path, "/api/account/"):
+		w.Header().Set("Cache-Control", "no-store")
+		r.handleAccount(w, req)
+	case strings.HasPrefix(path, "/api/"):
+		w.Header().Set("Cache-Control", "no-store")
+		r.rootAPI(w, req)
+	case strings.HasPrefix(path, "/devices/"):
 		r.devicePage(w, req)
 	default:
-		r.static(w, req, strings.TrimPrefix(req.URL.Path, "/"))
+		r.static(w, req, strings.TrimPrefix(path, "/"))
 	}
+}
+
+func (r *relay) rootAPI(w http.ResponseWriter, req *http.Request) {
+	if req.URL.Path == "/api/access" && (req.Method == http.MethodGet || req.Method == http.MethodHead) {
+		sess, _, authenticated := r.authenticateUser(req)
+		resp := map[string]any{
+			"remote":           true,
+			"protocol_version": 2,
+			"authenticated":    authenticated,
+			"paired":           false,
+			"online":           false,
+			"relay_url":        r.origin,
+		}
+		if authenticated {
+			resp["user_id"] = sess.UserID
+			resp["provider"] = sess.Provider
+		}
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+	if req.URL.Path == "/api/pair" && req.Method == http.MethodPost {
+		writeJSON(w, http.StatusUpgradeRequired, map[string]any{
+			"code":  "upgrade_required",
+			"error": "旧版配对方式已停用，请升级 Naro 客户端、登录账号并通过目标电脑确认配对。",
+		})
+		return
+	}
+	fail(w, http.StatusUnauthorized, "请先登录并选择名下电脑")
 }
 
 func (r *relay) devicePage(w http.ResponseWriter, req *http.Request) {
@@ -226,7 +344,7 @@ func (r *relay) devicePage(w http.ResponseWriter, req *http.Request) {
 		r.static(w, req, "index.html")
 	case strings.HasPrefix(path, "api/"):
 		w.Header().Set("Cache-Control", "no-store")
-		r.browser(w, req, r.findDevice(id), scope)
+		r.browser(w, req, id, scope)
 	default:
 		http.NotFound(w, req)
 	}
@@ -243,15 +361,15 @@ func (r *relay) findDevice(id string) *desktop {
 	return r.devices[id]
 }
 
-func (r *relay) registerDevice(id string, key [32]byte) *desktop {
+func (r *relay) registerDevice(id string, key [32]byte, ownerID string) *desktop {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	target := r.devices[id]
-	if target == nil {
+	if target == nil || target.ownerID != ownerID {
 		if len(r.devices) >= maxTrackedDevices {
 			r.evictOldestOfflineLocked()
 		}
-		target = newDesktop(key)
+		target = newDesktop(key, ownerID)
 		r.devices[id] = target
 	} else {
 		target.mu.Lock()
@@ -294,10 +412,8 @@ func (r *relay) activeWSCount() int {
 }
 
 func (r *relay) desktop(w http.ResponseWriter, req *http.Request) {
-	bearer, ok := strings.CutPrefix(req.Header.Get("Authorization"), "Bearer ")
-	hash := sha256.Sum256([]byte(bearer))
-	if !ok || subtle.ConstantTimeCompare(hash[:], r.token[:]) != 1 {
-		fail(w, http.StatusUnauthorized, "桌面连接密钥错误")
+	if !r.wsLimiter.allow(r.clientIP(req)) {
+		fail(w, http.StatusTooManyRequests, "设备连接过于频繁，请稍后再试")
 		return
 	}
 	route, scoped := strings.CutPrefix(req.URL.Path, "/relay/devices/")
@@ -310,13 +426,23 @@ func (r *relay) desktop(w http.ResponseWriter, req *http.Request) {
 		http.NotFound(w, req)
 		return
 	}
+	bearer, hasBearer := strings.CutPrefix(req.Header.Get("Authorization"), "Bearer ")
+	if !hasBearer || bearer == "" {
+		fail(w, http.StatusUnauthorized, "缺少设备接入凭证，请重新登录并绑定本机")
+		return
+	}
+	rec, validToken := r.store.AuthenticateDeviceWS(id, strings.TrimSpace(bearer))
+	if !validToken {
+		fail(w, http.StatusUnauthorized, "设备接入凭证无效或已撤销，请重新登录并启用远程连接")
+		return
+	}
 	deviceKey, err := hex.DecodeString(req.Header.Get("X-Naro-Device-Key"))
 	digest := sha256.Sum256(deviceKey)
 	if err != nil || len(deviceKey) != 32 || id != hex.EncodeToString(digest[:16]) {
 		fail(w, http.StatusForbidden, "设备连接密钥不匹配")
 		return
 	}
-	r.desktopWS(w, req, id, [32]byte(deviceKey))
+	r.desktopWS(w, req, id, [32]byte(deviceKey), rec.UserID)
 }
 
 func (d *desktop) currentWS() *wsSession {
@@ -325,48 +451,180 @@ func (d *desktop) currentWS() *wsSession {
 	return d.ws
 }
 
-func (r *relay) browser(w http.ResponseWriter, req *http.Request, target *desktop, scope string) {
+func (d *desktop) abortClientJobs(clientID, reason string) {
+	if clientID == "" {
+		return
+	}
+	d.mu.Lock()
+	var victim []*waiting
+	for id, job := range d.waiting {
+		if job.clientID == clientID {
+			victim = append(victim, job)
+			delete(d.waiting, id)
+		}
+	}
+	d.mu.Unlock()
+	for _, job := range victim {
+		job.abortWS(reason)
+	}
+}
+
+func extractClientIDFromInner(inner string) string {
+	// Format: v2.<client_id>.<epoch>.<expires>.<nonce>.<sig>
+	parts := strings.Split(inner, ".")
+	if len(parts) == 6 && parts[0] == "v2" {
+		return parts[1]
+	}
+	return ""
+}
+
+func isPairingFlowPath(path string) bool {
+	switch path {
+	case "/api/pair/challenge", "/api/pair/request", "/api/pair/complete",
+		"/api/auth/renew/challenge", "/api/auth/renew":
+		return true
+	default:
+		return false
+	}
+}
+
+func isCookieIssuingPath(path string) bool {
+	return path == "/api/pair/complete" || path == "/api/auth/renew"
+}
+
+func (r *relay) browser(w http.ResponseWriter, req *http.Request, deviceID, scope string) {
 	write := req.Method == http.MethodPost
 	if !write && req.Method != http.MethodGet && req.Method != http.MethodHead {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	if write && req.Header.Get("Origin") != r.origin {
+	if write && !r.verifyWriteOrigin(req) {
 		fail(w, http.StatusForbidden, "请求来源不匹配")
 		return
 	}
+
 	prefix := strings.TrimSuffix(scope, "/")
 	path := strings.TrimPrefix(req.URL.Path, prefix)
-	pair := path == "/api/pair" && write
+
+	// Strictly enforce user login FIRST before checking device existence or online status.
+	sess, _, authenticated := r.authenticateUser(req)
+	if !authenticated {
+		if path == "/api/access" && !write {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{
+				"code":             "login_required",
+				"error":            "请先登录 Naro 账号",
+				"authenticated":    false,
+				"paired":           false,
+				"protocol_version": 2,
+			})
+			return
+		}
+		writeJSON(w, http.StatusUnauthorized, map[string]any{
+			"code":  "login_required",
+			"error": "请先登录 Naro 账号",
+		})
+		return
+	}
+
+	// Strictly enforce device ownership in relay store.
+	// Return 404 without revealing whether another user's device exists or is online.
+	rec, owned := r.store.GetDeviceOwnedBy(deviceID, sess.UserID)
+	if !owned {
+		writeJSON(w, http.StatusNotFound, map[string]any{
+			"code":  "device_not_found",
+			"error": "找不到这台电脑",
+		})
+		return
+	}
+
+	// Reject legacy 8-digit pairing endpoint cleanly.
+	if path == "/api/pair" && write {
+		writeJSON(w, http.StatusUpgradeRequired, map[string]any{
+			"code":  "upgrade_required",
+			"error": "当前客户端版本过旧，请升级 Naro 并通过目标电脑确认重新配对。",
+		})
+		return
+	}
+
+	// Reject legacy narolink_device cookie if no valid v2 cookie is present.
+	hasLegacyCookie := false
+	if legacy, err := req.Cookie(legacyCookieName); err == nil && legacy.Value != "" {
+		hasLegacyCookie = true
+	}
+
+	target := r.findDevice(deviceID)
 	var inner, name string
 	var paired, online, streaming bool
-	if target != nil {
-		inner, paired = target.unwrap(req, scopedCookie, scope)
+	if target != nil && target.ownerID == sess.UserID {
+		inner, paired = target.unwrapV2(req, scopedCookieV2, scope)
 		online, name, streaming = target.info()
 	}
+	if name == "" {
+		name = rec.Name
+	}
+
 	if path == "/api/access" && !write {
-		access := map[string]any{"paired": paired, "online": online}
-		if paired && name != "" {
+		access := map[string]any{
+			"authenticated":    true,
+			"user_id":          sess.UserID,
+			"provider":         sess.Provider,
+			"paired":           paired,
+			"online":           online,
+			"protocol_version": 2,
+		}
+		if name != "" {
 			access["name"] = name
+		}
+		if !paired && hasLegacyCookie {
+			access["reauth_required"] = true
 		}
 		writeJSON(w, http.StatusOK, access)
 		return
 	}
-	if !paired && !pair {
-		fail(w, http.StatusUnauthorized, "先和电脑配对")
-		return
-	}
+
 	if path == "/api/logout" && write {
-		http.SetCookie(w, &http.Cookie{Name: scopedCookie, Path: scope, MaxAge: -1, HttpOnly: true, Secure: r.secure, SameSite: http.SameSiteStrictMode})
+		http.SetCookie(w, &http.Cookie{Name: scopedCookieV2, Path: scope, MaxAge: -1, HttpOnly: true, Secure: r.secure, SameSite: http.SameSiteStrictMode})
+		http.SetCookie(w, &http.Cookie{Name: legacyCookieName, Path: scope, MaxAge: -1, HttpOnly: true, Secure: r.secure, SameSite: http.SameSiteStrictMode})
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
+
+	pairFlow := write && isPairingFlowPath(path)
+	if pairFlow {
+		if !r.pairLimiter.allow(sess.UserID + ":" + deviceID) {
+			fail(w, http.StatusTooManyRequests, "配对请求过于频繁，请稍后再试")
+			return
+		}
+	}
+
+	if !paired && !pairFlow {
+		if hasLegacyCookie {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{
+				"code":  "reauth_required",
+				"error": "旧版配对凭证已失效，请升级客户端并在目标电脑重新配对授权。",
+			})
+			return
+		}
+		writeJSON(w, http.StatusUnauthorized, map[string]any{
+			"code":  "pairing_required",
+			"error": "此设备尚未获得目标电脑授权，请先在目标电脑添加设备并确认配对。",
+		})
+		return
+	}
+
 	if !online || target == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
 			"error": "电脑未连接。请打开 Naro。", "online": false,
 		})
 		return
 	}
+
+	// Never allow local-only desktop management routes over relay.
+	if strings.HasPrefix(path, "/api/local/") {
+		fail(w, http.StatusForbidden, "此操作仅允许在目标电脑本机执行")
+		return
+	}
+
 	stream := req.Method == http.MethodGet && runEventPath(path)
 	deviceSlots := target.slots
 	globalSlots := r.slots
@@ -393,6 +651,9 @@ func (r *relay) browser(w http.ResponseWriter, req *http.Request, target *deskto
 		return
 	}
 	limit := int64(4096)
+	if pairFlow {
+		limit = 16 * 1024
+	}
 	followUp := strings.HasPrefix(path, "/api/runs/") && strings.HasSuffix(path, "/messages")
 	if write && (strings.HasPrefix(path, "/api/runs/") && strings.HasSuffix(path, "/answer") ||
 		path == "/api/git/action" || path == "/api/git/commit-message") {
@@ -435,16 +696,20 @@ func (r *relay) browser(w http.ResponseWriter, req *http.Request, target *deskto
 	}
 	key := hex.EncodeToString(id[:])
 	work := command{
-		ID:          key,
-		Method:      req.Method,
-		Path:        strings.TrimPrefix(req.URL.RequestURI(), prefix),
-		Origin:      req.Header.Get("Origin"),
-		ContentType: req.Header.Get("Content-Type"),
-		Body:        body,
-		Stream:      stream,
+		ID:           key,
+		Method:       req.Method,
+		Path:         strings.TrimPrefix(req.URL.RequestURI(), prefix),
+		Origin:       r.origin,
+		ContentType:  req.Header.Get("Content-Type"),
+		UserID:       sess.UserID,
+		UserProvider: sess.Provider,
+		Body:         body,
+		Stream:       stream,
 	}
+	clientID := ""
 	if paired {
-		work.Cookie = "narolink=" + inner
+		work.Cookie = desktopCookieV2 + "=" + inner
+		clientID = extractClientIDFromInner(inner)
 	}
 
 	ws := target.currentWS()
@@ -454,7 +719,7 @@ func (r *relay) browser(w http.ResponseWriter, req *http.Request, target *deskto
 		})
 		return
 	}
-	r.browserWS(w, req, target, ws, scope, pair, name, id, work)
+	r.browserWS(w, req, target, ws, scope, write && isCookieIssuingPath(path), clientID, id, work)
 }
 
 func (r *relay) browserWS(
@@ -463,14 +728,15 @@ func (r *relay) browserWS(
 	target *desktop,
 	ws *wsSession,
 	scope string,
-	pair bool,
-	name string,
+	expectCookie bool,
+	clientID string,
 	rawID [16]byte,
 	work command,
 ) {
 	key := work.ID
 	job := &waiting{
 		work:     work,
+		clientID: clientID,
 		context:  req.Context(),
 		session:  ws,
 		wsHead:   make(chan wsResponseHead, 1),
@@ -530,17 +796,40 @@ func (r *relay) browserWS(
 
 	select {
 	case head := <-job.wsHead:
-		if pair && head.status == http.StatusOK {
+		if expectCookie && head.status == http.StatusOK && head.setCookie != "" {
 			cookie, err := http.ParseSetCookie(head.setCookie)
-			if err != nil || cookie.Name != "narolink" || cookie.Value == "" {
-				fail(w, http.StatusBadGateway, "电脑没有完成配对")
-				return
+			if err == nil && cookie.Name == desktopCookieV2 && cookie.Value != "" {
+				http.SetCookie(w, &http.Cookie{
+					Name:     scopedCookieV2,
+					Value:    target.wrapV2(cookie.Value, scope),
+					Path:     scope,
+					MaxAge:   cookieDuration,
+					HttpOnly: true,
+					Secure:   r.secure,
+					SameSite: http.SameSiteStrictMode,
+				})
+				// Clear legacy cookie if present.
+				http.SetCookie(w, &http.Cookie{
+					Name:     legacyCookieName,
+					Value:    "",
+					Path:     scope,
+					MaxAge:   -1,
+					HttpOnly: true,
+					Secure:   r.secure,
+					SameSite: http.SameSiteStrictMode,
+				})
 			}
-			http.SetCookie(w, &http.Cookie{Name: scopedCookie, Value: target.wrap(cookie.Value, scope), Path: scope, MaxAge: cookieDuration, HttpOnly: true, Secure: r.secure, SameSite: http.SameSiteStrictMode})
-			if name != "" {
-				writeJSON(w, http.StatusOK, map[string]any{"paired": true, "name": name})
-				return
-			}
+		} else if head.status == http.StatusUnauthorized && clientID != "" {
+			// If desktop explicitly rejected/revoked the v2 credential, clear the scoped cookie.
+			http.SetCookie(w, &http.Cookie{
+				Name:     scopedCookieV2,
+				Value:    "",
+				Path:     scope,
+				MaxAge:   -1,
+				HttpOnly: true,
+				Secure:   r.secure,
+				SameSite: http.SameSiteStrictMode,
+			})
 		}
 		serveWSResponse(w, req, job, head)
 	case <-job.wsClosed:
@@ -559,9 +848,11 @@ func (d *desktop) info() (bool, string, bool) {
 	return d.ws != nil, d.name, d.streaming
 }
 
-func (d *desktop) sign(value []byte, scope string) []byte {
+func (d *desktop) signV2(value []byte, scope string) []byte {
 	tag := hmac.New(sha256.New, d.key[:])
-	tag.Write([]byte("narolink/device/v1\x00"))
+	tag.Write([]byte("narolink/device/v2\x00"))
+	tag.Write([]byte(d.ownerID))
+	tag.Write([]byte{0})
 	if scope != "/" {
 		tag.Write([]byte(scope))
 	}
@@ -569,14 +860,14 @@ func (d *desktop) sign(value []byte, scope string) []byte {
 	return tag.Sum(nil)
 }
 
-func (d *desktop) wrap(inner, scope string) string {
+func (d *desktop) wrapV2(inner, scope string) string {
 	value := []byte(inner)
-	return base64.RawURLEncoding.EncodeToString(append(value, d.sign(value, scope)...))
+	return base64.RawURLEncoding.EncodeToString(append(value, d.signV2(value, scope)...))
 }
 
-func (d *desktop) unwrap(req *http.Request, name, scope string) (string, bool) {
+func (d *desktop) unwrapV2(req *http.Request, name, scope string) (string, bool) {
 	cookie, err := req.Cookie(name)
-	if err != nil || len(cookie.Value) > 256 {
+	if err != nil || len(cookie.Value) > 512 {
 		return "", false
 	}
 	decoded, err := base64.RawURLEncoding.DecodeString(cookie.Value)
@@ -584,15 +875,20 @@ func (d *desktop) unwrap(req *http.Request, name, scope string) (string, bool) {
 		return "", false
 	}
 	value, tag := decoded[:len(decoded)-sha256.Size], decoded[len(decoded)-sha256.Size:]
-	if !hmac.Equal(d.sign(value, scope), tag) {
+	if !hmac.Equal(d.signV2(value, scope), tag) {
 		return "", false
 	}
-	expires, _, active := strings.Cut(string(value), ".")
-	deadline, err := strconv.ParseInt(expires, 10, 64)
-	if !active || err != nil || deadline < time.Now().Unix() {
+	// Format: v2.<client_id>.<epoch>.<expires>.<nonce>.<sig>
+	inner := string(value)
+	parts := strings.Split(inner, ".")
+	if len(parts) != 6 || parts[0] != "v2" {
 		return "", false
 	}
-	return string(value), true
+	deadline, err := strconv.ParseInt(parts[3], 10, 64)
+	if err != nil || deadline < time.Now().Unix() {
+		return "", false
+	}
+	return inner, true
 }
 
 func (r *relay) static(w http.ResponseWriter, req *http.Request, name string) {

@@ -84,6 +84,329 @@ const scanDialog = $("scan-dialog");
 const scanVideo = $("scan-video");
 const scanStatus = $("scan-status");
 let scanSession = null;
+const privacyDialog = $("privacy-dialog");
+const clientIdsKey = "narolink.client-ids.v2";
+let remoteRelayMode = false;
+let cloudAccount = null;
+let activePairingPoll = null;
+let webCryptoDb = null;
+
+function isLoopbackOrigin() {
+  return location.protocol === "http:" && ["127.0.0.1", "[::1]", "localhost"].includes(location.hostname);
+}
+
+function savedClientIds() {
+  try {
+    return new Map(Object.entries(JSON.parse(localStorage.getItem(clientIdsKey) || "{}")));
+  } catch {
+    return new Map();
+  }
+}
+
+function rememberClientId(scope, clientId) {
+  const map = savedClientIds();
+  if (!clientId) map.delete(scope);
+  else map.set(scope, clientId);
+  localStorage.setItem(clientIdsKey, JSON.stringify(Object.fromEntries(map)));
+}
+
+function toBase64Url(bytes) {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function openCryptoDb() {
+  webCryptoDb ??= new Promise(resolve => {
+    const req = indexedDB.open("naro-client-crypto-v2", 1);
+    req.onupgradeneeded = () => { req.result.createObjectStore("keys"); };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => resolve(null);
+  }).catch(() => null);
+  return webCryptoDb;
+}
+
+async function getOrCreateWebKeypair() {
+  if (!crypto?.subtle) throw new Error("当前浏览器环境不支持 Web Crypto 安全密钥（需要 HTTPS）。");
+  const db = await openCryptoDb();
+  if (db) {
+    const existing = await new Promise(resolve => {
+      const tx = db.transaction("keys", "readonly");
+      const req = tx.objectStore("keys").get("p256");
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => resolve(null);
+    });
+    if (existing?.privateKey && existing?.publicKeyRaw instanceof Uint8Array) {
+      return existing;
+    }
+  }
+  const pair = await crypto.subtle.generateKey(
+    {name: "ECDSA", namedCurve: "P-256"},
+    false,
+    ["sign", "verify"]
+  );
+  const rawPub = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
+  const record = {privateKey: pair.privateKey, publicKeyRaw: rawPub, publicKeyB64: toBase64Url(rawPub)};
+  if (db) {
+    await new Promise(resolve => {
+      const tx = db.transaction("keys", "readwrite");
+      tx.objectStore("keys").put(record, "p256");
+      tx.oncomplete = tx.onerror = tx.onabort = () => resolve();
+    });
+  }
+  return record;
+}
+
+async function signWebMessage(messageBytes) {
+  const {privateKey} = await getOrCreateWebKeypair();
+  const sig = await crypto.subtle.sign({name: "ECDSA", hash: "SHA-256"}, privateKey, messageBytes);
+  return toBase64Url(new Uint8Array(sig));
+}
+
+function concatBytes(...parts) {
+  const total = parts.reduce((acc, p) => acc + p.length, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const p of parts) {
+    out.set(p, offset);
+    offset += p.length;
+  }
+  return out;
+}
+
+function parseV2Invite(raw) {
+  const text = (raw || "").trim();
+  const fromToken = (scopePath, token) => {
+    const parts = token.split(".");
+    if (parts.length !== 3 || parts[0] !== "v2" || !/^[\da-f]{32}$/.test(parts[1]) || parts[2].length < 32) {
+      return null;
+    }
+    return {scope: scopePath, invite_id: parts[1], invite_secret: parts[2]};
+  };
+  if (text.startsWith("v2.")) {
+    return devicePrefix ? fromToken(deviceScope, text) : null;
+  }
+  const url = connectionAddress(text);
+  if (!url || !url.hash.startsWith("#invite=")) return null;
+  if (url.origin !== location.origin) return null;
+  const parsed = fromToken(url.pathname, url.hash.slice(8));
+  return parsed ? {...parsed, url} : null;
+}
+
+function browserClientName() {
+  const ua = navigator.userAgent || "";
+  if (/iPhone/i.test(ua)) return "iPhone 浏览器";
+  if (/iPad/i.test(ua)) return "iPad 浏览器";
+  if (/Android/i.test(ua)) return "Android 浏览器";
+  if (/Macintosh/i.test(ua)) return "Mac 浏览器";
+  if (/Windows/i.test(ua)) return "Windows 浏览器";
+  return "网页浏览器";
+}
+
+async function openPrivacyDialog() {
+  privacyDialog.showModal();
+  try {
+    const resp = await fetch("/api/privacy", {cache: "no-store"});
+    if (resp.ok) {
+      const info = await resp.json();
+      if (info.relay_url) setText($("privacy-relay-url"), t("中继服务器：{url}", {url: info.relay_url}));
+      if (info.forwarded_content) setText($("privacy-forwarded"), info.forwarded_content);
+      if (info.proxy_logs) setText($("privacy-logs"), info.proxy_logs);
+      if (info.deletion_policy) setText($("privacy-deletion"), info.deletion_policy);
+    }
+  } catch {}
+}
+
+function updateGateMode() {
+  const loginSection = $("auth-login-section");
+  const remoteSection = $("remote-pair-section");
+  const localSection = $("local-pair-section");
+  const gateActions = $("gate-actions");
+  const gateDevices = $("gate-devices");
+  const showLogin = remoteRelayMode && !cloudAccount;
+  const showRemotePair = remoteRelayMode && !!cloudAccount;
+  loginSection.hidden = !showLogin;
+  remoteSection.hidden = !showRemotePair;
+  localSection.hidden = remoteRelayMode;
+  if (gateActions) gateActions.hidden = showLogin;
+  if (gateDevices) gateDevices.hidden = remoteRelayMode;
+  if (showLogin) {
+    const ret = encodeURIComponent(location.pathname + location.hash);
+    for (const id of ["google", "github", "apple", "x"]) {
+      const link = $("login-" + id);
+      if (link) link.href = `/api/auth/login/${id}?return_to=${ret}`;
+    }
+  }
+  renderPairInstructions();
+}
+
+function renderAccountDevices(devices = []) {
+  const wrap = $("account-devices-wrap");
+  const list = $("account-devices-list");
+  const empty = $("account-devices-empty");
+  if (!wrap || !list) return;
+  wrap.hidden = false;
+  if (!devices.length) {
+    list.replaceChildren();
+    if (empty) empty.hidden = false;
+    return;
+  }
+  if (empty) empty.hidden = true;
+  list.replaceChildren(...devices.map(dev => {
+    const targetScope = `/devices/${dev.id}/`;
+    const btn = element("button", dev.name || dev.id.slice(0, 8), "saved-device");
+    btn.type = "button";
+    btn.disabled = !dev.online;
+    btn.append(element("small", t(dev.online ? "在线" : "离线")));
+    btn.addEventListener("click", async () => {
+      if (targetScope === deviceScope) {
+        if (await tryRenewAuthorizedClient()) return;
+        await startRemoteInvitePairing({scope: deviceScope, invite_id: "", invite_secret: ""});
+      } else {
+        location.assign(`${targetScope}#connect`);
+      }
+    });
+    return btn;
+  }));
+}
+
+function renderAccountSettings() {
+  const summary = $("account-settings-summary");
+  const devicesEl = $("account-settings-devices");
+  const logoutBtn = $("settings-logout");
+  const deleteWrap = $("settings-delete-wrap");
+  if (!summary) return;
+  if (!cloudAccount) {
+    setText(summary, t(remoteRelayMode ? "尚未登录 Naro 账号。" : "当前为本机模式，无需云端登录。"));
+    devicesEl.hidden = true;
+    logoutBtn.hidden = true;
+    deleteWrap.hidden = true;
+    return;
+  }
+  const provLabel = {google: "Google", github: "GitHub", apple: "Apple", x: "X"}[cloudAccount.provider] || cloudAccount.provider;
+  setText(summary, t("已通过 {provider} 登录", {provider: provLabel}));
+  logoutBtn.hidden = false;
+  deleteWrap.hidden = false;
+  const devs = cloudAccount.devices || [];
+  if (devs.length) {
+    devicesEl.hidden = false;
+    devicesEl.replaceChildren(...devs.map(d =>
+      element("p", `${d.name} · ${t(d.online ? "在线" : "离线")}`, "auth-privacy-note")));
+  } else {
+    devicesEl.hidden = true;
+  }
+}
+
+function cancelRemotePairing() {
+  if (activePairingPoll) {
+    clearTimeout(activePairingPoll.timer);
+    activePairingPoll.cancelled = true;
+    activePairingPoll = null;
+  }
+  $("pair-verify-card").hidden = true;
+  if ($("account-devices-wrap")) $("account-devices-wrap").hidden = false;
+}
+
+async function startRemoteInvitePairing(parsed) {
+  cancelRemotePairing();
+  if (!parsed) {
+    notice(pairNotice, "请扫描二维码或粘贴目标电脑「添加设备」生成的完整邀请链接。");
+    return false;
+  }
+  if (parsed.scope !== deviceScope) {
+    location.assign(`${parsed.scope}#invite=v2.${parsed.invite_id}.${parsed.invite_secret}`);
+    return true;
+  }
+  const encoder = new TextEncoder();
+  notice(pairNotice, "");
+  try {
+    const kp = await getOrCreateWebKeypair();
+    const ch = await api("/pair/challenge", {
+      invite_id: parsed.invite_id,
+      invite_secret: parsed.invite_secret,
+      client_name: browserClientName(),
+      client_type: "web",
+      public_key_alg: "p256",
+      public_key: kp.publicKeyB64,
+    });
+    const signMsg = concatBytes(
+      encoder.encode(`naro-pair-v2\0${ch.device_id}\0${parsed.invite_id}\0${ch.challenge_nonce}\0`),
+      kp.publicKeyRaw
+    );
+    const signature = await signWebMessage(signMsg);
+    const req = await api("/pair/request", {
+      request_id: ch.request_id,
+      invite_id: parsed.invite_id,
+      invite_secret: parsed.invite_secret,
+      signature,
+    });
+    setText($("pair-verify-code"), req.verification_code);
+    $("pair-verify-card").hidden = false;
+    if ($("account-devices-wrap")) $("account-devices-wrap").hidden = true;
+
+    const session = {cancelled: false, timer: null};
+    activePairingPoll = session;
+    const poll = async () => {
+      if (session.cancelled) return;
+      try {
+        const ts = Math.floor(Date.now() / 1000);
+        const compSig = await signWebMessage(encoder.encode(`naro-pair-complete-v2\0${req.request_id}\0${ts}`));
+        const res = await api("/pair/complete", {
+          request_id: req.request_id,
+          timestamp: ts,
+          signature: compSig,
+        });
+        if (session.cancelled) return;
+        if (res.status === "pending") {
+          session.timer = setTimeout(poll, 1200);
+          return;
+        }
+        cancelRemotePairing();
+        if (res.client_id) rememberClientId(deviceScope, res.client_id);
+        if (!paired) forgetHistory();
+        forgetModelCatalogs();
+        setPaired(true, res.name);
+      } catch (problem) {
+        if (session.cancelled) return;
+        cancelRemotePairing();
+        notice(pairNotice, problem.message);
+      }
+    };
+    session.timer = setTimeout(poll, 900);
+    return true;
+  } catch (problem) {
+    cancelRemotePairing();
+    notice(pairNotice, problem.message);
+    return false;
+  }
+}
+
+async function tryRenewAuthorizedClient() {
+  const clientId = savedClientIds().get(deviceScope);
+  if (!clientId || !devicePrefix) return false;
+  const deviceId = deviceScope.slice(9, -1);
+  const encoder = new TextEncoder();
+  try {
+    const ch = await api("/auth/renew/challenge", {client_id: clientId});
+    const sig = await signWebMessage(encoder.encode(`naro-renew-v2\0${deviceId}\0${clientId}\0${ch.challenge_nonce}`));
+    const res = await api("/auth/renew", {
+      client_id: clientId,
+      challenge_id: ch.challenge_id,
+      signature: sig,
+    });
+    if (res.paired) {
+      setPaired(true, res.name);
+      return true;
+    }
+  } catch (problem) {
+    if (problem.code === "device_revoked" || problem.status === 401) {
+      rememberClientId(deviceScope, null);
+      if (problem.code === "device_revoked") notice(pairNotice, problem.message);
+    }
+  }
+  return false;
+}
+
 const settingsDialog = $("settings-dialog");
 const filePreviewDialog = $("file-preview");
 let filePreview = null;
@@ -139,6 +462,9 @@ function t(source, values) {
 function applyLanguage(selected) {
   language = translationIndex.has(selected) ? selected : defaultLanguage;
   document.documentElement.lang = language;
+  for (const btn of document.querySelectorAll(".gate-lang-btn")) {
+    btn.setAttribute("aria-pressed", String(btn.dataset.lang === language));
+  }
   quotaDate = new Intl.DateTimeFormat(language, {
     month: "long", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
   });
@@ -162,9 +488,16 @@ function applyLanguage(selected) {
 }
 
 function renderPairInstructions() {
-  const source = $("pair-submit").hidden
-    ? "扫描电脑「设备连接」中的二维码，或从设备列表选择已配对的电脑。"
-    : "扫描电脑「设备连接」中的二维码，或输入配对码。";
+  let source;
+  if (remoteRelayMode && !cloudAccount) {
+    source = "登录你的 Naro 账号以访问名下远程电脑。";
+  } else if (remoteRelayMode) {
+    source = "点击下方电脑即可连接；首次连接会在目标电脑弹出授权确认。";
+  } else if ($("pair-submit").hidden) {
+    source = "扫描电脑「设备连接」中的二维码，或从设备列表选择已配对的电脑。";
+  } else {
+    source = "扫描电脑「设备连接」中的二维码，或输入配对码。";
+  }
   setText($("pair-instructions"), t(source));
 }
 
@@ -459,9 +792,17 @@ async function startScanner() {
       if (scanSession !== session) return;
       if (data) {
         const url = connectionAddress(data);
-        if (url && /^#pair=\d{8}$/.test(url.hash)) {
+        if (url && (/^#pair=\d{8}$/.test(url.hash) || /^#invite=v2\.[\da-f]{32}\.[A-Za-z0-9_-]{32,}$/.test(url.hash))) {
           closeScanner();
           if (deviceDialog.open) deviceDialog.close();
+          if (url.hash.startsWith("#invite=")) {
+            if (url.origin === location.origin && url.pathname === location.pathname) {
+              void startRemoteInvitePairing(parseV2Invite(url.href));
+            } else {
+              location.assign(url.href);
+            }
+            return;
+          }
           if (!(paired && url.origin === location.origin && url.pathname === location.pathname)) {
             location.assign(url.href);
           }
@@ -490,8 +831,8 @@ const OFFLINE_NOTICES = new Set([
   "无法连接电脑。请确认 Naro 和远程网络仍在运行。",
   "电脑连接已断开，请确认状态后再重试",
 ]);
-const REMOTE_FILE_ACCESS_NOTICE = "远程文件访问已关闭。请在被连接的电脑上打开 Naro，前往「设置 → 隐私 → 允许远程访问文件」。";
-const REMOTE_GIT_ACCESS_NOTICE = "远程 Git 访问已关闭。请在被连接的电脑上打开 Naro，前往「设置 → 隐私 → 允许远程访问 Git」。";
+const REMOTE_FILE_ACCESS_NOTICE = "远程文件访问已关闭。请在被连接的电脑上打开 Naro，前往「设置 → 登录与隐私 → 允许远程访问文件」。";
+const REMOTE_GIT_ACCESS_NOTICE = "远程 Git 访问已关闭。请在被连接的电脑上打开 Naro，前往「设置 → 登录与隐私 → 允许远程访问 Git」。";
 const REMOTE_ACCESS_NOTICES = new Map([
   ["remote_file_access_disabled", REMOTE_FILE_ACCESS_NOTICE],
   ["remote_git_access_disabled", REMOTE_GIT_ACCESS_NOTICE],
@@ -524,11 +865,16 @@ async function api(path, body, {quiet = false, binary = false} = {}) {
     }
     if (!quiet) setConnection(json?.online !== false);
     if (!response.ok) {
-      if (response.status === 401 && path !== "/pair") setPaired(false);
+      if (response.status === 401 && !path.startsWith("/pair") && !path.startsWith("/auth/")) {
+        if (json?.code === "device_revoked") rememberClientId(deviceScope, null);
+        setPaired(false);
+        if (json?.error) notice(pairNotice, json.error);
+      }
       const accessNotice = response.status === 403 ? REMOTE_ACCESS_NOTICES.get(json?.code) : undefined;
       const error = accessNotice || json?.error;
       const problem = new Error(error || t("电脑端返回错误（{status}）", {status: response.status}));
       problem.status = response.status;
+      problem.code = json?.code;
       throw problem;
     }
     return binary ? response.blob() : json;
@@ -4942,6 +5288,14 @@ const renderLanguageChoice = bindSettingsDropdown(languageTrigger, value => {
   applyLanguage(value);
   localStorage.setItem(languageKey, language);
 });
+for (const btn of document.querySelectorAll(".gate-lang-btn")) {
+  btn.addEventListener("click", () => {
+    const value = btn.dataset.lang;
+    if (!value) return;
+    applyLanguage(value);
+    localStorage.setItem(languageKey, language);
+  });
+}
 const renderSendModeChoice = bindSettingsDropdown($("send-mode"), value => {
   sendMode = value;
   renderSendModeChoice(sendMode);
@@ -4954,11 +5308,61 @@ window.addEventListener("naro-appearance-change", () => {
   renderAppearanceChoice(window.naroAppearance.preference);
 });
 function openSettings() {
+  renderAccountSettings();
+  $("settings-delete-confirm").hidden = true;
+  notice($("account-settings-notice"), "");
   settingsDialog.showModal();
 }
 $("open-settings").addEventListener("click", openSettings);
 $("gate-settings").addEventListener("click", openSettings);
 $("settings-close").addEventListener("click", () => settingsDialog.close());
+$("gate-privacy").addEventListener("click", openPrivacyDialog);
+$("settings-privacy").addEventListener("click", openPrivacyDialog);
+$("privacy-close").addEventListener("click", () => privacyDialog.close());
+$("gate-scan-remote").addEventListener("click", startScanner);
+$("pair-verify-cancel").addEventListener("click", cancelRemotePairing);
+$("invite-submit").addEventListener("click", () => {
+  void startRemoteInvitePairing(parseV2Invite($("invite-input").value));
+});
+$("settings-logout").addEventListener("click", async () => {
+  try {
+    await fetch("/api/auth/logout", {method: "POST", cache: "no-store", headers: {"Content-Type": "application/json"}, body: "{}"});
+  } catch {}
+  cloudAccount = null;
+  settingsDialog.close();
+  setPaired(false);
+  updateGateMode();
+});
+$("settings-delete-start").addEventListener("click", () => {
+  $("settings-delete-confirm").hidden = false;
+});
+$("settings-delete-cancel").addEventListener("click", () => {
+  $("settings-delete-confirm").hidden = true;
+});
+$("settings-delete-submit").addEventListener("click", async () => {
+  const btn = $("settings-delete-submit");
+  btn.disabled = true;
+  notice($("account-settings-notice"), "");
+  try {
+    const resp = await fetch("/api/account/delete", {
+      method: "POST", cache: "no-store",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({confirm: true}),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || "删除账号失败");
+    cloudAccount = null;
+    localStorage.removeItem(clientIdsKey);
+    settingsDialog.close();
+    setPaired(false);
+    updateGateMode();
+    notice(pairNotice, "已删除 Naro 账号及云端数据。本机项目与 CLI 历史不受影响。");
+  } catch (problem) {
+    notice($("account-settings-notice"), problem.message);
+  } finally {
+    btn.disabled = false;
+  }
+});
 $("switch-device").addEventListener("click", showDevices);
 $("device-close").addEventListener("click", () => deviceDialog.close());
 for (const entry of [$("gate-scan"), $("device-scan")]) entry.addEventListener("click", startScanner);
@@ -5197,16 +5601,102 @@ async function initializeLanguage() {
 }
 
 function takePairingCode() {
-  const code = new URLSearchParams(location.hash.slice(1)).get("pair");
+  const params = new URLSearchParams(location.hash.slice(1));
+  const invite = params.get("invite");
+  if (invite !== null) {
+    history.replaceState(null, "", location.pathname + location.search);
+    return {type: "invite", value: parseV2Invite(location.origin + location.pathname + "#invite=" + invite)};
+  }
+  const code = params.get("pair");
   if (code === null) return null;
   history.replaceState(null, "", location.pathname + location.search);
-  return /^\d{8}$/.test(code) ? code : null;
+  return /^\d{8}$/.test(code) ? {type: "local", value: code} : null;
 }
 
-async function initialize(code = takePairingCode()) {
-  if (code && await pair(code)) return;
+function takeAuthError() {
+  const params = new URLSearchParams(location.search);
+  const err = params.get("auth_error");
+  if (!err) return "";
+  params.delete("auth_error");
+  const qs = params.toString();
+  history.replaceState(null, "", location.pathname + (qs ? "?" + qs : "") + location.hash);
+  return err;
+}
+
+async function loadCloudAccount() {
   try {
-    const access = await api("/access");
+    const resp = await fetch("/api/account", {cache: "no-store"});
+    if (!resp.ok) {
+      cloudAccount = null;
+      return null;
+    }
+    cloudAccount = await resp.json();
+    renderAccountDevices(cloudAccount.devices || []);
+    return cloudAccount;
+  } catch {
+    cloudAccount = null;
+    return null;
+  }
+}
+
+async function initialize(token = takePairingCode()) {
+  const authError = takeAuthError();
+  if (authError) notice(pairNotice, authError);
+
+  if (token?.type === "local" && isLoopbackOrigin() && !devicePrefix) {
+    if (await pair(token.value)) return;
+  }
+
+  try {
+    const accessResp = await fetch(devicePrefix + "/api/access", {cache: "no-store"});
+    const access = await accessResp.json().catch(() => ({}));
+    remoteRelayMode = access.remote === true || access.protocol_version === 2 || !!devicePrefix || accessResp.status === 401;
+
+    if (remoteRelayMode) {
+      await loadCloudAccount();
+      updateGateMode();
+      if (!cloudAccount) {
+        if (token?.type === "invite" && token.value) {
+          // Preserve invite across OAuth redirect via return_to hash
+          const ret = encodeURIComponent(`${token.value.scope}#invite=v2.${token.value.invite_id}.${token.value.invite_secret}`);
+          for (const id of ["google", "github", "apple", "x"]) {
+            const link = $("login-" + id);
+            if (link) link.href = `/api/auth/login/${id}?return_to=${ret}`;
+          }
+        }
+        return;
+      }
+      if (accessResp.status === 404) {
+        notice(pairNotice, access.error || "找不到这台电脑，请从「我的电脑」中选择。");
+        return;
+      }
+      if (access.paired) {
+        setPaired(true, access.name);
+        return;
+      }
+      if (access.reauth_required) {
+        notice(pairNotice, "旧版配对凭证已失效，请在目标电脑点击「添加设备」重新确认配对。");
+      }
+      if (token?.type === "invite" && token.value) {
+        await startRemoteInvitePairing(token.value);
+        return;
+      }
+      if (devicePrefix && access.online !== false && await tryRenewAuthorizedClient()) {
+        return;
+      }
+      if (devicePrefix && access.online !== false && location.hash === "#connect") {
+        history.replaceState(null, "", location.pathname + location.search);
+        await startRemoteInvitePairing({scope: deviceScope, invite_id: "", invite_secret: ""});
+        return;
+      }
+      if (devicePrefix && access.online === false) {
+        notice(pairNotice, "目标电脑未连接，请在目标电脑上打开 Naro。");
+      }
+      return;
+    }
+
+    // Local loopback mode (no cloud login needed)
+    updateGateMode();
     if (paired) return;
     if (access.paired) {
       setPaired(true, access.name);
@@ -5221,7 +5711,7 @@ async function initialize(code = takePairingCode()) {
       }
     }
   } catch (problem) {
-    if (!code) notice(pairNotice, problem.message);
+    if (!token) notice(pairNotice, problem.message);
   }
 }
 

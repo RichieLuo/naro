@@ -7,22 +7,20 @@
 mkdir -p dist
 go build -trimpath -ldflags="-s -w" -o dist/naro-relay .
 export NARO_PUBLIC_URL=https://naro.example.com
-export NARO_RELAY_TOKEN="$(openssl rand -hex 32)"
+export NARO_DATABASE_URL="postgres://naro:your-password@127.0.0.1:5432/naro?sslmode=require"
+export NARO_SESSION_SECRET="$(openssl rand -hex 32)"
+# Configure at least one OAuth provider (Google / GitHub / Apple / X)
+export NARO_OAUTH_GITHUB_CLIENT_ID="your-github-client-id"
+export NARO_OAUTH_GITHUB_CLIENT_SECRET="your-github-client-secret"
 ./dist/naro-relay`,
 
-    docker: `# Docker Compose (scratch image, read-only, non-root)
+    docker: `# Docker Compose (PostgreSQL 16 + scratch read-only relay container)
 export NARO_PUBLIC_URL=https://naro.example.com
-export NARO_RELAY_TOKEN="$(openssl rand -hex 32)"
-docker compose -f relay/compose.yml up -d --build
-
-# Or run directly with Docker
-docker build -f relay/Dockerfile -t naro-relay .
-docker run -d --name naro-relay --restart unless-stopped \\
-  --read-only --cap-drop ALL --security-opt no-new-privileges \\
-  -p 127.0.0.1:7319:7319 \\
-  -e NARO_PUBLIC_URL=https://naro.example.com \\
-  -e NARO_RELAY_TOKEN="$NARO_RELAY_TOKEN" \\
-  naro-relay`,
+export NARO_PG_PASSWORD="$(openssl rand -hex 24)"
+export NARO_SESSION_SECRET="$(openssl rand -hex 32)"
+export NARO_OAUTH_GITHUB_CLIENT_ID="your-github-client-id"
+export NARO_OAUTH_GITHUB_CLIENT_SECRET="your-github-client-secret"
+docker compose -f relay/compose.yml up -d --build`,
 
     build: `# macOS (Rust 1.89+ & Go 1.23+)
 sh desktop/scripts/package-macos.sh

@@ -41,11 +41,16 @@ const DEFAULT_STREAM_WINDOW: usize = 256 * 1024;
 const BACKOFF_BASE_MS: u64 = 500;
 const BACKOFF_MAX_MS: u64 = 30_000;
 
+pub(super) const BRIDGE_SECRET_HEADER: &str = "X-Naro-Relay-Bridge";
+pub(super) const RELAY_USER_ID_HEADER: &str = "X-Naro-User-Id";
+pub(super) const RELAY_USER_PROVIDER_HEADER: &str = "X-Naro-User-Provider";
+
 #[derive(Clone)]
 pub struct Remote(Arc<Shared>);
 
 struct Shared {
     local: String,
+    bridge_secret: String,
     device_id: String,
     device_key: String,
     device_name: String,
@@ -55,6 +60,8 @@ struct Shared {
 struct State {
     config: Config,
     stop: Option<Arc<StopSignal>>,
+    active_jobs: Option<Arc<Mutex<HashMap<String, ActiveJob>>>>,
+    outbound: Option<Arc<Outbound>>,
 }
 
 struct StopSignal {
@@ -91,6 +98,7 @@ pub struct Config {
     pub device_url: Option<String>,
     pub detail: String,
     pub connected: bool,
+    pub migration_notice: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -114,6 +122,8 @@ struct WsInboundText {
     origin: Option<String>,
     content_type: Option<String>,
     cookie: Option<String>,
+    user_id: Option<String>,
+    user_provider: Option<String>,
     #[serde(default)]
     stream: bool,
     #[serde(default)]
@@ -130,6 +140,8 @@ struct WsWork {
     origin: Option<String>,
     content_type: Option<String>,
     cookie: Option<String>,
+    user_id: Option<String>,
+    user_provider: Option<String>,
     stream: bool,
     body: Vec<u8>,
 }
@@ -140,6 +152,7 @@ struct PendingReq {
 }
 
 struct ActiveJob {
+    client_id: Option<String>,
     cancel: watch::Sender<bool>,
     window: Arc<SendWindow>,
 }
@@ -303,15 +316,21 @@ struct SessionParams {
 }
 
 impl Remote {
-    pub fn new(local: String, configured: Option<String>, key: [u8; 32]) -> Self {
+    pub fn new(
+        local: String,
+        configured: Option<String>,
+        key: [u8; 32],
+        bridge_secret: String,
+    ) -> Self {
         let connected = configured.is_some();
         let detail = if connected {
             "HTTPS 反向代理已配置"
         } else {
-            "还未连接中继服务器"
+            "未启用远程连接"
         };
         Self(Arc::new(Shared {
             local,
+            bridge_secret,
             device_id: hex(&Sha256::digest(key)[..16]),
             device_key: hex(&key),
             device_name: device_name(),
@@ -321,56 +340,108 @@ impl Remote {
                     url: configured,
                     detail: detail.into(),
                     connected,
+                    migration_notice: None,
                 },
                 stop: None,
+                active_jobs: None,
+                outbound: None,
             }),
         }))
+    }
+
+    #[allow(dead_code)]
+    pub fn device_id(&self) -> &str {
+        &self.0.device_id
+    }
+
+    pub fn device_name(&self) -> &str {
+        &self.0.device_name
     }
 
     pub fn status(&self) -> Config {
         self.0.state.lock().unwrap().config.clone()
     }
 
-    pub fn configure_from_environment(&self) -> Result<(), String> {
-        if let Ok(url) = std::env::var("NAROLINK_RELAY_URL")
-            && !url.trim().is_empty()
-        {
-            let token = std::env::var("NAROLINK_RELAY_TOKEN").unwrap_or_default();
-            self.connect(&url, token)?;
+    pub fn configure_from_account_or_environment(
+        &self,
+        account: Option<&super::auth::RemoteAccount>,
+    ) -> Result<(), String> {
+        if let Some(account) = account {
+            if let Err(err) = self.connect(&account.relay_url, account.relay_token.clone()) {
+                let mut state = self.0.state.lock().unwrap();
+                state.config.connected = false;
+                state.config.migration_notice = Some(format!(
+                    "无法恢复远程连接（{err}）。远程接入已关闭，请在「设备连接」重新登录并启用；本机项目和会话历史不受影响。"
+                ));
+            }
+            return Ok(());
+        }
+        // Legacy shared NAROLINK_RELAY_TOKEN / NARO_RELAY_TOKEN is no longer accepted.
+        let legacy_token = std::env::var("NARO_RELAY_TOKEN")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("NAROLINK_RELAY_TOKEN")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            });
+        if legacy_token.is_some() {
+            let mut state = self.0.state.lock().unwrap();
+            state.config.connected = false;
+            state.config.detail = "旧版共享密钥模式已停用，远程接入已关闭".into();
+            state.config.migration_notice = Some(
+                "检测到旧版共享中继密钥配置（NARO_RELAY_TOKEN），新版本已停止支持共享密钥接入。远程接入已安全关闭，请在「设备连接」通过第三方账号登录并重新启用；本机项目和会话历史不受影响。".into(),
+            );
         }
         Ok(())
     }
 
-    pub fn restore(&self, url: &str) {
-        #[cfg(windows)]
-        if self.status().url.is_none()
-            && let Ok(url) = normalize(url)
-            && let Ok(entry) = keyring::Entry::new("NaroLink relay", &url)
-            && let Ok(token) = entry.get_password()
-        {
-            let _ = self.connect(&url, token);
+    pub fn notify_client_revoked(&self, client_id: &str) -> usize {
+        let mut aborted = 0usize;
+        let (jobs, outbound) = {
+            let state = self.0.state.lock().unwrap();
+            (state.active_jobs.clone(), state.outbound.clone())
+        };
+        if let Some(jobs) = jobs {
+            let map = jobs.lock().unwrap();
+            for job in map.values() {
+                if job.client_id.as_deref() == Some(client_id) {
+                    let _ = job.cancel.send(true);
+                    aborted += 1;
+                }
+            }
         }
-        #[cfg(not(windows))]
-        let _ = url;
+        if let Some(outbound) = outbound
+            && let Ok(payload) = serde_json::to_vec(&json!({
+                "type": "client_revoked",
+                "client_id": client_id,
+            }))
+        {
+            let _ = outbound.try_send_high(OutboundFrame {
+                opcode: OP_TEXT,
+                payload,
+            });
+        }
+        aborted
     }
 
-    pub fn connect_from_desktop(&self, url: &str, token: String) -> Result<(), String> {
-        #[cfg(windows)]
-        {
-            let origin = normalize(url)?;
-            self.connect(&origin, token.clone())?;
-            keyring::Entry::new("NaroLink relay", &origin)
-                .and_then(|entry| entry.set_password(&token))
-                .map_err(|_| "已启动连接，系统凭据未能保存".into())
+    pub fn disconnect(&self) {
+        let mut state = self.0.state.lock().unwrap();
+        if let Some(stop) = state.stop.take() {
+            stop.stop();
         }
-        #[cfg(not(windows))]
-        self.connect(url, token)
+        state.active_jobs = None;
+        state.outbound = None;
+        state.config.connected = false;
+        state.config.url = None;
+        state.config.device_url = None;
+        state.config.detail = "未启用远程连接".into();
     }
 
     pub fn connect(&self, url: &str, token: String) -> Result<(), String> {
         let origin = normalize(url)?;
         if !(32..=512).contains(&token.len()) || token.chars().any(char::is_whitespace) {
-            return Err("请输入至少 32 个字符且不含空格的服务器连接密钥".into());
+            return Err("设备接入凭证无效".into());
         }
         let stop = Arc::new(StopSignal::new());
         {
@@ -383,6 +454,7 @@ impl Remote {
                 device_url: Some(format!("{origin}/devices/{}/", self.0.device_id)),
                 detail: "正在连接中继服务器…".into(),
                 connected: false,
+                migration_notice: None,
             };
         }
         let settings = self.clone();
@@ -586,6 +658,11 @@ impl Remote {
         let stream_sem = Arc::new(Semaphore::new(DEVICE_MAX_STREAMS));
         let active_jobs: Arc<Mutex<HashMap<String, ActiveJob>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        {
+            let mut state = self.0.state.lock().unwrap();
+            state.active_jobs = Some(active_jobs.clone());
+            state.outbound = Some(outbound.clone());
+        }
         let mut assembling: HashMap<[u8; 16], PendingReq> = HashMap::new();
         let mut pending_bytes: usize = 0;
         let mut seen_ids = SeenIds::new();
@@ -691,6 +768,8 @@ impl Remote {
                                         origin: msg.origin,
                                         content_type: msg.content_type,
                                         cookie: msg.cookie,
+                                        user_id: msg.user_id,
+                                        user_provider: msg.user_provider,
                                         stream: msg.stream,
                                         body: Vec::with_capacity(msg.body_len.min(64 * 1024)),
                                     };
@@ -794,6 +873,11 @@ impl Remote {
             }
         }
 
+        {
+            let mut state = self.0.state.lock().unwrap();
+            state.active_jobs = None;
+            state.outbound = None;
+        }
         let _ = session_cancel_tx.send(true);
         reader_task.abort();
         drop(inbound_rx);
@@ -822,6 +906,7 @@ impl Remote {
         mut session_cancel: watch::Receiver<bool>,
     ) {
         let local_base = self.0.local.clone();
+        let bridge_secret = self.0.bridge_secret.clone();
         let (job_cancel_tx, mut job_cancel_rx) = watch::channel(false);
         let initial_window = if work.stream {
             params.stream_window
@@ -829,9 +914,11 @@ impl Remote {
             params.response_window
         };
         let window = Arc::new(SendWindow::new(initial_window));
+        let client_id = work.cookie.as_deref().and_then(parse_v2_client_id);
         active_jobs.lock().unwrap().insert(
             work.id.clone(),
             ActiveJob {
+                client_id,
                 cancel: job_cancel_tx,
                 window: window.clone(),
             },
@@ -868,7 +955,8 @@ impl Remote {
             } else {
                 &local_client
             };
-            let Ok(request) = build_async_local_request(&local_base, client, &authority, &work)
+            let Ok(request) =
+                build_async_local_request(&local_base, client, &authority, &bridge_secret, &work)
             else {
                 send_error_response(&outbound, &id, 400, "无效的本地请求").await;
                 return;
@@ -1103,6 +1191,7 @@ fn build_async_local_request(
     local_base: &str,
     client: &AsyncClient,
     authority: &str,
+    bridge_secret: &str,
     work: &WsWork,
 ) -> Result<reqwest::RequestBuilder, ()> {
     let method = match work.method.as_str() {
@@ -1120,12 +1209,19 @@ fn build_async_local_request(
     }
     let mut request = client
         .request(method, target)
-        .header(header::HOST, authority);
+        .header(header::HOST, authority)
+        .header(BRIDGE_SECRET_HEADER, bridge_secret);
     if let Some(origin) = &work.origin {
         request = request.header(header::ORIGIN, origin);
     }
     if let Some(cookie) = &work.cookie {
         request = request.header(header::COOKIE, cookie);
+    }
+    if let Some(user_id) = &work.user_id {
+        request = request.header(RELAY_USER_ID_HEADER, user_id);
+    }
+    if let Some(user_provider) = &work.user_provider {
+        request = request.header(RELAY_USER_PROVIDER_HEADER, user_provider);
     }
     if let Some(content_type) = &work.content_type {
         request = request.header(header::CONTENT_TYPE, content_type);
@@ -1137,6 +1233,17 @@ fn build_async_local_request(
         request = request.header(header::ACCEPT, "text/event-stream");
     }
     Ok(request)
+}
+
+fn parse_v2_client_id(cookie: &str) -> Option<String> {
+    let value = cookie
+        .split(';')
+        .find_map(|part| part.trim_start().strip_prefix("narolink_v2="))?;
+    let mut parts = value.split('.');
+    if parts.next()? != "v2" {
+        return None;
+    }
+    parts.next().filter(|id| !id.is_empty()).map(str::to_owned)
 }
 
 fn encode_bin_frame(kind: u8, flags: u8, raw_id: &[u8; 16], data: &[u8]) -> OutboundFrame {
@@ -1374,7 +1481,7 @@ mod tests {
             (addr, tx)
         });
 
-        let remote = Remote::new("http://127.0.0.1:1".into(), None, [7u8; 32]);
+        let remote = Remote::new("http://127.0.0.1:1".into(), None, [7u8; 32], "bridge".into());
         remote
             .connect(&format!("http://{addr}"), "x".repeat(64))
             .unwrap();
@@ -1436,7 +1543,7 @@ mod tests {
             (addr, tx)
         });
 
-        let remote = Remote::new("http://127.0.0.1:1".into(), None, [9u8; 32]);
+        let remote = Remote::new("http://127.0.0.1:1".into(), None, [9u8; 32], "bridge".into());
         remote
             .connect(&format!("http://{addr}"), "x".repeat(64))
             .unwrap();

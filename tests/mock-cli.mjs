@@ -14,6 +14,10 @@ const sharedSessionId = "d637f227-050d-484d-bfa7-d43678be869e";
 const assignedSessionId = "d637f227-050d-484d-bfa7-d43678be869f";
 const titleThreadId = "d637f227-050d-484d-bfa7-d43678be8691";
 const untitledSessionId = "d637f227-050d-484d-bfa7-d43678be8692";
+const longAntigravitySession = "d637f227-050d-484d-bfa7-d43678be8693";
+const resumedPrompt = "Continue this long conversation";
+const resumedFragment = "Here is the first part.";
+const resumedEnding = "The reply is complete.";
 const searchAgent = {type:"subAgentActivity",agentThreadId:"agent-search",agentPath:"/root/search"};
 const testAgent = {type:"subAgentActivity",agentThreadId:"agent-tests",agentPath:"/root/tests"};
 const legacyAgent = {type:"collabAgentToolCall",receiverThreadIds:["agent-legacy"],status:"completed"};
@@ -90,6 +94,25 @@ const open = (model = configSelections.get("model") || "model-history") => {
 const update = (sessionUpdate, text) => acp("session/update", {
   sessionId:acpSessionId, update:{sessionUpdate,content:{type:"text",text}},
 });
+
+function emitLongAntigravityHistory() {
+  update("user_message_chunk", "Please review the following details from this project. ".repeat(69));
+  for (let step = 1; step <= 50; step++) {
+    update("agent_thought_chunk", "Checking file " + step);
+    acp("session/update", {sessionId:acpSessionId, update:{
+      sessionUpdate:"tool_call", toolCallId:"file-" + step, name:"read_file", status:"completed",
+    }});
+  }
+  const paragraph = "For this part of the report, the assistant described the changes and their effect on the project. ".repeat(3);
+  const table = ["| Item | Result | Location | Detail | Owner |", "| --- | --- | --- | --- | --- |",
+    ...Array.from({length:10}, (_, i) => `| File ${i + 1} | Checked | Workspace | Description of the result | Local |`)].join("\n");
+  const section = Array.from({length:12}, (_, i) => `Finding ${i + 1}. ${paragraph}`).join("\n\n");
+  update("agent_message_chunk", [section, table, section, table, "End of the previous reply."].join("\n\n"));
+  if (existsSync(path.join(root, "ios-resumed-reply-finish"))) {
+    update("user_message_chunk", resumedPrompt);
+    update("agent_message_chunk", resumedFragment + "\n\n" + resumedEnding);
+  }
+}
 
 function requirePng(encoded) {
   if (typeof encoded !== "string" ||
@@ -382,11 +405,19 @@ function rpc(frame) {
     case "session/list":
       return reply(frame,{sessions:[
         {sessionId:id,cwd:encodeURI(cwd),title:"Native Antigravity History",updatedAt:"2025-08-10T15:36:00Z"},
+        ...(existsSync(path.join(root, "ios-long-history")) ? [{
+          sessionId:longAntigravitySession,cwd,title:"Long Antigravity history",updatedAt:"2025-08-10T15:38:00Z",
+        }] : []),
         ...(existsSync(agyNew) ? [{
           sessionId:newId,cwd,title:readFileSync(agyNew,"utf8"),updatedAt:"2025-08-10T15:37:00Z",
         }] : []),
       ]});
     case "session/load":
+      if (params.sessionId === longAntigravitySession) {
+        acpSessionId = params.sessionId;
+        emitLongAntigravityHistory();
+        return reply(frame,open());
+      }
       if (![id,newId].includes(params.sessionId) || params.cwd !== cwd) throw new Error("Wrong ACP history");
       acpSessionId = params.sessionId;
       update("user_message_chunk",acpSessionId === id ? "Original Antigravity prompt" : "整理 Antigravity 的会话列表");
@@ -408,7 +439,8 @@ function rpc(frame) {
       update("agent_message_chunk","Existing Antigravity response");
       return reply(frame,open());
     case "session/resume":
-      if (params.sessionId !== id || params.cwd !== cwd) throw new Error("Wrong ACP resume");
+      if (![id,longAntigravitySession].includes(params.sessionId) || params.cwd !== cwd) throw new Error("Wrong ACP resume");
+      acpSessionId = params.sessionId;
       return reply(frame,open());
     case "session/new":
       acpSessionId = params.cwd === cwd ? newId : id;
@@ -431,6 +463,18 @@ function rpc(frame) {
       }
       return;
     case "session/prompt":
+      if (params.sessionId === longAntigravitySession) {
+        assert.equal(params.prompt[0].text, resumedPrompt);
+        update("agent_message_chunk", resumedFragment);
+        const timer = setInterval(() => {
+          if (existsSync(path.join(root, "ios-long-history")) && !existsSync(path.join(root, "ios-resumed-reply-finish"))) return;
+          clearInterval(timer);
+          update("agent_message_chunk", "\n\n" + resumedEnding);
+          reply(frame,{stopReason:"end_turn"});
+        }, 40);
+        timer.unref();
+        return;
+      }
       if (params.sessionId === newId) {
         if (params.prompt[0].text === "Keep the first reply short") {
           let sentFirst = false;

@@ -157,6 +157,8 @@ impl ModelCatalogCache {
 #[derive(Clone, Default)]
 pub struct Service(Arc<Shared>);
 
+type ClientAuthChecker = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 #[derive(Default)]
 struct Shared {
     permissions: Mutex<Option<rusqlite::Connection>>,
@@ -168,10 +170,27 @@ struct Shared {
     restarting_for_update: AtomicBool,
     token_usage: Mutex<UsageCache>,
     title_revision: AtomicU64,
+    client_auth_check: Mutex<Option<ClientAuthChecker>>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct StoppedRunOutcome {
+    pub run_id: String,
+    pub title: String,
+    pub stop_requested: bool,
+    pub already_finished: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct WorkRevocationResult {
+    pub cancelled_queued: usize,
+    pub cancelled_approvals: usize,
+    pub stopped_runs: Vec<StoppedRunOutcome>,
 }
 
 pub struct Run {
     cwd: PathBuf,
+    origin_client_id: Option<String>,
     view: Mutex<State>,
     cancel: AtomicBool,
     revision: watch::Sender<RunRevision>,
@@ -306,6 +325,8 @@ pub struct FollowUp {
     pub work: Work,
     #[serde(skip)]
     options: Option<ModelOptions>,
+    #[serde(skip)]
+    origin_client_id: Option<String>,
     pub error: Option<String>,
 }
 
@@ -506,6 +527,78 @@ struct PendingQuestion {
 }
 
 impl Service {
+    pub fn set_client_auth_checker(&self, checker: ClientAuthChecker) {
+        *self.0.client_auth_check.lock().unwrap() = Some(checker);
+    }
+
+    fn is_client_authorized(&self, client_id: Option<&str>) -> bool {
+        let Some(client_id) = client_id else {
+            return true;
+        };
+        let checker = self.0.client_auth_check.lock().unwrap().clone();
+        checker.is_none_or(|check| check(client_id))
+    }
+
+    pub fn revoke_client_work(&self, client_id: &str) -> WorkRevocationResult {
+        let mut result = WorkRevocationResult::default();
+        let runs: Vec<Arc<Run>> = self.0.runs.lock().unwrap().values().cloned().collect();
+        for run in runs {
+            let mut state = run.edit(false);
+            // 1. Cancel any pending queued or steering follow-ups submitted by this client.
+            let sent = state.sent;
+            for entry in &mut state.info.follow_ups[sent..] {
+                if entry.delivery == Delivery::Pending
+                    && entry.origin_client_id.as_deref() == Some(client_id)
+                {
+                    entry.delivery = Delivery::Unsent;
+                    entry.error = Some("发起此消息的设备已被撤销授权。".into());
+                    result.cancelled_queued += 1;
+                }
+            }
+            // 2. Check if this run itself (or its currently executing follow-up) was initiated by this client.
+            let active_turn_client = state
+                .sent
+                .checked_sub(1)
+                .and_then(|idx| state.info.follow_ups.get(idx))
+                .and_then(|entry| entry.origin_client_id.as_deref())
+                .or(run.origin_client_id.as_deref());
+            if active_turn_client == Some(client_id) {
+                let already_finished = state.info.status != Status::Running;
+                // Cancel pending approvals/questions so the CLI cannot hang awaiting a revoked device.
+                while let Some(pending) = state.approvals.pop_front() {
+                    result.cancelled_approvals += 1;
+                    match pending.reply {
+                        PendingApprovalReply::Binary(send) => {
+                            let _ = send.try_send(false);
+                        }
+                        PendingApprovalReply::Options { reply, .. } => {
+                            if let Some(reject) = pending
+                                .display
+                                .options
+                                .iter()
+                                .find(|o| o.kind == "reject_once" || o.kind.contains("reject"))
+                            {
+                                let _ = reply(&reject.id);
+                            }
+                        }
+                    }
+                }
+                state.questions.clear();
+                let stop_requested = !already_finished && !run.cancel.swap(true, Ordering::AcqRel);
+                if stop_requested {
+                    state.changed = true;
+                }
+                result.stopped_runs.push(StoppedRunOutcome {
+                    run_id: state.info.run.id.clone(),
+                    title: state.info.run.title.clone(),
+                    stop_requested: !already_finished,
+                    already_finished,
+                });
+            }
+        }
+        result
+    }
+
     pub fn token_usage(&self) -> UsageReport {
         self.0.token_usage.lock().unwrap().report()
     }
@@ -704,16 +797,33 @@ impl Service {
         engine::title::generate_commit_message(provider, model, &context, language)
     }
 
-    pub fn start(&self, mut request: TurnRequest) -> Result<RunSummary, String> {
+    pub fn start(&self, request: TurnRequest) -> Result<RunSummary, String> {
+        self.start_for_client(request, None)
+    }
+
+    pub fn start_for_client(
+        &self,
+        mut request: TurnRequest,
+        origin_client_id: Option<String>,
+    ) -> Result<RunSummary, String> {
         let images = attachments::decode_uploads(std::mem::take(&mut request.images))
             .map_err(|error| error.to_string())?;
-        self.start_with_images(request, images)
+        self.start_with_images_for_client(request, images, origin_client_id)
     }
 
     pub fn start_with_images(
         &self,
+        request: TurnRequest,
+        images: Vec<ImageAttachment>,
+    ) -> Result<RunSummary, String> {
+        self.start_with_images_for_client(request, images, None)
+    }
+
+    fn start_with_images_for_client(
+        &self,
         mut request: TurnRequest,
         images: Vec<ImageAttachment>,
+        origin_client_id: Option<String>,
     ) -> Result<RunSummary, String> {
         validate_message(&mut request.prompt, &images, &request.local_files)?;
         if request.additional_directories.len() > 16 || request.context_files.len() > 16 {
@@ -807,6 +917,7 @@ impl Service {
         };
         let run = Arc::new(Run {
             cwd: request.cwd.clone(),
+            origin_client_id,
             view: Mutex::new(State {
                 composer_permission: request.options.permission_mode.clone(),
                 info: Snapshot {
@@ -1117,10 +1228,16 @@ impl Service {
                 }
             };
             let next_steering = || {
-                let state = run.view.lock().unwrap();
-                state
-                    .pending(SendMode::Steer)
-                    .map(|index| state.input(index))
+                let mut state = run.edit(false);
+                while let Some(index) = state.pending(SendMode::Steer) {
+                    let client_id = state.info.follow_ups[index].origin_client_id.clone();
+                    if !self.is_client_authorized(client_id.as_deref()) {
+                        state.mark_unsent(index, "发起此消息的设备已被撤销授权。".into());
+                        continue;
+                    }
+                    return Some(state.input(index));
+                }
+                None
             };
             let turn = Turn {
                 cancel: &run.cancel,
@@ -1141,26 +1258,37 @@ impl Service {
             state.close_steering();
             if result.is_ok()
                 && !cancelled
-                && let Some(index) = state.pending(SendMode::Queue)
                 && let Some(id) = state.info.run.session_id.clone()
             {
-                let next = state.input(index);
-                if let Some(options) = state.info.follow_ups[index].options.take() {
-                    request.options = options;
+                let mut next_index = None;
+                while let Some(index) = state.pending(SendMode::Queue) {
+                    let client_id = state.info.follow_ups[index].origin_client_id.clone();
+                    if !self.is_client_authorized(client_id.as_deref()) {
+                        state.mark_unsent(index, "发起此消息的设备已被撤销授权。".into());
+                        continue;
+                    }
+                    next_index = Some(index);
+                    break;
                 }
-                state.info.run.model = request
-                    .options
-                    .model
-                    .clone()
-                    .filter(|id| !id.eq_ignore_ascii_case("default"));
-                state.mark_sent(index);
-                state.info.activity = "正在发送队列中的消息".into();
-                state.info.active_permission_mode = None;
-                request.session_id = Some(id);
-                request.prompt = next.prompt;
-                request.local_files = next.local_files;
-                images = next.images;
-                continue;
+                if let Some(index) = next_index {
+                    let next = state.input(index);
+                    if let Some(options) = state.info.follow_ups[index].options.take() {
+                        request.options = options;
+                    }
+                    state.info.run.model = request
+                        .options
+                        .model
+                        .clone()
+                        .filter(|id| !id.eq_ignore_ascii_case("default"));
+                    state.mark_sent(index);
+                    state.info.activity = "正在发送队列中的消息".into();
+                    state.info.active_permission_mode = None;
+                    request.session_id = Some(id);
+                    request.prompt = next.prompt;
+                    request.local_files = next.local_files;
+                    images = next.images;
+                    continue;
+                }
             }
             if let Some(id) = &state.info.run.session_id {
                 let key = (request.provider, id.clone());
@@ -1387,20 +1515,51 @@ impl Run {
         snapshot
     }
 
+    #[allow(dead_code)]
     pub fn follow_up(&self, request: FollowUpRequest) -> Result<(), String> {
+        self.follow_up_for_client(request, None)
+    }
+
+    pub fn follow_up_for_client(
+        &self,
+        request: FollowUpRequest,
+        origin_client_id: Option<String>,
+    ) -> Result<(), String> {
         let images =
             attachments::decode_uploads(request.images).map_err(|error| error.to_string())?;
-        self.follow_up_with_attachments(
+        self.follow_up_with_attachments_for_client(
             request.mode,
             request.prompt,
             images,
             Vec::new(),
             request.options,
             request.client_message_id,
+            origin_client_id,
         )
     }
 
     pub fn follow_up_with_attachments(
+        &self,
+        mode: SendMode,
+        prompt: String,
+        images: Vec<ImageAttachment>,
+        local_files: Vec<attachments::LocalAttachment>,
+        options: Option<ModelOptions>,
+        client_message_id: Option<uuid::Uuid>,
+    ) -> Result<(), String> {
+        self.follow_up_with_attachments_for_client(
+            mode,
+            prompt,
+            images,
+            local_files,
+            options,
+            client_message_id,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn follow_up_with_attachments_for_client(
         &self,
         mode: SendMode,
         mut prompt: String,
@@ -1408,6 +1567,7 @@ impl Run {
         local_files: Vec<attachments::LocalAttachment>,
         options: Option<ModelOptions>,
         client_message_id: Option<uuid::Uuid>,
+        origin_client_id: Option<String>,
     ) -> Result<(), String> {
         validate_message(&mut prompt, &images, &local_files)?;
         let options = options.filter(|_| mode == SendMode::Queue);
@@ -1453,6 +1613,7 @@ impl Run {
             output: String::new(),
             work: Work::default(),
             options,
+            origin_client_id,
             error: None,
         });
         state.next_image_index += images.len();

@@ -1,14 +1,45 @@
 services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${NARO_PG_USER:-naro}
+      POSTGRES_PASSWORD: ${NARO_PG_PASSWORD:?set NARO_PG_PASSWORD, e.g. openssl rand -hex 24}
+      POSTGRES_DB: ${NARO_PG_DB:-naro}
+    volumes:
+      - naro-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${NARO_PG_USER:-naro} -d ${NARO_PG_DB:-naro}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   relay:
     image: naro-relay:latest
     build:
       context: ..
       dockerfile: relay/Dockerfile
     restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
     environment:
       NARO_PUBLIC_URL: ${NARO_PUBLIC_URL:?set NARO_PUBLIC_URL, e.g. https://naro.example.com}
-      NARO_RELAY_TOKEN: ${NARO_RELAY_TOKEN:?set NARO_RELAY_TOKEN (32-512 chars)}
+      NARO_DATABASE_URL: ${NARO_DATABASE_URL:-postgres://${NARO_PG_USER:-naro}:${NARO_PG_PASSWORD}@postgres:5432/${NARO_PG_DB:-naro}?sslmode=disable}
+      NARO_SESSION_SECRET: ${NARO_SESSION_SECRET:-}
       NARO_RELAY_ADDR: 0.0.0.0:7319
+      NARO_TRUST_PROXY: ${NARO_TRUST_PROXY:-false}
+      NARO_LOG_RETENTION_NOTICE: ${NARO_LOG_RETENTION_NOTICE:-}
+      NARO_OAUTH_GOOGLE_CLIENT_ID: ${NARO_OAUTH_GOOGLE_CLIENT_ID:-}
+      NARO_OAUTH_GOOGLE_CLIENT_SECRET: ${NARO_OAUTH_GOOGLE_CLIENT_SECRET:-}
+      NARO_OAUTH_GITHUB_CLIENT_ID: ${NARO_OAUTH_GITHUB_CLIENT_ID:-}
+      NARO_OAUTH_GITHUB_CLIENT_SECRET: ${NARO_OAUTH_GITHUB_CLIENT_SECRET:-}
+      NARO_OAUTH_APPLE_CLIENT_ID: ${NARO_OAUTH_APPLE_CLIENT_ID:-}
+      NARO_OAUTH_APPLE_TEAM_ID: ${NARO_OAUTH_APPLE_TEAM_ID:-}
+      NARO_OAUTH_APPLE_KEY_ID: ${NARO_OAUTH_APPLE_KEY_ID:-}
+      NARO_OAUTH_APPLE_PRIVATE_KEY: ${NARO_OAUTH_APPLE_PRIVATE_KEY:-}
+      NARO_OAUTH_X_CLIENT_ID: ${NARO_OAUTH_X_CLIENT_ID:-}
+      NARO_OAUTH_X_CLIENT_SECRET: ${NARO_OAUTH_X_CLIENT_SECRET:-}
     ports:
       - "${NARO_BIND_ADDR:-127.0.0.1:7319}:7319"
     read_only: true
@@ -16,3 +47,6 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+
+volumes:
+  naro-postgres-data:

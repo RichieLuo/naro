@@ -3,16 +3,18 @@ import VisionKit
 
 struct PairingHome: View {
     @Environment(\.naroLanguage) private var language
+    @AppStorage("naro.ios.language") private var storedLanguage = NaroLanguage.chinese
     let directory: DeviceDirectory
     var openSettings: () -> Void
     @State private var showDevices = false
     @State private var showScanner = false
+    @State private var showPrivacy = false
     @State private var issue = ""
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 28) {
-                VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 24) {
+                VStack(alignment: .leading, spacing: 14) {
                     Image("Brand")
                         .resizable()
                         .scaledToFit()
@@ -23,18 +25,116 @@ struct PairingHome: View {
                     Text(language("连接你的电脑", "Connect your computer", "コンピュータに接続"))
                         .font(.system(.largeTitle, design: .default, weight: .bold))
                         .accessibilityAddTraits(.isHeader)
-                    Text(language(
-                        "在电脑上的 Naro 打开「设备连接」，扫描二维码或输入配对码。",
-                        "Open Device Connection in Naro on your computer, then scan its QR code or enter a pairing code.",
-                        "コンピュータの Naro で「デバイス接続」を開き、QR コードを読み取るか、ペアリングコードを入力してください。"
-                    ))
+                    Text(directory.account == nil
+                         ? language(
+                            "登录你的 Naro 账号以访问名下远程电脑；首次控制新电脑时，需要在目标电脑本机点击确认。",
+                            "Sign in to your Naro account to reach your computers. First-time control requires local confirmation on the target computer.",
+                            "Naro アカウントにログインして自分の PC に接続します。初回接続時は対象 PC での承認が必要です。"
+                         )
+                         : language(
+                            "点击下方电脑即可连接；首次连接会在目标电脑弹出授权确认。",
+                            "Tap a computer below to connect. First-time access prompts for confirmation on that computer.",
+                            "下のコンピューターをタップして接続します。初回は接続先 PC で承認ダイアログが表示されます。"
+                         ))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 }
-                DeviceConnectForm(directory: directory, initialAddress: directory.client?.address, scan: {
-                    showScanner = true
-                })
-                if !directory.devices.isEmpty {
+
+                if !directory.migrationNotice.isEmpty {
+                    Text(language(directory.migrationNotice))
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+                        .padding(14)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.orange.opacity(0.12), in: .rect(cornerRadius: 16, style: .continuous))
+                }
+
+                if directory.account == nil {
+                    RelayLoginSection(directory: directory, showPrivacy: { showPrivacy = true }, issue: $issue)
+                } else {
+                    if let pending = directory.pendingPairing {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text(language("等待目标电脑确认…"))
+                                .font(.headline)
+                            Text(pending.verificationCode)
+                                .font(.system(size: 28, weight: .bold, design: .monospaced))
+                                .foregroundStyle(Color.accentColor)
+                            Text(language("请在目标电脑核对上方验证码并点击「允许」。"))
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                            Button(language("取消")) {
+                                directory.cancelPendingPairing()
+                            }
+                            .naroGlassButton()
+                            .buttonBorderShape(.capsule)
+                        }
+                        .padding(16)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 20, style: .continuous))
+                    } else {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                Text(language("我的电脑")).font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
+                                Spacer()
+                                Button {
+                                    Task { await directory.refreshCloudAccount() }
+                                } label: {
+                                    Label(language("刷新"), systemImage: "arrow.clockwise")
+                                        .font(.footnote.weight(.medium))
+                                }
+                                .buttonStyle(.plain)
+                                .foregroundStyle(Color.accentColor)
+                            }
+                            if directory.cloudDevices.isEmpty {
+                                Text(language(
+                                    "暂无已绑定电脑。请在目标电脑打开 Naro，前往「设备连接」使用同一账号登录。",
+                                    "No linked computers yet. Open Naro on your computer and sign in with the same account under Device connection.",
+                                    "紐付けられた PC がありません。接続先 PC で Naro を開き、同じアカウントでログインしてください。"
+                                ))
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .padding(16)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 20, style: .continuous))
+                            } else {
+                                VStack(spacing: 0) {
+                                    ForEach(directory.cloudDevices) { dev in
+                                        Button {
+                                            issue = ""
+                                            Task {
+                                                do { try await directory.connectCloudDevice(dev) }
+                                                catch { issue = error.localizedDescription }
+                                            }
+                                        } label: {
+                                            HStack(spacing: 12) {
+                                                Image(systemName: "desktopcomputer").foregroundStyle(dev.online ? Color.accentColor : .secondary)
+                                                VStack(alignment: .leading, spacing: 2) {
+                                                    Text(dev.name).font(.body.weight(.medium))
+                                                    Text(language(dev.online ? "在线" : "离线"))
+                                                        .font(.caption).foregroundStyle(dev.online ? .green : .secondary)
+                                                }
+                                                Spacer()
+                                                if directory.connecting {
+                                                    ProgressView()
+                                                } else {
+                                                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                                                }
+                                            }
+                                            .padding(14)
+                                            .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .disabled(!dev.online || directory.connecting)
+                                        if dev.id != directory.cloudDevices.last?.id { Divider().padding(.leading, 44) }
+                                    }
+                                }
+                                .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 20, style: .continuous))
+                            }
+                        }
+                    }
+                }
+
+                if directory.account != nil && !directory.devices.isEmpty {
                     Button { showDevices = true } label: {
                         Label(language("设备列表"), systemImage: "desktopcomputer")
                             .frame(maxWidth: .infinity, minHeight: 34)
@@ -59,14 +159,41 @@ struct PairingHome: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Button(action: openSettings) {
-                    Label(language("设置"), systemImage: "gearshape")
+                if directory.account == nil {
+                    Menu {
+                        ForEach(NaroLanguage.allCases) { choice in
+                            Button {
+                                storedLanguage = choice
+                            } label: {
+                                if choice == storedLanguage {
+                                    Label(choice.title, systemImage: "checkmark")
+                                } else {
+                                    Text(choice.title)
+                                }
+                            }
+                        }
+                    } label: {
+                        Label(language("界面语言"), systemImage: "globe")
+                    }
+                    .accessibilityIdentifier("pairing.language")
+                } else {
+                    Button(action: openSettings) {
+                        Label(language("设置"), systemImage: "gearshape")
+                    }
+                    .accessibilityIdentifier("pairing.settings")
                 }
-                .accessibilityIdentifier("pairing.settings")
+            }
+        }
+        .task {
+            if directory.account != nil {
+                await directory.refreshCloudAccount()
             }
         }
         .sheet(isPresented: $showDevices) {
             DeviceList(directory: directory)
+        }
+        .sheet(isPresented: $showPrivacy) {
+            NaroPrivacySheet(relayURL: directory.relayURLString)
         }
         .fullScreenCover(isPresented: $showScanner) {
             ScannerScreen { link in
@@ -80,11 +207,93 @@ struct PairingHome: View {
     }
 }
 
+struct RelayLoginSection: View {
+    @Environment(\.naroLanguage) private var language
+    let directory: DeviceDirectory
+    let showPrivacy: () -> Void
+    @Binding var issue: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            TextField(language("中继服务器地址"), text: Bindable(directory).relayURLString)
+                .textContentType(.URL)
+                .keyboardType(.URL)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .padding(14)
+                .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 16, style: .continuous))
+
+            ForEach([
+                ("google", "使用 Google 继续"),
+                ("github", "使用 GitHub 继续"),
+                ("apple", "使用 Apple 继续"),
+                ("x", "使用 X 继续"),
+            ], id: \.0) { provider, label in
+                Button {
+                    issue = ""
+                    Task {
+                        do { try await directory.signIn(provider: provider) }
+                        catch { issue = error.localizedDescription }
+                    }
+                } label: {
+                    Text(language(label))
+                        .font(.headline)
+                        .frame(maxWidth: .infinity, minHeight: 40)
+                }
+                .naroGlassButton()
+                .buttonBorderShape(.capsule)
+                .disabled(directory.authBusy)
+            }
+
+            Button(language("数据与隐私"), action: showPrivacy)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+struct NaroPrivacySheet: View {
+    @Environment(\.naroLanguage) private var language
+    @Environment(\.dismiss) private var dismiss
+    let relayURL: String
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text(language("Naro 会保存你的登录方式和平台提供的用户标识，用于识别你。连接电脑后，还会保存这台电脑与你的关联。"))
+                        .font(.body.weight(.semibold))
+                    Text(language("中继服务器：{url}", ["url": relayURL]))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Group {
+                        Text(language("• 云端保存：内部用户 ID、第三方登录方式与稳定用户标识（默认不保存邮箱、姓名或头像）、名下电脑归属与可撤销接入凭证哈希、活跃登录会话哈希。"))
+                        Text(language("• 会话内容转发：任务提示词、回复、附件与文件预览仅通过 WSS 内存转发，不写入中继存储，但中继服务器在转发过程中可读取明文流量。"))
+                        Text(language("• 代理访问日志：官方与自托管反向代理按各自配置保留访问日志；应用与代理不记录密码、令牌、Cookie、授权码、邀请秘密、任务正文或附件内容。"))
+                        Text(language("• 账号删除：可在「设置 → 登录与隐私」中随时删除 Naro 账号及云端数据并切断远程连接；本机项目文件与 CLI 历史不受影响。"))
+                    }
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                }
+                .padding(22)
+            }
+            .navigationTitle(language("数据与隐私"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(language("关闭")) { dismiss() }
+                }
+            }
+        }
+    }
+}
+
 struct DeviceList: View {
     @Environment(\.naroLanguage) private var language
     @Environment(\.dismiss) private var dismiss
     let directory: DeviceDirectory
     @State private var showScanner = false
+    @State private var showPrivacy = false
     @State private var confirmDisconnect = false
     @State private var issue = ""
 
@@ -92,6 +301,88 @@ struct DeviceList: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 24) {
+                    if directory.account == nil {
+                        RelayLoginSection(directory: directory, showPrivacy: { showPrivacy = true }, issue: $issue)
+                    } else if let pending = directory.pendingPairing {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text(language("等待目标电脑确认…"))
+                                .font(.headline)
+                            Text(pending.verificationCode)
+                                .font(.system(size: 28, weight: .bold, design: .monospaced))
+                                .foregroundStyle(Color.accentColor)
+                            Text(language("请在目标电脑核对上方验证码并点击「允许」。"))
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                            Button(language("取消")) {
+                                directory.cancelPendingPairing()
+                            }
+                            .naroGlassButton()
+                            .buttonBorderShape(.capsule)
+                        }
+                        .padding(16)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 20, style: .continuous))
+                    } else {
+                        if directory.cloudDevices.isEmpty {
+                            Text(language(
+                                "暂无已绑定电脑。请在目标电脑打开 Naro 并登录同一账号。",
+                                "No linked computers yet. Open Naro on your computer and sign in with the same account.",
+                                "紐付けられた PC がありません。接続先 PC で Naro を開き、同じアカウントでログインしてください。"
+                            ))
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .padding(16)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 20, style: .continuous))
+                        } else {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack {
+                                    Text(language("我的电脑")).font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
+                                    Spacer()
+                                    Button {
+                                        Task { await directory.refreshCloudAccount() }
+                                    } label: {
+                                        Label(language("刷新"), systemImage: "arrow.clockwise")
+                                            .font(.footnote.weight(.medium))
+                                    }
+                                    .buttonStyle(.plain)
+                                    .foregroundStyle(Color.accentColor)
+                                }
+                                VStack(spacing: 0) {
+                                    ForEach(directory.cloudDevices) { dev in
+                                        Button {
+                                            issue = ""
+                                            Task {
+                                                do { try await directory.connectCloudDevice(dev); dismiss() }
+                                                catch { issue = error.localizedDescription }
+                                            }
+                                        } label: {
+                                            HStack(spacing: 12) {
+                                                Image(systemName: "desktopcomputer").foregroundStyle(dev.online ? Color.accentColor : .secondary)
+                                                VStack(alignment: .leading, spacing: 2) {
+                                                    Text(dev.name).font(.body.weight(.medium))
+                                                    Text(language(dev.online ? "在线" : "离线"))
+                                                        .font(.caption).foregroundStyle(dev.online ? .green : .secondary)
+                                                }
+                                                Spacer()
+                                                if directory.client?.address == dev.deviceURL {
+                                                    Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.accentColor)
+                                                } else {
+                                                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                                                }
+                                            }
+                                            .padding(14)
+                                            .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .disabled(!dev.online || directory.connecting)
+                                        if dev.id != directory.cloudDevices.last?.id { Divider().padding(.leading, 44) }
+                                    }
+                                }
+                                .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 20, style: .continuous))
+                            }
+                        }
+                    }
                     if !directory.devices.isEmpty {
                         VStack(spacing: 0) {
                             ForEach(directory.devices) { device in
@@ -127,7 +418,6 @@ struct DeviceList: View {
                             in: .rect(cornerRadius: 20, style: .continuous)
                         )
                     }
-                    DeviceConnectForm(directory: directory, initialAddress: nil, scan: { showScanner = true }) { dismiss() }
                     if let client = directory.client, client.paired {
                         Button(role: .destructive) { confirmDisconnect = true } label: {
                             Label(language("解除配对", "Unpair", "ペアリングを解除"), systemImage: "link.badge.minus")
@@ -153,6 +443,14 @@ struct DeviceList: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(language("关闭")) { dismiss() }
                 }
+            }
+            .task {
+                if directory.account != nil {
+                    await directory.refreshCloudAccount()
+                }
+            }
+            .sheet(isPresented: $showPrivacy) {
+                NaroPrivacySheet(relayURL: directory.relayURLString)
             }
             .confirmationDialog(language("解除配对", "Unpair", "ペアリングを解除"), isPresented: $confirmDisconnect, titleVisibility: .visible) {
                 Button(language("解除配对", "Unpair", "ペアリングを解除"), role: .destructive) {
@@ -207,27 +505,15 @@ private struct DeviceConnectForm: View {
             .accessibilityIdentifier("pairing.scan")
 
             VStack(alignment: .leading, spacing: 0) {
-                TextField(language("设备地址", "Device address", "デバイスのアドレス"), text: $address)
+                TextField(language("完整邀请链接或本机地址"), text: $address)
                     .textContentType(.URL)
                     .keyboardType(.URL)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                    .submitLabel(.next)
+                    .submitLabel(.done)
                     .focused($editing, equals: .address)
-                    .onSubmit { editing = .code }
                     .padding(14)
                     .accessibilityIdentifier("pairing.address")
-                Divider().padding(.leading, 14)
-                TextField(language("8 位配对码", "8-digit pairing code", "8 桁のペアリングコード"), text: $code)
-                    .textContentType(.oneTimeCode)
-                    .keyboardType(.numberPad)
-                    .focused($editing, equals: .code)
-                    .onChange(of: code) { _, value in
-                        let digits = String(value.utf8.filter { (48...57).contains($0) }.prefix(8).map { Character(UnicodeScalar($0)) })
-                        if digits != value { code = digits }
-                    }
-                    .padding(14)
-                    .accessibilityIdentifier("pairing.code")
             }
             .background(
                 Color(uiColor: .secondarySystemGroupedBackground),
@@ -236,7 +522,7 @@ private struct DeviceConnectForm: View {
             Button(action: connect) {
                 HStack {
                     if directory.connecting { ProgressView() }
-                    Label(language("手动连接", "Connect manually", "手動で接続"), systemImage: "link")
+                    Label(language("申请配对连接"), systemImage: "link")
                 }
                 .frame(maxWidth: .infinity, minHeight: 34)
             }
@@ -252,7 +538,7 @@ private struct DeviceConnectForm: View {
 
     private func connect() {
         guard let link = DevicePairingLink(address) else {
-            issue = "请粘贴目标电脑上的设备地址。"
+            issue = "请粘贴目标电脑「添加设备」生成的完整邀请链接。"
             return
         }
         issue = ""
@@ -283,8 +569,8 @@ private struct ScannerScreen: View {
                 if DataScannerViewController.isSupported && DataScannerViewController.isAvailable {
                     NaroQRScanner { scanned in
                         guard !completed else { return }
-                        guard let link = DevicePairingLink(scanned), link.code != nil else {
-                            problem = "请扫描 Naro 电脑端「设备连接」里的配对二维码。"
+                        guard let link = DevicePairingLink(scanned), link.hasInvite || link.code != nil else {
+                            problem = "请扫描 Naro 电脑端「设备连接 → 添加设备」里的配对二维码。"
                             return
                         }
                         completed = true
@@ -293,7 +579,7 @@ private struct ScannerScreen: View {
                         problem = "相机无法使用，请检查相机权限或手动连接。"
                     }
                     .overlay(alignment: .bottom) {
-                        Text(language(problem.isEmpty ? "将电脑「设备连接」里的二维码对准取景框。" : problem))
+                        Text(language(problem.isEmpty ? "将电脑「添加设备」里的二维码对准取景框。" : problem))
                             .font(.subheadline.weight(.medium))
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, 18)

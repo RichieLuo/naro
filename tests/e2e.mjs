@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import {spawn} from "node:child_process";
-import {createHash, createHmac, randomBytes, randomUUID} from "node:crypto";
+import {createHash, createHmac, generateKeyPairSync, randomBytes, randomUUID, sign as cryptoSign} from "node:crypto";
 import {mkdir, mkdtemp, readFile, rm, writeFile} from "node:fs/promises";
+import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -111,7 +112,24 @@ await Promise.all([
     }},
   })+"\n"),
 ]);
-const token = randomBytes(32).toString("hex");
+const idpServer = http.createServer((req, res) => {
+  const u = new URL(req.url, "http://127.0.0.1");
+  res.setHeader("Content-Type", "application/json");
+  if (u.pathname === "/token") {
+    res.end(JSON.stringify({access_token: "e2e-gh-token", token_type: "bearer"}));
+    return;
+  }
+  if (u.pathname === "/user") {
+    res.end(JSON.stringify({id: 424242, login: "e2e-user"}));
+    return;
+  }
+  res.writeHead(404).end();
+});
+await new Promise(resolve => idpServer.listen(0, "127.0.0.1", resolve));
+const idpBase = "http://127.0.0.1:" + idpServer.address().port;
+const relayDataDir = path.join(root, "relay-data");
+await mkdir(relayDataDir, {recursive: true});
+
 const children = [];
 let startError;
 function launch(program,args,env) {
@@ -120,13 +138,20 @@ function launch(program,args,env) {
   child.stderr.on("data", data => process.stderr.write(data));
   children.push(child);
 }
+const relayStoreEnv = process.env.NARO_TEST_DATABASE_URL
+  ? {NARO_DATABASE_URL: process.env.NARO_TEST_DATABASE_URL}
+  : {NARO_ALLOW_MEMORY_STORE: "true"};
 launch(relay,[],{
-  NAROLINK_PUBLIC_URL:phoneOrigin,NAROLINK_RELAY_ADDR:"127.0.0.1:"+relayPort,NAROLINK_RELAY_TOKEN:token,
+  NARO_PUBLIC_URL:phoneOrigin,NARO_RELAY_ADDR:"127.0.0.1:"+relayPort,
+  ...relayStoreEnv,NARO_SESSION_SECRET:randomBytes(32).toString("hex"),
+  NARO_OAUTH_GITHUB_CLIENT_ID:"e2e-gh-id",NARO_OAUTH_GITHUB_CLIENT_SECRET:"e2e-gh-secret",
+  NARO_OAUTH_GITHUB_AUTH_URL:idpBase+"/auth",NARO_OAUTH_GITHUB_TOKEN_URL:idpBase+"/token",
+  NARO_OAUTH_GITHUB_USER_URL:idpBase+"/user",
   NAROLINK_TLS_CERT:"",NAROLINK_TLS_KEY:"",
 });
 const desktopEnv = {
   NAROLINK_PORT:String(pcPort),NAROLINK_STATE_DIR:keyDir,NAROLINK_PUBLIC_URL:"",
-  NAROLINK_RELAY_URL:phoneOrigin,NAROLINK_RELAY_TOKEN:token,
+  NAROLINK_RELAY_URL:"",NAROLINK_RELAY_TOKEN:"",
   NAROLINK_DEVICE_NAME:"第一台电脑",
   NAROLINK_CODEX_CLI:cli,NAROLINK_CLAUDE_CLI:cli,NAROLINK_AGY_CLI:cli,
   NAROLINK_TEST_WORKSPACE:workspace,NAROLINK_TEST_PROXY:proxy,CLAUDE_CONFIG_DIR:config,
@@ -151,16 +176,18 @@ async function waitFor(read, valid, description, timeoutMs = 12000) {
   }
   throw new Error("Timed out: " + description);
 }
-function client(base, scope = "") {
-  let cookie;
+function client(base, scope = "", sessionCookie = "") {
+  let deviceCookie = "";
   const url = route => base + (route.startsWith("/api/") ? scope : "") + route;
+  const cookieHeader = () => [sessionCookie, deviceCookie].filter(Boolean).join("; ");
   return {
-    cookie: () => cookie,
+    cookie: () => cookieHeader(),
+    deviceCookie: () => deviceCookie,
     get: (route, {headers, ...options} = {}) => fetch(url(route),{
-      ...options,headers:{...(cookie ? {Cookie:cookie} : {}), ...headers},
+      ...options,headers:{...(cookieHeader() ? {Cookie:cookieHeader()} : {}), ...headers},
     }),
     post: (route,body,source=base) => fetch(url(route),{
-      method:"POST",headers:{Origin:source,"Content-Type":"application/json",...(cookie ? {Cookie:cookie} : {})},
+      method:"POST",headers:{Origin:source,"Content-Type":"application/json",...(cookieHeader() ? {Cookie:cookieHeader()} : {})},
       body:JSON.stringify(body),
     }),
     pair: async code => {
@@ -169,9 +196,52 @@ function client(base, scope = "") {
       }));
       const setCookie = response.headers.get("set-cookie");
       assert.match(setCookie,/HttpOnly; SameSite=Strict/);
-      if (scope) assert.match(setCookie,new RegExp("Path="+scope+"/;"));
-      cookie = setCookie.split(";")[0];
+      deviceCookie = setCookie.split(";")[0];
       return response.json();
+    },
+    pairRemote: async localAdmin => {
+      const opened = await json(localAdmin.post("/api/local/pairing/open", {}));
+      const {publicKey, privateKey} = generateKeyPairSync("ed25519");
+      const spki = publicKey.export({format:"der",type:"spki"});
+      const rawPub = spki.subarray(spki.length - 32);
+      const signB64 = buf => cryptoSign(null, Buffer.from(buf), privateKey).toString("base64url");
+      const ch = await json(fetch(url("/api/pair/challenge"), {
+        method:"POST",
+        headers:{Origin:base,"Content-Type":"application/json",Cookie:sessionCookie},
+        body:JSON.stringify({
+          invite_id:opened.invite_id,invite_secret:opened.invite_secret,
+          client_name:"E2E Phone",client_type:"web",
+          public_key_alg:"ed25519",public_key:rawPub.toString("base64url"),
+        }),
+      }));
+      const submitBuf = Buffer.concat([
+        Buffer.from("naro-pair-v2\0","utf8"),Buffer.from(ch.device_id,"utf8"),Buffer.from([0]),
+        Buffer.from(opened.invite_id,"utf8"),Buffer.from([0]),
+        Buffer.from(ch.challenge_nonce,"utf8"),Buffer.from([0]),rawPub,
+      ]);
+      const req = await json(fetch(url("/api/pair/request"), {
+        method:"POST",
+        headers:{Origin:base,"Content-Type":"application/json",Cookie:sessionCookie},
+        body:JSON.stringify({
+          request_id:ch.request_id,invite_id:opened.invite_id,invite_secret:opened.invite_secret,
+          signature:signB64(submitBuf),
+        }),
+      }));
+      await ok(await localAdmin.post("/api/local/pairing/approve", {request_id:req.request_id}));
+      const ts = Math.floor(Date.now()/1000);
+      const completeRes = await ok(await fetch(url("/api/pair/complete"), {
+        method:"POST",
+        headers:{Origin:base,"Content-Type":"application/json",Cookie:sessionCookie},
+        body:JSON.stringify({
+          request_id:req.request_id,timestamp:ts,
+          signature:signB64(Buffer.from(`naro-pair-complete-v2\0${req.request_id}\0${ts}`,"utf8")),
+        }),
+      }));
+      const setCookie = completeRes.headers.get("set-cookie");
+      assert.match(setCookie,/HttpOnly; SameSite=Strict/);
+      if (scope) assert.match(setCookie,new RegExp("Path="+scope+"/;"));
+      deviceCookie = setCookie.split(";")[0];
+      return completeRes.json();
     },
   };
 }
@@ -189,9 +259,9 @@ async function accessDenied(pending,code,message) {
 }
 
 const fileAccessDenied = pending => accessDenied(pending,"remote_file_access_disabled",
-  "远程文件访问已关闭。请在被连接的电脑上打开 Naro，前往「设置 → 隐私 → 允许远程访问文件」。");
+  "远程文件访问已关闭。请在被连接的电脑上打开 Naro，前往「设置 → 登录与隐私 → 允许远程访问文件」。");
 const gitAccessDenied = pending => accessDenied(pending,"remote_git_access_disabled",
-  "远程 Git 访问已关闭。请在被连接的电脑上打开 Naro，前往「设置 → 隐私 → 允许远程访问 Git」。");
+  "远程 Git 访问已关闭。请在被连接的电脑上打开 Naro，前往「设置 → 登录与隐私 → 允许远程访问 Git」。");
 
 function fileLink(html, label) {
   const match = html.match(new RegExp(`href="(/api/file-previews/[a-f0-9]{64})">${label}</a>`));
@@ -233,31 +303,36 @@ async function pairingDetails(directory) {
 }
 
 try {
+  // Sign in via mock GitHub OAuth on the relay
+  await waitFor(() => fetch(phoneOrigin + "/api/privacy"), r => r.ok, "Go relay ready");
+  const oauthStart = await fetch(phoneOrigin + "/api/auth/login/github", {redirect:"manual"});
+  assert.equal(oauthStart.status, 302);
+  const oauthCookie = (oauthStart.headers.getSetCookie?.() ?? [oauthStart.headers.get("set-cookie")]).filter(Boolean).map(c => c.split(";")[0]).join("; ");
+  const oauthState = new URL(oauthStart.headers.get("location")).searchParams.get("state");
+  const oauthCb = await fetch(phoneOrigin + "/api/auth/callback/github?code=ok&state=" + encodeURIComponent(oauthState), {
+    headers:{Cookie:oauthCookie}, redirect:"manual",
+  });
+  assert.equal(oauthCb.status, 302);
+  const sessionCookie = (oauthCb.headers.getSetCookie?.() ?? [oauthCb.headers.get("set-cookie")]).find(c => c.startsWith("naro_session=")).split(";")[0];
+  const account = await json(fetch(phoneOrigin + "/api/account", {headers:{Cookie:sessionCookie}}));
+
   const desktop = client(origin);
+  const otherDesktop = client("http://127.0.0.1:" + otherPort);
   const [first, second] = await Promise.all([pairingDetails(keyDir),pairingDetails(otherKeyDir)]);
   const {code} = first;
-  const phone = client(phoneOrigin,first.scope);
-  const anonymous = client(phoneOrigin,first.scope);
-  const other = client(phoneOrigin,second.scope);
-  await Promise.all([phone,other].map(target =>
-    waitFor(() => json(target.get("/api/access")), status => status.online,"Go relay handshake")));
-  assert.deepEqual(await json(client(phoneOrigin).get("/api/access")),{paired:false,online:false});
-  assert.match(await (await ok(await fetch(phoneOrigin+first.scope+"/"))).text(),/设备列表/);
+  await Promise.all([
+    waitFor(() => desktop.get("/api/access"), r => r.ok, "first desktop ready"),
+    waitFor(() => otherDesktop.get("/api/access"), r => r.ok, "second desktop ready"),
+  ]);
+
+  const phone = client(phoneOrigin,first.scope,sessionCookie);
+  const anonymous = client(phoneOrigin,first.scope,sessionCookie);
+  const other = client(phoneOrigin,second.scope,sessionCookie);
+
+  // Pair local admins and bind both desktops to the user's account on the relay
   assert.equal((await desktop.get("/api/sessions/codex")).status,401);
-  assert.equal((await phone.get("/api/sessions/codex")).status,401);
-  const permissions = "/api/permissions/codex";
-  const sessionPermission = sessionId => permissions + "?session_id=" + sessionId;
-  assert.equal((await phone.get(permissions)).status,401);
   assert.equal((await desktop.get("/api/quotas/codex")).status,401);
-  assert.equal((await phone.get("/api/quotas/codex")).status,401);
   assert.equal((await desktop.get("/api/usage")).status,401);
-  assert.equal((await phone.get("/api/usage")).status,401);
-  const resetPath = "/api/quotas/codex/reset";
-  const resetRequest = {idempotency_key:randomUUID()};
-  assert.equal((await desktop.post(resetPath,resetRequest)).status,401);
-  assert.equal((await phone.post(resetPath,resetRequest)).status,401);
-  assert.equal((await phone.post("/relay/poll",{})).status,401);
-  assert.equal((await phone.post("/api/pair",{code:"00000000"},"https://foreign.invalid")).status,403);
   const evilHost = await new Promise((resolve,reject) => {
     const socket = net.connect(pcPort,"127.0.0.1",() => socket.end("GET / HTTP/1.1\r\nHost: attacker.invalid\r\nConnection: close\r\n\r\n"));
     socket.once("data",chunk => resolve(chunk.toString()));
@@ -265,8 +340,40 @@ try {
   });
   assert.match(evilHost,/421/);
   await desktop.pair(code);
-  assert.equal((await phone.pair(code)).name,"第一台电脑");
-  assert.equal((await other.pair(second.code)).name,"第二台电脑");
+  await otherDesktop.pair(second.code);
+
+  for (const [localAdmin, devName] of [[desktop, "第一台电脑"], [otherDesktop, "第二台电脑"]]) {
+    const st = await json(localAdmin.get("/api/local/remote/status"));
+    const reg = await json(fetch(phoneOrigin + "/api/account/devices/register", {
+      method:"POST",
+      headers:{Origin:phoneOrigin,"Content-Type":"application/json",Cookie:sessionCookie},
+      body:JSON.stringify({device_id:st.device_id, name:devName}),
+    }));
+    await ok(await localAdmin.post("/api/local/remote/bind", {
+      relay_url:phoneOrigin, user_id:account.user_id, provider:account.provider,
+      session_token:"", device_id:reg.device_id, device_url:reg.device_url, relay_token:reg.relay_token,
+    }));
+  }
+
+  await Promise.all([phone,other].map(target =>
+    waitFor(() => json(target.get("/api/access")), status => status.online,"Go relay handshake")));
+  assert.deepEqual(await json(client(phoneOrigin).get("/api/access")),{
+    paired:false,online:false,remote:true,authenticated:false,protocol_version:2,relay_url:phoneOrigin,
+  });
+  assert.match(await (await ok(await fetch(phoneOrigin+first.scope+"/"))).text(),/设备列表/);
+  assert.equal((await phone.get("/api/sessions/codex")).status,401);
+  const permissions = "/api/permissions/codex";
+  const sessionPermission = sessionId => permissions + "?session_id=" + sessionId;
+  assert.equal((await phone.get(permissions)).status,401);
+  assert.equal((await phone.get("/api/quotas/codex")).status,401);
+  assert.equal((await phone.get("/api/usage")).status,401);
+  const resetPath = "/api/quotas/codex/reset";
+  const resetRequest = {idempotency_key:randomUUID()};
+  assert.equal((await phone.post(resetPath,resetRequest)).status,401);
+  assert.ok([401, 404].includes((await phone.post("/relay/poll",{})).status));
+  assert.equal((await phone.post("/api/pair",{code:"00000000"},"https://foreign.invalid")).status,403);
+  assert.equal((await phone.pairRemote(desktop)).name,"第一台电脑");
+  assert.equal((await other.pairRemote(otherDesktop)).name,"第二台电脑");
   assert.equal(await json(phone.get(permissions)),null);
   await ok(await phone.post(permissions,{session_id:id,permission_mode:"full-access"}));
   await ok(await desktop.post(permissions,{session_id:sharedSessionId,permission_mode:"approve-for-me"}));
@@ -300,7 +407,7 @@ try {
   await gitAccessDenied(other.get(gitStatus));
   await writeFile(remoteGitAccess,"false");
   await gitAccessDenied(phone.get(gitStatus));
-  assert.match(phone.cookie(),/^narolink_device=/);
+  assert.match(phone.deviceCookie(),/^naro_device_v2=/);
   const crossDevice = await fetch(phoneOrigin+second.scope+"/api/sessions/codex",{headers:{Cookie:phone.cookie()}});
   assert.equal(crossDevice.status,401);
   const usageResponse = await ok(await phone.get("/api/usage"));
@@ -1044,6 +1151,7 @@ try {
   console.log("permissions: per-session selection, engine default, device isolation, and persistence verified");
   console.log("titles: all three engines, delayed completion, shared views, persistence and fallback verified");
 } finally {
+  idpServer.close();
   await Promise.all(children.map(async child => {
     if (child.exitCode !== null) return;
     const exit = new Promise(resolve => child.once("exit",resolve));

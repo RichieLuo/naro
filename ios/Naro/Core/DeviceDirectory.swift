@@ -1,5 +1,8 @@
+import AuthenticationServices
+import CryptoKit
 import Foundation
 import Observation
+import UIKit
 
 struct NaroDevice: Codable, Identifiable, Equatable {
     let address: URL
@@ -14,22 +17,73 @@ struct NaroDevice: Codable, Identifiable, Equatable {
     }
 }
 
+struct RelayCloudDevice: Identifiable, Equatable {
+    let id: String
+    let name: String
+    let deviceURL: URL
+    let online: Bool
+}
+
+struct PendingIOSPairing: Equatable {
+    let address: URL
+    let requestID: String
+    let verificationCode: String
+}
+
 @MainActor
 @Observable
 final class DeviceDirectory {
     private(set) var devices: [NaroDevice]
     private(set) var client: NaroClient?
     private(set) var connecting = false
+    private(set) var account: RelayAccountSession?
+    private(set) var cloudDevices: [RelayCloudDevice] = []
+    private(set) var pendingPairing: PendingIOSPairing?
+    private(set) var authBusy = false
+    private(set) var migrationNotice = ""
+    var relayURLString: String
+
     private let selectedKey = "naro.ios.selected-device"
     private let directoryKey = "naro.ios.devices"
+    private let clientIDsKey = "naro.ios.client-ids.v2"
+    private let relayURLKey = "naro.ios.relay-url"
+    @ObservationIgnored private var pairingTask: Task<Void, Never>?
+    @ObservationIgnored private let authAnchor = AuthPresentationAnchor()
 
     init() {
         let defaults = UserDefaults.standard
         devices = defaults.data(forKey: "naro.ios.devices")
             .flatMap { try? JSONDecoder().decode([NaroDevice].self, from: $0) } ?? []
+        let savedAccount = RelayAccountSession.read()
+        account = savedAccount
+        relayURLString = savedAccount?.relayURL ?? defaults.string(forKey: "naro.ios.relay-url") ?? "https://relay.naro.chat"
+        var migratedLegacy = false
+        for dev in devices where dev.address.path != "/" {
+            if let cred = PairingCredential.read(for: dev.address), cred.name != "naro_device_v2" {
+                PairingCredential.clear(for: dev.address)
+                migratedLegacy = true
+            }
+        }
         if let selected = defaults.string(forKey: "naro.ios.selected-device"),
            let address = DevicePairingLink(selected)?.address {
-            client = NaroClient(address: address)
+            let isRemote = address.path != "/"
+            if isRemote {
+                let validV2 = savedAccount != nil && PairingCredential.read(for: address)?.name == "naro_device_v2"
+                if validV2 {
+                    client = NaroClient(address: address)
+                } else {
+                    if let cred = PairingCredential.read(for: address), cred.name != "naro_device_v2" {
+                        PairingCredential.clear(for: address)
+                    }
+                    defaults.removeObject(forKey: "naro.ios.selected-device")
+                    migratedLegacy = true
+                }
+            } else {
+                client = NaroClient(address: address)
+            }
+        }
+        if migratedLegacy && savedAccount == nil {
+            migrationNotice = "旧版远程配对已失效，请先登录 Naro 账号，并在目标电脑点击「添加设备」重新确认配对。"
         }
     }
 
@@ -38,10 +92,231 @@ final class DeviceDirectory {
         return devices.first { $0.address == client.address } ?? NaroDevice(address: client.address, name: "")
     }
 
+    func normalizedRelayOrigin() throws -> String {
+        let trimmed = relayURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard var parts = URLComponents(string: trimmed),
+              let scheme = parts.scheme?.lowercased(),
+              let host = parts.host?.lowercased(), !host.isEmpty,
+              parts.user == nil, parts.password == nil,
+              parts.query == nil, parts.fragment == nil,
+              parts.path.isEmpty || parts.path == "/" else {
+            throw NaroProblem("请输入有效的中继 HTTPS 地址。")
+        }
+        let isLoopback = ["127.0.0.1", "[::1]", "::1"].contains(host)
+        guard scheme == "https" || (scheme == "http" && isLoopback) else {
+            throw NaroProblem("公网中继地址必须使用 HTTPS。")
+        }
+        parts.scheme = scheme
+        parts.host = host
+        parts.path = ""
+        if (scheme == "https" && parts.port == 443) || (scheme == "http" && parts.port == 80) {
+            parts.port = nil
+        }
+        guard let origin = parts.string else { throw NaroProblem("请输入有效的中继 HTTPS 地址。") }
+        UserDefaults.standard.set(origin, forKey: relayURLKey)
+        relayURLString = origin
+        return origin
+    }
+
+    func signIn(provider: String) async throws {
+        guard !authBusy else { return }
+        authBusy = true
+        defer { authBusy = false }
+
+        let origin = try normalizedRelayOrigin()
+        let verifierData = Data((0..<36).map { _ in UInt8.random(in: 0...255) })
+        let verifier = NaroClientIdentity.base64URL(verifierData)
+        let challenge = NaroClientIdentity.base64URL(Data(SHA256.hash(data: Data(verifier.utf8))))
+
+        let startURL = URL(string: origin + "/api/auth/native/start")!
+        var startReq = URLRequest(url: startURL)
+        startReq.httpMethod = "POST"
+        startReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        startReq.setValue(origin, forHTTPHeaderField: "Origin")
+        startReq.httpBody = try JSONSerialization.data(withJSONObject: [
+            "provider": provider,
+            "client_type": "ios",
+            "code_challenge": challenge,
+            "callback_url": "naro://auth-callback",
+        ])
+        let (startData, startResp) = try await URLSession.shared.data(for: startReq)
+        guard let startHTTP = startResp as? HTTPURLResponse else { throw NaroProblem("无法连接中继服务器。") }
+        let startJSON = (try? JSONDecoder().decode(JSON.self, from: startData)) ?? .null
+        guard (200..<300).contains(startHTTP.statusCode),
+              let authURLString = startJSON["auth_url"].optionalString,
+              let authURL = URL(string: authURLString),
+              let pollID = startJSON["poll_id"].optionalString else {
+            throw NaroProblem(startJSON["error"].optionalString ?? "无法启动第三方登录。")
+        }
+
+        let callbackURL = try await runWebAuthSession(url: authURL)
+        let cbParts = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false)
+        if let errMsg = cbParts?.queryItems?.first(where: { $0.name == "error" })?.value, !errMsg.isEmpty {
+            throw NaroProblem(errMsg)
+        }
+        let exchangeCode = cbParts?.queryItems?.first(where: { $0.name == "code" })?.value ?? ""
+
+        let exURL = URL(string: origin + "/api/auth/native/exchange")!
+        var exReq = URLRequest(url: exURL)
+        exReq.httpMethod = "POST"
+        exReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        exReq.setValue(origin, forHTTPHeaderField: "Origin")
+        exReq.httpBody = try JSONSerialization.data(withJSONObject: [
+            "code": exchangeCode,
+            "poll_id": pollID,
+            "code_verifier": verifier,
+        ])
+        let (exData, exResp) = try await URLSession.shared.data(for: exReq)
+        guard let exHTTP = exResp as? HTTPURLResponse else { throw NaroProblem("登录校验失败。") }
+        let exJSON = (try? JSONDecoder().decode(JSON.self, from: exData)) ?? .null
+        guard (200..<300).contains(exHTTP.statusCode),
+              let token = exJSON["session_token"].optionalString,
+              let userID = exJSON["user_id"].optionalString else {
+            throw NaroProblem(exJSON["error"].optionalString ?? "登录未完成，请重试。")
+        }
+
+        let session = RelayAccountSession(
+            relayURL: origin,
+            userID: userID,
+            provider: exJSON["provider"].optionalString ?? provider,
+            sessionToken: token
+        )
+        try session.save()
+        account = session
+        migrationNotice = ""
+        await refreshCloudAccount()
+    }
+
+    private func runWebAuthSession(url: URL) async throws -> URL {
+        try await withCheckedThrowingContinuation { continuation in
+            let session = ASWebAuthenticationSession(url: url, callbackURLScheme: "naro") { callbackURL, error in
+                if let callbackURL {
+                    continuation.resume(returning: callbackURL)
+                } else if let authErr = error as? ASWebAuthenticationSessionError, authErr.code == .canceledLogin {
+                    continuation.resume(throwing: NaroProblem("已取消第三方登录授权。"))
+                } else {
+                    continuation.resume(throwing: NaroProblem("登录未完成，请重试。"))
+                }
+            }
+            session.presentationContextProvider = authAnchor
+            session.prefersEphemeralWebBrowserSession = false
+            session.start()
+        }
+    }
+
+    func refreshCloudAccount() async {
+        guard let account, let url = URL(string: account.relayURL + "/api/account") else {
+            cloudDevices = []
+            return
+        }
+        var req = URLRequest(url: url)
+        req.setValue("Bearer " + account.sessionToken, forHTTPHeaderField: "Authorization")
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse else { return }
+            if http.statusCode == 401 {
+                RelayAccountSession.clear()
+                self.account = nil
+                self.cloudDevices = []
+                return
+            }
+            guard (200..<300).contains(http.statusCode),
+                  let json = try? JSONDecoder().decode(JSON.self, from: data) else { return }
+            let list = json["devices"].array
+            cloudDevices = list.compactMap { item in
+                guard let id = item["id"].optionalString,
+                      let rawURL = item["device_url"].optionalString,
+                      let url = URL(string: rawURL) else { return nil }
+                return RelayCloudDevice(
+                    id: id,
+                    name: item["name"].optionalString ?? id,
+                    deviceURL: url,
+                    online: item["online"].optionalBool ?? false
+                )
+            }
+        } catch {}
+    }
+
+    func logoutCloudAccount() async {
+        if let account, let url = URL(string: account.relayURL + "/api/auth/logout") {
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("Bearer " + account.sessionToken, forHTTPHeaderField: "Authorization")
+            req.setValue(account.relayURL, forHTTPHeaderField: "Origin")
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = Data("{}".utf8)
+            _ = try? await URLSession.shared.data(for: req)
+        }
+        cancelPendingPairing()
+        RelayAccountSession.clear()
+        self.account = nil
+        cloudDevices = []
+        if let current = client, current.address.path != "/" {
+            current.clearCredential()
+            client = nil
+            UserDefaults.standard.removeObject(forKey: selectedKey)
+        }
+    }
+
+    func deleteCloudAccount() async throws {
+        guard let account, let url = URL(string: account.relayURL + "/api/account/delete") else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("Bearer " + account.sessionToken, forHTTPHeaderField: "Authorization")
+        req.setValue(account.relayURL, forHTTPHeaderField: "Origin")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = Data("{\"confirm\":true}".utf8)
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            let parsed = (try? JSONDecoder().decode(JSON.self, from: data)) ?? .null
+            throw NaroProblem(parsed["error"].optionalString ?? "删除账号失败，请稍后重试。")
+        }
+        cancelPendingPairing()
+        for dev in devices { PairingCredential.clear(for: dev.address) }
+        RelayAccountSession.clear()
+        self.account = nil
+        cloudDevices = []
+        devices.removeAll()
+        persist()
+        UserDefaults.standard.removeObject(forKey: clientIDsKey)
+        UserDefaults.standard.removeObject(forKey: selectedKey)
+        client = nil
+    }
+
+    func cancelPendingPairing() {
+        pairingTask?.cancel()
+        pairingTask = nil
+        pendingPairing = nil
+        connecting = false
+    }
+
     func connect(to link: DevicePairingLink, code: String) async throws {
         guard !connecting else { return }
         connecting = true
-        defer { connecting = false }
+        defer { if pendingPairing == nil { connecting = false } }
+
+        // Remote v2 invite flow (requires cloud login + keypair proof + local desktop confirmation)
+        if link.hasInvite, let inviteID = link.inviteID, let inviteSecret = link.inviteSecret {
+            guard account != nil else {
+                throw NaroProblem("请先登录 Naro 账号后再配对电脑。")
+            }
+            try await startInvitePairing(address: link.address, inviteID: inviteID, inviteSecret: inviteSecret)
+            return
+        }
+
+        // Already authorized remote device? Attempt seamless renewal with keypair!
+        if link.isRemoteDevice {
+            guard account != nil else {
+                throw NaroProblem("请先登录 Naro 账号后再连接电脑。")
+            }
+            if let savedClientID = savedClientID(for: link.address) {
+                try await renewAuthorized(address: link.address, clientID: savedClientID)
+                return
+            }
+            throw NaroProblem("请扫描或粘贴目标电脑「添加设备」生成的一次性邀请链接。")
+        }
+
+        // Local loopback mode (no cloud account needed)
         let desired = NaroClient(address: link.address)
         let access: JSON
         if DevicePairingLink.isCode(code) {
@@ -64,8 +339,143 @@ final class DeviceDirectory {
         UserDefaults.standard.set(link.address.absoluteString, forKey: selectedKey)
     }
 
+    func connectCloudDevice(_ device: RelayCloudDevice) async throws {
+        guard !connecting else { return }
+        connecting = true
+        defer { connecting = false }
+        if let savedID = savedClientID(for: device.deviceURL) {
+            do {
+                try await renewAuthorized(address: device.deviceURL, clientID: savedID, fallbackName: device.name)
+                return
+            } catch let error as NaroProblem where error.status == 401 {
+                // Previously revoked or cleared on host: request fresh local confirmation on the computer.
+            }
+        }
+        try await startInvitePairing(
+            address: device.deviceURL,
+            inviteID: "",
+            inviteSecret: "",
+            fallbackName: device.name
+        )
+    }
+
+    private func startInvitePairing(
+        address: URL,
+        inviteID: String,
+        inviteSecret: String,
+        fallbackName: String = ""
+    ) async throws {
+        let desired = NaroClient(address: address)
+        let key = try NaroClientIdentity.loadOrCreate()
+        let pubBytes = NaroClientIdentity.uncompressedPublicKeyBytes(for: key)
+        let pubB64 = NaroClientIdentity.base64URL(pubBytes)
+
+        let ch = try await desired.request("/pair/challenge", body: [
+            "invite_id": .text(inviteID),
+            "invite_secret": .text(inviteSecret),
+            "client_name": .text(UIDevice.current.name),
+            "client_type": .text("ios"),
+            "public_key_alg": .text("p256"),
+            "public_key": .text(pubB64),
+        ])
+        guard let requestID = ch["request_id"].optionalString,
+              let nonce = ch["challenge_nonce"].optionalString,
+              let deviceID = ch["device_id"].optionalString else {
+            throw NaroProblem("目标电脑返回的配对挑战无效。")
+        }
+
+        var signData = Data("naro-pair-v2\0\(deviceID)\0\(inviteID)\0\(nonce)\0".utf8)
+        signData.append(pubBytes)
+        let signature = try NaroClientIdentity.signBase64URL(signData, with: key)
+
+        let req = try await desired.request("/pair/request", body: [
+            "request_id": .text(requestID),
+            "invite_id": .text(inviteID),
+            "invite_secret": .text(inviteSecret),
+            "signature": .text(signature),
+        ])
+        let verifyCode = req["verification_code"].optionalString ?? ""
+        pendingPairing = PendingIOSPairing(address: address, requestID: requestID, verificationCode: verifyCode)
+        defer {
+            if pendingPairing?.requestID == requestID {
+                pendingPairing = nil
+            }
+        }
+
+        // Poll until desktop confirms Allow or Deny.
+        let deadline = Date().addingTimeInterval(130)
+        while Date() < deadline {
+            try Task.checkCancellation()
+            guard pendingPairing?.requestID == requestID else { return }
+            try await Task.sleep(for: .milliseconds(1100))
+            let ts = Int(Date().timeIntervalSince1970)
+            let compMsg = Data("naro-pair-complete-v2\0\(requestID)\0\(ts)".utf8)
+            let compSig = try NaroClientIdentity.signBase64URL(compMsg, with: key)
+            let res = try await desired.request("/pair/complete", body: [
+                "request_id": .text(requestID),
+                "timestamp": .number(Double(ts)),
+                "signature": .text(compSig),
+            ])
+            if res["status"].optionalString == "pending" {
+                continue
+            }
+            pendingPairing = nil
+            connecting = false
+            if let cid = res["client_id"].optionalString {
+                saveClientID(cid, for: address)
+            }
+            let existing = devices.first { $0.address == address }?.name ?? fallbackName
+            save(NaroDevice(address: address, name: res["name"].optionalString ?? existing))
+            client = desired
+            UserDefaults.standard.set(address.absoluteString, forKey: selectedKey)
+            return
+        }
+        pendingPairing = nil
+        connecting = false
+        throw NaroProblem("等待目标电脑确认超时，请重试。")
+    }
+
+    private func renewAuthorized(address: URL, clientID: String, fallbackName: String = "") async throws {
+        let desired = NaroClient(address: address)
+        let key = try NaroClientIdentity.loadOrCreate()
+        let deviceID = address.lastPathComponent
+        do {
+            let ch = try await desired.request("/auth/renew/challenge", body: ["client_id": .text(clientID)])
+            guard let challengeID = ch["challenge_id"].optionalString,
+                  let nonce = ch["challenge_nonce"].optionalString else {
+                throw NaroProblem("续期挑战无效。")
+            }
+            let msg = Data("naro-renew-v2\0\(deviceID)\0\(clientID)\0\(nonce)".utf8)
+            let sig = try NaroClientIdentity.signBase64URL(msg, with: key)
+            let res = try await desired.request("/auth/renew", body: [
+                "client_id": .text(clientID),
+                "challenge_id": .text(challengeID),
+                "signature": .text(sig),
+            ])
+            let existing = devices.first { $0.address == address }?.name ?? fallbackName
+            save(NaroDevice(address: address, name: res["name"].optionalString ?? existing))
+            client = desired
+            UserDefaults.standard.set(address.absoluteString, forKey: selectedKey)
+        } catch let error as NaroProblem where error.status == 401 {
+            saveClientID(nil, for: address)
+            throw error
+        }
+    }
+
     func select(_ device: NaroDevice) {
         guard client?.address != device.address else { return }
+        if device.address.path != "/" {
+            let validV2 = account != nil && PairingCredential.read(for: device.address)?.name == "naro_device_v2"
+            if !validV2 {
+                if let cred = PairingCredential.read(for: device.address), cred.name != "naro_device_v2" {
+                    PairingCredential.clear(for: device.address)
+                }
+                client = nil
+                UserDefaults.standard.removeObject(forKey: selectedKey)
+                migrationNotice = "旧版远程配对已失效，请先登录 Naro 账号，并在目标电脑点击「添加设备」重新确认配对。"
+                return
+            }
+        }
         client = NaroClient(address: device.address)
         UserDefaults.standard.set(device.address.absoluteString, forKey: selectedKey)
     }
@@ -77,17 +487,13 @@ final class DeviceDirectory {
                name != currentDevice?.name {
                 save(NaroDevice(address: target.address, name: name))
             }
-        } catch {
-            // Transport updates online state while retaining a valid pairing during network loss.
-        }
+        } catch {}
     }
 
     func disconnect(_ target: NaroClient) async throws {
         do {
             _ = try await target.request("/logout", body: [:])
-        } catch let error as NaroProblem where error.status == 401 {
-            // The existing pairing has already expired on the computer.
-        }
+        } catch let error as NaroProblem where error.status == 401 {}
         target.clearCredential()
         devices.removeAll { $0.address == target.address }
         persist()
@@ -95,6 +501,17 @@ final class DeviceDirectory {
             client = nil
             UserDefaults.standard.removeObject(forKey: selectedKey)
         }
+    }
+
+    private func savedClientID(for address: URL) -> String? {
+        let map = UserDefaults.standard.dictionary(forKey: clientIDsKey) as? [String: String]
+        return map?[address.absoluteString]
+    }
+
+    private func saveClientID(_ clientID: String?, for address: URL) {
+        var map = (UserDefaults.standard.dictionary(forKey: clientIDsKey) as? [String: String]) ?? [:]
+        map[address.absoluteString] = clientID
+        UserDefaults.standard.set(map, forKey: clientIDsKey)
     }
 
     private func save(_ device: NaroDevice) {
@@ -110,5 +527,12 @@ final class DeviceDirectory {
         if let data = try? JSONEncoder().encode(devices) {
             UserDefaults.standard.set(data, forKey: directoryKey)
         }
+    }
+}
+
+private final class AuthPresentationAnchor: NSObject, ASWebAuthenticationPresentationContextProviding {
+    func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        return scenes.flatMap(\.windows).first(where: \.isKeyWindow) ?? ASPresentationAnchor()
     }
 }

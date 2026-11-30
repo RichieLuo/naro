@@ -1,13 +1,4 @@
-import Observation
 import SwiftUI
-import UIKit
-
-@Observable
-@MainActor
-private final class SidebarDragPosition {
-    var distance: CGFloat?
-    let feedback = UIImpactFeedbackGenerator(style: .light)
-}
 
 struct ConnectedHome: View {
     @Environment(\.naroLanguage) private var language
@@ -32,10 +23,7 @@ struct ConnectedHome: View {
     @State private var refreshRevision = 0
     @State private var route: Route?
     @State private var notice: String?
-    @State private var sidebarOpen = false
-    @State private var sidebarMounted = false
-    @State private var sidebarWidth: CGFloat = 0
-    @State private var sidebarDrag = SidebarDragPosition()
+    @State private var sidebar: SessionSidebarPresentation
 
     private enum Route: String, Identifiable {
         case destination, devices, usage, git, workspace
@@ -56,6 +44,7 @@ struct ConnectedHome: View {
         self.openSettings = openSettings
         let inventory = SessionInventory(client: client)
         _inventory = State(initialValue: inventory)
+        _sidebar = State(initialValue: SessionSidebarPresentation(inventory: inventory))
         let destination = inventory.defaultDestination(provider: "codex")
         _target = State(initialValue: ConversationTarget(
             id: UUID().uuidString, provider: destination.provider, cwd: destination.cwd, projectID: destination.projectID
@@ -68,8 +57,8 @@ struct ConnectedHome: View {
                 client: client, inventory: inventory, target: target, running: inventory.running, pendingBehavior: pendingBehavior,
                 staged: $staged, refreshRevision: refreshRevision,
                 destinationTitle: projectTitle,
-                sidebarSwipeEnabled: !sidebarOpen && route == nil && !settingsPresented,
-                onSidebarDrag: { handleSidebarDrag($0, opening: true) },
+                sidebarSwipeEnabled: !sidebar.isOpen && route == nil && !settingsPresented,
+                onSidebarDrag: { sidebar.handleDrag($0, opening: true) },
                 onChooseDestination: { route = .destination },
                 onChooseProvider: changeProvider,
                 onChange: { await inventory.poll() },
@@ -137,7 +126,7 @@ struct ConnectedHome: View {
                 }
             }
             .animation(reduceMotion ? nil : .snappy(duration: 0.28), value: notice)
-            .accessibilityHidden(sidebarOpen)
+            .accessibilityHidden(sidebar.isOpen)
         }
         .overlay(alignment: .leading) { sidebarOverlay }
         .tint(palette.accent)
@@ -191,104 +180,35 @@ struct ConnectedHome: View {
         }
     }
 
-    @ViewBuilder
     private var sidebarOverlay: some View {
-        if sidebarMounted || sidebarOpen || sidebarDrag.distance != nil {
-            GeometryReader { available in
-                let width = Self.sidebarWidth(in: available.size.width)
-                let distance = min(width, max(0, sidebarDrag.distance ?? (sidebarOpen ? width : 0)))
-                let progress = width > 0 ? distance / width : 0
-                ZStack(alignment: .leading) {
-                    palette.backdrop
-                        .opacity(progress)
-                        .ignoresSafeArea()
-                        .onTapGesture { setSidebar(open: false, feedback: true) }
-                        .accessibilityHidden(true)
-                    SessionSidebar(
-                        inventory: inventory, current: effective, online: client.online, isPresented: sidebarOpen,
-                        onClose: { setSidebar(open: false, feedback: true) },
-                        onSelect: { choice in
-                            select(choice)
-                            setSidebar(open: false)
-                        },
-                        onNew: { destination in
-                            startNew(destination)
-                            setSidebar(open: false)
-                        },
-                        onUsage: { openSidebarTool(.usage) },
-                        onSettings: openSettings,
-                        onDevices: { openSidebarTool(.devices) }
-                    )
-                    .frame(width: width)
-                    .shadow(color: .black.opacity(progress * (colorScheme == .dark ? 0.24 : 0.08)), radius: 24, x: 10)
-                    .offset(x: distance - width)
-                    .accessibilityHidden(!sidebarOpen)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-            }
-            .onGeometryChange(for: CGFloat.self) { proxy in
-                Self.sidebarWidth(in: proxy.size.width)
-            } action: { width in
-                sidebarWidth = width
-            }
-            .background {
-                ConversationSidebarSwipe(
-                    enabled: sidebarOpen && route == nil && !settingsPresented, direction: .left, target: .container,
-                    onDrag: { handleSidebarDrag($0, opening: false) }
-                )
-            }
-            .allowsHitTesting(sidebarOpen)
+        SessionSidebarOverlay(sidebar: SessionSidebar(
+            inventory: inventory, current: effective, online: client.online, presentation: sidebar,
+            onClose: { setSidebar(open: false, feedback: true) },
+            onSelect: { choice in
+                select(choice)
+                setSidebar(open: false)
+            },
+            onNew: { destination in
+                startNew(destination)
+                setSidebar(open: false)
+            },
+            onUsage: { openSidebarTool(.usage) },
+            onSettings: openSettings,
+            onDevices: { openSidebarTool(.devices) }
+        ))
+        .ignoresSafeArea(.container)
+        .background {
+            ConversationSidebarSwipe(
+                enabled: sidebar.isOpen && route == nil && !settingsPresented, direction: .left, target: .container,
+                onDrag: { sidebar.handleDrag($0, opening: false) }
+            )
         }
+        .allowsHitTesting(sidebar.isOpen && !settingsPresented && route == nil)
+        .accessibilityHidden(!sidebar.isOpen || settingsPresented || route != nil)
     }
 
-    private static func sidebarWidth(in viewportWidth: CGFloat) -> CGFloat {
-        min(viewportWidth * 0.88, 336)
-    }
-
-    private func handleSidebarDrag(_ drag: ConversationSidebarDrag, opening: Bool) {
-        guard sidebarOpen != opening else { return }
-        let settle = Animation.snappy(duration: 0.30, extraBounce: 0)
-        switch drag {
-        case .changed(let distance):
-            if sidebarDrag.distance == nil { sidebarDrag.feedback.prepare() }
-            if !sidebarMounted { sidebarMounted = true }
-            let width = sidebarWidth > 0 ? sidebarWidth : Self.sidebarWidth(in: UIScreen.main.bounds.width)
-            sidebarDrag.distance = opening ? distance : width - distance
-        case .ended(let distance, let velocity):
-            guard sidebarDrag.distance != nil else { return }
-            let width = sidebarWidth > 0 ? sidebarWidth : Self.sidebarWidth(in: UIScreen.main.bounds.width)
-            let traveled = min(width, max(0, distance))
-            let momentum = min(width / 2, max(-width / 2, velocity * 0.18))
-            let completionDistance = opening ? min(80, width * 0.28) : width / 2
-            let completed = width > 0 && traveled >= 24 && traveled + momentum >= completionDistance
-            setSidebar(open: completed ? opening : !opening, feedback: true, animation: settle)
-        case .cancelled:
-            guard sidebarDrag.distance != nil else { return }
-            setSidebar(open: !opening, animation: settle)
-        }
-    }
-
-    private func setSidebar(open: Bool, feedback: Bool = false, animation: Animation = .easeOut(duration: 0.26)) {
-        guard open != sidebarOpen || sidebarDrag.distance != nil else { return }
-        if feedback && open != sidebarOpen { sidebarDrag.feedback.impactOccurred() }
-        if open && !sidebarOpen {
-            sidebarMounted = true
-            _ = UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-        }
-        let apply = {
-            sidebarOpen = open
-            sidebarDrag.distance = nil
-        }
-        if reduceMotion {
-            apply()
-            if !open { sidebarMounted = false }
-        } else {
-            withAnimation(animation, apply) {
-                if !sidebarOpen && sidebarDrag.distance == nil {
-                    sidebarMounted = false
-                }
-            }
-        }
+    private func setSidebar(open: Bool, feedback: Bool = false) {
+        sidebar.setOpen(open, feedback: feedback)
     }
 
     private func openSidebarTool(_ tool: Route) {

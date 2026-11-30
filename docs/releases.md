@@ -100,7 +100,7 @@ git push origin v0.0.4-rc.1
 
 ## 部署中继镜像
 
-服务器不需要 Rust、Go 或源码构建环境，只需 Docker Compose 和 [`relay/compose.release.yml`](../relay/compose.release.yml)。这份配置没有本地 `build`，保留只读文件系统、非 root 用户、移除 capabilities 和默认 loopback 端口绑定。
+服务器不需要 Rust、Go 或源码构建环境，只需 Docker Compose 和 [`relay/compose.release.yml`](../relay/compose.release.yml)。这份配置没有本地 `build`，内置 `postgres:16-alpine` 服务（数据卷 `naro-postgres-data`），`relay` 容器保留只读文件系统、非 root 用户、移除 capabilities 和默认 loopback 端口绑定。
 
 以当前仓库的正式镜像为例：
 
@@ -108,13 +108,16 @@ git push origin v0.0.4-rc.1
 # 在保存了 compose.release.yml 的目录执行。
 export NARO_RELAY_IMAGE=ghcr.io/richieluo/narolink-relay:0.0.3
 export NARO_PUBLIC_URL=https://naro.example.com
-export NARO_RELAY_TOKEN='替换为预先生成并妥善保存的随机密钥'
-# 可用 openssl rand -hex 32 生成密钥；升级时继续使用原来的密钥。
+export NARO_PG_PASSWORD='替换为预先生成的 PostgreSQL 密码（openssl rand -hex 24）'
+export NARO_SESSION_SECRET='替换为预先生成并妥善保存的随机签名密钥（openssl rand -hex 32）'
+# 按需配置 Google / GitHub / Apple / X 的 NARO_OAUTH_* 环境变量
+export NARO_OAUTH_GITHUB_CLIENT_ID='your-github-client-id'
+export NARO_OAUTH_GITHUB_CLIENT_SECRET='your-github-client-secret'
 docker compose -p naro -f compose.release.yml pull
 docker compose -p naro -f compose.release.yml up -d --no-build
 ```
 
-实际从仓库根目录执行时，将 `-f compose.release.yml` 改为 `-f relay/compose.release.yml`。也可将 `NARO_*` 变量放入服务器上受限访问的 `.env`，避免在每次部署时重新输入。已有 Compose 部署要保留原来的 `-p <项目名>`、域名、端口和密钥；不要直接用示例项目名创建第二套占用相同端口的容器。
+也可通过 `NARO_DATABASE_URL` 连接外部托管 PostgreSQL 实例。实际从仓库根目录执行时，将 `-f compose.release.yml` 改为 `-f relay/compose.release.yml`。也可将 `NARO_*` 变量放入服务器上受限访问的 `.env`，避免在每次部署时重新输入。已有 Compose 部署要保留原来的 `-p <项目名>`、域名、端口与数据库卷；不要直接用示例项目名创建第二套占用相同端口的容器。旧版 `NARO_RELAY_TOKEN` 已停用，不再需要配置。
 
 生产环境建议固定具体版本，而不是 `latest`。升级 / 回滚时，将 `NARO_RELAY_IMAGE` 改为目标版本后重新 `pull` 和 `up -d --no-build`。反向代理和 WebSocket / SSE 设置仍参照主 README。
 

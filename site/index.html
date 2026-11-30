@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Naro — 跨设备无痕接力你的本地 AI 编程会话</title>
-  <meta name="description" content="在电脑、手机和平板之间接续 Codex、Claude Code 和 Antigravity 会话。Rust 原生桌面端与零落盘 Go 中继，MIT 开源。">
+  <meta name="description" content="在电脑、手机和平板之间接续 Codex、Claude Code 和 Antigravity 会话。Rust 原生桌面端默认离线本机可用，远程通过单条 WSS Go 中继转发并经目标电脑本机确认。">
   <link rel="icon" type="image/png" href="assets/icon-192.png">
   <link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -84,7 +84,7 @@
           </h1>
 
           <p class="hero-subtitle" data-i18n="heroSubtitle">
-            在目标电脑运行原生 CLI，在另一台电脑的 Naro 桌面端，或手机与平板的浏览器中无缝续聊、审批、看 Diff 与推送代码。Go 中继仅内存转发，零数据落盘。
+            默认是无需登录的本机桌面工作台；需要远程访问时，通过 Google / GitHub / Apple / X 登录并经目标电脑本机确认授权。Go 中继仅持久保存最小账号与设备归属记录，会话内容与附件仅内存转发。
           </p>
 
           <div class="hero-cta-row">
@@ -106,8 +106,8 @@
           </div>
 
           <div class="hero-meta">
-            <span data-i18n="metaRust">Rust 原生桌面端</span>
-            <span data-i18n="metaGo">Go 零落盘单 WSS 中继</span>
+            <span data-i18n="metaRust">Rust 原生桌面端 · 默认离线本机可用</span>
+            <span data-i18n="metaGo">单条 WSS 中继 · 会话内容不落盘</span>
             <span data-i18n="metaMit">MIT 开源 · 无需开放端口</span>
           </div>
         </div>
@@ -133,7 +133,7 @@
             <div class="stage-status">
               <span class="wss-pill">
                 <span class="pulse-dot" aria-hidden="true"></span>
-                <span data-i18n="stageWss">1 条 WSS 长连接 · 零落盘</span>
+                <span data-i18n="stageWss">1 条 WSS 长连接 · 会话仅内存转发</span>
               </span>
             </div>
           </div>
@@ -399,10 +399,10 @@
     <section class="section" id="relay">
       <div class="container">
         <div class="section-header reveal">
-          <div class="section-kicker" data-i18n="relayKicker">ZERO-PERSISTENCE ARCHITECTURE</div>
-          <h2 class="section-title" data-i18n="relayTitle">不落盘的 Go 中继，一条 WSS 并发复用</h2>
+          <div class="section-kicker" data-i18n="relayKicker">OUTBOUND WSS ARCHITECTURE</div>
+          <h2 class="section-title" data-i18n="relayTitle">主动出站单条 WSS，账号归属与会话内容分层隔离</h2>
           <p class="section-desc" data-i18n="relayDesc">
-            目标电脑只需主动发起 1 条出站 WSS 长连接，无需公网 IP 或防火墙端口映射。聊天记录、附件、文件预览与配对记录从不写入中继磁盘。
+            目标电脑主动发起 1 条出站 WSS 长连接，无需公网 IP 或开放入站端口。中继仅保存最小化的登录身份与设备归属记录；聊天正文、附件与文件预览仅在内存中转发，不写入中继存储。
           </p>
         </div>
 
@@ -424,9 +424,9 @@
             </div>
 
             <div class="relay-node center-node" id="node-relay">
-              <span class="node-tag" data-i18n="nodeRelayTag">IN-MEMORY ONLY</span>
+              <span class="node-tag" data-i18n="nodeRelayTag">ACCOUNT &amp; WSS RELAY</span>
               <h3 data-i18n="nodeRelayTitle">Naro Go 中继</h3>
-              <p data-i18n="nodeRelayDesc">仅在内存维护设备路由与在线状态，按请求 ID 复用单条 WSS，结束或断线即清理。</p>
+              <p data-i18n="nodeRelayDesc">校验第三方登录与设备归属，仅在内存中按请求 ID 复用转发会话流量。</p>
             </div>
 
             <div class="relay-pipe">
@@ -454,15 +454,15 @@
             </div>
 
             <div class="telemetry-strip">
-              <span class="telemetry-item safe"><span data-i18n="telDisk">中继落盘</span>: <strong>0 B</strong></span>
+              <span class="telemetry-item safe"><span data-i18n="telDisk">会话内容存储</span>: <strong>不落盘</strong></span>
               <span class="telemetry-item safe"><span data-i18n="telPorts">需开放入站端口</span>: <strong>0</strong></span>
               <span class="telemetry-item"><span data-i18n="telWss">目标机连接数</span>: <strong>1 WSS</strong></span>
             </div>
           </div>
 
           <div class="relay-log" id="relay-log" aria-live="polite">
-            <span id="relay-log-text" data-i18n="simLogDefault">点击上方场景，观察请求如何经单条 WSS 在内存中零落盘转发。</span>
-            <span style="color:var(--green);font-weight:700;flex:none;">RAM ONLY</span>
+            <span id="relay-log-text" data-i18n="simLogDefault">点击上方场景，观察请求如何经单条 WSS 在内存中转发（会话正文与附件不落盘）。</span>
+            <span style="color:var(--green);font-weight:700;flex:none;">WSS RELAY</span>
           </div>
 
           <div class="honest-note">
@@ -472,8 +472,8 @@
               <line x1="12" y1="8" x2="12.01" y2="8"></line>
             </svg>
             <div>
-              <strong data-i18n="honestTitle">公开透明：</strong>
-              <span data-i18n="honestText">Naro Go 中继本身不持久化任何用户数据；官方部署的 Nginx 反向代理会记录包含来源 IP 与请求路径的标准访问日志。你随时可以用一条命令部署自己的私有中继。</span>
+              <strong data-i18n="honestTitle">数据与隐私说明：</strong>
+              <span data-i18n="honestText">（1）账号与设备记录：中继持久保存登录方式、第三方稳定用户标识、内部用户 ID、名下电脑归属及可撤销凭证哈希，默认不保存邮箱、姓名或头像；（2）会话内容转发：任务正文、附件与文件预览仅通过 WSS 内存转发，不写入中继磁盘，但中继可读取明文流量；（3）代理访问日志：官方与自托管反向代理按各自配置记录标准访问日志。你可以随时删除云端账号，或自托管私有中继。</span>
             </div>
           </div>
         </div>
@@ -602,9 +602,9 @@
                 <rect x="3" y="14" width="7" height="7"></rect>
               </svg>
             </div>
-            <h3 data-i18n="featPairTitle">扫码配对与多设备切换</h3>
+            <h3 data-i18n="featPairTitle">本机确认配对与设备撤销</h3>
             <p data-i18n="featPairDesc">
-              目标电脑生成一次性二维码与 8 位配对码，手机扫码即连并支持 Safari 添加到主屏幕；同一中继可接入多台电脑，在桌面端或网页侧栏一键切换。
+              平时关闭配对。在目标电脑点击「添加设备」开启 2 分钟一次性高熵邀请，新客户端登录同一账号后扫码或粘贴邀请，经目标电脑核对验证码并点击「允许」才获得独立密钥授权，可随时单台或全部撤销。
             </p>
             <div class="bento-visual">
               <div class="qr-preview">
@@ -625,9 +625,9 @@
                   </svg>
                 </div>
                 <div>
-                  <div style="font-size:0.72rem;color:var(--muted);" data-i18n="pairCodeLabel">8 位本机配对码</div>
-                  <div class="pair-code">N4R0-82K9</div>
-                  <div style="font-size:0.7rem;color:var(--muted-soft);" data-i18n="pairCodeSub">由目标电脑本地验证，中继不存储凭证</div>
+                  <div style="font-size:0.72rem;color:var(--muted);" data-i18n="pairCodeLabel">两端核对码</div>
+                  <div class="pair-code">482-917</div>
+                  <div style="font-size:0.7rem;color:var(--muted-soft);" data-i18n="pairCodeSub">目标电脑本机点击允许，绑定客户端公钥并随时可撤销</div>
                 </div>
               </div>
             </div>
@@ -672,13 +672,13 @@
           </div>
           <div class="step-card">
             <span class="step-num">STEP 02</span>
-            <h3 data-i18n="step2Title">配置中继地址与密钥</h3>
-            <p data-i18n="step2Desc">在「设备连接 → 本机配对」填入中继 HTTPS 地址与连接密钥，点击连接即建立单条出站 WSS。</p>
+            <h3 data-i18n="step2Title">按需登录并绑定本机</h3>
+            <p data-i18n="step2Desc">本机使用无需登录；启用远程连接时使用 Google / GitHub / Apple / X 登录，自动获得独立可撤销的设备凭证并建立单条出站 WSS。</p>
           </div>
           <div class="step-card">
             <span class="step-num">STEP 03</span>
-            <h3 data-i18n="step3Title">扫码或输码，随时接力</h3>
-            <p data-i18n="step3Desc">手机打开网页扫码，或在另一台电脑的 Naro 中输入设备地址与 8 位配对码，立即续写工作流。</p>
+            <h3 data-i18n="step3Title">开启邀请，本机确认授权</h3>
+            <p data-i18n="step3Desc">点击「添加设备」生成 2 分钟一次性邀请，手机或另一台电脑登录后扫码或粘贴，经目标电脑核对验证码点击「允许」即可持续使用。</p>
           </div>
         </div>
       </div>
@@ -688,9 +688,9 @@
     <section class="section" id="deploy">
       <div class="container">
         <div class="section-header reveal">
-          <div class="section-kicker" data-i18n="deployKicker">SELF-HOST IN SECONDS</div>
-          <h2 class="section-title" data-i18n="deployTitle">单文件 Go 中继，两分钟私有部署</h2>
-          <p class="section-desc" data-i18n="deployDesc">无需数据库，无需 Redis。可直接运行单个 Go 二进制，或通过 Docker / Docker Compose 一键容器化部署。</p>
+          <div class="section-kicker" data-i18n="deployKicker">SELF-HOST IN MINUTES</div>
+          <h2 class="section-title" data-i18n="deployTitle">Go 中继 + PostgreSQL，轻量私有部署</h2>
+          <p class="section-desc" data-i18n="deployDesc">中继通过 PostgreSQL（NARO_DATABASE_URL）持久化最小账号与设备归属记录，启动自动建表，支持单二进制或 Docker Compose 一键部署。</p>
         </div>
 
         <div class="deploy-studio reveal">
@@ -714,19 +714,19 @@
         <div class="env-strip reveal">
           <div class="env-card">
             <code>NARO_PUBLIC_URL</code>
-            <p data-i18n="envPublicDesc">中继公开 HTTPS 地址（协议 + 主机名 + 可选端口）</p>
+            <p data-i18n="envPublicDesc">中继公开 HTTPS 地址（用于 OAuth 回调与 Origin 校验）</p>
           </div>
           <div class="env-card">
-            <code>NARO_RELAY_TOKEN</code>
-            <p data-i18n="envTokenDesc">中继与目标电脑共享的 32–512 位无空格随机密钥</p>
+            <code>NARO_DATABASE_URL</code>
+            <p data-i18n="envTokenDesc">PostgreSQL 连接串，用于保存最小账号、设备归属与会话哈希</p>
           </div>
           <div class="env-card">
-            <code>NARO_RELAY_ADDR</code>
-            <p data-i18n="envAddrDesc">中继监听地址，默认 127.0.0.1:7319</p>
+            <code>NARO_OAUTH_*</code>
+            <p data-i18n="envAddrDesc">Google、GitHub、Apple、X 第三方 OAuth 客户端配置</p>
           </div>
           <div class="env-card">
-            <code>NARO_TLS_CERT / KEY</code>
-            <p data-i18n="envTlsDesc">可选；由 Go 中继直接提供 HTTPS 时指定证书与私钥</p>
+            <code>NARO_SESSION_SECRET</code>
+            <p data-i18n="envTlsDesc">可选；至少 32 字符签名密钥，未指定时自动生成并保存在 PostgreSQL</p>
           </div>
         </div>
       </div>

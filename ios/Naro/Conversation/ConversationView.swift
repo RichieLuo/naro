@@ -192,27 +192,33 @@ struct ConversationView: View {
         ScrollViewReader { reader in
             ScrollView {
                 VStack(spacing: 0) {
-                    LazyVStack(alignment: .leading, spacing: 17) {
-                    if model.history.isEmpty, model.snapshot == nil, model.outgoingMessages.isEmpty, model.earlierUnsent.isEmpty {
+                    VStack(alignment: .leading, spacing: 17) {
+                        let history = model.historyForDisplay
+                        if history.isEmpty, model.snapshot == nil, model.outgoingMessages.isEmpty, model.earlierUnsent.isEmpty {
                             emptyTranscript(viewportHeight: viewportHeight)
                         }
-                        ForEach(Array(model.historyForDisplay.enumerated()), id: \.offset) { index, entry in
-                            message(entry, searchTerm: highlight(for: entry))
-                                .id(historyID(index))
+                        // Measure the latest exchange and the active turn together. Estimating a
+                        // new bubble from tall history rows can put the scroll target past the text.
+                        let older = history.indices.dropLast(2)
+                        if !older.isEmpty {
+                            LazyVStack(alignment: .leading, spacing: 17) {
+                                historyMessages(history, at: older)
+                            }
                         }
+                        historyMessages(history, at: history.indices.suffix(2))
                         if !model.historyWarning.isEmpty {
                             Text(language(model.historyWarning))
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                                 .textSelection(.enabled)
                         }
-                    ForEach(model.earlierUnsent) { failed in
-                        unsettledMessage(failed.entry, runID: failed.runID)
-                    }
-                    if let snapshot = model.snapshot { liveTranscript(snapshot) }
-                    ForEach(model.outgoingMessages) { outgoing in
-                        outgoingMessage(outgoing)
-                    }
+                        ForEach(model.earlierUnsent) { failed in
+                            unsettledMessage(failed.entry, runID: failed.runID)
+                        }
+                        if let snapshot = model.snapshot { liveTranscript(snapshot) }
+                        ForEach(model.outgoingMessages) { outgoing in
+                            outgoingMessage(outgoing)
+                        }
                         if let question = model.question {
                             Button {
                                 activeSheet = .question(question["id"].string, question)
@@ -1001,6 +1007,14 @@ struct ConversationView: View {
     }
 
     private func historyID(_ index: Int) -> String { "history-\(index)" }
+
+    private func historyMessages(_ history: [JSON], at indices: Range<Int>) -> some View {
+        ForEach(indices, id: \.self) { index in
+            let entry = history[index]
+            message(entry, searchTerm: highlight(for: entry))
+                .id(historyID(index))
+        }
+    }
 
     private func highlight(for entry: JSON) -> String? {
         guard let search, search.showTurnID == nil || entry["turn_id"].optionalString == search.showTurnID else { return nil }

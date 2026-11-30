@@ -23,10 +23,17 @@ naro-link/
 │   └── tests/          # Real CLI acceptance
 ├── relay/              # Go relay server
 │   ├── go.mod          # Go module manifest
-│   ├── relay.go        # Relay entry point and routes
-│   ├── relay_ws.go     # WebSocket connections and forwarding
+│   ├── relay.go        # Relay entry point, ownership checks, and routes
+│   ├── relay_ws.go     # WebSocket connections, forwarding, and revocation aborts
 │   ├── relay_stream.go # Streaming routes and timeout
+│   ├── oauth.go        # Google / GitHub / Apple / X OAuth and account APIs
+│   ├── jwt.go          # OIDC JWKS verification and Apple ES256 client_secret signing
+│   ├── store.go        # Storage interface and in-memory test store
+│   ├── store_postgres.go # PostgreSQL persistence (minimal account, device, and session hashes)
+│   ├── schema.sql      # Embedded PostgreSQL schema (no email/name/avatar columns)
+│   ├── ratelimit.go    # Rate limiting for login, device registration, pairing, and WS
 │   ├── relay_test.go   # Relay unit tests
+│   ├── oauth_test.go   # OAuth, isolation, and data-minimization tests
 │   ├── Dockerfile      # Relay image build
 │   ├── compose.yml     # Relay container configuration
 │   └── scripts/        # Relay deployment
@@ -53,6 +60,7 @@ desktop/src/
 ├── desktop.rs          # Desktop app and UI state
 ├── desktop/            # Desktop UI submodules
 │   ├── ui.rs           # Desktop layout and interaction
+│   ├── account.rs      # Third-party login, device registration, and client key identity
 │   ├── workspace.rs    # Dispatches local and remote operations
 │   ├── remote.rs       # Desktop client for another computer
 │   ├── file_tree.rs    # Desktop workspace file tree
@@ -105,6 +113,8 @@ The phone browser sends the message to the Go relay over HTTPS. The relay finds 
 
 ## Get started
 
+**Naro is a local-first tool by default.** A fresh install opens directly into the desktop workbench with no login required, even offline or when third-party identity providers are unreachable. Local-only use creates no cloud records and sends no requests to identity providers.
+
 Install and sign in to the CLI you want to use on the host computer (`codex`, `claude`, or `agy`). Download an installer from [GitHub Releases](https://github.com/RichieLuo/narolink/releases): on macOS, open the `.dmg` for your architecture and drag `Naro.app` into Applications; on Windows, run `Naro-<version>-Windows-x86_64-Setup.exe`. You can also build from source using the instructions below.
 
 Open an existing session from the sidebar, or choose an engine and a working directory on the host to start a new session. Naro groups Codex sessions by registered project and includes older sessions when it can identify their project from the working directory. Click **＋** beside a project to start a session there. For a project with multiple folders, choose the folder to work in. Claude Code and Antigravity can use previously opened working directories.
@@ -121,32 +131,43 @@ Open an existing session from the sidebar, or choose an engine and a working dir
 
 To use the browser workspace on the host itself, open **Device connections → Open local web app** (**设备连接 → 打开本机网页**). The default address is `http://127.0.0.1:4318`.
 
-## How the relay works
-
-**The Naro Go relay does not persist user data.** Messages, attachments, file previews, and pairing records are never written to disk on the relay and only pass through in memory. Each CLI manages its session history on the host, and Naro reads project files from the host's workspace.
+## How the relay works & data transparency
 
 ![Naro relay flow. The host opens a single outbound WSS connection and sends heartbeats when idle. The Go relay multiplexes HTTPS requests and SSE replies in memory.](docs/images/relay.en.png)
 
-Each host opens **one outbound WSS connection** to the Go relay with no inbound ports required, sending only heartbeats while idle. The relay multiplexes concurrent requests, chunked responses, and streamed replies over that single connection by request ID, so stop, approval, and follow-up requests stay responsive during streaming. Browsers and remote desktop clients use the HTTPS API. Browsers receive streamed replies through SSE. The host verifies the pairing code and clients keep the pairing credential. The relay keeps only in-memory device routing, names, and online status, cleaning up pending requests immediately on completion, timeout, or disconnect. After a disconnect or relay restart, the host reconnects with jittered exponential backoff without automatically re-running side-effecting requests.
+Each host opens **one outbound WSS connection** to the Go relay with no inbound ports required, sending only heartbeats while idle. The relay multiplexes concurrent requests, chunked responses, streamed replies, and client-revocation aborts over that single connection by request ID, so stop, approval, and follow-up requests stay responsive during streaming. After a disconnect or relay restart, the host reconnects with jittered exponential backoff without automatically re-running side-effecting requests.
 
-The HTTPS reverse proxy (Nginx) in the official deployment keeps access logs that include source IP addresses and request paths.
+Naro separates data handled by remote access into three clear categories:
+
+1. **Account & device ownership records (persisted in PostgreSQL).** Only when you sign in to use remote access, the relay stores minimal records in PostgreSQL (configured via `NARO_DATABASE_URL`, with automatic schema migration on startup): your internal user ID, sign-in provider and server-verified stable provider user ID (the schema has no email, name, or avatar columns, and accounts from different providers are never auto-merged by email), linked computer device IDs/names/ownership and revocable per-device token hashes, and active session hashes.
+2. **Session content forwarding (in-memory only, not end-to-end encrypted).** Prompts, replies, attachments, and file previews are forwarded in memory over WSS and are never written to PostgreSQL or relay disk, though the relay server can read forwarded plaintext while relaying. Each CLI manages its session history on the host, and project files stay on the host.
+3. **Reverse proxy access logs.** Official and self-hosted HTTPS reverse proxies (such as Nginx) keep standard access logs (such as source IP and request path) under their own deployment retention rules. Neither the app nor proxy logs authorization codes, tokens, cookies, invite secrets, prompts, or attachments.
+
+Open **Settings → Sign-in & privacy** anytime to view your sign-in provider and linked computers, **Sign out**, or **Delete Naro account & cloud data** (immediately cascading-deleting cloud identity/device/session records from PostgreSQL and cutting off remote access while keeping local projects and CLI history intact).
 
 ## Deploy the Go relay
 
-Run these commands from the repository root. Build the relay with Go 1.23 or later. Set its public HTTPS address and connection token on the server. The example uses OpenSSL to generate a random token. Replace the example domain with your own and enter the same token on each host you want to connect. Keep the token in the relay service's environment configuration so hosts can reconnect after a restart.
+Run these commands from the repository root. Build the relay with Go 1.23 or later. The relay no longer accepts a shared `NARO_RELAY_TOKEN`; configure your public HTTPS origin, a PostgreSQL connection string (`NARO_DATABASE_URL`, tables are created automatically on startup), and OAuth credentials for the third-party providers you want to enable (Google, GitHub, Apple, X):
 
 ```sh
 (cd relay && mkdir -p dist && go build -trimpath -ldflags="-s -w" -o dist/naro-relay .)
 export NARO_PUBLIC_URL=https://naro.example.com
-export NARO_RELAY_TOKEN="$(openssl rand -hex 32)"
+export NARO_DATABASE_URL="postgres://naro:your-password@127.0.0.1:5432/naro?sslmode=require"
+export NARO_SESSION_SECRET="$(openssl rand -hex 32)"
+# Configure at least one OAuth provider (GitHub example)
+export NARO_OAUTH_GITHUB_CLIENT_ID="your-github-client-id"
+export NARO_OAUTH_GITHUB_CLIENT_SECRET="your-github-client-secret"
 ./relay/dist/naro-relay
 ```
 
-You can also deploy the relay with Docker using the relay [Dockerfile](relay/Dockerfile) and [compose.yml](relay/compose.yml) (a read-only, non-root `naro-relay` `scratch` image bound to `127.0.0.1:7319` by default):
+You can also deploy the relay with Docker Compose using the relay [Dockerfile](relay/Dockerfile) and [compose.yml](relay/compose.yml) (includes a `postgres:16-alpine` service plus a read-only, non-root `naro-relay` `scratch` image bound to `127.0.0.1:7319` by default):
 
 ```sh
 export NARO_PUBLIC_URL=https://naro.example.com
-export NARO_RELAY_TOKEN="$(openssl rand -hex 32)"
+export NARO_PG_PASSWORD="$(openssl rand -hex 24)"
+export NARO_SESSION_SECRET="$(openssl rand -hex 32)"
+export NARO_OAUTH_GITHUB_CLIENT_ID="your-github-client-id"
+export NARO_OAUTH_GITHUB_CLIENT_SECRET="your-github-client-secret"
 docker compose -f relay/compose.yml up -d --build
 ```
 
@@ -154,10 +175,17 @@ For an existing Compose deployment, use `-p <existing-project-name>` to manage t
 
 | Environment variable | Purpose |
 | --- | --- |
-| `NARO_PUBLIC_URL` | Public HTTPS origin of the relay, consisting of the scheme, host, and optional port |
-| `NARO_RELAY_TOKEN` | Random token shared by the relay and the hosts. Use 32 to 512 ASCII characters with no whitespace |
+| `NARO_PUBLIC_URL` | Public HTTPS origin of the relay (scheme, host, optional port), used for OAuth callbacks and Origin validation |
+| `NARO_DATABASE_URL` | PostgreSQL connection string (e.g. `postgres://user:pass@host:5432/naro?sslmode=require`); schema is migrated automatically on startup |
+| `NARO_SESSION_SECRET` | Optional 32+ char signing secret; auto-generated and persisted in PostgreSQL (`naro_meta`) if omitted |
 | `NARO_RELAY_ADDR` | Relay listen address. Defaults to `127.0.0.1:7319` |
+| `NARO_TRUST_PROXY` | Optional. Set `true` to trust `X-Forwarded-For` from your reverse proxy for per-client rate limiting |
+| `NARO_LOG_RETENTION_NOTICE` | Optional retention notice displayed in the Data & privacy view |
 | `NARO_TLS_CERT`, `NARO_TLS_KEY` | Optional. Set both the certificate and key files to serve HTTPS directly from Go |
+| `NARO_OAUTH_GOOGLE_CLIENT_ID`, `NARO_OAUTH_GOOGLE_CLIENT_SECRET` | Google OIDC config; callback URL `{NARO_PUBLIC_URL}/api/auth/callback/google` |
+| `NARO_OAUTH_GITHUB_CLIENT_ID`, `NARO_OAUTH_GITHUB_CLIENT_SECRET` | GitHub OAuth config; callback URL `{NARO_PUBLIC_URL}/api/auth/callback/github` |
+| `NARO_OAUTH_APPLE_CLIENT_ID`, `NARO_OAUTH_APPLE_TEAM_ID`, `NARO_OAUTH_APPLE_KEY_ID`, `NARO_OAUTH_APPLE_PRIVATE_KEY` (or `_FILE`) | Apple Sign In config (ES256 dynamic secret); callback URL `{NARO_PUBLIC_URL}/api/auth/callback/apple` |
+| `NARO_OAUTH_X_CLIENT_ID`, `NARO_OAUTH_X_CLIENT_SECRET` | X OAuth 2.0 PKCE config; callback URL `{NARO_PUBLIC_URL}/api/auth/callback/x` |
 
 If you use an HTTPS reverse proxy, preserve the original `Host` header, enable HTTP/1.1 WebSocket upgrades (`Upgrade` / `Connection`), allow request bodies of at least 36 MiB, and disable response buffering for WSS and SSE. Here is an Nginx configuration for a single Go relay service:
 
@@ -211,20 +239,18 @@ naro.example.com {
 
 ## Connect from another device
 
-1. On the host, open **Device connection → Pair this computer** (**设备连接 → 本机配对**), enter the relay's HTTPS address and connection token, and click **Connect** (**连接**). Only the host needs relay setup. On Windows, **Save and connect** (**保存并连接**) stores the token in the system credential store for reconnection at launch.
-2. Once the host is online, tap **Scan to connect** (**扫码连接**) in Naro on your phone and scan the QR code in the host’s **Pair this computer** tab. You can also scan with the phone’s camera app and open the link. Keep the host and Naro running.
-3. On the host, open **Device connection → Pair this computer → Manual pairing** (**设备连接 → 本机配对 → 手动配对**) to find its device address and eight-digit pairing code. In Naro on another computer, go to **Device connection → Connect to a device** (**设备连接 → 连接其他设备**), enter the address and code, and click **Pair and connect** (**配对并连接**). Use **Return to this computer** (**返回本机**) to switch back to your own workspace. You can reconnect to the most recently paired computer while Naro stays open. The device address and pairing code also work in a browser.
-4. One relay can serve multiple hosts. To return to a paired host, use **Switch device** (**切换设备**) in the browser sidebar or **Device list** (**设备列表**) on the relay homepage. On iPhone, use **Share → Add to Home Screen** in Safari.
+1. **Enable remote access & link the host.** On the host computer, open **Device connection → Pair this computer**, review the relay server URL and plaintext forwarding notice, and sign in with **Google, GitHub, Apple, or X**. Once signed in, the host registers an independent, revocable per-device relay credential and opens a single outbound WSS connection. A pre-login **Data & privacy** link is shown next to the sign-in buttons.
+2. **Open a short-lived pairing window.** Pairing is closed by default. Click **Add device** on the host to create a single 2-minute high-entropy one-time invite (invalidated immediately when closed, cancelled, expired, or restarted), usable via QR code or copyable full invite link.
+3. **Approve the new client locally.** On your phone browser, iOS app, or another computer's Naro desktop app, sign in with the same account and scan or paste the invite. Match the 6-digit verification code on the host and click **Allow** to bind the client's public key. Subsequent reconnects work seamlessly without re-approving. Account sign-in alone cannot control an already-linked computer.
+4. **Manage authorized devices & live revocation.** Under **Device connection → Pair this computer → Authorized devices**, inspect each client's name, authorization time, last-used time, and status, and **Revoke** one device or **Revoke all**. Revocation immediately blocks new requests, renewals, and reconnects, closes active SSE streams and in-flight requests, cancels pending queued messages and approvals, and requests stop on running tasks (already-written local files or completed Git actions cannot be rolled back). **Sign out** and **Revoke** are separate actions: signing out never affects the local workbench, and revoking a lost phone leaves other authorized devices working.
 
-To connect automatically when Naro starts, set `NAROLINK_RELAY_URL` and `NAROLINK_RELAY_TOKEN` on the host. Naro uses the hostname by default. Set `NAROLINK_DEVICE_NAME` to display a different name.
-
-When upgrading from a single-device version, update both the relay and the host, then pair again using the new device address. Older desktop clients can still pair from the relay homepage.
+> **Migrating from older versions:** Remote access no longer accepts shared `NARO_RELAY_TOKEN`, legacy 8-digit remote pairing codes, or legacy remote cookies. If `NAROLINK_RELAY_TOKEN` is still present in the environment, Naro disables remote access safely and prompts you to sign in and re-pair; local projects and session history remain intact. `NAROLINK_DEVICE_NAME` still overrides the displayed computer name.
 
 ### iPhone and iPad
 
 Naro for iOS uses SwiftUI and requires iOS 17 or later. Open `ios/Naro.xcodeproj` in Xcode and select the **Naro** scheme and a simulator. To install on a physical device, select your Apple Developer team in **Signing & Capabilities**.
 
-Tap **Scan to connect** in the app and scan the QR code under **Device connection → Pair this computer** on the desktop. You can also enter the device address and eight-digit code, or switch between paired computers in **Device list**. The app uses the same relay to access conversations and Git workspaces on the host and keeps its pairing credentials in the iOS Keychain.
+Sign in with the same account (Google, GitHub, Apple, or X) via the system authentication sheet, tap **Scan to connect** to scan the one-time QR code under **Device connection → Pair this computer → Add device** on the host (or paste the full invite link), then confirm the verification code on the host computer. The client keypair and account session are stored in the iOS Keychain, and **Settings → Sign-in & privacy** provides sign-out and cloud account deletion.
 
 Run the iOS UI test with the project’s Go relay, Rust desktop service, and mock CLIs. Pass the ID of a dedicated simulator. The test creates temporary pairings there.
 

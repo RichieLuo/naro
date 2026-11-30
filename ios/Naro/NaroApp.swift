@@ -36,6 +36,7 @@ struct NaroApp: App {
                 if showSettings {
                     NaroSettingsView(
                         language: $language, appearance: $appearance, pendingBehavior: $pendingBehavior,
+                        directory: directory,
                         onDismiss: { showSettings = false }
                     )
                     .transition(.opacity.combined(with: .scale(scale: 0.96)))

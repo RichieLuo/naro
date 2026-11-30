@@ -20,11 +20,52 @@
       <img src="/icons/192.png" width="60" height="60" alt="">
       <h1>Naro</h1>
       <p id="pair-instructions">扫描电脑「设备连接」中的二维码，或输入配对码。</p>
-      <button class="primary" id="gate-scan" type="button" aria-haspopup="dialog" aria-controls="scan-dialog" data-i18n>扫码连接</button>
-      <label id="pair-label" for="pair-code" data-i18n>配对码</label>
-      <input id="pair-code" name="pair-code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{8}" maxlength="8" placeholder="8 位数字" required data-i18n-attrs="placeholder">
-      <button class="secondary" id="pair-submit" data-i18n>连接电脑</button>
-      <div class="gate-actions">
+
+      <div class="auth-login-section" id="auth-login-section" hidden>
+        <div class="oauth-buttons">
+          <a class="secondary oauth-btn" id="login-google" href="/api/auth/login/google" data-i18n>使用 Google 继续</a>
+          <a class="secondary oauth-btn" id="login-github" href="/api/auth/login/github" data-i18n>使用 GitHub 继续</a>
+          <a class="secondary oauth-btn" id="login-apple" href="/api/auth/login/apple" data-i18n>使用 Apple 继续</a>
+          <a class="secondary oauth-btn" id="login-x" href="/api/auth/login/x" data-i18n>使用 X 继续</a>
+        </div>
+        <div class="auth-footer">
+          <button class="link-btn" id="gate-privacy" type="button" aria-haspopup="dialog" aria-controls="privacy-dialog" data-i18n>数据与隐私</button>
+          <div class="gate-lang-switcher" id="gate-lang-switcher" role="group" aria-label="界面语言" data-i18n-attrs="aria-label">
+            <button type="button" class="gate-lang-btn" data-lang="zh-CN" lang="zh-CN" aria-pressed="true">简</button>
+            <button type="button" class="gate-lang-btn" data-lang="en" lang="en" aria-pressed="false">EN</button>
+            <button type="button" class="gate-lang-btn" data-lang="ja" lang="ja" aria-pressed="false">日</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="remote-pair-section" id="remote-pair-section" hidden>
+        <div class="account-devices-wrap" id="account-devices-wrap">
+          <p class="section-sublabel" data-i18n>我的电脑</p>
+          <div class="saved-devices" id="account-devices-list"></div>
+          <p class="auth-privacy-note" id="account-devices-empty" hidden data-i18n>暂无已绑定电脑。请在目标电脑打开 Naro 并登录同一账号。</p>
+        </div>
+        <div class="pair-verify-card" id="pair-verify-card" hidden>
+          <strong data-i18n>等待目标电脑确认…</strong>
+          <div class="pair-verify-code" id="pair-verify-code"></div>
+          <p data-i18n>请在目标电脑核对上方验证码并点击「允许」。</p>
+          <button class="secondary" id="pair-verify-cancel" type="button" data-i18n>取消</button>
+        </div>
+        <div id="remote-invite-controls" hidden>
+          <button class="primary" id="gate-scan-remote" type="button" aria-haspopup="dialog" aria-controls="scan-dialog" data-i18n>扫码连接</button>
+          <label for="invite-input" data-i18n>或粘贴完整邀请链接</label>
+          <input id="invite-input" name="invite-input" autocomplete="off" spellcheck="false" placeholder="https://…/devices/…/#invite=v2.…" data-i18n-attrs="placeholder">
+          <button class="secondary" id="invite-submit" type="button" data-i18n>申请配对连接</button>
+        </div>
+      </div>
+
+      <div class="local-pair-section" id="local-pair-section">
+        <button class="primary" id="gate-scan" type="button" aria-haspopup="dialog" aria-controls="scan-dialog" data-i18n>扫码连接</button>
+        <label id="pair-label" for="pair-code" data-i18n>配对码</label>
+        <input id="pair-code" name="pair-code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{8}" maxlength="8" placeholder="8 位数字" data-i18n-attrs="placeholder">
+        <button class="secondary" id="pair-submit" data-i18n>连接电脑</button>
+      </div>
+
+      <div class="gate-actions" id="gate-actions">
         <button class="secondary" id="gate-devices" type="button" aria-haspopup="dialog" aria-controls="device-dialog" data-i18n>设备列表</button>
         <button class="secondary" id="gate-settings" type="button" aria-haspopup="dialog" aria-controls="settings-dialog" data-i18n>设置</button>
       </div>
@@ -341,6 +382,46 @@
         <p id="send-mode-help" data-i18n>加入队列会在当前回复结束后发送。引导会话会把消息送入正在回复的当前轮。</p>
       </div>
     </section>
+    <section class="settings-group" id="account-settings-group" aria-labelledby="privacy-settings-heading">
+      <h3 id="privacy-settings-heading" data-i18n>登录与隐私</h3>
+      <div class="settings-field">
+        <p id="account-settings-summary" data-i18n>未登录云端账号。</p>
+        <div class="account-settings-devices" id="account-settings-devices" hidden></div>
+        <div class="settings-account-actions">
+          <button class="secondary" id="settings-privacy" type="button" aria-haspopup="dialog" aria-controls="privacy-dialog" data-i18n>数据与隐私</button>
+          <button class="secondary" id="settings-logout" type="button" hidden data-i18n>退出登录</button>
+        </div>
+        <div id="settings-delete-wrap" hidden>
+          <button class="secondary danger-btn" id="settings-delete-start" type="button" data-i18n>删除 Naro 账号及云端数据</button>
+          <div class="delete-confirm-box" id="settings-delete-confirm" hidden>
+            <p data-i18n>将立即删除云端内部用户 ID、第三方登录关联、名下电脑绑定与活跃会话，并立即切断所有远程接入。反代访问日志与备份将按对应中继部署的保留规则自然清除。本机项目文件与 CLI 历史不会被删除。</p>
+            <div class="settings-account-actions">
+              <button class="secondary" id="settings-delete-cancel" type="button" data-i18n>取消</button>
+              <button class="secondary danger-btn" id="settings-delete-submit" type="button" data-i18n>确认永久删除</button>
+            </div>
+          </div>
+        </div>
+        <p class="notice" id="account-settings-notice" role="status" hidden></p>
+      </div>
+    </section>
+  </dialog>
+  <dialog class="app-dialog" id="privacy-dialog" aria-labelledby="privacy-heading">
+    <header class="picker-header">
+      <h2 id="privacy-heading" data-i18n>数据与隐私</h2>
+      <button class="icon" id="privacy-close" type="button" aria-label="关闭" data-i18n-attrs="aria-label"><span class="close-mark" aria-hidden="true"></span></button>
+    </header>
+    <div class="privacy-body" id="privacy-body">
+      <p data-i18n>Naro 会保存你的登录方式和平台提供的用户标识，用于识别你。连接电脑后，还会保存这台电脑与你的关联。</p>
+      <p id="privacy-relay-url"></p>
+      <ul id="privacy-records">
+        <li data-i18n>内部用户 ID、第三方登录方式与平台返回的稳定用户标识（默认不保存邮箱、姓名或头像）</li>
+        <li data-i18n>名下电脑的设备 ID、显示名称、归属关系及可撤销的中继接入凭证哈希</li>
+        <li data-i18n>活跃登录会话哈希与最近活跃时间</li>
+      </ul>
+      <p id="privacy-forwarded" data-i18n>任务提示词、回复、附件与文件预览仅通过 WSS 在内存中转发，不写入中继数据存储；但中继服务器在转发过程中可读取明文流量（非端到端加密）。</p>
+      <p id="privacy-logs" data-i18n>反代与服务端访问日志的保留期限取决于当前部署配置；应用与代理不记录授权码、令牌、Cookie、邀请秘密、任务正文或附件内容。</p>
+      <p id="privacy-deletion" data-i18n>删除账号会立即移除云端用户标识、登录绑定、设备归属与会话记录并切断远程连接；本机项目文件与 CLI 会话历史仍保留在你的电脑磁盘中。</p>
+    </div>
   </dialog>
   <dialog class="app-dialog" id="device-dialog" aria-labelledby="device-heading">
     <header class="picker-header">

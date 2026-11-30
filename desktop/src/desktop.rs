@@ -1,6 +1,7 @@
 use crate::engine::attachments::{
     ImageAttachment, LocalAttachment, MAX_IMAGE_ATTACHMENTS, validate_image_attachments,
 };
+mod account;
 mod chat_menu;
 mod file_tree;
 mod files;
@@ -144,6 +145,14 @@ enum Update {
     NativeAction(NativeRequest, Result<serde_json::Value, String>),
     NativeSearch(u64, Result<serde_json::Value, String>),
     Connected(Result<RemoteClient, String>),
+    PairingStarted(Result<remote::PendingRemotePairing, String>),
+    PairingPolled(Result<remote::PairingPollResult, String>),
+    LoginStarted(Result<account::NativeLoginPending, String>),
+    LoginPolled(account::NativeLoginPoll),
+    DeviceRegistered(Result<account::RegisteredDevice, String>),
+    AccountLoaded(Result<account::RelayAccountInfo, String>),
+    PrivacyLoaded(Result<account::RelayPrivacyInfo, String>),
+    AccountDeleted(Result<(), String>),
     Activity(Result<remote::RemoteActivity, String>),
     Snapshot(u64, String, Result<Option<Snapshot>, String>),
     OutgoingSnapshot(u64, String, Result<Option<Snapshot>, String>),
@@ -217,12 +226,28 @@ struct Desktop {
     token_period: UsagePeriod,
     codex_quota_reset: CodexQuotaReset,
     target_device_url: String,
-    target_device_code: String,
     target_device_pending: bool,
     target_device_error: Option<String>,
+    pending_remote_pairing: Option<remote::PendingRemotePairing>,
+    last_pairing_poll: Instant,
+    pairing_poll_in_flight: bool,
     relay_url: String,
-    relay_token: String,
+    relay_acknowledged_url: Option<String>,
     relay_note: Option<String>,
+    login_pending: Option<account::NativeLoginPending>,
+    login_poll_in_flight: bool,
+    last_login_poll: Instant,
+    account_info: Option<account::RelayAccountInfo>,
+    account_loading: bool,
+    account_error: Option<String>,
+    privacy_dialog: bool,
+    privacy_info: Option<account::RelayPrivacyInfo>,
+    privacy_error: Option<String>,
+    delete_account_confirm: bool,
+    delete_account_pending: bool,
+    delete_account_error: Option<String>,
+    revocation_report: Option<crate::web::RevocationReport>,
+    revocation_error: Option<String>,
     settings_page: Option<SettingsPage>,
     updates: DesktopUpdates,
     restart: Rc<Cell<Option<update::Restart>>>,
@@ -946,11 +971,19 @@ impl Desktop {
         restart: Rc<Cell<Option<update::Restart>>>,
     ) -> Self {
         let (outbox, inbox) = mpsc::channel();
-        let relay_url = cc
-            .storage
-            .and_then(|storage| storage.get_string("relay_url"))
-            .unwrap_or_default();
-        gateway.remote().restore(&relay_url);
+        let saved_account = gateway.remote_account();
+        let relay_url = saved_account
+            .as_ref()
+            .map(|a| a.relay_url.clone())
+            .or_else(|| {
+                cc.storage
+                    .and_then(|storage| storage.get_string("relay_url"))
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or_else(|| account::DEFAULT_RELAY_URL.to_owned());
+        let relay_acknowledged_url = saved_account
+            .as_ref()
+            .and_then(|a| a.acknowledged_relay_url.clone());
         clipboard.set_context(cc.egui_ctx.clone());
         let model_catalogs = ModelCatalogCache::restore(cc.storage);
         let models = model_catalogs.catalogs(&ModelCatalogScope::Local);
@@ -1030,12 +1063,28 @@ impl Desktop {
             token_period: UsagePeriod::default(),
             codex_quota_reset: CodexQuotaReset::default(),
             target_device_url: String::new(),
-            target_device_code: String::new(),
             target_device_pending: false,
             target_device_error: None,
+            pending_remote_pairing: None,
+            last_pairing_poll: Instant::now(),
+            pairing_poll_in_flight: false,
             relay_url,
-            relay_token: String::new(),
+            relay_acknowledged_url,
             relay_note: None,
+            login_pending: None,
+            login_poll_in_flight: false,
+            last_login_poll: Instant::now(),
+            account_info: None,
+            account_loading: false,
+            account_error: None,
+            privacy_dialog: false,
+            privacy_info: None,
+            privacy_error: None,
+            delete_account_confirm: false,
+            delete_account_pending: false,
+            delete_account_error: None,
+            revocation_report: None,
+            revocation_error: None,
             settings_page: None,
             updates,
             restart,
@@ -1077,17 +1126,135 @@ impl Desktop {
         });
     }
 
-    fn connect_device(&mut self, ctx: &egui::Context) {
+    fn start_relay_login(&mut self, ctx: &egui::Context, provider: &str) {
+        let relay_url = self.relay_url.trim().to_owned();
+        if relay_url.is_empty() {
+            self.relay_note = Some("请先填写中继服务器 HTTPS 地址".into());
+            return;
+        }
+        self.relay_note = None;
+        self.login_pending = None;
+        let provider = provider.to_owned();
+        self.background(ctx, move |_| {
+            Update::LoginStarted(account::start_native_login(&relay_url, &provider))
+        });
+    }
+
+    fn refresh_account_info(&mut self, ctx: &egui::Context) {
+        let Some(acct) = self.gateway.remote_account() else {
+            self.account_info = None;
+            return;
+        };
+        if self.account_loading {
+            return;
+        }
+        self.account_loading = true;
+        self.account_error = None;
+        self.background(ctx, move |_| {
+            Update::AccountLoaded(account::fetch_account_info(
+                &acct.relay_url,
+                &acct.session_token,
+            ))
+        });
+    }
+
+    fn open_privacy_dialog(&mut self, ctx: &egui::Context) {
+        self.privacy_dialog = true;
+        self.privacy_error = None;
+        let relay_url = self
+            .gateway
+            .remote_account()
+            .map(|a| a.relay_url)
+            .unwrap_or_else(|| self.relay_url.trim().to_owned());
+        if !relay_url.is_empty() {
+            self.background(ctx, move |_| {
+                Update::PrivacyLoaded(account::fetch_privacy(&relay_url))
+            });
+        }
+    }
+
+    fn logout_cloud_account(&mut self, ctx: &egui::Context) {
+        if let Some(acct) = self.gateway.remote_account() {
+            let relay_url = acct.relay_url.clone();
+            let token = acct.session_token.clone();
+            std::thread::spawn(move || account::logout_relay(&relay_url, &token));
+        }
+        self.gateway.unbind_remote_account();
+        self.account_info = None;
+        self.account_error = None;
+        self.login_pending = None;
+        self.pending_remote_pairing = None;
+        self.pairing_qr = None;
+        if self.remote.is_some() {
+            self.return_to_local(ctx);
+        }
+    }
+
+    fn delete_cloud_account(&mut self, ctx: &egui::Context) {
+        let Some(acct) = self.gateway.remote_account() else {
+            return;
+        };
+        if self.delete_account_pending {
+            return;
+        }
+        self.delete_account_pending = true;
+        self.delete_account_error = None;
+        self.background(ctx, move |_| {
+            Update::AccountDeleted(account::delete_cloud_account(
+                &acct.relay_url,
+                &acct.session_token,
+            ))
+        });
+    }
+
+    fn connect_device_by_invite(&mut self, ctx: &egui::Context) {
         if !self.can_switch_workspace() {
             return;
         }
+        let Some(acct) = self.gateway.remote_account() else {
+            self.target_device_error = Some("请先登录 Naro 账号后再连接其他电脑".into());
+            return;
+        };
         self.target_device_pending = true;
         self.target_device_error = None;
-        let address = self.target_device_url.clone();
-        let code = std::mem::take(&mut self.target_device_code);
+        self.pending_remote_pairing = None;
+        let invite = self.target_device_url.clone();
+        let client_name = self.gateway.device_name().to_owned();
+        let token = acct.session_token;
         self.background(ctx, move |_| {
-            Update::Connected(RemoteClient::connect(&address, &code))
+            Update::PairingStarted(RemoteClient::start_pairing(&invite, &token, &client_name))
         });
+    }
+
+    fn connect_known_device(&mut self, ctx: &egui::Context, device_url: String) {
+        if !self.can_switch_workspace() {
+            return;
+        }
+        let Some(acct) = self.gateway.remote_account() else {
+            self.target_device_error = Some("请先登录 Naro 账号".into());
+            return;
+        };
+        let token = acct.session_token;
+        self.target_device_pending = true;
+        self.target_device_error = None;
+        if let Some(client_id) = account::saved_client_id(&device_url) {
+            self.background(ctx, move |_| {
+                Update::Connected(RemoteClient::reconnect_authorized(
+                    &device_url,
+                    &token,
+                    &client_id,
+                ))
+            });
+        } else {
+            let client_name = self.gateway.device_name().to_owned();
+            self.background(ctx, move |_| {
+                Update::PairingStarted(RemoteClient::start_direct_pairing(
+                    &device_url,
+                    &token,
+                    &client_name,
+                ))
+            });
+        }
     }
 
     fn return_to_local(&mut self, ctx: &egui::Context) {
@@ -2304,6 +2471,7 @@ impl Desktop {
                 _ if workspace != self.workspace_epoch => {}
                 Update::Connected(result) => {
                     self.target_device_pending = false;
+                    self.pending_remote_pairing = None;
                     match result {
                         Ok(remote) => {
                             self.target_device_url = remote.address().to_string();
@@ -2320,6 +2488,149 @@ impl Desktop {
                             }
                         }
                         Err(error) => self.target_device_error = Some(error),
+                    }
+                }
+                Update::PairingStarted(result) => {
+                    self.target_device_pending = false;
+                    match result {
+                        Ok(pending) => {
+                            self.pending_remote_pairing = Some(pending);
+                            self.last_pairing_poll = Instant::now();
+                            self.target_device_error = None;
+                        }
+                        Err(error) => self.target_device_error = Some(error),
+                    }
+                }
+                Update::PairingPolled(result) => {
+                    self.pairing_poll_in_flight = false;
+                    match result {
+                        Ok(remote::PairingPollResult::Pending(code)) => {
+                            if let Some(pending) = &mut self.pending_remote_pairing {
+                                pending.verification_code = code;
+                            }
+                        }
+                        Ok(remote::PairingPollResult::Approved(remote)) => {
+                            self.pending_remote_pairing = None;
+                            self.target_device_url = remote.address().to_string();
+                            let saved = SavedView {
+                                view: View::new(Provider::Codex),
+                                folder: PathBuf::new(),
+                                model_preferences: HashMap::new(),
+                            };
+                            if self.can_switch_workspace() {
+                                self.recent_device = None;
+                                self.open_device(ctx, remote, saved);
+                            } else {
+                                self.recent_device = Some((remote, saved));
+                            }
+                        }
+                        Err(error) => {
+                            self.pending_remote_pairing = None;
+                            self.target_device_error = Some(error);
+                        }
+                    }
+                }
+                Update::LoginStarted(result) => match result {
+                    Ok(pending) => {
+                        ctx.open_url(egui::OpenUrl::new_tab(pending.auth_url.clone()));
+                        self.login_pending = Some(pending);
+                        self.last_login_poll = Instant::now();
+                        self.relay_note = Some("已在系统浏览器打开第三方登录页，完成授权后将自动返回…".into());
+                    }
+                    Err(error) => self.relay_note = Some(error),
+                },
+                Update::LoginPolled(poll) => {
+                    self.login_poll_in_flight = false;
+                    match poll {
+                        account::NativeLoginPoll::Pending => {}
+                        account::NativeLoginPoll::Failed(err) => {
+                            self.login_pending = None;
+                            self.relay_note = Some(err);
+                        }
+                        account::NativeLoginPoll::Completed {
+                            session_token,
+                            user_id,
+                            provider,
+                        } => {
+                            let relay_url = self
+                                .login_pending
+                                .take()
+                                .map(|p| p.relay_url)
+                                .unwrap_or_else(|| self.relay_url.clone());
+                            let device_id = self.gateway.device_id();
+                            let device_name = self.gateway.device_name().to_owned();
+                            let ack = self.relay_acknowledged_url.clone();
+                            // Save temporary account with session_token, then register this computer
+                            let partial = crate::web::RemoteAccount {
+                                relay_url: relay_url.clone(),
+                                user_id,
+                                provider,
+                                session_token: session_token.clone(),
+                                device_id: device_id.clone(),
+                                device_url: format!("{relay_url}/devices/{device_id}/"),
+                                relay_token: String::new(),
+                                acknowledged_relay_url: ack,
+                            };
+                            let _ = self.gateway.bind_remote_account(partial);
+                            self.relay_note = Some("登录成功，正在绑定本机到中继服务器…".into());
+                            self.background(ctx, move |_| {
+                                Update::DeviceRegistered(account::register_this_computer(
+                                    &relay_url,
+                                    &session_token,
+                                    &device_id,
+                                    &device_name,
+                                ))
+                            });
+                        }
+                    }
+                }
+                Update::DeviceRegistered(result) => match result {
+                    Ok(reg) => {
+                        if let Some(mut acct) = self.gateway.remote_account() {
+                            acct.device_id = reg.device_id;
+                            acct.device_url = reg.device_url;
+                            acct.relay_token = reg.relay_token;
+                            acct.user_id = reg.user_id;
+                            acct.acknowledged_relay_url = Some(acct.relay_url.clone());
+                            self.relay_acknowledged_url = acct.acknowledged_relay_url.clone();
+                            self.relay_note = self.gateway.bind_remote_account(acct).err();
+                        }
+                        self.refresh_account_info(ctx);
+                    }
+                    Err(err) => self.relay_note = Some(err),
+                },
+                Update::AccountLoaded(result) => {
+                    self.account_loading = false;
+                    match result {
+                        Ok(info) => {
+                            self.account_info = Some(info);
+                            self.account_error = None;
+                        }
+                        Err(err) => self.account_error = Some(err),
+                    }
+                }
+                Update::PrivacyLoaded(result) => match result {
+                    Ok(info) => {
+                        self.privacy_info = Some(info);
+                        self.privacy_error = None;
+                    }
+                    Err(err) => self.privacy_error = Some(err),
+                },
+                Update::AccountDeleted(result) => {
+                    self.delete_account_pending = false;
+                    match result {
+                        Ok(()) => {
+                            self.delete_account_confirm = false;
+                            self.delete_account_error = None;
+                            self.gateway.unbind_remote_account();
+                            self.account_info = None;
+                            self.pairing_qr = None;
+                            if self.remote.is_some() {
+                                self.return_to_local(ctx);
+                            }
+                            self.note = Some("已删除 Naro 账号及云端数据，并切断远程接入。本机项目与 CLI 历史保持不变。".into());
+                        }
+                        Err(err) => self.delete_account_error = Some(err),
                     }
                 }
                 Update::Activity(result) => {
@@ -2514,7 +2825,31 @@ impl Desktop {
                 }
             }
         }
-        let interval = if self.view.busy() || self.pair_dialog {
+        if let Some(pending) = self.login_pending.clone()
+            && !self.login_poll_in_flight
+            && self.last_login_poll.elapsed() >= Duration::from_millis(1200)
+        {
+            self.login_poll_in_flight = true;
+            self.last_login_poll = Instant::now();
+            self.background(ctx, move |_| {
+                Update::LoginPolled(account::poll_native_login(&pending))
+            });
+        }
+        if let Some(pending) = self.pending_remote_pairing.clone()
+            && !self.pairing_poll_in_flight
+            && self.last_pairing_poll.elapsed() >= Duration::from_millis(1200)
+        {
+            self.pairing_poll_in_flight = true;
+            self.last_pairing_poll = Instant::now();
+            self.background(ctx, move |_| {
+                Update::PairingPolled(RemoteClient::poll_pairing(&pending))
+            });
+        }
+        let interval = if self.view.busy()
+            || self.pair_dialog
+            || self.login_pending.is_some()
+            || self.pending_remote_pairing.is_some()
+        {
             120
         } else {
             400

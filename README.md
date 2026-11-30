@@ -23,10 +23,17 @@ naro-link/
 │   └── tests/          # 真实 CLI 验收
 ├── relay/              # Go 中继服务器
 │   ├── go.mod          # Go 模块入口
-│   ├── relay.go        # 中继入口和设备路由
-│   ├── relay_ws.go     # WebSocket 连接与转发
+│   ├── relay.go        # 中继入口、设备归属校验与路由
+│   ├── relay_ws.go     # WebSocket 连接、转发与撤销中断
 │   ├── relay_stream.go # 流式路由和超时
+│   ├── oauth.go        # Google / GitHub / Apple / X 登录与账号接口
+│   ├── jwt.go          # OIDC JWKS 验签与 Apple client_secret 签名
+│   ├── store.go        # 存储抽象与测试用内存实现
+│   ├── store_postgres.go # PostgreSQL 持久化（最小账号、设备归属与会话哈希）
+│   ├── schema.sql      # PostgreSQL 自动建表脚本（不含邮箱/姓名/头像列）
+│   ├── ratelimit.go    # 登录、设备登记、配对与建连限流
 │   ├── relay_test.go   # 中继单元测试
+│   ├── oauth_test.go   # 第三方登录、账号隔离与数据最小化测试
 │   ├── Dockerfile      # 构建中继镜像
 │   ├── compose.yml     # 启动中继容器
 │   └── scripts/        # 中继部署
@@ -53,6 +60,7 @@ desktop/src/
 ├── desktop.rs          # 桌面应用主体和界面状态
 ├── desktop/            # 桌面界面的子模块
 │   ├── ui.rs           # 桌面界面布局与交互
+│   ├── account.rs      # 第三方登录、设备绑定与客户端公钥身份
 │   ├── workspace.rs    # 分发本机和远程操作
 │   ├── remote.rs       # 桌面端访问另一台电脑
 │   ├── file_tree.rs    # 桌面工作区文件树
@@ -105,6 +113,8 @@ desktop/src/
 
 ## 开始使用
 
+**Naro 默认是本机工具。** 全新安装、未登录、断网或第三方登录平台不可用时，都能直接进入桌面工作台；仅使用本机功能时不会创建云端记录，也不会请求任何第三方身份服务。
+
 在目标电脑安装并登录要使用的 CLI（`codex`、`claude` 或 `agy`）。从 [GitHub Releases](https://github.com/RichieLuo/narolink/releases) 下载安装包：macOS 打开对应架构的 `.dmg`，将 `Naro.app` 拖入「应用程序」再打开；Windows 运行 `Naro-<版本>-Windows-x86_64-Setup.exe` 安装向导。也可以按下文从源码构建。
 
 从侧栏选择已有会话，或选择引擎和目标电脑上的工作目录开始新会话。Codex 会话按登记的项目显示，能从工作目录确定归属的旧会话也会归入对应项目。点击项目旁的 **＋** 可在该项目中新建会话。项目包含多个文件夹时，可以选用其中一个。Claude Code 和 Antigravity 可以选择用过的工作目录。
@@ -125,32 +135,43 @@ desktop/src/
 
 Naro 桌面端会在启动后检查更新，也可以打开 **设置 → 软件更新** 手动检查。发现新版本后，可下载并在任务结束后确认重启安装。之前使用 `0.1.x` 的用户需要先手动安装新的 `0.0.0` 起始版一次。
 
-## 中继如何工作
-
-**Naro Go 中继不持久化用户数据。** 聊天内容、附件、文件预览和配对记录都不在中继落盘，只在内存中转发。会话历史由目标电脑上的 CLI 管理，项目文件从目标电脑的工作区读取。
+## 中继如何工作与数据说明
 
 ![Naro 中继流程。目标电脑主动建立单条 WSS 长连接并在空闲时只发心跳，Go 中继在内存中复用该连接并发转发 HTTPS 请求与 SSE 流式回复。](docs/images/relay.zh-CN.png)
 
-目标电脑只需主动建立 **1 条到 Go 中继的 WSS 长连接**，无需开放入站端口，空闲时只收发心跳。中继通过请求 ID 在这条连接上并发转发请求、分片响应和流式回复，流式输出期间仍可即时处理停止、审批和后续消息。浏览器和远程桌面端使用 HTTPS API，网页通过 SSE 接收流式回复。配对码由目标电脑验证，配对凭证保存在访问端；中继仅在内存中维护设备路由、设备名和在线状态，转发结束、超时或断线后及时清理。断线或中继重启后，目标电脑使用带随机抖动的退避策略自动重连，且不会自动重复执行已发出的写操作。
+目标电脑只需主动建立 **1 条到 Go 中继的 WSS 长连接**，无需开放入站端口，空闲时只收发心跳。中继通过请求 ID 在这条连接上并发转发请求、分片响应和流式回复，流式输出期间仍可即时处理停止、审批、后续消息以及客户端撤销中断。断线或中继重启后，目标电脑使用带随机抖动的退避策略自动重连，且不会自动重复执行已发出的写操作。
 
-官方部署的 HTTPS 反向代理（Nginx）会记录访问日志，包括来源 IP 和请求路径。
+Naro 将远程中继涉及的数据按三类分开说明：
+
+1. **账号与设备归属记录（持久化在 PostgreSQL）。** 仅当用户主动登录并启用远程功能时，中继在 PostgreSQL 数据库（通过 `NARO_DATABASE_URL` 连接，启动自动建表）保存最小必要记录：内部用户 ID、第三方登录方式与经服务端验证的稳定用户标识（表结构不包含邮箱、姓名或头像列，也不因邮箱相同合并不同平台身份）、名下电脑的设备 ID / 名称 / 归属关系及可撤销的独立接入凭证哈希、以及活跃登录会话哈希。
+2. **会话内容转发（仅内存转发，非端到端加密）。** 任务提示词、回复、附件和文件预览仅在内存中沿 WSS 转发，不写入中继数据库或磁盘；但中继服务器在转发过程中可以读取明文流量。会话历史由目标电脑上的 CLI 管理，项目文件从目标电脑的工作区读取。
+3. **反代与访问日志。** 官方与自托管的 HTTPS 反向代理（如 Nginx）会按各自部署配置记录标准访问日志（如来源 IP 与请求路径），保留期限取决于实际部署配置。应用与代理不记录授权码、令牌、Cookie、邀请秘密、任务正文或附件内容。
+
+你可以在 **设置 → 登录与隐私** 随时查看登录方式、名下电脑，执行 **退出登录** 或 **删除 Naro 账号及云端数据**（立即从 PostgreSQL 级联删除云端用户、登录关联、设备归属与会话记录并切断远程接入；本机项目文件与 CLI 历史不受影响）。
 
 ## 部署 Go 中继
 
-从仓库根目录执行以下命令。使用 Go 1.23 或更新版本构建中继。在服务器上为中继进程设置公开 HTTPS 地址和连接密钥。下面的示例用 OpenSSL 生成随机密钥。把域名替换为自己的域名，将同一个密钥填入需要连接的目标电脑。长期运行时，在服务的环境配置中保留该密钥，以便中继重启后仍可连接。
+从仓库根目录执行以下命令。使用 Go 1.23 或更新版本构建中继。中继不再使用共享的 `NARO_RELAY_TOKEN`；需要配置公开 HTTPS 地址、PostgreSQL 连接串（`NARO_DATABASE_URL`，启动自动建表）以及所需第三方登录（Google、GitHub、Apple、X）的 OAuth 凭据：
 
 ```sh
 (cd relay && mkdir -p dist && go build -trimpath -ldflags="-s -w" -o dist/naro-relay .)
 export NARO_PUBLIC_URL=https://naro.example.com
-export NARO_RELAY_TOKEN="$(openssl rand -hex 32)"
+export NARO_DATABASE_URL="postgres://naro:your-password@127.0.0.1:5432/naro?sslmode=require"
+export NARO_SESSION_SECRET="$(openssl rand -hex 32)"
+# 按需配置至少一个 OAuth 提供方（示例为 GitHub）
+export NARO_OAUTH_GITHUB_CLIENT_ID="your-github-client-id"
+export NARO_OAUTH_GITHUB_CLIENT_SECRET="your-github-client-secret"
 ./relay/dist/naro-relay
 ```
 
-也可以使用中继目录的 [`Dockerfile`](relay/Dockerfile) 和 [`compose.yml`](relay/compose.yml) 通过 Docker 部署（基于 `scratch` 的只读非 root `naro-relay` 镜像，默认绑定 `127.0.0.1:7319`）：
+也可以使用中继目录的 [`Dockerfile`](relay/Dockerfile) 和 [`compose.yml`](relay/compose.yml) 通过 Docker Compose 一键部署（内置 `postgres:16-alpine` 服务 + 基于 `scratch` 的只读非 root `naro-relay` 镜像，默认绑定 `127.0.0.1:7319`）：
 
 ```sh
 export NARO_PUBLIC_URL=https://naro.example.com
-export NARO_RELAY_TOKEN="$(openssl rand -hex 32)"
+export NARO_PG_PASSWORD="$(openssl rand -hex 24)"
+export NARO_SESSION_SECRET="$(openssl rand -hex 32)"
+export NARO_OAUTH_GITHUB_CLIENT_ID="your-github-client-id"
+export NARO_OAUTH_GITHUB_CLIENT_SECRET="your-github-client-secret"
 docker compose -f relay/compose.yml up -d --build
 ```
 
@@ -160,10 +181,17 @@ docker compose -f relay/compose.yml up -d --build
 
 | 环境变量 | 用途 |
 | --- | --- |
-| `NARO_PUBLIC_URL` | 中继的公开 HTTPS 地址，仅包含协议、主机名和可选端口 |
-| `NARO_RELAY_TOKEN` | 中继与目标电脑共享的随机密钥，使用 32 至 512 个无空格的 ASCII 字符 |
+| `NARO_PUBLIC_URL` | 中继的公开 HTTPS 地址（协议 + 主机名 + 可选端口），用于 OAuth 回调地址与 Origin 校验 |
+| `NARO_DATABASE_URL` | PostgreSQL 连接串（如 `postgres://user:pass@host:5432/naro?sslmode=require`）；中继启动时自动建表 |
+| `NARO_SESSION_SECRET` | 可选。至少 32 字符的签名密钥；留空时自动生成并持久化到 PostgreSQL 的 `naro_meta` 表 |
 | `NARO_RELAY_ADDR` | 中继监听地址，默认 `127.0.0.1:7319` |
+| `NARO_TRUST_PROXY` | 可选。设为 `true` 时信任反代传入的 `X-Forwarded-For` 以按真实客户端 IP 限流 |
+| `NARO_LOG_RETENTION_NOTICE` | 可选。展示在「数据与隐私」中的日志与备份保留期限说明 |
 | `NARO_TLS_CERT`、`NARO_TLS_KEY` | 可选。由 Go 中继直接提供 HTTPS 时，同时指定证书和私钥文件 |
+| `NARO_OAUTH_GOOGLE_CLIENT_ID`、`NARO_OAUTH_GOOGLE_CLIENT_SECRET` | Google OIDC 登录配置；回调地址 `{NARO_PUBLIC_URL}/api/auth/callback/google` |
+| `NARO_OAUTH_GITHUB_CLIENT_ID`、`NARO_OAUTH_GITHUB_CLIENT_SECRET` | GitHub OAuth 登录配置；回调地址 `{NARO_PUBLIC_URL}/api/auth/callback/github` |
+| `NARO_OAUTH_APPLE_CLIENT_ID`、`NARO_OAUTH_APPLE_TEAM_ID`、`NARO_OAUTH_APPLE_KEY_ID`、`NARO_OAUTH_APPLE_PRIVATE_KEY`（或 `_FILE`） | Apple Sign In 配置（ES256 动态密钥）；回调地址 `{NARO_PUBLIC_URL}/api/auth/callback/apple` |
+| `NARO_OAUTH_X_CLIENT_ID`、`NARO_OAUTH_X_CLIENT_SECRET` | X OAuth 2.0 PKCE 配置；回调地址 `{NARO_PUBLIC_URL}/api/auth/callback/x` |
 
 使用 HTTPS 反向代理时，保留原始 `Host`，启用 HTTP/1.1 与 WebSocket 升级（`Upgrade` / `Connection`），允许至少 36 MiB 的请求体，并对 WSS 与 SSE 关闭响应缓冲。以 Nginx + 单 Go 中继为例：
 
@@ -217,20 +245,18 @@ naro.example.com {
 
 ## 连接其他设备
 
-1. 在目标电脑打开 **设备连接 → 本机配对**，填写中继的 HTTPS 地址和连接密钥，然后点击 **连接**。只需在目标电脑配置中继。Windows 上的按钮是 **保存并连接**，会将密钥存入系统凭据，供下次启动时重连。
-2. 等目标电脑上线后，在手机的 Naro 网页点 **扫码连接**，对准目标电脑 **本机配对** 页签里的二维码。也可以用手机系统相机扫码后打开链接。保持目标电脑和 Naro 运行。
-3. 在目标电脑打开 **设备连接 → 本机配对 → 手动配对**，复制设备地址并查看 8 位配对码。在另一台电脑打开 Naro 的 **设备连接 → 连接其他设备**，输入地址和配对码，点 **配对并连接**。用 **返回本机** 切回自己的工作台，Naro 保持打开时可重新连接最近配对的电脑。也可以在浏览器打开设备地址并输入配对码。
-4. 同一中继可接入多台电脑。配对后可从网页侧栏的 **切换设备** 或中继首页的 **设备列表** 返回已配对的电脑。iPhone 可在 Safari 中选择 **分享 → 添加到主屏幕**。
+1. **启用远程连接并绑定本机。** 在目标电脑打开 **设备连接 → 本机配对**，确认要使用的中继服务器地址及明文转发说明后，点击 **使用 Google / GitHub / Apple / X 继续** 登录。登录成功后目标电脑自动向中继注册并获取独立、可撤销的设备接入凭证，建立单条出站 WSS。登录入口旁提供无需登录即可查看的 **数据与隐私** 说明。
+2. **开启短时配对窗口。** 平时配对处于关闭状态。在目标电脑点击 **添加设备** 开启默认 2 分钟的一次性高熵邀请（同时仅保留一个，关闭窗口、取消、过期或重启后立即失效），可展示二维码或复制完整邀请链接。
+3. **本机确认客户端授权。** 在手机浏览器、iOS App 或另一台电脑的 Naro 桌面端登录同一账号，扫码或粘贴完整邀请链接发起配对。目标电脑会显示请求设备信息与两端 6 位核对码，点击 **允许** 后绑定该客户端的公钥并下发独立授权；之后重连无需反复到电脑前确认。仅靠登录账号不能直接控制已绑定电脑。
+4. **管理已授权设备与即时撤销。** 在目标电脑的 **设备连接 → 本机配对 → 已授权设备** 查看各客户端名称、授权时间、最近使用时间及状态，支持单独 **撤销** 或 **全部撤销**。撤销后立即拒绝该设备的新请求、续期与重连，主动关闭其实时事件流与在途请求，取消尚未执行的队列消息与待审批动作，并向其运行中任务发送停止请求（已写入本地的文件或已完成的 Git 操作不会回滚）。**退出登录** 与 **撤销设备** 相互独立：退出登录不影响本机工作台，撤销丢失设备不影响其他已授权客户端。
 
-目标电脑可以通过 `NAROLINK_RELAY_URL` 和 `NAROLINK_RELAY_TOKEN` 启动时自动连接中继。设备名默认取主机名，也可以设置 `NAROLINK_DEVICE_NAME`。
-
-从旧的单设备版本升级时，请同时更新中继和目标电脑，再用新的设备地址重新配对。旧版桌面端仍可通过中继首页配对。
+> **从旧版本迁移：** 远程接入已停用共享 `NARO_RELAY_TOKEN`、旧版 8 位远程配对码和旧远程 Cookie。若旧环境仍配置了 `NAROLINK_RELAY_TOKEN`，桌面端会自动关闭远程接入并提示升级后重新登录配对；本地项目和会话历史完整保留。设备名默认取主机名，仍可用 `NAROLINK_DEVICE_NAME` 覆盖。
 
 ### iPhone 和 iPad
 
 Naro iOS 使用 SwiftUI，支持 iOS 17 及以上。在 Xcode 打开 `ios/Naro.xcodeproj`，选择 **Naro** scheme 和模拟器。安装到真机时，在 **Signing & Capabilities** 选择你的 Apple Developer 团队。
 
-在 Naro iOS 点 **扫码连接**，扫描电脑端 **设备连接 → 本机配对** 中的二维码。也可以输入设备地址和 8 位配对码，已配对的电脑可从 **设备列表** 切换。App 通过同一中继继续访问电脑上的会话和 Git 工作目录，配对凭证保存在 iOS 钥匙串。
+在 Naro iOS 中通过系统安全浏览器登录同一账号（Google / GitHub / Apple / X），点击 **扫码连接** 扫描电脑端 **设备连接 → 本机配对 → 添加设备** 中的一次性二维码，或粘贴完整邀请链接，在目标电脑核对验证码并点击 **允许** 后即可持续使用。客户端密钥与账号会话保存在 iOS 钥匙串中，在 **设置 → 登录与隐私** 可退出登录或删除云端账号。
 
 以下命令使用项目的 Go 中继、Rust 桌面服务和模拟 CLI 运行 iOS 界面测试。使用一个专用模拟器，传入它的设备 ID。测试会在该模拟器里创建临时设备配对。
 

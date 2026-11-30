@@ -9,7 +9,7 @@ struct SessionSidebar: View {
     let inventory: SessionInventory
     let current: ConversationTarget
     let online: Bool
-    let isPresented: Bool
+    let presentation: SessionSidebarPresentation
     let onClose: () -> Void
     let onSelect: (SessionChoice) -> Void
     let onNew: (SessionDestination) -> Void
@@ -57,7 +57,16 @@ struct SessionSidebar: View {
         .padding(.top, 7)
         .padding(.bottom, 6)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .modifier(SidebarGlassSurface(palette: palette, colorScheme: colorScheme))
+        .background {
+            palette.paper.ignoresSafeArea(.container, edges: [.top, .bottom, .leading])
+        }
+        .overlay(alignment: .trailing) {
+            Rectangle()
+                .fill(palette.line.opacity(colorScheme == .dark ? 0.7 : 0.85))
+                .frame(width: 0.5)
+                .ignoresSafeArea(.container, edges: [.top, .bottom])
+                .allowsHitTesting(false)
+        }
         .foregroundStyle(palette.ink)
         .tint(palette.accent)
         .accessibilityAction(.escape, onClose)
@@ -66,9 +75,10 @@ struct SessionSidebar: View {
         .onChange(of: searchArchived) { _, _ in
             if searchStarted { Task { await search() } }
         }
-        .onChange(of: isPresented) { _, presented in
-            if !presented {
+        .background {
+            SidebarDismissalObserver(presentation: presentation) {
                 searching = false
+                searchRevision += 1
                 cancelOpeningHit()
             }
         }
@@ -92,12 +102,8 @@ struct SessionSidebar: View {
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(palette.ink)
                     .frame(width: 36, height: 36)
-                    .naroGlass(
-                        in: Circle(),
-                        interactive: true,
-                        fallbackFill: palette.paper,
-                        fallbackStroke: palette.line
-                    )
+                    .background(palette.soft, in: Circle())
+                    .overlay { Circle().strokeBorder(palette.line).allowsHitTesting(false) }
                     .frame(width: 44, height: 44)
                     .contentShape(Circle())
             }
@@ -316,39 +322,39 @@ struct SessionSidebar: View {
                 sidebarNote(issue)
             }
             ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
-                VStack(spacing: 2) {
-                    let open = expanded[group.id] ?? (index == 0 || group.rows.contains(where: { isCurrent($0.choice.target) }) || !searchTerm.isEmpty)
-                    let namesakes = byName[group.name] ?? []
-                    let path = namesakes.count > 1 ? group.path : ""
-                    let kind = namesakes.filter { $0.path == group.path }.count > 1
-                        ? language(group.project == nil ? "目录会话" : "Codex 项目") : ""
-                    groupHeading(group, open: open, subtitle: [kind, path].filter { !$0.isEmpty }.joined(separator: " · "))
+                let open = expanded[group.id] ?? (index == 0 || !searchTerm.isEmpty || group.rows.contains(where: { isCurrent($0.choice.target) }))
+                let namesakes = byName[group.name] ?? []
+                let path = namesakes.count > 1 ? group.path : ""
+                let kind = namesakes.filter { $0.path == group.path }.count > 1
+                    ? language(group.project == nil ? "目录会话" : "Codex 项目") : ""
+                Section {
                     if open {
-                        VStack(spacing: 2) {
-                            ForEach(group.rows) { row in
-                                let selected = isCurrent(row.choice.target)
-                                Button {
-                                    expanded[group.id] = true
-                                    onSelect(row.choice)
-                                } label: {
-                                    sessionLabel(row.choice.target, updated: row.updated)
-                                        .padding(.horizontal, 8)
-                                        .frame(minHeight: 44)
-                                        .background { selectionFill(selected) }
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityAddTraits(selected ? .isSelected : [])
-                                .accessibilityIdentifier("sessions.row." + row.id)
+                        ForEach(group.rows) { row in
+                            let selected = isCurrent(row.choice.target)
+                            Button {
+                                expanded[group.id] = true
+                                onSelect(row.choice)
+                            } label: {
+                                sessionLabel(row.choice.target, updated: row.updated)
+                                    .padding(.horizontal, 8)
+                                    .frame(minHeight: 44)
+                                    .background { selectionFill(selected) }
+                                    .contentShape(Rectangle())
                             }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(selected ? .isSelected : [])
+                            .accessibilityIdentifier("sessions.row." + row.id)
+                            .padding(.leading, 6)
+                            .overlay(alignment: .leading) {
+                                Rectangle().fill(palette.line).frame(width: 1)
+                                    .padding(.bottom, row.id == group.rows.last?.id ? 0 : -4)
+                                    .allowsHitTesting(false)
+                            }
+                            .padding(.leading, 10)
                         }
-                        .padding(.leading, 6)
-                        .overlay(alignment: .leading) {
-                            Rectangle().fill(palette.line).frame(width: 1)
-                        }
-                        .padding(.leading, 10)
-                        .padding(.bottom, 3)
                     }
+                } header: {
+                    groupHeading(group, open: open, subtitle: [kind, path].filter { !$0.isEmpty }.joined(separator: " · "))
                 }
             }
         }
@@ -568,31 +574,13 @@ struct SessionSidebar: View {
     }
 }
 
-private struct SidebarGlassSurface: ViewModifier {
-    let palette: NaroWorkspacePalette
-    let colorScheme: ColorScheme
+private struct SidebarDismissalObserver: View {
+    let presentation: SessionSidebarPresentation
+    let onDismiss: () -> Void
 
-    func body(content: Content) -> some View {
-        content
-            .background {
-                Group {
-                    if colorScheme == .dark {
-                        ZStack {
-                            Rectangle().fill(.ultraThinMaterial)
-                            palette.canvas.opacity(0.42)
-                        }
-                    } else {
-                        palette.paper
-                    }
-                }
-                .ignoresSafeArea(.container, edges: [.top, .bottom, .leading])
-            }
-            .overlay(alignment: .trailing) {
-                Rectangle()
-                    .fill(palette.line.opacity(colorScheme == .dark ? 0.7 : 0.85))
-                    .frame(width: 0.5)
-                    .ignoresSafeArea(.container, edges: [.top, .bottom])
-                    .allowsHitTesting(false)
-            }
+    var body: some View {
+        Color.clear.onChange(of: presentation.isOpen) { _, isOpen in
+            if !isOpen { onDismiss() }
+        }
     }
 }

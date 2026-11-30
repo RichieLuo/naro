@@ -24,10 +24,10 @@ struct NaroProblem: LocalizedError, Sendable {
 
     var errorDescription: String? {
         if remoteFileAccessDisabled {
-            return "远程文件访问已关闭。请在被连接的电脑上打开 Naro，前往「设置 → 隐私 → 允许远程访问文件」。"
+            return "远程文件访问已关闭。请在被连接的电脑上打开 Naro，前往「设置 → 登录与隐私 → 允许远程访问文件」。"
         }
         if remoteGitAccessDisabled {
-            return "远程 Git 访问已关闭。请在被连接的电脑上打开 Naro，前往「设置 → 隐私 → 允许远程访问 Git」。"
+            return "远程 Git 访问已关闭。请在被连接的电脑上打开 Naro，前往「设置 → 登录与隐私 → 允许远程访问 Git」。"
         }
         return message
     }
@@ -130,22 +130,7 @@ final class NaroClient {
                     guard response.mimeType == "text/event-stream" else {
                         throw NaroProblem("无法读取实时回复")
                     }
-                    var line = Data()
-                    var packet = EventPacket()
-                    for try await byte in bytes {
-                        try Task.checkCancellation()
-                        if byte == 10 {
-                            if line.last == 13 { line.removeLast() }
-                            if line.isEmpty {
-                                if let event = try packet.take() { continuation.yield(event) }
-                            } else {
-                                packet.append(String(decoding: line, as: UTF8.self))
-                            }
-                            line.removeAll(keepingCapacity: true)
-                        } else {
-                            line.append(byte)
-                        }
-                    }
+                    try await EventPacket.read(bytes, into: continuation)
                     continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)
@@ -215,6 +200,13 @@ final class NaroClient {
         }
         guard let url = components.url else { throw NaroProblem("请求地址无效") }
         var request = URLRequest(url: url)
+        if let account = RelayAccountSession.read(),
+           let relayOrigin = URL(string: account.relayURL),
+           relayOrigin.scheme == address.scheme,
+           relayOrigin.host?.lowercased() == address.host?.lowercased(),
+           relayOrigin.port == address.port {
+            request.setValue("Bearer " + account.sessionToken, forHTTPHeaderField: "Authorization")
+        }
         if let credential { request.setValue(credential.header, forHTTPHeaderField: "Cookie") }
         if let body {
             request.httpMethod = "POST"
@@ -231,13 +223,18 @@ final class NaroClient {
         guard let http = response as? HTTPURLResponse else { throw NaroProblem("电脑端响应无效") }
         let endpoint = path.hasPrefix("/api/") ? String(path.dropFirst(4)) : path
         let succeeded = (200..<300).contains(http.statusCode)
-        let result: JSON = endpoint == "/access" || !succeeded
+        let decodeBody = endpoint == "/access"
+            || endpoint == "/pair/complete"
+            || endpoint == "/auth/renew"
+            || !succeeded
+        let result: JSON = decodeBody
             ? (try? JSONDecoder().decode(JSON.self, from: data)) ?? .null
             : .null
         if revision == authenticationRevision {
             let available = result["online"].optionalBool ?? true
             if !quiet, online != available { online = available }
-            if http.statusCode == 401 && endpoint != "/pair" { clearCredential() }
+            let isAuthPath = endpoint == "/pair" || endpoint.hasPrefix("/pair/") || endpoint.hasPrefix("/auth/")
+            if http.statusCode == 401 && !isAuthPath { clearCredential() }
             if result["code"].optionalString == "remote_file_access_disabled" {
                 conversationImages.setFileAccess(false)
             }
@@ -253,32 +250,42 @@ final class NaroClient {
             )
         }
         if revision == authenticationRevision {
-            if endpoint == "/pair" {
-                let headers = http.allHeaderFields.reduce(into: [String: String]()) { fields, entry in
-                    if let name = entry.key as? String, let value = entry.value as? String { fields[name] = value }
+            if endpoint == "/pair" || endpoint == "/pair/complete" || endpoint == "/auth/renew" {
+                let isPending = endpoint == "/pair/complete" && result["status"].optionalString == "pending"
+                if !isPending {
+                    let headers = http.allHeaderFields.reduce(into: [String: String]()) { fields, entry in
+                        if let name = entry.key as? String, let value = entry.value as? String {
+                            if name.lowercased() == "set-cookie" {
+                                fields["Set-Cookie"] = value
+                            } else {
+                                fields[name] = value
+                            }
+                        }
+                    }
+                    let cookieName = address.path == "/" ? "narolink" : "naro_device_v2"
+                    let cookies = HTTPCookie.cookies(withResponseHeaderFields: headers, for: http.url ?? address)
+                    guard let cookie = cookies.first(where: { $0.name == cookieName && !$0.value.isEmpty }) else {
+                        throw NaroProblem("电脑没有完成配对")
+                    }
+                    let newCredential = PairingCredential(
+                        name: cookie.name, value: cookie.value,
+                        expires: cookie.expiresDate ?? .now.addingTimeInterval(30 * 24 * 60 * 60),
+                        clientID: result["client_id"].optionalString ?? credential?.clientID
+                    )
+                    try newCredential.save(for: address)
+                    let scope = ConversationHistoryCache.scope(address: address, pairing: newCredential.header)
+                    if scope != historyCacheScope {
+                        removeCachedHistory()
+                        modelCatalogs.remove()
+                        modelCatalogs = ModelCatalogCache.forScope(scope)
+                        conversationImages.remove()
+                        conversationImages = ConversationImages(scope: scope)
+                    }
+                    historyCacheScope = scope
+                    credential = newCredential
+                    authenticationRevision += 1
+                    paired = true
                 }
-                let cookieName = address.path == "/" ? "narolink" : "narolink_device"
-                let cookies = HTTPCookie.cookies(withResponseHeaderFields: headers, for: http.url ?? address)
-                guard let cookie = cookies.first(where: { $0.name == cookieName && !$0.value.isEmpty }) else {
-                    throw NaroProblem("电脑没有完成配对")
-                }
-                let newCredential = PairingCredential(
-                    name: cookie.name, value: cookie.value,
-                    expires: cookie.expiresDate ?? .now.addingTimeInterval(30 * 24 * 60 * 60)
-                )
-                try newCredential.save(for: address)
-                let scope = ConversationHistoryCache.scope(address: address, pairing: newCredential.header)
-                if scope != historyCacheScope {
-                    removeCachedHistory()
-                    modelCatalogs.remove()
-                    modelCatalogs = ModelCatalogCache.forScope(scope)
-                    conversationImages.remove()
-                    conversationImages = ConversationImages(scope: scope)
-                }
-                historyCacheScope = scope
-                credential = newCredential
-                authenticationRevision += 1
-                paired = true
             } else if endpoint == "/logout" {
                 clearCredential()
             } else if endpoint == "/access", let confirmed = result["paired"].optionalBool {
@@ -317,6 +324,30 @@ private struct EventPacket {
     private var name = "message"
     private var id: String?
     private var data: [String] = []
+
+    // Decode on the generic executor. A main-actor hop per byte can exhaust the
+    // first-event timeout while consuming an already downloaded snapshot.
+    static func read(
+        _ bytes: URLSession.AsyncBytes,
+        into continuation: AsyncThrowingStream<NaroEvent, Error>.Continuation
+    ) async throws {
+        var line = Data()
+        var packet = EventPacket()
+        for try await byte in bytes {
+            try Task.checkCancellation()
+            if byte == 10 {
+                if line.last == 13 { line.removeLast() }
+                if line.isEmpty {
+                    if let event = try packet.take() { continuation.yield(event) }
+                } else {
+                    packet.append(String(decoding: line, as: UTF8.self))
+                }
+                line.removeAll(keepingCapacity: true)
+            } else {
+                line.append(byte)
+            }
+        }
+    }
 
     mutating func append(_ line: String) {
         let fields = line.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
