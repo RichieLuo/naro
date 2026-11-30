@@ -901,7 +901,8 @@ func (r *relay) static(w http.ResponseWriter, req *http.Request, name string) {
 	}
 	contentTypes := map[string]string{
 		"index.html": "text/html; charset=utf-8", "app.js": "text/javascript; charset=utf-8", "style.css": "text/css; charset=utf-8",
-		"theme.js": "text/javascript; charset=utf-8", "qr-worker.js": "text/javascript; charset=utf-8", "vendor/jsqr.js": "text/javascript; charset=utf-8",
+		"auth-result.css": "text/css; charset=utf-8",
+		"theme.js":        "text/javascript; charset=utf-8", "qr-worker.js": "text/javascript; charset=utf-8", "vendor/jsqr.js": "text/javascript; charset=utf-8",
 		"i18n.json":            "application/json; charset=utf-8",
 		"manifest.webmanifest": "application/manifest+json", "sw.js": "text/javascript; charset=utf-8",
 		"icons/180.png": "image/png", "icons/192.png": "image/png", "icons/512.png": "image/png",

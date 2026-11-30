@@ -41,6 +41,9 @@ final class DeviceDirectory {
     private(set) var pendingPairing: PendingIOSPairing?
     private(set) var authBusy = false
     private(set) var migrationNotice = ""
+    private(set) var configuredProviders: [String]? = nil
+    private(set) var providersLoading = false
+    private(set) var providersError = ""
     var relayURLString: String
 
     private let selectedKey = "naro.ios.selected-device"
@@ -49,6 +52,7 @@ final class DeviceDirectory {
     private let relayURLKey = "naro.ios.relay-url"
     @ObservationIgnored private var pairingTask: Task<Void, Never>?
     @ObservationIgnored private let authAnchor = AuthPresentationAnchor()
+    @ObservationIgnored private var providersLoadedForURL: String?
 
     init() {
         let defaults = UserDefaults.standard
@@ -56,7 +60,20 @@ final class DeviceDirectory {
             .flatMap { try? JSONDecoder().decode([NaroDevice].self, from: $0) } ?? []
         let savedAccount = RelayAccountSession.read()
         account = savedAccount
-        relayURLString = savedAccount?.relayURL ?? defaults.string(forKey: "naro.ios.relay-url") ?? "https://relay.naro.chat"
+        let storedRelay = defaults.string(forKey: "naro.ios.relay-url")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let migratedStoredRelay: String?
+        if let storedRelay,
+           !storedRelay.isEmpty,
+           storedRelay.lowercased() != "https://naro.bato.chat",
+           storedRelay.lowercased() != "https://naro.bato.chat/" {
+            migratedStoredRelay = storedRelay
+        } else {
+            if storedRelay != nil {
+                defaults.set("https://relay.naro.chat", forKey: "naro.ios.relay-url")
+            }
+            migratedStoredRelay = nil
+        }
+        relayURLString = savedAccount?.relayURL ?? migratedStoredRelay ?? "https://relay.naro.chat"
         var migratedLegacy = false
         for dev in devices where dev.address.path != "/" {
             if let cred = PairingCredential.read(for: dev.address), cred.name != "naro_device_v2" {
@@ -90,6 +107,74 @@ final class DeviceDirectory {
     var currentDevice: NaroDevice? {
         guard let client else { return nil }
         return devices.first { $0.address == client.address } ?? NaroDevice(address: client.address, name: "")
+    }
+
+    private func peekNormalizedRelayOrigin() -> String? {
+        let trimmed = relayURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard var parts = URLComponents(string: trimmed),
+              let scheme = parts.scheme?.lowercased(),
+              let host = parts.host?.lowercased(), !host.isEmpty,
+              parts.user == nil, parts.password == nil,
+              parts.query == nil, parts.fragment == nil,
+              parts.path.isEmpty || parts.path == "/" else {
+            return nil
+        }
+        let isLoopback = ["127.0.0.1", "[::1]", "::1"].contains(host)
+        guard scheme == "https" || (scheme == "http" && isLoopback) else {
+            return nil
+        }
+        parts.scheme = scheme
+        parts.host = host
+        parts.path = ""
+        if (scheme == "https" && parts.port == 443) || (scheme == "http" && parts.port == 80) {
+            parts.port = nil
+        }
+        return parts.string
+    }
+
+    func refreshAuthProviders(force: Bool = false) async {
+        guard let origin = peekNormalizedRelayOrigin(),
+              let url = URL(string: origin + "/api/auth/providers") else {
+            providersLoadedForURL = nil
+            configuredProviders = nil
+            providersLoading = false
+            providersError = ""
+            return
+        }
+        if !force && providersLoadedForURL == origin && (configuredProviders != nil || providersLoading) {
+            return
+        }
+        providersLoadedForURL = origin
+        if configuredProviders == nil || force {
+            providersLoading = true
+        }
+        providersError = ""
+        do {
+            var req = URLRequest(url: url)
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard peekNormalizedRelayOrigin() == origin else { return }
+            guard let http = resp as? HTTPURLResponse,
+                  (200..<300).contains(http.statusCode),
+                  let json = try? JSONDecoder().decode(JSON.self, from: data) else {
+                providersLoading = false
+                configuredProviders = nil
+                providersError = "无法获取支持的登录方式，请检查中继地址与网络。"
+                return
+            }
+            let ids = json["providers"].array.compactMap { item -> String? in
+                guard item["configured"].optionalBool == true else { return nil }
+                return item["id"].optionalString
+            }
+            configuredProviders = ids
+            providersLoading = false
+            providersError = ""
+        } catch {
+            guard !Task.isCancelled, peekNormalizedRelayOrigin() == origin else { return }
+            providersLoading = false
+            configuredProviders = nil
+            providersError = "无法获取支持的登录方式，请检查中继地址与网络。"
+        }
     }
 
     func normalizedRelayOrigin() throws -> String {

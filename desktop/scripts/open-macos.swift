@@ -7,7 +7,7 @@ guard let token = readLine(), (32...512).contains(token.count), !token.contains(
 }
 let configuration = NSWorkspace.OpenConfiguration()
 configuration.environment = [
-    "NAROLINK_RELAY_URL": "https://naro.bato.chat",
+    "NAROLINK_RELAY_URL": "https://relay.naro.chat",
     "NAROLINK_RELAY_TOKEN": token
 ]
 configuration.activates = true

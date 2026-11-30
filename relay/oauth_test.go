@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"io"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -535,7 +536,23 @@ func TestNativePKCEExchangeFlow(t *testing.T) {
 	if err != nil || cbResp.StatusCode != 200 {
 		t.Fatalf("native callback failed: %v %v", err, cbResp)
 	}
+	callbackHTML, err := io.ReadAll(cbResp.Body)
 	cbResp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cbResp.Header.Get("Cache-Control") != "no-store" ||
+		!strings.Contains(string(callbackHTML), `<link rel="stylesheet" href="/auth-result.css">`) {
+		t.Fatal("native callback must be uncached and link its same-origin stylesheet")
+	}
+	styleResp, err := client.Get(srv.URL + "/auth-result.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	styleResp.Body.Close()
+	if styleResp.StatusCode != http.StatusOK || !strings.HasPrefix(styleResp.Header.Get("Content-Type"), "text/css") {
+		t.Fatalf("native result stylesheet unavailable: %d %q", styleResp.StatusCode, styleResp.Header.Get("Content-Type"))
+	}
 
 	// Wrong PKCE verifier rejected
 	badPoll := `{"poll_id":"` + startData.PollID + `","code_verifier":"` + strings.Repeat("w", 48) + `"}`

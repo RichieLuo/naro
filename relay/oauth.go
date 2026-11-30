@@ -694,7 +694,7 @@ func (r *relay) handleAuthCallback(w http.ResponseWriter, req *http.Request, pro
 				return
 			}
 		}
-		renderNativeAuthResult(w, true, "登录已完成，现在可以返回 Naro 应用。")
+		renderNativeAuthResult(w, true, "现在可以关闭此页面，返回 Naro 应用。")
 		return
 	}
 
@@ -749,14 +749,38 @@ func renderNativeAuthResult(w http.ResponseWriter, ok bool, message string) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	status := http.StatusOK
-	title := "Naro 登录完成"
+	title := "登录完成"
+	result := "success"
 	if !ok {
 		status = http.StatusBadRequest
-		title = "Naro 登录未完成"
+		title = "登录未完成"
+		result = "failure"
 	}
 	w.WriteHeader(status)
-	_, _ = fmt.Fprintf(w, `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>%s</title></head><body style="font-family:-apple-system,BlinkMacSystemFont,sans-serif;max-width:420px;margin:64px auto;padding:24px;text-align:center;"><h1>%s</h1><p>%s</p></body></html>`,
-		html.EscapeString(title), html.EscapeString(title), html.EscapeString(message))
+	escapedTitle := html.EscapeString(title)
+	_, _ = fmt.Fprintf(w, `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f3f6fb" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#141820" media="(prefers-color-scheme: dark)">
+  <title>Naro %s</title>
+  <link rel="icon" href="/icons/192.png">
+  <link rel="stylesheet" href="/auth-result.css">
+</head>
+<body>
+  <main class="auth-result-card auth-result-%s">
+    <div class="auth-result-brand">
+      <img src="/icons/192.png" width="36" height="36" alt="">
+      <span>Naro</span>
+    </div>
+    <div class="auth-result-mark" aria-hidden="true"></div>
+    <h1>%s</h1>
+    <p>%s</p>
+  </main>
+</body>
+</html>`, escapedTitle, result, escapedTitle, html.EscapeString(message))
 }
 
 func friendlyOAuthError(code, _ string) string {

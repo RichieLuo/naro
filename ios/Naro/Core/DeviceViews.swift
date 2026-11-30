@@ -213,6 +213,13 @@ struct RelayLoginSection: View {
     let showPrivacy: () -> Void
     @Binding var issue: String
 
+    private static let allProviders: [(id: String, label: String)] = [
+        ("google", "使用 Google 继续"),
+        ("github", "使用 GitHub 继续"),
+        ("apple", "使用 Apple 继续"),
+        ("x", "使用 X 继续"),
+    ]
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             TextField(language("中继服务器地址"), text: Bindable(directory).relayURLString)
@@ -223,31 +230,61 @@ struct RelayLoginSection: View {
                 .padding(14)
                 .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 16, style: .continuous))
 
-            ForEach([
-                ("google", "使用 Google 继续"),
-                ("github", "使用 GitHub 继续"),
-                ("apple", "使用 Apple 继续"),
-                ("x", "使用 X 继续"),
-            ], id: \.0) { provider, label in
-                Button {
-                    issue = ""
-                    Task {
-                        do { try await directory.signIn(provider: provider) }
-                        catch { issue = error.localizedDescription }
-                    }
-                } label: {
-                    Text(language(label))
-                        .font(.headline)
-                        .frame(maxWidth: .infinity, minHeight: 40)
+            if directory.providersLoading && directory.configuredProviders == nil {
+                HStack(spacing: 8) {
+                    ProgressView()
+                    Text(language("正在加载支持的登录方式…"))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
                 }
-                .naroGlassButton()
-                .buttonBorderShape(.capsule)
-                .disabled(directory.authBusy)
+                .padding(.vertical, 6)
+            } else if !directory.providersError.isEmpty && directory.configuredProviders == nil {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(language(directory.providersError))
+                        .font(.footnote)
+                        .foregroundStyle(.red)
+                    Button(language("重试")) {
+                        Task { await directory.refreshAuthProviders(force: true) }
+                    }
+                    .naroGlassButton()
+                    .buttonBorderShape(.capsule)
+                }
+            } else if let configured = directory.configuredProviders {
+                let supported = Self.allProviders.filter { configured.contains($0.id) }
+                if supported.isEmpty {
+                    Text(language("当前中继服务器未配置任何登录方式。"))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(supported, id: \.id) { provider in
+                        Button {
+                            issue = ""
+                            Task {
+                                do { try await directory.signIn(provider: provider.id) }
+                                catch { issue = error.localizedDescription }
+                            }
+                        } label: {
+                            Text(language(provider.label))
+                                .font(.headline)
+                                .frame(maxWidth: .infinity, minHeight: 40)
+                        }
+                        .naroGlassButton()
+                        .buttonBorderShape(.capsule)
+                        .disabled(directory.authBusy)
+                    }
+                }
             }
 
             Button(language("数据与隐私"), action: showPrivacy)
                 .font(.footnote)
                 .foregroundStyle(.secondary)
+        }
+        .task(id: directory.relayURLString) {
+            if directory.configuredProviders != nil {
+                try? await Task.sleep(for: .milliseconds(300))
+                guard !Task.isCancelled else { return }
+            }
+            await directory.refreshAuthProviders()
         }
     }
 }

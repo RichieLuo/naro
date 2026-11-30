@@ -88,6 +88,7 @@ const privacyDialog = $("privacy-dialog");
 const clientIdsKey = "narolink.client-ids.v2";
 let remoteRelayMode = false;
 let cloudAccount = null;
+let configuredProviders = null;
 let activePairingPoll = null;
 let webCryptoDb = null;
 
@@ -232,10 +233,17 @@ function updateGateMode() {
   if (gateDevices) gateDevices.hidden = remoteRelayMode;
   if (showLogin) {
     const ret = encodeURIComponent(location.pathname + location.hash);
+    let visibleCount = 0;
     for (const id of ["google", "github", "apple", "x"]) {
       const link = $("login-" + id);
-      if (link) link.href = `/api/auth/login/${id}?return_to=${ret}`;
+      if (!link) continue;
+      link.href = `/api/auth/login/${id}?return_to=${ret}`;
+      const enabled = configuredProviders ? configuredProviders.has(id) : false;
+      link.hidden = !enabled;
+      if (enabled) visibleCount++;
     }
+    const emptyNote = $("oauth-empty-note");
+    if (emptyNote) emptyNote.hidden = !configuredProviders || visibleCount > 0;
   }
   renderPairInstructions();
 }
@@ -5623,6 +5631,24 @@ function takeAuthError() {
   return err;
 }
 
+async function loadAuthProviders() {
+  try {
+    const resp = await fetch("/api/auth/providers", {cache: "no-store"});
+    if (!resp.ok) {
+      configuredProviders = null;
+      return null;
+    }
+    const data = await resp.json();
+    configuredProviders = new Set(
+      (data.providers || []).filter(p => p.configured).map(p => p.id)
+    );
+    return configuredProviders;
+  } catch {
+    configuredProviders = null;
+    return null;
+  }
+}
+
 async function loadCloudAccount() {
   try {
     const resp = await fetch("/api/account", {cache: "no-store"});
@@ -5653,7 +5679,7 @@ async function initialize(token = takePairingCode()) {
     remoteRelayMode = access.remote === true || access.protocol_version === 2 || !!devicePrefix || accessResp.status === 401;
 
     if (remoteRelayMode) {
-      await loadCloudAccount();
+      await Promise.all([loadCloudAccount(), loadAuthProviders()]);
       updateGateMode();
       if (!cloudAccount) {
         if (token?.type === "invite" && token.value) {

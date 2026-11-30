@@ -154,11 +154,12 @@ enum Update {
     NativeSearch(u64, Result<serde_json::Value, String>),
     Connected(Result<RemoteClient, String>),
     PairingStarted(Result<remote::PendingRemotePairing, String>),
-    PairingPolled(Result<remote::PairingPollResult, String>),
+    PairingPolled(String, Result<remote::PairingPollResult, String>),
     LoginStarted(Result<account::NativeLoginPending, String>),
     LoginPolled(account::NativeLoginPoll),
     DeviceRegistered(Result<account::RegisteredDevice, String>),
     AccountLoaded(Result<account::RelayAccountInfo, String>),
+    ProvidersLoaded(String, Result<Vec<account::ProviderMeta>, String>),
     PrivacyLoaded(Result<account::RelayPrivacyInfo, String>),
     AccountDeleted(Result<(), String>),
     Activity(Result<remote::RemoteActivity, String>),
@@ -248,6 +249,10 @@ struct Desktop {
     account_info: Option<account::RelayAccountInfo>,
     account_loading: bool,
     account_error: Option<String>,
+    providers_relay_url: Option<String>,
+    configured_providers: Option<Vec<String>>,
+    providers_loading: bool,
+    providers_error: Option<String>,
     privacy_dialog: bool,
     privacy_info: Option<account::RelayPrivacyInfo>,
     privacy_error: Option<String>,
@@ -988,7 +993,12 @@ impl Desktop {
             .or_else(|| {
                 cc.storage
                     .and_then(|storage| storage.get_string("relay_url"))
-                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| {
+                        !s.is_empty()
+                            && !s.eq_ignore_ascii_case("https://naro.bato.chat")
+                            && !s.eq_ignore_ascii_case("https://naro.bato.chat/")
+                    })
             })
             .unwrap_or_else(|| account::DEFAULT_RELAY_URL.to_owned());
         let relay_acknowledged_url = saved_account
@@ -1087,6 +1097,10 @@ impl Desktop {
             account_info: None,
             account_loading: false,
             account_error: None,
+            providers_relay_url: None,
+            configured_providers: None,
+            providers_loading: false,
+            providers_error: None,
             privacy_dialog: false,
             privacy_info: None,
             privacy_error: None,
@@ -1170,6 +1184,25 @@ impl Desktop {
         });
     }
 
+    fn ensure_providers_loaded(&mut self, ctx: &egui::Context, relay_url: &str) {
+        if self.providers_relay_url.as_deref() == Some(relay_url)
+            && (self.providers_loading
+                || self.configured_providers.is_some()
+                || self.providers_error.is_some())
+        {
+            return;
+        }
+        let target = relay_url.to_owned();
+        self.providers_relay_url = Some(target.clone());
+        self.configured_providers = None;
+        self.providers_loading = true;
+        self.providers_error = None;
+        self.background(ctx, move |_| {
+            let res = account::fetch_providers(&target);
+            Update::ProvidersLoaded(target, res)
+        });
+    }
+
     fn open_privacy_dialog(&mut self, ctx: &egui::Context) {
         self.privacy_dialog = true;
         self.privacy_error = None;
@@ -1194,6 +1227,10 @@ impl Desktop {
         self.gateway.unbind_remote_account();
         self.account_info = None;
         self.account_error = None;
+        self.providers_relay_url = None;
+        self.configured_providers = None;
+        self.providers_loading = false;
+        self.providers_error = None;
         self.login_pending = None;
         self.pending_remote_pairing = None;
         self.pairing_qr = None;
@@ -1298,6 +1335,22 @@ impl Desktop {
             && let Some((remote, saved)) = self.recent_device.take()
         {
             self.open_device(ctx, remote, saved);
+        }
+    }
+
+    fn finish_device_connection(&mut self, ctx: &egui::Context, remote: RemoteClient) {
+        self.target_device_url.clear();
+        self.target_device_error = None;
+        let saved = SavedView {
+            view: View::new(Provider::Codex),
+            folder: PathBuf::new(),
+            model_preferences: HashMap::new(),
+        };
+        if self.can_switch_workspace() {
+            self.recent_device = None;
+            self.open_device(ctx, remote, saved);
+        } else {
+            self.recent_device = Some((remote, saved));
         }
     }
 
@@ -2480,25 +2533,35 @@ impl Desktop {
                 Update::Models(scope, provider, id, result) => {
                     self.finish_models(scope, provider, id, result);
                 }
+                Update::PairingPolled(request_id, result) => {
+                    self.pairing_poll_in_flight = false;
+                    let Some(pending) = self
+                        .pending_remote_pairing
+                        .as_mut()
+                        .filter(|pending| pending.request_id == request_id)
+                    else {
+                        continue;
+                    };
+                    match result {
+                        Ok(remote::PairingPollResult::Pending(code)) => {
+                            pending.verification_code = code;
+                        }
+                        Ok(remote::PairingPollResult::Approved(remote)) => {
+                            self.pending_remote_pairing = None;
+                            self.finish_device_connection(ctx, remote);
+                        }
+                        Err(error) => {
+                            self.pending_remote_pairing = None;
+                            self.target_device_error = Some(error);
+                        }
+                    }
+                }
                 _ if workspace != self.workspace_epoch => {}
                 Update::Connected(result) => {
                     self.target_device_pending = false;
                     self.pending_remote_pairing = None;
                     match result {
-                        Ok(remote) => {
-                            self.target_device_url = remote.address().to_string();
-                            let saved = SavedView {
-                                view: View::new(Provider::Codex),
-                                folder: PathBuf::new(),
-                                model_preferences: HashMap::new(),
-                            };
-                            if self.can_switch_workspace() {
-                                self.recent_device = None;
-                                self.open_device(ctx, remote, saved);
-                            } else {
-                                self.recent_device = Some((remote, saved));
-                            }
-                        }
+                        Ok(remote) => self.finish_device_connection(ctx, remote),
                         Err(error) => self.target_device_error = Some(error),
                     }
                 }
@@ -2511,35 +2574,6 @@ impl Desktop {
                             self.target_device_error = None;
                         }
                         Err(error) => self.target_device_error = Some(error),
-                    }
-                }
-                Update::PairingPolled(result) => {
-                    self.pairing_poll_in_flight = false;
-                    match result {
-                        Ok(remote::PairingPollResult::Pending(code)) => {
-                            if let Some(pending) = &mut self.pending_remote_pairing {
-                                pending.verification_code = code;
-                            }
-                        }
-                        Ok(remote::PairingPollResult::Approved(remote)) => {
-                            self.pending_remote_pairing = None;
-                            self.target_device_url = remote.address().to_string();
-                            let saved = SavedView {
-                                view: View::new(Provider::Codex),
-                                folder: PathBuf::new(),
-                                model_preferences: HashMap::new(),
-                            };
-                            if self.can_switch_workspace() {
-                                self.recent_device = None;
-                                self.open_device(ctx, remote, saved);
-                            } else {
-                                self.recent_device = Some((remote, saved));
-                            }
-                        }
-                        Err(error) => {
-                            self.pending_remote_pairing = None;
-                            self.target_device_error = Some(error);
-                        }
                     }
                 }
                 Update::LoginStarted(result) => match result {
@@ -2619,6 +2653,27 @@ impl Desktop {
                             self.account_error = None;
                         }
                         Err(err) => self.account_error = Some(err),
+                    }
+                }
+                Update::ProvidersLoaded(url, result) => {
+                    if self.providers_relay_url.as_deref() != Some(url.as_str()) {
+                        continue;
+                    }
+                    self.providers_loading = false;
+                    match result {
+                        Ok(list) => {
+                            self.configured_providers = Some(
+                                list.into_iter()
+                                    .filter(|p| p.configured)
+                                    .map(|p| p.id)
+                                    .collect(),
+                            );
+                            self.providers_error = None;
+                        }
+                        Err(err) => {
+                            self.configured_providers = None;
+                            self.providers_error = Some(err);
+                        }
                     }
                 }
                 Update::PrivacyLoaded(result) => match result {
@@ -2854,7 +2909,8 @@ impl Desktop {
             self.pairing_poll_in_flight = true;
             self.last_pairing_poll = Instant::now();
             self.background(ctx, move |_| {
-                Update::PairingPolled(RemoteClient::poll_pairing(&pending))
+                let result = RemoteClient::poll_pairing(&pending);
+                Update::PairingPolled(pending.request_id, result)
             });
         }
         let interval = if self.view.busy()

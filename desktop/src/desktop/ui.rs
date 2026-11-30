@@ -22,7 +22,7 @@ use std::{
 const COLUMN: f32 = 744.;
 const TITLE_BAR_HEIGHT: f32 = 38.;
 const WINDOW_BUTTONS_INSET: i8 = if cfg!(target_os = "macos") { 88 } else { 20 };
-const QR_TARGET_SIZE: f32 = 116.;
+const QR_TARGET_SIZE: f32 = 200.;
 const COMPOSER_MIN_EDITOR_ROWS: usize = 2;
 const COMPOSER_MAX_EDITOR_HEIGHT: f32 = 172.;
 const ACTION_DIALOG_INSET: i8 = 22;
@@ -781,8 +781,8 @@ pub(super) enum DeviceTab {
 impl DeviceTab {
     fn label(self) -> &'static str {
         match self {
-            Self::Connect => "连接其他设备",
-            Self::PairThisComputer => "本机配对",
+            Self::Connect => "连接其他电脑",
+            Self::PairThisComputer => "让其他设备连本机",
         }
     }
 }
@@ -811,7 +811,7 @@ impl PairingQr {
         // Align the image to whole physical pixels so each module has crisp, even edges.
         let pixels_per_point = ui.pixels_per_point();
         let modules = texture.size()[0] as f32;
-        let module_pixels = (QR_TARGET_SIZE * pixels_per_point / modules).floor().max(1.);
+        let module_pixels = (QR_TARGET_SIZE * pixels_per_point / modules).round().max(1.);
         let side = modules * module_pixels / pixels_per_point;
         let size = vec2(side, side);
         let (tile, _) = ui.allocate_exact_size(size + vec2(8., 8.), egui::Sense::hover());
@@ -1103,6 +1103,12 @@ impl Desktop {
                     },
                 );
                 if devices.response.on_hover_text(device_label).clicked() {
+                    if self.remote.is_some()
+                        || self.target_device_pending
+                        || self.pending_remote_pairing.is_some()
+                    {
+                        self.device_tab = DeviceTab::Connect;
+                    }
                     self.pair_dialog = true;
                 }
                 if self.current_git_cwd().is_some() {
@@ -4256,22 +4262,25 @@ impl Desktop {
         let modal = show_device_modal(
             ctx,
             &mut tab,
-            remote.connected,
-            &remote.detail,
             open_t,
             |ui, tab| match tab {
                 DeviceTab::Connect => self.connect_to_device(ui),
                 DeviceTab::PairThisComputer => self.pair_this_computer(ui, &remote, &pairing),
             },
             |ui| {
-                if ui.button(language.text("打开本机网页")).clicked() {
-                    ctx.open_url(egui::OpenUrl::new_tab(local_link));
-                }
-                if let Some(url) = &remote.url
-                    && ui.button(language.text("打开中继网页")).clicked()
-                {
-                    ctx.open_url(egui::OpenUrl::new_tab(url.clone()));
-                }
+                ui.horizontal_wrapped(|ui| {
+                    device_status(ui, remote.connected, "本机在线", "本机未上线")
+                        .on_hover_text(language.text(&remote.detail));
+                    ui.add_space(8.);
+                    if ui.link(language.text("打开本机网页")).clicked() {
+                        ctx.open_url(egui::OpenUrl::new_tab(local_link));
+                    }
+                    if let Some(url) = &remote.url
+                        && ui.link(language.text("打开中继网页")).clicked()
+                    {
+                        ctx.open_url(egui::OpenUrl::new_tab(url.clone()));
+                    }
+                });
             },
         );
         self.device_tab = tab;
@@ -4294,119 +4303,43 @@ impl Desktop {
         if let Some(notice) = &remote.migration_notice {
             surface(palette, palette.canvas, Margin::same(12)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.add(Label::new(RichText::new(language.text(notice)).color(palette.warn).size(12.5)).wrap());
+                ui.add(
+                    Label::new(
+                        RichText::new(language.text(notice))
+                            .color(palette.warn)
+                            .size(13.),
+                    )
+                    .wrap(),
+                );
             });
-            ui.add_space(6.);
-        }
-
-        let Some(acct) = self.gateway.remote_account() else {
-            self.render_login_gate(ui, "让其他设备连接这台电脑");
-            return;
-        };
-
-        // 1. Local confirmation card whenever a client is waiting for approval
-        if let Some(pending) = &pairing.pending {
-            surface(palette, palette.tint, Margin::same(14))
-                .stroke(Stroke::new(1.5, palette.accent))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(
-                        RichText::new(language.text("新设备请求连接这台电脑"))
-                            .size(16.)
-                            .strong(),
-                    );
-                    ui.label(
-                        RichText::new(format!(
-                            "{} ({})",
-                            pending.client_name, pending.client_type
-                        ))
-                        .size(14.)
-                        .strong(),
-                    );
-                    ui.add_space(4.);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(language.text("两端核对码")).color(palette.muted));
-                        ui.label(
-                            RichText::new(&pending.verification_code)
-                                .monospace()
-                                .size(22.)
-                                .strong()
-                                .color(palette.accent),
-                        );
-                    });
-                    ui.add_space(4.);
-                    ui.add(
-                        Label::new(
-                            RichText::new(language.text(
-                                "允许后，该设备可以远程查看会话并发起任务。请确认核对码与对方设备一致。",
-                            ))
-                            .size(12.5)
-                            .color(palette.warn),
-                        )
-                        .wrap(),
-                    );
-                    ui.add_space(8.);
-                    ui.horizontal(|ui| {
-                        if solid(ui, palette.accent, palette.accent_hover, |ui| {
-                            ui.add(
-                                Button::new(
-                                    RichText::new(language.text("允许")).color(palette.on_accent),
-                                )
-                                .min_size(vec2(84., 32.)),
-                            )
-                        })
-                        .clicked()
-                        {
-                            if let Err(err) = self.gateway.approve_pending_pairing(&pending.request_id) {
-                                self.relay_note = Some(err);
-                            } else {
-                                self.relay_note = None;
-                            }
-                        }
-                        if ui
-                            .add(Button::new(language.text("拒绝")).min_size(vec2(84., 32.)))
-                            .clicked()
-                        {
-                            let _ = self.gateway.deny_pending_pairing(&pending.request_id);
-                        }
-                    });
-                });
             ui.add_space(8.);
         }
 
-        // 2. Active pairing window (default closed; opened on demand via "添加设备")
-        surface(palette, palette.canvas, Margin::same(14)).show(ui, |ui| {
+        let Some(acct) = self.gateway.remote_account() else {
+            self.render_login_gate(ui, "连接前请登录 Naro");
+            return;
+        };
+
+        surface(palette, palette.canvas, Margin::same(16)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(language.text("添加设备")).size(15.5).strong());
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if pairing.active {
-                        if ui.button(language.text("取消")).clicked() {
-                            self.gateway.cancel_pairing_window();
-                        }
-                    } else if solid(ui, palette.accent, palette.accent_hover, |ui| {
-                        ui.add(
-                            Button::new(
-                                RichText::new(language.text("添加设备")).color(palette.on_accent),
-                            )
-                            .min_size(vec2(0., 30.)),
-                        )
-                    })
-                    .clicked()
-                    {
-                        self.relay_note = self.gateway.open_pairing_window().err();
+            ui.label(
+                RichText::new(language.text("邀请设备连接"))
+                    .size(17.)
+                    .strong(),
+            );
+            ui.add_space(5.);
+            if pairing.active {
+                ui.horizontal_wrapped(|ui| {
+                    let seconds = pairing.remaining_secs.to_string();
+                    ui.label(
+                        RichText::new(language.format("邀请剩余 {secs} 秒", &[("secs", &seconds)]))
+                            .size(13.)
+                            .color(palette.muted),
+                    );
+                    if ui.button(language.text("取消邀请")).clicked() {
+                        self.gateway.cancel_pairing_window();
                     }
                 });
-            });
-            if pairing.active {
-                ui.label(
-                    RichText::new(language.format(
-                        "一次性邀请有效中，剩余 {secs} 秒。关闭窗口或重启后立即失效。",
-                        &[("secs", &pairing.remaining_secs.to_string())],
-                    ))
-                    .size(12.5)
-                    .color(palette.muted),
-                );
                 ui.add_space(6.);
                 if let Some(link) = &pairing.invite_link {
                     invite_card(
@@ -4415,26 +4348,59 @@ impl Desktop {
                         link,
                     );
                 } else {
-                    ui.label(
-                        RichText::new(language.text("正在等待中继上线以生成完整邀请链接…"))
-                            .color(palette.warn)
-                            .size(12.5),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.add(
+                            Label::new(
+                                RichText::new(language.text("正在等待中继上线以生成完整邀请链接…"))
+                                    .size(13.)
+                                    .color(palette.muted),
+                            )
+                            .wrap(),
+                        );
+                    });
                 }
+                ui.add_space(6.);
+                ui.add(
+                    Label::new(
+                        RichText::new(language.text("请保持此窗口打开，直到允许连接。"))
+                            .size(13.)
+                            .color(palette.muted),
+                    )
+                    .wrap(),
+                );
             } else {
-                ui.label(
-                    RichText::new(language.text(
-                        "平时关闭配对。点击「添加设备」生成 2 分钟有效的一次性邀请，新客户端请求连接时需在本机点击确认。",
-                    ))
-                    .size(12.5)
-                    .color(palette.muted),
+                ui.add(
+                    Label::new(
+                        RichText::new(
+                            language
+                                .text("生成一次性邀请。对方发出连接请求后，在这台电脑核对并允许。"),
+                        )
+                        .size(13.)
+                        .color(palette.muted),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(7.);
+                if action_dialog_primary(ui, language.text("添加设备"), true) {
+                    self.relay_note = self.gateway.open_pairing_window().err();
+                }
+            }
+            if let Some(note) = &self.relay_note {
+                ui.add_space(4.);
+                ui.add(
+                    Label::new(
+                        RichText::new(language.text(note))
+                            .size(13.)
+                            .color(palette.muted),
+                    )
+                    .wrap(),
                 );
             }
         });
 
-        ui.add_space(8.);
+        ui.add_space(10.);
 
-        // 3. Authorized devices list & revocation (only show active devices; revoked records remain in SQLite for enforcement)
         let clients: Vec<_> = self
             .gateway
             .authorized_clients()
@@ -4442,7 +4408,7 @@ impl Desktop {
             .filter(|c| c.status == "active")
             .collect();
         let active_count = clients.len();
-        surface(palette, palette.canvas, Margin::same(14)).show(ui, |ui| {
+        surface(palette, palette.canvas, Margin::same(16)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(
@@ -4450,13 +4416,18 @@ impl Desktop {
                         "已授权设备（{count}）",
                         &[("count", &active_count.to_string())],
                     ))
-                    .size(15.5)
+                    .size(16.)
                     .strong(),
                 );
                 if active_count > 0 {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
-                            .button(RichText::new(language.text("全部撤销")).color(palette.warn))
+                            .add(
+                                Button::new(
+                                    RichText::new(language.text("全部撤销")).color(palette.warn),
+                                )
+                                .frame_when_inactive(false),
+                            )
                             .clicked()
                         {
                             match self.gateway.revoke_all_clients() {
@@ -4471,43 +4442,28 @@ impl Desktop {
                 }
             });
             if clients.is_empty() {
-                ui.label(
-                    RichText::new(language.text("暂无已授权的远程客户端。"))
-                        .size(12.5)
-                        .color(palette.muted),
+                ui.add(
+                    Label::new(
+                        RichText::new(language.text("暂无已授权的远程客户端。"))
+                            .size(13.)
+                            .color(palette.muted),
+                    )
+                    .wrap(),
                 );
             } else {
                 for client in &clients {
                     ui.add_space(6.);
                     ui.separator();
-                    ui.add_space(4.);
+                    ui.add_space(6.);
                     ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} · {} · {}",
-                                    client.name,
-                                    client.client_type,
-                                    language.text("已授权"),
-                                ))
-                                .strong()
-                                .size(13.),
-                            );
-                            ui.label(
-                                RichText::new(format!(
-                                    "{}: {}  |  {}: {}",
-                                    language.text("授权时间"),
-                                    format_unix_time(client.authorized_at),
-                                    language.text("最近使用"),
-                                    format_unix_time(client.last_used_at),
-                                ))
-                                .size(11.5)
-                                .color(palette.muted),
-                            );
-                        });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui
-                                .button(RichText::new(language.text("撤销")).color(palette.warn))
+                                .add(
+                                    Button::new(
+                                        RichText::new(language.text("撤销")).color(palette.warn),
+                                    )
+                                    .frame_when_inactive(false),
+                                )
                                 .clicked()
                             {
                                 match self.gateway.revoke_client(&client.client_id) {
@@ -4518,8 +4474,27 @@ impl Desktop {
                                     Err(err) => self.revocation_error = Some(err),
                                 }
                             }
+                            let name = format!("{} · {}", client.name, client.client_type);
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.add(Label::new(RichText::new(&name).strong().size(14.)).truncate())
+                                    .on_hover_text(name);
+                            });
                         });
                     });
+                    ui.add(
+                        Label::new(
+                            RichText::new(format!(
+                                "{} {}  ·  {} {}",
+                                language.text("授权时间"),
+                                format_unix_time(client.authorized_at),
+                                language.text("最近使用"),
+                                format_unix_time(client.last_used_at),
+                            ))
+                            .size(12.)
+                            .color(palette.muted),
+                        )
+                        .wrap(),
+                    );
                 }
             }
             if let Some(report) = &self.revocation_report {
@@ -4546,13 +4521,12 @@ impl Desktop {
                 ui.add(Label::new(RichText::new(summary).size(12.).color(palette.muted)).wrap());
             }
             if let Some(err) = &self.revocation_error {
-                ui.label(RichText::new(language.text(err)).color(palette.warn));
+                ui.add(Label::new(RichText::new(language.text(err)).color(palette.warn)).wrap());
             }
         });
 
         ui.add_space(8.);
 
-        // 4. Relay & account details
         egui::CollapsingHeader::new(language.text("中继与账号"))
             .id_salt("relay server")
             .show(ui, |ui| {
@@ -4591,281 +4565,309 @@ impl Desktop {
     fn render_login_gate(&mut self, ui: &mut Ui, heading: &str) {
         let palette = Palette::of(ui);
         let language = Language::in_ui(ui);
-        surface(palette, palette.canvas, Margin::same(14)).show(ui, |ui| {
+        surface(palette, palette.canvas, Margin::same(16)).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(language.text(heading)).size(16.).strong());
+            ui.label(RichText::new(language.text(heading)).size(18.).strong());
             ui.add_space(4.);
-            ui.label(
-                RichText::new(language.text("中继服务器地址"))
-                    .color(palette.muted)
-                    .size(12.5),
-            );
-            input::text_edit(
-                ui,
-                TextEdit::singleline(&mut self.relay_url)
-                    .desired_width(f32::INFINITY)
-                    .margin(Margin::symmetric(9, 7))
-                    .hint_text("https://relay.naro.chat"),
-                false,
-            );
-            let normalized = crate::web::normalize_relay_url(&self.relay_url).ok();
-            let needs_ack = normalized.as_deref().is_some_and(|u| {
-                self.relay_acknowledged_url.as_deref() != Some(u)
-            });
-            if let Some(target_url) = &normalized {
-                ui.add_space(6.);
-                surface(palette, palette.tint, Margin::same(10)).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.add(
-                        Label::new(
-                            RichText::new(language.format(
-                                "将连接中继：{url}。任务内容、附件和文件预览会经过这台服务器转发，当前中继可以读取转发内容。官方服务和自托管实例分别遵循各自的日志与保留规则。",
-                                &[("url", target_url)],
-                            ))
-                            .size(12.)
-                            .color(palette.muted),
-                        )
-                        .wrap(),
-                    );
-                    if needs_ack {
-                        ui.add_space(4.);
-                        if ui.button(language.text("我已知晓并继续使用此中继")).clicked() {
+
+            let normalized = crate::web::normalize_relay_url(&self.relay_url);
+            if let Ok(target_url) = &normalized {
+                let needs_ack = self.relay_acknowledged_url.as_ref() != Some(target_url);
+                self.ensure_providers_loaded(ui.ctx(), target_url);
+                if needs_ack {
+                    surface(palette, palette.paper, Margin::same(12)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(
+                            Label::new(
+                                RichText::new(language.format(
+                                    "将连接中继：{url}。任务内容、附件和文件预览会经过这台服务器转发，当前中继可以读取转发内容。官方服务和自托管实例分别遵循各自的日志与保留规则。",
+                                    &[("url", target_url)],
+                                ))
+                                .size(12.5)
+                                .color(palette.muted),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(7.);
+                        if action_dialog_primary(ui, language.text("我已知晓并继续使用此中继"), true) {
                             self.relay_acknowledged_url = Some(target_url.clone());
                         }
+                    });
+                } else if self.login_pending.is_some() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spinner();
+                        ui.label(language.text("正在等待浏览器完成登录…"));
+                        if ui.button(language.text("取消")).clicked() {
+                            self.login_pending = None;
+                            self.relay_note = None;
+                        }
+                    });
+                } else if self.providers_loading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(language.text("正在加载支持的登录方式…"));
+                    });
+                } else if let Some(err) = &self.providers_error {
+                    ui.add(Label::new(RichText::new(language.text(err)).color(palette.danger)).wrap());
+                    if ui.button(language.text("重试")).clicked() {
+                        self.providers_relay_url = None;
+                        self.providers_error = None;
                     }
-                });
-            }
-            ui.add_space(8.);
-            let can_login = normalized.is_some() && !needs_ack && self.login_pending.is_none();
-            for (provider_id, label) in [
-                ("google", "使用 Google 继续"),
-                ("github", "使用 GitHub 继续"),
-                ("apple", "使用 Apple 继续"),
-                ("x", "使用 X 继续"),
-            ] {
-                if ui
-                    .add_enabled(
-                        can_login,
-                        Button::new(RichText::new(language.text(label)).strong())
-                            .min_size(vec2(ui.available_width(), 34.)),
-                    )
-                    .clicked()
-                {
-                    self.start_relay_login(ui.ctx(), provider_id);
+                } else if let Some(configured) = &self.configured_providers {
+                    let mut supported = [
+                        ("google", "使用 Google 继续"),
+                        ("github", "使用 GitHub 继续"),
+                        ("apple", "使用 Apple 继续"),
+                        ("x", "使用 X 继续"),
+                    ]
+                    .into_iter()
+                    .filter(|(id, _)| configured.iter().any(|value| value == id))
+                    .peekable();
+                    if supported.peek().is_none() {
+                        ui.label(language.text("当前中继服务器未配置任何登录方式。"));
+                    } else {
+                        ui.label(RichText::new(language.text("选择登录方式，在浏览器完成授权。"))
+                            .size(13.).color(palette.muted));
+                        ui.add_space(3.);
+                        let mut selected = None;
+                        for (provider, label) in supported {
+                            if ui
+                                .add(Button::new(RichText::new(language.text(label)).strong())
+                                    .min_size(vec2(ui.available_width(), 38.))
+                                    .corner_radius(9))
+                                .clicked()
+                            {
+                                selected = Some(provider);
+                            }
+                        }
+                        if let Some(provider) = selected {
+                            self.start_relay_login(ui.ctx(), provider);
+                        }
+                    }
                 }
-                ui.add_space(4.);
-            }
-            ui.add_space(4.);
-            if ui.link(language.text("数据与隐私")).clicked() {
-                self.open_privacy_dialog(ui.ctx());
-            }
-            if self.login_pending.is_some() {
-                ui.add_space(6.);
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(language.text("正在等待浏览器完成登录…"));
-                    if ui.button(language.text("取消")).clicked() {
-                        self.login_pending = None;
-                        self.relay_note = None;
-                    }
-                });
             }
             if let Some(note) = &self.relay_note {
                 ui.add_space(4.);
                 ui.add(Label::new(RichText::new(language.text(note)).color(palette.warn)).wrap());
+            }
+
+            ui.add_space(8.);
+            ui.separator();
+            ui.add_space(4.);
+            egui::CollapsingHeader::new(language.text("中继服务器"))
+                .id_salt("device login relay server")
+                .default_open(normalized.is_err())
+                .show(ui, |ui| {
+                    ui.add_enabled_ui(self.login_pending.is_none(), |ui| {
+                        action_dialog_field(
+                            ui,
+                            language.text("中继服务器地址"),
+                            TextEdit::singleline(&mut self.relay_url)
+                                .hint_text(account::DEFAULT_RELAY_URL),
+                        );
+                        if let Err(error) = normalized {
+                            ui.label(RichText::new(language.text(&error)).color(palette.danger));
+                        }
+                        if ui.button(language.text("使用默认中继")).clicked() {
+                            self.relay_url = account::DEFAULT_RELAY_URL.to_owned();
+                        }
+                    });
+                });
+            if ui.link(language.text("数据与隐私")).clicked() {
+                self.open_privacy_dialog(ui.ctx());
             }
         });
     }
 
     fn connect_to_device(&mut self, ui: &mut Ui) {
         let palette = Palette::of(ui);
-        let language = Language::in_ui(ui);
-        let pending = self.target_device_pending;
+        let language = self.language;
         let can_switch = self.can_switch_workspace();
-        if self.gateway.remote_account().is_none() {
-            self.render_login_gate(ui, "登录后访问你的远程电脑");
-            return;
-        }
-        surface(palette, palette.canvas, Margin::same(14)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            if let Some(device) = &self.remote {
-                let return_to_local = ui
-                    .horizontal(|ui| {
-                        ui.label(RichText::new(language.text("当前设备")).color(palette.muted));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let clicked = ui
-                                .add_enabled(can_switch, Button::new(language.text("返回本机")))
-                                .clicked();
-                            ui.add(Label::new(RichText::new(device.name()).strong()).truncate())
-                                .on_hover_text(device.name());
-                            clicked
-                        })
-                        .inner
-                    })
-                    .inner;
+
+        if let Some(device) = &self.remote {
+            let mut return_to_local = false;
+            surface(palette, palette.canvas, Margin::same(16)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                device_status(ui, true, "已连接", "离线");
+                ui.add_space(4.);
+                ui.add(Label::new(RichText::new(device.name()).size(20.).strong()).wrap());
                 ui.add(
                     Label::new(
                         RichText::new(device.address())
-                            .monospace()
                             .size(12.)
                             .color(palette.muted),
                     )
                     .wrap(),
                 );
-                if return_to_local {
-                    self.return_to_local(ui.ctx());
-                }
-                return;
-            }
-            if let Some((device, _)) = &self.recent_device {
-                let label = language.format("重新连接 {name}", &[("name", device.name())]);
-                if ui.add_enabled(can_switch, Button::new(label)).clicked() {
-                    self.reopen_device(ui.ctx());
-                    return;
-                }
-                ui.add_space(5.);
-                ui.separator();
-            }
-
-            // My computers from relay
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(language.text("我的电脑")).strong());
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .add_enabled(!self.account_loading, Button::new(language.text("刷新")))
-                        .clicked()
-                    {
-                        self.refresh_account_info(ui.ctx());
-                    }
-                });
-            });
-            let my_device_id = self.gateway.device_id();
-            let mut clicked_device_url = None;
-            if let Some(info) = &self.account_info {
-                let others: Vec<_> = info
-                    .devices
-                    .iter()
-                    .filter(|d| d.id != my_device_id)
-                    .collect();
-                if others.is_empty() {
+                ui.add_space(8.);
+                return_to_local = action_dialog_primary(ui, language.text("返回本机"), can_switch);
+                if !can_switch {
                     ui.label(
-                        RichText::new(language.text("账号下还没有其他已绑定电脑。"))
+                        RichText::new(language.text("有操作正在进行，请等待完成后切换设备。"))
                             .size(12.5)
                             .color(palette.muted),
                     );
+                }
+            });
+            if return_to_local {
+                self.return_to_local(ui.ctx());
+            }
+            return;
+        }
+
+        if self.gateway.remote_account().is_none() {
+            self.render_login_gate(ui, "连接前请登录 Naro");
+            return;
+        }
+
+        if let Some(pairing) = &self.pending_remote_pairing {
+            if pairing_wait_card(ui, &pairing.verification_code) {
+                self.pending_remote_pairing = None;
+            }
+            return;
+        }
+
+        if self.target_device_pending {
+            surface(palette, palette.canvas, Margin::same(16)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new(language.text("正在连接…")).size(15.).strong());
+                });
+            });
+            return;
+        }
+
+        if let Some(error) = &self.target_device_error {
+            surface(palette, palette.danger_surface, Margin::symmetric(14, 10))
+                .stroke(Stroke::NONE)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(
+                        Label::new(RichText::new(language.text(error)).color(palette.danger))
+                            .wrap(),
+                    );
+                });
+            ui.add_space(8.);
+        }
+        if !can_switch {
+            ui.label(
+                RichText::new(language.text("有操作正在进行，请等待完成后切换设备。"))
+                    .size(12.5)
+                    .color(palette.muted),
+            );
+            ui.add_space(4.);
+        }
+
+        if self.account_info.is_none() && self.account_error.is_none() {
+            self.refresh_account_info(ui.ctx());
+        }
+        let mut refresh = false;
+        let mut clicked_device_url = None;
+        let mut reopen = false;
+        surface(palette, palette.canvas, Margin::same(16)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(language.text("我的电脑")).size(16.).strong());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    refresh = ui
+                        .add_enabled(!self.account_loading, Button::new(language.text("刷新")))
+                        .clicked();
+                });
+            });
+
+            if let Some(error) = &self.account_error {
+                ui.add(
+                    Label::new(RichText::new(language.text(error)).color(palette.danger)).wrap(),
+                );
+            }
+            let my_device_id = self.gateway.device_id();
+            let recent = self.recent_device.as_ref().map(|(device, _)| device);
+            if let Some(info) = &self.account_info {
+                let mut others = info
+                    .devices
+                    .iter()
+                    .filter(|d| d.id != my_device_id)
+                    .peekable();
+                if others.peek().is_none() {
+                    if self.account_error.is_none() {
+                        ui.label(
+                            RichText::new(
+                                language.text(
+                                    "在另一台电脑打开 Naro，登录同一账号后，它就会出现在这里。",
+                                ),
+                            )
+                            .size(13.)
+                            .color(palette.muted),
+                        );
+                    }
                 } else {
-                    for dev in others {
+                    for device in others {
+                        ui.add_space(3.);
+                        ui.separator();
                         ui.horizontal(|ui| {
-                            let status = if dev.online {
-                                language.text("在线")
-                            } else {
-                                language.text("离线")
-                            };
-                            ui.label(format!("{} ({})", dev.name, status));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui
                                     .add_enabled(
-                                        dev.online && can_switch && !pending,
-                                        Button::new(language.text("连接")),
+                                        can_switch && device.online,
+                                        Button::new(language.text("连接")).min_size(vec2(64., 32.)),
                                     )
                                     .clicked()
                                 {
-                                    clicked_device_url = Some(dev.device_url.clone());
+                                    clicked_device_url = Some(device.device_url.clone());
                                 }
+                                device_status(ui, device.online, "在线", "离线");
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    let (icon, _) = ui
+                                        .allocate_exact_size(vec2(18., 22.), egui::Sense::hover());
+                                    Icon::Devices.paint(ui.painter(), icon.center(), palette.muted);
+                                    ui.add(
+                                        Label::new(RichText::new(&device.name).strong()).truncate(),
+                                    )
+                                    .on_hover_text(&device.name);
+                                });
                             });
                         });
                     }
                 }
-            } else if !self.account_loading {
-                self.refresh_account_info(ui.ctx());
-            }
-            if let Some(url) = clicked_device_url {
-                self.connect_known_device(ui.ctx(), url);
-            }
-
-            ui.add_space(8.);
-            ui.separator();
-            ui.add_space(8.);
-
-            // Pending local confirmation status
-            if let Some(code) = self
-                .pending_remote_pairing
-                .as_ref()
-                .map(|w| w.verification_code.clone())
-            {
-                let mut cancel_wait = false;
-                surface(palette, palette.tint, Margin::same(12)).show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(RichText::new(language.text("等待目标电脑确认…")).strong());
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(language.text("核对码")).color(palette.muted));
-                        ui.label(
-                            RichText::new(&code)
-                                .monospace()
-                                .size(22.)
-                                .strong()
-                                .color(palette.accent),
-                        );
-                    });
-                    ui.label(
-                        RichText::new(language.text("请在目标电脑核对上方验证码并点击「允许」。"))
-                            .size(12.5)
-                            .color(palette.muted),
-                    );
-                    if ui.button(language.text("取消")).clicked() {
-                        cancel_wait = true;
-                    }
+            } else if self.account_loading {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new(language.text("正在加载电脑…")).color(palette.muted));
                 });
-                if cancel_wait {
-                    self.pending_remote_pairing = None;
-                }
-                return;
             }
-
-            // Invite link form for first-time authorization
-            ui.add(
-                Label::new(
-                    RichText::new(language.text(
-                        "首次连接新电脑：请在目标电脑打开「设备连接 → 本机配对」，点击「添加设备」并粘贴完整邀请链接。",
-                    ))
-                    .size(12.5)
-                    .color(palette.muted),
-                )
-                .wrap(),
-            );
-            ui.add_space(4.);
-            let invite_input = ui
-                .add_enabled_ui(!pending, |ui| {
-                    input::text_edit(
-                        ui,
-                        TextEdit::singleline(&mut self.target_device_url)
-                            .desired_width(f32::INFINITY)
-                            .margin(Margin::symmetric(9, 7))
-                            .hint_text(
-                                RichText::new("https://…/devices/…/#invite=v2.…")
-                                    .color(palette.muted),
-                            ),
-                        false,
-                    )
-                })
-                .inner;
-            if invite_input.changed() {
-                self.target_device_error = None;
-            }
-            let can_pair = can_switch && !self.target_device_url.trim().is_empty() && !pending;
-            ui.add_space(6.);
-            if action_dialog_primary(
-                ui,
-                language.text(if pending { "正在申请配对…" } else { "申请配对连接" }),
-                can_pair,
-            ) {
-                self.connect_device_by_invite(ui.ctx());
-            }
-            if let Some(error) = &self.target_device_error {
+            if let Some(device) = recent {
                 ui.add_space(4.);
-                ui.add(Label::new(RichText::new(language.text(error)).color(palette.warn)).wrap());
+                reopen = ui
+                    .add_enabled(
+                        can_switch,
+                        Button::new(language.format("重新连接 {name}", &[("name", device.name())]))
+                            .truncate()
+                            .min_size(vec2(0., 30.)),
+                    )
+                    .clicked();
             }
         });
+        if refresh {
+            self.refresh_account_info(ui.ctx());
+        }
+        if let Some(url) = clicked_device_url {
+            self.connect_known_device(ui.ctx(), url);
+            return;
+        }
+        if reopen {
+            self.reopen_device(ui.ctx());
+            return;
+        }
+
+        ui.add_space(8.);
+        let (submit, changed) = invite_connection_form(ui, &mut self.target_device_url, can_switch);
+        if changed {
+            self.target_device_error = None;
+        }
+        if submit {
+            self.connect_device_by_invite(ui.ctx());
+        }
     }
 
     fn pending_pairing_modal(&mut self, ctx: &egui::Context) {
@@ -4880,66 +4882,73 @@ impl Desktop {
         egui::Modal::new(egui::Id::new("naro pending pairing modal"))
             .frame(popup(palette, Margin::same(22)).corner_radius(18))
             .show(ctx, |ui| {
-                ui.set_width((ctx.content_rect().width() - 64.).clamp(300., 420.));
-                ui.label(
-                    RichText::new(language.text("新设备请求连接这台电脑"))
-                        .size(18.)
-                        .strong(),
+                ui.set_width((ctx.content_rect().width() - 64.).clamp(1., 420.));
+                ui.add(
+                    Label::new(
+                        RichText::new(language.text("新设备请求连接这台电脑"))
+                            .size(18.)
+                            .strong(),
+                    )
+                    .wrap(),
                 );
-                ui.add_space(6.);
-                ui.label(
-                    RichText::new(format!("{} ({})", pending.client_name, pending.client_type))
-                        .size(14.)
-                        .color(palette.ink),
-                );
+                let client = format!("{} · {}", pending.client_name, pending.client_type);
+                ui.add(Label::new(RichText::new(&client).size(14.)).truncate())
+                    .on_hover_text(client);
                 ui.add_space(10.);
-                ui.label(RichText::new(language.text("两端核对码")).size(12.).color(palette.muted));
-                ui.label(
-                    RichText::new(&pending.verification_code)
-                        .monospace()
-                        .size(28.)
-                        .strong()
-                        .color(palette.accent),
-                );
-                ui.add_space(8.);
+                surface(palette, palette.tint, Margin::same(12)).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(language.text("两端核对码"))
+                            .size(13.)
+                            .color(palette.muted),
+                    );
+                    ui.label(
+                        RichText::new(&pending.verification_code)
+                            .monospace()
+                            .size(26.)
+                            .strong()
+                            .color(palette.accent),
+                    );
+                });
+                ui.add_space(7.);
                 ui.add(
                     Label::new(
                         RichText::new(language.text(
                             "允许后，该设备可以远程查看会话并发起任务。请确认核对码与对方设备一致。",
                         ))
-                        .size(12.5)
+                        .size(13.)
                         .color(palette.muted),
                     )
                     .wrap(),
                 );
-                ui.add_space(14.);
-                ui.horizontal(|ui| {
-                    if ui
-                        .add(
-                            Button::new(
-                                RichText::new(language.text("允许"))
-                                    .strong()
-                                    .color(palette.on_accent),
-                            )
-                            .fill(palette.accent)
-                            .min_size(vec2(104., 36.)),
-                        )
-                        .clicked()
-                    {
-                        match self.gateway.approve_pending_pairing(&pending.request_id) {
-                            Ok(client) => {
-                                self.relay_note = Some(format!("已授权设备：{}", client.name));
-                            }
-                            Err(err) => self.relay_note = Some(err),
-                        }
+                if let Some(note) = &self.relay_note {
+                    ui.add(
+                        Label::new(RichText::new(language.text(note)).size(13.).color(palette.warn))
+                            .wrap(),
+                    );
+                }
+                ui.add_space(12.);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if action_dialog_primary(ui, language.text("允许"), true) {
+                        let notice =
+                            match self.gateway.approve_pending_pairing(&pending.request_id) {
+                                Ok(client) => {
+                                    language.format("已授权 {name}", &[("name", &client.name)])
+                                }
+                                Err(err) => err,
+                            };
+                        self.relay_note = Some(notice);
                     }
-                    ui.add_space(8.);
                     if ui
-                        .add(Button::new(language.text("拒绝")).min_size(vec2(96., 36.)))
+                        .add(Button::new(language.text("拒绝")).min_size(vec2(80., 36.)))
                         .clicked()
                     {
-                        let _ = self.gateway.deny_pending_pairing(&pending.request_id);
-                        self.relay_note = Some("已拒绝该设备的配对请求。".into());
+                        let notice =
+                            match self.gateway.deny_pending_pairing(&pending.request_id) {
+                                Ok(()) => language.text("已拒绝该设备的配对请求。").to_owned(),
+                                Err(err) => err,
+                            };
+                        self.relay_note = Some(notice);
                     }
                 });
             });
@@ -5041,49 +5050,61 @@ fn invite_card(ui: &mut Ui, qr: Option<&egui::TextureHandle>, link: &str) {
         .stroke(Stroke::new(1., palette.tint_line))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let min_height = if qr.is_some() { 0. } else { 52. };
-            ui.allocate_ui_with_layout(
-                vec2(ui.available_width(), min_height),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    if let Some(texture) = qr {
-                        PairingQr::paint(texture, ui);
-                        ui.add_space(12.);
-                    }
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(language.text("扫码或复制完整邀请"))
-                                .size(15.5)
-                                .strong(),
-                        );
-                        ui.add(
-                            Label::new(
-                                RichText::new(language.text(
-                                    "新设备登录同一账号后扫码或粘贴下方完整邀请，然后在本机点击「允许」。",
-                                ))
-                                .size(12.5)
-                                .color(palette.muted),
-                            )
-                            .wrap(),
-                        );
-                    });
-                },
-            );
-            ui.add_space(6.);
-            ui.horizontal(|ui| {
-                if ui.button(language.text("复制完整邀请")).clicked() {
-                    ui.ctx().copy_text(link.to_owned());
-                }
-            });
-            ui.add(
-                Label::new(
-                    RichText::new(link)
-                        .monospace()
-                        .size(11.)
+            let show_copy = |ui: &mut Ui| {
+                let heading = if qr.is_some() {
+                    "扫码或复制完整邀请"
+                } else {
+                    "邀请链接"
+                };
+                ui.add(
+                    Label::new(RichText::new(language.text(heading)).size(15.).strong()).wrap(),
+                );
+                ui.add(
+                    Label::new(
+                        RichText::new(language.text(
+                            "在另一台设备登录同一账号，扫码或粘贴邀请链接，然后回到本机点击「允许」。",
+                        ))
+                        .size(13.)
                         .color(palette.muted),
-                )
-                .wrap(),
-            );
+                    )
+                    .wrap(),
+                );
+                ui.add_space(6.);
+                let copy_id = ui.make_persistent_id(("device invite copied", link));
+                let now = ui.input(|input| input.time);
+                let show_copied = ui
+                    .data(|data| data.get_temp::<f64>(copy_id))
+                    .is_some_and(|until| now < until);
+                let label = if show_copied { "已复制" } else { "复制完整邀请" };
+                if action_dialog_primary(ui, language.text(label), true) {
+                    ui.ctx().copy_text(link.to_owned());
+                    ui.data_mut(|data| data.insert_temp(copy_id, now + 1.5));
+                    ui.ctx().request_repaint();
+                }
+                if show_copied {
+                    ui.ctx()
+                        .request_repaint_after(Duration::from_millis(1500));
+                }
+            };
+            match qr {
+                Some(texture) if ui.available_width() >= 442. => {
+                    ui.allocate_ui_with_layout(
+                        vec2(ui.available_width(), QR_TARGET_SIZE + 8.),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            PairingQr::paint(texture, ui);
+                            ui.add_space(8.);
+                            ui.vertical(show_copy);
+                        },
+                    );
+                }
+                Some(texture) => {
+                    PairingQr::paint(texture, ui);
+                    ui.add_space(6.);
+                    show_copy(ui);
+                }
+                None => show_copy(ui),
+            }
         });
 }
 
@@ -5096,8 +5117,6 @@ fn format_unix_time(ts: u64) -> String {
 fn show_device_modal(
     ctx: &egui::Context,
     tab: &mut DeviceTab,
-    online: bool,
-    detail: &str,
     opacity: f32,
     body: impl FnOnce(&mut Ui, DeviceTab),
     footer: impl FnOnce(&mut Ui),
@@ -5105,265 +5124,156 @@ fn show_device_modal(
     let palette = Palette::from_context(ctx);
     let screen = ctx.content_rect();
     egui::Modal::new(egui::Id::new("device connection"))
-        .frame(popup(palette, Margin::same(20)).corner_radius(18))
+        .frame(popup(palette, Margin::same(22)).corner_radius(18))
         .backdrop_color(palette.backdrop.gamma_multiply(opacity))
         .show(ctx, |ui| {
             let language = Language::in_ui(ui);
-            ui.set_width((screen.width() - 64.).clamp(1., 520.));
-            ui.spacing_mut().item_spacing.y = 5.;
+            ui.set_width((screen.width() - 76.).clamp(1., 544.));
+            // Give the scroll area room to grow as the device list or invite loads.
+            ui.set_max_height((screen.height() - 76.).max(1.));
             let close = ui
-                .allocate_ui_with_layout(
-                    vec2(ui.available_width(), 36.),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        let (icon, _) =
-                            ui.allocate_exact_size(vec2(34., 34.), egui::Sense::hover());
-                        ui.painter().rect_filled(icon, 9., palette.tint);
-                        Icon::Devices.paint(ui.painter(), icon.center(), palette.accent);
-                        ui.add_space(3.);
-                        ui.label(RichText::new(language.text("设备连接")).size(22.).strong());
-                        ui.allocate_ui_with_layout(
-                            vec2(ui.available_width(), 36.),
-                            Layout::right_to_left(Align::Center),
-                            |ui| {
-                                let close = Icon::Close
-                                    .button(ui, language.text("关闭"), palette.muted)
-                                    .clicked();
-                                if *tab != DeviceTab::PairThisComputer {
-                                    return close;
-                                }
-                                ui.add_space(4.);
-                                let (label, fill, ink) = if online {
-                                    ("本机在线", palette.online_bg, palette.online)
-                                } else {
-                                    ("本机未上线", palette.soft, palette.muted)
-                                };
-                                let label = language.text(label);
-                                let galley = ui.fonts_mut(|fonts| {
-                                    fonts.layout_no_wrap(
-                                        label.to_owned(),
-                                        FontId::proportional(12.),
-                                        ink,
-                                    )
-                                });
-                                let (chip, response) = ui.allocate_exact_size(
-                                    galley.size() + vec2(32., 8.),
-                                    egui::Sense::hover(),
-                                );
-                                let painter = ui.painter();
-                                painter.rect_filled(chip, chip.height() / 2., fill);
-                                painter.circle_filled(
-                                    egui::pos2(chip.left() + 13., chip.center().y),
-                                    3.,
-                                    ink,
-                                );
-                                painter.galley(chip.min + vec2(22., 4.), galley, ink);
-                                response.widget_info(|| {
-                                    WidgetInfo::labeled(WidgetType::Label, true, label)
-                                });
-                                response.on_hover_text(language.text(detail));
-                                close
-                            },
-                        )
-                        .inner
-                    },
-                )
+                .horizontal(|ui| {
+                    let (icon, _) = ui.allocate_exact_size(vec2(34., 34.), egui::Sense::hover());
+                    ui.painter().rect_filled(icon, 9., palette.tint);
+                    Icon::Devices.paint(ui.painter(), icon.center(), palette.accent);
+                    ui.add_space(4.);
+                    ui.label(RichText::new(language.text("设备连接")).size(21.).strong());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        Icon::Close
+                            .button(ui, language.text("关闭"), palette.muted)
+                            .clicked()
+                    })
+                    .inner
+                })
                 .inner;
-            ui.add_space(6.);
-            ui.horizontal(|ui| {
-                let width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.;
-                for choice in [DeviceTab::Connect, DeviceTab::PairThisComputer] {
-                    let selected = *tab == choice;
-                    if ui
-                        .add_sized(
-                            vec2(width, 32.),
-                            Button::new(RichText::new(language.text(choice.label())).strong())
-                                .selected(selected)
-                                .frame_when_inactive(selected),
-                        )
-                        .clicked()
-                    {
-                        *tab = choice;
-                    }
-                }
-            });
-            ui.add_space(8.);
+            ui.add_space(12.);
+            let tabs = [DeviceTab::Connect, DeviceTab::PairThisComputer]
+                .map(|choice| (choice, language.text(choice.label())));
+            if let Some(next) = segmented_bar(ui, *tab, &tabs) {
+                *tab = next;
+            }
+            ui.add_space(12.);
             egui::ScrollArea::vertical()
                 .id_salt(*tab)
                 .auto_shrink([false, true])
-                .max_height((screen.height() - 194.).max(1.))
+                .max_height((screen.height() - 226.).max(1.))
                 .show(ui, |ui| body(ui, *tab));
             if *tab == DeviceTab::PairThisComputer {
-                ui.add_space(4.);
+                ui.add_space(6.);
                 ui.separator();
-                ui.allocate_ui_with_layout(
-                    vec2(ui.available_width(), 28.),
-                    Layout::right_to_left(Align::Center),
-                    footer,
-                );
+                ui.add_space(4.);
+                footer(ui);
             }
             close
         })
 }
 
-fn remote_pairing_form(
+fn device_status(
     ui: &mut Ui,
-    address: &mut String,
-    code: &mut String,
-    error: &mut Option<String>,
-    pending: bool,
-    can_switch: bool,
-) -> bool {
+    online: bool,
+    online_label: &str,
+    offline_label: &str,
+) -> egui::Response {
     let palette = Palette::of(ui);
-    let language = Language::in_ui(ui);
-    ui.add(
-        Label::new(
-            RichText::new(language.text("在目标电脑打开「设备连接 → 本机配对 → 手动配对」。"))
-                .size(12.5)
-                .color(palette.muted),
-        )
-        .wrap(),
-    );
-    ui.add_space(4.);
-    let address_label = ui.label(RichText::new(language.text("设备地址")).color(palette.muted));
-    let address_input = ui
-        .add_enabled_ui(!pending, |ui| {
-            input::text_edit(
-                ui,
-                TextEdit::singleline(address)
-                    .desired_width(f32::INFINITY)
-                    .margin(Margin::symmetric(9, 7))
-                    .hint_text(RichText::new("https://…").color(palette.muted)),
-                false,
-            )
-            .labelled_by(address_label.id)
-        })
-        .inner;
-    let (code_input, clicked, can_pair) = ui
-        .allocate_ui_with_layout(
-            vec2(ui.available_width(), 36.),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                let code_label =
-                    ui.label(RichText::new(language.text("配对码")).color(palette.muted));
-                let code_input = ui
-                    .add_enabled_ui(!pending, |ui| {
-                        input::text_edit(
-                            ui,
-                            TextEdit::singleline(code)
-                                .desired_width(118.)
-                                .margin(Margin::symmetric(9, 7))
-                                .hint_text(
-                                    RichText::new(language.text("8 位数字")).color(palette.muted),
-                                ),
-                            false,
-                        )
-                        .labelled_by(code_label.id)
-                    })
-                    .inner;
-                let can_pair = can_switch
-                    && !address.trim().is_empty()
-                    && (!code.trim().is_empty() || address.contains("#pair="));
-                let label = if pending {
-                    "正在配对…"
-                } else {
-                    "配对并连接"
-                };
-                let clicked = ui
-                    .allocate_ui_with_layout(
-                        vec2(ui.available_width(), 36.),
-                        Layout::right_to_left(Align::Center),
-                        |ui| action_dialog_primary(ui, language.text(label), can_pair),
-                    )
-                    .inner;
-                (code_input, clicked, can_pair)
-            },
-        )
-        .inner;
-    if address_input.changed() || code_input.changed() {
-        *error = None;
-    }
-    if let Some(error) = error {
-        ui.add(Label::new(RichText::new(language.text(error)).color(palette.warn)).wrap());
-    }
-    let enter = (address_input.lost_focus() || code_input.lost_focus())
-        && ui.input(|input| input.key_pressed(egui::Key::Enter));
-    can_pair && (clicked || enter)
+    let (label, fill, dot) = if online {
+        (online_label, palette.online_bg, palette.online)
+    } else {
+        (offline_label, palette.soft, palette.muted)
+    };
+    let ink = if online { palette.ink } else { palette.muted };
+    let label = Language::in_ui(ui).text(label);
+    let galley = ui
+        .fonts_mut(|fonts| fonts.layout_no_wrap(label.to_owned(), FontId::proportional(12.), ink));
+    let (rect, response) =
+        ui.allocate_exact_size(galley.size() + vec2(29., 6.), egui::Sense::hover());
+    ui.painter().rect_filled(rect, rect.height() / 2., fill);
+    ui.painter()
+        .circle_filled(egui::pos2(rect.left() + 10., rect.center().y), 3., dot);
+    ui.painter().galley(rect.min + vec2(19., 3.), galley, ink);
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, label));
+    response
 }
 
-fn pairing_card(ui: &mut Ui, qr: Option<&egui::TextureHandle>, address: &str, code: &str) {
+fn invite_connection_form(ui: &mut Ui, invite: &mut String, enabled: bool) -> (bool, bool) {
     let palette = Palette::of(ui);
     let language = Language::in_ui(ui);
-    surface(palette, palette.tint, Margin::same(12))
+    surface(palette, palette.paper, Margin::same(16))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new(language.text("用邀请链接连接")).size(16.).strong());
+            ui.add(
+                Label::new(
+                    RichText::new(language.text(
+                        "在目标电脑打开「设备连接 → 让其他设备连本机」，点击「添加设备」并复制邀请链接。",
+                    ))
+                    .size(13.)
+                    .color(palette.muted),
+                )
+                .wrap(),
+            );
+            ui.add_space(8.);
+            let input = action_dialog_field(
+                ui,
+                language.text("邀请链接"),
+                TextEdit::singleline(invite)
+                    .hint_text(language.text("粘贴目标电脑的邀请链接")),
+            );
+            ui.add_space(6.);
+            let can_submit = enabled && !invite.trim().is_empty();
+            let clicked = ui
+                .horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        action_dialog_primary(ui, language.text("申请配对连接"), can_submit)
+                    })
+                    .inner
+                })
+                .inner;
+            let enter = input.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            (can_submit && (clicked || enter), input.changed())
+        })
+        .inner
+}
+
+fn pairing_wait_card(ui: &mut Ui, code: &str) -> bool {
+    let palette = Palette::of(ui);
+    let language = Language::in_ui(ui);
+    surface(palette, palette.tint, Margin::same(16))
         .stroke(Stroke::new(1., palette.tint_line))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            let min_height = if qr.is_some() { 0. } else { 52. };
-            ui.allocate_ui_with_layout(
-                vec2(ui.available_width(), min_height),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    if let Some(texture) = qr {
-                        PairingQr::paint(texture, ui);
-                        ui.add_space(12.);
-                    }
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(language.text("手机扫码连接"))
-                                .size(17.)
-                                .strong(),
-                        );
-                        let hint = if qr.is_some() {
-                            "用手机相机扫描二维码，打开链接即可连接本机。"
-                        } else {
-                            "无法生成二维码，请展开手动配对。"
-                        };
-                        ui.add(
-                            Label::new(
-                                RichText::new(language.text(hint))
-                                    .size(13.)
-                                    .color(palette.muted),
-                            )
-                            .wrap(),
-                        );
-                    });
-                },
-            );
-        });
-    egui::CollapsingHeader::new(language.text("手动配对"))
-        .id_salt("manual pairing")
-        .show(ui, |ui| {
-            surface(palette, palette.canvas, Margin::same(12)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(language.text("配对码"))
-                            .size(13.)
-                            .color(palette.muted),
-                    );
-                    ui.label(
-                        RichText::new(code)
-                            .monospace()
-                            .size(19.)
-                            .color(palette.accent),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button(language.text("复制设备地址")).clicked() {
-                            ui.ctx().copy_text(address.to_owned());
-                        }
-                    });
-                });
-                ui.add(
-                    Label::new(
-                        RichText::new(address)
-                            .monospace()
-                            .size(12.)
-                            .color(palette.muted),
-                    )
-                    .wrap(),
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(
+                    RichText::new(language.text("等待目标电脑确认…"))
+                        .size(16.)
+                        .strong(),
                 );
             });
-        });
+            ui.add_space(6.);
+            ui.label(
+                RichText::new(language.text("核对码"))
+                    .size(12.)
+                    .color(palette.muted),
+            );
+            ui.label(
+                RichText::new(code)
+                    .monospace()
+                    .size(27.)
+                    .strong()
+                    .color(palette.accent),
+            );
+            ui.add(
+                Label::new(
+                    RichText::new(language.text("请在目标电脑核对上方验证码并点击「允许」。"))
+                        .size(13.)
+                        .color(palette.muted),
+                )
+                .wrap(),
+            );
+            ui.add_space(6.);
+            ui.button(language.text("取消")).clicked()
+        })
+        .inner
 }
 
 fn show_quota_modal(
@@ -7015,18 +6925,19 @@ mod device_tests {
     use std::cell::{Cell, RefCell};
 
     #[test]
-    fn device_dialog_stays_compact_and_pairing_remains_reachable() {
+    fn device_dialog_keeps_invite_actions_visible_and_clickable() {
+        const INVITE: &str = "https://naro.example.com/devices/12345678/#invite=v2.example";
         for language in Language::ALL {
             for size in [vec2(760., 548.), vec2(1920., 997.)] {
                 let screen = Rect::from_min_size(egui::Pos2::ZERO, size);
                 let ctx = egui::Context::default();
                 setup(&ctx);
                 language.apply(&ctx);
-                let host = "https://naro.example.com/devices/00112233445566778899aabbccddeeff/";
-                let qr = PairingQr::new(&ctx, pairing_link(host, "12345678"));
-                let address = RefCell::new(String::new());
-                let code = RefCell::new(String::new());
-                let pair = Cell::new(false);
+                let qr = PairingQr::new(&ctx, INVITE.into());
+                let invite = RefCell::new(String::new());
+                let submitted = Cell::new(false);
+                let waiting = Cell::new(false);
+                let directory_loaded = Cell::new(false);
                 let tab = Cell::new(DeviceTab::default());
                 let bounds = Cell::new(Rect::NOTHING);
                 let render = |events| {
@@ -7038,60 +6949,54 @@ mod device_tests {
                         },
                         |ctx| {
                             let mut selected = tab.get();
-                            let modal =
-                                show_device_modal(
-                                    ctx,
-                                    &mut selected,
-                                    true,
-                                    "",
-                                    1.,
-                                    |ui, tab| match tab {
-                                        DeviceTab::Connect => {
-                                            let palette = Palette::of(ui);
-                                            surface(palette, palette.canvas, Margin::same(14))
-                                                .show(ui, |ui| {
-                                                    ui.set_width(ui.available_width());
-                                                    pair.set(remote_pairing_form(
-                                                        ui,
-                                                        &mut address.borrow_mut(),
-                                                        &mut code.borrow_mut(),
-                                                        &mut None,
-                                                        false,
-                                                        true,
-                                                    ));
-                                                });
+                            let modal = show_device_modal(
+                                ctx,
+                                &mut selected,
+                                1.,
+                                |ui, tab| match tab {
+                                    DeviceTab::Connect if waiting.get() => {
+                                        if pairing_wait_card(ui, "123456") {
+                                            waiting.set(false);
                                         }
-                                        DeviceTab::PairThisComputer => {
-                                            pairing_card(ui, qr.texture.as_ref(), host, "12345678");
-                                            ui.add_space(4.);
-                                            egui::CollapsingHeader::new(language.text("中继设置"))
-                                                .show(ui, |_| {});
+                                    }
+                                    DeviceTab::Connect => {
+                                        if directory_loaded.get() {
+                                            // Simulate the device directory growing above the form.
+                                            ui.add_space(100.);
                                         }
-                                    },
-                                    |ui| {
-                                        let _ = ui.button(language.text("打开本机网页"));
-                                        let _ = ui.button(language.text("打开中继网页"));
-                                    },
-                                );
+                                        submitted.set(
+                                            invite_connection_form(
+                                                ui,
+                                                &mut invite.borrow_mut(),
+                                                true,
+                                            )
+                                            .0,
+                                        );
+                                    }
+                                    DeviceTab::PairThisComputer => {
+                                        invite_card(ui, qr.texture.as_ref(), INVITE);
+                                    }
+                                },
+                                |ui| {
+                                    ui.horizontal(|ui| {
+                                        device_status(ui, true, "本机在线", "本机未上线");
+                                        let _ = ui.link(language.text("打开本机网页"));
+                                    });
+                                },
+                            );
                             tab.set(selected);
                             bounds.set(modal.response.rect);
                         },
                     )
                 };
-
                 let settled = || {
-                    // The oversized row grew as egui reused the prior frame's area.
                     for _ in 0..5 {
                         render(vec![]);
                     }
                     let output = render(vec![]);
-                    let max_height = match tab.get() {
-                        DeviceTab::Connect => 350.,
-                        DeviceTab::PairThisComputer => 440.,
-                    };
                     assert!(
                         screen.shrink(12.).contains_rect(bounds.get())
-                            && bounds.get().height() < max_height,
+                            && bounds.get().height() < 500.,
                         "{} {} modal {:?} in {screen:?}",
                         language.code(),
                         tab.get().label(),
@@ -7121,14 +7026,6 @@ mod device_tests {
                     text_rect(output, label)
                         .unwrap_or_else(|| panic!("Hidden device dialog label: {label}"))
                 };
-                let outgoing = settled();
-                let code_hint = visible_text(&outgoing, "8 位数字");
-                let button = visible_text(&outgoing, "配对并连接");
-                assert!((button.center().y - code_hint.center().y).abs() < 4.);
-                assert!(code_hint.right() < button.left());
-                assert!(text_rect(&outgoing, "手机扫码连接").is_none());
-                assert!(text_rect(&outgoing, "打开本机网页").is_none());
-
                 let click = |target: Rect| {
                     let event = |pressed| egui::Event::PointerButton {
                         pos: target.center(),
@@ -7142,33 +7039,58 @@ mod device_tests {
                         event(false),
                     ])
                 };
-                click(button);
-                assert!(!pair.get());
-                *address.borrow_mut() = host.into();
-                *code.borrow_mut() = "12345678".into();
-                render(vec![]);
-                click(button);
-                assert!(
-                    pair.get(),
-                    "pair button must be clickable after entering credentials"
-                );
 
-                click(visible_text(&outgoing, DeviceTab::PairThisComputer.label()));
+                visible_text(&settled(), "申请配对连接");
+                directory_loaded.set(true);
+                let outgoing = settled();
+                let field = visible_text(&outgoing, "邀请链接");
+                let submit = visible_text(&outgoing, "申请配对连接");
+                assert!(field.bottom() < submit.top());
+                assert!(text_rect(&outgoing, "打开本机网页").is_none());
+                click(submit);
+                assert!(!submitted.get());
+                *invite.borrow_mut() = INVITE.into();
+                render(vec![]);
+                click(submit);
+                assert!(submitted.get());
+
+                waiting.set(true);
+                let pending = settled();
+                visible_text(&pending, "等待目标电脑确认…");
+                visible_text(&pending, "123456");
+                assert!(text_rect(&pending, "申请配对连接").is_none());
+                click(visible_text(&pending, "取消"));
+                assert!(!waiting.get());
+
+                click(visible_text(
+                    &settled(),
+                    DeviceTab::PairThisComputer.label(),
+                ));
                 assert!(tab.get() == DeviceTab::PairThisComputer);
                 let incoming = settled();
-                assert!(text_rect(&incoming, "配对并连接").is_none());
-                assert!(text_rect(&incoming, "设备地址").is_none());
+                assert!(text_rect(&incoming, "邀请链接").is_none());
+                assert!(text_rect(&incoming, INVITE).is_none());
                 visible_text(&incoming, "本机在线");
-                visible_text(&incoming, "手机扫码连接");
-                assert!(
-                    visible_text(&incoming, "手动配对").bottom()
-                        < visible_text(&incoming, "打开本机网页").top()
-                );
-                visible_text(&incoming, "中继设置");
-                visible_text(&incoming, "打开中继网页");
+                let qr_id = qr.texture.as_ref().unwrap().id();
+                assert!(incoming.shapes.iter().any(|clipped| {
+                    let egui::Shape::Mesh(mesh) = &clipped.shape else {
+                        return false;
+                    };
+                    let bounds = clipped.shape.visual_bounding_rect();
+                    mesh.texture_id == qr_id
+                        && bounds.width() >= 176.
+                        && clipped.clip_rect.expand(1.).contains_rect(bounds)
+                }));
+                let copy = visible_text(&incoming, "复制完整邀请");
+                assert!(copy.bottom() < visible_text(&incoming, "打开本机网页").top());
+                let output = click(copy);
+                assert!(output.platform_output.commands.iter().any(
+                    |command| matches!(command, egui::OutputCommand::CopyText(text) if text == INVITE)
+                ));
+                visible_text(&settled(), "已复制");
                 click(visible_text(&incoming, DeviceTab::Connect.label()));
                 assert!(tab.get() == DeviceTab::Connect);
-                visible_text(&settled(), "配对并连接");
+                visible_text(&settled(), "申请配对连接");
             }
         }
     }
