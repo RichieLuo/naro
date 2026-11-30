@@ -148,6 +148,11 @@ mod tests {
 
     #[test]
     fn right_click_keeps_selection_and_offers_file_actions() {
+        #[cfg(windows)]
+        let cwd = Path::new("C:/project");
+        #[cfg(not(windows))]
+        let cwd = Path::new("/project");
+        let document = cwd.join("docs/readme.md");
         let ctx = egui::Context::default();
         let mut cache = CommonMarkCache::default();
         let mut opened = None;
@@ -168,7 +173,7 @@ mod tests {
                         ui,
                         &mut cache,
                         "Select this text and [open doc](docs/readme.md)",
-                        Path::new("/project"),
+                        cwd,
                     );
                     if let Some(path) = show(ui, press) {
                         opened = Some(path);
@@ -211,7 +216,7 @@ mod tests {
             .data(|data| data.get_temp::<Menu>(Id::new(MENU).with("state")))
             .expect("right press stores the menu state");
         assert!(menu.selection.has_selection());
-        assert_eq!(menu.file, Some(PathBuf::from("/project/docs/readme.md")));
+        assert_eq!(menu.file.as_deref(), Some(document.as_path()));
         frame(vec![button(link, PointerButton::Secondary, false)]);
         assert!(Popup::is_id_open(&ctx, Id::new(MENU)));
         let shown = frame(Vec::new());
@@ -246,6 +251,6 @@ mod tests {
             button(open, PointerButton::Primary, true),
             button(open, PointerButton::Primary, false),
         ]);
-        assert_eq!(opened, Some(PathBuf::from("/project/docs/readme.md")));
+        assert_eq!(opened, Some(document));
     }
 }

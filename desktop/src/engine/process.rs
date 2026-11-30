@@ -568,7 +568,8 @@ impl WindowsJob {
     fn attach(child: &Child) -> Result<Self, String> {
         use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
         use windows_sys::Win32::System::JobObjects::*;
-        // SAFETY: Handles remain owned here/by Child; structures have the exact API size.
+        // SAFETY: A non-null job handle is ours to close. Child owns its process handle,
+        // and the zero-initialized limit structure is passed with its exact size.
         unsafe {
             let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
             if handle.is_null() {
@@ -584,7 +585,7 @@ impl WindowsJob {
                 &limits as *const _ as *const _,
                 std::mem::size_of_val(&limits) as u32,
             ) == 0
-                || AssignProcessToJobObject(handle, child.as_raw_handle() as _) == 0
+                || AssignProcessToJobObject(handle, child.as_raw_handle()) == 0
             {
                 return Err("Cannot isolate AI process tree; refusing unsafe startup".into());
             }
