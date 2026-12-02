@@ -1,0 +1,874 @@
+use super::*;
+
+impl Desktop {
+    pub(super) fn workspace(&self) -> Workspace {
+        match &self.remote {
+            Some(remote) => Workspace::Remote(remote.clone()),
+            None => Workspace::Local(self.service.clone()),
+        }
+    }
+
+    pub(super) fn background(
+        &self,
+        ctx: &egui::Context,
+        f: impl FnOnce(Workspace) -> Update + Send + 'static,
+    ) {
+        let outbox = self.outbox.clone();
+        let ctx = ctx.clone();
+        let workspace = self.workspace();
+        let epoch = self.workspace_epoch;
+        std::thread::spawn(move || {
+            let _ = outbox.send((epoch, f(workspace)));
+            ctx.request_repaint();
+        });
+    }
+
+    pub(super) fn start_relay_login(&mut self, ctx: &egui::Context, provider: &str) {
+        let relay_url = self.relay_url.trim().to_owned();
+        if relay_url.is_empty() {
+            self.relay_note = Some("请先填写中继服务器 HTTPS 地址".into());
+            return;
+        }
+        self.relay_note = None;
+        self.login_pending = None;
+        let provider = provider.to_owned();
+        self.background(ctx, move |_| {
+            Update::LoginStarted(account::start_native_login(&relay_url, &provider))
+        });
+    }
+
+    pub(super) fn refresh_account_info(&mut self, ctx: &egui::Context) {
+        let Some(acct) = self.gateway.remote_account() else {
+            self.account_info = None;
+            return;
+        };
+        if self.account_loading {
+            return;
+        }
+        self.account_loading = true;
+        self.account_error = None;
+        self.background(ctx, move |_| {
+            Update::AccountLoaded(account::fetch_account_info(
+                &acct.relay_url,
+                &acct.session_token,
+            ))
+        });
+    }
+
+    pub(super) fn ensure_providers_loaded(&mut self, ctx: &egui::Context, relay_url: &str) {
+        if self.providers_relay_url.as_deref() == Some(relay_url)
+            && (self.providers_loading
+                || self.configured_providers.is_some()
+                || self.providers_error.is_some())
+        {
+            return;
+        }
+        let target = relay_url.to_owned();
+        self.providers_relay_url = Some(target.clone());
+        self.configured_providers = None;
+        self.providers_loading = true;
+        self.providers_error = None;
+        self.background(ctx, move |_| {
+            let res = account::fetch_providers(&target);
+            Update::ProvidersLoaded(target, res)
+        });
+    }
+
+    pub(super) fn open_privacy_dialog(&mut self, ctx: &egui::Context) {
+        self.privacy_dialog = true;
+        self.privacy_error = None;
+        let relay_url = self
+            .gateway
+            .remote_account()
+            .map(|a| a.relay_url)
+            .unwrap_or_else(|| self.relay_url.trim().to_owned());
+        if !relay_url.is_empty() {
+            self.background(ctx, move |_| {
+                Update::PrivacyLoaded(account::fetch_privacy(&relay_url))
+            });
+        }
+    }
+
+    pub(super) fn logout_cloud_account(&mut self, ctx: &egui::Context) {
+        if let Some(acct) = self.gateway.remote_account() {
+            let relay_url = acct.relay_url.clone();
+            let token = acct.session_token.clone();
+            std::thread::spawn(move || account::logout_relay(&relay_url, &token));
+        }
+        self.gateway.unbind_remote_account();
+        self.account_info = None;
+        self.account_error = None;
+        self.providers_relay_url = None;
+        self.configured_providers = None;
+        self.providers_loading = false;
+        self.providers_error = None;
+        self.login_pending = None;
+        self.pending_remote_pairing = None;
+        self.pairing_qr = None;
+        if self.remote.is_some() {
+            self.return_to_local(ctx);
+        }
+    }
+
+    pub(super) fn delete_cloud_account(&mut self, ctx: &egui::Context) {
+        let Some(acct) = self.gateway.remote_account() else {
+            return;
+        };
+        if self.delete_account_pending {
+            return;
+        }
+        self.delete_account_pending = true;
+        self.delete_account_error = None;
+        self.background(ctx, move |_| {
+            Update::AccountDeleted(account::delete_cloud_account(
+                &acct.relay_url,
+                &acct.session_token,
+            ))
+        });
+    }
+
+    pub(super) fn connect_device_by_invite(&mut self, ctx: &egui::Context) {
+        if !self.can_switch_workspace() {
+            return;
+        }
+        let Some(acct) = self.gateway.remote_account() else {
+            self.target_device_error = Some("请先登录 Naro 账号后再连接其他电脑".into());
+            return;
+        };
+        self.target_device_pending = true;
+        self.target_device_error = None;
+        self.pending_remote_pairing = None;
+        let invite = self.target_device_url.clone();
+        let client_name = self.gateway.device_name().to_owned();
+        let token = acct.session_token;
+        self.background(ctx, move |_| {
+            Update::PairingStarted(RemoteClient::start_pairing(&invite, &token, &client_name))
+        });
+    }
+
+    pub(super) fn connect_known_device(&mut self, ctx: &egui::Context, device_url: String) {
+        if !self.can_switch_workspace() {
+            return;
+        }
+        let Some(acct) = self.gateway.remote_account() else {
+            self.target_device_error = Some("请先登录 Naro 账号".into());
+            return;
+        };
+        let token = acct.session_token;
+        self.target_device_pending = true;
+        self.target_device_error = None;
+        if let Some(client_id) = account::saved_client_id(&device_url) {
+            self.background(ctx, move |_| {
+                Update::Connected(RemoteClient::reconnect_authorized(
+                    &device_url,
+                    &token,
+                    &client_id,
+                ))
+            });
+        } else {
+            let client_name = self.gateway.device_name().to_owned();
+            self.background(ctx, move |_| {
+                Update::PairingStarted(RemoteClient::start_direct_pairing(
+                    &device_url,
+                    &token,
+                    &client_name,
+                ))
+            });
+        }
+    }
+
+    pub(super) fn return_to_local(&mut self, ctx: &egui::Context) {
+        if !self.can_switch_workspace() {
+            return;
+        }
+        if let Some(saved) = self.local_view.take()
+            && let Some(remote) = self.remote.take()
+        {
+            self.recent_device = Some((remote, self.replace_view(saved)));
+            self.reload_workspace(ctx);
+        }
+    }
+
+    pub(super) fn can_switch_workspace(&self) -> bool {
+        !self.target_device_pending
+            && !self.view.pending()
+            && !self.run_command_pending
+            && self.action_pending.is_empty()
+            && !self.codex_quota_reset.pending
+            && self.collaborations.writing.is_empty()
+    }
+
+    pub(super) fn can_navigate_in_workspace(&self) -> bool {
+        self.remote.is_none() || (!self.view.pending() && !self.run_command_pending)
+    }
+
+    pub(super) fn reopen_device(&mut self, ctx: &egui::Context) {
+        if self.can_switch_workspace()
+            && let Some((remote, saved)) = self.recent_device.take()
+        {
+            self.open_device(ctx, remote, saved);
+        }
+    }
+
+    pub(super) fn finish_device_connection(&mut self, ctx: &egui::Context, remote: RemoteClient) {
+        self.target_device_url.clear();
+        self.target_device_error = None;
+        let saved = SavedView {
+            view: View::new(Provider::Codex),
+            folder: PathBuf::new(),
+            model_preferences: HashMap::new(),
+        };
+        if self.can_switch_workspace() {
+            self.recent_device = None;
+            self.open_device(ctx, remote, saved);
+        } else {
+            self.recent_device = Some((remote, saved));
+        }
+    }
+
+    pub(super) fn open_device(&mut self, ctx: &egui::Context, remote: RemoteClient, saved: SavedView) {
+        self.local_view = Some(self.replace_view(saved));
+        self.remote = Some(remote);
+        self.reload_workspace(ctx);
+    }
+
+    pub(super) fn replace_view(&mut self, mut saved: SavedView) -> SavedView {
+        // A workspace switch must never park authorization or private helper answers for replay.
+        self.view.helper_authorization = collaboration::Draft::default();
+        self.view.helper_forms = ui::HelperForms::default();
+        saved.view.helper_authorization = collaboration::Draft::default();
+        saved.view.helper_forms = ui::HelperForms::default();
+        SavedView {
+            view: std::mem::replace(&mut self.view, saved.view),
+            folder: std::mem::replace(&mut self.folder, saved.folder),
+            model_preferences: std::mem::replace(
+                &mut self.model_preferences,
+                saved.model_preferences,
+            ),
+        }
+    }
+
+    pub(super) fn reload_workspace(&mut self, ctx: &egui::Context) {
+        self.workspace_epoch += 1;
+        self.collaborations = collaboration::Collaborations::default();
+        self.view.helper_authorization = collaboration::Draft::default();
+        self.view.helper_forms = ui::HelperForms::default();
+        self.catalog_epoch += 1;
+        self.begin_navigation();
+        self.inventories.clear();
+        let scope = self.model_catalog_scope();
+        self.model_catalogs.activate(&scope);
+        self.models = self.model_catalogs.catalogs(&scope);
+        self.inventory_pending.clear();
+        self.running.clear();
+        self.attention.clear();
+        self.attention_read_pending = false;
+        self.attention_read_retry = Instant::now();
+        self.recent_run = None;
+        self.title_revision = 0;
+        self.activity_pending = false;
+        self.last_runs = Instant::now() - Duration::from_secs(2);
+        self.remote_error = None;
+        self.run_command_pending = false;
+        self.filters = None;
+        self.search.clear();
+        self.native_search = NativeSearch::default();
+        self.action_dialog = None;
+        self.action_pending.clear();
+        self.quota_dialog = false;
+        self.quotas.clear();
+        self.token_usage = UsageData::default();
+        self.codex_quota_reset = CodexQuotaReset::default();
+        self.pair_dialog = false;
+        self.pairing_qr = None;
+        self.files = files::FileViewer::default();
+        self.tree = file_tree::FileTree::default();
+        self.git.reset_for_workspace();
+        self.thumbnails = thumbnails::Thumbnails::default();
+        self.markdown = egui_commonmark::CommonMarkCache::default();
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.attachment_picker = None;
+        }
+        self.note = None;
+        self.restore_permission_mode(ctx);
+        self.refresh_inventory(ctx, false);
+        self.warm_models(ctx);
+        if self.view.run.is_none() {
+            self.read_history(ctx, self.view.snapshot.is_some());
+        }
+    }
+
+    pub(super) fn refresh_inventory(&mut self, ctx: &egui::Context, force: bool) {
+        let epoch = self.catalog_epoch;
+        for provider in Provider::ALL {
+            if self.inventory_pending.insert(provider) {
+                self.background(ctx, move |service| {
+                    Update::Inventory(epoch, provider, service.inventory(provider, force))
+                });
+            }
+        }
+    }
+
+    pub(super) fn model_catalog_scope(&self) -> ModelCatalogScope {
+        self.remote
+            .as_ref()
+            .map_or(ModelCatalogScope::Local, RemoteClient::model_catalog_scope)
+    }
+
+    pub(super) fn model_catalog_entry(&self, provider: Provider) -> Option<&CachedModelCatalog> {
+        self.model_catalogs
+            .entry(&self.model_catalog_scope(), provider)
+    }
+
+    pub(super) fn warm_models(&mut self, ctx: &egui::Context) {
+        for provider in Provider::ALL {
+            self.load_models(ctx, provider, false);
+        }
+    }
+
+    pub(super) fn load_models(&mut self, ctx: &egui::Context, provider: Provider, manual: bool) {
+        let scope = self.model_catalog_scope();
+        let Some(id) = self.model_catalogs.start(&scope, provider, manual) else {
+            return;
+        };
+        // Even automatic validation must bypass the service's indefinite cache, but
+        // only once per launch/scope. Panels, focus and session changes are no-ops.
+        self.background(ctx, move |workspace| {
+            Update::Models(scope, provider, id, workspace.models(provider, true))
+        });
+    }
+
+    pub(super) fn finish_models(
+        &mut self,
+        scope: ModelCatalogScope,
+        provider: Provider,
+        id: uuid::Uuid,
+        result: Result<ModelCatalog, String>,
+    ) {
+        if self.model_catalogs.complete(&scope, provider, id, result) == Some(true)
+            && scope == self.model_catalog_scope()
+            && let Some(catalog) = self
+                .model_catalogs
+                .entry(&scope, provider)
+                .and_then(|entry| entry.catalog.as_ref())
+        {
+            // Only a cold first load validates preferences. A background update of an
+            // existing list must not override a model/effort the user has just chosen.
+            if !self.models.contains_key(&provider) && self.view.target_provider == provider {
+                if let Some(saved) = self.view.selection.model.clone()
+                    && !catalog.models.iter().any(|model| model.id == saved)
+                {
+                    self.view.needs_model_reselect = Some(saved);
+                    self.view.selection = ModelSelection::default();
+                } else if self.view.is_new() || self.view.target_provider != self.view.provider {
+                    self.view.selection.retain_supported(catalog);
+                }
+            }
+            // Unchanged responses never replace the displayed catalog at all.
+            self.models.insert(provider, catalog.clone());
+        }
+    }
+
+    pub(super) fn load_quota(&mut self, ctx: &egui::Context, provider: Provider, force: bool) {
+        if provider == Provider::Codex && self.codex_quota_reset.pending {
+            return;
+        }
+        if self.quotas.entry(provider).or_default().start(force) {
+            self.background(ctx, move |workspace| {
+                Update::Quota(provider, workspace.quota(provider))
+            });
+        }
+    }
+
+    pub(super) fn load_token_usage(&mut self, ctx: &egui::Context, force: bool) {
+        if self.token_usage.start(force) {
+            self.background(ctx, |workspace| Update::TokenUsage(workspace.token_usage()));
+        }
+    }
+
+    pub(super) fn submit_quota_reset(&mut self, ctx: &egui::Context) {
+        if self
+            .quotas
+            .get(&Provider::Codex)
+            .is_some_and(|entry| entry.pending)
+        {
+            return;
+        }
+        let reset = &mut self.codex_quota_reset;
+        if let Some(id) = reset.request
+            && !reset.pending
+        {
+            reset.pending = true;
+            reset.error = None;
+            self.background(ctx, move |workspace| {
+                Update::CodexQuotaReset(workspace.reset_codex_quota(id))
+            });
+        }
+    }
+
+    pub(super) fn open_settings(&mut self) {
+        let mut page = SettingsPage {
+            remote_file_access: settings::remote_file_access(),
+            remote_git_access: settings::remote_git_access(),
+            ..SettingsPage::default()
+        };
+        match settings::cli_proxy() {
+            Ok(Some(proxy)) => page.proxy_address = proxy.to_string(),
+            Ok(None) => {}
+            Err(error) => page.proxy_result = Some(Err(error)),
+        }
+        match settings::cli_paths() {
+            Ok(mut paths) => {
+                settings::fill_detected_cli_paths(&mut paths);
+                page.cli_paths = paths;
+            }
+            Err(message) => {
+                page.cli_path_result = Some(Err(CliPathError {
+                    provider: None,
+                    message,
+                }));
+            }
+        }
+        self.settings_page = Some(page);
+    }
+
+    pub(super) fn save_proxy_settings(&mut self, ctx: &egui::Context) {
+        let Some(page) = &mut self.settings_page else {
+            return;
+        };
+        let result = settings::save_cli_proxy(&page.proxy_address);
+        let saved = result.is_ok();
+        page.proxy_result = Some(result);
+        if saved {
+            self.refresh_cli_settings(ctx);
+        }
+    }
+
+    pub(super) fn save_cli_path_settings(&mut self, ctx: &egui::Context) {
+        let Some(page) = &mut self.settings_page else {
+            return;
+        };
+        let result = settings::save_cli_paths(&mut page.cli_paths);
+        let saved = result.is_ok();
+        page.cli_path_result = Some(result);
+        if saved {
+            self.refresh_cli_settings(ctx);
+        }
+    }
+
+    pub(super) fn refresh_cli_settings(&mut self, ctx: &egui::Context) {
+        self.service.invalidate_cli_catalogs();
+        // CLI settings are always local, even when edited while viewing a remote.
+        // Dropping request IDs also rejects completions from the old CLI/configuration.
+        self.model_catalogs.invalidate(&ModelCatalogScope::Local);
+        if self.remote.is_none() {
+            self.catalog_epoch += 1;
+            self.inventory_pending.clear();
+            self.models.clear();
+            self.refresh_inventory(ctx, true);
+            self.warm_models(ctx);
+        }
+    }
+
+    pub(super) fn codex_projects(&self) -> &[Project] {
+        self.inventories
+            .get(&Provider::Codex)
+            .and_then(|result| result.as_ref().ok())
+            .map_or(&[], |inventory| inventory.projects.as_slice())
+    }
+
+    pub(super) fn codex_project(&self, id: &str) -> Option<&Project> {
+        self.codex_projects()
+            .iter()
+            .find(|project| project.id == id)
+    }
+
+    pub(super) fn restore_model_preference(&mut self) {
+        let provider = self.view.target_provider;
+        let mut selection = self
+            .model_preferences
+            .get(&provider)
+            .cloned()
+            .unwrap_or_default();
+        self.view.needs_model_reselect = None;
+        if let Some(catalog) = self.models.get(&provider) {
+            if let Some(saved) = selection.model.clone()
+                && !catalog.models.iter().any(|model| model.id == saved)
+            {
+                self.view.needs_model_reselect = Some(saved);
+                selection = ModelSelection::default();
+            } else {
+                selection.retain_supported(catalog);
+            }
+        }
+        self.view.selection = selection;
+    }
+
+    pub(super) fn select_target_provider(&mut self, ctx: &egui::Context, next: Provider) {
+        if self.view.target_provider == next {
+            return;
+        }
+        self.view.target_provider = next;
+        if self.view.is_new() {
+            self.view.provider = next;
+            if next != Provider::Codex {
+                self.view.project_id = None;
+            }
+            if next != Provider::Claude {
+                self.view.startup.worktree.clear();
+            }
+        }
+        if next != Provider::Codex {
+            self.view.collaboration_mode = None;
+        }
+        self.restore_model_preference();
+        self.restore_permission_mode(ctx);
+        self.load_models(ctx, next, false);
+    }
+
+    pub(super) fn restore_permission_mode(&mut self, ctx: &egui::Context) {
+        self.permission_serial += 1;
+        let serial = self.permission_serial;
+        let provider = self.view.target_provider;
+        let target = self.view.permission_target();
+        self.view.permission_mode = None;
+        if self.remote.is_some() {
+            self.permission_pending = true;
+            self.background(ctx, move |workspace| {
+                Update::Permission(serial, workspace.permission_mode(provider, &target))
+            });
+        } else {
+            self.finish_permission(self.service.permission_mode(provider, &target));
+        }
+    }
+
+    pub(super) fn save_permission_mode(&mut self, ctx: &egui::Context, mode: Option<String>) {
+        self.permission_serial += 1;
+        let serial = self.permission_serial;
+        let provider = self.view.target_provider;
+        let target = self.view.permission_target();
+        if self.remote.is_some() {
+            self.permission_pending = true;
+            self.background(ctx, move |workspace| {
+                let result = workspace.save_permission_mode(provider, &target, mode.as_deref());
+                Update::Permission(serial, result.map(|()| mode))
+            });
+        } else {
+            let result = self
+                .service
+                .save_permission_mode(provider, &target, mode.as_deref());
+            self.finish_permission(result.map(|()| mode));
+        }
+    }
+
+    pub(super) fn finish_permission(&mut self, result: Result<Option<String>, String>) {
+        self.permission_pending = false;
+        match result {
+            Ok(mode) => self.view.permission_mode = mode,
+            Err(problem) => {
+                self.note = Some(problem);
+            }
+        }
+    }
+
+    pub(super) fn reset_snapshot_poll(&mut self) {
+        self.snapshot_serial += 1;
+        self.snapshot_pending = false;
+        self.last_snapshot = Instant::now() - Duration::from_secs(1);
+    }
+
+    pub(super) fn begin_navigation(&mut self) {
+        self.epoch += 1;
+        self.history_serial += 1;
+        self.view.history_loading = false;
+        self.view.history_attention_reply = None;
+        self.view.unavailable_attention_reply = None;
+        self.view.attention_error = None;
+        self.view.agent_inspection = None;
+        self.snapshot_error = None;
+        self.reset_snapshot_poll();
+    }
+
+    pub(super) fn outgoing_conversation(&self) -> OutgoingConversation {
+        let target = if let Some(session) = &self.view.id {
+            OutgoingTarget::Session(session.clone())
+        } else if let Some(run) = &self.view.run {
+            OutgoingTarget::Run(run.clone())
+        } else {
+            OutgoingTarget::New(self.folder.clone(), self.view.project_id.clone())
+        };
+        OutgoingConversation {
+            scope: self.model_catalog_scope(),
+            provider: self.view.provider,
+            target,
+        }
+    }
+
+    pub(super) fn selected_fast_mode(&self, catalog: Option<&ModelCatalog>) -> Option<bool> {
+        let model = self.view.selected_model(catalog)?;
+        if catalog
+            .and_then(|catalog| catalog.models.iter().find(|choice| choice.id == model))
+            .is_some_and(|choice| !choice.fast_mode)
+        {
+            return None;
+        }
+        self.view.selection.fast_mode.or_else(|| {
+            if self.view.is_new() {
+                return None;
+            }
+            self.conversation_speeds.get(
+                &self.outgoing_conversation(),
+                self.view.target_provider,
+                model,
+            )
+        })
+    }
+
+    pub(super) fn remember_conversation_speed(&mut self, model: String, fast: bool) {
+        let key = self.outgoing_conversation();
+        if !matches!(key.target, OutgoingTarget::New(..)) {
+            self.conversation_speeds
+                .save(key, self.view.target_provider, model, fast);
+        }
+    }
+
+    pub(super) fn park_conversation(&mut self) {
+        if let Some(snapshot) = self.view.snapshot.take() {
+            self.recent_run_snapshots.remember(
+                self.model_catalog_scope(),
+                snapshot,
+                self.view.transcript.messages.len(),
+            );
+        }
+        self.park_outgoing();
+    }
+
+    pub(super) fn park_outgoing(&mut self) {
+        if self.view.outgoing.is_empty() && self.view.submission.is_none() {
+            return;
+        }
+        self.parked_outgoing.insert(
+            self.outgoing_conversation(),
+            ParkedOutgoing {
+                messages: std::mem::take(&mut self.view.outgoing),
+                submission: self.view.submission.take(),
+            },
+        );
+    }
+
+    pub(super) fn restore_outgoing(&mut self, ctx: &egui::Context) {
+        let mut key = self.outgoing_conversation();
+        let parked = self.parked_outgoing.remove(&key).or_else(|| {
+            key.target = OutgoingTarget::Run(self.view.run.as_ref()?.clone());
+            self.parked_outgoing.remove(&key)
+        });
+        if let Some(parked) = parked {
+            self.view.outgoing = parked.messages;
+            self.view.submission = parked.submission;
+            if self.remote.is_some() {
+                self.refresh_outgoing_snapshots(ctx);
+            } else {
+                let runs: HashSet<_> = self
+                    .view
+                    .outgoing
+                    .iter()
+                    .filter_map(|message| message.run.clone())
+                    .collect();
+                for id in runs {
+                    if let Ok(run) = self.service.run(&id) {
+                        let snapshot = run.snapshot();
+                        View::reconcile_messages(&mut self.view.outgoing, &snapshot);
+                        if snapshot.status == Status::Running && self.view.run.is_none() {
+                            self.view.track_run(&snapshot.run);
+                        }
+                    } else {
+                        self.view.mark_missing_run(&id, "");
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn refresh_outgoing_snapshots(&self, ctx: &egui::Context) {
+        let Some(remote) = &self.remote else {
+            return;
+        };
+        let runs = self
+            .view
+            .outgoing
+            .iter()
+            .filter(|message| {
+                message.accepted
+                    || message.follow_up_id.is_some()
+                    || message
+                        .failure
+                        .as_ref()
+                        .is_some_and(|failure| failure.unconfirmed)
+            })
+            .filter_map(|message| message.run.clone())
+            .filter(|id| self.view.run.as_ref() != Some(id))
+            .collect::<HashSet<_>>();
+        for id in runs {
+            let remote = remote.clone();
+            let epoch = self.epoch;
+            self.background(ctx, move |_| {
+                let result = remote.snapshot(&id);
+                Update::OutgoingSnapshot(epoch, id, result)
+            });
+        }
+    }
+
+    pub(super) fn current_git_cwd(&self) -> Option<PathBuf> {
+        let path = self
+            .view
+            .session
+            .as_ref()
+            .map(|session| &session.cwd)
+            .filter(|path| !path.as_os_str().is_empty())
+            .or_else(|| (!self.folder.as_os_str().is_empty()).then_some(&self.folder))?;
+        Some(path.clone())
+    }
+
+    pub(super) fn sync_git_cwd(&mut self, ctx: &egui::Context) {
+        let cwd = self.current_git_cwd();
+        self.tree.set_root(cwd.clone());
+        if self.git.set_cwd(cwd) && (self.git.is_open() || self.tree.is_open()) {
+            self.refresh_git(ctx);
+        }
+    }
+
+    pub(super) fn toggle_tree_panel(&mut self, ctx: &egui::Context) {
+        if self.tree.is_open() {
+            self.tree.close();
+            return;
+        }
+        self.git.close();
+        self.files.close();
+        let cwd = self.current_git_cwd();
+        self.tree.set_root(cwd.clone());
+        self.tree.open();
+        self.git.set_cwd(cwd);
+        self.refresh_git(ctx);
+    }
+
+    pub(super) fn handle_tree_command(&mut self, ctx: &egui::Context, command: file_tree::TreeCommand) {
+        match command {
+            file_tree::TreeCommand::Close => self.tree.close(),
+            file_tree::TreeCommand::Refresh => {
+                self.tree.refresh();
+                self.refresh_git(ctx);
+            }
+            file_tree::TreeCommand::OpenFile(path) => {
+                let Some(cwd) = self.current_git_cwd() else {
+                    return;
+                };
+                self.tree.close();
+                self.files.open_from_tree(ctx, path, &cwd);
+            }
+        }
+    }
+
+    pub(super) fn toggle_git_panel(&mut self, ctx: &egui::Context) {
+        if self.git.is_open() {
+            self.git.close();
+            return;
+        }
+        self.files.close();
+        self.tree.close();
+        self.git.open = true;
+        let cwd = self.current_git_cwd();
+        self.git.set_cwd(cwd);
+        self.refresh_git(ctx);
+    }
+
+    pub(super) fn refresh_git(&mut self, ctx: &egui::Context) {
+        let Some(cwd) = self.current_git_cwd() else {
+            self.git.loading = false;
+            return;
+        };
+        self.git.cwd = Some(cwd.clone());
+        self.git.serial += 1;
+        let serial = self.git.serial;
+        self.git.loading = true;
+        self.git.error = None;
+        self.background(ctx, move |workspace| {
+            Update::GitStatus(serial, workspace.git_status(&cwd))
+        });
+    }
+
+    pub(super) fn load_git_diff(&mut self, ctx: &egui::Context, request: crate::git::GitDiffRequest) {
+        let Some(cwd) = self.git.cwd.clone().or_else(|| self.current_git_cwd()) else {
+            return;
+        };
+        self.git.diff_serial += 1;
+        let serial = self.git.diff_serial;
+        self.git.diff_loading = true;
+        self.git.diff_error = None;
+        self.background(ctx, move |workspace| {
+            Update::GitDiff(serial, workspace.git_diff(&cwd, &request))
+        });
+    }
+
+    pub(super) fn run_git_action(&mut self, ctx: &egui::Context, action: crate::git::GitAction) {
+        if self.git.action_pending {
+            return;
+        }
+        let Some(cwd) = self.git.cwd.clone().or_else(|| self.current_git_cwd()) else {
+            return;
+        };
+        self.git.serial += 1;
+        let serial = self.git.serial;
+        self.git.action_pending = true;
+        self.git.error = None;
+        self.git.notice = None;
+        let action_for_update = action.clone();
+        self.background(ctx, move |workspace| {
+            let result = workspace.git_action(&cwd, &action);
+            Update::GitAction(serial, action_for_update, result)
+        });
+    }
+
+    pub(super) fn generate_git_commit_message(&mut self, ctx: &egui::Context, amend: bool) {
+        if self.git.generating_message || self.git.action_pending {
+            return;
+        }
+        let Some(cwd) = self.git.cwd.clone().or_else(|| self.current_git_cwd()) else {
+            return;
+        };
+        self.git.generate_serial += 1;
+        let serial = self.git.generate_serial;
+        self.git.generating_message = true;
+        self.git.error = None;
+        self.git.notice = None;
+        let provider = Some(self.view.provider);
+        let model = self
+            .view
+            .selected_model(self.models.get(&self.view.provider))
+            .map(str::to_owned);
+        let language = Some(self.language.code().to_owned());
+        self.background(ctx, move |workspace| {
+            let result = workspace.git_generate_commit_message(
+                &cwd,
+                amend,
+                provider,
+                model.as_deref(),
+                language.as_deref(),
+            );
+            Update::GitCommitMessage(serial, result)
+        });
+    }
+
+    pub(super) fn handle_git_command(&mut self, ctx: &egui::Context, command: git::GitCommand) {
+        match command {
+            git::GitCommand::Refresh => self.refresh_git(ctx),
+            git::GitCommand::LoadDiff(request) => self.load_git_diff(ctx, request),
+            git::GitCommand::RunAction(action) => self.run_git_action(ctx, action),
+            git::GitCommand::GenerateCommitMessage { amend } => {
+                self.generate_git_commit_message(ctx, amend);
+            }
+            git::GitCommand::Close => self.git.close(),
+        }
+    }
+
+}

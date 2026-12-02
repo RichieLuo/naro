@@ -1,0 +1,1867 @@
+use super::*;
+
+#[cfg(test)]
+#[test]
+fn settings_layout_is_compact_and_aligned() {
+    let ctx = egui::Context::default();
+    setup(&ctx);
+    let mut page = SettingsPage::default();
+    page.cli_paths
+        .insert(Provider::Codex, "/Users/richie/.local/bin/codex".into());
+    page.cli_paths
+        .insert(Provider::Claude, "/Users/richie/.local/bin/claude".into());
+    page.cli_paths.insert(
+        Provider::Antigravity,
+        "/Users/richie/.local/bin/agy".into(),
+    );
+    page.proxy_address = "http://127.0.0.1:7897/".into();
+
+    let mut cli_section_rect = Rect::NOTHING;
+    let mut proxy_section_rect = Rect::NOTHING;
+    let mut total_height = 0.;
+    let mut toggle_value = false;
+    let mut toggle_rect = Rect::NOTHING;
+
+    let run = |ctx: &egui::Context,
+               input: egui::RawInput,
+               page: &mut SettingsPage,
+               toggle_value: &mut bool,
+               cli_section_rect: &mut Rect,
+               proxy_section_rect: &mut Rect,
+               total_height: &mut f32,
+               toggle_rect: &mut Rect| {
+        ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.allocate_ui_with_layout(vec2(640., 0.), Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(640.);
+                    ui.spacing_mut().item_spacing = vec2(8., 0.);
+                    let start_y = ui.cursor().top();
+                    let cli = ui.scope(|ui| {
+                        settings_section(
+                            ui,
+                            "CLI 路径",
+                            Some("打开设置时自动补全空白路径；多个结果只选第一个，可手动修改。"),
+                            |ui| {
+                                cli_path_settings(ui, page, Language::Chinese);
+                            },
+                        );
+                    });
+                    *cli_section_rect = cli.response.rect;
+                    ui.add_space(16.);
+                    let proxy = ui.scope(|ui| {
+                        settings_section(
+                            ui,
+                            "CLI 网络代理",
+                            Some("用于 Codex、Claude Code 和 Antigravity。留空时沿用启动环境。"),
+                            |ui| {
+                                proxy_settings(ui, page, Language::Chinese);
+                            },
+                        );
+                    });
+                    *proxy_section_rect = proxy.response.rect;
+                    *total_height = proxy.response.rect.bottom() - start_y;
+                    ui.add_space(16.);
+                    settings_section(ui, "远程权限", None, |ui| {
+                        settings_row(
+                            ui,
+                            "允许远程访问文件",
+                            Some("允许其他设备浏览目录、搜索和预览这台电脑上的文件。"),
+                            |ui| {
+                                *toggle_rect =
+                                    settings_toggle(ui, toggle_value, "允许远程访问文件").rect;
+                            },
+                        );
+                    });
+                });
+            });
+        })
+    };
+
+    let screen = Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200., 800.)));
+    run(
+        &ctx,
+        egui::RawInput {
+            screen_rect: screen,
+            ..Default::default()
+        },
+        &mut page,
+        &mut toggle_value,
+        &mut cli_section_rect,
+        &mut proxy_section_rect,
+        &mut total_height,
+        &mut toggle_rect,
+    );
+
+    // Compact vertical footprint for CLI paths + proxy sections combined.
+    assert!(
+        total_height < 360.,
+        "CLI + proxy settings should stay compact, got {total_height:.1}px"
+    );
+    assert!(
+        (cli_section_rect.width() - proxy_section_rect.width()).abs() < 1.,
+        "sections should share identical width: cli={} proxy={}",
+        cli_section_rect.width(),
+        proxy_section_rect.width()
+    );
+    assert!(
+        (cli_section_rect.left() - proxy_section_rect.left()).abs() < 1.,
+        "sections should share identical left edge"
+    );
+
+    // Clicking the pill toggle flips its boolean state.
+    let click_pos = toggle_rect.center();
+    run(
+        &ctx,
+        egui::RawInput {
+            screen_rect: screen,
+            events: vec![
+                egui::Event::PointerMoved(click_pos),
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        },
+        &mut page,
+        &mut toggle_value,
+        &mut cli_section_rect,
+        &mut proxy_section_rect,
+        &mut total_height,
+        &mut toggle_rect,
+    );
+    assert!(toggle_value, "settings_toggle should flip to true on click");
+}
+
+#[cfg(test)]
+#[test]
+fn settings_rows_keep_labels_horizontal_and_controls_right_aligned() {
+    let ctx = egui::Context::default();
+    setup(&ctx);
+    let mut language = Language::Chinese;
+    let mut appearance = Appearance::System;
+    let mut card_rect = Rect::NOTHING;
+    let mut lang_row_rect = Rect::NOTHING;
+    let mut appearance_row_rect = Rect::NOTHING;
+    let mut segmented_rect = Rect::NOTHING;
+
+    let screen = Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200., 800.)));
+    let run = |ctx: &egui::Context,
+               input: egui::RawInput,
+               language: &mut Language,
+               appearance: &mut Appearance,
+               card_rect: &mut Rect,
+               lang_row_rect: &mut Rect,
+               appearance_row_rect: &mut Rect,
+               segmented_rect: &mut Rect| {
+        ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.allocate_ui_with_layout(vec2(660., 0.), Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(660.);
+                    ui.spacing_mut().item_spacing = vec2(8., 0.);
+                    let card = ui.scope(|ui| {
+                        settings_card(ui, |ui| {
+                            let lang_row = ui.scope(|ui| {
+                                settings_row(ui, "界面语言", None, |ui| {
+                                    egui::ComboBox::from_id_salt("test-lang")
+                                        .width(164.)
+                                        .selected_text(language.name())
+                                        .show_ui(ui, |ui| {
+                                            for choice in Language::ALL {
+                                                ui.selectable_value(
+                                                    language,
+                                                    choice,
+                                                    choice.name(),
+                                                );
+                                            }
+                                        });
+                                });
+                            });
+                            *lang_row_rect = lang_row.response.rect;
+                            settings_divider(ui);
+                            let app_row = ui.scope(|ui| {
+                                settings_row(
+                                    ui,
+                                    "外观",
+                                    Some("跟随当前设备的系统外观，切换后立即生效。"),
+                                    |ui| {
+                                        let options = Appearance::ALL
+                                            .map(|choice| (choice, choice.label()));
+                                        let seg = ui.scope(|ui| {
+                                            settings_segmented(
+                                                ui,
+                                                "test-appearance",
+                                                appearance,
+                                                &options,
+                                            );
+                                        });
+                                        *segmented_rect = seg.response.rect;
+                                    },
+                                );
+                            });
+                            *appearance_row_rect = app_row.response.rect;
+                        });
+                    });
+                    *card_rect = card.response.rect;
+                });
+            });
+        })
+    };
+
+    run(
+        &ctx,
+        egui::RawInput {
+            screen_rect: screen,
+            ..Default::default()
+        },
+        &mut language,
+        &mut appearance,
+        &mut card_rect,
+        &mut lang_row_rect,
+        &mut appearance_row_rect,
+        &mut segmented_rect,
+    );
+
+    assert!(
+        lang_row_rect.height() < 64.,
+        "single-line settings row should not collapse vertically, got {:.1}px",
+        lang_row_rect.height()
+    );
+    assert!(
+        appearance_row_rect.height() < 90.,
+        "described settings row should stay compact horizontally, got {:.1}px",
+        appearance_row_rect.height()
+    );
+    assert!(
+        segmented_rect.left() > card_rect.center().x,
+        "segmented control should align to the right side of the card: seg={:?} card={:?}",
+        segmented_rect,
+        card_rect
+    );
+    assert!(
+        (card_rect.right() - segmented_rect.right()) < 24.,
+        "segmented control should sit near the right padding edge: seg={:?} card={:?}",
+        segmented_rect,
+        card_rect
+    );
+
+    // Clicking the rightmost segment selects Dark appearance.
+    let dark_pos = egui::pos2(segmented_rect.right() - 20., segmented_rect.center().y);
+    run(
+        &ctx,
+        egui::RawInput {
+            screen_rect: screen,
+            events: vec![
+                egui::Event::PointerMoved(dark_pos),
+                egui::Event::PointerButton {
+                    pos: dark_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: dark_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        },
+        &mut language,
+        &mut appearance,
+        &mut card_rect,
+        &mut lang_row_rect,
+        &mut appearance_row_rect,
+        &mut segmented_rect,
+    );
+    assert_eq!(
+        appearance,
+        Appearance::Dark,
+        "clicking the right segment should select Dark appearance"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn loading_spinners_are_centered_in_their_panel_bodies() {
+    let ctx = egui::Context::default();
+    setup(&ctx);
+    let mut sidebar_center = egui::Pos2::ZERO;
+    let mut conversation_center = egui::Pos2::ZERO;
+    let output = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(760., 540.))),
+            time: Some(1.5),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::SidePanel::left("sidebar")
+                .exact_width(258.)
+                .show(ctx, |ui| {
+                    ui.add_space(168.);
+                    egui::TopBottomPanel::bottom("sidebar footer")
+                        .exact_height(40.)
+                        .show_inside(ui, |_| {});
+                    sidebar_center = ui.available_rect_before_wrap().center();
+                    centered_loading(ui, "正在读取会话…");
+                });
+            egui::TopBottomPanel::top("conversation header")
+                .exact_height(48.)
+                .show(ctx, |_| {});
+            egui::TopBottomPanel::bottom("composer")
+                .exact_height(112.)
+                .show(ctx, |_| {});
+            egui::CentralPanel::default().show(ctx, |ui| {
+                conversation_center = ui.available_rect_before_wrap().center();
+                centered_loading(ui, "正在读取原会话…");
+            });
+        },
+    );
+    let spinners: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Path(path) if path.stroke.width == 3. => Some(path),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(spinners.len(), 2);
+    for (spinner, center) in spinners
+        .into_iter()
+        .zip([sidebar_center, conversation_center])
+    {
+        assert!(spinner.points.len() >= 8);
+        assert!(
+            spinner
+                .points
+                .iter()
+                .all(|point| (point.distance(center) - 8.).abs() < 0.1),
+            "spinner arc should be centered at {center:?}"
+        );
+    }
+}
+
+
+#[cfg(test)]
+mod native_restoration_tests {
+    use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_caption_buttons_share_the_header_and_handle_clicks() {
+        let ctx = egui::Context::default();
+        let header = WindowHeader {
+            title_bar: Some(Rc::new(windows::TitleBar::new(ctx.clone()))),
+        };
+        let width = 760.;
+        let frame = |maximized, events| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 548.))),
+                events,
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .maximized = Some(maximized);
+            ctx.run(input, |ctx| {
+                window_header(
+                    ctx,
+                    "caption button test",
+                    20,
+                    &header,
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        assert_eq!(
+                            ui.max_rect().right(),
+                            width - windows::CAPTION_BUTTONS_WIDTH - 14.
+                        );
+                        let action = ui.button("Device connection");
+                        assert!(ui.max_rect().contains_rect(action.rect));
+                    },
+                );
+            })
+        };
+        for (from_right, maximized, command) in [
+            (115., false, egui::ViewportCommand::Minimized(true)),
+            (69., false, egui::ViewportCommand::Maximized(true)),
+            (69., true, egui::ViewportCommand::Maximized(false)),
+            (23., false, egui::ViewportCommand::Close),
+        ] {
+            frame(maximized, Vec::new());
+            let pos = egui::pos2(width - from_right, TITLE_BAR_HEIGHT / 2.);
+            let mut events = vec![egui::Event::PointerMoved(pos)];
+            events.extend([true, false].map(|pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }));
+            let output = frame(maximized, events);
+            assert!(
+                output.viewport_output[&egui::ViewportId::ROOT]
+                    .commands
+                    .contains(&command)
+            );
+        }
+    }
+
+    #[test]
+    fn compact_more_button_and_action_rows_fit_all_languages() {
+        for language in Language::ALL {
+            for theme in [egui::ThemePreference::Light, egui::ThemePreference::Dark] {
+                let ctx = egui::Context::default();
+                setup(&ctx);
+                ctx.set_theme(theme);
+                language.apply(&ctx);
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(760., 548.))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        window_header(
+                            ctx,
+                            "compact native header test",
+                            20,
+                            &WindowHeader::default(),
+                            Layout::right_to_left(Align::Center),
+                            |ui| {
+                                let button = Icon::More.button(
+                                    ui,
+                                    language.text("会话操作"),
+                                    Palette::of(ui).muted,
+                                );
+                                assert!(button.rect.width() <= 38.);
+                                assert!(button.rect.height() < TITLE_BAR_HEIGHT);
+                                assert!(ui.max_rect().contains_rect(button.rect));
+                            },
+                        );
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            ui.allocate_ui_with_layout(
+                                vec2(204., 0.),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.set_width(204.);
+                                    for label in [
+                                        "上下文用量",
+                                        "重命名",
+                                        "创建分支",
+                                        "目标",
+                                        "文件回退",
+                                        "扩展状态",
+                                    ] {
+                                        let start = ui.cursor().min;
+                                        action_menu_row(ui, label);
+                                        assert!(
+                                            ui.min_rect().width() <= 205.,
+                                            "{}: {label}",
+                                            language.code()
+                                        );
+                                        assert!(ui.cursor().min.y >= start.y + 30.);
+                                    }
+                                },
+                            );
+                        });
+                    },
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn startup_and_readable_status_surfaces_fit_narrow_modal_columns() {
+        for language in Language::ALL {
+            let ctx = egui::Context::default();
+            setup(&ctx);
+            language.apply(&ctx);
+            for provider in Provider::ALL {
+                let mut draft = StartupDraft::default();
+                let _ = ctx.run(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(760., 548.))),
+                    ..Default::default()
+                }, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.allocate_ui_with_layout(vec2(300., 0.), Layout::top_down(Align::Min), |ui| {
+                            ui.set_width(300.);
+                            startup_settings(ui, &mut draft, provider, true, Some(Path::new("/tmp")));
+                            render_context_details(ui, None);
+                            render_rewind_preview(ui, &serde_json::json!({"filesChanged":["/workspace/src/main.rs"],"insertions":2,"deletions":1}));
+                            assert!(ui.min_rect().width() <= 301., "{} {}: {:?}", language.code(), provider.label(), ui.min_rect());
+                        });
+                    });
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn context_details_distinguish_unknown_from_zero() {
+        let ctx = egui::Context::default();
+        setup(&ctx);
+        Language::English.apply(&ctx);
+        let report = engine::work::ContextUsage::new(Some(0), None);
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_context_details(ui, Some(&report));
+            });
+        });
+        let labels = output.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.text()),
+            _ => None,
+        });
+        assert!(labels.clone().any(|label| label == "Used · 0"));
+        assert!(
+            labels
+                .clone()
+                .any(|label| label == "Limit · Not reported by engine")
+        );
+    }
+}
+
+#[cfg(test)]
+mod effort_tests {
+    use super::*;
+
+    #[test]
+    fn effort_endpoints_fill_the_entire_rail_and_keep_thumb_inside() {
+        for count in [1, 2, 3, 4, 5] {
+            for width in [240., 285., 340.] {
+                for index in [0, count - 1] {
+                    let ctx = egui::Context::default();
+                    setup(&ctx);
+                    let choices: Vec<ReasoningChoice> = (0..count)
+                        .map(|index| ReasoningChoice {
+                            id: format!("effort-{index}"),
+                            label: format!("Level {index}"),
+                        })
+                        .collect();
+                    let output = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                vec2(400., 240.),
+                            )),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            egui::CentralPanel::default().show(ctx, |ui| {
+                                ui.set_width(width);
+                                effort_track(ui, &choices, Some(&choices[index]));
+                            });
+                        },
+                    );
+                    let track = output
+                        .shapes
+                        .iter()
+                        .find_map(|shape| match &shape.shape {
+                            egui::Shape::Rect(rect) if (rect.rect.height() - 22.).abs() < 0.01 => {
+                                Some(rect.rect)
+                            }
+                            _ => None,
+                        })
+                        .expect("rail should be painted");
+                    let thumb = output
+                        .shapes
+                        .iter()
+                        .find_map(|shape| match &shape.shape {
+                            egui::Shape::Circle(circle)
+                                if circle.radius == 13. && circle.fill == Palette::LIGHT.paper =>
+                            {
+                                Some(circle)
+                            }
+                            _ => None,
+                        })
+                        .expect("white thumb should be painted");
+                    assert!(thumb.center.x - thumb.radius >= track.left() - 2.01);
+                    assert!(thumb.center.x + thumb.radius <= track.right() + 2.01);
+                    let gradient = output.shapes.iter().find_map(|shape| match &shape.shape {
+                        egui::Shape::Mesh(mesh) if mesh.vertices.len() > 100 => Some(mesh),
+                        _ => None,
+                    });
+                    if index == count - 1 {
+                        let mesh = gradient.expect("maximum effort should fill the rail");
+                        let left = mesh
+                            .vertices
+                            .iter()
+                            .map(|vertex| vertex.pos.x)
+                            .fold(f32::INFINITY, f32::min);
+                        let right = mesh
+                            .vertices
+                            .iter()
+                            .map(|vertex| vertex.pos.x)
+                            .fold(f32::NEG_INFINITY, f32::max);
+                        assert!((left - track.left()).abs() < 0.01);
+                        assert!(
+                            (right - track.right()).abs() < 0.01,
+                            "maximum effort must reach the right edge"
+                        );
+                    } else {
+                        assert!(gradient.is_none(), "minimum effort must start at zero");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn effort_meter_animates_and_reply_text_stays_around_work() {
+        let ctx = egui::Context::default();
+        setup(&ctx);
+        let choices: Vec<ReasoningChoice> = ["low", "medium", "high", "max"]
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        let render = |time| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(360., 400.))),
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.set_width(285.);
+                        effort_track(ui, &choices, Some(&choices[2]));
+                    });
+                },
+            )
+        };
+        let first = render(0.);
+        let second = render(0.4);
+        let particles = |output: &egui::FullOutput| {
+            output
+                .shapes
+                .iter()
+                .filter_map(|shape| {
+                    if let egui::Shape::Circle(circle) = &shape.shape {
+                        (circle.radius <= 3.).then_some(circle.center)
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(!particles(&first).is_empty());
+        assert_ne!(
+            particles(&first),
+            particles(&second),
+            "white particles should move with time"
+        );
+        assert!(
+            first.shapes.iter().any(
+                |shape| matches!(&shape.shape, egui::Shape::Mesh(mesh) if mesh.vertices.len() > 100)
+            ),
+            "capsule should have a gradient fill"
+        );
+        assert!(first.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Circle(circle) if circle.radius == 13. && circle.fill == Palette::LIGHT.paper)), "slider should have a round white thumb");
+        assert_eq!(
+            effort_palette_index("high", 2, 4),
+            effort_palette_index("high", 2, 5)
+        );
+        assert_ne!(
+            effort_palette_index("high", 2, 5),
+            effort_palette_index("max", 4, 5)
+        );
+        let mut work = Work::default();
+        work.record(Step {
+            id: "tool".into(),
+            kind: StepKind::Tool,
+            status: StepStatus::Complete,
+            after: None,
+            text_offset: Some(6),
+            text: "Read".into(),
+            exit_code: None,
+            operation: None,
+        });
+        let mut cache = egui_commonmark::CommonMarkCache::default();
+        let mut files = files::FileViewer::default();
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(360., 400.))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_reply(
+                        ui,
+                        &mut cache,
+                        &mut files,
+                        "BeforeAfter",
+                        &work,
+                        ReplyFileLinks::Local(Path::new("/tmp")),
+                        None,
+                    );
+                });
+            },
+        );
+        let top = |value: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| {
+                    if let egui::Shape::Text(text) = &shape.shape {
+                        (text.galley.text() == value).then_some(text.pos.y)
+                    } else {
+                        None
+                    }
+                })
+                .expect(value)
+        };
+        assert!(top("Before") < top("工作过程"));
+        assert!(top("工作过程") < top("After"));
+    }
+}
+
+#[cfg(test)]
+mod composer_tests {
+    use super::*;
+
+    #[test]
+    fn draft_reserves_two_rows_then_grows_and_shrinks_with_text() {
+        let ctx = egui::Context::default();
+        setup(&ctx);
+        let measure = |text: &str| {
+            let mut draft = text.to_owned();
+            let mut height = 0.;
+            for _ in 0..2 {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(780., 620.))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::TopBottomPanel::bottom("composer test").show(ctx, |ui| {
+                            centered(ui, 240., |ui| {
+                                height = ui
+                                    .scope(|ui| {
+                                        composer_input(
+                                            ui,
+                                            egui::Id::new("test draft"),
+                                            120.,
+                                            false,
+                                            |ui| {
+                                                ui.add(
+                                                    TextEdit::multiline(&mut draft)
+                                                        .desired_rows(COMPOSER_MIN_EDITOR_ROWS)
+                                                        .desired_width(f32::INFINITY),
+                                                );
+                                            },
+                                        );
+                                    })
+                                    .response
+                                    .rect
+                                    .height();
+                            });
+                        });
+                    },
+                );
+            }
+            height
+        };
+        let empty = measure("");
+        assert_eq!(measure("one"), empty);
+        // The laid-out text can round to a slightly different height than the reserved rows.
+        assert!((measure("one\ntwo") - empty).abs() < 1.);
+        assert!(measure("one\ntwo\nthree") > empty + 10.);
+        assert!(measure(&"a soft-wrapped line ".repeat(5)) > empty + 10.);
+        assert_eq!(measure(&"long draft\n".repeat(60)), 120.);
+        assert_eq!(measure(""), empty);
+    }
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn device_dialog_keeps_invite_actions_visible_and_clickable() {
+        const INVITE: &str = "https://naro.example.com/devices/12345678/#invite=v2.example";
+        for language in Language::ALL {
+            for size in [vec2(760., 548.), vec2(1920., 997.)] {
+                let screen = Rect::from_min_size(egui::Pos2::ZERO, size);
+                let ctx = egui::Context::default();
+                setup(&ctx);
+                language.apply(&ctx);
+                let qr = PairingQr::new(&ctx, INVITE.into());
+                let invite = RefCell::new(String::new());
+                let submitted = Cell::new(false);
+                let waiting = Cell::new(false);
+                let directory_loaded = Cell::new(false);
+                let tab = Cell::new(DeviceTab::default());
+                let bounds = Cell::new(Rect::NOTHING);
+                let render = |events| {
+                    ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            events,
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            let mut selected = tab.get();
+                            let modal = show_device_modal(
+                                ctx,
+                                &mut selected,
+                                1.,
+                                |ui, tab| match tab {
+                                    DeviceTab::Connect if waiting.get() => {
+                                        if pairing_wait_card(ui, "123456") {
+                                            waiting.set(false);
+                                        }
+                                    }
+                                    DeviceTab::Connect => {
+                                        if directory_loaded.get() {
+                                            // Simulate the device directory growing above the form.
+                                            ui.add_space(100.);
+                                        }
+                                        submitted.set(
+                                            invite_connection_form(
+                                                ui,
+                                                &mut invite.borrow_mut(),
+                                                true,
+                                            )
+                                            .0,
+                                        );
+                                    }
+                                    DeviceTab::PairThisComputer => {
+                                        invite_card(ui, qr.texture.as_ref(), INVITE);
+                                    }
+                                },
+                                |ui| {
+                                    ui.horizontal(|ui| {
+                                        device_status(ui, true, "本机在线", "本机未上线");
+                                        let _ = ui.link(language.text("打开本机网页"));
+                                    });
+                                },
+                            );
+                            tab.set(selected);
+                            bounds.set(modal.response.rect);
+                        },
+                    )
+                };
+                let settled = || {
+                    for _ in 0..5 {
+                        render(vec![]);
+                    }
+                    let output = render(vec![]);
+                    assert!(
+                        screen.shrink(12.).contains_rect(bounds.get())
+                            && bounds.get().height() < 500.,
+                        "{} {} modal {:?} in {screen:?}",
+                        language.code(),
+                        tab.get().label(),
+                        bounds.get(),
+                    );
+                    output
+                };
+                let text_rect = |output: &egui::FullOutput, label| {
+                    output
+                        .shapes
+                        .iter()
+                        .find_map(|clipped| match &clipped.shape {
+                            egui::Shape::Text(text)
+                                if text.galley.text() == language.text(label) =>
+                            {
+                                let rect = text.visual_bounding_rect();
+                                clipped
+                                    .clip_rect
+                                    .expand(1.)
+                                    .contains_rect(rect)
+                                    .then_some(rect)
+                            }
+                            _ => None,
+                        })
+                };
+                let visible_text = |output: &egui::FullOutput, label| {
+                    text_rect(output, label)
+                        .unwrap_or_else(|| panic!("Hidden device dialog label: {label}"))
+                };
+                let click = |target: Rect| {
+                    let event = |pressed| egui::Event::PointerButton {
+                        pos: target.center(),
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    };
+                    render(vec![
+                        egui::Event::PointerMoved(target.center()),
+                        event(true),
+                        event(false),
+                    ])
+                };
+
+                visible_text(&settled(), "申请配对连接");
+                directory_loaded.set(true);
+                let outgoing = settled();
+                let field = visible_text(&outgoing, "邀请链接");
+                let submit = visible_text(&outgoing, "申请配对连接");
+                assert!(field.bottom() < submit.top());
+                assert!(text_rect(&outgoing, "打开本机网页").is_none());
+                click(submit);
+                assert!(!submitted.get());
+                *invite.borrow_mut() = INVITE.into();
+                render(vec![]);
+                click(submit);
+                assert!(submitted.get());
+
+                waiting.set(true);
+                let pending = settled();
+                visible_text(&pending, "等待目标电脑确认…");
+                visible_text(&pending, "123456");
+                assert!(text_rect(&pending, "申请配对连接").is_none());
+                click(visible_text(&pending, "取消"));
+                assert!(!waiting.get());
+
+                click(visible_text(
+                    &settled(),
+                    DeviceTab::PairThisComputer.label(),
+                ));
+                assert!(tab.get() == DeviceTab::PairThisComputer);
+                let incoming = settled();
+                assert!(text_rect(&incoming, "邀请链接").is_none());
+                assert!(text_rect(&incoming, INVITE).is_none());
+                visible_text(&incoming, "本机在线");
+                let qr_id = qr.texture.as_ref().unwrap().id();
+                assert!(incoming.shapes.iter().any(|clipped| {
+                    let egui::Shape::Mesh(mesh) = &clipped.shape else {
+                        return false;
+                    };
+                    let bounds = clipped.shape.visual_bounding_rect();
+                    mesh.texture_id == qr_id
+                        && bounds.width() >= 176.
+                        && clipped.clip_rect.expand(1.).contains_rect(bounds)
+                }));
+                let copy = visible_text(&incoming, "复制完整邀请");
+                assert!(copy.bottom() < visible_text(&incoming, "打开本机网页").top());
+                let output = click(copy);
+                assert!(output.platform_output.commands.iter().any(
+                    |command| matches!(command, egui::OutputCommand::CopyText(text) if text == INVITE)
+                ));
+                visible_text(&settled(), "已复制");
+                click(visible_text(&incoming, DeviceTab::Connect.label()));
+                assert!(tab.get() == DeviceTab::Connect);
+                visible_text(&settled(), "申请配对连接");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod quota_tests {
+    use super::*;
+
+    #[test]
+    fn cached_quota_keeps_the_dialog_at_the_same_height_during_refresh() {
+        let ctx = egui::Context::default();
+        setup(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(760., 548.));
+        let quota = Quota {
+            limits: vec![engine::QuotaLimit {
+                name: "Account quota fixture".into(),
+                windows: vec![engine::QuotaWindow {
+                    label: "7 天".into(),
+                    remaining_percent: Some(63),
+                    remaining_amount: None,
+                    resets_at: None,
+                }],
+            }],
+            ..Default::default()
+        };
+        let mut data = UsageData::default();
+        let render = |data: &UsageData<Quota>| {
+            let mut bounds = Rect::NOTHING;
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    bounds = show_quota_modal(ctx, |ui| {
+                        render_quota_data(ui, Some(data));
+                        false
+                    })
+                    .response
+                    .rect;
+                },
+            );
+            let quota_visible = output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "Account quota fixture")
+            });
+            (bounds, quota_visible)
+        };
+        assert!(data.start(false));
+        render(&data);
+        assert!(!render(&data).1);
+        data.finish(Ok(quota));
+        render(&data);
+        let (loaded, quota_visible) = render(&data);
+        assert!(quota_visible);
+        assert!(data.start(true));
+        assert_eq!(render(&data), (loaded, true));
+    }
+
+    #[test]
+    fn quota_windows_align_status_to_the_right_edge() {
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(640., 160.));
+        for language in Language::ALL {
+            for (width, label) in [(294., "Long model limit · 7 天"), (572., "7 天")] {
+                for resets_at in [None, Some((4 * 24 + 18) * 3600)] {
+                    let ctx = egui::Context::default();
+                    setup(&ctx);
+                    language.apply(&ctx);
+                    let window = engine::QuotaWindow {
+                        label: label.to_owned(),
+                        remaining_percent: Some(63),
+                        remaining_amount: None,
+                        resets_at,
+                    };
+                    let mut left = 0.;
+                    let output = ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            ..Default::default()
+                        },
+                        |ctx| {
+                            egui::CentralPanel::default().show(ctx, |ui| {
+                                ui.allocate_ui_with_layout(
+                                    vec2(width, 0.),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        left = ui.max_rect().left();
+                                        render_quota_window(ui, &window, 0);
+                                    },
+                                );
+                            });
+                        },
+                    );
+                    let bounds = |label: &str| {
+                        output
+                            .shapes
+                            .iter()
+                            .find_map(|shape| match &shape.shape {
+                                egui::Shape::Text(text) if text.galley.text() == label => {
+                                    Some(text.visual_bounding_rect())
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or_else(|| panic!("Missing quota label: {label}"))
+                    };
+                    let period = bounds(&language.quota_window(label));
+                    let amount = bounds(&language.format("剩余 {amount}", &[("amount", "63%")]));
+                    let mut right = amount.right();
+                    if resets_at.is_some() {
+                        let reset = bounds(&language.format(
+                            "{days} 天 {hours} 小时后重置",
+                            &[("days", "4"), ("hours", "18")],
+                        ));
+                        assert!(amount.right() < reset.left());
+                        assert!((amount.center().y - reset.center().y).abs() < 4.);
+                        right = reset.right();
+                    }
+                    assert!((period.left() - left).abs() < 3.);
+                    assert!(period.right() < amount.left());
+                    assert!(
+                        (right - left - width).abs() < 3.,
+                        "status ends at {right}, expected {}",
+                        left + width
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quota_modal_fits_long_lists_and_keeps_controls_clickable() {
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(760., 548.));
+        let quota = Quota {
+            limits: (0..4)
+                .map(|group| engine::QuotaLimit {
+                    name: format!("Limit group {group}"),
+                    windows: (0..5)
+                        .map(|row| engine::QuotaWindow {
+                            label: format!("Model {group}-{row} · 7 天"),
+                            remaining_percent: Some(40),
+                            remaining_amount: None,
+                            resets_at: Some(i64::from(i32::MAX)),
+                        })
+                        .collect(),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        for language in Language::ALL {
+            let ctx = egui::Context::default();
+            setup(&ctx);
+            language.apply(&ctx);
+            let clicked = std::cell::Cell::new(false);
+            let closed = std::cell::Cell::new(false);
+            let render = |events| {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        let modal = show_quota_modal(ctx, |ui| {
+                            render_quota(ui, &quota);
+                            let button = ui.button(language.text("确认重置"));
+                            if ui.is_visible() {
+                                let transform =
+                                    ctx.layer_transform_to_global(ui.layer_id()).unwrap();
+                                assert!(transform.scaling < 1.);
+                                assert!(
+                                    screen.shrink(15.).contains_rect(transform * ui.min_rect())
+                                );
+                            }
+                            button.clicked()
+                        });
+                        clicked.set(modal.inner);
+                        closed.set(modal.should_close());
+                    },
+                )
+            };
+            render(vec![]);
+            let output = render(vec![]);
+            let labels: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => {
+                        Some((text.galley.text(), text.visual_bounding_rect()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            for group in &quota.limits {
+                for row in &group.windows {
+                    let label = language.quota_window(&row.label);
+                    assert!(
+                        labels
+                            .iter()
+                            .any(|(text, rect)| *text == label && screen.contains_rect(*rect)),
+                        "Missing or clipped quota label: {label}"
+                    );
+                }
+            }
+            let click = |position| {
+                let button = |pressed| egui::Event::PointerButton {
+                    pos: position,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                vec![
+                    egui::Event::PointerMoved(position),
+                    button(true),
+                    button(false),
+                ]
+            };
+            let button_label = language.text("确认重置");
+            let button_rect = labels
+                .iter()
+                .find(|(text, _)| *text == button_label)
+                .unwrap()
+                .1;
+            render(click(button_rect.center()));
+            assert!(clicked.get());
+            assert!(!closed.get());
+            render(click(egui::pos2(4., 4.)));
+            assert!(closed.get());
+        }
+    }
+
+    #[test]
+    fn token_usage_modal_hierarchy_renders_and_switches_controls() {
+        assert_eq!(format_share(0, 100), None);
+        assert_eq!(format_share(10, 0), None);
+        assert_eq!(format_share(1, 10_000), Some("<0.1%".into()));
+        assert_eq!(format_share(50, 100), Some("50%".into()));
+        assert_eq!(format_share(224_880_000, 398_040_000), Some("56.5%".into()));
+
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(760., 700.));
+        let window = engine::usage::UsageWindow {
+            period: UsagePeriod::Day,
+            total: Some(TokenCounts {
+                input_tokens: 396_470_000,
+                output_tokens: 1_570_000,
+                cache_read_tokens: 388_600_000,
+                cache_write_tokens: 0,
+            }),
+            providers: [
+                engine::usage::ProviderUsage {
+                    provider: Provider::Codex,
+                    counts: Some(TokenCounts {
+                        input_tokens: 223_840_000,
+                        output_tokens: 1_040_000,
+                        cache_read_tokens: 218_970_000,
+                        cache_write_tokens: 0,
+                    }),
+                    partial: false,
+                },
+                engine::usage::ProviderUsage {
+                    provider: Provider::Claude,
+                    counts: Some(TokenCounts {
+                        input_tokens: 167_310_000,
+                        output_tokens: 440_034,
+                        cache_read_tokens: 164_810_000,
+                        cache_write_tokens: 0,
+                    }),
+                    partial: false,
+                },
+                engine::usage::ProviderUsage {
+                    provider: Provider::Antigravity,
+                    counts: Some(TokenCounts {
+                        input_tokens: 5_320_000,
+                        output_tokens: 92_125,
+                        cache_read_tokens: 4_820_000,
+                        cache_write_tokens: 0,
+                    }),
+                    partial: true,
+                },
+            ],
+        };
+
+        for language in Language::ALL {
+            let ctx = egui::Context::default();
+            setup(&ctx);
+            language.apply(&ctx);
+            let showing_account = std::cell::Cell::new(false);
+            let period = std::cell::Cell::new(UsagePeriod::Day);
+            let render = |events| {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        show_quota_modal(ctx, |ui| {
+                            let mut account = showing_account.get();
+                            usage_section_tabs(ui, &mut account);
+                            showing_account.set(account);
+                            ui.add_space(10.);
+                            let periods =
+                                UsagePeriod::ALL.map(|item| (item, language.text(item.label())));
+                            if let Some(next) = segmented_bar(ui, period.get(), &periods) {
+                                period.set(next);
+                            }
+                            ui.add_space(10.);
+                            render_token_usage_window(ui, &window);
+                            false
+                        });
+                    },
+                )
+            };
+            render(vec![]);
+            let output = render(vec![]);
+            let labels: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => {
+                        Some((text.galley.text().to_owned(), text.visual_bounding_rect()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            for expected in [
+                language.text("Token 用量"),
+                language.text("账号额度"),
+                language.text("总消耗"),
+                language.text("各引擎明细"),
+                "Codex",
+                "Claude Code",
+                "Antigravity",
+                "56.5%",
+                "42.1%",
+                "1.4%",
+            ] {
+                assert!(
+                    labels
+                        .iter()
+                        .any(|(text, rect)| text == expected && screen.contains_rect(*rect)),
+                    "Missing or clipped usage label: {expected}"
+                );
+            }
+            let click = |position| {
+                let button = |pressed| egui::Event::PointerButton {
+                    pos: position,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                vec![
+                    egui::Event::PointerMoved(position),
+                    button(true),
+                    button(false),
+                ]
+            };
+            let week_label = language.text(UsagePeriod::Week.label());
+            let week_rect = labels
+                .iter()
+                .find(|(text, _)| text == week_label)
+                .unwrap()
+                .1;
+            render(click(week_rect.center()));
+            assert_eq!(period.get(), UsagePeriod::Week);
+
+            let account_label = language.text("账号额度");
+            let account_rect = labels
+                .iter()
+                .find(|(text, _)| text == account_label)
+                .unwrap()
+                .1;
+            render(click(account_rect.center()));
+            assert!(showing_account.get());
+        }
+    }
+}
+
+#[cfg(test)]
+mod approval_tests {
+    use super::*;
+
+    #[test]
+    fn confirmation_card_renders_and_submits_provider_options_and_binary_decisions() {
+        let ctx = egui::Context::default();
+        setup(&ctx);
+        Language::English.apply(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(270., 280.));
+        let command_text = "git status --short";
+        let details = serde_json::to_string_pretty(&serde_json::json!({
+            "name": "run_command",
+            "kind": "execute",
+            "rawInput": {"CommandLine": command_text, "BypassSandbox": true, "toolSummary": "Inspect Git status"},
+        })).unwrap();
+        let mut approval = Approval {
+            id: "request-1".into(),
+            title: "Run shell command".into(),
+            details: details.clone(),
+            options: [
+                ("a", "Let this command run once", "allow_once"),
+                ("b", "Remember this command", "allow_always"),
+                ("c", "Reject this command", "reject_once"),
+                ("d", "Always reject this command", "reject_always"),
+            ]
+            .map(|(id, label, kind)| engine::ApprovalOption {
+                id: id.into(),
+                label: label.into(),
+                kind: kind.into(),
+            })
+            .into(),
+        };
+        let render = |approval: &Approval, events| {
+            let mut command = None;
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        command = render_approval(ui, approval, false);
+                    });
+                    show_approval_details(ctx, Some(approval), None);
+                },
+            );
+            let labels: BTreeMap<_, _> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => {
+                        Some((text.galley.text().to_owned(), text.visual_bounding_rect()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            (command, labels)
+        };
+        let click = |position| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos: position,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            vec![
+                egui::Event::PointerMoved(position),
+                button(true),
+                button(false),
+            ]
+        };
+
+        let (decision, labels) = render(&approval, vec![]);
+        assert!(decision.is_none());
+        assert!(labels.contains_key("Run command"));
+        assert!(labels.contains_key(command_text));
+        assert!(!labels.contains_key(&details));
+        assert!(!labels.contains_key("Your answer is needed"));
+        for option in &approval.options {
+            assert!(screen.contains_rect(labels[&option.label]));
+        }
+        assert!(
+            labels[&approval.options[0].label].top() < labels[&approval.options[3].label].top()
+        );
+        let (decision, _) = render(&approval, click(labels[command_text].center()));
+        assert!(decision.is_none());
+        let (decision, expanded) = render(&approval, vec![]);
+        assert!(decision.is_none());
+        assert!(expanded.contains_key("Approval details"));
+        assert!(expanded.contains_key(&details));
+        render(
+            &approval,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let (_, labels) = render(&approval, vec![]);
+        assert!(!labels.contains_key(&details));
+        let (decision, _) = render(
+            &approval,
+            click(labels[&approval.options[1].label].center()),
+        );
+        assert!(
+            matches!(decision, Some(RunCommand::ApproveOption { approval_id, option_id })
+            if approval_id == "request-1" && option_id == "b")
+        );
+
+        approval.id = "request-2".into();
+        approval.options.clear();
+        let (decision, labels) = render(&approval, vec![]);
+        assert!(decision.is_none());
+        assert!(labels.contains_key("Allow once"));
+        let (decision, _) = render(&approval, click(labels["Deny"].center()));
+        assert!(
+            matches!(decision, Some(RunCommand::Approve { approval_id, allow: false })
+            if approval_id == "request-2")
+        );
+    }
+}
+
+#[cfg(test)]
+mod sidebar_tests {
+    use super::*;
+
+    #[test]
+    fn sidebar_rows_keep_text_separated_and_inside_padding() {
+        let title = "App内打开文件并支持MD渲染与源码切换";
+        let detail = "Claude Code";
+        let unmarked = SidebarAttention::default();
+        let marked = SidebarAttention {
+            reply: true,
+            error: true,
+            approval: true,
+        };
+        for scale in [1., 2.] {
+            for (indent, running, attention) in [
+                (0., true, unmarked),
+                (17., true, unmarked),
+                (17., false, unmarked),
+                (17., true, marked),
+                (17., false, marked),
+            ] {
+                let ctx = egui::Context::default();
+                setup(&ctx);
+                let mut input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(240., 120.))),
+                    time: Some(0.5),
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(scale);
+                let mut row = Rect::NOTHING;
+                let output = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        row = ui
+                            .scope(|ui| {
+                                sidebar_row(ui, title, detail, true, indent, running, attention);
+                            })
+                            .response
+                            .rect;
+                    });
+                });
+                let text_shape = |value: &str| {
+                    output
+                        .shapes
+                        .iter()
+                        .find_map(|shape| match &shape.shape {
+                            egui::Shape::Text(text) if text.galley.text() == value => Some(text),
+                            _ => None,
+                        })
+                        .expect("sidebar text should be painted")
+                };
+                let title_shape = text_shape(title);
+                let detail_shape = text_shape(detail);
+                let title_bounds = title_shape.visual_bounding_rect();
+                let detail_bounds = detail_shape.visual_bounding_rect();
+                assert_eq!(row.height(), 50.);
+                assert_eq!(title_shape.galley.rows.len(), 1);
+                assert!(
+                    title_shape.galley.elided,
+                    "long titles should truncate: scale={scale}, indent={indent}, row={row:?}, title={title_bounds:?}"
+                );
+                assert!(title_bounds.top() >= row.top() + 5.);
+                assert!(detail_bounds.top() - title_bounds.bottom() >= 4.);
+                assert!(detail_bounds.bottom() <= row.bottom() - 5.);
+                let left = row.left() + indent + 9.;
+                let right = row.right()
+                    - 9.
+                    - if running { 25. } else { 0. }
+                    - 18. * attention.marks().count() as f32;
+                for bounds in [title_bounds, detail_bounds] {
+                    // Glyph bearings can extend slightly past their layout box.
+                    assert!(bounds.left() >= left - 1.);
+                    assert!(bounds.right() <= right + 1.);
+                }
+                let spinner = output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Path(path) if path.stroke.width == 3. => {
+                        Some(path.visual_bounding_rect())
+                    }
+                    _ => None,
+                });
+                assert_eq!(spinner.is_some(), running);
+                if let Some(spinner) = spinner {
+                    assert!(row.contains_rect(spinner));
+                    assert!(spinner.left() > title_bounds.right().max(detail_bounds.right()));
+                }
+                let palette = Palette::from_context(&ctx);
+                let markers = output
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::Shape::Circle(circle)
+                            if circle.radius == 3.5 && circle.fill == palette.accent =>
+                        {
+                            Some(circle.visual_bounding_rect())
+                        }
+                        egui::Shape::Circle(circle)
+                            if circle.radius == 5.5 && circle.stroke.color == palette.danger =>
+                        {
+                            Some(circle.visual_bounding_rect())
+                        }
+                        egui::Shape::Rect(rect) if rect.stroke.color == palette.approval => {
+                            Some(rect.visual_bounding_rect())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(markers.len(), attention.marks().count());
+                for marker in markers {
+                    assert!(row.contains_rect(marker));
+                    assert!(marker.left() > title_bounds.right().max(detail_bounds.right()));
+                }
+            }
+        }
+    }
+}
+
+
+#[cfg(test)]
+#[test]
+fn sending_label_sits_left_of_copy_outside_the_prompt_bubble() {
+    let ctx = egui::Context::default();
+    Language::English.apply(&ctx);
+    let render = |prompt, sending: bool| {
+        ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_prompt_with_delivery(ui, prompt, sending.then_some(PromptDelivery::Sending));
+            });
+        })
+    };
+    let bubble = |output: &egui::FullOutput| {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Rect(rect) if rect.fill == Palette::from_context(&ctx).soft => {
+                Some(rect.rect)
+            }
+            _ => None,
+        })
+    };
+    let sending = |output: &egui::FullOutput| {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == "Sending" => {
+                Some(text.visual_bounding_rect())
+            }
+            _ => None,
+        })
+    };
+    let pending = render("x", true);
+    let frame = bubble(&pending).unwrap();
+    let label = sending(&pending).unwrap();
+    let copy_icon = pending
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Path(path) => Some(path.visual_bounding_rect()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(label.top() >= frame.bottom());
+    assert!(label.right() < copy_icon.left());
+    assert!(label.y_range().contains(copy_icon.center().y));
+    let delivered = render("x", false);
+    assert_eq!(bubble(&delivered), Some(frame));
+    assert!(sending(&delivered).is_none());
+
+    let attachment_only = render("", true);
+    assert!(sending(&attachment_only).is_some());
+    assert!(bubble(&attachment_only).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn outgoing_status_is_drawn_with_the_message_even_without_prompt_text() {
+    let ctx = egui::Context::default();
+    let output = ctx.run(egui::RawInput::default(), |ctx| {
+        Language::English.apply(ctx);
+        egui::CentralPanel::default().show(ctx, |ui| {
+            render_prompt_with_delivery(ui, "Pending prompt", Some(PromptDelivery::Sending));
+            render_prompt_with_delivery(
+                ui,
+                "",
+                Some(PromptDelivery::Notice {
+                    label: "发送失败",
+                    detail: Some("Run stopped"),
+                    failed: true,
+                    editable: true,
+                    retryable: true,
+                }),
+            );
+        });
+    });
+    let labels: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.text()),
+            _ => None,
+        })
+        .collect();
+    assert!(labels.contains(&"Pending prompt"));
+    assert!(labels.contains(&"Sending"));
+    assert!(labels.contains(&"Failed to send · Run stopped"));
+    assert!(labels.contains(&"Edit message"));
+}
+
+
+#[cfg(test)]
+#[test]
+fn message_copy_icon_resets_while_the_pointer_stays_on_it() {
+    let ctx = egui::Context::default();
+    let render = |time, events| {
+        ctx.run(
+            egui::RawInput {
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| copy_message(ui, "message"));
+            },
+        )
+    };
+    let icon_points = |frame: &egui::FullOutput| {
+        frame
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Path(path) => Some(path.points.clone()),
+                _ => None,
+            })
+            .expect("painted message action icon")
+    };
+    let copy = icon_points(&render(0.0, Vec::new()));
+    let position = egui::Rect::from_points(&copy).center();
+    let button = |pressed| egui::Event::PointerButton {
+        pos: position,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let clicked = render(
+        1.0,
+        vec![
+            egui::Event::PointerMoved(position),
+            button(true),
+            button(false),
+        ],
+    );
+    assert!(clicked.platform_output.commands.iter().any(|command| {
+        matches!(command, egui::OutputCommand::CopyText(text) if text == "message")
+    }));
+    let check = icon_points(&render(1.05, Vec::new()));
+    assert_ne!(check, copy);
+    assert_eq!(icon_points(&render(3.99, Vec::new())), check);
+    assert_eq!(icon_points(&render(4.0, Vec::new())), copy);
+}
+
+
+#[cfg(test)]
+#[test]
+fn wide_markdown_table_does_not_expand_chat_or_prevent_scrolling() {
+    let ctx = egui::Context::default();
+    setup(&ctx);
+    let mut cache = egui_commonmark::CommonMarkCache::default();
+    let mut files = files::FileViewer::default();
+    let paragraph = "这段聊天正文包含一行连续的中文内容，用来检查窗口内的自动换行。".repeat(4);
+    let cell = "a long table cell with many words ".repeat(12);
+    let reply = format!("| Result | Details |\n| --- | --- |\n| OK | {cell} |\n\n{paragraph}");
+    let work = Work::default();
+    let cwd = Path::new("/tmp");
+    let mut render = |events| {
+        let mut scroll = None;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(960., 360.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    scroll = Some(
+                        egui::ScrollArea::vertical()
+                            .stick_to_bottom(true)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                centered(ui, COLUMN, |ui| {
+                                    ui.add_space(400.);
+                                    for (index, text) in
+                                        [&reply, &paragraph].into_iter().enumerate()
+                                    {
+                                        ui.push_id(("message", index), |ui| {
+                                            render_reply(
+                                                ui,
+                                                &mut cache,
+                                                &mut files,
+                                                text,
+                                                &work,
+                                                ReplyFileLinks::Local(cwd),
+                                                None,
+                                            );
+                                        });
+                                    }
+                                });
+                            }),
+                    );
+                });
+            },
+        );
+        (output, scroll.unwrap())
+    };
+    render(Vec::new());
+    let (output, bottom) = render(Vec::new());
+    assert!(bottom.state.offset.y > 0.);
+    assert!(
+        bottom.content_size.x <= bottom.inner_rect.width(),
+        "chat exceeds the viewport: {:?}",
+        bottom.content_size,
+    );
+    let mut paragraphs = 0;
+    for clipped in &output.shapes {
+        if let egui::Shape::Text(text) = &clipped.shape
+            && text.galley.text() == paragraph
+        {
+            assert!(text.galley.rows.len() > 1);
+            assert!(text.galley.size().x <= COLUMN + 1.);
+            paragraphs += 1;
+        }
+    }
+    assert_eq!(paragraphs, 2);
+
+    let table_cell = |output: &egui::FullOutput| {
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| {
+                if let egui::Shape::Text(text) = &clipped.shape
+                    && text.galley.text() == cell.trim_end()
+                {
+                    Some((text.pos, clipped.clip_rect))
+                } else {
+                    None
+                }
+            })
+            .expect("the long table cell should be rendered")
+    };
+    let (table_origin, table_clip) = table_cell(&output);
+    let pointer = table_origin + vec2(15., 8.);
+    assert!(table_clip.contains(pointer));
+    assert!(table_clip.width() <= COLUMN + 2. * ctx.style().visuals.clip_rect_margin + 1.);
+    let (_, scrolled) = render(vec![
+        egui::Event::PointerMoved(pointer),
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(-100., 0.),
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]);
+    assert_eq!(scrolled.state.offset.y, bottom.state.offset.y);
+    let (output, _) = render(Vec::new());
+    assert!(table_cell(&output).0.x < table_origin.x);
+
+    let (_, scrolled) = render(vec![
+        egui::Event::PointerMoved(pointer),
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0., 100.),
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]);
+    assert!(scrolled.state.offset.y < bottom.state.offset.y);
+}
+
+#[cfg(test)]
+#[test]
+fn expanded_work_panel_renders_thinking_markdown() {
+    let ctx = egui::Context::default();
+    setup(&ctx);
+    ctx.memory_mut(|memory| memory.set_everything_is_visible(true));
+    let mut cache = egui_commonmark::CommonMarkCache::default();
+    let mut files = files::FileViewer::default();
+    let steps = [Step::thinking(
+        "thought".into(),
+        StepStatus::Complete,
+        "**Checking files**",
+    )];
+    let output = ctx.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            render_work_steps(
+                ui,
+                &mut cache,
+                &mut files,
+                &steps,
+                ReplyFileLinks::Local(Path::new("/tmp")),
+            );
+        });
+    });
+    let labels = output.shapes.iter().filter_map(|shape| {
+        if let egui::Shape::Text(text) = &shape.shape {
+            Some(text.galley.text())
+        } else {
+            None
+        }
+    });
+    assert!(labels.clone().any(|text| text == "思考"));
+    assert!(labels.clone().any(|text| text == "Checking files"));
+    assert!(!labels.clone().any(|text| text.contains("**")));
+}
+

@@ -199,18 +199,20 @@ impl DesktopUpdates {
         settings_row(ui, &version_label, description.as_deref(), |ui| {
             match &self.state {
                 State::Available(_) => {
-                    if can_check
-                        && ui
+                    download = settings_primary_button(ui, language.text("下载更新")).clicked();
+                    if can_check {
+                        ui.add_space(4.);
+                        if ui
                             .add(
                                 Button::new(language.text("检查更新"))
                                     .corner_radius(7)
                                     .min_size(vec2(0., 28.)),
                             )
                             .clicked()
-                    {
-                        check = true;
+                        {
+                            check = true;
+                        }
                     }
-                    download = settings_primary_button(ui, language.text("下载更新")).clicked();
                 }
                 State::Ready(_) => {
                     restart = settings_primary_button(ui, language.text("重启并更新")).clicked();
@@ -235,13 +237,14 @@ impl DesktopUpdates {
             let progress = received as f32 / release.size.max(1) as f32;
             egui::Frame::new()
                 .inner_margin(Margin {
-                    bottom: 9,
+                    bottom: 12,
                     ..Margin::ZERO
                 })
                 .show(ui, |ui| {
                     ui.add(
                         egui::ProgressBar::new(progress)
-                            .desired_height(18.)
+                            .desired_height(16.)
+                            .fill(palette.accent)
                             .show_percentage(),
                     );
                 });
@@ -249,7 +252,7 @@ impl DesktopUpdates {
         if let Some(notice) = self.notice {
             egui::Frame::new()
                 .inner_margin(Margin {
-                    bottom: 9,
+                    bottom: 12,
                     ..Margin::ZERO
                 })
                 .show(ui, |ui| {
@@ -265,7 +268,7 @@ impl DesktopUpdates {
         }
         settings_divider(ui);
         egui::Frame::new()
-            .inner_margin(Margin::symmetric(0, 8))
+            .inner_margin(Margin::symmetric(0, 11))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.hyperlink_to(

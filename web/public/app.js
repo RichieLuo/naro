@@ -1,4 +1,14 @@
 import {createConversationHelpers} from "/smart-teams.js";
+import {createHistoryStore} from "/app/history-store.js";
+import {createRemotePicker} from "/app/remote-picker.js";
+import {createMarkdownPreview} from "/app/markdown-preview.js";
+import {createAgentsModule} from "/app/agents.js";
+import {createGitModule} from "/app/git.js";
+import {createModelsModule} from "/app/models.js";
+import {createSessionSurfaces} from "/app/session-surfaces.js";
+import {createUsageModule} from "/app/usage.js";
+import {createCryptoHelpers} from "/app/crypto.js";
+import {createScanner} from "/app/scanner.js";
 
 const engines = {
   codex: {label: "Codex", short: "Codex", steering: true},
@@ -34,26 +44,9 @@ let filter = "all";
 let provider = "codex";
 let view = emptyView(provider);
 let histories = new Map();
-let models = new Map();
-let modelRequests = new Map();
-let modelLoading = new Set();
-const modelChecked = new Set();
-const modelRetryAt = new Map();
-const modelRetryDelay = 30_000;
-const modelErrors = new Map();
 const projectsOpen = new Map();
 const recoveredWithdrawals = new Map();
 const outgoingMessages = new Map();
-const recentHistory = new Map();
-const historyMemoryLimit = 8;
-const historyDiskLimit = 24;
-const historyMemoryEntryBytes = 2 * 1024 * 1024;
-const historyDiskEntryBytes = 24 * 1024 * 1024;
-const historyDiskBytes = 96 * 1024 * 1024;
-let historyDatabase;
-let modelPanelKey = "";
-let permissionPanelKey = "";
-let permissionWrite = Promise.resolve();
 let running = [];
 const finishedRuns = new Set();
 let attention = new Map();
@@ -99,7 +92,6 @@ const deviceDialog = $("device-dialog");
 const scanDialog = $("scan-dialog");
 const scanVideo = $("scan-video");
 const scanStatus = $("scan-status");
-let scanSession = null;
 const privacyDialog = $("privacy-dialog");
 const agentDialog = $("agent-detail");
 const clientIdsKey = "narolink.client-ids.v2";
@@ -113,119 +105,6 @@ let supportsAccountLinking = false;
 let startingAccountLink = false;
 let pendingAccountLink = null;
 let activePairingPoll = null;
-let webCryptoDb = null;
-
-function isLoopbackOrigin() {
-  return location.protocol === "http:" && ["127.0.0.1", "[::1]", "localhost"].includes(location.hostname);
-}
-
-function savedClientIds() {
-  try {
-    return new Map(Object.entries(JSON.parse(localStorage.getItem(clientIdsKey) || "{}")));
-  } catch {
-    return new Map();
-  }
-}
-
-function rememberClientId(scope, clientId) {
-  const map = savedClientIds();
-  if (!clientId) map.delete(scope);
-  else map.set(scope, clientId);
-  localStorage.setItem(clientIdsKey, JSON.stringify(Object.fromEntries(map)));
-}
-
-function toBase64Url(bytes) {
-  let binary = "";
-  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
-  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
-
-function openCryptoDb() {
-  webCryptoDb ??= new Promise(resolve => {
-    const req = indexedDB.open("naro-client-crypto-v2", 1);
-    req.onupgradeneeded = () => { req.result.createObjectStore("keys"); };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => resolve(null);
-  }).catch(() => null);
-  return webCryptoDb;
-}
-
-async function getOrCreateWebKeypair() {
-  if (!crypto?.subtle) throw new Error("当前浏览器环境不支持 Web Crypto 安全密钥（需要 HTTPS）。");
-  const db = await openCryptoDb();
-  if (db) {
-    const existing = await new Promise(resolve => {
-      const tx = db.transaction("keys", "readonly");
-      const req = tx.objectStore("keys").get("p256");
-      req.onsuccess = () => resolve(req.result || null);
-      req.onerror = () => resolve(null);
-    });
-    if (existing?.privateKey && existing?.publicKeyRaw instanceof Uint8Array) {
-      return existing;
-    }
-  }
-  const pair = await crypto.subtle.generateKey(
-    {name: "ECDSA", namedCurve: "P-256"},
-    false,
-    ["sign", "verify"]
-  );
-  const rawPub = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey));
-  const record = {privateKey: pair.privateKey, publicKeyRaw: rawPub, publicKeyB64: toBase64Url(rawPub)};
-  if (db) {
-    await new Promise(resolve => {
-      const tx = db.transaction("keys", "readwrite");
-      tx.objectStore("keys").put(record, "p256");
-      tx.oncomplete = tx.onerror = tx.onabort = () => resolve();
-    });
-  }
-  return record;
-}
-
-async function signWebMessage(messageBytes) {
-  const {privateKey} = await getOrCreateWebKeypair();
-  const sig = await crypto.subtle.sign({name: "ECDSA", hash: "SHA-256"}, privateKey, messageBytes);
-  return toBase64Url(new Uint8Array(sig));
-}
-
-function concatBytes(...parts) {
-  const total = parts.reduce((acc, p) => acc + p.length, 0);
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const p of parts) {
-    out.set(p, offset);
-    offset += p.length;
-  }
-  return out;
-}
-
-function parseV2Invite(raw) {
-  const text = (raw || "").trim();
-  const fromToken = (scopePath, token) => {
-    const parts = token.split(".");
-    if (parts.length !== 3 || parts[0] !== "v2" || !/^[\da-f]{32}$/.test(parts[1]) || parts[2].length < 32) {
-      return null;
-    }
-    return {scope: scopePath, invite_id: parts[1], invite_secret: parts[2]};
-  };
-  if (text.startsWith("v2.")) {
-    return devicePrefix ? fromToken(deviceScope, text) : null;
-  }
-  const url = connectionAddress(text);
-  if (!url || !url.hash.startsWith("#invite=")) return null;
-  if (url.origin !== location.origin) return null;
-  const parsed = fromToken(url.pathname, url.hash.slice(8));
-  return parsed ? {...parsed, url} : null;
-}
-
-function browserClientName() {
-  const ua = navigator.userAgent || "";
-  if (/iPhone/i.test(ua)) return "iPhone 浏览器";
-  if (/iPad/i.test(ua)) return "iPad 浏览器";
-  if (/Android/i.test(ua)) return "Android 浏览器";
-  if (/Macintosh/i.test(ua)) return "Mac 浏览器";
-  if (/Windows/i.test(ua)) return "Windows 浏览器";
-  return "网页浏览器";
-}
 
 async function openPrivacyDialog() {
   privacyDialog.showModal();
@@ -539,43 +418,7 @@ const settingsPage = $("settings-page");
 const settingsContent = $("settings-content");
 const settingsScroll = $("settings-scroll");
 let dismissSettingsMenu = null;
-const filePreviewDialog = $("file-preview");
-let filePreview = null;
-// A page is bound to one device. Keep image bytes in memory for its pairing only.
-const chatImages = new Map();
-const chatImageRequests = new Map();
-const chatImageLimit = 64;
-const chatImageByteLimit = 48 * 1024 * 1024;
-let chatImageBytes = 0;
-let remoteFileAccess;
-const workspaceImageThumbnails = new WeakMap();
-const pendingThumbnails = new WeakMap();
-const thumbnailUrls = new WeakMap();
-const thumbnailObserver = new IntersectionObserver(entries => {
-  for (const {target, isIntersecting} of entries) {
-    if (!isIntersecting) continue;
-    const load = pendingThumbnails.get(target);
-    stopObservingThumbnail(target);
-    if (target.isConnected) load?.();
-  }
-}, {rootMargin: "240px"});
-const quotaPage = $("quota-page");
-let usageSection = null;
-let tokenPeriod = "24h";
-let tokenRequest = 0;
-const usageReports = new Map();
-const usageRequests = new Map();
-const usageRefreshInterval = 30_000;
-let quotaDate;
-let quotaAmount;
-let quotaProvider = "codex";
-let quotaRequest = 0;
 let chatScroll = null;
-let quotaResetCount = null;
-let quotaLoadFailed = false;
-let quotaResetAttempt = null;
-let quotaResetNotice = "";
-const quotaResetKey = "narolink.quota-reset" + devicePrefix;
 let deviceName = savedDevices().get(deviceScope) || "";
 let questionForm = null;
 let promptComposing = false;
@@ -607,10 +450,6 @@ function applyLanguage(selected) {
   for (const btn of document.querySelectorAll(".gate-lang-btn")) {
     btn.setAttribute("aria-pressed", String(btn.dataset.lang === language));
   }
-  quotaDate = new Intl.DateTimeFormat(language, {
-    month: "long", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
-  });
-  quotaAmount = new Intl.NumberFormat(language, {maximumFractionDigits: 2});
   for (const [node, source] of staticText) setText(node, t(source));
   for (const [node, name, source] of staticAttributes) node.setAttribute(name, t(source));
   renderLanguageChoice(language);
@@ -624,12 +463,7 @@ function applyLanguage(selected) {
     for (const field of questionForm?.fields ?? []) field.translate();
     paint();
     if (typeof renderGit === "function") renderGit();
-    if (usageSection) labelUsageRefresh();
-    if (usageSection === "tokens") renderTokenUsage();
-    else if (usageSection === "quota") {
-      const cached = usageReports.get("/quotas/" + quotaProvider);
-      if (cached) renderAccountQuota(cached.value);
-      renderQuotaReset();
+    usageUI.onLanguageChanged(language);
     }
   }
 }
@@ -731,179 +565,6 @@ function deviceRows(accountDevices, saved = new Map()) {
   return rows;
 }
 
-function openHistoryDatabase() {
-  historyDatabase ??= new Promise(resolve => {
-    const request = indexedDB.open("narolink-conversation-history", 1);
-    request.onupgradeneeded = () => {
-      request.result.createObjectStore("transcripts");
-      request.result.createObjectStore("entries");
-    };
-    request.onsuccess = () => {
-      const database = request.result;
-      database.onversionchange = () => database.close();
-      resolve(database);
-    };
-    request.onerror = request.onblocked = () => resolve(null);
-  }).catch(() => null);
-  return historyDatabase;
-}
-
-async function withHistoryStore(action) {
-  try {
-    const database = await openHistoryDatabase();
-    if (!database) return;
-    return await new Promise((resolve, reject) => {
-      const transaction = database.transaction(["transcripts", "entries"], "readwrite");
-      const request = action(transaction.objectStore("transcripts"), transaction.objectStore("entries"));
-      transaction.oncomplete = () => resolve(request?.result);
-      transaction.onabort = () => reject(transaction.error);
-    });
-  } catch {
-    // History remains available from the computer when browser storage is unavailable.
-  }
-}
-
-function historyKey(target) {
-  return [deviceScope, target.provider, target.sessionId];
-}
-
-function recentHistoryKey(target) {
-  return JSON.stringify(target.sessionId ? historyKey(target) : [deviceScope, target.provider, "run", target.run]);
-}
-
-function updateRecentHistory(key, update) {
-  const entry = {...recentHistory.get(key), ...update};
-  recentHistory.delete(key);
-  if (entry.transcript || entry.live) recentHistory.set(key, entry);
-  if (recentHistory.size > historyMemoryLimit) recentHistory.delete(recentHistory.keys().next().value);
-}
-
-function rememberRecentHistory(target, transcript) {
-  updateRecentHistory(recentHistoryKey(target), {transcript});
-}
-
-function rememberVisibleRun(target) {
-  if (!target.sessionId && !target.run) return;
-  const {snapshot, earlierRuns, turnClockStartedAt} = target;
-  const live = (snapshot || earlierRuns.length) && new Blob([JSON.stringify([snapshot, earlierRuns])]).size <= historyMemoryEntryBytes
-    ? {snapshot, earlierRuns, turnClockStartedAt, engine: activeTargetProvider(target), fast: target.fast, fastModel: target.fastModel}
-    : null;
-  updateRecentHistory(recentHistoryKey(target), {live});
-}
-
-function restoreHistory(target, transcript) {
-  const revision = transcript.revision ?? null;
-  if (target.historyRevision !== revision || target.messages.length !== transcript.messages.length) {
-    target.finishedTurnElapsed = null;
-  }
-  target.messages = transcript.messages;
-  if (Array.isArray(transcript.agents)) target.historyAgents = transcript.agents;
-  target.historyRevision = revision;
-  target.historyModel = transcript.model ?? null;
-  target.historyWarning = target.warning = transcript.warning ?? "";
-  target.historyLoaded = true;
-}
-
-function saveHistory(target, transcript) {
-  const key = historyKey(target);
-  const payload = JSON.stringify(transcript);
-  const bytes = payload.length > historyDiskEntryBytes ? Infinity : new Blob([payload]).size;
-  rememberRecentHistory(target, bytes <= historyMemoryEntryBytes ? transcript : null);
-  if (bytes > historyDiskEntryBytes) {
-    forgetHistory(target);
-    return;
-  }
-  void withHistoryStore((records, entries) => {
-    const stored = records.get(key);
-    stored.onsuccess = () => {
-      if (stored.result?.payload === payload) return;
-      records.put({payload, bytes}, key);
-      entries.put({key, bytes, touched: Date.now()}, key);
-      const all = entries.getAll();
-      all.onsuccess = () => {
-        const ordered = all.result.sort((a, b) => b.touched - a.touched);
-        let total = 0;
-        for (const [index, entry] of ordered.entries()) {
-          total += entry.bytes;
-          if (index >= historyDiskLimit || total > historyDiskBytes) {
-            records.delete(entry.key);
-            entries.delete(entry.key);
-          }
-        }
-      };
-    };
-  });
-}
-
-function touchHistoryEntry(entries, key) {
-  const request = entries.get(key);
-  request.onsuccess = () => {
-    if (request.result) entries.put({...request.result, touched: Date.now()}, key);
-  };
-}
-
-async function readHistory(target) {
-  const key = historyKey(target);
-  const record = await withHistoryStore((records, entries) => {
-    touchHistoryEntry(entries, key);
-    return records.get(key);
-  });
-  if (record) {
-    try {
-      const transcript = JSON.parse(record.payload);
-      if (Array.isArray(transcript?.messages)) return {transcript, bytes:record.bytes};
-    } catch {}
-  }
-}
-
-function restoreRecentHistory(target) {
-  const key = recentHistoryKey(target);
-  const cached = recentHistory.get(key);
-  if (!cached) return;
-  updateRecentHistory(key);
-  if (cached.transcript) restoreHistory(target, cached.transcript);
-  const live = cached.live;
-  if (!live) return;
-  target.earlierRuns = live.earlierRuns.slice();
-  if (!live.snapshot) return;
-  if (live.snapshot.status === "running" && finishedRuns.has(live.snapshot.id)) return;
-  if (target.run && target.run !== live.snapshot.id) {
-    retainEarlierRun(target, live.snapshot);
-    return;
-  }
-  target.snapshot = live.snapshot;
-  target.runModel = live.snapshot.model ?? target.runModel;
-  target.runProvider = live.snapshot.active_provider ?? target.runProvider;
-  target.turnClockStartedAt = live.turnClockStartedAt;
-  if (!target.sessionId && activeTargetProvider(target) === live.engine) {
-    target.fast = live.fast;
-    target.fastModel = live.fastModel;
-  }
-  if (live.snapshot.status === "running") {
-    target.run = live.snapshot.id;
-    target.busy = true;
-    target.restoringRun = true;
-  } else {
-    target.run = null;
-    target.busy = false;
-    target.lastFinished = live.snapshot.id;
-  }
-}
-
-function forgetHistory(target = null) {
-  if (target) {
-    const key = historyKey(target);
-    recentHistory.delete(JSON.stringify(key));
-  } else {
-    recentHistory.clear();
-  }
-  void withHistoryStore((records, entries) => {
-    const selector = target ? historyKey(target) : IDBKeyRange.bound([deviceScope], [deviceScope, []]);
-    records.delete(selector);
-    entries.delete(selector);
-  });
-}
-
 function showDevices() {
   const render = () => {
     const saved = savedDevices();
@@ -939,104 +600,6 @@ function connectionAddress(value) {
   return null;
 }
 
-function stopScanner() {
-  const session = scanSession;
-  if (!session) return;
-  scanSession = null;
-  clearTimeout(session.timer);
-  session.worker?.terminate();
-  scanVideo.srcObject?.getTracks().forEach(track => track.stop());
-  scanVideo.srcObject = null;
-}
-
-function closeScanner() {
-  stopScanner();
-  scanDialog.close();
-}
-
-async function startScanner() {
-  if (scanDialog.open) return;
-  scanDialog.showModal();
-  if (!navigator.mediaDevices?.getUserMedia) {
-    notice(scanStatus, "此浏览器无法使用相机。可以使用手机系统相机扫码，或手动连接。");
-    return;
-  }
-
-  const session = {worker: null, timer: null};
-  scanSession = session;
-  const fail = message => {
-    if (scanSession !== session) return;
-    stopScanner();
-    notice(scanStatus, message);
-  };
-  notice(scanStatus, "正在打开相机…");
-  try {
-    const stream = await navigator.mediaDevices.getUserMedia({video: {facingMode: {ideal: "environment"}}, audio: false});
-    if (scanSession !== session) {
-      stream.getTracks().forEach(track => track.stop());
-      return;
-    }
-    scanVideo.srcObject = stream;
-    await scanVideo.play();
-    if (scanSession !== session) return;
-    for (const track of stream.getVideoTracks()) {
-      track.addEventListener("ended", () => fail("相机已关闭，请关闭扫码窗口后重试。"));
-    }
-
-    const canvas = document.createElement("canvas");
-    const context = canvas.getContext("2d", {willReadFrequently: true});
-    if (!context) throw new Error("Camera frames are unavailable");
-    const worker = new Worker("/qr-worker.js");
-    session.worker = worker;
-    const nextFrame = () => { session.timer = setTimeout(readFrame, 120); };
-    function readFrame() {
-      if (scanSession !== session) return;
-      const {videoWidth, videoHeight, readyState} = scanVideo;
-      if (readyState < 2 || !videoWidth || !videoHeight) return nextFrame();
-      const scale = Math.min(1, 720 / Math.max(videoWidth, videoHeight));
-      const width = Math.max(1, Math.round(videoWidth * scale));
-      const height = Math.max(1, Math.round(videoHeight * scale));
-      if (canvas.width !== width || canvas.height !== height) {
-        canvas.width = width;
-        canvas.height = height;
-      }
-      context.drawImage(scanVideo, 0, 0, width, height);
-      const {data} = context.getImageData(0, 0, width, height);
-      worker.postMessage({width, height, data}, [data.buffer]);
-    }
-    worker.addEventListener("message", ({data}) => {
-      if (scanSession !== session) return;
-      if (data) {
-        const url = connectionAddress(data);
-        if (url && (/^#pair=\d{8}$/.test(url.hash) || /^#invite=v2\.[\da-f]{32}\.[A-Za-z0-9_-]{32,}$/.test(url.hash))) {
-          closeScanner();
-          if (deviceDialog.open) deviceDialog.close();
-          if (url.hash.startsWith("#invite=")) {
-            if (url.origin === location.origin && url.pathname === location.pathname) {
-              void startRemoteInvitePairing(parseV2Invite(url.href));
-            } else {
-              location.assign(url.href);
-            }
-            return;
-          }
-          if (!(paired && url.origin === location.origin && url.pathname === location.pathname)) {
-            location.assign(url.href);
-          }
-          return;
-        }
-        notice(scanStatus, "请扫描 Naro 电脑端「设备连接」里的配对二维码。");
-      }
-      nextFrame();
-    });
-    worker.addEventListener("error", () => fail("扫码功能未能加载，请关闭扫码窗口后重试。"));
-    notice(scanStatus, "将电脑「设备连接」里的二维码对准取景框。");
-    readFrame();
-  } catch (problem) {
-    fail(problem.name === "NotAllowedError"
-      ? "请允许浏览器使用相机，或关闭扫码窗口后手动连接。"
-      : "无法打开相机。可以使用手机系统相机扫码，或手动连接。");
-  }
-}
 
 function scopedAsset(path) {
   return path?.startsWith("/api/") ? devicePrefix + path : path;
@@ -1140,9 +703,7 @@ function setPaired(value, name) {
     startNew(provider);
     // Compare once per provider on startup, then reuse throughout this page's lifetime.
     for (const id of providers) if (id !== provider) void loadModels(id);
-    const retryId = savedQuotaReset();
-    if (retryId) quotaResetAttempt = {id: retryId, error: "上一次重置结果尚未确认。"};
-    syncQuotaPage();
+    usageUI.onPairedChanged(true);
     helperUI.setPaired(true);
     refreshHistories(false);
     syncRunning();
@@ -1151,7 +712,7 @@ function setPaired(value, name) {
     forgetHistory();
     clearChatImages();
     releaseThumbnails($("workspace"));
-    remoteFileAccess = undefined;
+    resetRemoteFileAccess();
     stopWatchingRun();
     drawer(false);
     closePicker();
@@ -1159,14 +720,9 @@ function setPaired(value, name) {
     if (filePreviewDialog.open) filePreviewDialog.close();
     closeAgentOverview();
     if (agentDialog.open) agentDialog.close();
-    syncQuotaPage();
+    usageUI.onPairedChanged(false);
     chatScroll = null;
-    usageReports.clear();
-    usageRequests.clear();
-    renderTokenUsage();
     $("quota-details").replaceChildren();
-    quotaResetAttempt = null;
-    quotaResetNotice = "";
     ++inventoryEpoch;
     historyLoading = false;
     clearFiles(view);
@@ -1210,391 +766,6 @@ function restoreChatPage() {
     openQuestion();
   }
   scheduleAttentionRead();
-}
-
-function syncQuotaPage() {
-  const section = paired ? {"#usage": "tokens", "#quota": "quota"}[location.hash] ?? null : null;
-  if (section === usageSection) return;
-  const open = section !== null;
-  const entering = open && !usageSection;
-  usageSection = section;
-  ++quotaRequest;
-  ++tokenRequest;
-  if (entering) {
-    saveChatPage();
-    quotaProvider = view.provider;
-    drawer(false);
-    closePicker();
-    closeComposerSettings();
-    if (deviceDialog.open) deviceDialog.close();
-    if (settingsDialog.open) settingsDialog.close();
-  }
-  quotaPage.hidden = !open;
-  $("rail").hidden = open;
-  $("chat-page").hidden = open;
-  syncRunningSpinners();
-  if (open) {
-    $("token-usage").hidden = section !== "tokens";
-    $("account-quota").hidden = section !== "quota";
-    for (const choice of $("usage-tabs").children) {
-      choice.setAttribute("aria-pressed", String(choice.dataset.usageSection === section));
-    }
-    labelUsageRefresh();
-    $("quota-scroll").scrollTop = 0;
-    if (entering) $("quota-heading").focus({preventScroll: true});
-    if (section === "tokens") loadTokenUsage();
-    else loadQuota();
-    return;
-  }
-  quotaResetCount = null;
-  if (quotaResetAttempt && !quotaResetAttempt.pending && !quotaResetAttempt.error) {
-    quotaResetAttempt = null;
-  }
-  if (chatPageVisible()) {
-    $(narrowLayout.matches ? "open-drawer" : "open-quota").focus({preventScroll: true});
-    restoreChatPage();
-  }
-}
-
-function labelUsageRefresh() {
-  const label = t(usageSection === "tokens" ? "刷新用量" : "刷新额度");
-  const refresh = $("refresh-quota");
-  refresh.setAttribute("aria-label", label);
-  refresh.title = label;
-}
-
-function refreshUsageReport(path, force) {
-  const pending = usageRequests.get(path);
-  if (pending) return pending;
-  const cached = usageReports.get(path);
-  if (!force && cached && performance.now() - cached.updated < usageRefreshInterval) return null;
-  const request = api(path).then(value => {
-    if (usageRequests.get(path) !== request) return null;
-    const report = cached && JSON.stringify(cached.value) === JSON.stringify(value) ? cached.value : value;
-    usageReports.set(path, {value: report, updated: performance.now()});
-    return report;
-  }).finally(() => {
-    if (usageRequests.get(path) === request) usageRequests.delete(path);
-  });
-  usageRequests.set(path, request);
-  return request;
-}
-
-function setUsageRefreshing(refreshing) {
-  const refresh = $("refresh-quota");
-  refresh.disabled = Boolean(refreshing);
-  refresh.classList.toggle("is-spinning", refresh.disabled);
-}
-
-async function loadTokenUsage(force = false) {
-  const request = ++tokenRequest;
-  const status = $("token-status");
-  const cached = usageReports.get("/usage")?.value;
-  const pending = refreshUsageReport("/usage", force);
-  if (cached) renderTokenUsage();
-  setUsageRefreshing(pending);
-  notice(status, !cached && pending ? "正在读取 Token 用量…" : "");
-  if (!pending) return;
-  try {
-    const report = await pending;
-    if (request === tokenRequest && report) {
-      if (report !== cached) renderTokenUsage();
-      notice(status, "");
-    }
-  } catch (problem) {
-    if (request === tokenRequest) {
-      notice(status, problem.status === 404 ? "请更新目标电脑上的 Naro 以查看 Token 用量。" : problem.message);
-    }
-  } finally {
-    if (request === tokenRequest) setUsageRefreshing(false);
-  }
-}
-
-function renderTokenUsage() {
-  const details = $("token-details");
-  const period = usageReports.get("/usage")?.value?.windows?.find(window => window.period === tokenPeriod);
-  if (!period) {
-    details.replaceChildren();
-    return;
-  }
-  const grandTotal = period.total ? period.total.input_tokens + period.total.output_tokens : 0;
-  const anyPartial = period.providers.some(provider => provider.partial);
-
-  const hero = element("section", "", "token-hero");
-  const heroHead = element("div", "", "token-hero-head");
-  heroHead.append(element("h2", t("总消耗")));
-  if (anyPartial) {
-    heroHead.append(element("p", t("部分 Token 记录暂不可用。"), "token-note"));
-  }
-  hero.append(heroHead);
-  if (period.total) {
-    const total = element("strong", formatTokenCount(grandTotal), "token-total");
-    total.title = quotaAmount.format(grandTotal) + " Tokens";
-    total.append(element("small", "Tokens"));
-    hero.append(total);
-    if (grandTotal > 0) {
-      const bar = element("div", "", "token-share-bar");
-      bar.setAttribute("aria-hidden", "true");
-      for (const provider of period.providers) {
-        const count = provider.counts ? provider.counts.input_tokens + provider.counts.output_tokens : 0;
-        if (count <= 0) continue;
-        const seg = element("span", "", "token-share-seg");
-        seg.dataset.provider = provider.provider;
-        seg.style.flex = String(count);
-        const share = formatTokenShare(count, grandTotal);
-        seg.title = `${engines[provider.provider].label} · ${quotaAmount.format(count)} Tokens (${share})`;
-        bar.append(seg);
-      }
-      hero.append(bar);
-    }
-    hero.append(element("div", "", "token-hero-divider"), tokenMetricsList(period.total));
-  } else {
-    hero.append(element("p", t("暂无 Token 记录。"), "token-note"));
-  }
-
-  const sectionTitle = element("h2", t("各引擎明细"), "token-section-title");
-  const breakdown = element("section", "", "token-breakdown");
-  for (const provider of period.providers) {
-    breakdown.append(tokenProviderRow(provider, grandTotal));
-  }
-  details.replaceChildren(hero, sectionTitle, breakdown);
-}
-
-function formatTokenCount(count) {
-  if (count < 1_000_000) return quotaAmount.format(count);
-  // Use B when a value would round to 1,000M.
-  const billions = count >= 999_995_000;
-  const step = billions ? 10_000_000 : 10_000;
-  const hundredths = Math.round(count / step);
-  return quotaAmount.format(hundredths / 100) + (billions ? "B" : "M");
-}
-
-function formatTokenShare(part, total) {
-  if (!total || !part) return "";
-  const tenths = Math.round((part * 1000) / total);
-  if (tenths === 0) return "<0.1%";
-  return tenths % 10 === 0 ? `${tenths / 10}%` : `${(tenths / 10).toFixed(1)}%`;
-}
-
-function tokenMetricsList(counts) {
-  const metrics = element("dl", "", "token-metrics");
-  const fields = [
-    ["输入 Token", counts.input_tokens], ["输出 Token", counts.output_tokens],
-    ["缓存读取", counts.cache_read_tokens], ["缓存写入", counts.cache_write_tokens],
-  ];
-  for (const [name, count] of fields) {
-    const item = element("div");
-    const value = element("dd", formatTokenCount(count), count === 0 ? "is-zero" : "");
-    value.title = quotaAmount.format(count) + " Tokens";
-    item.append(element("dt", t(name)), value);
-    metrics.append(item);
-  }
-  return metrics;
-}
-
-function tokenProviderRow(provider, grandTotal) {
-  const row = element("div", "", "token-provider-row");
-  const counts = provider.counts;
-  const count = counts ? counts.input_tokens + counts.output_tokens : null;
-  const head = element("div", "", "token-provider-head");
-  const name = element("span", "", "token-provider-name");
-  const dot = element("span", "", count && count > 0 ? "token-dot" : "token-dot is-empty");
-  dot.dataset.provider = provider.provider;
-  dot.setAttribute("aria-hidden", "true");
-  name.append(dot, engines[provider.provider].label);
-  head.append(name);
-
-  if (count !== null) {
-    const right = element("span", "", "token-provider-total");
-    const share = formatTokenShare(count, grandTotal);
-    if (share) right.append(element("span", share, "token-share-pill"));
-    const value = element("strong", formatTokenCount(count), count === 0 ? "is-zero" : "");
-    value.title = quotaAmount.format(count) + " Tokens";
-    right.append(value, element("small", "Tokens"));
-    head.append(right);
-  } else {
-    head.append(element("span", t("暂无 Token 记录。"), "token-note"));
-  }
-  row.append(head);
-
-  if (counts) {
-    if (grandTotal > 0) {
-      const bar = element("div", "", "token-row-bar");
-      bar.setAttribute("aria-hidden", "true");
-      if (count > 0) {
-        const fill = element("div", "", "token-row-bar-fill");
-        fill.dataset.provider = provider.provider;
-        fill.style.width = `${Math.max(1.2, (count / grandTotal) * 100)}%`;
-        bar.append(fill);
-      }
-      row.append(bar);
-    }
-    row.append(tokenMetricsList(counts));
-  }
-  if (provider.partial) {
-    row.append(element("p", t("部分 Token 记录暂不可用。"), "token-note"));
-  }
-  return row;
-}
-
-async function loadQuota(force = false) {
-  const request = ++quotaRequest;
-  const selected = quotaProvider;
-  const path = "/quotas/" + selected;
-  const status = $("quota-status");
-  const cached = usageReports.get(path)?.value;
-  const resetting = selected === "codex" && quotaResetAttempt?.pending;
-  const pending = resetting ? null : refreshUsageReport(path, force);
-  setUsageRefreshing(pending);
-  for (const choice of $("quota-engines").children) {
-    choice.setAttribute("aria-pressed", String(choice.value === selected));
-  }
-  quotaLoadFailed = false;
-  renderAccountQuota(cached);
-  const initialStatus = cached
-    ? (cached.limits?.length ? "" : "暂未返回用量窗口。")
-    : (pending ? "正在读取额度…" : "");
-  notice(status, initialStatus);
-  renderQuotaReset();
-  if (!pending) return;
-  try {
-    const quota = await pending;
-    if (request !== quotaRequest || !quota) return;
-    if (quota !== cached) renderAccountQuota(quota, !cached);
-    notice(status, quota.limits?.length ? "" : "暂未返回用量窗口。");
-  } catch (problem) {
-    if (request === quotaRequest) {
-      quotaLoadFailed = true;
-      notice(status, problem.message);
-    }
-  } finally {
-    if (request === quotaRequest) {
-      setUsageRefreshing(false);
-      renderQuotaReset();
-    }
-  }
-}
-
-function renderAccountQuota(quota, animate = false) {
-  const details = $("quota-details");
-  quotaResetCount = quota?.reset_credits ?? null;
-  const rows = document.createDocumentFragment();
-  const animatedMeters = [];
-  const animateMeters = animate && !reducedMotion.matches;
-  for (const limit of quota?.limits ?? []) {
-    const group = element("section", "", "quota-group");
-    group.append(element("h2", t(limit.name)));
-    for (const window of limit.windows) {
-      const row = element("div", "", "quota-window");
-      const heading = element("div", "", "quota-row");
-      const percent = window.remaining_percent;
-      const remaining = percent == null ? quotaAmount.format(window.remaining_amount) : percent + "%";
-      heading.append(element("span", quotaWindow(window.label)), element("strong", t("剩余 {amount}", {amount: remaining})));
-      row.append(heading);
-      if (percent != null) {
-        const meter = element("progress");
-        meter.max = 100;
-        meter.value = animateMeters ? 0 : percent;
-        meter.setAttribute("aria-hidden", "true");
-        row.append(meter);
-        if (animateMeters && percent > 0) animatedMeters.push([meter, percent]);
-      }
-      if (window.resets_at != null) {
-        const reset = new Date(window.resets_at * 1000);
-        if (!Number.isNaN(reset.getTime())) {
-          const time = element("time", t("{time} 重置", {time: quotaDate.format(reset)}));
-          time.dateTime = reset.toISOString();
-          row.append(time);
-        }
-      }
-      group.append(row);
-    }
-    rows.append(group);
-  }
-  const credits = quota?.unlimited_credits ? t("不限") : quota?.credit_balance;
-  if (credits != null) rows.append(quotaSummary(t("积分余额"), credits));
-  details.replaceChildren(rows);
-  if (animatedMeters.length) {
-    const start = performance.now();
-    const step = now => {
-      const elapsed = Math.min(1, (now - start) / 340);
-      const eased = 1 - (1 - elapsed) ** 3;
-      for (const [meter, target] of animatedMeters) meter.value = target * eased;
-      if (elapsed < 1 && animatedMeters[0][0].isConnected) requestAnimationFrame(step);
-    };
-    requestAnimationFrame(step);
-  }
-}
-
-function quotaWindow(label) {
-  // Older hosts send display labels with the duration already interpolated.
-  const parts = label.match(/^(?:(.+) · )?(\d+) (分钟|小时|天)$/);
-  if (!parts) return t(label);
-  const [, name, count, unit] = parts;
-  const duration = t("{count} " + unit, {count});
-  return name ? t(name) + " · " + duration : duration;
-}
-
-function renderQuotaReset() {
-  const attempt = quotaResetAttempt;
-  $("quota-reset").hidden = quotaProvider !== "codex" ||
-    (quotaResetCount === null && !attempt && !quotaResetNotice);
-  notice($("quota-reset-count"), quotaResetCount === null ? "" : t("可用重置次数 {count}", {count: quotaResetCount}));
-  const start = $("start-quota-reset");
-  start.disabled = !(quotaResetCount > 0) || quotaLoadFailed || attempt?.pending || $("refresh-quota").disabled;
-  start.hidden = Boolean(attempt) || quotaResetCount === null;
-  start.setAttribute("aria-expanded", String(Boolean(attempt)));
-  $("quota-reset-confirm").hidden = !attempt;
-  $("cancel-quota-reset").hidden = Boolean(attempt?.pending || attempt?.error);
-  const confirm = $("confirm-quota-reset");
-  confirm.disabled = Boolean(attempt?.pending);
-  setText(confirm, t(attempt?.pending ? "正在重置…" : attempt?.error ? "重试重置" : "确认重置"));
-  notice($("quota-reset-status"), attempt?.error || quotaResetNotice);
-}
-
-function savedQuotaReset() {
-  try { return sessionStorage.getItem(quotaResetKey); }
-  catch { return null; }
-}
-
-function rememberQuotaReset(id) {
-  try {
-    if (id) sessionStorage.setItem(quotaResetKey, id);
-    else sessionStorage.removeItem(quotaResetKey);
-  } catch {}
-}
-
-async function submitQuotaReset() {
-  const attempt = quotaResetAttempt;
-  if (!attempt || attempt.pending || quotaProvider === "codex" && $("refresh-quota").disabled) return;
-  rememberQuotaReset(attempt.id);
-  attempt.pending = true;
-  attempt.error = "";
-  renderQuotaReset();
-  try {
-    const result = await api("/quotas/codex/reset", {idempotency_key: attempt.id});
-    if (savedQuotaReset() === attempt.id) rememberQuotaReset(null);
-    if (quotaResetAttempt !== attempt) return;
-    quotaResetAttempt = null;
-    quotaResetNotice = result.message;
-    quotaResetCount = null;
-    const path = "/quotas/codex";
-    const cached = usageReports.get(path);
-    usageRequests.delete(path);
-    if (cached) usageReports.set(path, {value: {...cached.value, reset_credits: null}, updated: -Infinity});
-    if (usageSection === "quota" && quotaProvider === "codex") loadQuota(true);
-  } catch (problem) {
-    attempt.error = problem.message;
-  } finally {
-    attempt.pending = false;
-    renderQuotaReset();
-  }
-}
-
-function quotaSummary(label, value) {
-  const row = element("div", "", "quota-row quota-summary");
-  row.append(element("span", label), element("strong", value));
-  return row;
 }
 
 async function pair(code) {
@@ -2302,562 +1473,6 @@ async function refreshHistories(force) {
   }
 }
 
-function modelCatalog(value) {
-  const catalog = Array.isArray(value) ? {models: value} : value;
-  if (!Array.isArray(catalog?.models) ||
-      !catalog.models.every(model => model && typeof model.id === "string")) return null;
-  return catalog;
-}
-
-function restoreModelCatalogs() {
-  if (!paired) return;
-  // /access confirms pairing but exposes no auth identifier (the cookie is HttpOnly).
-  // Match history's device scope, and discard catalogs on every known auth boundary.
-  for (const id of providers) {
-    if (models.has(id)) continue;
-    try {
-      const catalog = modelCatalog(JSON.parse(localStorage.getItem(modelCatalogKey(id))));
-      if (catalog) models.set(id, catalog);
-    } catch {}
-  }
-}
-
-function forgetModelCatalogs() {
-  models = new Map();
-  modelRequests = new Map();
-  modelLoading = new Set();
-  modelChecked.clear();
-  modelRetryAt.clear();
-  modelErrors.clear();
-  for (const id of providers) {
-    try { localStorage.removeItem(modelCatalogKey(id)); } catch {}
-  }
-}
-
-function loadModels(id, refresh = false) {
-  if (!paired) return Promise.resolve();
-  const pending = modelRequests;
-  const previous = models.get(id);
-  const active = pending.get(id);
-  if (active) {
-    // A manual refresh can join the startup comparison without issuing another read.
-    if (refresh) modelLoading.add(id);
-    if (activeTargetProvider(view) === id) renderModels();
-    return active;
-  }
-  if (!refresh && (modelChecked.has(id) || Date.now() < (modelRetryAt.get(id) ?? 0))) {
-    if (activeTargetProvider(view) === id) renderModels();
-    return Promise.resolve();
-  }
-  if (refresh || !previous) modelLoading.add(id);
-  modelErrors.delete(id);
-  if (activeTargetProvider(view) === id) renderModels();
-  let changed = false;
-  // Force only the startup comparison and explicit refresh, never session/panel opens.
-  const request = api("/models/" + id + "?settings=true&refresh=true", undefined,
-    {quiet: Boolean(previous) || activeTargetProvider(view) !== id}).then(catalog => {
-    if (pending !== modelRequests) return;
-    const listing = modelCatalog(catalog);
-    if (!listing) throw new Error("无法读取模型列表。");
-    modelChecked.add(id);
-    modelRetryAt.delete(id);
-    modelErrors.delete(id);
-    // Keep the catalog (and existing controls) intact when the comparison is identical.
-    changed = JSON.stringify(previous) !== JSON.stringify(listing);
-    if (changed) {
-      models.set(id, listing);
-      try { localStorage.setItem(modelCatalogKey(id), JSON.stringify(listing)); } catch {}
-    }
-    if (!previous && activeTargetProvider(view) === id && (isNewView(view) || activeTargetProvider(view) !== view.provider)) {
-      retainSupportedModelSelection(view, listing, activeTargetProvider(view) !== view.provider);
-    }
-  }).catch(problem => {
-    if (pending !== modelRequests) return;
-    if (previous) modelChecked.add(id);
-    else {
-      modelRetryAt.set(id, Date.now() + modelRetryDelay);
-      if (activeTargetProvider(view) === id) modelErrors.set(id, problem.message);
-    }
-  }).finally(() => {
-    pending.delete(id);
-    if (pending === modelRequests) {
-      const visibleLoading = modelLoading.delete(id);
-      if (activeTargetProvider(view) === id && (changed || visibleLoading || modelErrors.has(id))) renderModels();
-    }
-  });
-  pending.set(id, request);
-  return request;
-}
-
-function selectedModel(target, catalog) {
-  const engine = activeTargetProvider(target);
-  catalog = catalog ?? models.get(engine);
-  if (target.needsModelReselect) return null;
-  if (target.model && target.model.toLowerCase() !== "default") return target.model;
-  const activeEngine = target.snapshot?.active_provider || target.data?.active_provider || target.provider;
-  const matchesActive = engine === activeEngine;
-  const initial = (!target.sessionId && !target.run) || !matchesActive ? catalog?.default_model : null;
-  const candidates = matchesActive
-    ? [target.runModel, target.historyModel, target.data?.model, initial]
-    : [initial];
-  return candidates.find(id => id && id.toLowerCase() !== "default") ?? null;
-}
-
-function setModel(id) {
-  const changed = id !== selectedModel(view);
-  view.model = id;
-  view.needsModelReselect = null;
-  if (changed) {
-    view.effort = null;
-    view.fast = null;
-    view.fastModel = null;
-    saveSessionSpeed(view);
-  }
-  rememberModelPreference();
-}
-
-function rememberModelPreference() {
-  const engine = activeTargetProvider(view);
-  const {model, effort} = view;
-  const fast = selectedFast(view, model);
-  try {
-    localStorage.setItem(modelPreferenceKey(engine), JSON.stringify({model, effort, fast}));
-  } catch {}
-}
-
-function restoreModelPreference(target, validateLoaded = false) {
-  const engine = activeTargetProvider(target);
-  let saved;
-  try { saved = JSON.parse(localStorage.getItem(modelPreferenceKey(engine))); } catch {}
-  target.model = typeof saved?.model === "string" && saved.model ? saved.model : null;
-  target.effort = target.model && typeof saved.effort === "string" ? saved.effort : null;
-  target.fast = target.model && typeof saved.fast === "boolean" ? saved.fast : null;
-  target.fastModel = target.fast === null ? null : target.model;
-  target.needsModelReselect = null;
-  if (validateLoaded && models.has(engine)) {
-    retainSupportedModelSelection(target, models.get(engine), true);
-  }
-}
-
-function selectedFast(target, model, catalog) {
-  if (!model || target.fastModel !== model) return null;
-  if (catalog && !catalog.models?.find(item => item.id === model)?.fast_mode) return null;
-  return target.fast;
-}
-
-function restoreSessionSpeed(target) {
-  if (!target.sessionId) return;
-  let selection;
-  try {
-    selection = JSON.parse(localStorage.getItem(sessionSpeedKey(target.provider, target.sessionId, activeTargetProvider(target))));
-  } catch {}
-  target.fast = typeof selection?.fast === "boolean" ? selection.fast : null;
-  target.fastModel = target.fast === null ? null : selection.model;
-}
-
-function saveSessionSpeed(target) {
-  if (!target.sessionId) return;
-  const key = sessionSpeedKey(target.provider, target.sessionId, activeTargetProvider(target));
-  try {
-    if (target.fastModel && typeof target.fast === "boolean") {
-      localStorage.setItem(key, JSON.stringify({model: target.fastModel, fast: target.fast}));
-    } else {
-      localStorage.removeItem(key);
-    }
-  } catch {}
-}
-
-function bindInitialSessionSpeed(entry, sessionId) {
-  if (entry.sessionId || !sessionId) return;
-  const {model, fast_mode: fast} = entry.options;
-  const key = sessionSpeedKey(entry.provider, sessionId, entry.targetProvider);
-  try {
-    if (model && typeof fast === "boolean" && localStorage.getItem(key) === null) {
-      localStorage.setItem(key, JSON.stringify({model, fast}));
-    }
-  } catch {}
-}
-
-function permissionTarget(target) {
-  const engine = activeTargetProvider(target);
-  const bound = target.data?.bindings?.[engine];
-  if (bound) return {session_id: bound};
-  if (engine !== target.provider) return {};
-  if (target.sessionId) return {session_id: target.sessionId};
-  return target.run ? {run_id: target.run} : {};
-}
-
-function restorePermissionMode(target, forSend = false) {
-  const engine = activeTargetProvider(target);
-  const query = new URLSearchParams(permissionTarget(target));
-  const route = "/permissions/" + engine + (query.size ? "?" + query : "");
-  target.permissionMode = undefined;
-  const request = permissionWrite.then(() => api(route)).catch(problem => {
-    // A newer relay can still serve a device with an older desktop app.
-    if (problem.status !== 404) throw problem;
-    return undefined;
-  }).then(mode => {
-    if (target.permissionLoad === request) {
-      target.permissionPersistence = mode !== undefined;
-      target.permissionMode = mode ?? null;
-    }
-    return true;
-  }).catch(problem => {
-    if (forSend) throw problem;
-    if (view === target && target.permissionLoad === request) notice(composerNotice, problem.message);
-    return false;
-  }).finally(() => {
-    if (target.permissionLoad === request) {
-      target.permissionLoad = null;
-      if (view === target) renderControls();
-    }
-  });
-  target.permissionLoad = request;
-  return request;
-}
-
-function savePermissionMode(target, mode) {
-  if (!target.permissionPersistence) {
-    target.permissionMode = mode;
-    return;
-  }
-  const engine = activeTargetProvider(target);
-  const selection = {...permissionTarget(target), permission_mode: mode};
-  target.permissionSaving = true;
-  permissionWrite = permissionWrite.then(() => api("/permissions/" + engine, selection)).then(() => {
-    if (activeTargetProvider(target) === engine) target.permissionMode = mode;
-  }).catch(problem => {
-    if (view === target) notice(composerNotice, problem.message);
-  }).finally(() => {
-    target.permissionSaving = false;
-    if (view === target) renderControls();
-  });
-  renderControls();
-}
-
-function selectedPermission(target, catalog) {
-  const mode = target.permissionMode;
-  return !catalog || catalog.permission_modes?.some(choice => choice.id === mode) ? mode : null;
-}
-
-function retainSupportedModelSelection(target, catalog, markMissing = false) {
-  if (!target.model) return;
-  const model = catalog.models?.find(item => item.id === target.model);
-  if (!model) {
-    if (markMissing) target.needsModelReselect = target.model;
-    target.model = null;
-  } else {
-    target.needsModelReselect = null;
-  }
-  if (!model?.reasoning_efforts?.some(item => item.id === target.effort)) target.effort = null;
-  if (!model?.fast_mode) target.fast = target.fastModel = null;
-}
-
-function closeComposerSettings(restoreFocus = false) {
-  const open = composerSettings.find(([, panel]) => !panel.hidden);
-  if (!open) return false;
-  const [trigger, panel] = open;
-  panel.hidden = true;
-  trigger.setAttribute("aria-expanded", "false");
-  if (restoreFocus) trigger.focus();
-  return true;
-}
-
-function modelChoices(label, choices, selected, choose, className = "") {
-  const section = element("div", "", "model-section " + className);
-  if (label) section.append(element("h3", label));
-  const options = element("div", "", "model-choice-list");
-  for (const [value, name] of choices) {
-    const choice = button(name, "model-choice", () => {
-      choose(value);
-      renderModels();
-    });
-    choice.dataset.choice = (label ?? "") + ":" + String(value);
-    choice.setAttribute("aria-pressed", String(value === selected));
-    if (value === selected) {
-      const check = element("span", "✓", "choice-check");
-      check.setAttribute("aria-hidden", "true");
-      choice.append(check);
-    }
-    options.append(choice);
-  }
-  section.append(options);
-  return section;
-}
-
-const effortPalettes = [
-  ["#0d645d", "#21a78d", "#83e6c3"],
-  ["#164b91", "#3484e5", "#91cafa"],
-  ["#322173", "#6450d6", "#ab9cf4"],
-  ["#4c1687", "#8e2be4", "#c290f9"],
-  ["#681580", "#af2deb", "#e0a0fb"],
-];
-
-function effortPaletteIndex(id, index, count) {
-  const known = {none: 0, minimal: 0, low: 0, medium: 1, high: 2, xhigh: 3, max: 4};
-  return Object.hasOwn(known, id) ? known[id] : Math.round(Math.max(index, 0) / Math.max(count - 1, 1) * 4);
-}
-
-function updateEffortSelection(section, selected, preview = false) {
-  if (!section) return;
-  if (!preview) section.dataset.selected = selected ?? "";
-  const choices = [...section.querySelectorAll(".model-choice")];
-  const index = choices.findIndex(choice => choice.dataset.effort === selected);
-  choices.forEach((choice, position) => choice.setAttribute("aria-pressed", String(position === index)));
-  const position = choices.length > 1 ? Math.max(index, 0) / (choices.length - 1) * 100 : 100;
-  const palette = effortPaletteIndex(selected, index, choices.length);
-  section.style.setProperty("--effort-position", `${position}%`);
-  ["--effort-dark", "--effort-color", "--effort-light"].forEach((name, part) => {
-    section.style.setProperty(name, effortPalettes[palette][part]);
-  });
-  section.style.setProperty("--effort-flow-time", `${5.6 - palette * .6}s`);
-  section.classList.toggle("has-selection", index >= 0);
-  const caption = section.querySelector(".effort-value-label");
-  if (caption) setText(caption, index >= 0 ? choices[index].textContent.replace("✓", "").trim() : "—");
-}
-
-function enableEffortControl(section, efforts, selected) {
-  const labels = section.querySelector(".model-choice-list");
-  const choices = [...labels.children];
-  const lastIndex = choices.length - 1;
-  choices.forEach((choice, index) => { choice.dataset.effort = efforts[index].id; });
-  section.style.setProperty("--effort-count", choices.length);
-  const heading = section.querySelector("h3");
-  const header = element("div", "", "effort-heading");
-  const value = element("span", "", "effort-value");
-  value.setAttribute("aria-hidden", "true");
-  value.append(element("span", "", "effort-value-label"));
-  heading.replaceWith(header);
-  header.append(heading, value);
-  const control = element("div", "", "effort-control");
-  control.setAttribute("role", "group");
-  control.setAttribute("aria-label", t("思考强度"));
-  const rail = element("div", "", "effort-rail");
-  rail.setAttribute("aria-hidden", "true");
-  const fill = element("span", "", "effort-fill");
-  const particles = element("span", "", "effort-particles");
-  for (let index = 0; index < 22; index++) {
-    const particle = element("span", "", "effort-particle");
-    particle.style.setProperty("--particle-y", `${18 + (index * 37 % 65)}%`);
-    particle.style.setProperty("--particle-size", `${index % 5 === 0 ? 2.8 : 1.5}px`);
-    particle.style.setProperty("--particle-phase", -index / 22);
-    particles.append(particle);
-  }
-  fill.append(particles);
-  rail.append(fill);
-  control.append(element("span", "", "effort-thumb"));
-  labels.replaceWith(control);
-  control.prepend(rail);
-  control.append(labels);
-  updateEffortSelection(section, selected);
-  let pointer = null;
-  let draggingRail = false;
-  const selectAt = x => {
-    const {left, width} = control.getBoundingClientRect();
-    const index = draggingRail
-      ? Math.round((x - left) / Math.max(width, 1) * lastIndex)
-      : Math.floor((x - left) / width * choices.length);
-    return Math.min(Math.max(index, 0), lastIndex);
-  };
-  const highlight = index => updateEffortSelection(section, efforts[index]?.id, true);
-  control.addEventListener("pointerdown", event => {
-    if (pointer !== null || !event.isPrimary || event.button !== 0) return;
-    event.preventDefault();
-    control.classList.add("using-pointer", "is-dragging");
-    draggingRail = !event.target.closest(".model-choice");
-    pointer = event.pointerId;
-    control.setPointerCapture(pointer);
-    highlight(selectAt(event.clientX));
-  });
-  control.addEventListener("pointermove", event => {
-    if (event.pointerId === pointer) highlight(selectAt(event.clientX));
-  });
-  control.addEventListener("pointerup", event => {
-    if (event.pointerId !== pointer) return;
-    pointer = null;
-    control.classList.remove("is-dragging");
-    control.releasePointerCapture(event.pointerId);
-    const choice = choices[selectAt(event.clientX)];
-    choice.focus({preventScroll: true});
-    choice.click();
-  });
-  const cancel = event => {
-    if (event.pointerId !== pointer) return;
-    pointer = null;
-    control.classList.remove("is-dragging");
-    updateEffortSelection(section, section.dataset.selected);
-  };
-  control.addEventListener("pointercancel", cancel);
-  control.addEventListener("lostpointercapture", cancel);
-  control.addEventListener("keydown", event => {
-    control.classList.remove("using-pointer");
-    const index = choices.indexOf(event.target);
-    if (index < 0) return;
-    let next;
-    if (event.key === "ArrowLeft" || event.key === "ArrowDown") next = Math.max(index - 1, 0);
-    else if (event.key === "ArrowRight" || event.key === "ArrowUp") next = Math.min(index + 1, lastIndex);
-    else if (event.key === "Home") next = 0;
-    else if (event.key === "End") next = lastIndex;
-    else return;
-    event.preventDefault();
-    choices[next].focus({preventScroll: true});
-    choices[next].click();
-  });
-}
-
-function permissionIcon(mode) {
-  switch (mode) {
-    case "request-approval": case "manual": case "default": return "lock";
-    case "full-access": case "bypassPermissions": return "unlock";
-    case "approve-for-me": case "auto": return "shield";
-    case "acceptEdits": case "accept-edits": return "edit";
-    case "plan": return "plan";
-    case "dontAsk": return "blocked";
-    default: return "settings";
-  }
-}
-
-function renderPermissions(catalog) {
-  const engine = activeTargetProvider(view);
-  const modes = catalog?.permission_modes ?? [];
-  const trigger = $("permissions");
-  const panel = $("permission-panel");
-  trigger.hidden = !modes.length || view.permissionMode === undefined;
-  if (trigger.hidden) {
-    if (!panel.hidden) closeComposerSettings();
-    return;
-  }
-  const category = t(engine === "antigravity" ? "CLI 执行模式" : "权限");
-  const defaultMode = catalog.default_permission_mode ?? null;
-  const selectedMode = selectedPermission(view, catalog) ?? defaultMode;
-  const permission = modes.find(mode => mode.id === selectedMode);
-  const running = view.snapshot?.status === "running" && activeRunProviderOf(view) === engine
-    ? view.snapshot.active_permission_mode : null;
-  const runningLabel = running ? t("当前回复使用{mode}。", {mode: t(running.label)}) : null;
-  const followsSession = defaultMode === null && engine !== "codex";
-  const label = permission ? t(permission.label) : (followsSession && selectedMode === null ? t("跟随会话") : null);
-  const description = runningLabel ?? (label ? t("{category}：{mode}", {category, mode: label}) : category);
-  if (trigger.title !== description) {
-    trigger.title = description;
-    trigger.setAttribute("aria-label", description);
-  }
-  const mode = running ?? permission;
-  const icon = mode ? permissionIcon(mode.id) : "lock";
-  if ($("permission-icon").dataset.icon !== icon) $("permission-icon").dataset.icon = icon;
-  if (panel.hidden) return;
-
-  const disabled = view.permissionSaving || view.sending;
-  const key = JSON.stringify([language, engine, category, modes, followsSession, selectedMode, runningLabel, view.busy, disabled]);
-  if (permissionPanelKey === key) return;
-  permissionPanelKey = key;
-  setText($("permission-heading"), category);
-  const options = $("permission-options");
-  const restore = options.contains(document.activeElement);
-  const choices = modes.map(mode => [mode.id, t(mode.label)]);
-  if (followsSession) choices.unshift([null, t("跟随会话")]);
-  const section = modelChoices(null, choices, selectedMode, value => savePermissionMode(view, value));
-  if (disabled) for (const choice of section.querySelectorAll("button")) choice.disabled = true;
-  if (permission?.description) section.append(element("p", t(permission.description), "model-hint"));
-  options.replaceChildren();
-  if (runningLabel) options.append(element("p", runningLabel, "model-hint"));
-  if (view.busy) options.append(element("p", t("下条开启新回复的消息使用此设置。"), "model-hint"));
-  options.append(section);
-  if (restore) section.querySelector('[aria-pressed="true"]')?.focus({preventScroll: true});
-}
-
-function renderModels() {
-  const engine = activeTargetProvider(view);
-  const catalog = models.get(engine);
-  renderPermissions(catalog);
-  const choices = (catalog?.models || []).filter(model => model.id && model.id.toLowerCase() !== "default");
-  const id = selectedModel(view, catalog);
-  const selected = choices.find(model => model.id === id);
-  const efforts = selected?.reasoning_efforts || [];
-  const effort = efforts.find(item => item.id === (view.effort ?? selected?.default_reasoning_effort));
-  const fast = selected?.fast_mode ? (selectedFast(view, id) ?? selected.default_fast_mode ?? false) : false;
-  const loading = modelLoading.has(engine);
-  const label = selected?.label || id || t((loading && !catalog) || view.historyPending
-    ? "正在读取模型…"
-    : (view.needsModelReselect ? "请重新选择模型" : "选择模型"));
-  const summary = [label, effort && t(effort.label),
-    engine === "codex" && view.collaborationMode === "plan" ? t("计划模式") : null]
-    .filter(Boolean).join(" · ");
-  setText($("model-summary"), summary);
-  const speedToggle = $("model-speed");
-  speedToggle.hidden = !selected?.fast_mode;
-  if (!speedToggle.hidden) {
-    speedToggle.setAttribute("aria-pressed", String(fast));
-    speedToggle.title = t(fast ? "快速模式" : "标准速度");
-    speedToggle.setAttribute("aria-label", t("快速模式"));
-  }
-  const trigger = $("models");
-  const description = t("模型设置 · {summary}", {summary});
-  if (trigger.title !== description) {
-    trigger.title = description;
-    trigger.setAttribute("aria-label", description);
-  }
-  if ($("model-panel").hidden) return;
-  const refresh = $("refresh-models");
-  refresh.disabled = loading;
-  refresh.classList.toggle("is-spinning", loading);
-  const problem = modelErrors.get(engine);
-  const needsReselect = view.needsModelReselect || (catalog && !loading && choices.length && id && !selected ? id : null);
-  const options = $("model-options");
-  const key = JSON.stringify([language, engine, catalog, id, needsReselect,
-    view.collaborationMode, problem, view.busy]);
-  if (modelPanelKey === key) {
-    updateEffortSelection(options.querySelector(".model-effort"), effort?.id);
-    return;
-  }
-  modelPanelKey = key;
-  const restore = options.contains(document.activeElement);
-  const focusedChoice = restore ? document.activeElement.dataset.choice : null;
-  const unique = new Map(choices.map(model => [model.id, model.label || model.id]));
-  if (id && !unique.has(id)) unique.set(id, id);
-  options.replaceChildren();
-  const engineSection = element("div", "", "model-section model-engine-section");
-  engineSection.append(element("h3", t("引擎")));
-  const engineList = element("div", "", "model-engine-list");
-  for (const option of providers) {
-    const choice = button(engines[option].label, "model-engine-choice", () => selectTargetProvider(option));
-    choice.dataset.engine = option;
-    choice.dataset.choice = "engine:" + option;
-    choice.setAttribute("aria-pressed", String(option === engine));
-    engineList.append(choice);
-  }
-  engineSection.append(engineList);
-  options.append(engineSection);
-  if (problem) options.append(element("p", t(problem), "model-hint model-error"));
-  if (needsReselect) {
-    options.append(element("p", t("模型「{model}」当前不可用，请重新选择模型。", {model: needsReselect}), "model-hint model-reselect"));
-  } else if (catalog && !loading && choices.length && !selected) {
-    options.append(element("p", t("请重新选择模型"), "model-hint model-reselect"));
-  }
-  if (unique.size) options.append(modelChoices(t("模型"), [...unique], id, setModel, "model-list-section"));
-  if (catalog?.collaboration_modes?.length) {
-    options.append(modelChoices(t("协作模式"), catalog.collaboration_modes.map(mode => [mode, t(mode === "plan" ? "计划模式" : "执行")]),
-      view.collaborationMode ?? "default", value => { view.collaborationMode = value; }, "model-pills"));
-  }
-  if (efforts.length) {
-    const section = modelChoices(t("思考强度"), efforts.map(item => [item.id, t(item.label)]),
-      effort?.id, value => {
-        view.model = id;
-        view.effort = value;
-        view.needsModelReselect = null;
-        rememberModelPreference();
-      }, "model-effort");
-    enableEffortControl(section, efforts, effort?.id);
-    options.append(section);
-  }
-  if (selected && !efforts.length && !selected.fast_mode) {
-    options.append(element("p", t("此模型由引擎管理思考强度和速度。"), "model-hint"));
-  }
-  if (restore) {
-    const buttons = [...options.querySelectorAll("button")];
-    (buttons.find(button => button.dataset.choice === focusedChoice) || buttons[0])?.focus();
-  }
-}
-
 function startNew(engine, path = null, projectId = null) {
   closeComposerSettings();
   closePicker();
@@ -3108,1012 +1723,10 @@ function openRunning(task) {
 }
 
 // Session controls deliberately separate actions from per-draft configuration.
-let sessionSurface = null;
-const sessionPending = new Set();
-const sessionMenu = $("session-menu");
-const sessionDialog = $("session-dialog");
-const sessionKey = target => `${target.provider}:${target.sessionId}`;
-const sameSession = target => target === view && target.sessionId === view.sessionId;
-const sessionUnavailable = target => target.busy || target.sending || sessionPending.has(sessionKey(target)) ||
-  histories.get(target.provider)?.native_sessions?.some(row => row.sessionId === target.sessionId && row.status === "busy");
-
-function closeSessionSurfaces(restore = false, force = false) {
-  if (sessionSurface?.pending && !force) return false;
-  const trigger = sessionSurface?.trigger || $("session-more");
-  sessionSurface = null;
-  sessionMenu.close(); sessionDialog.close();
-  $("session-more").setAttribute("aria-expanded", "false");
-  if (restore) (trigger.isConnected && !trigger.hidden ? trigger : $("prompt")).focus({preventScroll:true});
-  return true;
-}
-
-function openSessionMenu() {
-  if (!view.sessionId || sessionSurface?.pending) return;
-  closeComposerSettings(); closePicker(); drawer(false);
-  const target = view;
-  const list = $("session-menu-list"); list.replaceChildren();
-  const add = (label, kind, unavailable = false, description = "") => {
-    const row = button("", "picker-option session-menu-option", () => openSessionForm(kind, target));
-    const copy = element("span", "", "picker-option-copy");
-    copy.append(element("strong", t(label)));
-    if (description) copy.append(element("small", t(description)));
-    row.append(copy); row.disabled = unavailable; list.append(row);
-  };
-  const busy = sessionUnavailable(target);
-  add("上下文用量", "context");
-  if (target.provider !== "antigravity") {
-    add("重命名", "rename", busy); add("创建分支", "fork", busy);
-    if (target.provider === "codex") {
-      add("目标", "goal", busy); add("审查改动", "review", busy);
-      add(target.data?.archived ? "恢复归档" : "归档", target.data?.archived ? "unarchive" : "archive", busy);
-    }
-    if (target.provider === "claude") add("回退文件", "rewind", busy);
-  }
-  add("本轮设置", "setup", busy);
-  if (target.provider !== "antigravity") {
-    list.append(element("div", t("高级操作"), "session-menu-section"));
-    add("MCP 与扩展", "extensions", busy);
-  }
-  if (busy) list.append(element("p", t("运行结束后可用"), "session-hint"));
-  sessionSurface = {target, kind:"menu", trigger:$("session-more")};
-  $("session-more").setAttribute("aria-expanded", "true");
-  if (!narrowLayout.matches) {
-    const rect = $("session-more").getBoundingClientRect();
-    sessionMenu.style.setProperty("--menu-top", `${rect.bottom + 6}px`);
-    sessionMenu.style.setProperty("--menu-right", `${Math.max(12, innerWidth - rect.right)}px`);
-  }
-  sessionMenu.showModal(); list.querySelector("button:not(:disabled)")?.focus();
-}
-
-function sessionField(body, label, input, help = "") {
-  const group = element("div", "", "settings-field");
-  input.id ||= `${body.id || "session"}-field-${body.querySelectorAll("input, textarea, select").length}`;
-  const title = element("label", t(label)); title.htmlFor = input.id;
-  group.append(title, input);
-  if (help) group.append(element("p", t(help)));
-  body.append(group); return input;
-}
-
-function sessionInput(value = "", type = "text") {
-  const input = element("input"); input.type = type; input.value = value; return input;
-}
-
-function sessionFooter(state, label, submit, extra) {
-  const footer = $("session-form-footer"); footer.replaceChildren();
-  if (extra) footer.append(extra);
-  if (state.kind !== "context") {
-    footer.append(button(t("取消"), "secondary", () => closeSessionSurfaces(true)));
-  }
-  if (label) {
-    const confirm = button(t(label), "primary"); confirm.type = "submit";
-    footer.append(confirm); state.confirm = confirm;
-  }
-  state.submit = submit;
-  state.confirmLabel = label;
-}
-
-function sessionStatus(text, tone = "") {
-  const node = element("p", t(text), `session-hint ${tone}`); node.setAttribute("role", "status"); return node;
-}
-
-function activeSurface(state) { return sessionSurface === state && sameSession(state.target); }
-
-async function mutateSession(state, action, after) {
-  if (!activeSurface(state) || state.pending || sessionUnavailable(state.target)) return;
-  const target = state.target;
-  state.pending = true; sessionPending.add(sessionKey(target));
-  renderControls();
-  $("session-error").hidden = true;
-  for (const control of sessionDialog.querySelectorAll("button,input,textarea,select")) control.disabled = true;
-  if (state.confirm) state.confirm.textContent = t("正在处理…");
-  try {
-    const result = await api(`/sessions/${target.provider}/${target.sessionId}/actions`, action);
-    await after(result, activeSurface(state));
-  } catch (error) {
-    if (activeSurface(state)) notice($("session-error"), error.message);
-  } finally {
-    state.pending = false; sessionPending.delete(sessionKey(target));
-    if (target === view) renderControls();
-    if (activeSurface(state)) {
-      for (const control of sessionDialog.querySelectorAll("button,input,textarea,select")) control.disabled = false;
-      if (state.confirm) state.confirm.textContent = t(state.confirmLabel);
-    }
-  }
-}
-
-function openSessionForm(kind, target = view) {
-  if (target !== view || (!target.sessionId && kind !== "setup")) return;
-  if (!closeSessionSurfaces(false)) return;
-  closeComposerSettings(); closePicker(); drawer(false);
-  const state = {target, kind, pending:false, trigger:$("session-more")};
-  sessionSurface = state;
-  $("session-dialog-close").disabled = false;
-  const title = {rename:"重命名",fork:"创建分支",goal:"目标",review:"审查改动",archive:"归档",unarchive:"恢复归档",rewind:"回退文件",context:"上下文用量",extensions:"MCP 与扩展",setup:"本轮设置"}[kind];
-  const heading = $("session-dialog-title");
-  setText(heading, t(title));
-  const body = $("session-form-body"); body.replaceChildren(); notice($("session-error"), "");
-  if (kind === "rename") {
-    const input = sessionField(body, "会话名称", sessionInput(target.data?.title || target.title || ""));
-    input.required = true; input.maxLength = 150; input.autocomplete = "off";
-    state.confirmLabel = "保存";
-    sessionFooter(state, "保存", () => {
-      const name = input.value.trim(); if (!name) { input.focus(); return; }
-      return mutateSession(state, {action:"rename",name}, async (_result, current) => {
-        if (target.data) target.data = {...target.data, title:name}; target.title = name;
-        if (current) { closeSessionSurfaces(false, true); renderHeader(); feedback("会话名称已更新"); }
-        await refreshHistories(true);
-      });
-    });
-  } else {
-    renderSessionTask(state, body);
-  }
-  sessionDialog.showModal();
-  const focus = kind === "context" ? heading : body.querySelector("input,textarea,select");
-  focus?.focus({preventScroll:true});
-}
-
-function draftConfiguration(target) {
-  target.turnSettings ||= new Map();
-  const key = `${target.provider}:${target.data?.cwd || target.cwd}`;
-  if (!target.turnSettings.has(key)) target.turnSettings.set(key, {directories:"",files:"",agent:"",worktree:""});
-  return target.turnSettings.get(key);
-}
-
-function parsePathList(raw) {
-  const seen = new Set();
-  const list = [];
-  for (const line of String(raw || "").split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed || seen.has(trimmed)) continue;
-    seen.add(trimmed);
-    list.push(trimmed);
-    if (list.length >= 16) break;
-  }
-  return list;
-}
-
-function formatByteCount(bytes) {
-  if (!Number.isFinite(bytes) || bytes < 1024) return `${bytes || 0} B`;
-  const kb = bytes / 1024;
-  return kb < 1024 ? `${kb.toFixed(1)} KB` : `${(kb / 1024).toFixed(1)} MB`;
-}
-
-function knownRecentFolders() {
-  const seen = new Set();
-  const folders = [];
-  for (const session of listedSessions()) {
-    const cwd = session.cwd?.trim();
-    if (cwd && !seen.has(cwd)) { seen.add(cwd); folders.push(cwd); }
-    if (folders.length >= 100) break;
-  }
-  return folders;
-}
-
-function relativeDisplayPath(fullPath, roots) {
-  for (const root of roots) {
-    if (!root) continue;
-    const prefix = root.endsWith("/") || root.endsWith("\\") ? root : `${root}/`;
-    if (fullPath.startsWith(prefix)) return fullPath.slice(prefix.length);
-  }
-  return fullPath;
-}
-
-function openRemotePathPicker({mode, cwd = "", roots = [], selected = [], onChange}) {
-  const maxSelection = 16;
-  const dialog = element("dialog", "", "app-dialog session-dialog remote-path-dialog");
-  const picked = [...parsePathList(selected.join("\n"))];
-  let tab = mode === "directories" ? "known" : "search";
-  let currentDir = (cwd || roots[0] || "").trim();
-  let parentDir = null;
-  let homeDir = null;
-  let includeHidden = false;
-  let browserFilter = "";
-  let searchQuery = "";
-  let searchTimer = 0;
-  let revision = 0;
-
-  const header = element("div", "", "dialog-head");
-  const title = element("h2", t(mode === "directories" ? "选择电脑上的目录" : "选择电脑上的文件"));
-  const closeBtn = button(t("完成"), "primary", () => finish());
-  closeBtn.type = "button";
-  header.append(title, closeBtn);
-
-  const tabs = element("div", "", "remote-picker-tabs");
-  const primaryTab = button(
-    t(mode === "directories" ? "已知目录" : "搜索工作区"),
-    "secondary",
-    () => { tab = mode === "directories" ? "known" : "search"; renderBody(); }
-  );
-  primaryTab.type = "button";
-  const browseTab = button(
-    t(mode === "directories" ? "浏览电脑文件夹" : "按目录浏览"),
-    "secondary",
-    () => { tab = "browse"; renderBody(); }
-  );
-  browseTab.type = "button";
-  tabs.append(primaryTab, browseTab);
-
-  const summary = element("div", "", "remote-picker-summary");
-  const content = element("div", "", "remote-picker-body");
-
-  dialog.append(header, tabs, summary, content);
-  document.body.append(dialog);
-
-  const sync = () => {
-    onChange([...picked]);
-    renderSummary();
-  };
-
-  const togglePath = (path) => {
-    const idx = picked.indexOf(path);
-    if (idx >= 0) picked.splice(idx, 1);
-    else if (picked.length < maxSelection) picked.push(path);
-    sync();
-  };
-
-  const renderSummary = () => {
-    summary.textContent = mode === "directories"
-      ? t("已选目录 ({count}/{max})", {count: String(picked.length), max: String(maxSelection)})
-      : t("已选文件 ({count}/{max})", {count: String(picked.length), max: String(maxSelection)});
-  };
-
-  const updateTabs = () => {
-    const onPrimary = tab !== "browse";
-    primaryTab.classList.toggle("is-active", onPrimary);
-    browseTab.classList.toggle("is-active", !onPrimary);
-  };
-
-  const showPathError = (list, error, retry) => {
-    const status = element("p", t(error.message), "session-hint");
-    status.setAttribute("role", "status");
-    list.replaceChildren(status);
-    if (error.message === REMOTE_FILE_ACCESS_NOTICE) {
-      const retryButton = button(t("重试"), "secondary", retry);
-      retryButton.type = "button";
-      list.append(retryButton);
-    }
-  };
-
-  const renderKnownDirectories = () => {
-    content.replaceChildren();
-    const filter = sessionInput("", "search");
-    filter.placeholder = t("搜索已知项目和文件夹");
-    const list = element("div", "", "remote-picker-list");
-    content.append(filter, list);
-
-    const projects = nativeProjects().filter(p => p.roots?.length);
-    const projectRoots = new Set(projects.flatMap(p => p.roots));
-    const recents = knownRecentFolders().filter(folder => folder !== cwd && !projectRoots.has(folder));
-
-    const draw = () => {
-      list.replaceChildren();
-      const q = filter.value.trim().toLowerCase();
-      const rows = [];
-      for (const project of projects) {
-        for (const root of project.roots) {
-          if (root === cwd) continue;
-          const label = project.roots.length > 1 ? `${project.name} · ${folderName(root)}` : project.name;
-          if (!q || label.toLowerCase().includes(q) || root.toLowerCase().includes(q)) {
-            rows.push({label, path: root});
-          }
-        }
-      }
-      for (const folder of recents) {
-        const label = folderName(folder) || folder;
-        if (!q || label.toLowerCase().includes(q) || folder.toLowerCase().includes(q)) {
-          rows.push({label, path: folder});
-        }
-      }
-      if (!rows.length) {
-        list.append(element("p", t("没有匹配项。"), "session-hint"));
-        return;
-      }
-      for (const item of rows) {
-        const checked = picked.includes(item.path);
-        const disabled = !checked && picked.length >= maxSelection;
-        const row = button("", `picker-option remote-picker-row${checked ? " is-selected" : ""}`, () => {
-          togglePath(item.path);
-          draw();
-        });
-        row.type = "button";
-        row.disabled = disabled;
-        const copy = element("span", "", "picker-option-copy");
-        copy.append(element("strong", item.label), element("small", item.path));
-        row.append(copy);
-        if (checked) row.append(element("span", "✓", "picker-check"));
-        list.append(row);
-      }
-    };
-    filter.addEventListener("input", draw);
-    draw();
-  };
-
-  const renderFileSearch = () => {
-    content.replaceChildren();
-    const validRoots = parsePathList(roots.join("\n"));
-    const search = sessionInput(searchQuery, "search");
-    search.placeholder = t("搜索工作区中的文件名或路径");
-    const list = element("div", "", "remote-picker-list");
-    content.append(search, list);
-
-    if (!validRoots.length) {
-      list.append(element("p", t("尚未选择工作目录，可直接按目录浏览电脑文件。"), "session-hint"));
-      return;
-    }
-
-    const load = async () => {
-      const current = ++revision;
-      list.replaceChildren(element("p", t("正在搜索电脑文件…"), "session-hint"));
-      try {
-        const params = new URLSearchParams({
-          roots: validRoots.join("\n"),
-          q: searchQuery.trim(),
-          limit: "80",
-        });
-        const data = await api(`/fs/search?${params}`);
-        if (current !== revision) return;
-        const items = data.items || [];
-        const drawItems = () => {
-          list.replaceChildren();
-          if (!items.length) {
-            list.append(element("p", t(searchQuery.trim() ? "没有找到匹配的文件。" : "当前工作区没有可选文件。"), "session-hint"));
-            return;
-          }
-          for (const item of items) {
-            const checked = picked.includes(item.path);
-            const disabled = Boolean(item.too_large) || (!checked && picked.length >= maxSelection);
-            const row = button("", `picker-option remote-picker-row${checked ? " is-selected" : ""}`, () => {
-              togglePath(item.path);
-              drawItems();
-            });
-            row.type = "button";
-            row.disabled = disabled;
-            const prefix = validRoots.length > 1 ? `${folderName(item.root)}/` : "";
-            const copy = element("span", "", "picker-option-copy");
-            copy.append(element("strong", item.name));
-            copy.append(element("small", `${prefix}${item.relative} · ${item.too_large ? t("超过 1 MiB") : formatByteCount(item.size)}`));
-            row.append(copy);
-            if (checked) row.append(element("span", "✓", "picker-check"));
-            list.append(row);
-          }
-          if (data.truncated) list.append(element("p", t("结果较多，输入关键词可进一步筛选。"), "session-hint"));
-        };
-        drawItems();
-      } catch (error) {
-        if (current !== revision) return;
-        showPathError(list, error, load);
-      }
-    };
-
-    search.addEventListener("input", () => {
-      searchQuery = search.value;
-      clearTimeout(searchTimer);
-      searchTimer = setTimeout(load, 200);
-    });
-    load();
-  };
-
-  const renderBrowser = () => {
-    content.replaceChildren();
-    const pathBar = element("div", "", "remote-browser-head");
-    const pathLabel = element("code", currentDir || t("主目录"));
-    const nav = element("div", "", "session-inline-actions");
-    const filter = sessionInput(browserFilter, "search");
-    filter.placeholder = t("筛选当前目录");
-    const list = element("div", "", "remote-picker-list");
-    pathBar.append(pathLabel, nav);
-    content.append(pathBar, filter, list);
-
-    let entries = [];
-    let truncated = false;
-
-    const drawEntries = () => {
-      list.replaceChildren();
-      const q = browserFilter.trim().toLowerCase();
-      const visible = q ? entries.filter(e => e.name.toLowerCase().includes(q)) : entries;
-      if (!visible.length) {
-        list.append(element("p", t(q ? "没有匹配项。" : (mode === "directories" ? "此目录下没有子文件夹。" : "空文件夹")), "session-hint"));
-        return;
-      }
-      for (const entry of visible) {
-        if (entry.dir) {
-          const wrap = element("div", "", "remote-browser-row");
-          const open = button("", "picker-option remote-picker-row", () => {
-            currentDir = entry.path;
-            browserFilter = "";
-            filter.value = "";
-            loadDir();
-          });
-          open.type = "button";
-          const copy = element("span", "", "picker-option-copy");
-          copy.append(element("strong", `📁 ${entry.name}`));
-          open.append(copy, element("span", "›", "remote-browser-chevron"));
-          wrap.append(open);
-          if (mode === "directories") {
-            const checked = picked.includes(entry.path);
-            const pickBtn = button(checked ? "✓" : "+", checked ? "primary remote-pick-btn" : "secondary remote-pick-btn", () => {
-              togglePath(entry.path);
-              drawNav();
-              drawEntries();
-            });
-            pickBtn.type = "button";
-            pickBtn.disabled = !checked && picked.length >= maxSelection;
-            pickBtn.title = t(checked ? "移除" : "添加");
-            wrap.append(pickBtn);
-          }
-          list.append(wrap);
-        } else if (mode === "files") {
-          const checked = picked.includes(entry.path);
-          const disabled = Boolean(entry.too_large) || (!checked && picked.length >= maxSelection);
-          const row = button("", `picker-option remote-picker-row${checked ? " is-selected" : ""}`, () => {
-            togglePath(entry.path);
-            drawEntries();
-          });
-          row.type = "button";
-          row.disabled = disabled;
-          const copy = element("span", "", "picker-option-copy");
-          copy.append(element("strong", entry.name));
-          copy.append(element("small", entry.too_large ? t("超过 1 MiB") : formatByteCount(entry.size)));
-          row.append(copy);
-          if (checked) row.append(element("span", "✓", "picker-check"));
-          list.append(row);
-        }
-      }
-      if (truncated) list.append(element("p", t("内容较多，仅显示前 500 项。"), "session-hint"));
-    };
-
-    const drawNav = () => {
-      nav.replaceChildren();
-      if (parentDir) {
-        const up = button(t("上一级"), "secondary", () => { currentDir = parentDir; browserFilter = ""; filter.value = ""; loadDir(); });
-        up.type = "button";
-        nav.append(up);
-      }
-      if (homeDir && homeDir !== currentDir) {
-        const home = button(t("主目录"), "secondary", () => { currentDir = homeDir; browserFilter = ""; filter.value = ""; loadDir(); });
-        home.type = "button";
-        nav.append(home);
-      }
-      if (cwd && cwd !== currentDir) {
-        const ws = button(t("工作区"), "secondary", () => { currentDir = cwd; browserFilter = ""; filter.value = ""; loadDir(); });
-        ws.type = "button";
-        nav.append(ws);
-      }
-      const hiddenBtn = button(t("显示隐藏项"), includeHidden ? "primary" : "secondary", () => {
-        includeHidden = !includeHidden;
-        loadDir();
-      });
-      hiddenBtn.type = "button";
-      nav.append(hiddenBtn);
-      if (mode === "directories" && currentDir) {
-        const checked = picked.includes(currentDir);
-        const addHere = button(
-          t(checked ? "已添加当前目录（点击移除）" : "添加当前目录"),
-          checked ? "secondary" : "primary",
-          () => { togglePath(currentDir); drawNav(); }
-        );
-        addHere.type = "button";
-        addHere.disabled = !checked && picked.length >= maxSelection;
-        nav.append(addHere);
-      }
-    };
-
-    const loadDir = async () => {
-      const current = ++revision;
-      nav.replaceChildren();
-      filter.disabled = true;
-      list.replaceChildren(element("p", t("正在读取电脑目录…"), "session-hint"));
-      try {
-        const params = new URLSearchParams({
-          only_dirs: mode === "directories" ? "true" : "false",
-          include_hidden: includeHidden ? "true" : "false",
-        });
-        if (currentDir) params.set("path", currentDir);
-        const data = await api(`/fs/list?${params}`);
-        if (current !== revision) return;
-        currentDir = data.path || currentDir;
-        parentDir = data.parent || null;
-        homeDir = data.home || null;
-        entries = data.entries || [];
-        truncated = Boolean(data.truncated);
-        pathLabel.textContent = currentDir;
-        filter.disabled = false;
-        drawNav();
-        drawEntries();
-      } catch (error) {
-        if (current !== revision) return;
-        showPathError(list, error, loadDir);
-        if (currentDir && error.message !== REMOTE_FILE_ACCESS_NOTICE) {
-          const reset = button(t("回到主目录"), "secondary", () => { currentDir = ""; loadDir(); });
-          reset.type = "button";
-          list.append(reset);
-        }
-      }
-    };
-
-    filter.addEventListener("input", () => {
-      browserFilter = filter.value;
-      drawEntries();
-    });
-    loadDir();
-  };
-
-  const renderBody = () => {
-    clearTimeout(searchTimer);
-    revision += 1;
-    updateTabs();
-    renderSummary();
-    if (tab === "browse") renderBrowser();
-    else if (mode === "directories") renderKnownDirectories();
-    else renderFileSearch();
-  };
-
-  const finish = () => {
-    clearTimeout(searchTimer);
-    revision += 1;
-    if (dialog.open) dialog.close();
-    dialog.remove();
-  };
-
-  dialog.addEventListener("cancel", event => { event.preventDefault(); finish(); });
-  dialog.addEventListener("click", event => { if (event.target === dialog) finish(); });
-  renderBody();
-  dialog.showModal();
-}
-
-function buildSetupFields(body, target, configuration, update = () => {}) {
-  const cwd = (target.data?.cwd || target.cwd || "").trim();
-
-  const pathSelector = (label, key, mode, buttonLabel, help) => {
-    const group = element("div", "", "settings-field");
-    group.append(element("label", t(label)));
-    const chips = element("div", "", "setup-path-chips");
-    const pick = button(t(buttonLabel), "secondary setup-pick-trigger", () => {
-      const currentDirs = parsePathList(configuration.directories);
-      const roots = mode === "files" ? [cwd, ...currentDirs].filter(Boolean) : [];
-      openRemotePathPicker({
-        mode,
-        cwd,
-        roots,
-        selected: parsePathList(configuration[key]),
-        onChange: (next) => {
-          configuration[key] = next.join("\n");
-          renderChips();
-          update();
-        },
-      });
-    });
-    pick.type = "button";
-
-    const renderChips = () => {
-      chips.replaceChildren();
-      const items = parsePathList(configuration[key]);
-      const displayRoots = mode === "files" ? [cwd, ...parsePathList(configuration.directories)].filter(Boolean) : [];
-      for (const path of items) {
-        const chip = element("div", "", "setup-path-chip");
-        chip.title = path;
-        const copy = element("span", "", "setup-path-copy");
-        copy.append(element("strong", folderName(path) || path));
-        copy.append(element("small", mode === "files" ? relativeDisplayPath(path, displayRoots) : path));
-        const remove = button("×", "setup-path-remove", () => {
-          const next = parsePathList(configuration[key]).filter(item => item !== path);
-          configuration[key] = next.join("\n");
-          renderChips();
-          update();
-        });
-        remove.type = "button";
-        remove.setAttribute("aria-label", t("移除"));
-        chip.append(copy, remove);
-        chips.append(chip);
-      }
-      chips.hidden = !items.length;
-    };
-
-    renderChips();
-    group.append(chips, pick);
-    if (help) group.append(element("p", t(help)));
-    body.append(group);
-  };
-
-  pathSelector("附加目录", "directories", "directories", "选择电脑上的目录", "让引擎可访问当前工作区之外的电脑目录。");
-  pathSelector("文件上下文", "files", "files", "选择电脑上的文件", "在电脑工作区中搜索或浏览文件作为上下文，单个不超过 1 MiB。");
-
-  if (target.provider !== "codex") {
-    const group = element("div", "", "settings-field");
-    const select = element("select");
-    const custom = sessionInput(configuration.agent);
-    custom.placeholder = t("输入 CLI 中已配置的 Agent 名称");
-    custom.autocomplete = "off";
-    const id = `${body.id || "session"}-field-agent`;
-    select.id = id;
-    const title = element("label", t("Agent 名称"));
-    title.htmlFor = id;
-    const help = element("p", t("可选，使用 CLI 中已配置的名称"));
-    group.append(title, select, custom, help);
-    body.append(group);
-
-    const populateAgents = (agents) => {
-      select.replaceChildren();
-      const none = element("option", t("默认（不指定）"));
-      none.value = "";
-      select.append(none);
-      for (const item of agents) {
-        const option = element("option", item.description ? `${item.name} · ${item.description}` : item.name);
-        option.value = item.name;
-        select.append(option);
-      }
-      const other = element("option", t("输入其他名称…"));
-      other.value = "__custom__";
-      select.append(other);
-
-      const current = (configuration.agent || "").trim();
-      const matched = agents.some(item => item.name === current);
-      if (!current) {
-        select.value = "";
-        custom.hidden = true;
-      } else if (matched) {
-        select.value = current;
-        custom.hidden = true;
-      } else {
-        select.value = "__custom__";
-        custom.hidden = false;
-      }
-      select.hidden = !agents.length;
-      if (!agents.length) custom.hidden = false;
-    };
-
-    populateAgents([]);
-    select.addEventListener("change", () => {
-      if (select.value === "__custom__") {
-        custom.hidden = false;
-        custom.focus();
-      } else {
-        custom.hidden = true;
-        configuration.agent = select.value;
-        custom.value = select.value;
-        update();
-      }
-    });
-    custom.addEventListener("input", () => {
-      configuration.agent = custom.value;
-      update();
-    });
-
-    const params = new URLSearchParams();
-    if (cwd) params.set("cwd", cwd);
-    api(`/agents/${encodeURIComponent(target.provider)}${params.toString() ? `?${params}` : ""}`)
-      .then(data => {
-        if (body.isConnected) populateAgents(data?.agents || []);
-      })
-      .catch(() => {});
-  }
-  if (target.provider === "claude" && isNewView(target)) {
-    const worktree = sessionField(body, "独立 Worktree", sessionInput(configuration.worktree), "可选，输入新 Worktree 名称");
-    worktree.addEventListener("input", () => { configuration.worktree = worktree.value; update(); });
-  }
-}
-
-let draftSettingsKey = "";
-let draftSettingsTarget = null;
-let draftSettingsConfiguration = null;
-function renderDraftSettings() {
-  const key = `${language}:${view.provider}:${view.data?.cwd || view.cwd}:${isNewView(view)}`;
-  const configuration = draftConfiguration(view);
-  if (draftSettingsKey === key && draftSettingsTarget === view && draftSettingsConfiguration === configuration) return;
-  draftSettingsTarget = view;
-  draftSettingsConfiguration = configuration;
-  draftSettingsKey = key; $("draft-settings").open = false;
-  const body = $("draft-settings-fields"); body.replaceChildren();
-  buildSetupFields(body, view, configuration);
-}
-
-$("session-more").addEventListener("click", openSessionMenu);
-$("session-menu-close").addEventListener("click", () => closeSessionSurfaces(true));
-$("session-dialog-close").addEventListener("click", () => closeSessionSurfaces(true));
-$("session-form").addEventListener("submit", event => { event.preventDefault(); if (!sessionSurface?.pending) sessionSurface?.submit?.(); });
-sessionMenu.addEventListener("keydown", event => {
-  if (!["ArrowDown","ArrowUp","Home","End"].includes(event.key)) return;
-  const choices = [...sessionMenu.querySelectorAll(".session-menu-option:not(:disabled)")];
-  const index = choices.indexOf(document.activeElement);
-  const next = event.key === "Home" ? 0 : event.key === "End" ? choices.length-1 : (index + (event.key === "ArrowUp" ? -1 : 1) + choices.length) % choices.length;
-  if (choices[next]) {event.preventDefault();choices[next].focus();}
-});
-for (const surface of [sessionMenu, sessionDialog]) {
-  surface.addEventListener("cancel", event => { event.preventDefault(); closeSessionSurfaces(true); });
-  surface.addEventListener("click", event => { if (event.target === surface) closeSessionSurfaces(true); });
-}
-
-const nativeSearch = {query:"",archived:false,active:false,pending:false,hits:[],error:"",revision:0};
-function renderNativeSearch() {
-  const query = $("session-search").value.trim();
-  const allowed = filter === "all" || filter === "codex";
-  if (nativeSearch.query !== query || !allowed) {
-    nativeSearch.revision++; nativeSearch.query = query; nativeSearch.active = false;
-    nativeSearch.pending = false; nativeSearch.hits = []; nativeSearch.error = "";
-  }
-  $("search-tools").hidden = !query || !allowed;
-  $("search-archived-row").hidden = !nativeSearch.active;
-  const area = $("search-results"); area.hidden = !nativeSearch.active || !allowed || !query;
-  if (area.hidden) return;
-  area.replaceChildren(element("h3",t("Codex 原生全文搜索")));
-  if (nativeSearch.pending) { area.append(sessionStatus("正在搜索…")); return; }
-  if (nativeSearch.error) { area.append(sessionStatus(nativeSearch.error)); return; }
-  if (!nativeSearch.hits.length) { area.append(sessionStatus("没有匹配的消息")); return; }
-  for (const hit of nativeSearch.hits) {
-    if (helperUI.ownsSession(hit.thread.id)) continue;
-    const row = button("","search-hit",async () => {
-      const thread = hit.thread, term = nativeSearch.query, archived = nativeSearch.archived;
-      await openSession({provider:"codex",id:thread.id,title:thread.name || thread.preview || t("未命名会话"),cwd:thread.cwd,project_id:thread.projectId,archived});
-      const target = view;
-      if (target.sessionId !== thread.id) return;
-      try {
-        const occurrences = await api(`/sessions/codex/${thread.id}/occurrences?q=${encodeURIComponent(term)}`);
-        if (target !== view) return;
-        const turn = occurrences.data?.[0]?.turnId;
-        const index = target.messages.findIndex(message => message.turn_id === turn && message.text.toLowerCase().includes(term.toLowerCase()));
-        const node = $("messages").children[index];
-        if (node) { node.scrollIntoView({block:"center"}); node.tabIndex = -1; node.focus({preventScroll:true}); }
-        else feedback("匹配消息尚未载入，可在原会话中继续查看。");
-      } catch (error) { if (target === view) notice(composerNotice,error.message); }
-    });
-    const title = hit.thread.name || hit.thread.preview || t("未命名会话");
-    const kinds = attentionMarksFor(attentionFor("codex", hit.thread.id));
-    const heading = element("span", "", "search-hit-heading");
-    heading.append(element("strong", title), attentionMarks(kinds));
-    row.append(heading, element("small", hit.snippet || ""));
-    if (kinds.length) row.setAttribute("aria-label", [title, hit.snippet, ...kinds.map(kind => t(attentionLabels[kind]))].filter(Boolean).join(" · "));
-    area.append(row);
-  }
-}
-async function searchNativeMessages() {
-  const query = $("session-search").value.trim(); if (!query) return;
-  const revision = ++nativeSearch.revision;
-  Object.assign(nativeSearch,{query,active:true,pending:true,error:"",archived:$("search-archived").checked});
-  renderNativeSearch();
-  try {
-    const result = await api(`/search/codex?q=${encodeURIComponent(query)}&archived=${nativeSearch.archived}`);
-    if (nativeSearch.revision !== revision) return;
-    nativeSearch.hits = result.data || [];
-  } catch (error) { if (nativeSearch.revision === revision) nativeSearch.error = error.message; }
-  finally { if (nativeSearch.revision === revision) { nativeSearch.pending = false; renderNativeSearch(); } }
-}
-$("search-native").addEventListener("click",searchNativeMessages);
-$("search-archived").addEventListener("change",searchNativeMessages);
-$("session-search").addEventListener("keydown",event => { if (event.key === "Enter" && (filter === "all" || filter === "codex")) {event.preventDefault();searchNativeMessages();} });
-
-function latestContext(target) {
-  const live = target.snapshot?.replies?.map(reply => reply.work?.context).filter(Boolean).at(-1);
-  return target.contextOverride || live || target.messages?.map(message => message.work?.context).filter(Boolean).at(-1) || null;
-}
-
-function nativeAction(target, action) {
-  return api(`/sessions/${target.provider}/${target.sessionId}/actions`, action);
-}
-
-async function loadSessionSurface(state, load, render) {
-  const body = $("session-form-body");
-  body.replaceChildren(sessionStatus("正在读取…"));
-  try {
-    const data = await load();
-    if (!activeSurface(state)) return;
-    body.replaceChildren(); render(data, body);
-    if ([sessionDialog,$("session-dialog-close")].includes(document.activeElement)) body.querySelector("input,textarea,select")?.focus({preventScroll:true});
-  } catch (error) {
-    if (!activeSurface(state)) return;
-    body.replaceChildren(sessionStatus("暂时无法读取，请重试。"));
-    notice($("session-error"), error.message);
-    body.append(button(t("重试"), "secondary", () => loadSessionSurface(state,load,render)));
-  }
-}
-
-function contextMetrics(usage) {
-  const metrics = element("dl", "", "session-metrics");
-  for (const [label,key] of [["已用","used"],["上限","limit"],["剩余","remaining"]]) {
-    const row = element("div", "", "session-metric");
-    row.append(element("dt",t(label)),element("dd",usage?.[key] == null ? t("引擎未报告") : usage[key].toLocaleString(language)));
-    metrics.append(row);
-  }
-  return metrics;
-}
-
-function stageNativeCommand(state, command) {
-  if (!activeSurface(state) || sessionUnavailable(state.target)) return;
-  closeSessionSurfaces(false,true);
-  const existing = $("prompt").value;
-  if (existing.trim() || view.files.length) {
-    view.otherDrafts.push({prompt:existing,files:view.files,withdrawn:view.editingWithdrawn,turnSettings:new Map([...view.turnSettings || []].map(([key,value]) => [key,{...value}]))});
-    view.files = []; view.editingWithdrawn = false;
-  }
-  $("prompt").value = command;
-  renderDraftFiles();
-  $("prompt").dispatchEvent(new Event("input",{bubbles:true}));
-  feedback("已填入输入框，请确认后发送。");
-  $("prompt").focus();
-}
-
-function renderSessionTask(state, body) {
-  const target = state.target;
-  if (state.kind === "context") {
-    let metrics = contextMetrics(latestContext(target));
-    body.append(metrics,sessionStatus("最近一次引擎报告"));
-    if (target.provider === "claude" && !sessionUnavailable(target)) {
-      const refresh = button(t("刷新上下文"),"secondary", async () => {
-        if (sessionUnavailable(target)) return;
-        refresh.disabled = true;
-        notice($("session-error"), "");
-        try {
-          const data = await nativeAction(target,{action:"context"});
-          if (!activeSurface(state)) return;
-          const used = data.totalTokens ?? null, limit = data.maxTokens ?? null;
-          const context = {used,limit,remaining:used != null && limit != null ? Math.max(0,limit-used) : null};
-          target.contextOverride = context;
-          const updated = contextMetrics(context);
-          metrics.replaceWith(updated);
-          metrics = updated;
-        } catch (error) { if (activeSurface(state)) notice($("session-error"),error.message); }
-        finally { refresh.disabled = false; }
-      }); body.append(refresh);
-    }
-    sessionFooter(state,target.provider !== "antigravity" && !sessionUnavailable(target) ? "压缩上下文" : null,
-      () => stageNativeCommand(state,"/compact"));
-  } else if (state.kind === "setup") {
-    const configuration = {...draftConfiguration(target)};
-    body.append(sessionStatus("此设置仅用于下一次启动，不会改变正在运行的回复。"));
-    buildSetupFields(body,target,configuration);
-    sessionFooter(state,"保存",() => {
-      Object.assign(draftConfiguration(target),configuration); closeSessionSurfaces(true);
-      feedback("本轮设置已保存");
-    });
-  } else if (["fork","archive","unarchive"].includes(state.kind)) {
-    body.append(sessionStatus(({fork:"从当前记录创建独立分支，原会话保持不变。",archive:"归档后可从侧栏的 Codex 搜索中找到并恢复。",unarchive:"恢复后，此会话将重新出现在历史列表中。"})[state.kind]));
-    state.confirmLabel = ({fork:"创建分支",archive:"归档",unarchive:"恢复归档"})[state.kind];
-    sessionFooter(state,state.confirmLabel,() => mutateSession(state,{action:state.kind},async (result,current) => {
-      if (state.kind === "fork") {
-        if (!result?.session_id) throw new Error(t("引擎未返回新会话，请刷新历史确认。"));
-        await refreshHistories(true);
-        if (!activeSurface(state)) return;
-        const session = listedSessions().find(row => row.provider === target.provider && row.id === result.session_id) ||
-          {...target.data,provider:target.provider,id:result.session_id,title:t("会话分支"),cwd:target.data?.cwd || target.cwd};
-        closeSessionSurfaces(false,true); await openSession(session);
-      } else {
-        if (current) closeSessionSurfaces(false,true);
-        await refreshHistories(true);
-        if (view === target && state.kind === "archive") startNew(target.provider,target.data?.cwd || target.cwd);
-        else if (view === target) { target.data = {...target.data,archived:false}; renderHeader(); }
-      }
-    }));
-  } else if (state.kind === "goal") {
-    sessionFooter(state,null);
-    loadSessionSurface(state,() => nativeAction(target,{action:"goal_get"}),(data,area) => {
-      const goal = data?.goal;
-      const objective = element("textarea"); objective.rows = 4; objective.value = goal?.objective || ""; objective.required = true;
-      sessionField(area,"目标",objective,"说明希望达成的结果");
-      const budget = sessionInput(goal?.tokenBudget ?? "","number"); budget.min = "1"; budget.step = "1";
-      sessionField(area,"Token 预算",budget,"可选，留空不设预算");
-      if (goal) {
-        const status = {active:"进行中",paused:"已暂停",blocked:"等待处理",usageLimited:"用量受限",budgetLimited:"预算已用完",complete:"已完成"}[goal.status] || "引擎未报告";
-        area.append(sessionStatus(t("目标状态：{status}",{status:t(status)})));
-        if (goal.tokensUsed != null) area.append(sessionStatus(t("已使用 {count} Token",{count:goal.tokensUsed.toLocaleString(language)})));
-      }
-      const clear = goal ? button(t("清除目标"),"secondary session-clear",() => mutateSession(state,{action:"goal_clear"},async (_result,current) => {
-        if (current) { closeSessionSurfaces(false,true); feedback("目标已清除"); }
-      })) : null;
-      state.confirmLabel = "保存目标";
-      sessionFooter(state,"保存目标",() => {
-        if (!objective.value.trim()) { objective.focus(); return; }
-        return mutateSession(state,{action:"goal_set",objective:objective.value.trim(),token_budget:budget.value ? Number(budget.value) : null},async (_result,current) => {
-          if (current) { closeSessionSurfaces(false,true); feedback("目标已保存"); }
-        });
-      },clear);
-    });
-  } else if (state.kind === "review") {
-    const choice = element("select");
-    choice.append(new Option(t("未提交改动"),"working"),new Option(t("指定分支"),"branch"));
-    sessionField(body,"审查范围",choice);
-    const branch = sessionInput(); const group = element("div"); body.append(group);
-    sessionField(group,"分支名称",branch,"与当前分支比较的基准分支"); group.hidden = true;
-    choice.addEventListener("change",() => { group.hidden = choice.value !== "branch"; branch.required = !group.hidden; if (!group.hidden) branch.focus(); });
-    body.append(sessionStatus("返回输入框确认发送"));
-    sessionFooter(state,"准备审查",() => {
-      if (choice.value === "branch" && !branch.value.trim()) { branch.focus(); return; }
-      stageNativeCommand(state,choice.value === "branch" ? `/review ${branch.value.trim()}` : "/review");
-    });
-  } else if (state.kind === "rewind") {
-    body.append(sessionStatus("仅回退文件，不回退对话"));
-    const messages = target.messages.filter(message => message.role === "user" && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(message.turn_id || ""));
-    if (!messages.length) { body.append(sessionStatus("暂无可回退的用户消息")); sessionFooter(state,null); return; }
-    const choice = element("select"); choice.append(new Option(t("选择一条用户消息"),"")); choice.required = true;
-    for (const [index,message] of messages.entries()) choice.append(new Option(`${index+1}. ${message.text.replace(/\s+/g," ").slice(0,90) || t("图片消息")}`,message.turn_id));
-    sessionField(body,"回退到",choice);
-    const preview = element("section","","session-rewind-preview"); body.append(preview);
-    let previewId = null, previewRevision = 0;
-    const showPreview = () => {
-      if (!choice.value) { choice.focus(); return; }
-      const id = choice.value, revision = ++previewRevision;
-      state.confirmLabel = "预览文件回退";
-      return mutateSession(state,{action:"checkpoint_preview",message_id:id},async (result,current) => {
-        if (!current || revision !== previewRevision || choice.value !== id) return;
-        if (!result?.canRewind) throw new Error(t("这条消息没有可用的文件检查点。"));
-        previewId = id; preview.replaceChildren();
-        preview.append(sessionStatus("文件列表与增删统计，不是完整差异。"));
-        const files = element("ul","","session-list");
-        for (const file of result.filesChanged || []) files.append(element("li",file));
-        preview.append(files,sessionStatus(t("新增 {added} 行，删除 {removed} 行",{added:result.insertions ?? 0,removed:result.deletions ?? 0})));
-        state.confirmLabel = "确认文件回退";
-        sessionFooter(state,"确认文件回退",() => {
-          if (!previewId || previewId !== choice.value) return;
-          return mutateSession(state,{action:"checkpoint_rewind",message_id:previewId},async (_result,current) => {
-            if (current) { closeSessionSurfaces(false,true); feedback("文件已回退，对话记录保留。"); await openHistory(target,true); }
-          });
-        });
-      });
-    };
-    choice.addEventListener("change",() => {
-      previewId = null; previewRevision++; preview.replaceChildren(); state.confirmLabel = "预览文件回退";
-      sessionFooter(state,"预览文件回退",showPreview);
-    });
-    state.confirmLabel = "预览文件回退"; sessionFooter(state,"预览文件回退",showPreview);
-  } else if (state.kind === "extensions") {
-    sessionFooter(state,null);
-    const method = target.provider === "codex" ? "extensions" : "mcp_status";
-    loadSessionSurface(state,() => nativeAction(target,{action:method}),(data,area) => renderExtensionStatus(state,data,area));
-  }
-}
-
-function renderExtensionStatus(state, data, area) {
-  const servers = data?.mcp?.data || data?.data || data?.mcpServers || [];
-  if (!servers.length) area.append(sessionStatus("当前引擎未报告可读条目"));
-  for (const server of servers) {
-    const card = element("section","","session-status-card");
-    card.append(element("h3",server.name || server.serverName || t("MCP 服务器")));
-    const status = server.runtimeStatus || server.status;
-    const translated = {connected:"已连接",connecting:"连接中",failed:"连接失败",disconnected:"未连接",pending:"等待处理"}[status];
-    card.append(sessionStatus(translated || "引擎未报告"));
-    const tools = Array.isArray(server.tools) ? server.tools : Object.values(server.tools || {});
-    if (tools.length) {
-      const details = element("details"); details.append(element("summary",t("已加载 {count} 个工具",{count:tools.length})));
-      const list = element("ul","","session-list");
-      for (const tool of tools) list.append(element("li",typeof tool === "string" ? tool : tool.name || tool.title || ""));
-      details.append(list); card.append(details);
-    }
-    if (server.toolsError) card.append(sessionStatus(server.toolsError));
-    if (state.target.provider === "codex" && ["notLoggedIn","unauthenticated"].includes(server.authStatus)) {
-      card.append(button(t("MCP 授权"),"secondary",() => {
-        state.confirmLabel = "MCP 授权";
-        mutateSession(state,{action:"mcp_authorize",name:server.name},async (result,current) => {
-          if (!current) return;
-          const url = result?.authorizationUrl;
-          if (!url || !/^https?:\/\//.test(url)) throw new Error(t("引擎未返回授权地址"));
-          const link = element("a",t("打开授权页面"),"session-authorize-link"); link.href = url; openInNewTab(link); card.append(link,sessionStatus("授权后刷新状态"));
-        });
-      }));
-    }
-    area.append(card);
-  }
-  for (const [key,label] of [["hooks","Hooks"],["plugins","Plugins"],["apps","Apps"]]) {
-    if (!(key in (data || {})) && !data?.[`${key}_error`]) continue;
-    const card = element("section","","session-status-card"); card.append(element("h3",label));
-    if (data[`${key}_error`]) card.append(sessionStatus(data[`${key}_error`]));
-    else {
-      const value = data[key];
-      const entries = key === "hooks" ? (value?.data || []).flatMap(row => row.hooks || []) : key === "plugins" ? (value?.marketplaces || []).flatMap(row => row.plugins || []) : value?.data || value?.apps || [];
-      if (!entries.length) card.append(sessionStatus("未报告已加载条目"));
-      for (const entry of entries) card.append(element("p",entry.name || entry.displayName || entry.eventName || t("已配置"),"session-hint"));
-    }
-    area.append(card);
-  }
-  if (state.target.provider === "codex") {
-    state.confirmLabel = "重新加载 MCP";
-    sessionFooter(state,"重新加载 MCP",() => mutateSession(state,{action:"mcp_reconnect"},async (_result,current) => {
-      if (current) { closeSessionSurfaces(false,true); feedback("MCP 已重新加载"); }
-    }));
-  }
-}
-
 function renderHeader() {
   const isNew = isNewView(view);
-  if (sessionSurface && sessionSurface.target !== view) closeSessionSurfaces(false, true);
-  if (sessionSurface?.pending) $("session-more").disabled = true;
+  if (getSessionSurface() && getSessionSurface().target !== view) closeSessionSurfaces(false, true);
+  if (getSessionSurface()?.pending) $("session-more").disabled = true;
   else $("session-more").disabled = false;
   $("session-more").hidden = !view.sessionId;
   renderDraftSettings();
@@ -4132,256 +1745,6 @@ function renderHeader() {
   $("new-view").hidden = !isNew;
   if (!isNew) closePicker();
   if (typeof syncGitCwd === "function") syncGitCwd();
-}
-
-function appendInline(node, text) {
-  for (const part of text.split(/(`[^`\r\n]+`|\*\*[^*\r\n]+\*\*)/)) {
-    if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
-      node.append(element("code", part.slice(1, -1)));
-    } else if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
-      node.append(element("strong", part.slice(2, -2)));
-    } else {
-      node.append(part);
-    }
-  }
-}
-
-function markup(text) {
-  const wrapper = element("div", "", "message-text");
-  for (const [index, block] of text.split(/^ {0,3}```[^\r\n]*\r?$/m).entries()) {
-    if (index % 2) {
-      const pre = element("pre");
-      pre.append(element("code", block.replace(/^\r?\n/, "")));
-      wrapper.append(pre);
-      continue;
-    }
-    let paragraph = null;
-    let list = null;
-    for (const line of block.split(/\r?\n/)) {
-      const heading = line.match(/^ {0,3}(#{1,6})[ \t]+(.+)$/);
-      const item = line.match(/^ {0,3}([-+*]|\d{1,9}[.)])[ \t]+(.+)$/);
-      if (heading || !line.trim()) {
-        paragraph = list = null;
-        if (heading) {
-          const title = element("h" + Math.min(heading[1].length + 1, 5));
-          appendInline(title, heading[2]);
-          wrapper.append(title);
-        }
-      } else if (item) {
-        paragraph = null;
-        const type = item[1].length > 1 ? "ol" : "ul";
-        if (list?.localName !== type) {
-          list = element(type);
-          if (type === "ol") list.start = parseInt(item[1], 10);
-          wrapper.append(list);
-        }
-        const row = element("li");
-        appendInline(row, item[2]);
-        list.append(row);
-      } else {
-        list = null;
-        if (!paragraph) {
-          paragraph = element("p");
-          wrapper.append(paragraph);
-        } else {
-          paragraph.append("\n");
-        }
-        appendInline(paragraph, line);
-      }
-    }
-  }
-  return addCodeCopyButtons(wrapper);
-}
-
-function renderedMarkup(text, html) {
-  if (typeof html !== "string") return markup(text);
-  const body = element("div", "", "message-text rendered-message");
-  body.innerHTML = html;
-  for (const link of body.querySelectorAll("a")) {
-    const href = link.getAttribute("href");
-    if (href?.startsWith("/api/")) link.href = scopedAsset(href);
-    configurePreviewLink(link, href, link.textContent.trim());
-  }
-  return addCodeCopyButtons(body);
-}
-
-function localFilePreviewPath(href) {
-  return href?.match(/^\/api(\/file-previews\/[a-f0-9]{64})$/)?.[1];
-}
-
-function chatImagePath(href) {
-  return href?.match(/^\/api(\/previews\/(?:[a-f0-9]{64}|inline-[a-f0-9]{32}(?:[a-f0-9]{32})?)|\/runs\/[\w-]+\/images\/\d+)$/)?.[1];
-}
-
-function isWorkspaceImage(path) {
-  return path?.startsWith("/previews/") && !path.startsWith("/previews/inline-");
-}
-
-function cachedChatImage(path) {
-  const image = chatImages.get(path);
-  if (image) {
-    chatImages.delete(path);
-    chatImages.set(path, image);
-  }
-  return image;
-}
-
-function removeChatImage(path) {
-  chatImageBytes -= chatImages.get(path)?.size ?? 0;
-  chatImages.delete(path);
-}
-
-function clearChatImages(matches = () => true) {
-  for (const path of chatImages.keys()) if (matches(path)) removeChatImage(path);
-  for (const path of chatImageRequests.keys()) if (matches(path)) chatImageRequests.delete(path);
-}
-
-function requestChatImage(path, {refresh = false, quiet = false} = {}) {
-  if (refresh) removeChatImage(path);
-  const pending = chatImageRequests.get(path);
-  if (pending) return pending;
-
-  const request = api(path, undefined, {binary: true, quiet}).then(image => {
-    if (chatImageRequests.get(path) !== request) return;
-    if (!image.type.startsWith("image/") || !image.size) throw new Error("原图不存在或暂时无法预览");
-    if (image.size <= chatImageByteLimit) {
-      while (chatImages.size >= chatImageLimit || chatImageBytes + image.size > chatImageByteLimit) {
-        removeChatImage(chatImages.keys().next().value);
-      }
-      chatImages.set(path, image);
-      chatImageBytes += image.size;
-    }
-    return image;
-  }).finally(() => {
-    if (chatImageRequests.get(path) === request) chatImageRequests.delete(path);
-  });
-  chatImageRequests.set(path, request);
-  return request;
-}
-
-function updateRemoteFileAccess(allowed) {
-  if (typeof allowed !== "boolean" || allowed === remoteFileAccess) return;
-  const previous = remoteFileAccess;
-  remoteFileAccess = allowed;
-  helperUI.privacyChanged(allowed);
-  if (!allowed) {
-    clearChatImages(isWorkspaceImage);
-    if (isWorkspaceImage(filePreview?.path)) filePreviewDialog.close();
-  }
-  if (!allowed || previous === false) {
-    for (const link of $("workspace").querySelectorAll("a[data-workspace-image]")) {
-      workspaceImageThumbnails.get(link)?.();
-    }
-  }
-}
-
-function configurePreviewLink(link, href, name) {
-  const image = chatImagePath(href);
-  const path = image || localFilePreviewPath(href);
-  if (!path || image) openInNewTab(link);
-  if (!path) return;
-  link.setAttribute("aria-haspopup", "dialog");
-  link.addEventListener("click", event => {
-    if (image && (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey)) return;
-    event.preventDefault();
-    // A touch tap can leave the conversation focused. Avoid restoring it on close.
-    if (!filePreviewDialog.open && event.detail > 0 && document.activeElement === conversation) {
-      conversation.blur();
-    }
-    loadFilePreview(path, false, name);
-  });
-}
-
-async function loadFilePreview(path, source = false, name = "", force = false) {
-  if (filePreview?.imageUrl) URL.revokeObjectURL(filePreview.imageUrl);
-  const preview = {path, source, name, file: null, imageUrl: null};
-  filePreview = preview;
-  const image = !path.startsWith("/file-previews/");
-  const cached = image && !force && cachedChatImage(path);
-  const status = $("file-preview-notice");
-  const refresh = $("file-preview-refresh");
-  setText($("file-preview-title"), (image && name) || t("文件预览"));
-  $("file-preview-content").replaceChildren();
-  $("file-preview-copy").replaceChildren();
-  $("file-preview-modes").hidden = true;
-  refresh.disabled = true;
-  notice(status, cached ? "" : "正在读取文件…");
-  if (!filePreviewDialog.open) filePreviewDialog.showModal();
-  try {
-    const file = image ? cached || await requestChatImage(path, {refresh: force}) : await api(path);
-    if (!file || filePreview !== preview || !filePreviewDialog.open) return;
-    notice(status, "");
-    if (image) {
-      const img = element("img", "", "file-preview-image");
-      img.alt = name;
-      img.addEventListener("error", () => {
-        if (chatImages.get(path) === file) removeChatImage(path);
-        if (filePreview === preview && filePreviewDialog.open) notice(status, "原图不存在或暂时无法预览");
-      }, {once: true});
-      preview.imageUrl = URL.createObjectURL(file);
-      img.src = preview.imageUrl;
-      $("file-preview-content").replaceChildren(img);
-      $("file-preview-scroll").scrollTo(0, 0);
-      return;
-    }
-    preview.file = file;
-    setText($("file-preview-title"), file.name);
-    $("file-preview-copy").append(copyTextButton(file.text, "复制文件内容", () =>
-      notice(status, "选中文件内容即可复制。")));
-    showFilePreview(source);
-  } catch (error) {
-    if (filePreview === preview && filePreviewDialog.open) notice(status, error.message);
-  } finally {
-    if (filePreview === preview) refresh.disabled = false;
-  }
-}
-
-function showFilePreview(source) {
-  const {file} = filePreview;
-  if (!file) return;
-  filePreview.source = source;
-  const canRender = typeof file.html === "string";
-  $("file-preview-modes").hidden = !canRender;
-  $("file-preview-rendered").setAttribute("aria-pressed", String(!source));
-  $("file-preview-source").setAttribute("aria-pressed", String(source));
-  const content = $("file-preview-content");
-  if (canRender && !source) {
-    content.replaceChildren(renderedMarkup(file.text, file.html));
-  } else if (typeof file.code_html === "string") {
-    const pre = element("pre", "", "file-preview-raw");
-    const code = document.createElement("code");
-    code.innerHTML = file.code_html;
-    pre.append(code);
-    content.replaceChildren(pre);
-  } else {
-    content.replaceChildren(element("pre", file.text, "file-preview-raw"));
-  }
-  $("file-preview-scroll").scrollTo(0, 0);
-}
-
-$("file-preview-close").addEventListener("click", () => filePreviewDialog.close());
-$("file-preview-refresh").addEventListener("click", () => loadFilePreview(filePreview.path, filePreview.source, filePreview.name, true));
-$("file-preview-rendered").addEventListener("click", () => showFilePreview(false));
-$("file-preview-source").addEventListener("click", () => showFilePreview(true));
-filePreviewDialog.addEventListener("close", () => {
-  if (filePreviewDialog.open) return;
-  if (filePreview?.imageUrl) URL.revokeObjectURL(filePreview.imageUrl);
-  filePreview = null;
-  $("file-preview-content").replaceChildren();
-  $("file-preview-copy").replaceChildren();
-  notice($("file-preview-notice"), "");
-});
-
-function addCodeCopyButtons(body) {
-  for (const code of body.querySelectorAll("pre > code")) {
-    const pre = code.parentElement;
-    const block = element("div", "", "code-block");
-    const toolbar = element("div", "", "code-block-toolbar");
-    toolbar.append(copyTextButton(code.textContent.replace(/\r?\n$/, ""), "复制代码"));
-    pre.replaceWith(block);
-    block.append(toolbar, pre);
-  }
-  return body;
 }
 
 function message(role, text, {rendered, work, key, running = false, attachments, local_files: localFiles, delivery,
@@ -4549,282 +1912,6 @@ function visibleWorkStep(step) {
   return step.kind !== "note" && (!thinkingWorkStep(step) || Boolean(step.text?.trim()));
 }
 
-const agentActionLabels = {
-  spawn: "已创建 {count} 个智能体", message: "已发送消息给 {count} 个智能体",
-  resume: "已恢复 {count} 个智能体", wait: "等待 {count} 个智能体", close: "已关闭 {count} 个智能体",
-};
-const agentStatusLabels = {...workStatuses, running: "正在处理", started: "已启动"};
-const agentToggle = $("agent-toggle");
-const agentPopover = $("agent-popover");
-let agentSelection = null;
-let agentOverviewView = null;
-
-function agentActivities(work, agents, length) {
-  const end = (work.steps?.length || 0) * 2;
-  const byId = new Map(agents.map(agent => [agent.id, agent]));
-  const mentioned = new Set();
-  const activity = (work.agent_activity || []).flatMap(agentEvent => {
-    const ids = [...new Set(agentEvent.agent_ids)];
-    const targets = ids.map(id => byId.get(id));
-    for (const id of ids) mentioned.add(id);
-    return targets.length ? [{agentEvent, agents: targets, offset: agentEvent.text_offset ?? 0,
-      order: (agentEvent.step_index ?? work.steps?.length ?? 0) * 2}] : [];
-  });
-  const missing = agents.filter(agent => !mentioned.has(agent.id));
-  if (missing.length) activity.push({agentEvent: {}, agents: missing, offset: length, order: end});
-  return activity;
-}
-
-function agentActivity({agentEvent, agents}, key, previous) {
-  const label = t(agentActionLabels[agentEvent.action] || "{count} 个智能体活动", {count: agents.length});
-  if (agents.length === 1) {
-    const action = previous?.tagName === "BUTTON" ? previous : button("", "agent-activity-action", event => {
-      openAgentDetail(event.currentTarget.agent, 0, event.currentTarget);
-    });
-    action.agent = agents[0];
-    action.setAttribute("aria-haspopup", "dialog");
-    action.replaceChildren(agentMark(), element("span", label, "agent-summary-label"), agentChevron());
-    return action;
-  }
-  if (previous?.tagName !== "DETAILS") previous = null;
-  const panel = previous || disclosure("turn-agents", key, "", false);
-  const summary = panel.firstElementChild;
-  if (!previous) {
-    summary.append(agentMark(), element("span", "", "agent-summary-label"), agentChevron());
-    panel.append(element("ul", "", "agent-list"));
-    summary.addEventListener("click", () => { if (narrowLayout.matches && !panel.open) view.followLatest = false; });
-  }
-  setText(summary.children[1], label);
-  renderAgentRows(panel.lastElementChild, agents);
-  return panel;
-}
-
-function agentMark() {
-  return agentToggle.querySelector(".agent-mark").cloneNode(true);
-}
-
-function agentChevron() {
-  const chevron = element("span", "", "chevron");
-  chevron.setAttribute("aria-hidden", "true");
-  return chevron;
-}
-
-function agentName(agent, index) {
-  return agent.name || t("子代理 {count}", {count: index + 1});
-}
-
-function agentStatus(agent) {
-  return t(agentStatusLabels[agent.status] || "状态待确认");
-}
-
-function agentStatusMark(agent) {
-  const mark = element("span", "", "agent-state-mark");
-  mark.dataset.status = agent.status || "unknown";
-  mark.setAttribute("aria-hidden", "true");
-  return mark;
-}
-
-function renderAgentRows(list, agents) {
-  renderList(list, agents.map((agent, index) => [agent.id, [agent, index], previous => {
-    const item = previous || element("li");
-    if (!previous) {
-      const action = button("", "agent-task", event => openAgentDetail(item.agent, item.agentIndex, event.currentTarget));
-      action.setAttribute("aria-haspopup", "dialog");
-      item.append(action);
-    }
-    item.agent = agent;
-    item.agentIndex = index;
-    const content = element("span", "", "agent-task-content");
-    content.append(element("span", agentName(agent, index), "agent-task-name"),
-      element("span", agentStatus(agent), "agent-task-status"));
-    item.firstElementChild.replaceChildren(agentStatusMark(agent), content, agentChevron());
-    return item;
-  }]));
-}
-
-function currentAgents(catalog = agentCatalog()) {
-  const replies = currentAgentReplies();
-  if (view.provider === "codex") {
-    const ids = new Set(view.historyAgents?.map(agent => agent.id));
-    return agentsIn(view.historyAgents ? replies : [...view.messages, ...replies], catalog, ids);
-  }
-  if (view.snapshot || view.busy) return agentsIn(replies, catalog);
-  const latest = view.messages.findLastIndex(entry => entry.work?.agents?.length || entry.work?.agent_activity?.length);
-  if (latest < 0) return [];
-  const last = view.messages[latest];
-  return agentsIn(last.turn_id ? view.messages.filter(entry => entry.turn_id === last.turn_id) : [last], catalog);
-}
-
-function currentAgentReplies() {
-  if (view.busy && view.snapshot?.id !== view.run) return [];
-  return view.snapshot?.replies || [];
-}
-
-function indexAgents(entries, catalog = new Map()) {
-  for (const entry of entries) {
-    mergeAgents(catalog, entry.work?.agents);
-  }
-  return catalog;
-}
-
-function mergeAgents(catalog, agents = []) {
-  for (const agent of agents) catalog.set(agent.id, {...catalog.get(agent.id), ...agent});
-}
-
-const historyAgentCatalogs = new WeakMap();
-function agentCatalog(replies = currentAgentReplies()) {
-  if (!historyAgentCatalogs.has(view.messages)) historyAgentCatalogs.set(view.messages, indexAgents(view.messages));
-  const catalog = new Map(historyAgentCatalogs.get(view.messages));
-  mergeAgents(catalog, view.historyAgents ?? undefined);
-  return indexAgents(replies, catalog);
-}
-
-function agentsIn(entries, catalog, ids = new Set()) {
-  for (const {work} of entries) {
-    for (const agent of work?.agents || []) ids.add(agent.id);
-    for (const event of work?.agent_activity || []) for (const id of event.agent_ids) ids.add(id);
-  }
-  return [...ids].map(id => catalog.get(id) || {id});
-}
-
-function closeAgentOverview(restoreFocus = false) {
-  if (agentPopover.hidden) return false;
-  agentPopover.hidden = true;
-  agentToggle.setAttribute("aria-expanded", "false");
-  if (restoreFocus) agentToggle.focus({preventScroll: true});
-  return true;
-}
-
-function renderAgentOverview(catalog) {
-  if (agentOverviewView !== view) {
-    agentOverviewView = view;
-    closeAgentOverview();
-    if (agentDialog.open) agentDialog.close();
-  }
-  const agents = currentAgents(catalog);
-  $("agent-overview").hidden = !agents.length;
-  if (!agents.length) closeAgentOverview();
-  else {
-    setText($("agent-count"), t("{count} 个智能体", {count: agents.length}));
-    if (!agentPopover.hidden) renderAgentRows($("agent-overview-list"), agents);
-  }
-  if (agentDialog.open && agentSelection?.target === view) {
-    const state = agentSelection;
-    const current = catalog.get(state.agent.id);
-    const ended = liveAgent(state.agent) && current && !liveAgent(current);
-    if (current) state.agent = current;
-    renderAgentDetail(state);
-    if (ended && state.loading) state.loadFinal = true;
-    else if (ended || !state.requested) void loadAgentDetail(state);
-  }
-}
-
-function liveAgent(agent) {
-  return agent.status === "running" || agent.status === "started";
-}
-
-function agentDetailAgent({agent, detail}) {
-  const reported = detail?.agent;
-  const status = liveAgent(agent) && reported?.status && !liveAgent(reported)
-    ? reported.status : agent.status || reported?.status;
-  return {...agent, status, name: agent.name || reported?.name, description: agent.description || reported?.description};
-}
-
-function openAgentDetail(agent, index, trigger) {
-  const fromOverview = agentPopover.contains(trigger);
-  closeAgentOverview();
-  closeComposerSettings();
-  const state = {target: view, agent, index, trigger: fromOverview ? agentToggle : trigger, detail: null,
-    loading: false, unavailable: false, requested: false, timer: null};
-  agentSelection = state;
-  $("agent-detail-body").scrollTop = 0;
-  void loadAgentDetail(state);
-  renderAgentDetail(state);
-  agentDialog.showModal();
-  $("agent-detail-title").focus({preventScroll: true});
-}
-
-async function loadAgentDetail(state) {
-  const {target, agent} = state;
-  if (target.provider !== "codex" || !target.sessionId || state.loading || state.unavailable) return;
-  const path = [target.provider, target.sessionId, "agents", agent.id].map(encodeURIComponent).join("/");
-  clearTimeout(state.timer);
-  state.requested = state.loading = true;
-  renderAgentDetail(state);
-  try {
-    const detail = await api(`/sessions/${path}`, undefined, {quiet: true});
-    if (agentSelection !== state || view !== target || !agentDialog.open) return;
-    if (Array.isArray(detail?.messages)) state.detail = detail;
-    else state.unavailable = true;
-  } catch (error) {
-    if (error.status === 404 || error.status === 405 || error.status === 501) state.unavailable = true;
-    state.failed = true;
-  } finally {
-    if (agentSelection === state && view === target && agentDialog.open) {
-      state.loading = false;
-      renderAgentDetail(state);
-      if (state.loadFinal) {
-        state.loadFinal = false;
-        void loadAgentDetail(state);
-      } else if (!state.unavailable && liveAgent(agentDetailAgent(state))) {
-        state.timer = setTimeout(() => loadAgentDetail(state), 2500);
-      }
-    }
-  }
-}
-
-function renderAgentDetail(state) {
-  const {target, detail} = state;
-  const agent = agentDetailAgent(state);
-  setText($("agent-detail-title"), agentName(agent, state.index));
-  const context = [folderName(target.snapshot?.cwd || target.data?.cwd || target.cwd), deviceName].filter(Boolean).join(" · ");
-  setText($("agent-detail-context"), context || engines[target.provider].label);
-  const elapsed = detail?.elapsed_seconds ?? (detail?.started_at && liveAgent(agent)
-    ? Math.max(0, Math.floor(Date.now() / 1000 - detail.started_at)) : null);
-  const progress = $("agent-detail-progress");
-  setText(progress, [agentStatus(agent), Number.isFinite(elapsed) && elapsedLabel(Math.floor(elapsed), true)].filter(Boolean).join(" · "));
-  progress.dataset.status = agent.status || "unknown";
-
-  const entries = (detail?.messages || []).map((entry, index) => {
-    const key = `agent:${agent.id}:${entry.id || index}`;
-    return [key, entry, row => message(entry.role, entry.text || "", {...entry, key, running: liveAgent(agent)}, row)];
-  });
-  if (!entries.length && agent.description) entries.push(["assigned-task", agent.description, () => {
-    const task = element("section", "", "agent-detail-task");
-    task.append(element("h3", t("委派任务")), markup(agent.description));
-    return task;
-  }]);
-  renderList($("agent-detail-messages"), entries);
-  const readState = $("agent-detail-state");
-  const readLabel = detail?.messages?.length ? "" : detail ? "暂无对话记录" :
-    target.provider !== "codex" ? "该引擎未提供智能体对话" :
-    state.loading ? "正在读取智能体对话…" : state.unavailable || state.failed ? "暂时无法读取智能体对话" :
-    agent.description ? "" : "暂无对话记录";
-  setText(readState, t(readLabel));
-  readState.hidden = !readLabel;
-}
-
-agentToggle.addEventListener("click", () => {
-  if (closeAgentOverview()) return;
-  closeComposerSettings();
-  agentToggle.setAttribute("aria-expanded", "true");
-  agentPopover.hidden = false;
-  renderAgentRows($("agent-overview-list"), currentAgents());
-  agentPopover.querySelector("button")?.focus({preventScroll: true});
-});
-document.addEventListener("pointerdown", event => {
-  if (!$("agent-overview").contains(event.target)) closeAgentOverview();
-});
-$("agent-detail-close").addEventListener("click", () => agentDialog.close());
-agentDialog.addEventListener("click", event => { if (event.target === agentDialog) agentDialog.close(); });
-agentDialog.addEventListener("close", () => {
-  if (agentDialog.open || !agentSelection) return;
-  const {timer, target, trigger} = agentSelection;
-  clearTimeout(timer);
-  agentSelection = null;
-  if (view === target) trigger.focus({preventScroll: true});
-});
-
 function workSteps(steps, html, key, running, previous) {
   const label = t((steps.every(thinkingWorkStep) && "思考") ||
     (steps.every(step => step.kind === "command") && (running ? "命令" : "运行了命令")) || "工作过程");
@@ -4940,95 +2027,6 @@ function fileChanges(files, key, previous) {
   }
   if (previous) restorePanels(panel, previous);
   return panel;
-}
-
-function previewImages(previews, gallery = element("div", "", "reply-previews")) {
-  renderList(gallery, previews.map(preview => [preview.url, preview.name, () => {
-    const link = element("a", "", "reply-preview");
-    link.href = scopedAsset(preview.url);
-    configurePreviewLink(link, preview.url, preview.name);
-    loadImageThumbnail(link, preview.url, preview.name);
-    return link;
-  }]));
-  return gallery;
-}
-
-function stopObservingThumbnail(image) {
-  thumbnailObserver.unobserve(image);
-  pendingThumbnails.delete(image);
-}
-
-function releaseThumbnails(root) {
-  for (const image of root.querySelectorAll("img[data-chat-thumbnail]")) {
-    stopObservingThumbnail(image);
-    const url = thumbnailUrls.get(image);
-    if (url) {
-      thumbnailUrls.delete(image);
-      URL.revokeObjectURL(url);
-      image.removeAttribute("src");
-    }
-    delete image.dataset.chatThumbnail;
-  }
-}
-
-function loadImageThumbnail(link, href, name, unavailable) {
-  const path = chatImagePath(href);
-  const title = link.getAttribute("title");
-  const className = link.className;
-  const render = () => {
-    releaseThumbnails(link);
-    link.className = className;
-    if (title !== null) link.title = title;
-    const image = element("img");
-    image.alt = name;
-    link.replaceChildren(image);
-    const failed = error => {
-      if (image.parentNode !== link) return;
-      if (isWorkspaceImage(path) && error?.status === 403) {
-        link.removeAttribute("title");
-        link.className = "sent-image-unavailable remote-image-access-notice";
-        const status = element("span", t(REMOTE_FILE_ACCESS_NOTICE));
-        status.setAttribute("role", "status");
-        link.replaceChildren(status, element("span", t("重试"), "remote-image-access-retry"));
-      } else if (unavailable) {
-        link.replaceWith(unavailable());
-      }
-    };
-    if (!path) {
-      image.loading = "lazy";
-      image.addEventListener("error", failed, {once: true});
-      image.src = scopedAsset(href);
-      return;
-    }
-    image.dataset.chatThumbnail = "";
-    const show = blob => {
-      if (!blob || !image.hasAttribute("data-chat-thumbnail")) return;
-      const url = URL.createObjectURL(blob);
-      thumbnailUrls.set(image, url);
-      image.addEventListener("error", () => {
-        if (thumbnailUrls.get(image) !== url) return;
-        releaseThumbnails(link);
-        if (chatImages.get(path) === blob) removeChatImage(path);
-        failed();
-      }, {once: true});
-      image.src = url;
-    };
-    const cached = cachedChatImage(path);
-    if (cached) show(cached);
-    else {
-      pendingThumbnails.set(image, () => {
-        const ready = cachedChatImage(path);
-        if (ready) show(ready);
-        else void requestChatImage(path, {quiet: true}).then(show, failed);
-      });
-      thumbnailObserver.observe(image);
-    }
-  };
-  if (isWorkspaceImage(path)) {
-    link.dataset.workspaceImage = "";
-    workspaceImageThumbnails.set(link, render);
-  }
-  render();
 }
 
 function renderMessages() {
@@ -6376,45 +3374,6 @@ $("pair-form").addEventListener("submit", event => {
   pair($("pair-code").value.trim());
 });
 $("gate-devices").addEventListener("click", showDevices);
-for (const id of providers) {
-  const choice = button(engines[id].label, "provider-choice", () => {
-    if (id === quotaProvider) return;
-    quotaProvider = id;
-    loadQuota();
-  });
-  choice.value = id;
-  $("quota-engines").append(choice);
-}
-$("open-quota").addEventListener("click", event => {
-  if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-  event.preventDefault();
-  history.pushState({quotaEntry: true}, "", "#usage");
-  syncQuotaPage();
-});
-for (const choice of $("usage-tabs").children) {
-  choice.addEventListener("click", () => {
-    const hash = choice.dataset.usageSection === "tokens" ? "#usage" : "#quota";
-    history.replaceState(history.state, "", hash);
-    syncQuotaPage();
-  });
-}
-for (const choice of $("token-periods").children) {
-  choice.addEventListener("click", () => {
-    tokenPeriod = choice.value;
-    for (const option of $("token-periods").children) {
-      option.setAttribute("aria-pressed", String(option === choice));
-    }
-    renderTokenUsage();
-  });
-}
-$("back-quota").addEventListener("click", () => {
-  if (history.state?.quotaEntry) {
-    history.back();
-  } else {
-    history.replaceState(null, "", location.pathname + location.search);
-    syncQuotaPage();
-  }
-});
 function syncWorkspaceLocation() {
   if (location.hash === "#settings") {
     syncSettingsPage();
@@ -6430,22 +3389,6 @@ window.addEventListener("hashchange", () => {
   if (code && !paired) initialize(code);
   syncWorkspaceLocation();
 });
-$("refresh-quota").addEventListener("click", () => {
-  if (usageSection === "tokens") loadTokenUsage(true);
-  else if (usageSection === "quota") loadQuota(true);
-});
-$("start-quota-reset").addEventListener("click", () => {
-  quotaResetAttempt = {id: crypto.randomUUID()};
-  quotaResetNotice = "";
-  renderQuotaReset();
-  $("confirm-quota-reset").focus();
-});
-$("cancel-quota-reset").addEventListener("click", () => {
-  quotaResetAttempt = null;
-  renderQuotaReset();
-  $("start-quota-reset").focus();
-});
-$("confirm-quota-reset").addEventListener("click", submitQuotaReset);
 function bindSettingsDropdown(trigger, choose) {
   const list = $(trigger.getAttribute("aria-controls"));
   const caption = $(trigger.id + "-value");
@@ -7115,630 +4058,298 @@ async function initialize(token = takePairingCode()) {
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
 
 // Git workspace drawer
-const gitState = {
-  open: false,
-  cwd: "",
-  tab: "changes",
-  status: null,
-  loading: false,
-  pending: false,
-  generatingMessage: false,
-  serial: 0,
-  diffSerial: 0,
-  generateSerial: 0,
-  error: "",
-  notice: "",
-  commitMessage: "",
-  amend: false,
-  newBranch: "",
-  selectedDiff: null,
-  diff: null,
-  diffLoading: false,
-  diffError: "",
-  confirmDiscard: null,
-};
 
-function currentGitCwd() {
-  return (view.data?.cwd || view.cwd || "").trim();
-}
 
-function updateGitTrigger() {
-  const trigger = $("git-toggle");
-  const cwd = currentGitCwd();
-  trigger.hidden = !cwd;
-  trigger.setAttribute("aria-expanded", String(gitState.open));
-  let label = "Git";
-  if (gitState.status?.is_repo && gitState.cwd === cwd) {
-    const st = gitState.status;
-    const branch = st.branch || st.head_short || "Git";
-    const total = (st.staged?.length || 0) + (st.unstaged?.length || 0) + (st.untracked?.length || 0) + (st.conflicted?.length || 0);
-    const shortBranch = branch.length > 16 ? branch.slice(0, 15) + "…" : branch;
-    label = total > 0 ? `${shortBranch} · ${total}` : shortBranch;
-  }
-  setText($("git-toggle-label"), label);
-}
-
-function syncGitCwd() {
-  const cwd = currentGitCwd();
-  if (gitState.cwd !== cwd) {
-    gitState.cwd = cwd;
-    gitState.status = null;
-    gitState.error = "";
-    gitState.notice = "";
-    gitState.selectedDiff = null;
-    gitState.diff = null;
-    gitState.diffError = "";
-    gitState.diffLoading = false;
-    gitState.confirmDiscard = null;
-    gitState.generatingMessage = false;
-    gitState.serial += 1;
-    gitState.diffSerial += 1;
-    gitState.generateSerial += 1;
-    if (gitState.open) {
-      if (cwd) refreshGitStatus();
-      else renderGit();
-    }
-  }
-  updateGitTrigger();
-}
-
-function openGitDrawer() {
-  const cwd = currentGitCwd();
-  if (!cwd) return;
-  gitState.open = true;
-  gitState.cwd = cwd;
-  $("git-drawer").hidden = false;
-  $("git-backdrop").hidden = false;
-  updateGitTrigger();
-  refreshGitStatus();
-}
-
-function closeGitDrawer() {
-  gitState.open = false;
-  gitState.confirmDiscard = null;
-  $("git-drawer").hidden = true;
-  $("git-backdrop").hidden = true;
-  updateGitTrigger();
-}
-
-async function refreshGitStatus() {
-  const cwd = currentGitCwd();
-  if (!cwd) {
-    renderGit();
-    return;
-  }
-  gitState.cwd = cwd;
-  const serial = ++gitState.serial;
-  gitState.loading = true;
-  gitState.error = "";
-  renderGit();
-  try {
-    const query = new URLSearchParams({cwd}).toString();
-    const status = await api("/git/status?" + query);
-    if (serial !== gitState.serial) return;
-    gitState.loading = false;
-    gitState.status = status;
-    pruneGitSelectedDiff(status);
-    renderGit();
-    updateGitTrigger();
-  } catch (problem) {
-    if (serial !== gitState.serial) return;
-    gitState.loading = false;
-    if (!clearGitOnAccessDenied(problem)) gitState.error = problem.message || t("无法读取 Git 状态");
-    renderGit();
-  }
-}
-
-function clearGitOnAccessDenied(problem) {
-  if (problem.status !== 403 ||
-      ![REMOTE_GIT_ACCESS_NOTICE, REMOTE_FILE_ACCESS_NOTICE].includes(problem.message)) return false;
-  gitState.status = null;
-  gitState.selectedDiff = null;
-  gitState.diff = null;
-  gitState.diffError = "";
-  gitState.diffLoading = false;
-  gitState.loading = false;
-  gitState.pending = false;
-  gitState.generatingMessage = false;
-  gitState.confirmDiscard = null;
-  gitState.serial += 1;
-  gitState.diffSerial += 1;
-  gitState.generateSerial += 1;
-  gitState.error = problem.message;
-  return true;
-}
-
-function pruneGitSelectedDiff(status) {
-  const sel = gitState.selectedDiff;
-  if (!sel || !status?.is_repo) {
-    gitState.selectedDiff = null;
-    gitState.diff = null;
-    return;
-  }
-  const keep = sel.scope === "staged"
-    ? (status.staged || []).some(item => item.path === sel.path)
-    : sel.scope === "unstaged"
-      ? (status.unstaged || []).some(item => item.path === sel.path) || (status.conflicted || []).some(item => item.path === sel.path)
-      : sel.scope === "untracked"
-        ? (status.untracked || []).some(item => item.path === sel.path)
-        : (status.commits || []).some(item => item.hash === sel.commit);
-  if (!keep) {
-    gitState.selectedDiff = null;
-    gitState.diff = null;
-    gitState.diffError = "";
-    gitState.diffLoading = false;
-  }
-}
-
-async function loadGitDiff(selection) {
-  const cwd = gitState.cwd || currentGitCwd();
-  if (!cwd) return;
-  gitState.selectedDiff = selection;
-  const serial = ++gitState.diffSerial;
-  gitState.diffLoading = true;
-  gitState.diffError = "";
-  gitState.diff = null;
-  renderGit();
-  try {
-    const params = new URLSearchParams({cwd, scope: selection.scope});
-    if (selection.path) params.set("path", selection.path);
-    if (selection.commit) params.set("commit", selection.commit);
-    const diff = await api("/git/diff?" + params.toString());
-    if (serial !== gitState.diffSerial) return;
-    gitState.diffLoading = false;
-    gitState.diff = diff;
-    renderGit();
-  } catch (problem) {
-    if (serial !== gitState.diffSerial) return;
-    gitState.diffLoading = false;
-    if (!clearGitOnAccessDenied(problem)) {
-      gitState.diffError = problem.message || t("无法读取文件差异");
-    }
-    renderGit();
-  }
-}
-
-async function runGitAction(action) {
-  if (gitState.pending || gitState.generatingMessage) return;
-  const cwd = gitState.cwd || currentGitCwd();
-  if (!cwd) return;
-  const serial = ++gitState.serial;
-  gitState.pending = true;
-  gitState.error = "";
-  gitState.notice = "";
-  renderGit();
-  try {
-    const result = await api("/git/action", {cwd, ...action});
-    if (serial !== gitState.serial) return;
-    gitState.pending = false;
-    gitState.confirmDiscard = null;
-    gitState.notice = result.summary || "";
-    if (action.action === "commit") {
-      gitState.commitMessage = "";
-      gitState.amend = false;
-    }
-    if (action.action === "create_branch") {
-      gitState.newBranch = "";
-    }
-    gitState.status = result.status;
-    pruneGitSelectedDiff(result.status);
-    renderGit();
-    updateGitTrigger();
-    if (gitState.selectedDiff) loadGitDiff(gitState.selectedDiff);
-  } catch (problem) {
-    if (serial !== gitState.serial) return;
-    gitState.pending = false;
-    if (!clearGitOnAccessDenied(problem)) gitState.error = problem.message || t("操作失败");
-    renderGit();
-  }
-}
-
-async function generateGitCommitMessage() {
-  if (gitState.pending || gitState.generatingMessage) return;
-  const cwd = gitState.cwd || currentGitCwd();
-  if (!cwd) return;
-  const serial = ++gitState.generateSerial;
-  gitState.generatingMessage = true;
-  gitState.error = "";
-  gitState.notice = "";
-  renderGit();
-  try {
-    const result = await api("/git/commit-message", {
-      cwd,
-      amend: gitState.amend,
-      provider: view.provider,
-      model: selectedModel(view) || null,
-      language,
-    });
-    if (serial !== gitState.generateSerial) return;
-    gitState.generatingMessage = false;
-    gitState.commitMessage = result.message || "";
-    gitState.notice = "已生成提交信息";
-    renderGit();
-  } catch (problem) {
-    if (serial !== gitState.generateSerial) return;
-    gitState.generatingMessage = false;
-    if (!clearGitOnAccessDenied(problem)) gitState.error = problem.message || t("操作失败");
-    renderGit();
-  }
-}
-
-function gitStatusClass(code) {
-  if (code === "A" || code === "?") return "is-added";
-  if (code === "D") return "is-removed";
-  if (code.length > 1) return "is-conflict";
-  return "is-modified";
-}
-
-function renderGitDiffCard() {
-  const card = element("section", "", "git-diff-card");
-  const head = element("div", "", "git-diff-head");
-  const title = gitState.diff?.title || gitState.selectedDiff?.path || gitState.selectedDiff?.commit?.slice(0, 12) || "";
-  head.append(element("span", title, "git-diff-title"));
-  const meta = element("div", "", "git-diff-meta");
-  if (gitState.diff) {
-    if (gitState.diff.added > 0) meta.append(element("span", "+" + gitState.diff.added, "change-added"));
-    if (gitState.diff.removed > 0) meta.append(element("span", "-" + gitState.diff.removed, "change-removed"));
-  }
-  const closeBtn = element("button", "×", "git-icon-btn");
-  closeBtn.type = "button";
-  closeBtn.setAttribute("aria-label", t("关闭差异"));
-  closeBtn.addEventListener("click", () => {
-    gitState.selectedDiff = null;
-    gitState.diff = null;
-    gitState.diffError = "";
-    gitState.diffLoading = false;
-    renderGit();
-  });
-  meta.append(closeBtn);
-  head.append(meta);
-  card.append(head);
-
-  if (gitState.diffLoading) {
-    card.append(element("p", t("正在加载差异…"), "session-hint"));
-  } else if (gitState.diffError) {
-    card.append(element("p", t(gitState.diffError), "notice"));
-  } else if (gitState.diff?.binary) {
-    card.append(element("p", t("二进制文件，无法显示文本差异。"), "session-hint"));
-  } else if (!gitState.diff?.diff) {
-    card.append(element("p", t("没有文本差异。"), "session-hint"));
-  } else {
-    card.append(fileDiff({
-      diff: gitState.diff.diff,
-      added: gitState.diff.added,
-      removed: gitState.diff.removed,
-      truncated: gitState.diff.truncated,
-    }));
-  }
-  return card;
-}
-
-function renderGitFileGroup(title, files, kind) {
-  const frag = document.createDocumentFragment();
-  const header = element("div", "", "git-group-header");
-  header.append(element("h3", `${title} (${files.length})`));
-  if (kind === "staged") {
-    const btn = element("button", t("全部取消暂存"), "git-link-btn is-muted");
-    btn.type = "button";
-    btn.disabled = gitState.pending;
-    btn.addEventListener("click", () => runGitAction({action: "unstage", paths: []}));
-    header.append(btn);
-  } else if (kind === "unstaged" || kind === "untracked") {
-    const btn = element("button", t("全部暂存"), "git-link-btn");
-    btn.type = "button";
-    btn.disabled = gitState.pending;
-    btn.addEventListener("click", () => runGitAction({action: "stage", paths: files.map(item => item.path)}));
-    header.append(btn);
-  }
-  frag.append(header);
-
-  const list = element("div", "", "git-file-list");
-  for (const file of files) {
-    const scope = kind === "staged" ? "staged" : kind === "untracked" ? "untracked" : "unstaged";
-    const selected = gitState.selectedDiff?.scope === scope && gitState.selectedDiff?.path === file.path;
-    const confirming = gitState.confirmDiscard?.path === file.path && gitState.confirmDiscard?.untracked === (kind === "untracked");
-    const row = element("div", "", "git-file-row" + (selected ? " is-selected" : ""));
-    row.append(element("span", file.status, "git-status-badge " + gitStatusClass(file.status)));
-    const display = file.orig_path ? `${file.orig_path} → ${file.path}` : file.path;
-    const nameBtn = element("button", display, "git-file-name");
-    nameBtn.type = "button";
-    nameBtn.title = display;
-    nameBtn.addEventListener("click", () => loadGitDiff({scope, path: file.path}));
-    row.append(nameBtn);
-
-    const actions = element("div", "", "git-row-actions");
-    if (confirming) {
-      const yes = element("button", t("确认丢弃"), "git-link-btn is-danger");
-      yes.type = "button";
-      yes.disabled = gitState.pending;
-      yes.addEventListener("click", () => runGitAction({action: "discard", paths: [file.path], untracked: kind === "untracked"}));
-      const no = element("button", t("取消"), "git-link-btn is-muted");
-      no.type = "button";
-      no.disabled = gitState.pending;
-      no.addEventListener("click", () => { gitState.confirmDiscard = null; renderGit(); });
-      actions.append(yes, no);
-    } else if (kind === "staged") {
-      const unstage = element("button", "−", "git-icon-btn");
-      unstage.type = "button";
-      unstage.title = t("取消暂存");
-      unstage.setAttribute("aria-label", t("取消暂存"));
-      unstage.disabled = gitState.pending;
-      unstage.addEventListener("click", () => runGitAction({action: "unstage", paths: [file.path]}));
-      actions.append(unstage);
-    } else {
-      const stage = element("button", "+", "git-icon-btn is-add");
-      stage.type = "button";
-      stage.title = t("暂存");
-      stage.setAttribute("aria-label", t("暂存"));
-      stage.disabled = gitState.pending;
-      stage.addEventListener("click", () => runGitAction({action: "stage", paths: [file.path]}));
-      actions.append(stage);
-      if (kind === "unstaged" || kind === "untracked") {
-        const discard = element("button", "↩", "git-icon-btn is-danger");
-        discard.type = "button";
-        discard.title = t("丢弃更改");
-        discard.setAttribute("aria-label", t("丢弃更改"));
-        discard.disabled = gitState.pending;
-        discard.addEventListener("click", () => {
-          gitState.confirmDiscard = {path: file.path, untracked: kind === "untracked"};
-          renderGit();
-        });
-        actions.append(discard);
-      }
-    }
-    row.append(actions);
-    list.append(row);
-  }
-  frag.append(list);
-  return frag;
-}
-
-function renderGit() {
-  updateGitTrigger();
-  if (!gitState.open) return;
-  const st = gitState.status;
-  const isRepo = Boolean(st?.is_repo);
-  setText($("git-repo-name"), isRepo ? (st.repo_name || "Git") : "Git");
-
-  const branchPill = $("git-branch-pill");
-  if (isRepo) {
-    setText(branchPill, st.detached ? `HEAD ${st.head_short || ""}`.trim() : (st.branch || "HEAD"));
-    branchPill.hidden = false;
-  } else {
-    branchPill.hidden = true;
-  }
-
-  const ab = $("git-ahead-behind");
-  if (isRepo && (st.ahead > 0 || st.behind > 0)) {
-    const parts = [];
-    if (st.ahead > 0) parts.push("↑" + st.ahead);
-    if (st.behind > 0) parts.push("↓" + st.behind);
-    setText(ab, parts.join(" "));
-    ab.hidden = false;
-  } else {
-    ab.hidden = true;
-  }
-
-  $("git-refresh").classList.toggle("is-spinning", gitState.loading || gitState.pending);
-  $("git-refresh").disabled = gitState.pending;
-
-  const totalChanges = isRepo
-    ? (st.staged?.length || 0) + (st.unstaged?.length || 0) + (st.untracked?.length || 0) + (st.conflicted?.length || 0)
-    : 0;
-  const branchesCount = isRepo ? (st.branches?.length || 0) : 0;
-  setText($("git-tab-changes"), totalChanges > 0 ? `${t("变更")} (${totalChanges})` : t("变更"));
-  setText($("git-tab-branches"), branchesCount > 0 ? `${t("分支")} (${branchesCount})` : t("分支"));
-  setText($("git-tab-history"), t("历史"));
-  for (const tabBtn of $("git-tabs").querySelectorAll(".git-tab")) {
-    tabBtn.setAttribute("aria-selected", String(tabBtn.dataset.tab === gitState.tab));
-  }
-
-  const sync = $("git-sync");
-  const hasRemotes = isRepo && (st.remotes?.length || 0) > 0;
-  sync.hidden = !isRepo;
-  for (const id of ["git-fetch", "git-pull", "git-push"]) {
-    $(id).disabled = gitState.pending || !hasRemotes;
-  }
-
-  const errorBanner = $("git-error");
-  errorBanner.hidden = !gitState.error;
-  if (gitState.error) setText(errorBanner, t(gitState.error));
-
-  const noticeBanner = $("git-notice");
-  noticeBanner.hidden = Boolean(gitState.error) || !gitState.notice;
-  if (gitState.notice) setText(noticeBanner, t(gitState.notice));
-
-  const body = $("git-body");
-  body.replaceChildren();
-
-  if (!gitState.cwd) {
-    body.append(element("p", t("请先选择工作目录。"), "git-empty"));
-    return;
-  }
-  if (!st) {
-    if (!gitState.error) body.append(element("p", t(gitState.loading ? "正在读取 Git 状态…" : "无法读取 Git 状态"), "git-empty"));
-    return;
-  }
-  if (!st.is_repo) {
-    body.append(element("p", t("当前工作目录不是 Git 仓库。"), "git-empty"));
-    return;
-  }
-
-  if (gitState.tab === "changes") {
-    const busy = gitState.pending || gitState.generatingMessage;
-    const form = element("form", "", "git-card");
-    const textarea = element("textarea", "", "git-commit-input");
-    textarea.placeholder = t("输入提交信息…");
-    textarea.value = gitState.commitMessage;
-    textarea.disabled = busy;
-    const syncButtons = () => {
-      commitBtn.disabled = busy || (!gitState.amend && !gitState.commitMessage.trim()) || (!st.staged?.length && !gitState.amend);
-      aiBtn.disabled = busy || (totalChanges === 0 && !(gitState.amend && st.commits?.length));
-    };
-    textarea.addEventListener("input", () => {
-      gitState.commitMessage = textarea.value;
-      syncButtons();
-    });
-    const bar = element("div", "", "git-commit-bar");
-    const amendLabel = element("label", "", "compact-check");
-    const amendInput = element("input");
-    amendInput.type = "checkbox";
-    amendInput.checked = gitState.amend;
-    amendInput.disabled = busy || !(st.commits?.length);
-    amendInput.addEventListener("change", () => {
-      gitState.amend = amendInput.checked;
-      syncButtons();
-    });
-    amendLabel.append(amendInput, element("span", t("修正上次提交")));
-
-    const actions = element("div", "", "git-commit-actions");
-    const aiBtn = element("button", "", "git-ai-btn");
-    aiBtn.type = "button";
-    aiBtn.title = t("使用 AI 生成提交信息");
-    aiBtn.setAttribute("aria-label", t("使用 AI 生成提交信息"));
-    const aiIcon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-    aiIcon.setAttribute("width", "14");
-    aiIcon.setAttribute("height", "14");
-    aiIcon.setAttribute("viewBox", "0 0 16 16");
-    aiIcon.setAttribute("fill", "none");
-    aiIcon.setAttribute("stroke", "currentColor");
-    aiIcon.setAttribute("stroke-width", "1.45");
-    aiIcon.setAttribute("stroke-linecap", "round");
-    aiIcon.setAttribute("stroke-linejoin", "round");
-    aiIcon.setAttribute("aria-hidden", "true");
-    const bolt = document.createElementNS("http://www.w3.org/2000/svg", "path");
-    bolt.setAttribute("d", "M9 1.75 3.75 9H8l-1 5.25L12.25 7H8l1-5.25Z");
-    aiIcon.append(bolt);
-    aiBtn.append(aiIcon, element("span", t(gitState.generatingMessage ? "生成中…" : "AI 生成")));
-    aiBtn.addEventListener("click", generateGitCommitMessage);
-
-    const commitBtn = element("button", t("提交"), "primary");
-    commitBtn.type = "submit";
-    syncButtons();
-    actions.append(aiBtn, commitBtn);
-    bar.append(amendLabel, actions);
-    form.append(textarea, bar);
-    if (!st.staged?.length && !gitState.amend && totalChanges > 0) {
-      form.append(element("p", t("暂存更改后再提交。"), "session-hint"));
-    }
-    form.addEventListener("submit", event => {
-      event.preventDefault();
-      if (commitBtn.disabled) return;
-      runGitAction({action: "commit", message: gitState.commitMessage, amend: gitState.amend});
-    });
-    body.append(form);
-
-    if (totalChanges === 0) {
-      body.append(element("p", t("工作区干净，没有未提交更改。"), "git-empty"));
-    } else {
-      if (st.truncated) body.append(element("p", t("更改文件较多，仅显示部分条目。"), "session-hint"));
-      if (st.conflicted?.length) body.append(renderGitFileGroup(t("合并冲突"), st.conflicted, "conflicted"));
-      if (st.staged?.length) body.append(renderGitFileGroup(t("已暂存"), st.staged, "staged"));
-      if (st.unstaged?.length) body.append(renderGitFileGroup(t("更改"), st.unstaged, "unstaged"));
-      if (st.untracked?.length) body.append(renderGitFileGroup(t("未跟踪"), st.untracked, "untracked"));
-    }
-    if (gitState.selectedDiff && gitState.selectedDiff.scope !== "commit") {
-      body.append(renderGitDiffCard());
-    }
-  } else if (gitState.tab === "branches") {
-    const createCard = element("form", "", "git-card");
-    createCard.append(element("span", t("新建分支"), "session-hint"));
-    const row = element("div", "", "git-branch-form");
-    const input = element("input");
-    input.placeholder = t("输入新分支名称");
-    input.value = gitState.newBranch;
-    input.disabled = gitState.pending;
-    input.spellcheck = false;
-    const createBtn = element("button", t("创建并切换"), "secondary");
-    createBtn.type = "submit";
-    createBtn.disabled = gitState.pending || !gitState.newBranch.trim();
-    input.addEventListener("input", () => {
-      gitState.newBranch = input.value;
-      createBtn.disabled = gitState.pending || !gitState.newBranch.trim();
-    });
-    createCard.addEventListener("submit", event => {
-      event.preventDefault();
-      if (createBtn.disabled) return;
-      runGitAction({action: "create_branch", name: gitState.newBranch.trim(), checkout: true});
-    });
-    row.append(input, createBtn);
-    createCard.append(row);
-    body.append(createCard);
-
-    if (!st.branches?.length) {
-      body.append(element("p", t("暂无分支。"), "git-empty"));
-    } else {
-      for (const branch of st.branches) {
-        const card = element("div", "", "git-item-card" + (branch.current ? " is-current" : ""));
-        const top = element("div", "", "git-item-top");
-        const nameWrap = element("div", "", "git-item-name");
-        nameWrap.append(element("span", branch.name));
-        if (branch.commit_short) nameWrap.append(element("span", branch.commit_short, "git-hash"));
-        top.append(nameWrap);
-        if (branch.current) {
-          top.append(element("span", t("当前分支"), "git-branch-pill"));
-        } else {
-          const sw = element("button", t("切换"), "git-mini-btn");
-          sw.type = "button";
-          sw.disabled = gitState.pending;
-          sw.addEventListener("click", () => runGitAction({action: "checkout", branch: branch.name}));
-          top.append(sw);
-        }
-        card.append(top);
-        if (branch.upstream || branch.subject) {
-          const meta = element("div", "", "git-item-meta");
-          if (branch.upstream) {
-            let up = branch.upstream;
-            if (branch.ahead > 0) up += ` ↑${branch.ahead}`;
-            if (branch.behind > 0) up += ` ↓${branch.behind}`;
-            meta.append(element("span", up, "git-hash"));
-          }
-          if (branch.subject) meta.append(element("span", branch.subject));
-          card.append(meta);
-        }
-        body.append(card);
-      }
-    }
-  } else if (gitState.tab === "history") {
-    if (!st.commits?.length) {
-      body.append(element("p", t("暂无提交记录。"), "git-empty"));
-    } else {
-      for (const commit of st.commits) {
-        const selected = gitState.selectedDiff?.scope === "commit" && gitState.selectedDiff?.commit === commit.hash;
-        const card = element("div", "", "git-item-card" + (selected ? " is-selected" : ""));
-        const btn = element("button", "", "git-commit-btn");
-        btn.type = "button";
-        btn.append(element("span", commit.subject || commit.short_hash, "git-commit-subject"));
-        const meta = element("div", "", "git-item-meta");
-        meta.append(element("span", commit.short_hash, "git-hash"), element("span", commit.author), element("span", commit.relative_date));
-        btn.append(meta);
-        btn.addEventListener("click", () => loadGitDiff({scope: "commit", commit: commit.hash}));
-        card.append(btn);
-        body.append(card);
-      }
-    }
-    if (gitState.selectedDiff?.scope === "commit") {
-      body.append(renderGitDiffCard());
-    }
-  }
-}
-
-$("git-toggle").addEventListener("click", () => {
-  if (gitState.open) closeGitDrawer();
-  else openGitDrawer();
+const {
+  models,
+  modelCatalog,
+  restoreModelCatalogs,
+  forgetModelCatalogs,
+  loadModels,
+  selectedModel,
+  setModel,
+  rememberModelPreference,
+  restoreModelPreference,
+  selectedFast,
+  restoreSessionSpeed,
+  saveSessionSpeed,
+  bindInitialSessionSpeed,
+  permissionTarget,
+  restorePermissionMode,
+  savePermissionMode,
+  selectedPermission,
+  retainSupportedModelSelection,
+  closeComposerSettings,
+  renderPermissions,
+  renderModels,
+} = createModelsModule({
+  $,
+  activeRunProviderOf,
+  activeTargetProvider,
+  api,
+  button,
+  composerNotice,
+  composerSettings,
+  element,
+  engines,
+  isNewView,
+  modelCatalogKey,
+  modelPreferenceKey,
+  notice,
+  providers,
+  renderControls,
+  selectTargetProvider,
+  sessionSpeedKey,
+  setText,
+  t,
+  getView: () => view,
+  getPaired: () => paired,
+  getLanguage: () => language,
 });
-$("git-close").addEventListener("click", closeGitDrawer);
-$("git-backdrop").addEventListener("click", closeGitDrawer);
-$("git-refresh").addEventListener("click", refreshGitStatus);
-$("git-fetch").addEventListener("click", () => runGitAction({action: "fetch"}));
-$("git-pull").addEventListener("click", () => runGitAction({action: "pull"}));
-$("git-push").addEventListener("click", () => runGitAction({action: "push"}));
-for (const tabBtn of $("git-tabs").querySelectorAll(".git-tab")) {
-  tabBtn.addEventListener("click", () => {
-    gitState.tab = tabBtn.dataset.tab;
-    renderGit();
-  });
-}
+
+const usageUI = createUsageModule({
+  $,
+  api,
+  button,
+  chatPageVisible,
+  closeComposerSettings,
+  closePicker,
+  deviceDialog,
+  devicePrefix,
+  drawer,
+  element,
+  engines,
+  narrowLayout,
+  notice,
+  providers,
+  reducedMotion,
+  restoreChatPage,
+  saveChatPage,
+  setText,
+  settingsDialog,
+  syncRunningSpinners,
+  t,
+  getPaired: () => paired,
+  getProvider: () => provider,
+  getView: () => view,
+});
+const {quotaPage, syncQuotaPage} = usageUI;
+
+const {
+  recentHistory,
+  historyMemoryEntryBytes,
+  openHistoryDatabase,
+  withHistoryStore,
+  historyKey,
+  recentHistoryKey,
+  updateRecentHistory,
+  rememberRecentHistory,
+  rememberVisibleRun,
+  restoreHistory,
+  saveHistory,
+  touchHistoryEntry,
+  readHistory,
+  restoreRecentHistory,
+  forgetHistory,
+} = createHistoryStore({
+  deviceScope,
+  activeTargetProvider,
+  finishedRuns,
+  retainEarlierRun,
+});
+
+const {
+  parsePathList,
+  formatByteCount,
+  knownRecentFolders,
+  relativeDisplayPath,
+  openRemotePathPicker,
+} = createRemotePicker({
+  api,
+  button,
+  element,
+  folderName,
+  listedSessions,
+  nativeProjects,
+  sessionInput: (...args) => sessionInput(...args),
+  t,
+  REMOTE_FILE_ACCESS_NOTICE,
+});
+
+const {
+  filePreviewDialog,
+  appendInline,
+  markup,
+  renderedMarkup,
+  localFilePreviewPath,
+  chatImagePath,
+  isWorkspaceImage,
+  cachedChatImage,
+  removeChatImage,
+  clearChatImages,
+  requestChatImage,
+  updateRemoteFileAccess,
+  resetRemoteFileAccess,
+  configurePreviewLink,
+  loadFilePreview,
+  showFilePreview,
+  addCodeCopyButtons,
+  previewImages,
+  stopObservingThumbnail,
+  releaseThumbnails,
+  loadImageThumbnail,
+} = createMarkdownPreview({
+  $,
+  api,
+  conversation,
+  copyTextButton,
+  element,
+  notice,
+  openInNewTab,
+  renderList,
+  scopedAsset,
+  setText,
+  t,
+  REMOTE_FILE_ACCESS_NOTICE,
+  onRemoteFileAccessChanged: allowed => helperUI.privacyChanged(allowed),
+});
+
+const {
+  agentActivity,
+  agentCatalog,
+  agentsIn,
+  closeAgentOverview,
+  renderAgentOverview,
+  clearAgentSelection,
+} = createAgentsModule({
+  $,
+  agentDialog,
+  api,
+  button,
+  closeComposerSettings,
+  disclosure,
+  elapsedLabel,
+  element,
+  engines,
+  folderName,
+  markup,
+  message,
+  narrowLayout,
+  renderList,
+  setText,
+  t,
+  workStatuses,
+  getView: () => view,
+  getDeviceName: () => deviceName,
+});
+
+const {
+  gitState,
+  closeGitDrawer,
+  openGitDrawer,
+  renderGit,
+  syncGitCwd,
+} = createGitModule({
+  $,
+  REMOTE_FILE_ACCESS_NOTICE,
+  REMOTE_GIT_ACCESS_NOTICE,
+  api,
+  element,
+  fileDiff,
+  selectedModel,
+  setText,
+  t,
+  getView: () => view,
+  getLanguage: () => language,
+});
+
+
+const {
+  sessionPending,
+  sessionKey,
+  sameSession,
+  sessionInput,
+  getSessionSurface,
+  closeSessionSurfaces,
+  openSessionMenu,
+  openSessionForm,
+  draftConfiguration,
+  renderDraftSettings,
+  renderNativeSearch,
+  searchNativeMessages,
+  latestContext,
+} = createSessionSurfaces({
+  $,
+  api,
+  attentionFor,
+  attentionLabels,
+  attentionMarks,
+  attentionMarksFor,
+  button,
+  closeComposerSettings,
+  closePicker,
+  composerNotice,
+  drawer,
+  element,
+  feedback,
+  folderName,
+  isNewView,
+  listedSessions,
+  narrowLayout,
+  notice,
+  openHistory,
+  openInNewTab,
+  openRemotePathPicker,
+  openSession,
+  parsePathList,
+  refreshHistories,
+  relativeDisplayPath,
+  renderControls,
+  renderDraftFiles,
+  renderHeader,
+  setText,
+  startNew,
+  t,
+  getView: () => view,
+  getFilter: () => filter,
+  getHistories: () => histories,
+  getLanguage: () => language,
+  ownsHelperSession: id => helperUI.ownsSession(id),
+});
+
+
+const {
+  isLoopbackOrigin,
+  savedClientIds,
+  rememberClientId,
+  toBase64Url,
+  getOrCreateWebKeypair,
+  signWebMessage,
+  concatBytes,
+  parseV2Invite,
+  browserClientName,
+} = createCryptoHelpers({
+  clientIdsKey,
+  devicePrefix,
+  deviceScope,
+  connectionAddress,
+});
+
+const {
+  stopScanner,
+  closeScanner,
+  startScanner,
+} = createScanner({
+  scanDialog,
+  scanVideo,
+  scanStatus,
+  deviceDialog,
+  notice,
+  connectionAddress,
+  parseV2Invite,
+  startRemoteInvitePairing,
+  getPaired: () => paired,
+});
 
 const helperUI = createConversationHelpers({
   api, engines,
@@ -7749,7 +4360,7 @@ const helperUI = createConversationHelpers({
     // normal history cache or a preview. Do not leave that route as a backdoor.
     forgetHistory(); clearChatImages();
     filePreviewDialog.close(); $("file-preview-content").replaceChildren();
-    closeAgentOverview(); agentDialog.close(); agentSelection = null;
+    closeAgentOverview(); agentDialog.close(); clearAgentSelection();
     $("agent-detail-messages").replaceChildren(); $("agent-detail-progress").replaceChildren();
     if (helperUI.ownsSession(view.sessionId)) startNew(view.provider);
   },

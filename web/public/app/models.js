@@ -1,0 +1,617 @@
+// Model catalog cache, model/effort/permission selection & composer settings panels.
+export function createModelsModule({
+  $,
+  activeRunProviderOf,
+  activeTargetProvider,
+  api,
+  button,
+  composerNotice,
+  composerSettings,
+  element,
+  engines,
+  isNewView,
+  modelCatalogKey,
+  modelPreferenceKey,
+  notice,
+  providers,
+  renderControls,
+  selectTargetProvider,
+  sessionSpeedKey,
+  setText,
+  t,
+  getView,
+  getPaired,
+  getLanguage,
+}) {
+  const models = new Map();
+  const modelRequests = new Map();
+  const modelLoading = new Set();
+  const modelChecked = new Set();
+  const modelRetryAt = new Map();
+  const modelRetryDelay = 30_000;
+  const modelErrors = new Map();
+  let modelPanelKey = "";
+  let permissionPanelKey = "";
+  let permissionWrite = Promise.resolve();
+
+  function modelCatalog(value) {
+    const catalog = Array.isArray(value) ? {models: value} : value;
+    if (!Array.isArray(catalog?.models) ||
+        !catalog.models.every(model => model && typeof model.id === "string")) return null;
+    return catalog;
+  }
+
+  function restoreModelCatalogs() {
+    if (!getPaired()) return;
+    // /access confirms pairing but exposes no auth identifier (the cookie is HttpOnly).
+    // Match history's device scope, and discard catalogs on every known auth boundary.
+    for (const id of providers) {
+      if (models.has(id)) continue;
+      try {
+        const catalog = modelCatalog(JSON.parse(localStorage.getItem(modelCatalogKey(id))));
+        if (catalog) models.set(id, catalog);
+      } catch {}
+    }
+  }
+
+  function forgetModelCatalogs() {
+    models.clear();
+    modelRequests.clear();
+    modelLoading.clear();
+    modelChecked.clear();
+    modelRetryAt.clear();
+    modelErrors.clear();
+    for (const id of providers) {
+      try { localStorage.removeItem(modelCatalogKey(id)); } catch {}
+    }
+  }
+
+  function loadModels(id, refresh = false) {
+    if (!getPaired()) return Promise.resolve();
+    const pending = modelRequests;
+    const previous = models.get(id);
+    const active = pending.get(id);
+    if (active) {
+      // A manual refresh can join the startup comparison without issuing another read.
+      if (refresh) modelLoading.add(id);
+      if (activeTargetProvider(getView()) === id) renderModels();
+      return active;
+    }
+    if (!refresh && (modelChecked.has(id) || Date.now() < (modelRetryAt.get(id) ?? 0))) {
+      if (activeTargetProvider(getView()) === id) renderModels();
+      return Promise.resolve();
+    }
+    if (refresh || !previous) modelLoading.add(id);
+    modelErrors.delete(id);
+    if (activeTargetProvider(getView()) === id) renderModels();
+    let changed = false;
+    // Force only the startup comparison and explicit refresh, never session/panel opens.
+    const request = api("/models/" + id + "?settings=true&refresh=true", undefined,
+      {quiet: Boolean(previous) || activeTargetProvider(getView()) !== id}).then(catalog => {
+      if (pending !== modelRequests) return;
+      const listing = modelCatalog(catalog);
+      if (!listing) throw new Error("无法读取模型列表。");
+      modelChecked.add(id);
+      modelRetryAt.delete(id);
+      modelErrors.delete(id);
+      // Keep the catalog (and existing controls) intact when the comparison is identical.
+      changed = JSON.stringify(previous) !== JSON.stringify(listing);
+      if (changed) {
+        models.set(id, listing);
+        try { localStorage.setItem(modelCatalogKey(id), JSON.stringify(listing)); } catch {}
+      }
+      if (!previous && activeTargetProvider(getView()) === id && (isNewView(getView()) || activeTargetProvider(getView()) !== getView().provider)) {
+        retainSupportedModelSelection(getView(), listing, activeTargetProvider(getView()) !== getView().provider);
+      }
+    }).catch(problem => {
+      if (pending !== modelRequests) return;
+      if (previous) modelChecked.add(id);
+      else {
+        modelRetryAt.set(id, Date.now() + modelRetryDelay);
+        if (activeTargetProvider(getView()) === id) modelErrors.set(id, problem.message);
+      }
+    }).finally(() => {
+      pending.delete(id);
+      if (pending === modelRequests) {
+        const visibleLoading = modelLoading.delete(id);
+        if (activeTargetProvider(getView()) === id && (changed || visibleLoading || modelErrors.has(id))) renderModels();
+      }
+    });
+    pending.set(id, request);
+    return request;
+  }
+
+  function selectedModel(target, catalog) {
+    const engine = activeTargetProvider(target);
+    catalog = catalog ?? models.get(engine);
+    if (target.needsModelReselect) return null;
+    if (target.model && target.model.toLowerCase() !== "default") return target.model;
+    const activeEngine = target.snapshot?.active_provider || target.data?.active_provider || target.provider;
+    const matchesActive = engine === activeEngine;
+    const initial = (!target.sessionId && !target.run) || !matchesActive ? catalog?.default_model : null;
+    const candidates = matchesActive
+      ? [target.runModel, target.historyModel, target.data?.model, initial]
+      : [initial];
+    return candidates.find(id => id && id.toLowerCase() !== "default") ?? null;
+  }
+
+  function setModel(id) {
+    const changed = id !== selectedModel(getView());
+    getView().model = id;
+    getView().needsModelReselect = null;
+    if (changed) {
+      getView().effort = null;
+      getView().fast = null;
+      getView().fastModel = null;
+      saveSessionSpeed(getView());
+    }
+    rememberModelPreference();
+  }
+
+  function rememberModelPreference() {
+    const engine = activeTargetProvider(getView());
+    const {model, effort} = getView();
+    const fast = selectedFast(getView(), model);
+    try {
+      localStorage.setItem(modelPreferenceKey(engine), JSON.stringify({model, effort, fast}));
+    } catch {}
+  }
+
+  function restoreModelPreference(target, validateLoaded = false) {
+    const engine = activeTargetProvider(target);
+    let saved;
+    try { saved = JSON.parse(localStorage.getItem(modelPreferenceKey(engine))); } catch {}
+    target.model = typeof saved?.model === "string" && saved.model ? saved.model : null;
+    target.effort = target.model && typeof saved.effort === "string" ? saved.effort : null;
+    target.fast = target.model && typeof saved.fast === "boolean" ? saved.fast : null;
+    target.fastModel = target.fast === null ? null : target.model;
+    target.needsModelReselect = null;
+    if (validateLoaded && models.has(engine)) {
+      retainSupportedModelSelection(target, models.get(engine), true);
+    }
+  }
+
+  function selectedFast(target, model, catalog) {
+    if (!model || target.fastModel !== model) return null;
+    if (catalog && !catalog.models?.find(item => item.id === model)?.fast_mode) return null;
+    return target.fast;
+  }
+
+  function restoreSessionSpeed(target) {
+    if (!target.sessionId) return;
+    let selection;
+    try {
+      selection = JSON.parse(localStorage.getItem(sessionSpeedKey(target.provider, target.sessionId, activeTargetProvider(target))));
+    } catch {}
+    target.fast = typeof selection?.fast === "boolean" ? selection.fast : null;
+    target.fastModel = target.fast === null ? null : selection.model;
+  }
+
+  function saveSessionSpeed(target) {
+    if (!target.sessionId) return;
+    const key = sessionSpeedKey(target.provider, target.sessionId, activeTargetProvider(target));
+    try {
+      if (target.fastModel && typeof target.fast === "boolean") {
+        localStorage.setItem(key, JSON.stringify({model: target.fastModel, fast: target.fast}));
+      } else {
+        localStorage.removeItem(key);
+      }
+    } catch {}
+  }
+
+  function bindInitialSessionSpeed(entry, sessionId) {
+    if (entry.sessionId || !sessionId) return;
+    const {model, fast_mode: fast} = entry.options;
+    const key = sessionSpeedKey(entry.provider, sessionId, entry.targetProvider);
+    try {
+      if (model && typeof fast === "boolean" && localStorage.getItem(key) === null) {
+        localStorage.setItem(key, JSON.stringify({model, fast}));
+      }
+    } catch {}
+  }
+
+  function permissionTarget(target) {
+    const engine = activeTargetProvider(target);
+    const bound = target.data?.bindings?.[engine];
+    if (bound) return {session_id: bound};
+    if (engine !== target.provider) return {};
+    if (target.sessionId) return {session_id: target.sessionId};
+    return target.run ? {run_id: target.run} : {};
+  }
+
+  function restorePermissionMode(target, forSend = false) {
+    const engine = activeTargetProvider(target);
+    const query = new URLSearchParams(permissionTarget(target));
+    const route = "/permissions/" + engine + (query.size ? "?" + query : "");
+    target.permissionMode = undefined;
+    const request = permissionWrite.then(() => api(route)).catch(problem => {
+      // A newer relay can still serve a device with an older desktop app.
+      if (problem.status !== 404) throw problem;
+      return undefined;
+    }).then(mode => {
+      if (target.permissionLoad === request) {
+        target.permissionPersistence = mode !== undefined;
+        target.permissionMode = mode ?? null;
+      }
+      return true;
+    }).catch(problem => {
+      if (forSend) throw problem;
+      if (getView() === target && target.permissionLoad === request) notice(composerNotice, problem.message);
+      return false;
+    }).finally(() => {
+      if (target.permissionLoad === request) {
+        target.permissionLoad = null;
+        if (getView() === target) renderControls();
+      }
+    });
+    target.permissionLoad = request;
+    return request;
+  }
+
+  function savePermissionMode(target, mode) {
+    if (!target.permissionPersistence) {
+      target.permissionMode = mode;
+      return;
+    }
+    const engine = activeTargetProvider(target);
+    const selection = {...permissionTarget(target), permission_mode: mode};
+    target.permissionSaving = true;
+    permissionWrite = permissionWrite.then(() => api("/permissions/" + engine, selection)).then(() => {
+      if (activeTargetProvider(target) === engine) target.permissionMode = mode;
+    }).catch(problem => {
+      if (getView() === target) notice(composerNotice, problem.message);
+    }).finally(() => {
+      target.permissionSaving = false;
+      if (getView() === target) renderControls();
+    });
+    renderControls();
+  }
+
+  function selectedPermission(target, catalog) {
+    const mode = target.permissionMode;
+    return !catalog || catalog.permission_modes?.some(choice => choice.id === mode) ? mode : null;
+  }
+
+  function retainSupportedModelSelection(target, catalog, markMissing = false) {
+    if (!target.model) return;
+    const model = catalog.models?.find(item => item.id === target.model);
+    if (!model) {
+      if (markMissing) target.needsModelReselect = target.model;
+      target.model = null;
+    } else {
+      target.needsModelReselect = null;
+    }
+    if (!model?.reasoning_efforts?.some(item => item.id === target.effort)) target.effort = null;
+    if (!model?.fast_mode) target.fast = target.fastModel = null;
+  }
+
+  function closeComposerSettings(restoreFocus = false) {
+    const open = composerSettings.find(([, panel]) => !panel.hidden);
+    if (!open) return false;
+    const [trigger, panel] = open;
+    panel.hidden = true;
+    trigger.setAttribute("aria-expanded", "false");
+    if (restoreFocus) trigger.focus();
+    return true;
+  }
+
+  function modelChoices(label, choices, selected, choose, className = "") {
+    const section = element("div", "", "model-section " + className);
+    if (label) section.append(element("h3", label));
+    const options = element("div", "", "model-choice-list");
+    for (const [value, name] of choices) {
+      const choice = button(name, "model-choice", () => {
+        choose(value);
+        renderModels();
+      });
+      choice.dataset.choice = (label ?? "") + ":" + String(value);
+      choice.setAttribute("aria-pressed", String(value === selected));
+      if (value === selected) {
+        const check = element("span", "✓", "choice-check");
+        check.setAttribute("aria-hidden", "true");
+        choice.append(check);
+      }
+      options.append(choice);
+    }
+    section.append(options);
+    return section;
+  }
+
+  const effortPalettes = [
+    ["#0d645d", "#21a78d", "#83e6c3"],
+    ["#164b91", "#3484e5", "#91cafa"],
+    ["#322173", "#6450d6", "#ab9cf4"],
+    ["#4c1687", "#8e2be4", "#c290f9"],
+    ["#681580", "#af2deb", "#e0a0fb"],
+  ];
+
+  function effortPaletteIndex(id, index, count) {
+    const known = {none: 0, minimal: 0, low: 0, medium: 1, high: 2, xhigh: 3, max: 4};
+    return Object.hasOwn(known, id) ? known[id] : Math.round(Math.max(index, 0) / Math.max(count - 1, 1) * 4);
+  }
+
+  function updateEffortSelection(section, selected, preview = false) {
+    if (!section) return;
+    if (!preview) section.dataset.selected = selected ?? "";
+    const choices = [...section.querySelectorAll(".model-choice")];
+    const index = choices.findIndex(choice => choice.dataset.effort === selected);
+    choices.forEach((choice, position) => choice.setAttribute("aria-pressed", String(position === index)));
+    const position = choices.length > 1 ? Math.max(index, 0) / (choices.length - 1) * 100 : 100;
+    const palette = effortPaletteIndex(selected, index, choices.length);
+    section.style.setProperty("--effort-position", `${position}%`);
+    ["--effort-dark", "--effort-color", "--effort-light"].forEach((name, part) => {
+      section.style.setProperty(name, effortPalettes[palette][part]);
+    });
+    section.style.setProperty("--effort-flow-time", `${5.6 - palette * .6}s`);
+    section.classList.toggle("has-selection", index >= 0);
+    const caption = section.querySelector(".effort-value-label");
+    if (caption) setText(caption, index >= 0 ? choices[index].textContent.replace("✓", "").trim() : "—");
+  }
+
+  function enableEffortControl(section, efforts, selected) {
+    const labels = section.querySelector(".model-choice-list");
+    const choices = [...labels.children];
+    const lastIndex = choices.length - 1;
+    choices.forEach((choice, index) => { choice.dataset.effort = efforts[index].id; });
+    section.style.setProperty("--effort-count", choices.length);
+    const heading = section.querySelector("h3");
+    const header = element("div", "", "effort-heading");
+    const value = element("span", "", "effort-value");
+    value.setAttribute("aria-hidden", "true");
+    value.append(element("span", "", "effort-value-label"));
+    heading.replaceWith(header);
+    header.append(heading, value);
+    const control = element("div", "", "effort-control");
+    control.setAttribute("role", "group");
+    control.setAttribute("aria-label", t("思考强度"));
+    const rail = element("div", "", "effort-rail");
+    rail.setAttribute("aria-hidden", "true");
+    const fill = element("span", "", "effort-fill");
+    const particles = element("span", "", "effort-particles");
+    for (let index = 0; index < 22; index++) {
+      const particle = element("span", "", "effort-particle");
+      particle.style.setProperty("--particle-y", `${18 + (index * 37 % 65)}%`);
+      particle.style.setProperty("--particle-size", `${index % 5 === 0 ? 2.8 : 1.5}px`);
+      particle.style.setProperty("--particle-phase", -index / 22);
+      particles.append(particle);
+    }
+    fill.append(particles);
+    rail.append(fill);
+    control.append(element("span", "", "effort-thumb"));
+    labels.replaceWith(control);
+    control.prepend(rail);
+    control.append(labels);
+    updateEffortSelection(section, selected);
+    let pointer = null;
+    let draggingRail = false;
+    const selectAt = x => {
+      const {left, width} = control.getBoundingClientRect();
+      const index = draggingRail
+        ? Math.round((x - left) / Math.max(width, 1) * lastIndex)
+        : Math.floor((x - left) / width * choices.length);
+      return Math.min(Math.max(index, 0), lastIndex);
+    };
+    const highlight = index => updateEffortSelection(section, efforts[index]?.id, true);
+    control.addEventListener("pointerdown", event => {
+      if (pointer !== null || !event.isPrimary || event.button !== 0) return;
+      event.preventDefault();
+      control.classList.add("using-pointer", "is-dragging");
+      draggingRail = !event.target.closest(".model-choice");
+      pointer = event.pointerId;
+      control.setPointerCapture(pointer);
+      highlight(selectAt(event.clientX));
+    });
+    control.addEventListener("pointermove", event => {
+      if (event.pointerId === pointer) highlight(selectAt(event.clientX));
+    });
+    control.addEventListener("pointerup", event => {
+      if (event.pointerId !== pointer) return;
+      pointer = null;
+      control.classList.remove("is-dragging");
+      control.releasePointerCapture(event.pointerId);
+      const choice = choices[selectAt(event.clientX)];
+      choice.focus({preventScroll: true});
+      choice.click();
+    });
+    const cancel = event => {
+      if (event.pointerId !== pointer) return;
+      pointer = null;
+      control.classList.remove("is-dragging");
+      updateEffortSelection(section, section.dataset.selected);
+    };
+    control.addEventListener("pointercancel", cancel);
+    control.addEventListener("lostpointercapture", cancel);
+    control.addEventListener("keydown", event => {
+      control.classList.remove("using-pointer");
+      const index = choices.indexOf(event.target);
+      if (index < 0) return;
+      let next;
+      if (event.key === "ArrowLeft" || event.key === "ArrowDown") next = Math.max(index - 1, 0);
+      else if (event.key === "ArrowRight" || event.key === "ArrowUp") next = Math.min(index + 1, lastIndex);
+      else if (event.key === "Home") next = 0;
+      else if (event.key === "End") next = lastIndex;
+      else return;
+      event.preventDefault();
+      choices[next].focus({preventScroll: true});
+      choices[next].click();
+    });
+  }
+
+  function permissionIcon(mode) {
+    switch (mode) {
+      case "request-approval": case "manual": case "default": return "lock";
+      case "full-access": case "bypassPermissions": return "unlock";
+      case "approve-for-me": case "auto": return "shield";
+      case "acceptEdits": case "accept-edits": return "edit";
+      case "plan": return "plan";
+      case "dontAsk": return "blocked";
+      default: return "settings";
+    }
+  }
+
+  function renderPermissions(catalog) {
+    const engine = activeTargetProvider(getView());
+    const modes = catalog?.permission_modes ?? [];
+    const trigger = $("permissions");
+    const panel = $("permission-panel");
+    trigger.hidden = !modes.length || getView().permissionMode === undefined;
+    if (trigger.hidden) {
+      if (!panel.hidden) closeComposerSettings();
+      return;
+    }
+    const category = t(engine === "antigravity" ? "CLI 执行模式" : "权限");
+    const defaultMode = catalog.default_permission_mode ?? null;
+    const selectedMode = selectedPermission(getView(), catalog) ?? defaultMode;
+    const permission = modes.find(mode => mode.id === selectedMode);
+    const running = getView().snapshot?.status === "running" && activeRunProviderOf(getView()) === engine
+      ? getView().snapshot.active_permission_mode : null;
+    const runningLabel = running ? t("当前回复使用{mode}。", {mode: t(running.label)}) : null;
+    const followsSession = defaultMode === null && engine !== "codex";
+    const label = permission ? t(permission.label) : (followsSession && selectedMode === null ? t("跟随会话") : null);
+    const description = runningLabel ?? (label ? t("{category}：{mode}", {category, mode: label}) : category);
+    if (trigger.title !== description) {
+      trigger.title = description;
+      trigger.setAttribute("aria-label", description);
+    }
+    const mode = running ?? permission;
+    const icon = mode ? permissionIcon(mode.id) : "lock";
+    if ($("permission-icon").dataset.icon !== icon) $("permission-icon").dataset.icon = icon;
+    if (panel.hidden) return;
+
+    const disabled = getView().permissionSaving || getView().sending;
+    const key = JSON.stringify([getLanguage(), engine, category, modes, followsSession, selectedMode, runningLabel, getView().busy, disabled]);
+    if (permissionPanelKey === key) return;
+    permissionPanelKey = key;
+    setText($("permission-heading"), category);
+    const options = $("permission-options");
+    const restore = options.contains(document.activeElement);
+    const choices = modes.map(mode => [mode.id, t(mode.label)]);
+    if (followsSession) choices.unshift([null, t("跟随会话")]);
+    const section = modelChoices(null, choices, selectedMode, value => savePermissionMode(getView(), value));
+    if (disabled) for (const choice of section.querySelectorAll("button")) choice.disabled = true;
+    if (permission?.description) section.append(element("p", t(permission.description), "model-hint"));
+    options.replaceChildren();
+    if (runningLabel) options.append(element("p", runningLabel, "model-hint"));
+    if (getView().busy) options.append(element("p", t("下条开启新回复的消息使用此设置。"), "model-hint"));
+    options.append(section);
+    if (restore) section.querySelector('[aria-pressed="true"]')?.focus({preventScroll: true});
+  }
+
+  function renderModels() {
+    const engine = activeTargetProvider(getView());
+    const catalog = models.get(engine);
+    renderPermissions(catalog);
+    const choices = (catalog?.models || []).filter(model => model.id && model.id.toLowerCase() !== "default");
+    const id = selectedModel(getView(), catalog);
+    const selected = choices.find(model => model.id === id);
+    const efforts = selected?.reasoning_efforts || [];
+    const effort = efforts.find(item => item.id === (getView().effort ?? selected?.default_reasoning_effort));
+    const fast = selected?.fast_mode ? (selectedFast(getView(), id) ?? selected.default_fast_mode ?? false) : false;
+    const loading = modelLoading.has(engine);
+    const label = selected?.label || id || t((loading && !catalog) || getView().historyPending
+      ? "正在读取模型…"
+      : (getView().needsModelReselect ? "请重新选择模型" : "选择模型"));
+    const summary = [label, effort && t(effort.label),
+      engine === "codex" && getView().collaborationMode === "plan" ? t("计划模式") : null]
+      .filter(Boolean).join(" · ");
+    setText($("model-summary"), summary);
+    const speedToggle = $("model-speed");
+    speedToggle.hidden = !selected?.fast_mode;
+    if (!speedToggle.hidden) {
+      speedToggle.setAttribute("aria-pressed", String(fast));
+      speedToggle.title = t(fast ? "快速模式" : "标准速度");
+      speedToggle.setAttribute("aria-label", t("快速模式"));
+    }
+    const trigger = $("models");
+    const description = t("模型设置 · {summary}", {summary});
+    if (trigger.title !== description) {
+      trigger.title = description;
+      trigger.setAttribute("aria-label", description);
+    }
+    if ($("model-panel").hidden) return;
+    const refresh = $("refresh-models");
+    refresh.disabled = loading;
+    refresh.classList.toggle("is-spinning", loading);
+    const problem = modelErrors.get(engine);
+    const needsReselect = getView().needsModelReselect || (catalog && !loading && choices.length && id && !selected ? id : null);
+    const options = $("model-options");
+    const key = JSON.stringify([getLanguage(), engine, catalog, id, needsReselect,
+      getView().collaborationMode, problem, getView().busy]);
+    if (modelPanelKey === key) {
+      updateEffortSelection(options.querySelector(".model-effort"), effort?.id);
+      return;
+    }
+    modelPanelKey = key;
+    const restore = options.contains(document.activeElement);
+    const focusedChoice = restore ? document.activeElement.dataset.choice : null;
+    const unique = new Map(choices.map(model => [model.id, model.label || model.id]));
+    if (id && !unique.has(id)) unique.set(id, id);
+    options.replaceChildren();
+    const engineSection = element("div", "", "model-section model-engine-section");
+    engineSection.append(element("h3", t("引擎")));
+    const engineList = element("div", "", "model-engine-list");
+    for (const option of providers) {
+      const choice = button(engines[option].label, "model-engine-choice", () => selectTargetProvider(option));
+      choice.dataset.engine = option;
+      choice.dataset.choice = "engine:" + option;
+      choice.setAttribute("aria-pressed", String(option === engine));
+      engineList.append(choice);
+    }
+    engineSection.append(engineList);
+    options.append(engineSection);
+    if (problem) options.append(element("p", t(problem), "model-hint model-error"));
+    if (needsReselect) {
+      options.append(element("p", t("模型「{model}」当前不可用，请重新选择模型。", {model: needsReselect}), "model-hint model-reselect"));
+    } else if (catalog && !loading && choices.length && !selected) {
+      options.append(element("p", t("请重新选择模型"), "model-hint model-reselect"));
+    }
+    if (unique.size) options.append(modelChoices(t("模型"), [...unique], id, setModel, "model-list-section"));
+    if (catalog?.collaboration_modes?.length) {
+      options.append(modelChoices(t("协作模式"), catalog.collaboration_modes.map(mode => [mode, t(mode === "plan" ? "计划模式" : "执行")]),
+        getView().collaborationMode ?? "default", value => { getView().collaborationMode = value; }, "model-pills"));
+    }
+    if (efforts.length) {
+      const section = modelChoices(t("思考强度"), efforts.map(item => [item.id, t(item.label)]),
+        effort?.id, value => {
+          getView().model = id;
+          getView().effort = value;
+          getView().needsModelReselect = null;
+          rememberModelPreference();
+        }, "model-effort");
+      enableEffortControl(section, efforts, effort?.id);
+      options.append(section);
+    }
+    if (selected && !efforts.length && !selected.fast_mode) {
+      options.append(element("p", t("此模型由引擎管理思考强度和速度。"), "model-hint"));
+    }
+    if (restore) {
+      const buttons = [...options.querySelectorAll("button")];
+      (buttons.find(button => button.dataset.choice === focusedChoice) || buttons[0])?.focus();
+    }
+  }
+
+
+  return {
+    models,
+    modelCatalog,
+    restoreModelCatalogs,
+    forgetModelCatalogs,
+    loadModels,
+    selectedModel,
+    setModel,
+    rememberModelPreference,
+    restoreModelPreference,
+    selectedFast,
+    restoreSessionSpeed,
+    saveSessionSpeed,
+    bindInitialSessionSpeed,
+    permissionTarget,
+    restorePermissionMode,
+    savePermissionMode,
+    selectedPermission,
+    retainSupportedModelSelection,
+    closeComposerSettings,
+    renderPermissions,
+    renderModels,
+  };
+}

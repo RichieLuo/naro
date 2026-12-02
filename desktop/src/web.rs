@@ -308,6 +308,96 @@ fn routes(web: Web) -> Router {
             }),
         )
         .route(
+            "/app/agents.js",
+            get(|| async {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_bytes!("../../web/public/app/agents.js"),
+                )
+            }),
+        )
+        .route(
+            "/app/crypto.js",
+            get(|| async {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_bytes!("../../web/public/app/crypto.js"),
+                )
+            }),
+        )
+        .route(
+            "/app/git.js",
+            get(|| async {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_bytes!("../../web/public/app/git.js"),
+                )
+            }),
+        )
+        .route(
+            "/app/history-store.js",
+            get(|| async {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_bytes!("../../web/public/app/history-store.js"),
+                )
+            }),
+        )
+        .route(
+            "/app/markdown-preview.js",
+            get(|| async {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_bytes!("../../web/public/app/markdown-preview.js"),
+                )
+            }),
+        )
+        .route(
+            "/app/models.js",
+            get(|| async {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_bytes!("../../web/public/app/models.js"),
+                )
+            }),
+        )
+        .route(
+            "/app/remote-picker.js",
+            get(|| async {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_bytes!("../../web/public/app/remote-picker.js"),
+                )
+            }),
+        )
+        .route(
+            "/app/scanner.js",
+            get(|| async {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_bytes!("../../web/public/app/scanner.js"),
+                )
+            }),
+        )
+        .route(
+            "/app/session-surfaces.js",
+            get(|| async {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_bytes!("../../web/public/app/session-surfaces.js"),
+                )
+            }),
+        )
+        .route(
+            "/app/usage.js",
+            get(|| async {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_bytes!("../../web/public/app/usage.js"),
+                )
+            }),
+        )
+        .route(
             "/smart-teams.js",
             get(|| async {
                 asset(

@@ -1,0 +1,638 @@
+use super::*;
+
+impl Desktop {
+    pub(super) fn poll(&mut self, ctx: &egui::Context) {
+        while let Ok((workspace, event)) = self.inbox.try_recv() {
+            match event {
+                Update::Submitted(message_id, result) => self.finish_submission(message_id, result),
+                // Catalog warmup belongs to its authenticated scope, not the panel that
+                // started it. It may finish while another device is displayed.
+                Update::Models(scope, provider, id, result) => {
+                    self.finish_models(scope, provider, id, result);
+                }
+                Update::PairingPolled(request_id, result) => {
+                    self.pairing_poll_in_flight = false;
+                    let Some(pending) = self
+                        .pending_remote_pairing
+                        .as_mut()
+                        .filter(|pending| pending.request_id == request_id)
+                    else {
+                        continue;
+                    };
+                    match result {
+                        Ok(remote::PairingPollResult::Pending(code)) => {
+                            pending.verification_code = code;
+                        }
+                        Ok(remote::PairingPollResult::Approved(remote)) => {
+                            self.pending_remote_pairing = None;
+                            self.finish_device_connection(ctx, remote);
+                        }
+                        Err(error) => {
+                            self.pending_remote_pairing = None;
+                            self.target_device_error = Some(error);
+                        }
+                    }
+                }
+                _ if workspace != self.workspace_epoch => {}
+                Update::Connected(result) => {
+                    self.target_device_pending = false;
+                    self.pending_remote_pairing = None;
+                    match result {
+                        Ok(remote) => self.finish_device_connection(ctx, remote),
+                        Err(error) => self.target_device_error = Some(error),
+                    }
+                }
+                Update::PairingStarted(result) => {
+                    self.target_device_pending = false;
+                    match result {
+                        Ok(pending) => {
+                            self.pending_remote_pairing = Some(pending);
+                            self.last_pairing_poll = Instant::now();
+                            self.target_device_error = None;
+                        }
+                        Err(error) => self.target_device_error = Some(error),
+                    }
+                }
+                Update::LoginStarted(result) => match result {
+                    Ok(pending) => {
+                        ctx.open_url(egui::OpenUrl::new_tab(pending.auth_url.clone()));
+                        self.login_pending = Some(pending);
+                        self.last_login_poll = Instant::now();
+                        self.relay_note =
+                            Some("已在系统浏览器打开第三方登录页，完成授权后将自动返回…".into());
+                    }
+                    Err(error) => self.relay_note = Some(error),
+                },
+                Update::LoginPolled(poll) => {
+                    self.login_poll_in_flight = false;
+                    match poll {
+                        account::NativeLoginPoll::Pending => {}
+                        account::NativeLoginPoll::Failed(err) => {
+                            self.login_pending = None;
+                            self.relay_note = Some(err);
+                        }
+                        account::NativeLoginPoll::Completed {
+                            session_token,
+                            user_id,
+                            provider,
+                        } => {
+                            let relay_url = self
+                                .login_pending
+                                .take()
+                                .map(|p| p.relay_url)
+                                .unwrap_or_else(|| self.relay_url.clone());
+                            let device_id = self.gateway.device_id();
+                            let device_name = self.gateway.device_name().to_owned();
+                            let ack = self.relay_acknowledged_url.clone();
+                            // Save temporary account with session_token, then register this computer
+                            let partial = crate::web::RemoteAccount {
+                                relay_url: relay_url.clone(),
+                                user_id,
+                                provider,
+                                session_token: session_token.clone(),
+                                device_id: device_id.clone(),
+                                device_url: format!("{relay_url}/devices/{device_id}/"),
+                                relay_token: String::new(),
+                                acknowledged_relay_url: ack,
+                            };
+                            let _ = self.gateway.bind_remote_account(partial);
+                            self.relay_note = Some("登录成功，正在绑定本机到中继服务器…".into());
+                            self.background(ctx, move |_| {
+                                Update::DeviceRegistered(account::register_this_computer(
+                                    &relay_url,
+                                    &session_token,
+                                    &device_id,
+                                    &device_name,
+                                ))
+                            });
+                        }
+                    }
+                }
+                Update::DeviceRegistered(result) => match result {
+                    Ok(reg) => {
+                        if let Some(mut acct) = self.gateway.remote_account() {
+                            acct.device_id = reg.device_id;
+                            acct.device_url = reg.device_url;
+                            acct.relay_token = reg.relay_token;
+                            acct.user_id = reg.user_id;
+                            acct.acknowledged_relay_url = Some(acct.relay_url.clone());
+                            self.relay_acknowledged_url = acct.acknowledged_relay_url.clone();
+                            self.relay_note = self.gateway.bind_remote_account(acct).err();
+                        }
+                        self.refresh_account_info(ctx);
+                    }
+                    Err(err) => self.relay_note = Some(err),
+                },
+                Update::AccountLoaded(result) => {
+                    self.account_loading = false;
+                    match result {
+                        Ok(info) => {
+                            self.account_info = Some(info);
+                            self.account_error = None;
+                        }
+                        Err(err) => self.account_error = Some(err),
+                    }
+                }
+                Update::ProvidersLoaded(url, result) => {
+                    if self.providers_relay_url.as_deref() != Some(url.as_str()) {
+                        continue;
+                    }
+                    self.providers_loading = false;
+                    match result {
+                        Ok(list) => {
+                            self.configured_providers = Some(
+                                list.into_iter()
+                                    .filter(|p| p.configured)
+                                    .map(|p| p.id)
+                                    .collect(),
+                            );
+                            self.providers_error = None;
+                        }
+                        Err(err) => {
+                            self.configured_providers = None;
+                            self.providers_error = Some(err);
+                        }
+                    }
+                }
+                Update::PrivacyLoaded(result) => match result {
+                    Ok(info) => {
+                        self.privacy_info = Some(info);
+                        self.privacy_error = None;
+                    }
+                    Err(err) => self.privacy_error = Some(err),
+                },
+                Update::AccountDeleted(result) => {
+                    self.delete_account_pending = false;
+                    match result {
+                        Ok(()) => {
+                            self.delete_account_confirm = false;
+                            self.delete_account_error = None;
+                            self.gateway.unbind_remote_account();
+                            self.account_info = None;
+                            self.pairing_qr = None;
+                            if self.remote.is_some() {
+                                self.return_to_local(ctx);
+                            }
+                            self.note = Some("已删除 Naro 账号及云端数据，并切断远程接入。本机项目与 CLI 历史保持不变。".into());
+                        }
+                        Err(err) => self.delete_account_error = Some(err),
+                    }
+                }
+                Update::Activity(snapshot_serial, result) => {
+                    self.activity_pending = false;
+                    if snapshot_serial != self.snapshot_serial {
+                        self.last_runs = Instant::now() - Duration::from_secs(2);
+                        continue;
+                    }
+                    match result {
+                        Ok(activity) => {
+                            if activity.remote_file_access == Some(false)
+                                && !self.collaborations.access_revoked
+                            {
+                                self.collaborations
+                                    .revoke(remote::REMOTE_FILE_ACCESS_DENIED.into());
+                                self.view.helper_authorization = collaboration::Draft::default();
+                                self.view.helper_forms = ui::HelperForms::default();
+                                self.files = files::FileViewer::default();
+                                self.markdown = egui_commonmark::CommonMarkCache::default();
+                            }
+                            self.thumbnails
+                                .set_remote_file_access(activity.remote_file_access);
+                            if self.remote_error.take().is_some() {
+                                self.refresh_inventory(ctx, false);
+                                self.load_models(ctx, self.view.provider, false);
+                                self.refresh_outgoing_snapshots(ctx);
+                                if self.view.run.is_none() {
+                                    self.read_history(ctx, false);
+                                }
+                            }
+                            self.apply_activity(ctx, activity.activity);
+                        }
+                        Err(error) => {
+                            if collaboration::is_access_denied(&error)
+                                && !self.collaborations.access_revoked
+                            {
+                                self.collaborations.revoke(error.clone());
+                                self.view.helper_authorization = collaboration::Draft::default();
+                                self.view.helper_forms = ui::HelperForms::default();
+                                self.files = files::FileViewer::default();
+                                self.markdown = egui_commonmark::CommonMarkCache::default();
+                            }
+                            self.remote_error = Some(error);
+                        }
+                    }
+                }
+                Update::AttentionRead(target, read, succeeded) => {
+                    self.attention_read_pending = false;
+                    if succeeded {
+                        if let Some(entry) = self.attention.iter_mut().find(|entry| {
+                            entry.provider == target.provider
+                                && entry.session_id == target.session_id
+                                && (entry.session_id.is_some() || entry.run_id == target.run_id)
+                        }) {
+                            if entry.unread_reply == read.unread_reply {
+                                entry.unread_reply = None;
+                            }
+                            if entry.unread_error.as_ref().map(|error| &error.run_id)
+                                == read.unread_error.as_ref()
+                            {
+                                entry.unread_error = None;
+                            }
+                        }
+                        self.attention.retain(|entry| {
+                            entry.unread_reply.is_some()
+                                || entry.unread_error.is_some()
+                                || entry.pending_approval.is_some()
+                        });
+                    } else {
+                        self.attention_read_retry = Instant::now() + Duration::from_millis(1500);
+                    }
+                }
+                Update::Snapshot(serial, id, result) if serial == self.snapshot_serial => {
+                    self.snapshot_pending = false;
+                    if self.view.run.as_deref() == Some(&id) {
+                        match result {
+                            Ok(Some(snapshot)) => {
+                                self.snapshot_error = None;
+                                self.apply_snapshot(ctx, &id, snapshot);
+                            }
+                            Ok(None) => {
+                                self.snapshot_error = None;
+                                self.view.mark_missing_run(&id, "");
+                                self.view.last_finished = Some(id);
+                                self.view.run = None;
+                                self.view.run_model = None;
+                                self.view.snapshot = None;
+                                self.view.stopping = false;
+                                self.read_history(ctx, true);
+                            }
+                            Err(error) => self.snapshot_error = Some(error),
+                        }
+                    }
+                }
+                Update::OutgoingSnapshot(epoch, id, result) if epoch == self.epoch => {
+                    match result {
+                        Ok(Some(snapshot))
+                            if snapshot.status == Status::Running
+                                && snapshot.run.id == id
+                                && self.view.last_finished.as_ref() != Some(&id)
+                                && !self.view.busy() =>
+                        {
+                            self.view.track_run(&snapshot.run);
+                            self.apply_snapshot(ctx, &id, snapshot);
+                            self.reset_snapshot_poll();
+                        }
+                        Ok(Some(snapshot)) => {
+                            View::reconcile_messages(&mut self.view.outgoing, &snapshot);
+                        }
+                        Ok(None) => self.view.mark_missing_run(&id, ""),
+                        Err(detail) => self.view.mark_missing_run(&id, &detail),
+                    }
+                }
+                Update::Permission(serial, result) if serial == self.permission_serial => {
+                    self.finish_permission(result);
+                }
+                Update::RunCommand(id, command, result) => {
+                    self.finish_run_command(ctx, &id, command, result);
+                }
+                Update::GitStatus(serial, result) => {
+                    self.git.apply_status(serial, result);
+                }
+                Update::GitDiff(serial, result) => {
+                    self.git.apply_diff(serial, result);
+                }
+                Update::GitAction(serial, action, result) => {
+                    if let Some(request) = self.git.apply_action(serial, &action, result) {
+                        self.load_git_diff(ctx, request);
+                    }
+                }
+                Update::GitCommitMessage(serial, result) => {
+                    self.git.apply_generated_message(serial, result);
+                }
+                Update::Inventory(epoch, provider, result) if epoch == self.catalog_epoch => {
+                    self.inventory_pending.remove(&provider);
+                    if self.view.provider == provider
+                        && !self.view.busy()
+                        && let (Some(id), Ok(inventory)) = (&self.view.id, &result)
+                        && let Some(session) = inventory.sessions.iter().find(|row| &row.id == id)
+                    {
+                        self.view.title = Some(session.title.clone());
+                    }
+                    self.inventories.insert(provider, result);
+                }
+                Update::Quota(provider, result) => {
+                    self.quotas.entry(provider).or_default().finish(result);
+                }
+                Update::NativeSearch(serial, result) if serial == self.native_search.serial => {
+                    self.native_search.pending = false;
+                    match result {
+                        Ok(value) => {
+                            self.native_search.hits =
+                                value["data"].as_array().cloned().unwrap_or_default()
+                        }
+                        Err(error) => self.native_search.error = Some(error),
+                    }
+                }
+                Update::NativeAction(request, result) => {
+                    self.finish_native_action(ctx, request, result)
+                }
+                Update::TokenUsage(report) => {
+                    self.token_usage.finish(report);
+                }
+                Update::CodexQuotaReset(result) => {
+                    let reset = &mut self.codex_quota_reset;
+                    reset.pending = false;
+                    match result {
+                        Ok(outcome) => {
+                            reset.request = None;
+                            reset.message = Some(outcome.message());
+                            if let Some(quota) = self
+                                .quotas
+                                .get_mut(&Provider::Codex)
+                                .and_then(|entry| entry.value.as_mut())
+                            {
+                                quota.reset_credits = None;
+                            }
+                            self.load_quota(ctx, Provider::Codex, true);
+                        }
+                        Err(error) => reset.error = Some(error),
+                    }
+                }
+                Update::Transcript(serial, result, refresh, unread_reply)
+                    if serial == self.history_serial =>
+                {
+                    let reply_arrived_while_loading = self
+                        .active_attention()
+                        .and_then(|entry| entry.unread_reply.as_ref())
+                        .is_some_and(|current| Some(current) != unread_reply.as_ref());
+                    self.view.history_loading = false;
+                    match result {
+                        Ok(HistoryRead {
+                            session,
+                            transcript,
+                            active,
+                            snapshot_serial,
+                            first_message,
+                        }) => {
+                            self.view.history_request_warning = None;
+                            if snapshot_serial == self.snapshot_serial
+                                && !self.view.pending()
+                                && let Some(run) = active
+                                && run.provider == session.provider
+                                && run.session_id.as_ref() == Some(&session.id)
+                                && self.view.last_finished.as_ref() != Some(&run.id)
+                                && self.view.track_run(&run)
+                            {
+                                self.reset_snapshot_poll();
+                            }
+                            if !self.view.busy() && (session.named || self.view.title.is_none()) {
+                                self.view.title = Some(session.title.clone());
+                            }
+                            if let Some(mut history) = transcript {
+                                if history.messages.is_empty()
+                                    && history.warning.as_deref() == Some(CLAUDE_HISTORY_MISSING)
+                                {
+                                    self.discard_cached_history(CLAUDE_HISTORY_MISSING.into());
+                                } else if history.messages.is_empty()
+                                    && history.revision.is_none()
+                                    && (history.warning.is_some() || self.view.busy())
+                                {
+                                    self.view.history_request_warning = history.warning;
+                                } else {
+                                    if let Some(remote) = &self.remote {
+                                        remote.remember_history(
+                                            session.provider,
+                                            &session.id,
+                                            &history,
+                                        );
+                                    }
+                                    history.messages.drain(..first_message);
+                                    self.apply_history(history, refresh, unread_reply);
+                                }
+                            }
+                            self.view.session = Some(session);
+                        }
+                        Err(problem) => {
+                            if problem.discard_cached {
+                                self.discard_cached_history(problem.message);
+                            } else {
+                                self.view.history_request_warning = Some(problem.message);
+                            }
+                        }
+                    }
+                    if reply_arrived_while_loading && !self.view.busy() {
+                        self.read_history(ctx, true);
+                    }
+                }
+                Update::AgentDetail(request, result) => {
+                    if let Some(inspection) = &mut self.view.agent_inspection {
+                        inspection.receive(request, result);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let remote = self.remote.is_some();
+        let activity_interval = if remote { 1_500 } else { 400 };
+        if !self.activity_pending
+            && !self.attention_read_pending
+            && self.last_runs.elapsed() >= Duration::from_millis(activity_interval)
+        {
+            self.last_runs = Instant::now();
+            if let Some(remote) = self.remote.clone() {
+                self.activity_pending = true;
+                let snapshot_serial = self.snapshot_serial;
+                self.background(ctx, move |_| {
+                    Update::Activity(snapshot_serial, remote.activity())
+                });
+            } else {
+                self.apply_activity(ctx, self.service.activity());
+            }
+        }
+        if let Some(id) = self.view.run.clone() {
+            if let Some(remote) = self.remote.clone() {
+                if !self.snapshot_pending
+                    && !self.run_command_pending
+                    && self.last_snapshot.elapsed() >= Duration::from_millis(600)
+                {
+                    self.last_snapshot = Instant::now();
+                    self.snapshot_pending = true;
+                    let serial = self.snapshot_serial;
+                    self.background(ctx, move |_| {
+                        let result = remote.snapshot(&id);
+                        Update::Snapshot(serial, id, result)
+                    });
+                }
+            } else {
+                match self.service.run(&id) {
+                    Ok(run) => {
+                        self.apply_snapshot(ctx, &id, run.snapshot());
+                    }
+                    Err(problem) => {
+                        self.view.mark_missing_run(&id, &problem);
+                        self.view.last_finished = Some(id);
+                        self.view.run = None;
+                        self.view.run_model = None;
+                        self.view.snapshot = None;
+                        self.view.stopping = false;
+                        self.note = Some(problem);
+                        self.read_history(ctx, true);
+                    }
+                }
+            }
+        }
+        if let Some(pending) = self.login_pending.clone()
+            && !self.login_poll_in_flight
+            && self.last_login_poll.elapsed() >= Duration::from_millis(1200)
+        {
+            self.login_poll_in_flight = true;
+            self.last_login_poll = Instant::now();
+            self.background(ctx, move |_| {
+                Update::LoginPolled(account::poll_native_login(&pending))
+            });
+        }
+        if let Some(pending) = self.pending_remote_pairing.clone()
+            && !self.pairing_poll_in_flight
+            && self.last_pairing_poll.elapsed() >= Duration::from_millis(1200)
+        {
+            self.pairing_poll_in_flight = true;
+            self.last_pairing_poll = Instant::now();
+            self.background(ctx, move |_| {
+                let result = RemoteClient::poll_pairing(&pending);
+                Update::PairingPolled(pending.request_id, result)
+            });
+        }
+        let interval = if self.view.busy()
+            || self.pair_dialog
+            || self.login_pending.is_some()
+            || self.pending_remote_pairing.is_some()
+        {
+            120
+        } else {
+            400
+        };
+        ctx.request_repaint_after(Duration::from_millis(interval));
+    }
+
+    pub(super) fn apply_activity(&mut self, ctx: &egui::Context, activity: Activity) {
+        let scope = self.model_catalog_scope();
+        for run in activity.running.iter().chain(&activity.finished) {
+            self.conversation_speeds.associate_session(&scope, run);
+        }
+        let previous_reply = self
+            .active_attention()
+            .and_then(|entry| entry.unread_reply.clone());
+        self.attention = activity.attention;
+        let new_reply = self
+            .active_attention()
+            .and_then(|entry| entry.unread_reply.as_ref());
+        let refresh_reply = new_reply.is_some()
+            && new_reply != previous_reply.as_ref()
+            && new_reply != self.view.history_attention_reply.as_ref()
+            && self
+                .view
+                .snapshot
+                .as_ref()
+                .is_none_or(|snapshot| Some(&snapshot.run.id) != new_reply);
+        let active = self
+            .view
+            .activity_run(&activity.running, &activity.finished)
+            .cloned();
+        let recovered = (!self.view.busy() && active.is_none())
+            .then(|| {
+                activity
+                    .running
+                    .iter()
+                    .chain(&activity.finished)
+                    .find(|run| {
+                        run.client_message_id.is_some_and(|id| {
+                            self.view.outgoing.iter().any(|message| {
+                                message.id == id
+                                    && !message.follow_up
+                                    && !message.accepted
+                                    && message
+                                        .failure
+                                        .as_ref()
+                                        .is_some_and(|failure| failure.unconfirmed)
+                            })
+                        })
+                    })
+            })
+            .flatten()
+            .cloned();
+        self.running = activity.running;
+        let latest = activity.finished.first().map(|run| run.id.clone());
+        if self.inventory_pending.is_empty()
+            && ((latest.is_some() && self.recent_run != latest)
+                || self.title_revision != activity.title_revision)
+        {
+            self.recent_run = latest;
+            self.title_revision = activity.title_revision;
+            self.refresh_inventory(ctx, false);
+        }
+        if let Some(run) = active.or(recovered) {
+            let previous_snapshot = self.view.snapshot.is_some();
+            if self.view.track_run(&run) {
+                self.reset_snapshot_poll();
+                if previous_snapshot {
+                    self.read_history(ctx, true);
+                }
+            }
+        } else if !self.view.busy() && self.view.id.is_some() {
+            if let Some(run) = activity
+                .finished
+                .iter()
+                .find(|run| self.view.matches_run(run))
+                && self.view.last_finished.as_ref() != Some(&run.id)
+            {
+                self.view.last_finished = Some(run.id.clone());
+                self.read_history(ctx, true);
+            } else if refresh_reply && !self.view.history_loading {
+                self.read_history(ctx, true);
+            }
+        }
+    }
+
+    pub(super) fn apply_snapshot(&mut self, ctx: &egui::Context, id: &str, snapshot: Snapshot) {
+        if self.view.run.as_deref() != Some(id) || snapshot.run.id != id {
+            return;
+        }
+        let scope = self.model_catalog_scope();
+        self.conversation_speeds
+            .associate_session(&scope, &snapshot.run);
+        self.view.context_report = None;
+        if self.view.id.is_none() {
+            self.view.id.clone_from(&snapshot.run.session_id);
+        }
+        if snapshot.run.model.is_some() {
+            self.view.run_model.clone_from(&snapshot.run.model);
+        }
+        self.view.title = Some(snapshot.run.title.clone());
+        let finished = snapshot.status != Status::Running;
+        self.view.finished_turn_elapsed_ms = None;
+        self.view.snapshot = Some(snapshot);
+        self.view.reconcile_outgoing();
+        if finished {
+            self.view.last_finished = Some(id.to_owned());
+            self.view.run = None;
+            self.view.stopping = false;
+            if self.remote.is_some() {
+                self.running.retain(|run| run.id != id);
+                self.last_runs = Instant::now() - Duration::from_secs(2);
+            } else {
+                self.running = self.service.running();
+            }
+            if let Some(run) = self.running.iter().find(|run| self.view.matches_run(run))
+                && self.view.track_run(run)
+            {
+                self.reset_snapshot_poll();
+            }
+            self.read_history(ctx, true);
+            self.refresh_inventory(ctx, false);
+            if self.git.is_open() || self.tree.is_open() {
+                self.refresh_git(ctx);
+                self.tree.refresh();
+            }
+        }
+    }
+}

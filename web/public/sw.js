@@ -1,5 +1,29 @@
-const cacheName = "narolink-shell-v109-active-turn";
-const shell = ["/", "/theme.js", "/app.js", "/smart-teams.js", "/i18n.json", "/style.css", "/smart-teams.css", "/manifest.webmanifest", "/icons/180.png", "/icons/192.png", "/icons/512.png", "/qr-worker.js", "/vendor/jsqr.js"];
+const cacheName = "narolink-shell-v110-modular-app";
+const shell = [
+  "/",
+  "/theme.js",
+  "/app.js",
+  "/app/agents.js",
+  "/app/crypto.js",
+  "/app/git.js",
+  "/app/history-store.js",
+  "/app/markdown-preview.js",
+  "/app/models.js",
+  "/app/remote-picker.js",
+  "/app/scanner.js",
+  "/app/session-surfaces.js",
+  "/app/usage.js",
+  "/smart-teams.js",
+  "/i18n.json",
+  "/style.css",
+  "/smart-teams.css",
+  "/manifest.webmanifest",
+  "/icons/180.png",
+  "/icons/192.png",
+  "/icons/512.png",
+  "/qr-worker.js",
+  "/vendor/jsqr.js",
+];
 self.addEventListener("install", event => {
   event.waitUntil(caches.open(cacheName).then(cache => cache.addAll(shell)).then(() => self.skipWaiting()));
 });

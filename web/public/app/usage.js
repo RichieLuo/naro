@@ -1,0 +1,523 @@
+// Token usage & account quota page for Naro web client.
+export function createUsageModule({
+  $,
+  api,
+  button,
+  chatPageVisible,
+  closeComposerSettings,
+  closePicker,
+  deviceDialog,
+  devicePrefix,
+  drawer,
+  element,
+  engines,
+  narrowLayout,
+  notice,
+  providers,
+  reducedMotion,
+  restoreChatPage,
+  saveChatPage,
+  setText,
+  settingsDialog,
+  syncRunningSpinners,
+  t,
+  getPaired,
+  getProvider,
+  getView,
+}) {
+  const quotaPage = $("quota-page");
+  let usageSection = null;
+  let tokenPeriod = "24h";
+  let tokenRequest = 0;
+  const usageReports = new Map();
+  const usageRequests = new Map();
+  const usageRefreshInterval = 30_000;
+  let quotaDate;
+  let quotaAmount;
+  let quotaProvider = "codex";
+  let quotaRequest = 0;
+  let quotaResetCount = null;
+  let quotaLoadFailed = false;
+  let quotaResetAttempt = null;
+  let quotaResetNotice = "";
+  const quotaResetKey = "narolink.quota-reset" + devicePrefix;
+
+  function syncQuotaPage() {
+    const section = paired ? {"#usage": "tokens", "#quota": "quota"}[location.hash] ?? null : null;
+    if (section === usageSection) return;
+    const open = section !== null;
+    const entering = open && !usageSection;
+    usageSection = section;
+    ++quotaRequest;
+    ++tokenRequest;
+    if (entering) {
+      saveChatPage();
+      quotaProvider = getView().provider;
+      drawer(false);
+      closePicker();
+      closeComposerSettings();
+      if (deviceDialog.open) deviceDialog.close();
+      if (settingsDialog.open) settingsDialog.close();
+    }
+    quotaPage.hidden = !open;
+    $("rail").hidden = open;
+    $("chat-page").hidden = open;
+    syncRunningSpinners();
+    if (open) {
+      $("token-usage").hidden = section !== "tokens";
+      $("account-quota").hidden = section !== "quota";
+      for (const choice of $("usage-tabs").children) {
+        choice.setAttribute("aria-pressed", String(choice.dataset.usageSection === section));
+      }
+      labelUsageRefresh();
+      $("quota-scroll").scrollTop = 0;
+      if (entering) $("quota-heading").focus({preventScroll: true});
+      if (section === "tokens") loadTokenUsage();
+      else loadQuota();
+      return;
+    }
+    quotaResetCount = null;
+    if (quotaResetAttempt && !quotaResetAttempt.pending && !quotaResetAttempt.error) {
+      quotaResetAttempt = null;
+    }
+    if (chatPageVisible()) {
+      $(narrowLayout.matches ? "open-drawer" : "open-quota").focus({preventScroll: true});
+      restoreChatPage();
+    }
+  }
+
+  function labelUsageRefresh() {
+    const label = t(usageSection === "tokens" ? "刷新用量" : "刷新额度");
+    const refresh = $("refresh-quota");
+    refresh.setAttribute("aria-label", label);
+    refresh.title = label;
+  }
+
+  function refreshUsageReport(path, force) {
+    const pending = usageRequests.get(path);
+    if (pending) return pending;
+    const cached = usageReports.get(path);
+    if (!force && cached && performance.now() - cached.updated < usageRefreshInterval) return null;
+    const request = api(path).then(value => {
+      if (usageRequests.get(path) !== request) return null;
+      const report = cached && JSON.stringify(cached.value) === JSON.stringify(value) ? cached.value : value;
+      usageReports.set(path, {value: report, updated: performance.now()});
+      return report;
+    }).finally(() => {
+      if (usageRequests.get(path) === request) usageRequests.delete(path);
+    });
+    usageRequests.set(path, request);
+    return request;
+  }
+
+  function setUsageRefreshing(refreshing) {
+    const refresh = $("refresh-quota");
+    refresh.disabled = Boolean(refreshing);
+    refresh.classList.toggle("is-spinning", refresh.disabled);
+  }
+
+  async function loadTokenUsage(force = false) {
+    const request = ++tokenRequest;
+    const status = $("token-status");
+    const cached = usageReports.get("/usage")?.value;
+    const pending = refreshUsageReport("/usage", force);
+    if (cached) renderTokenUsage();
+    setUsageRefreshing(pending);
+    notice(status, !cached && pending ? "正在读取 Token 用量…" : "");
+    if (!pending) return;
+    try {
+      const report = await pending;
+      if (request === tokenRequest && report) {
+        if (report !== cached) renderTokenUsage();
+        notice(status, "");
+      }
+    } catch (problem) {
+      if (request === tokenRequest) {
+        notice(status, problem.status === 404 ? "请更新目标电脑上的 Naro 以查看 Token 用量。" : problem.message);
+      }
+    } finally {
+      if (request === tokenRequest) setUsageRefreshing(false);
+    }
+  }
+
+  function renderTokenUsage() {
+    const details = $("token-details");
+    const period = usageReports.get("/usage")?.value?.windows?.find(window => window.period === tokenPeriod);
+    if (!period) {
+      details.replaceChildren();
+      return;
+    }
+    const grandTotal = period.total ? period.total.input_tokens + period.total.output_tokens : 0;
+    const anyPartial = period.providers.some(provider => provider.partial);
+
+    const hero = element("section", "", "token-hero");
+    const heroHead = element("div", "", "token-hero-head");
+    heroHead.append(element("h2", t("总消耗")));
+    if (anyPartial) {
+      heroHead.append(element("p", t("部分 Token 记录暂不可用。"), "token-note"));
+    }
+    hero.append(heroHead);
+    if (period.total) {
+      const total = element("strong", formatTokenCount(grandTotal), "token-total");
+      total.title = quotaAmount.format(grandTotal) + " Tokens";
+      total.append(element("small", "Tokens"));
+      hero.append(total);
+      if (grandTotal > 0) {
+        const bar = element("div", "", "token-share-bar");
+        bar.setAttribute("aria-hidden", "true");
+        for (const provider of period.providers) {
+          const count = provider.counts ? provider.counts.input_tokens + provider.counts.output_tokens : 0;
+          if (count <= 0) continue;
+          const seg = element("span", "", "token-share-seg");
+          seg.dataset.provider = provider.provider;
+          seg.style.flex = String(count);
+          const share = formatTokenShare(count, grandTotal);
+          seg.title = `${engines[provider.provider].label} · ${quotaAmount.format(count)} Tokens (${share})`;
+          bar.append(seg);
+        }
+        hero.append(bar);
+      }
+      hero.append(element("div", "", "token-hero-divider"), tokenMetricsList(period.total));
+    } else {
+      hero.append(element("p", t("暂无 Token 记录。"), "token-note"));
+    }
+
+    const sectionTitle = element("h2", t("各引擎明细"), "token-section-title");
+    const breakdown = element("section", "", "token-breakdown");
+    for (const provider of period.providers) {
+      breakdown.append(tokenProviderRow(provider, grandTotal));
+    }
+    details.replaceChildren(hero, sectionTitle, breakdown);
+  }
+
+  function formatTokenCount(count) {
+    if (count < 1_000_000) return quotaAmount.format(count);
+    // Use B when a value would round to 1,000M.
+    const billions = count >= 999_995_000;
+    const step = billions ? 10_000_000 : 10_000;
+    const hundredths = Math.round(count / step);
+    return quotaAmount.format(hundredths / 100) + (billions ? "B" : "M");
+  }
+
+  function formatTokenShare(part, total) {
+    if (!total || !part) return "";
+    const tenths = Math.round((part * 1000) / total);
+    if (tenths === 0) return "<0.1%";
+    return tenths % 10 === 0 ? `${tenths / 10}%` : `${(tenths / 10).toFixed(1)}%`;
+  }
+
+  function tokenMetricsList(counts) {
+    const metrics = element("dl", "", "token-metrics");
+    const fields = [
+      ["输入 Token", counts.input_tokens], ["输出 Token", counts.output_tokens],
+      ["缓存读取", counts.cache_read_tokens], ["缓存写入", counts.cache_write_tokens],
+    ];
+    for (const [name, count] of fields) {
+      const item = element("div");
+      const value = element("dd", formatTokenCount(count), count === 0 ? "is-zero" : "");
+      value.title = quotaAmount.format(count) + " Tokens";
+      item.append(element("dt", t(name)), value);
+      metrics.append(item);
+    }
+    return metrics;
+  }
+
+  function tokenProviderRow(provider, grandTotal) {
+    const row = element("div", "", "token-provider-row");
+    const counts = provider.counts;
+    const count = counts ? counts.input_tokens + counts.output_tokens : null;
+    const head = element("div", "", "token-provider-head");
+    const name = element("span", "", "token-provider-name");
+    const dot = element("span", "", count && count > 0 ? "token-dot" : "token-dot is-empty");
+    dot.dataset.provider = provider.provider;
+    dot.setAttribute("aria-hidden", "true");
+    name.append(dot, engines[provider.provider].label);
+    head.append(name);
+
+    if (count !== null) {
+      const right = element("span", "", "token-provider-total");
+      const share = formatTokenShare(count, grandTotal);
+      if (share) right.append(element("span", share, "token-share-pill"));
+      const value = element("strong", formatTokenCount(count), count === 0 ? "is-zero" : "");
+      value.title = quotaAmount.format(count) + " Tokens";
+      right.append(value, element("small", "Tokens"));
+      head.append(right);
+    } else {
+      head.append(element("span", t("暂无 Token 记录。"), "token-note"));
+    }
+    row.append(head);
+
+    if (counts) {
+      if (grandTotal > 0) {
+        const bar = element("div", "", "token-row-bar");
+        bar.setAttribute("aria-hidden", "true");
+        if (count > 0) {
+          const fill = element("div", "", "token-row-bar-fill");
+          fill.dataset.provider = provider.provider;
+          fill.style.width = `${Math.max(1.2, (count / grandTotal) * 100)}%`;
+          bar.append(fill);
+        }
+        row.append(bar);
+      }
+      row.append(tokenMetricsList(counts));
+    }
+    if (provider.partial) {
+      row.append(element("p", t("部分 Token 记录暂不可用。"), "token-note"));
+    }
+    return row;
+  }
+
+  async function loadQuota(force = false) {
+    const request = ++quotaRequest;
+    const selected = quotaProvider;
+    const path = "/quotas/" + selected;
+    const status = $("quota-status");
+    const cached = usageReports.get(path)?.value;
+    const resetting = selected === "codex" && quotaResetAttempt?.pending;
+    const pending = resetting ? null : refreshUsageReport(path, force);
+    setUsageRefreshing(pending);
+    for (const choice of $("quota-engines").children) {
+      choice.setAttribute("aria-pressed", String(choice.value === selected));
+    }
+    quotaLoadFailed = false;
+    renderAccountQuota(cached);
+    const initialStatus = cached
+      ? (cached.limits?.length ? "" : "暂未返回用量窗口。")
+      : (pending ? "正在读取额度…" : "");
+    notice(status, initialStatus);
+    renderQuotaReset();
+    if (!pending) return;
+    try {
+      const quota = await pending;
+      if (request !== quotaRequest || !quota) return;
+      if (quota !== cached) renderAccountQuota(quota, !cached);
+      notice(status, quota.limits?.length ? "" : "暂未返回用量窗口。");
+    } catch (problem) {
+      if (request === quotaRequest) {
+        quotaLoadFailed = true;
+        notice(status, problem.message);
+      }
+    } finally {
+      if (request === quotaRequest) {
+        setUsageRefreshing(false);
+        renderQuotaReset();
+      }
+    }
+  }
+
+  function renderAccountQuota(quota, animate = false) {
+    const details = $("quota-details");
+    quotaResetCount = quota?.reset_credits ?? null;
+    const rows = document.createDocumentFragment();
+    const animatedMeters = [];
+    const animateMeters = animate && !reducedMotion.matches;
+    for (const limit of quota?.limits ?? []) {
+      const group = element("section", "", "quota-group");
+      group.append(element("h2", t(limit.name)));
+      for (const window of limit.windows) {
+        const row = element("div", "", "quota-window");
+        const heading = element("div", "", "quota-row");
+        const percent = window.remaining_percent;
+        const remaining = percent == null ? quotaAmount.format(window.remaining_amount) : percent + "%";
+        heading.append(element("span", quotaWindow(window.label)), element("strong", t("剩余 {amount}", {amount: remaining})));
+        row.append(heading);
+        if (percent != null) {
+          const meter = element("progress");
+          meter.max = 100;
+          meter.value = animateMeters ? 0 : percent;
+          meter.setAttribute("aria-hidden", "true");
+          row.append(meter);
+          if (animateMeters && percent > 0) animatedMeters.push([meter, percent]);
+        }
+        if (window.resets_at != null) {
+          const reset = new Date(window.resets_at * 1000);
+          if (!Number.isNaN(reset.getTime())) {
+            const time = element("time", t("{time} 重置", {time: quotaDate.format(reset)}));
+            time.dateTime = reset.toISOString();
+            row.append(time);
+          }
+        }
+        group.append(row);
+      }
+      rows.append(group);
+    }
+    const credits = quota?.unlimited_credits ? t("不限") : quota?.credit_balance;
+    if (credits != null) rows.append(quotaSummary(t("积分余额"), credits));
+    details.replaceChildren(rows);
+    if (animatedMeters.length) {
+      const start = performance.now();
+      const step = now => {
+        const elapsed = Math.min(1, (now - start) / 340);
+        const eased = 1 - (1 - elapsed) ** 3;
+        for (const [meter, target] of animatedMeters) meter.value = target * eased;
+        if (elapsed < 1 && animatedMeters[0][0].isConnected) requestAnimationFrame(step);
+      };
+      requestAnimationFrame(step);
+    }
+  }
+
+  function quotaWindow(label) {
+    // Older hosts send display labels with the duration already interpolated.
+    const parts = label.match(/^(?:(.+) · )?(\d+) (分钟|小时|天)$/);
+    if (!parts) return t(label);
+    const [, name, count, unit] = parts;
+    const duration = t("{count} " + unit, {count});
+    return name ? t(name) + " · " + duration : duration;
+  }
+
+  function renderQuotaReset() {
+    const attempt = quotaResetAttempt;
+    $("quota-reset").hidden = quotaProvider !== "codex" ||
+      (quotaResetCount === null && !attempt && !quotaResetNotice);
+    notice($("quota-reset-count"), quotaResetCount === null ? "" : t("可用重置次数 {count}", {count: quotaResetCount}));
+    const start = $("start-quota-reset");
+    start.disabled = !(quotaResetCount > 0) || quotaLoadFailed || attempt?.pending || $("refresh-quota").disabled;
+    start.hidden = Boolean(attempt) || quotaResetCount === null;
+    start.setAttribute("aria-expanded", String(Boolean(attempt)));
+    $("quota-reset-confirm").hidden = !attempt;
+    $("cancel-quota-reset").hidden = Boolean(attempt?.pending || attempt?.error);
+    const confirm = $("confirm-quota-reset");
+    confirm.disabled = Boolean(attempt?.pending);
+    setText(confirm, t(attempt?.pending ? "正在重置…" : attempt?.error ? "重试重置" : "确认重置"));
+    notice($("quota-reset-status"), attempt?.error || quotaResetNotice);
+  }
+
+  function savedQuotaReset() {
+    try { return sessionStorage.getItem(quotaResetKey); }
+    catch { return null; }
+  }
+
+  function rememberQuotaReset(id) {
+    try {
+      if (id) sessionStorage.setItem(quotaResetKey, id);
+      else sessionStorage.removeItem(quotaResetKey);
+    } catch {}
+  }
+
+  async function submitQuotaReset() {
+    const attempt = quotaResetAttempt;
+    if (!attempt || attempt.pending || quotaProvider === "codex" && $("refresh-quota").disabled) return;
+    rememberQuotaReset(attempt.id);
+    attempt.pending = true;
+    attempt.error = "";
+    renderQuotaReset();
+    try {
+      const result = await api("/quotas/codex/reset", {idempotency_key: attempt.id});
+      if (savedQuotaReset() === attempt.id) rememberQuotaReset(null);
+      if (quotaResetAttempt !== attempt) return;
+      quotaResetAttempt = null;
+      quotaResetNotice = result.message;
+      quotaResetCount = null;
+      const path = "/quotas/codex";
+      const cached = usageReports.get(path);
+      usageRequests.delete(path);
+      if (cached) usageReports.set(path, {value: {...cached.value, reset_credits: null}, updated: -Infinity});
+      if (usageSection === "quota" && quotaProvider === "codex") loadQuota(true);
+    } catch (problem) {
+      attempt.error = problem.message;
+    } finally {
+      attempt.pending = false;
+      renderQuotaReset();
+    }
+  }
+
+  function quotaSummary(label, value) {
+    const row = element("div", "", "quota-row quota-summary");
+    row.append(element("span", label), element("strong", value));
+    return row;
+  }
+
+
+  for (const id of providers) {
+    const choice = button(engines[id].label, "provider-choice", () => {
+      if (id === quotaProvider) return;
+      quotaProvider = id;
+      loadQuota();
+    });
+    choice.value = id;
+    $("quota-engines").append(choice);
+  }
+  $("open-quota").addEventListener("click", event => {
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    history.pushState({quotaEntry: true}, "", "#usage");
+    syncQuotaPage();
+  });
+  for (const choice of $("usage-tabs").children) {
+    choice.addEventListener("click", () => {
+      const hash = choice.dataset.usageSection === "tokens" ? "#usage" : "#quota";
+      history.replaceState(history.state, "", hash);
+      syncQuotaPage();
+    });
+  }
+  for (const choice of $("token-periods").children) {
+    choice.addEventListener("click", () => {
+      tokenPeriod = choice.value;
+      for (const option of $("token-periods").children) {
+        option.setAttribute("aria-pressed", String(option === choice));
+      }
+      renderTokenUsage();
+    });
+  }
+  $("back-quota").addEventListener("click", () => {
+    if (history.state?.quotaEntry) {
+      history.back();
+    } else {
+      history.replaceState(null, "", location.pathname + location.search);
+      syncQuotaPage();
+    }
+  });
+
+  $("refresh-quota").addEventListener("click", () => {
+    if (usageSection === "tokens") loadTokenUsage(true);
+    else if (usageSection === "quota") loadQuota(true);
+  });
+  $("start-quota-reset").addEventListener("click", () => {
+    quotaResetAttempt = {id: crypto.randomUUID()};
+    quotaResetNotice = "";
+    renderQuotaReset();
+    $("confirm-quota-reset").focus();
+  });
+  $("cancel-quota-reset").addEventListener("click", () => {
+    quotaResetAttempt = null;
+    renderQuotaReset();
+    $("start-quota-reset").focus();
+  });
+  $("confirm-quota-reset").addEventListener("click", submitQuotaReset);
+
+  function onLanguageChanged(language) {
+    quotaDate = new Intl.DateTimeFormat(language, {
+      month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false,
+    });
+    quotaAmount = new Intl.NumberFormat(language, {maximumFractionDigits: 2});
+    if (usageSection) labelUsageRefresh();
+    if (usageSection === "tokens") renderTokenUsage();
+    else if (usageSection === "quota") {
+      const cached = usageReports.get("/quotas/" + quotaProvider);
+      if (cached) renderAccountQuota(cached.value);
+      renderQuotaReset();
+    }
+  }
+
+  function onPairedChanged(paired) {
+    if (paired) {
+      const retryId = savedQuotaReset();
+      if (retryId) quotaResetAttempt = {id: retryId, error: "上一次重置结果尚未确认。"};
+      syncQuotaPage();
+    } else {
+      syncQuotaPage();
+      usageReports.clear();
+      usageRequests.clear();
+      renderTokenUsage();
+      quotaResetAttempt = null;
+      quotaResetNotice = "";
+    }
+  }
+
+  return {
+    quotaPage,
+    syncQuotaPage,
+    onLanguageChanged,
+    onPairedChanged,
+  };
+}
