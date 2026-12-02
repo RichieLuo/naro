@@ -35,6 +35,19 @@ pub(super) fn cli_command(provider: Provider) -> Result<Command, String> {
     command_for_executable(provider, executable, path)
 }
 
+pub(super) fn ensure_cli_available(provider: Provider) -> Result<(), String> {
+    let path = cli_search_path()?;
+    if let Some(executable) = crate::settings::cli_paths()?.get(&provider) {
+        return configured_cli_command(provider, Path::new(executable), path).map(|_| ());
+    }
+    let executable = auto_cli_executable(provider, &path)
+        .ok_or("未找到 AI CLI。请安装对应的 CLI，或在 Naro 桌面端设置中填写 CLI 路径。")?;
+    if !executable.is_file() {
+        return Err("找不到指定的 CLI 文件，请检查路径。".into());
+    }
+    command_for_executable(provider, executable, path).map(|_| ())
+}
+
 /// Return the first automatically resolved CLI path without starting the CLI.
 /// Keep the launcher path rather than the command's program (which may be Node.js).
 pub fn detected_cli_path(provider: Provider) -> Option<PathBuf> {
@@ -301,12 +314,24 @@ pub(super) struct Process {
     pub writer: SyncSender<Value>,
     pub lines: Receiver<Result<Value, String>>,
     stop: Arc<AtomicBool>,
+    _materials_scratch: Option<tempfile::TempDir>,
     #[cfg(windows)]
     _job: WindowsJob,
 }
 impl Process {
     pub fn spawn(command: &mut Command, cwd: &Path) -> Result<Self, String> {
         Self::with_reader(command, cwd, read_cli_frame)
+    }
+
+    pub fn spawn_materials(
+        command: &mut Command,
+        cwd: &Path,
+        provider: Provider,
+    ) -> Result<Self, String> {
+        let scratch = super::materials::isolate(command, cwd, provider)?;
+        let mut process = Self::spawn(command, cwd)?;
+        process._materials_scratch = Some(scratch);
+        Ok(process)
     }
 
     pub fn json_output(
@@ -430,6 +455,7 @@ impl Process {
             writer,
             lines,
             stop,
+            _materials_scratch: None,
             #[cfg(windows)]
             _job: job,
         })

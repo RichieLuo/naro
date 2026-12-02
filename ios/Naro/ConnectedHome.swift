@@ -16,11 +16,14 @@ struct ConnectedHome: View {
 
     @State private var inventory: SessionInventory
     @State private var target: ConversationTarget
+    @State private var conversation: ConversationModel
+    @State private var recentConversations: [ConversationModel] = []
     @State private var context = ConversationContext()
     @State private var staged: ConversationStaging?
     @State private var archived = false
     @State private var renamedTitle: String?
     @State private var refreshRevision = 0
+    @State private var showLatestRevision = 0
     @State private var route: Route?
     @State private var notice: String?
     @State private var sidebar: SessionSidebarPresentation
@@ -46,91 +49,92 @@ struct ConnectedHome: View {
         _inventory = State(initialValue: inventory)
         _sidebar = State(initialValue: SessionSidebarPresentation(inventory: inventory))
         let destination = inventory.defaultDestination(provider: "codex")
-        _target = State(initialValue: ConversationTarget(
+        let target = ConversationTarget(
             id: UUID().uuidString, provider: destination.provider, cwd: destination.cwd, projectID: destination.projectID
+        )
+        _target = State(initialValue: target)
+        _conversation = State(initialValue: Self.makeConversation(
+            target, client: client, directory: directory, inventory: inventory, liveActivities: liveActivities
         ))
     }
 
     var body: some View {
-        NavigationStack {
-            ConversationView(
-                client: client, inventory: inventory, target: target, running: inventory.running, pendingBehavior: pendingBehavior,
-                staged: $staged, refreshRevision: refreshRevision,
-                destinationTitle: projectTitle,
-                sidebarSwipeEnabled: !sidebar.isOpen && route == nil && !settingsPresented,
-                onSidebarDrag: { sidebar.handleDrag($0, opening: true) },
-                onChooseDestination: { route = .destination },
-                onChooseProvider: changeProvider,
-                onChange: { await inventory.poll() },
-                onLiveActivity: { event in
-                    liveActivities.handle(event, client: client)
-                },
-                onSession: { session in
-                    inventory.remember(SessionDestination(
-                        provider: target.provider,
-                        cwd: session["cwd"].optionalString ?? effective.cwd,
-                        projectID: session["project_id"].optionalString ?? effective.projectID
-                    ))
-                },
-                onContext: { context = $0 }
-            )
-            .id(target.id)
-            .naroSafeAreaBar(edge: .top, spacing: 0) {
-                VStack(spacing: 6) {
-                    topBar
-                    if !client.online {
-                        Label(language("电脑未连接"), systemImage: "wifi.slash")
-                            .font(.footnote.weight(.medium))
-                            .foregroundStyle(palette.danger)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 7)
-                            .naroGlass(
-                                in: Capsule(),
-                                tint: palette.danger.opacity(0.14),
-                                fallbackFill: palette.dangerSurface,
-                                fallbackStroke: palette.danger.opacity(0.25)
-                            )
-                            .accessibilityIdentifier("home.offline")
-                    }
-                }
-                .padding(.bottom, 4)
-            }
-            .background(NaroAmbientBackdrop(baseColor: palette.paper, intensity: 0.75))
-            .toolbar(.hidden, for: .navigationBar)
-            .sheet(item: $route, content: sheet)
-            .overlay(alignment: .top) {
-                if let notice {
-                    Button { self.notice = nil } label: {
-                        Label(language(notice), systemImage: "checkmark.circle.fill")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(palette.ink)
-                            .symbolRenderingMode(.hierarchical)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 11)
-                            .naroGlass(
-                                in: Capsule(),
-                                interactive: true,
-                                tint: palette.accent.opacity(0.14),
-                                fallbackStroke: palette.line
-                            )
-                            .padding(.top, 10)
-                            .padding(.horizontal, 12)
-                    }
-                    .buttonStyle(.plain)
-                    .transition(.move(edge: .top).combined(with: .opacity))
-                    .accessibilityHint(language("点按关闭", "Tap to dismiss", "タップして閉じる"))
-                    .task(id: notice) {
-                        try? await Task.sleep(for: .seconds(3))
-                        if !Task.isCancelled { self.notice = nil }
-                    }
+        ConversationView(
+            model: conversation, inventory: inventory, target: target, running: inventory.running, pendingBehavior: pendingBehavior,
+            staged: $staged, refreshRevision: refreshRevision,
+            showLatestRevision: showLatestRevision,
+            destinationTitle: projectTitle,
+            canReadAttention: !sidebar.isOpen && route == nil && !settingsPresented,
+            sidebarSwipeEnabled: !sidebar.isOpen && route == nil && !settingsPresented,
+            onSidebarDrag: { sidebar.handleDrag($0, opening: true) },
+            onChooseDestination: { route = .destination },
+            onChooseProvider: changeProvider,
+            onSession: { session in
+                inventory.remember(SessionDestination(
+                    provider: target.provider,
+                    cwd: session["cwd"].optionalString ?? effective.cwd,
+                    projectID: session["project_id"].optionalString ?? effective.projectID
+                ))
+            },
+            onContext: { context = $0 }
+        )
+        .id(target.id)
+        .naroSafeAreaBar(edge: .top, spacing: 0) {
+            VStack(spacing: 6) {
+                topBar
+                if !client.online {
+                    Label(language("电脑未连接"), systemImage: "wifi.slash")
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(palette.danger)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .naroGlass(
+                            in: Capsule(),
+                            tint: palette.danger.opacity(0.14),
+                            fallbackFill: palette.dangerSurface,
+                            fallbackStroke: palette.danger.opacity(0.25)
+                        )
+                        .accessibilityIdentifier("home.offline")
                 }
             }
-            .animation(reduceMotion ? nil : .snappy(duration: 0.28), value: notice)
-            .accessibilityHidden(sidebar.isOpen)
+            .padding(.bottom, 4)
         }
+        .background(NaroAmbientBackdrop(lightBaseColor: palette.paper, intensity: 0.75))
+        .toolbar(.hidden, for: .navigationBar)
+        .sheet(item: $route, content: sheet)
+        .overlay(alignment: .top) {
+            if let notice {
+                Button { self.notice = nil } label: {
+                    Label(language(notice), systemImage: "checkmark.circle.fill")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(palette.ink)
+                        .symbolRenderingMode(.hierarchical)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 11)
+                        .naroGlass(
+                            in: Capsule(),
+                            interactive: true,
+                            tint: palette.accent.opacity(0.14),
+                            fallbackStroke: palette.line
+                        )
+                        .padding(.top, 10)
+                        .padding(.horizontal, 12)
+                }
+                .buttonStyle(.plain)
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .accessibilityHint(language("点按关闭", "Tap to dismiss", "タップして閉じる"))
+                .task(id: notice) {
+                    try? await Task.sleep(for: .seconds(3))
+                    if !Task.isCancelled { self.notice = nil }
+                }
+            }
+        }
+        .animation(reduceMotion ? nil : .snappy(duration: 0.28), value: notice)
+        .accessibilityHidden(sidebar.isOpen)
         .overlay(alignment: .leading) { sidebarOverlay }
         .tint(palette.accent)
         .task {
+            await client.collaborations.refresh()
             await inventory.refresh()
         }
         .task(id: scenePhase) {
@@ -138,6 +142,7 @@ struct ConnectedHome: View {
             await directory.refresh(client)
             while !Task.isCancelled && client.paired {
                 if client.online {
+                    await client.collaborations.refresh()
                     await inventory.poll()
                 } else {
                     await directory.refresh(client)
@@ -185,6 +190,10 @@ struct ConnectedHome: View {
             inventory: inventory, current: effective, online: client.online, presentation: sidebar,
             onClose: { setSidebar(open: false, feedback: true) },
             onSelect: { choice in
+                if choice.turnID == nil, choice.searchTerm == nil,
+                   choice.target.initialRunID != nil || inventory.attention(for: choice.target)?.receipt != nil {
+                    showLatestRevision += 1
+                }
                 select(choice)
                 setSidebar(open: false)
             },
@@ -324,7 +333,7 @@ struct ConnectedHome: View {
     }
 
     private var header: some View {
-        let isDraft = effective.sessionID == nil && !context.busy
+        let isDraft = effective.sessionID == nil && !context.busy && !target.id.hasPrefix("run:")
         let engine = SessionInventory.providerName(effective.provider)
         let title = isDraft || effective.sessionID == nil && effective.title.isEmpty
             ? "Naro"
@@ -389,9 +398,44 @@ struct ConnectedHome: View {
         archived = false
         renamedTitle = nil
         staged = nil
-        target = ConversationTarget(
+        openConversation(ConversationTarget(
             id: UUID().uuidString, provider: destination.provider, cwd: destination.cwd, projectID: destination.projectID
+        ))
+    }
+
+    private static func makeConversation(
+        _ target: ConversationTarget, client: NaroClient, directory: DeviceDirectory,
+        inventory: SessionInventory, liveActivities: ConversationLiveActivities
+    ) -> ConversationModel {
+        ConversationModel(client: client, target: target, onChange: { await inventory.poll() }, onLiveActivity: { event in
+            let hostName = directory.devices.first { $0.address == client.address }?.name
+            liveActivities.handle(event, client: client, hostName: hostName)
+        }) {
+            guard UIApplication.shared.applicationState == .active else { return }
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+        }
+    }
+
+    private func openConversation(_ next: ConversationTarget) {
+        func matches(_ model: ConversationModel) -> Bool {
+            model.destination.provider == next.provider
+                && (next.sessionID.map { $0 == model.sessionID } ?? false
+                    || next.initialRunID.map { $0 == model.runID } ?? false)
+        }
+        if matches(conversation) {
+            target = next
+            return
+        }
+        let cached = recentConversations.last(where: matches)
+        recentConversations.removeAll(where: matches)
+        if conversation.sessionID != nil || conversation.runID != nil || conversation.submitting {
+            recentConversations.append(conversation)
+            if recentConversations.count > 8 { recentConversations.removeFirst() }
+        }
+        conversation = cached ?? Self.makeConversation(
+            next, client: client, directory: directory, inventory: inventory, liveActivities: liveActivities
         )
+        target = next
     }
 
     private func changeProvider(_ provider: String) {
@@ -417,8 +461,9 @@ struct ConnectedHome: View {
             || effective.sessionID == nil && target.id != choice.target.id {
             context = ConversationContext()
             renamedTitle = nil
-            target = choice.target
+            openConversation(choice.target)
         }
+        conversation.acceptRunning(inventory.running, requestedAt: inventory.activityRequestedAt)
         archived = choice.archived
         if choice.turnID != nil || choice.searchTerm != nil {
             staged = ConversationStaging(showTurnID: choice.turnID, searchTerm: choice.searchTerm)

@@ -1,4 +1,4 @@
-use super::SendFailure;
+use super::{HistoryError, SendFailure};
 pub(super) use crate::web::REMOTE_FILE_ACCESS_DENIED;
 use crate::{
     engine::{
@@ -10,10 +10,13 @@ use crate::{
             decode_uploads,
         },
         usage::UsageReport,
-        work::Work,
+        work::{Agent, AgentDetail, Work},
     },
     file_preview::MAX_FILE_BYTES,
-    service::{Activity, FollowUpRequest, PermissionTarget, RunSummary, SendMode, Snapshot},
+    service::{
+        Activity, AttentionRead, FollowUpRequest, PermissionTarget, RunSummary, SendMode,
+        SessionAttention, Snapshot,
+    },
     web,
 };
 use reqwest::{
@@ -24,7 +27,12 @@ use reqwest::{
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, io::Read, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    io::Read,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 const CONNECTION_ERROR: &str = "无法连接电脑。请确认 Naro 和远程网络仍在运行。";
 const RESPONSE_ERROR: &str = "电脑端返回的数据无效，请更新目标电脑上的 Naro。";
@@ -47,6 +55,7 @@ struct Connection {
     name: String,
     session_token: Option<HeaderValue>,
     cookie: HeaderValue,
+    history: Mutex<VecDeque<(Provider, String, Transcript)>>,
 }
 
 #[derive(Clone, Debug)]
@@ -70,7 +79,13 @@ impl RemoteClient {
         client_name: &str,
     ) -> Result<PendingRemotePairing, String> {
         let (address, invite_id, invite_secret) = parse_invite_input(invite_text)?;
-        Self::start_pairing_with_params(address, invite_id, invite_secret, session_token, client_name)
+        Self::start_pairing_with_params(
+            address,
+            invite_id,
+            invite_secret,
+            session_token,
+            client_name,
+        )
     }
 
     pub fn start_direct_pairing(
@@ -79,7 +94,13 @@ impl RemoteClient {
         client_name: &str,
     ) -> Result<PendingRemotePairing, String> {
         let address = web::device_url(device_url_str)?;
-        Self::start_pairing_with_params(address, String::new(), String::new(), session_token, client_name)
+        Self::start_pairing_with_params(
+            address,
+            String::new(),
+            String::new(),
+            session_token,
+            client_name,
+        )
     }
 
     fn start_pairing_with_params(
@@ -186,7 +207,12 @@ impl RemoteClient {
         client_id: &str,
     ) -> Result<Self, String> {
         let identity = super::account::DesktopClientIdentity::load_or_create()?;
-        Self::reconnect_authorized_with_identity(device_url_str, session_token, client_id, &identity)
+        Self::reconnect_authorized_with_identity(
+            device_url_str,
+            session_token,
+            client_id,
+            &identity,
+        )
     }
 
     pub(super) fn reconnect_authorized_with_identity(
@@ -229,7 +255,14 @@ impl RemoteClient {
         if !status.paired {
             return Err("无法续期设备授权，请重新配对".into());
         }
-        Self::finish_connection(http, address, origin, Some(session_token), cookie, status.name)
+        Self::finish_connection(
+            http,
+            address,
+            origin,
+            Some(session_token),
+            cookie,
+            status.name,
+        )
     }
 
     fn finish_connection(
@@ -283,6 +316,7 @@ impl RemoteClient {
             name,
             session_token: auth_header,
             cookie,
+            history: Mutex::default(),
         })))
     }
 
@@ -319,6 +353,33 @@ impl RemoteClient {
                 ..ModelCatalog::default()
             },
         })
+    }
+
+    // Collaboration uses the same authenticated route, origin, response bounds and privacy
+    // errors as the ordinary remote workspace. No local credentials cross this connection.
+    pub(super) fn collaboration_get<T: DeserializeOwned>(
+        &self,
+        path: &[&str],
+    ) -> Result<T, String> {
+        read_json(send_collaboration(self.get(path))?)
+    }
+
+    pub(super) fn collaboration_models(
+        &self,
+        provider: &str,
+    ) -> Result<super::collaboration::options::Catalog, String> {
+        read_json(send_collaboration(
+            self.get(&["models", provider])
+                .query(&[("settings", true), ("refresh", true)]),
+        )?)
+    }
+
+    pub(super) fn collaboration_post<T: DeserializeOwned>(
+        &self,
+        path: &[&str],
+        body: &Value,
+    ) -> Result<T, String> {
+        read_json(send_collaboration(self.post_request(path, body))?)
     }
 
     pub fn quota(&self, provider: Provider) -> Result<Quota, String> {
@@ -452,20 +513,86 @@ impl RemoteClient {
         Ok(())
     }
 
+    pub fn cached_transcript(&self, provider: Provider, id: &str) -> Option<Transcript> {
+        let mut entries = self.0.history.lock().unwrap();
+        let index = entries
+            .iter()
+            .position(|(p, key, _)| *p == provider && key == id)?;
+        let entry = entries.remove(index)?;
+        let transcript = entry.2.clone();
+        entries.push_back(entry);
+        Some(transcript)
+    }
+
+    pub fn remember_history(&self, provider: Provider, id: &str, transcript: &Transcript) {
+        let mut entries = self.0.history.lock().unwrap();
+        entries.retain(|(p, key, _)| *p != provider || key != id);
+        entries.push_back((provider, id.to_owned(), transcript.clone()));
+        if entries.len() > 12 {
+            entries.pop_front();
+        }
+    }
+
+    pub fn forget_history(&self, provider: Provider, id: &str) {
+        self.0
+            .history
+            .lock()
+            .unwrap()
+            .retain(|(p, key, _)| *p != provider || key != id);
+    }
+
     pub fn history(
         &self,
         provider: Provider,
         id: &str,
         refresh: bool,
-    ) -> Result<(Session, Transcript), String> {
-        let history: History = read_json(send(
-            self.get(&["sessions", provider_name(provider), id])
-                .query(&[("refresh", refresh)]),
-        )?)?;
-        Ok((
-            history.session,
-            history.transcript.map(Transcript::from).unwrap_or_default(),
-        ))
+        since: Option<&str>,
+    ) -> Result<(Session, Option<Transcript>, Option<RunSummary>), HistoryError> {
+        let mut request = self
+            .get(&["sessions", provider_name(provider), id])
+            .query(&[("refresh", refresh)]);
+        if !refresh && let Some(since) = since {
+            request = request.query(&[("since", since)]);
+        }
+        let response = request.send().map_err(|_| CONNECTION_ERROR.to_owned())?;
+        let status = response.status();
+        let response = check_response(response).map_err(|message| {
+            let mut error = HistoryError::from(message);
+            if status == StatusCode::UNAUTHORIZED {
+                self.0.history.lock().unwrap().clear();
+            }
+            error.discard_cached |= matches!(
+                status,
+                StatusCode::UNAUTHORIZED | StatusCode::NOT_FOUND | StatusCode::GONE
+            );
+            error
+        })?;
+        let history: History = read_json(response)?;
+        let transcript = history
+            .transcript
+            .filter(|report| {
+                history.active.is_none()
+                    || !report.messages.is_empty()
+                    || report.revision.is_some()
+                    || report.warning.is_some()
+            })
+            .map(Transcript::from);
+        Ok((history.session, transcript, history.active))
+    }
+
+    pub fn agent_detail(
+        &self,
+        provider: Provider,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Result<AgentDetail, String> {
+        read_json(send(self.get(&[
+            "sessions",
+            provider_name(provider),
+            session_id,
+            "agents",
+            agent_id,
+        ]))?)
     }
 
     pub fn session_action(
@@ -508,6 +635,22 @@ impl RemoteClient {
         read_json(send(self.get(&["activity"]))?)
     }
 
+    pub fn acknowledge_attention(
+        &self,
+        target: &SessionAttention,
+        read: &AttentionRead,
+    ) -> Result<(), String> {
+        if let Some(id) = target.session_id.as_deref() {
+            self.post(
+                &["sessions", provider_name(target.provider), id, "attention"],
+                read,
+            )?;
+        } else {
+            self.post(&["runs", &target.run_id, "attention"], read)?;
+        }
+        Ok(())
+    }
+
     pub fn snapshot(&self, id: &str) -> Result<Option<Snapshot>, String> {
         let response = self
             .get(&["runs", id])
@@ -516,7 +659,12 @@ impl RemoteClient {
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        let result: LiveSnapshot = read_json(check_response(response)?)?;
+        let bytes = read_bytes(check_response(response)?, MAX_JSON_BYTES)?;
+        let result: LiveSnapshot = serde_json::from_slice(&bytes)
+            // Older hosts emitted active_provider twice. Parsing to a Value
+            // normalizes those objects before decoding the typed snapshot.
+            .or_else(|_| serde_json::from_value(serde_json::from_slice(&bytes)?))
+            .map_err(|_| RESPONSE_ERROR.to_owned())?;
         Ok(Some(result.into()))
     }
 
@@ -526,27 +674,32 @@ impl RemoteClient {
         images: Vec<ImageAttachment>,
     ) -> Result<RunSummary, SendFailure> {
         request.images = image_uploads(images);
-        read_json(self.post_message(&["runs"], &request)?).map_err(SendFailure::unconfirmed)
+        read_json(self.post_message(&["runs"], &request, !request.images.is_empty())?)
+            .map_err(SendFailure::unconfirmed)
     }
 
     pub fn follow_up(
         &self,
         id: &str,
         mode: SendMode,
+        provider: Option<Provider>,
         prompt: String,
         images: Vec<ImageAttachment>,
         options: Option<ModelOptions>,
         client_message_id: Option<uuid::Uuid>,
     ) -> Result<(), SendFailure> {
+        let request = FollowUpRequest {
+            client_message_id,
+            mode,
+            provider,
+            prompt,
+            options,
+            images: image_uploads(images),
+        };
         self.post_message(
             &["runs", id, "messages"],
-            &FollowUpRequest {
-                client_message_id,
-                mode,
-                prompt,
-                options,
-                images: image_uploads(images),
-            },
+            &request,
+            !request.images.is_empty(),
         )?;
         Ok(())
     }
@@ -599,11 +752,21 @@ impl RemoteClient {
         &self,
         id: &str,
         message_id: &str,
-    ) -> Result<(String, Vec<ImageAttachment>), String> {
+    ) -> Result<
+        (
+            String,
+            Vec<ImageAttachment>,
+            Option<Provider>,
+            Option<ModelOptions>,
+        ),
+        String,
+    > {
         let draft: WithdrawnMessage = read_json(self.post(
             &["runs", id, "messages", message_id, "withdraw"],
             &json!({}),
         )?)?;
+        let provider = draft.provider;
+        let options = draft.options;
         let uploads = draft
             .images
             .into_iter()
@@ -614,7 +777,7 @@ impl RemoteClient {
             })
             .collect();
         let images = decode_uploads(uploads).map_err(|error| error.to_string())?;
-        Ok((draft.prompt, images))
+        Ok((draft.prompt, images, provider, options))
     }
 
     pub fn image(&self, run_id: &str, index: usize) -> Result<Vec<u8>, String> {
@@ -660,9 +823,17 @@ impl RemoteClient {
         send(self.post_request(path, body))
     }
 
-    fn post_message(&self, path: &[&str], body: &impl Serialize) -> Result<Response, SendFailure> {
-        let response = self
-            .post_request(path, body)
+    fn post_message(
+        &self,
+        path: &[&str],
+        body: &impl Serialize,
+        has_images: bool,
+    ) -> Result<Response, SendFailure> {
+        let mut request = self.post_request(path, body);
+        if has_images {
+            request = request.timeout(Duration::from_secs(260));
+        }
+        let response = request
             .send()
             .map_err(|_| SendFailure::unconfirmed(CONNECTION_ERROR.into()))?;
         let rejected = response.status().is_client_error();
@@ -724,9 +895,7 @@ pub(super) fn parse_invite_input(input: &str) -> Result<(Url, String, String), S
     let invite_secret = parts[2].to_owned();
     url.set_fragment(None);
     if url.path().starts_with("/devices/") && !url.path().ends_with('/') {
-        url.path_segments_mut()
-            .map_err(|_| invalid)?
-            .push("");
+        url.path_segments_mut().map_err(|_| invalid)?.push("");
     }
     let url = web::device_url(url.as_str())?;
     Ok((url, invite_id, invite_secret))
@@ -793,6 +962,18 @@ fn provider_name(provider: Provider) -> &'static str {
 
 fn send(request: RequestBuilder) -> Result<Response, String> {
     check_response(request.send().map_err(|_| CONNECTION_ERROR)?)
+}
+
+fn send_collaboration(request: RequestBuilder) -> Result<Response, String> {
+    let response = request.send().map_err(|_| CONNECTION_ERROR)?;
+    let status = response.status();
+    check_response(response).map_err(|error| {
+        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+            format!("{} · {error}", status.as_u16())
+        } else {
+            error
+        }
+    })
 }
 
 fn check_response(response: Response) -> Result<Response, String> {
@@ -971,11 +1152,14 @@ struct QuotaReset {
 struct History {
     session: Session,
     transcript: Option<RemoteTranscript>,
+    active: Option<RunSummary>,
 }
 
 #[derive(Deserialize)]
 struct RemoteTranscript {
     messages: Vec<RemoteMessage>,
+    #[serde(default)]
+    agents: Option<Vec<Agent>>,
     model: Option<String>,
     warning: Option<String>,
     revision: Option<String>,
@@ -1051,6 +1235,7 @@ impl From<RemoteTranscript> for Transcript {
             .collect();
         Self {
             messages,
+            agents: history.agents,
             model: history.model,
             warning: history.warning,
             revision: history.revision,
@@ -1071,6 +1256,10 @@ struct LiveReply {
     after: Option<String>,
     work: Work,
     rendered: Option<RenderedReply>,
+    #[serde(default)]
+    provider: Option<Provider>,
+    #[serde(default)]
+    model: Option<String>,
 }
 
 impl From<LiveSnapshot> for Snapshot {
@@ -1088,9 +1277,21 @@ impl From<LiveSnapshot> for Snapshot {
                     .find(|entry| entry.id == after)
                 {
                     entry.work = work;
+                    if reply.provider.is_some() {
+                        entry.provider = reply.provider;
+                    }
+                    if reply.model.is_some() {
+                        entry.model = reply.model;
+                    }
                 }
             } else {
                 snapshot.work = work;
+                if reply.provider.is_some() && snapshot.initial_provider.is_none() {
+                    snapshot.initial_provider = reply.provider;
+                }
+                if reply.model.is_some() && snapshot.initial_model.is_none() {
+                    snapshot.initial_model = reply.model;
+                }
             }
         }
         snapshot
@@ -1101,6 +1302,10 @@ impl From<LiveSnapshot> for Snapshot {
 struct WithdrawnMessage {
     prompt: String,
     images: Vec<WithdrawnImage>,
+    #[serde(default)]
+    provider: Option<Provider>,
+    #[serde(default)]
+    options: Option<ModelOptions>,
 }
 
 #[derive(Deserialize)]

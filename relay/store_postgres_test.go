@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"sync"
@@ -123,6 +125,37 @@ func TestPostgresRelayStoreIntegration(t *testing.T) {
 		t.Fatalf("LookupSession failed: ok=%v got=%+v", ok, got)
 	}
 
+	// Only one subject per provider can win a concurrent bind from this account.
+	hash := sha256Hex(rawSess)
+	if _, err := store.LinkIdentity(hash, "github", subject); !errors.Is(err, errIdentityInUse) {
+		t.Fatalf("linking an identity owned by B: %v", err)
+	}
+	results := make(chan string, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(index int) {
+			defer wg.Done()
+			candidate := fmt.Sprintf("%s-link-%d", subject, index)
+			owner, err := store.LinkIdentity(hash, "apple", candidate)
+			if err == nil && owner == userA {
+				results <- candidate
+			} else if !errors.Is(err, errProviderInUse) {
+				t.Errorf("concurrent link returned owner %q, error %v", owner, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(results)
+	if len(results) != 1 {
+		t.Fatalf("expected one successful link, got %d", len(results))
+	}
+	linked := <-results
+	if id, err := store.LinkIdentity(hash, "apple", linked); err != nil || id != userA {
+		t.Fatalf("retrying same link: %s, %v", id, err)
+	}
+	if id, created, err := store.FindOrCreateUserByIdentity("apple", linked); err != nil || created || id != userA {
+		t.Fatalf("login with linked identity: %s, %v, %v", id, created, err)
+	}
 	// Device registration, ownership conflict, WS auth, and revocation
 	devID := mustHex(t, 16)
 	rawDevToken, rec, err := store.RegisterDevice(userA, devID, "PG Test Mac")
@@ -170,6 +203,9 @@ func TestPostgresRelayStoreIntegration(t *testing.T) {
 	}
 	if _, ok := store.GetAccount(userA, "google"); ok {
 		t.Fatal("account should be deleted")
+	}
+	if _, err := store.LinkIdentity(hash, "x", subject); !errors.Is(err, errLinkSession) {
+		t.Fatalf("link after deletion: %v", err)
 	}
 	_, _ = store.DeleteAccount(userB)
 }

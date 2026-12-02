@@ -16,7 +16,7 @@ pub struct PermissionTarget {
 const DB_ERROR: &str = "无法读取或保存本机权限设置";
 const NEW_SESSION: &str = "";
 
-fn provider_key(provider: Provider) -> &'static str {
+pub(super) fn provider_key(provider: Provider) -> &'static str {
     match provider {
         Provider::Codex => "codex",
         Provider::Claude => "claude",
@@ -118,16 +118,52 @@ impl Service {
             if !engine::likely_id(id) {
                 return Err("会话 ID 无效".into());
             }
+            if let Ok(Some(record)) = self.conversation_by_any_session_id(id) {
+                let bound = record
+                    .bindings
+                    .get(&provider)
+                    .map(|binding| binding.session_id.clone());
+                return action(bound.as_deref(), None);
+            }
             return action(Some(id), None);
         }
         if let Some(id) = &target.run_id {
             let run = self.run(id)?;
             let mut state = run.view.lock().unwrap();
-            if state.info.run.provider != provider {
-                return Err("运行任务与引擎不匹配".into());
+            let active_provider = state
+                .info
+                .run
+                .active_provider
+                .unwrap_or(state.info.run.provider);
+            if active_provider != provider {
+                let anchor_provider = state.info.run.provider;
+                let anchor_session = state.info.run.session_id.clone();
+                drop(state);
+                let bound = anchor_session.as_deref().and_then(|sid| {
+                    self.conversation_by_native(anchor_provider, sid)
+                        .ok()
+                        .flatten()
+                        .and_then(|record| {
+                            record
+                                .bindings
+                                .get(&provider)
+                                .map(|binding| binding.session_id.clone())
+                        })
+                });
+                return action(bound.as_deref(), None);
             }
             if let Some(id) = &state.info.run.session_id {
-                return action(Some(id), None);
+                let anchor_provider = state.info.run.provider;
+                let sid = id.clone();
+                drop(state);
+                if let Ok(Some(record)) = self.conversation_by_native(anchor_provider, &sid) {
+                    let bound = record
+                        .bindings
+                        .get(&provider)
+                        .map(|binding| binding.session_id.clone());
+                    return action(bound.as_deref(), None);
+                }
+                return action(Some(&sid), None);
             }
             return action(None, Some(&mut state));
         }

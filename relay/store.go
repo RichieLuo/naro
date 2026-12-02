@@ -18,6 +18,9 @@ const (
 
 var (
 	errDeviceOwnedByOther = errors.New("device already registered to another account")
+	errLinkSession        = errors.New("登录已失效，请重新发起绑定")
+	errIdentityInUse      = errors.New("该登录方式已绑定其他 Naro 账号")
+	errProviderInUse      = errors.New("当前账号已绑定该平台的其他账号")
 	errInvalidProvider    = errors.New("unsupported identity provider")
 )
 
@@ -67,6 +70,7 @@ type AccountSummary struct {
 // tests and ephemeral dev runs may use memRelayStore.
 type relayStore interface {
 	FindOrCreateUserByIdentity(provider, subject string) (userID string, created bool, err error)
+	LinkIdentity(sessionHash, provider, subject string) (userID string, err error)
 	CreateSession(userID, provider string) (rawToken string, sess UserSessionRecord, err error)
 	LookupSession(rawToken string) (UserSessionRecord, bool)
 	DeleteSession(rawToken string)
@@ -176,6 +180,35 @@ func (s *memRelayStore) FindOrCreateUserByIdentity(provider, subject string) (st
 		LastLoginAt: now,
 	}
 	return userID, true, nil
+}
+
+// LinkIdentity verifies the initiating session in the same critical section as the write.
+func (s *memRelayStore) LinkIdentity(sessionHash, provider, subject string) (string, error) {
+	subject = strings.TrimSpace(subject)
+	if !validProviderName(provider) || subject == "" || len(subject) > 256 {
+		return "", errInvalidProvider
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now().Unix()
+	sess, ok := s.sessions[sessionHash]
+	if !ok || sess.ExpiresAt <= now {
+		return "", errLinkSession
+	}
+	key := identityKey(provider, subject)
+	if existing, ok := s.identities[key]; ok {
+		if existing.UserID != sess.UserID {
+			return "", errIdentityInUse
+		}
+		return sess.UserID, nil
+	}
+	for _, existing := range s.identities {
+		if existing.UserID == sess.UserID && existing.Provider == provider {
+			return "", errProviderInUse
+		}
+	}
+	s.identities[key] = IdentityRecord{Provider: provider, Subject: subject, UserID: sess.UserID, CreatedAt: now, LastLoginAt: now}
+	return sess.UserID, nil
 }
 
 func (s *memRelayStore) CreateSession(userID, provider string) (string, UserSessionRecord, error) {

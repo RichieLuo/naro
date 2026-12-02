@@ -373,3 +373,97 @@ fn per_block_snapshot_with_normalized_trailing_whitespace_does_not_repeat_text()
         );
     }
 }
+
+#[test]
+fn materials_permission_callback_denies_every_tool_and_permission_path() {
+    for name in [
+        "Read",
+        "Write",
+        "Bash",
+        "Agent",
+        "Task",
+        "Skill",
+        "AskUserQuestion",
+        "ExitPlanMode",
+        "mcp__fixture__write",
+        "plugin__fixture",
+        "unknown_future_tool",
+    ] {
+        let response = materials_denial(name);
+        assert_eq!(response["response"]["request_id"], name);
+        assert_eq!(response["response"]["response"]["behavior"], "deny");
+        assert!(
+            response["response"]["response"]
+                .get("updatedInput")
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn helper_mcp_is_per_run_and_never_enabled_for_materials_only() {
+    let mut request: TurnRequest = serde_json::from_value(json!({
+        "provider":"claude","cwd":std::env::temp_dir(),"prompt":"normal native turn"
+    }))
+    .unwrap();
+    assert!(helper_bridge(&request).unwrap().is_none());
+    request.helper_tools = Some(crate::collaboration::ToolConnection {
+        endpoint: "http://127.0.0.1:9/tools".into(),
+        token: "per-run-test-secret".into(),
+        instructions: String::new(),
+    });
+    let bridge = helper_bridge(&request).unwrap().unwrap();
+    let config: Value = serde_json::from_str(&bridge.claude_config()).unwrap();
+    assert_eq!(
+        config["mcpServers"][crate::collaboration_bridge::MCP_SERVER_NAME]["args"],
+        json!(["--collaboration-mcp"])
+    );
+    assert!(!config.to_string().contains("per-run-test-secret"));
+    assert!(
+        !serde_json::to_string(&request)
+            .unwrap()
+            .contains("per-run-test-secret")
+    );
+    request.materials_only = true;
+    assert!(helper_bridge(&request).unwrap().is_none());
+    // Even a malformed trusted connection must not be read for a helper.
+    request.helper_tools.as_mut().unwrap().endpoint.clear();
+    assert!(helper_bridge(&request).unwrap().is_none());
+}
+
+#[test]
+fn native_bash_stdout_is_preserved_but_printed_exit_codes_stay_unknown() {
+    let cancel = AtomicBool::new(false);
+    let work = RefCell::new(Work::default());
+    let emit = |event| {
+        if let Event::Step(step) = event {
+            work.borrow_mut().record(step);
+        }
+    };
+    let turn = Turn {
+        cancel: &cancel,
+        images: &[],
+        emit: &emit,
+        next_steering: &|| None,
+    };
+    let mut output = Output::default();
+    output.snapshot(&json!({"id":"assistant","content":[{"type":"tool_use","id":"bash-call","name":"Bash","input":{"command":"node test.mjs"}}]}),&turn);
+    let row = json!({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"bash-call","content":"not model evidence","is_error":false}]},
+        "toolUseResult":{"stdout":"boundary checks passed\nexit_code=0","stderr":"native stderr","interrupted":false}});
+    for result in tool_results(&row) {
+        output.tool_result(result, &turn);
+    }
+    let work = work.borrow();
+    let step = &work.steps[0];
+    assert_eq!(step.kind, StepKind::Command);
+    assert!(
+        step.text
+            .starts_with("node test.mjs\nboundary checks passed")
+    );
+    assert!(step.text.contains("native stderr"));
+    assert!(!step.text.contains("not model evidence"));
+    assert_eq!(step.exit_code, None);
+    let mut row = row;
+    row["toolUseResult"]["exitCode"] = json!(7);
+    assert_eq!(tool_results(&row).next().unwrap().exit_code, Some(7));
+}

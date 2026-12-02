@@ -9,8 +9,7 @@ struct NaroLiveActivity: Widget {
             let view = ActivityPresentation(context: context, inDynamicIsland: false)
             view.lockScreen
                 .widgetURL(view.conversationURL)
-                .activityBackgroundTint(Color(uiColor: .secondarySystemBackground))
-                .activitySystemActionForegroundColor(.primary)
+                .activityBackgroundTint(Color(uiColor: .systemBackground).opacity(0.52))
         } dynamicIsland: { context in
             let view = ActivityPresentation(context: context, inDynamicIsland: true)
             return DynamicIsland {
@@ -50,19 +49,64 @@ private struct ActivityPresentation {
     }
 
     var lockScreen: some View {
-        HStack(spacing: 12) {
-            brand(size: 42)
-            details
-                .frame(maxWidth: .infinity, alignment: .leading)
-            indicator
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                brand(size: 19)
+                    .frame(width: 22)
+                if let hostName {
+                    Text(hostName)
+                        .privacySensitive()
+                } else {
+                    Text(engineName ?? "Naro")
+                }
+                Spacer(minLength: 4)
+                if taskTitle != nil {
+                    statusLabel(status)
+                        .foregroundStyle(subduedForeground)
+                        .layoutPriority(1)
+                }
+            }
+            .font(.footnote.weight(.medium))
+            .foregroundStyle(foreground)
+            .lineLimit(1)
+            .minimumScaleFactor(0.82)
+
+            HStack(spacing: 8) {
+                lockScreenStageCue
+                if let taskTitle {
+                    Text(taskTitle)
+                        .privacySensitive()
+                        .accessibilityIdentifier("naro.live-activity.title")
+                } else {
+                    statusLabel(status)
+                }
+                Spacer(minLength: 0)
+                if showsElapsedTime {
+                    indicator
+                }
+            }
+            .font(.callout.weight(.semibold))
+            .foregroundStyle(foreground)
+            .lineLimit(1)
+            .minimumScaleFactor(0.82)
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 14)
+        .padding(.vertical, 9)
+    }
+
+    private var lockScreenStageCue: some View {
+        let cueTint = showsElapsedTime ? Color(red: 1, green: 156.0 / 255, blue: 105.0 / 255) : tint
+        return Image(systemName: symbol)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(foreground)
+            .frame(width: 22, height: 22)
+            .background(cueTint.opacity(0.19), in: RoundedRectangle(cornerRadius: 7))
+            .accessibilityHidden(true)
     }
 
     var details: some View {
         VStack(alignment: .leading, spacing: 3) {
-            if let taskTitle, !taskTitle.isEmpty {
+            if let taskTitle {
                 Text(taskTitle)
                     .font(.headline)
                     .foregroundStyle(foreground)
@@ -93,17 +137,21 @@ private struct ActivityPresentation {
 
     var indicator: some View {
         Group {
-            if !context.isStale && context.state.phase == .running {
+            if showsElapsedTime {
                 ActivityElapsedTime(start: context.attributes.startedAt,
-                                    locale: Locale(identifier: context.state.language))
+                                    locale: Locale(identifier: context.state.language),
+                                    accessibilityTitle: elapsedTimeLabel)
                     .monospacedDigit()
                     .foregroundStyle(foreground)
-                    .accessibilityLabel(elapsedTimeLabel)
             } else {
                 phaseIndicator
             }
         }
         .font(.subheadline.weight(.semibold))
+    }
+
+    private var showsElapsedTime: Bool {
+        !context.isStale && context.state.phase == .running
     }
 
     var phaseIndicator: some View {
@@ -161,7 +209,7 @@ private struct ActivityPresentation {
 
     private var status: String {
         if context.isStale {
-            return localized("等待更新", "Awaiting update", "更新待ち")
+            return localized("待同步", "Awaiting sync", "同期待ち")
         }
         switch context.state.phase {
         case .submitting: return localized("正在提交", "Submitting", "送信中")
@@ -174,7 +222,16 @@ private struct ActivityPresentation {
     }
 
     private var taskTitle: String? {
-        context.state.taskTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        nonEmpty(context.state.sessionTitle) ?? nonEmpty(context.state.taskTitle)
+    }
+
+    private var hostName: String? {
+        nonEmpty(context.state.hostName)
+    }
+
+    private func nonEmpty(_ value: String?) -> String? {
+        guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
+        return value
     }
 
     private var operation: (label: String, symbol: String)? {
@@ -220,6 +277,7 @@ private struct ActivityElapsedTime: View {
 
     let start: Date
     let locale: Locale
+    let accessibilityTitle: String
 
     var body: some View {
         let end = start.addingTimeInterval(8 * 60 * 60)
@@ -229,13 +287,20 @@ private struct ActivityElapsedTime: View {
                                                   maxFieldCount: 1, maxPrecision: .seconds(60)).locale(locale))
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
+                    .multilineTextAlignment(.trailing)
                     .frame(width: 90, alignment: .trailing)
+                    .accessibilityHint(accessibilityTitle)
             } else {
                 Image(systemName: "clock")
+                    .accessibilityLabel(accessibilityTitle)
             }
         } else {
             Text(timerInterval: start...end, countsDown: false)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .multilineTextAlignment(.trailing)
                 .frame(width: 60, alignment: .trailing)
+                .accessibilityHint(accessibilityTitle)
         }
     }
 }

@@ -162,6 +162,56 @@ func (s *pgRelayStore) FindOrCreateUserByIdentity(provider, subject string) (str
 	return userID, true, nil
 }
 
+func (s *pgRelayStore) LinkIdentity(sessionHash, provider, subject string) (string, error) {
+	subject = strings.TrimSpace(subject)
+	if !validProviderName(provider) || subject == "" || len(subject) > 256 {
+		return "", errInvalidProvider
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), pgQueryTimeout)
+	defer cancel()
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback(ctx)
+	now := time.Now().Unix()
+	var userID string
+	// Serialize links for this account, including links from different sessions.
+	err = tx.QueryRow(ctx, `
+		SELECT s.user_id FROM naro_sessions s JOIN naro_users u ON u.id = s.user_id
+		WHERE s.token_hash = $1 AND s.expires_at > $2 FOR UPDATE OF u, s
+	`, sessionHash, now).Scan(&userID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", errLinkSession
+	}
+	if err != nil {
+		return "", err
+	}
+	tag, err := tx.Exec(ctx, `
+		INSERT INTO naro_identities (provider, subject, user_id, created_at, last_login_at)
+		SELECT $1, $2, $3, $4::bigint, $4::bigint WHERE NOT EXISTS (
+			SELECT 1 FROM naro_identities WHERE provider = $1 AND user_id = $3
+		) ON CONFLICT (provider, subject) DO NOTHING
+	`, provider, subject, userID, now)
+	if err != nil {
+		return "", err
+	}
+	if tag.RowsAffected() == 0 {
+		var owner string
+		err = tx.QueryRow(ctx, `SELECT user_id FROM naro_identities WHERE provider = $1 AND subject = $2`, provider, subject).Scan(&owner)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", errProviderInUse
+		}
+		if err != nil {
+			return "", err
+		}
+		if owner != userID {
+			return "", errIdentityInUse
+		}
+	}
+	return userID, tx.Commit(ctx)
+}
+
 func (s *pgRelayStore) CreateSession(userID, provider string) (string, UserSessionRecord, error) {
 	rawToken, err := randomHex(32)
 	if err != nil {

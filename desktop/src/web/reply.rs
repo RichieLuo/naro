@@ -6,7 +6,7 @@ use crate::engine::{
     },
     work::{ReplyPart, StepKind, Work},
 };
-use crate::file_preview::{MAX_MARKDOWN_BYTES, local_file, read_file};
+use crate::file_preview::{MAX_MARKDOWN_BYTES, local_file, read_file, sandbox_file};
 use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd, html};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -327,6 +327,10 @@ impl ReplyRenderer<'_> {
             .steps
             .iter()
             .any(|step| step.text_offset.is_some_and(|offset| offset > 0))
+            || work
+                .agent_activity
+                .iter()
+                .any(|event| event.text_offset.is_some_and(|offset| offset > 0))
         {
             for part in work.reply_parts(text) {
                 if let ReplyPart::Text { offset, text } = part {
@@ -490,6 +494,9 @@ impl ReplyRenderer<'_> {
 
     fn image_link(&self, target: &str, previews: &mut Vec<Preview>) -> Option<String> {
         if let Ok(url) = Url::parse(target) {
+            if url.scheme() == "sandbox" {
+                return self.preview_link(&sandbox_file(&url)?, previews);
+            }
             if url.scheme() == "file" {
                 if url.host_str().is_some() {
                     return None;
@@ -608,6 +615,51 @@ mod tests {
         assert_eq!(first, url());
         std::fs::write(&path, b"second").unwrap();
         assert_ne!(first, url());
+    }
+
+    #[test]
+    fn sandbox_links_use_scoped_image_and_document_previews() {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let artifact =
+            |path: &Path| format!("sandbox:{}", Url::from_file_path(path).unwrap().path());
+        let image = workspace.path().join("图 片 #1.png");
+        let document = workspace.path().join("report.md");
+        let outside_image = outside.path().join("outside.png");
+        let outside_document = outside.path().join("outside.md");
+        for path in [&image, &document, &outside_image, &outside_document] {
+            std::fs::write(path, b"test").unwrap();
+        }
+        let image_link = artifact(&image);
+        let document_link = artifact(&document);
+        let previews = Previews::new();
+        let renderer = previews.for_workspace(workspace.path());
+        let rendered = renderer.render(
+            &format!(
+                "[Download]({image_link}) ![Screenshot]({image_link}) [Report]({document_link}) \
+                 ![Outside image]({}) [Outside document]({}) \
+                 [Missing]({}) [Foreign](sandbox://other-host/report.md) [Relative](sandbox:report.md)",
+                artifact(&outside_image),
+                artifact(&outside_document),
+                artifact(&workspace.path().join("missing.png")),
+            ),
+            &[],
+        );
+        assert_eq!(rendered.previews.len(), 1);
+        let preview = &rendered.previews[0];
+        assert_eq!(preview.name, "图 片 #1.png");
+        assert_eq!(rendered.html.matches(&preview.url).count(), 2);
+        let key = preview.url.strip_prefix("/api/previews/").unwrap();
+        assert!(matches!(
+            previews.image(key, false),
+            Err(ApiError::RemoteFileAccessDisabled)
+        ));
+        assert_eq!(rendered.file_links.len(), 1);
+        let key = &rendered.file_links[&document_link];
+        assert!(rendered.html.contains(&format!("/api/file-previews/{key}")));
+        assert_eq!(previews.file(key).unwrap().unwrap().text, "test");
+        assert_eq!(rendered.html.matches("href=").count(), 3);
+        assert!(!rendered.html.contains("sandbox:"));
     }
 
     #[test]

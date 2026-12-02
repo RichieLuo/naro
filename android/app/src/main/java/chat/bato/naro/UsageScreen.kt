@@ -1,0 +1,313 @@
+package chat.bato.naro
+
+import android.content.Context
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.*
+import java.text.DateFormat
+import java.text.NumberFormat
+import java.util.Date
+import java.util.UUID
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
+import org.json.JSONObject
+
+@Composable
+internal fun UsageScreen(api: NaroApi, initial: String, onBack: () -> Unit) {
+    val p = NaroTheme.colors
+    val scope = rememberCoroutineScope()
+    val prefs = LocalContext.current.getSharedPreferences("naro.quota-reset", Context.MODE_PRIVATE)
+    val key = api.cacheScope
+    var page by rememberSaveable { mutableIntStateOf(0) }
+    var period by rememberSaveable { mutableIntStateOf(0) }
+    var engine by rememberSaveable {
+        mutableIntStateOf(sidebarProviders.indexOf(initial).coerceAtLeast(0))
+    }
+    val provider = sidebarProviders[engine]
+    val endpoint = if (page == 0) "/api/usage" else "/api/quotas/$provider"
+    val cache = remember(key) { mutableStateMapOf<String, JSONObject>() }
+    var refresh by remember { mutableIntStateOf(0) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember(endpoint) { mutableStateOf("") }
+    var confirming by remember { mutableStateOf(false) }
+    var resetting by remember { mutableStateOf(false) }
+    var retryId by remember(key) { mutableStateOf(prefs.getString(key, null)) }
+    var notice by remember { mutableStateOf("") }
+    val foreground = LocalAppActive.current
+    LaunchedEffect(api, endpoint, refresh, foreground) {
+        if (!foreground) return@LaunchedEffect
+        busy = true
+        error = ""
+        try {
+            cache[endpoint] = api.get(endpoint)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (e.toolAccessDenied) cache.clear()
+            error = e.localizedMessage.orEmpty()
+        } finally {
+            busy = false
+        }
+    }
+    fun reset(id: String) {
+        if (resetting) return
+        confirming = false
+        resetting = true
+        notice = ""
+        retryId = id
+        prefs.edit().putString(key, id).apply()
+        scope.launch {
+            try {
+                val reply = api.post("/api/quotas/codex/reset", toolJson("idempotency_key" to id))
+                prefs.edit().remove(key).apply()
+                retryId = null
+                notice = reply.toolString("message")
+                refresh++
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (e.toolAccessDenied) {
+                    cache.clear()
+                    error = e.localizedMessage.orEmpty()
+                }
+                notice = e.localizedMessage.orEmpty()
+            } finally {
+                resetting = false
+            }
+        }
+    }
+    Column(Modifier.fillMaxSize().background(p.canvas)) {
+        ToolHeader(tr("用量"), onBack) { if (!busy) ToolButton("refresh", tr("刷新"), { refresh++ }) }
+        Column(
+            Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState()).padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            ToolCard {
+                ToolSegments(listOf(tr("Token 用量"), tr("账号额度")), page) { page = it }
+                if (page == 0)
+                    ToolSegments(listOf(tr("最近 24 小时"), tr("最近 7 天"), tr("最近 30 天")), period) {
+                        period = it
+                    }
+                else
+                    ToolSegments(sidebarProviders.map { sidebarEngineName(it) }, engine) {
+                        engine = it
+                    }
+            }
+            if (error.isNotEmpty()) Text(error, color = p.danger)
+            val report = cache[endpoint]
+            if (report == null && busy)
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(
+                        Modifier.size(24.dp),
+                        color = p.green,
+                        strokeWidth = 2.dp,
+                    )
+                }
+            if (report != null && page == 0) {
+                val window =
+                    report.toolObjects("windows").firstOrNull {
+                        it.toolString("period") == listOf("24h", "7d", "30d")[period]
+                    }
+                val total = window?.optJSONObject("total")
+                val engines = window.toolObjects("providers")
+                ToolLabel(tr("总消耗"))
+                ToolCard {
+                    if (total == null) ToolLabel(tr("暂无 Token 记录。"))
+                    else {
+                        Row(
+                            verticalAlignment = Alignment.Bottom,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                tokenCount(tokenTotal(total)),
+                                color = p.ink,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 34.sp,
+                            )
+                            ToolLabel("Tokens")
+                        }
+                        Row(Modifier.fillMaxWidth().height(7.dp).clip(CircleShape)) {
+                            for (item in engines) {
+                                val count = tokenTotal(item.optJSONObject("counts"))
+                                if (count > 0)
+                                    Spacer(
+                                        Modifier.weight(count.toFloat())
+                                            .fillMaxHeight()
+                                            .background(engineColor(item.toolString("provider")))
+                                    )
+                            }
+                        }
+                        HorizontalDivider(color = p.line)
+                        TokenMetrics(total)
+                    }
+                }
+                ToolLabel(tr("各引擎明细"))
+                for (item in engines) ToolCard {
+                    val counts = item.optJSONObject("counts")
+                    val color = engineColor(item.toolString("provider"))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Spacer(Modifier.size(8.dp).background(color, CircleShape))
+                        Text(
+                            sidebarEngineName(item.toolString("provider")),
+                            Modifier.weight(1f),
+                            color = p.ink,
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        if (counts != null) Text(tokenCount(tokenTotal(counts)), color = p.ink)
+                    }
+                    if (counts == null) ToolLabel(tr("暂无 Token 记录。"))
+                    else {
+                        if (tokenTotal(total) > 0)
+                            LinearProgressIndicator(
+                                progress = {
+                                    (tokenTotal(counts).toFloat() / tokenTotal(total)).coerceIn(
+                                        0f,
+                                        1f,
+                                    )
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                color = color,
+                            )
+                        TokenMetrics(counts)
+                    }
+                    if (item.optBoolean("partial")) ToolLabel(tr("部分 Token 记录暂不可用。"))
+                }
+                ToolLabel(tr("统计所连接电脑上的 CLI 历史。输入含缓存读取和写入。"))
+            } else if (report != null) {
+                val limits = report.toolObjects("limits")
+                if (limits.isEmpty()) ToolCard { ToolLabel(tr("暂未返回用量窗口。")) }
+                for (limit in limits) {
+                    ToolLabel(tr(limit.toolString("name")))
+                    ToolCard {
+                        for (window in limit.toolObjects("windows")) {
+                            val percent = window.toolString("remaining_percent").toIntOrNull()
+                            val amount =
+                                percent?.let { "$it%" } ?: window.toolString("remaining_amount")
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(tr(window.toolString("label")))
+                                Text(
+                                    tr("剩余 {amount}").replace("{amount}", amount),
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                            if (percent != null)
+                                LinearProgressIndicator(
+                                    progress = { percent.coerceIn(0, 100) / 100f },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    color = p.green,
+                                )
+                            if (!window.isNull("resets_at"))
+                                ToolLabel(
+                                    tr("{time} 重置")
+                                        .replace(
+                                            "{time}",
+                                            DateFormat.getDateTimeInstance()
+                                                .format(Date(window.optLong("resets_at") * 1000)),
+                                        )
+                                )
+                        }
+                    }
+                }
+                if (report.optBoolean("unlimited_credits") || !report.isNull("credit_balance"))
+                    ToolCard {
+                        Text(
+                            tr("积分余额") +
+                                "  " +
+                                if (report.optBoolean("unlimited_credits")) tr("不限")
+                                else report.toolString("credit_balance")
+                        )
+                    }
+                if (
+                    provider == "codex" &&
+                        (!report.isNull("reset_credits") || retryId != null || notice.isNotBlank())
+                ) {
+                    ToolLabel(tr("重置 Codex 额度"))
+                    ToolCard {
+                        if (!report.isNull("reset_credits"))
+                            Text(
+                                tr("可用重置次数 {count}")
+                                    .replace("{count}", report.toolString("reset_credits"))
+                            )
+                        if (resetting) ToolLabel(tr("正在重置…"))
+                        else
+                            ToolAction(
+                                tr(if (retryId == null) "重置额度" else "重试重置"),
+                                enabled =
+                                    retryId != null ||
+                                        (!busy &&
+                                            error.isEmpty() &&
+                                            report.optInt("reset_credits") > 0),
+                            ) {
+                                val id = retryId
+                                if (id == null) confirming = true else reset(id)
+                            }
+                        if (notice.isNotEmpty()) ToolLabel(notice)
+                    }
+                }
+            }
+        }
+    }
+    if (confirming)
+        AlertDialog(
+            onDismissRequest = { confirming = false },
+            title = { Text(tr("重置 Codex 额度")) },
+            text = { Text(tr("使用 1 次重置机会，立即重置符合条件的 Codex 额度。")) },
+            confirmButton = { ToolAction(tr("确认重置")) { reset(UUID.randomUUID().toString()) } },
+            dismissButton = { ToolAction(tr("取消")) { confirming = false } },
+        )
+}
+
+@Composable
+private fun TokenMetrics(counts: JSONObject) {
+    for ((field, label) in
+        listOf(
+            "input_tokens" to "输入 Token",
+            "output_tokens" to "输出 Token",
+            "cache_read_tokens" to "缓存读取",
+            "cache_write_tokens" to "缓存写入",
+        )) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            ToolLabel(tr(label))
+            Text(tokenCount(counts.optLong(field)), fontSize = 14.sp)
+        }
+    }
+}
+
+private fun tokenTotal(counts: JSONObject?) =
+    (counts?.optLong("input_tokens") ?: 0) + (counts?.optLong("output_tokens") ?: 0)
+
+private fun tokenCount(value: Long): String {
+    val formatter = NumberFormat.getNumberInstance().apply { maximumFractionDigits = 2 }
+    return when {
+        value >= 999_995_000 -> formatter.format(value / 1_000_000_000.0) + "B"
+        value >= 1_000_000 -> formatter.format(value / 1_000_000.0) + "M"
+        else -> formatter.format(value)
+    }
+}
+
+@Composable
+private fun engineColor(id: String) =
+    when (id) {
+        "codex" -> NaroTheme.colors.green
+        "claude" -> Color(0xffe59342)
+        else -> Color(0xff3287d2)
+    }

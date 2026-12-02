@@ -100,6 +100,11 @@ fn inventory_acp() -> Result<Inventory, String> {
                             .and_then(timestamp)
                             .unwrap_or_default(),
                         preview: stored.and_then(|entry| entry.preview.clone()),
+                        conversation_id: None,
+                        active_provider: None,
+                        linked_providers: Vec::new(),
+                        bindings: Default::default(),
+                        worktree: None,
                     })
                 }),
         );
@@ -167,6 +172,7 @@ pub(super) fn transcript(session: &Session) -> Result<Transcript, String> {
     let mut messages = Vec::<Message>::new();
     let mut agent_calls = HashSet::new();
     let mut thoughts = ThoughtStream::new(session.id.clone());
+    let mut tool_calls: HashMap<String, Value> = HashMap::new();
     let mut budget = 8 * 1024 * 1024;
     let mut image_budget = MAX_ENCODED_IMAGE_BYTES;
     let mut truncated = false;
@@ -213,6 +219,34 @@ pub(super) fn transcript(session: &Session) -> Result<Transcript, String> {
                     update["used"].as_u64(),
                     update["size"].as_u64(),
                 ));
+            }
+            if matches!(
+                update["sessionUpdate"].as_str(),
+                Some("tool_call" | "tool_call_update")
+            ) && let Some(id) = update["toolCallId"].as_str()
+            {
+                let details = tool_calls.entry(id.into()).or_default();
+                update_tool_details(details, update);
+                let status = match update["status"].as_str() {
+                    Some("completed") => StepStatus::Complete,
+                    Some("failed") => StepStatus::Failed,
+                    _ => StepStatus::Running,
+                };
+                let mut step = native_tool_step(id, details, status);
+                step.text = cut(&step.text, budget).to_owned();
+                budget = budget.saturating_sub(step.text.len());
+                if messages
+                    .last()
+                    .is_none_or(|entry| entry.role != Role::Assistant)
+                {
+                    messages.push(Message::new(Role::Assistant, String::new()));
+                }
+                if native_tool_has_evidence(&step) {
+                    messages.last_mut().unwrap().work.record(step);
+                }
+                if status != StepStatus::Running {
+                    tool_calls.remove(id);
+                }
             }
             if let Some(agent) = subagent_tool(update, &mut agent_calls) {
                 let existing = messages
@@ -274,6 +308,7 @@ pub(super) fn transcript(session: &Session) -> Result<Transcript, String> {
     }
     Ok(Transcript {
         messages,
+        agents: None,
         model: current_model(&config).map(str::to_owned),
         warning: truncated.then(|| "历史较长，网页和桌面端显示部分消息。".into()),
         revision: None,
@@ -684,9 +719,9 @@ fn catalog_from_session(
             let capabilities = if current {
                 initial_caps.clone()
             } else if can_probe {
-                let mut baseline_ready =
-                    config_value(&live, "thought_level") == initial_thought.as_deref()
-                        && config_value(&live, "speed") == initial_speed.as_deref();
+                let mut baseline_ready = config_value(&live, "thought_level")
+                    == initial_thought.as_deref()
+                    && config_value(&live, "speed") == initial_speed.as_deref();
                 if !baseline_ready {
                     if let Some(base) = default_model.as_deref() {
                         let _ = apply_config_option(&mut live, &mut set_option, "model", base);
@@ -702,9 +737,9 @@ fn catalog_from_session(
                     if let Some(speed) = initial_speed.as_deref() {
                         let _ = apply_config_option(&mut live, &mut set_option, "speed", speed);
                     }
-                    baseline_ready =
-                        config_value(&live, "thought_level") == initial_thought.as_deref()
-                            && config_value(&live, "speed") == initial_speed.as_deref();
+                    baseline_ready = config_value(&live, "thought_level")
+                        == initial_thought.as_deref()
+                        && config_value(&live, "speed") == initial_speed.as_deref();
                 }
                 if apply_config_option(&mut live, &mut set_option, "model", &id)
                     && current_model(&live) == Some(id.as_str())
@@ -777,13 +812,22 @@ pub(super) fn models() -> Result<ModelCatalog, String> {
 }
 
 pub(super) fn run(request: &TurnRequest, turn: &Turn<'_>) -> Result<(), String> {
+    let helper_bridge = request
+        .helper_tools
+        .as_ref()
+        .map(crate::collaboration_bridge::McpBridge::new)
+        .transpose()?;
     let mut rpc = connect_with_agent(
         &request.cwd,
         turn.cancel,
         request.session_id.as_deref(),
         request.agent.as_deref(),
     )?;
-    let mut params = json!({"cwd":request.cwd,"mcpServers":[],"additionalDirectories":request.additional_directories});
+    let mcp_servers = helper_bridge
+        .as_ref()
+        .map(|bridge| json!([bridge.acp_config()]))
+        .unwrap_or_else(|| json!([]));
+    let mut params = json!({"cwd":request.cwd,"mcpServers":mcp_servers,"additionalDirectories":request.additional_directories});
     let mut config = if let Some(id) = &request.session_id {
         params["sessionId"] = json!(id);
         let response = rpc.request(
@@ -852,6 +896,18 @@ pub(super) fn run(request: &TurnRequest, turn: &Turn<'_>) -> Result<(), String> 
     }
     if let Some(model) = current_model(&config) {
         turn.send(Event::Model(model.to_owned()));
+        turn.send(Event::ReportedModel {
+            model: model.to_owned(),
+            source: if config_option(&config, "model")
+                .and_then(|option| reported_model(&option["currentValue"]))
+                .is_some()
+            {
+                "antigravity.acp.configOptions.model.currentValue"
+            } else {
+                "antigravity.acp.models.currentModelId"
+            }
+            .into(),
+        });
     }
     if let Some(mode) = request.options.permission_mode.as_deref() {
         if !permission_modes(&config)
@@ -879,7 +935,18 @@ pub(super) fn run(request: &TurnRequest, turn: &Turn<'_>) -> Result<(), String> 
             )?;
         }
     }
-    let mut blocks = prompt_blocks(&request.prompt, turn.images);
+    let effective_prompt = if let Some(conn) = request.helper_tools.as_ref()
+        && helper_bridge.is_some()
+    {
+        format!(
+            "[Naro Smart Team]\n{}\n\n---\n\n{}",
+            conn.instructions_text(),
+            request.prompt
+        )
+    } else {
+        request.prompt.clone()
+    };
+    let mut blocks = prompt_blocks(&effective_prompt, turn.images);
     for path in request.context_files.iter().chain(
         request
             .local_files
@@ -1054,10 +1121,85 @@ fn cancel_permission(rpc: &Rpc, id: &Value) -> Result<(), String> {
 }
 
 fn update_tool_details(details: &mut Value, update: &Value) {
-    for key in ["title", "kind", "rawInput", "locations", "content"] {
+    for key in [
+        "title",
+        "kind",
+        "name",
+        "args",
+        "rawInput",
+        "rawOutput",
+        "exitCode",
+        "exit_code",
+        "locations",
+        "content",
+    ] {
         if let Some(value) = update.get(key).filter(|value| !value.is_null()) {
             details[key] = value.clone();
         }
+    }
+}
+
+fn native_tool_has_evidence(step: &Step) -> bool {
+    !step.text.trim().is_empty() || step.exit_code.is_some()
+}
+
+fn native_tool_step(id: &str, details: &Value, status: StepStatus) -> Step {
+    let command = details["kind"] == "execute" || details["name"] == "run_command";
+    let title = if command {
+        details["rawInput"]["CommandLine"]
+            .as_str()
+            .or_else(|| details["rawInput"]["command"].as_str())
+            .or_else(|| details["args"]["CommandLine"].as_str())
+            .or_else(|| details["title"].as_str())
+    } else {
+        details["title"].as_str()
+    }
+    .unwrap_or_default();
+    let output = details["rawOutput"]["output"]
+        .as_str()
+        .or_else(|| details["rawOutput"].as_str());
+    let mut text = cut(title, 1024).to_owned();
+    if let Some(output) = output.filter(|text| !text.is_empty()) {
+        text.push('\n');
+        text.push_str(cut(output, MAX_STEP_TEXT.saturating_sub(text.len())));
+    } else if let Some(content) = details["content"].as_array() {
+        for block in content {
+            if text.len() >= MAX_STEP_TEXT {
+                break;
+            }
+            if block["type"] == "content"
+                && block["content"]["type"] == "text"
+                && let Some(output) = block["content"]["text"].as_str()
+            {
+                text.push('\n');
+                text.push_str(cut(output, MAX_STEP_TEXT.saturating_sub(text.len())));
+            }
+        }
+    }
+    // Only structured native fields count. Never parse a prose "exit 0" or
+    // infer success from ACP's tool status (completed can have exit code 1).
+    let exit_code = details["rawOutput"]["exit_code"]
+        .as_i64()
+        .or_else(|| details["rawOutput"]["exitCode"].as_i64())
+        .or_else(|| details["exitCode"].as_i64())
+        .or_else(|| details["exit_code"].as_i64());
+    Step {
+        id: id.into(),
+        kind: if command {
+            work::StepKind::Command
+        } else {
+            work::StepKind::Tool
+        },
+        status,
+        after: None,
+        text_offset: None,
+        text,
+        exit_code,
+        operation: if status == StepStatus::Running {
+            tool_operation(details)
+        } else {
+            None
+        },
     }
 }
 
@@ -1120,24 +1262,15 @@ fn observe(
                     Some("failed") => StepStatus::Failed,
                     _ => StepStatus::Running,
                 };
-                let operation = if status == StepStatus::Running {
-                    let details = updates.tool_calls.entry(id.into()).or_default();
-                    update_tool_details(details, update);
-                    tool_operation(details)
-                } else {
+                let details = updates.tool_calls.entry(id.into()).or_default();
+                update_tool_details(details, update);
+                let step = native_tool_step(id, details, status);
+                if status != StepStatus::Running {
                     updates.tool_calls.remove(id);
-                    None
-                };
-                turn.send(Event::Step(Step {
-                    id: id.into(),
-                    kind: work::StepKind::Tool,
-                    status,
-                    after: None,
-                    text_offset: None,
-                    text: short(update["title"].as_str().unwrap_or_default(), 200),
-                    exit_code: None,
-                    operation,
-                }));
+                }
+                if native_tool_has_evidence(&step) {
+                    turn.send(Event::Step(step));
+                }
             }
             if let Some(agent) = subagent_tool(update, &mut updates.agent_calls) {
                 turn.send(Event::Agent(agent));
@@ -1441,14 +1574,23 @@ mod native_diff_tests {
         .unwrap();
 
         let by_id = |id: &str| catalog.models.iter().find(|model| model.id == id).unwrap();
-        assert_eq!(by_id("neon").default_reasoning_effort.as_deref(), Some("xhigh"));
+        assert_eq!(
+            by_id("neon").default_reasoning_effort.as_deref(),
+            Some("xhigh")
+        );
         assert_eq!(by_id("neon").reasoning_efforts.len(), 4);
-        assert_eq!(by_id("carbon").default_reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(
+            by_id("carbon").default_reasoning_effort.as_deref(),
+            Some("high")
+        );
         assert_eq!(by_id("carbon").reasoning_efforts.len(), 3);
         assert_eq!(by_id("orchestrator").default_reasoning_effort, None);
         assert!(by_id("orchestrator").reasoning_efforts.is_empty());
         // Restoring the initial baseline prevents orchestrator from dropping flash to "medium".
-        assert_eq!(by_id("flash").default_reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(
+            by_id("flash").default_reasoning_effort.as_deref(),
+            Some("high")
+        );
         assert_eq!(by_id("flash").reasoning_efforts.len(), 3);
     }
 
@@ -1491,11 +1633,73 @@ mod native_diff_tests {
         })
         .unwrap();
 
-        let fixed = catalog.models.iter().find(|model| model.id == "fixed").unwrap();
+        let fixed = catalog
+            .models
+            .iter()
+            .find(|model| model.id == "fixed")
+            .unwrap();
         assert!(fixed.reasoning_efforts.is_empty());
         assert_eq!(fixed.default_reasoning_effort, None);
-        let thinking = catalog.models.iter().find(|model| model.id == "thinking").unwrap();
+        let thinking = catalog
+            .models
+            .iter()
+            .find(|model| model.id == "thinking")
+            .unwrap();
         assert_eq!(thinking.reasoning_efforts.len(), 3);
         assert_eq!(thinking.default_reasoning_effort.as_deref(), Some("medium"));
+    }
+}
+
+#[cfg(test)]
+mod native_tool_evidence_tests {
+    use super::*;
+
+    #[test]
+    fn structured_native_exit_code_and_output_are_evidence_not_completion_status() {
+        let native = json!({"kind":"execute","name":"run_command","title":"node test.mjs",
+            "rawInput":{"CommandLine":"node test.mjs"},"rawOutput":{"output":"AssertionError: boundary mismatch","exit_code":1}});
+        let step = native_tool_step("call", &native, StepStatus::Complete);
+        assert_eq!(step.kind, work::StepKind::Command);
+        assert_eq!(step.status, StepStatus::Complete);
+        assert_eq!(step.exit_code, Some(1));
+        assert!(step.text.contains("node test.mjs\nAssertionError"));
+        let prose = json!({"kind":"execute","title":"tests passed exit code 0", "rawOutput":"Everything passed; exit code 0"});
+        assert_eq!(
+            native_tool_step("prose", &prose, StepStatus::Complete).exit_code,
+            None
+        );
+    }
+
+    #[test]
+    fn sparse_tool_update_keeps_structured_native_evidence_bounded() {
+        let mut details = json!({"kind":"execute","rawInput":{"CommandLine":"node test.mjs"}});
+        update_tool_details(
+            &mut details,
+            &json!({"rawOutput":{"exitCode":0,"output":"x".repeat(16000)}}),
+        );
+        let step = native_tool_step("call", &details, StepStatus::Complete);
+        assert_eq!(step.exit_code, Some(0));
+        assert!(step.text.starts_with("node test.mjs\n"));
+        assert!(step.text.len() <= MAX_STEP_TEXT);
+    }
+}
+
+#[cfg(test)]
+mod empty_tool_evidence_tests {
+    use super::*;
+    #[test]
+    fn status_only_agent_notifications_do_not_create_blank_tool_steps() {
+        let step = native_tool_step(
+            "agent",
+            &json!({"name":"invoke_subagent"}),
+            StepStatus::Complete,
+        );
+        assert!(!native_tool_has_evidence(&step));
+        let exit_only = native_tool_step(
+            "command",
+            &json!({"rawOutput":{"exit_code":1}}),
+            StepStatus::Complete,
+        );
+        assert!(native_tool_has_evidence(&exit_only));
     }
 }

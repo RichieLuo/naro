@@ -1,6 +1,6 @@
 use super::{
     Language,
-    style::{Icon, Palette, surface},
+    style::{Icon, Palette, copy_feedback_active, copy_with_feedback, surface},
     syntax,
 };
 use crate::file_preview::local_file;
@@ -16,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     rc::Rc,
-    time::Duration,
+    sync::Arc,
 };
 use url::Url;
 
@@ -74,16 +74,39 @@ fn web_link(target: &str) -> bool {
     })
 }
 
-fn render_markdown<'a>(
-    ui: &mut Ui,
-    cache: &mut CommonMarkCache,
-    text: &str,
-    links: FileLinks<'a>,
-) -> Option<FileLink<'a>> {
-    let palette = Palette::of(ui);
-    cache.link_hooks_clear();
-    let mut linked_files = Vec::new();
-    let mut table_cache = CommonMarkCache::default();
+struct PreparedMarkdown {
+    markdown: String,
+    marker: String,
+    blocks: Vec<(Range<usize>, Block)>,
+    link_targets: Vec<String>,
+    table_link_targets: Vec<String>,
+}
+
+#[derive(Default)]
+struct MarkdownComputer;
+
+impl egui::cache::ComputerMut<&str, Arc<PreparedMarkdown>> for MarkdownComputer {
+    fn compute(&mut self, text: &str) -> Arc<PreparedMarkdown> {
+        Arc::new(prepare_markdown(text))
+    }
+}
+
+type MarkdownCache = egui::cache::FrameCache<Arc<PreparedMarkdown>, MarkdownComputer>;
+const MAX_CACHED_MARKDOWN_BYTES: usize = 256 * 1024;
+
+fn prepared_markdown(ctx: &egui::Context, text: &str) -> Arc<PreparedMarkdown> {
+    // Spinner/scroll/hover repaints must not reparse and copy a long code fence.
+    // FrameCache drops unused versions on the next pass, so streaming does not
+    // retain every prefix. Arc also avoids cloning the extracted blocks on hits.
+    if text.len() > MAX_CACHED_MARKDOWN_BYTES {
+        return Arc::new(prepare_markdown(text));
+    }
+    ctx.memory_mut(|memory| memory.caches.cache::<MarkdownCache>().get(text))
+}
+
+fn prepare_markdown(text: &str) -> PreparedMarkdown {
+    let mut link_targets = Vec::new();
+    let mut table_link_targets = Vec::new();
     let mut blocks = Vec::new();
     let mut code: Option<(Range<usize>, CodeBlock)> = None;
     let mut table: Option<TableBlock<'_>> = None;
@@ -96,19 +119,10 @@ fn render_markdown<'a>(
                 if web_link(&dest_url) {
                     continue;
                 }
-                cache.add_link_hook(dest_url.as_ref());
                 if table.is_some() {
-                    table_cache.add_link_hook(dest_url.as_ref());
+                    table_link_targets.push(dest_url.to_string());
                 }
-                let file = match links {
-                    FileLinks::Local(cwd) => local_file(&dest_url, cwd).map(FileLink::Local),
-                    FileLinks::Remote(keys) => keys
-                        .get(dest_url.as_ref())
-                        .map(|key| FileLink::Remote(key.as_str())),
-                };
-                if let Some(file) = file {
-                    linked_files.push((dest_url, file));
-                }
+                link_targets.push(dest_url.into_string());
             }
             Event::Start(Tag::Image { id, dest_url, .. }) => {
                 if let Some(table) = &mut table {
@@ -150,6 +164,46 @@ fn render_markdown<'a>(
             _ => {}
         }
     }
+    let (markdown, marker) = if blocks.is_empty() {
+        (text.to_owned(), String::new())
+    } else {
+        with_placeholders(text, &blocks)
+    };
+    PreparedMarkdown {
+        markdown,
+        marker,
+        blocks,
+        link_targets,
+        table_link_targets,
+    }
+}
+
+fn render_markdown<'a>(
+    ui: &mut Ui,
+    cache: &mut CommonMarkCache,
+    text: &str,
+    links: FileLinks<'a>,
+) -> Option<FileLink<'a>> {
+    let palette = Palette::of(ui);
+    let prepared = prepared_markdown(ui.ctx(), text);
+    cache.link_hooks_clear();
+    let mut linked_files = Vec::new();
+    let mut table_cache = CommonMarkCache::default();
+    for target in &prepared.table_link_targets {
+        table_cache.add_link_hook(target);
+    }
+    for target in &prepared.link_targets {
+        cache.add_link_hook(target);
+        // Resolve against the current workspace/host, never the cached document's
+        // original cwd or remote file keys.
+        let file = match links {
+            FileLinks::Local(cwd) => local_file(target, cwd).map(FileLink::Local),
+            FileLinks::Remote(keys) => keys.get(target).map(|key| FileLink::Remote(key.as_str())),
+        };
+        if let Some(file) = file {
+            linked_files.push((target.as_str(), file));
+        }
+    }
 
     let table_link = Rc::new(Cell::new(None));
     ui.scope(|ui| {
@@ -161,26 +215,26 @@ fn render_markdown<'a>(
         ui.style_mut().url_in_tooltip = true;
         let viewer = CommonMarkViewer::new().explicit_image_uri_scheme(true);
         let remote = matches!(links, FileLinks::Remote(_));
-        if blocks.is_empty() {
-            show_markdown(ui, cache, text, viewer, remote);
+        if prepared.blocks.is_empty() {
+            show_markdown(ui, cache, &prepared.markdown, viewer, remote);
         } else {
             // Use the viewer's block callback so lists, quotes and reference links
             // still belong to one Markdown document.
-            let (markdown, marker) = with_placeholders(text, &blocks);
             let table_cache = RefCell::new(table_cache);
             let table_link = table_link.clone();
             let targets = linked_files
                 .iter()
                 .map(|(target, _)| target.to_string())
                 .collect::<Vec<_>>();
+            let document = Arc::clone(&prepared);
             let show_block = move |ui: &mut Ui, html: &str| {
                 let slot = html
                     .trim()
-                    .strip_prefix(&marker)
+                    .strip_prefix(&document.marker)
                     .and_then(|html| html.strip_suffix(" -->"))
                     .and_then(|index| index.parse::<usize>().ok());
                 if let Some((index, (_, block))) =
-                    slot.and_then(|index| blocks.get(index).map(|block| (index, block)))
+                    slot.and_then(|index| document.blocks.get(index).map(|block| (index, block)))
                 {
                     if ui.cursor().left() > ui.max_rect().left() {
                         ui.end_row();
@@ -221,7 +275,7 @@ fn render_markdown<'a>(
                 }
             };
             let viewer = viewer.render_html_fn(Some(&show_block));
-            show_markdown(ui, cache, &markdown, viewer, remote);
+            show_markdown(ui, cache, &prepared.markdown, viewer, remote);
         }
     });
     super::chat_menu::publish_hovered_file(
@@ -680,11 +734,8 @@ fn render_code_block(ui: &mut Ui, block: &CodeBlock) {
 fn copy_code_button(ui: &mut Ui, content: &str) {
     let palette = Palette::of(ui);
     let language = Language::in_ui(ui);
-    let id = ui.make_persistent_id("last copy");
-    let now = ui.input(|input| input.time);
-    let copied = ui
-        .data(|data| data.get_temp::<f64>(id))
-        .is_some_and(|time| now - time < 1.6);
+    let id = ui.make_persistent_id("copy code feedback");
+    let copied = copy_feedback_active(ui, id);
     let (icon, text, color) = if copied {
         (Icon::Check, language.text("已复制"), palette.accent)
     } else {
@@ -701,9 +752,7 @@ fn copy_code_button(ui: &mut Ui, content: &str) {
         .on_hover_text(language.text("复制代码"))
         .clicked()
     {
-        ui.ctx().copy_text(content.to_owned());
-        ui.data_mut(|data| data.insert_temp(id, now));
-        ui.ctx().request_repaint_after(Duration::from_millis(1600));
+        copy_with_feedback(ui, id, content);
     }
 }
 
@@ -723,6 +772,161 @@ pub(super) fn reveal_file(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_streaming_fence_reuses_preparation_until_the_content_changes() {
+        let ctx = egui::Context::default();
+        let body =
+            "这是一个很长的 Markdown 提示词，流式输出时不应在每次重绘重新解析。\n".repeat(120);
+        let mut text = format!("Before.\n\n```markdown\n{body}");
+        let frame = |text: &str| {
+            let mut prepared = None;
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                prepared = Some(prepared_markdown(ctx, text));
+            });
+            prepared.unwrap()
+        };
+        let initial = frame(&text);
+        assert!(Arc::ptr_eq(&initial, &frame(&text)));
+        assert_eq!(initial.blocks.len(), 1);
+        let Block::Code(code) = &initial.blocks[0].1 else {
+            panic!("the unfinished fence must already render as a code panel");
+        };
+        assert_eq!(code.info, "markdown");
+        assert_eq!(code.content, body);
+        assert!(!initial.markdown.contains(&body));
+
+        let appended = "追加的流式内容，包含中文与 **Markdown**。\n";
+        text.push_str(appended);
+        let extended = frame(&text);
+        assert!(!Arc::ptr_eq(&initial, &extended));
+        assert!(Arc::ptr_eq(&extended, &frame(&text)));
+        let Block::Code(code) = &extended.blocks[0].1 else {
+            panic!("appending must keep the code panel");
+        };
+        assert_eq!(code.content, format!("{body}{appended}"));
+        assert_eq!(extended.markdown, initial.markdown);
+        assert_eq!(extended.marker, initial.marker);
+
+        text.push_str("```\n\nAfter.");
+        let closed = frame(&text);
+        assert!(!Arc::ptr_eq(&extended, &closed));
+        let Block::Code(code) = &closed.blocks[0].1 else {
+            panic!("closing must keep the code panel");
+        };
+        assert_eq!(code.content, format!("{body}{appended}"));
+        assert!(closed.markdown.ends_with("After."));
+    }
+
+    #[test]
+    fn markdown_cache_evicts_old_streaming_prefixes_and_unused_documents() {
+        use egui::cache::CacheTrait;
+
+        let ctx = egui::Context::default();
+        let mut text = format!("```markdown\n{}", "长代码围栏内的提示词。\n".repeat(120));
+        let mut previous = Vec::<std::sync::Weak<PreparedMarkdown>>::new();
+        for _ in 0..64 {
+            text.push_str("继续输出。\n");
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                let prepared = prepared_markdown(ctx, &text);
+                previous.push(Arc::downgrade(&prepared));
+            });
+            assert_eq!(
+                ctx.memory_mut(|memory| memory.caches.cache::<MarkdownCache>().len()),
+                1,
+                "only the current streaming prefix should remain after a pass"
+            );
+            assert!(previous.last().unwrap().upgrade().is_some());
+            assert!(
+                previous[..previous.len() - 1]
+                    .iter()
+                    .all(|old| old.upgrade().is_none())
+            );
+        }
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        assert!(previous.iter().all(|old| old.upgrade().is_none()));
+    }
+
+    #[test]
+    fn oversized_markdown_does_not_retain_an_extra_prepared_copy() {
+        use egui::cache::CacheTrait;
+
+        let ctx = egui::Context::default();
+        let text = format!("```text\n{}", "x".repeat(MAX_CACHED_MARKDOWN_BYTES));
+        let first = prepared_markdown(&ctx, &text);
+        let second = prepared_markdown(&ctx, &text);
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(
+            ctx.memory_mut(|memory| memory.caches.cache::<MarkdownCache>().len()),
+            0
+        );
+    }
+
+    #[test]
+    fn long_streaming_fence_keeps_layout_stable_across_repaints_and_closing() {
+        let ctx = egui::Context::default();
+        let mut cache = CommonMarkCache::default();
+        let body = "a long prompt inside one fenced block, with no change on a spinner repaint.\n"
+            .repeat(100);
+        let mut text = format!("Before.\n\n```markdown\n{body}");
+        let mut frame = |text: &str| {
+            let mut scroll = None;
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(740., 360.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        scroll = Some(
+                            egui::ScrollArea::vertical()
+                                .stick_to_bottom(true)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    render(ui, &mut cache, text, Path::new("/tmp"));
+                                }),
+                        );
+                    });
+                },
+            );
+            let code = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text().starts_with("a long prompt") => {
+                        Some(Arc::clone(&text.galley))
+                    }
+                    _ => None,
+                })
+                .expect("the visible part of the code fence must remain painted");
+            (scroll.unwrap(), code)
+        };
+        frame(&text);
+        let (initial, code) = frame(&text);
+        assert!(initial.state.offset.y > 0.);
+        assert_eq!(code.text(), body.trim_end());
+        let (repaint, same_code) = frame(&text);
+        assert_eq!(repaint.state.offset, initial.state.offset);
+        assert_eq!(repaint.content_size, initial.content_size);
+        assert!(Arc::ptr_eq(&code, &same_code));
+
+        text.push_str("An appended line.\n");
+        frame(&text);
+        let (extended, extended_code) = frame(&text);
+        assert_eq!(extended_code.text(), format!("{body}An appended line."));
+        assert!(extended.content_size.y > initial.content_size.y);
+        assert!(extended.state.offset.y > initial.state.offset.y);
+        assert!(extended.content_size.x <= extended.inner_rect.width());
+
+        text.push_str("```\n");
+        let (closed, closed_code) = frame(&text);
+        assert_eq!(closed.state.offset, extended.state.offset);
+        assert_eq!(closed.content_size, extended.content_size);
+        assert!(Arc::ptr_eq(&extended_code, &closed_code));
+    }
 
     #[test]
     fn remote_markdown_does_not_load_image_uris_or_open_local_links() {
@@ -862,6 +1066,91 @@ mod tests {
             ]);
             assert_eq!(opened.as_ref(), expected, "clicked {label}");
             assert!(clicked.platform_output.commands.is_empty());
+        }
+    }
+
+    #[test]
+    fn cached_markdown_resolves_file_links_against_the_current_workspace_and_host_keys() {
+        let ctx = egui::Context::default();
+        let mut cache = CommonMarkCache::default();
+        let document = "[Source](src/main.rs)\n\n| File |\n| --- |\n| [Table source](src/lib.rs) |\n\n```text\ncode\n```";
+        let frame = |cache: &mut CommonMarkCache, links, events| {
+            let mut opened = None;
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(740., 400.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        opened = render_markdown(ui, cache, document, links);
+                    });
+                },
+            );
+            (output, opened)
+        };
+        let roots = [
+            std::env::temp_dir().join("first"),
+            std::env::temp_dir().join("second"),
+        ];
+        let hosts = [
+            BTreeMap::from([
+                ("src/main.rs".to_owned(), "first-source-key".to_owned()),
+                ("src/lib.rs".to_owned(), "first-table-key".to_owned()),
+            ]),
+            BTreeMap::from([
+                ("src/main.rs".to_owned(), "second-source-key".to_owned()),
+                ("src/lib.rs".to_owned(), "second-table-key".to_owned()),
+            ]),
+        ];
+        let mut previous = None;
+        for links in roots
+            .iter()
+            .map(|root| FileLinks::Local(root))
+            .chain(hosts.iter().map(FileLinks::Remote))
+        {
+            let (output, opened) = frame(&mut cache, links, Vec::new());
+            assert!(opened.is_none());
+            let prepared = prepared_markdown(&ctx, document);
+            if let Some(previous) = previous.replace(prepared.clone()) {
+                assert!(Arc::ptr_eq(&prepared, &previous));
+            }
+            for (label, target) in [("Source", "src/main.rs"), ("Table source", "src/lib.rs")] {
+                let pos = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text() == label => {
+                            Some(text.visual_bounding_rect().center())
+                        }
+                        _ => None,
+                    })
+                    .expect("file link should be painted");
+                let button = |pressed| egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                let (_, opened) = frame(
+                    &mut cache,
+                    links,
+                    vec![egui::Event::PointerMoved(pos), button(true), button(false)],
+                );
+                match (links, opened) {
+                    (FileLinks::Local(root), Some(FileLink::Local(path))) => {
+                        assert_eq!(path, root.join(target));
+                    }
+                    (FileLinks::Remote(keys), Some(FileLink::Remote(key))) => {
+                        assert_eq!(key, keys[target]);
+                    }
+                    _ => panic!("cached links must use the current workspace/host"),
+                }
+            }
         }
     }
 
@@ -1045,9 +1334,10 @@ print(1)
         let ctx = egui::Context::default();
         ctx.set_theme(egui::Theme::Light);
         let mut cache = CommonMarkCache::default();
-        let mut render_frame = |events| {
+        let mut render_frame = |time, events| {
             ctx.run(
                 egui::RawInput {
+                    time: Some(time),
                     events,
                     ..Default::default()
                 },
@@ -1059,7 +1349,7 @@ print(1)
                 },
             )
         };
-        let rendered = render_frame(Vec::new());
+        let rendered = render_frame(0.0, Vec::new());
         let position = rendered
             .shapes
             .iter()
@@ -1076,18 +1366,35 @@ print(1)
             pressed,
             modifiers: egui::Modifiers::NONE,
         };
-        let clicked = render_frame(vec![
-            egui::Event::PointerMoved(position),
-            button(true),
-            button(false),
-        ]);
+        let click = || {
+            vec![
+                egui::Event::PointerMoved(position),
+                button(true),
+                button(false),
+            ]
+        };
+        let clicked = render_frame(1.0, click());
         assert!(clicked.platform_output.commands.iter().any(|command| {
             matches!(command, egui::OutputCommand::CopyText(text) if text == "echo first\n  echo second")
         }));
-        let feedback = render_frame(Vec::new());
-        assert!(feedback.shapes.iter().any(|shape| {
-            matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "已复制")
-        }));
+        let has_label = |frame: &egui::FullOutput, label: &str| {
+            frame.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label)
+            })
+        };
+        assert!(has_label(&render_frame(1.05, Vec::new()), "已复制"));
+        let idle = render_frame(3.5, Vec::new());
+        assert!(has_label(&idle, "已复制"));
+        assert!(
+            idle.viewport_output[&egui::ViewportId::ROOT]
+                .repaint_delay
+                .as_secs_f64()
+                <= 0.5
+        );
+        render_frame(3.75, click());
+        assert!(has_label(&render_frame(4.0, Vec::new()), "已复制"));
+        assert!(has_label(&render_frame(6.74, Vec::new()), "已复制"));
+        assert!(has_label(&render_frame(6.75, Vec::new()), "复制"));
     }
 
     #[test]

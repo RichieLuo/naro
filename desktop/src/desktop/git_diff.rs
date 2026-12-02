@@ -143,10 +143,10 @@ impl DiffColors {
                 removed_gutter: Color32::from_rgb(74, 39, 50),
                 removed_bar: Color32::from_rgb(232, 108, 124),
                 modified_bar: Color32::from_rgb(112, 168, 238),
-                empty_slot: Color32::from_rgb(27, 31, 39),
-                hunk_bg: Color32::from_rgb(31, 41, 56),
-                file_header_bg: Color32::from_rgb(30, 36, 46),
-                fold_bg: Color32::from_rgb(28, 35, 46),
+                empty_slot: Palette::DARK.paper,
+                hunk_bg: Palette::DARK.tint,
+                file_header_bg: Palette::DARK.soft,
+                fold_bg: Palette::DARK.notice,
                 selected_outline: Color32::from_rgb(130, 183, 245),
             }
         } else {
@@ -267,6 +267,8 @@ pub(super) struct DiffModalContext<'a> {
     pub diff_loading: bool,
     pub diff_error: Option<&'a str>,
     pub action_pending: bool,
+    /// An immutable team delivery: no working-tree reload or staging controls.
+    pub snapshot: bool,
 }
 
 pub(super) enum DiffModalOutcome {
@@ -437,18 +439,22 @@ pub(super) fn show_diff_modal(
                             }
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
-                                let (scope_label, scope_color) = match &selected {
-                                    SelectedDiff::Staged(_) => {
-                                        (language.text("已暂存"), palette.added)
-                                    }
-                                    SelectedDiff::Unstaged(_) => {
-                                        (language.text("更改"), palette.accent)
-                                    }
-                                    SelectedDiff::Untracked(_) => {
-                                        (language.text("未跟踪"), palette.added)
-                                    }
-                                    SelectedDiff::Commit(_) => {
-                                        (language.text("提交"), palette.accent)
+                                let (scope_label, scope_color) = if info.snapshot {
+                                    ("团队交付快照 · 只读", palette.accent)
+                                } else {
+                                    match &selected {
+                                        SelectedDiff::Staged(_) => {
+                                            (language.text("已暂存"), palette.added)
+                                        }
+                                        SelectedDiff::Unstaged(_) => {
+                                            (language.text("更改"), palette.accent)
+                                        }
+                                        SelectedDiff::Untracked(_) => {
+                                            (language.text("未跟踪"), palette.added)
+                                        }
+                                        SelectedDiff::Commit(_) => {
+                                            (language.text("提交"), palette.accent)
+                                        }
                                     }
                                 };
                                 egui::Frame::new()
@@ -555,7 +561,7 @@ pub(super) fn show_diff_modal(
 
                             // Refresh button
                             if ui
-                                .add_enabled_ui(!info.diff_loading, |ui| {
+                                .add_enabled_ui(!info.diff_loading && !info.snapshot, |ui| {
                                     Icon::refresh_button(
                                         ui,
                                         language.text("刷新差异"),
@@ -580,52 +586,55 @@ pub(super) fn show_diff_modal(
                             }
 
                             // Stage / Unstage quick action
-                            ui.add_enabled_ui(!info.action_pending, |ui| match &selected {
-                                SelectedDiff::Staged(path) => {
-                                    if ui
-                                        .add(
-                                            Button::new(
-                                                RichText::new(format!(
-                                                    "− {}",
-                                                    language.text("取消暂存")
-                                                ))
-                                                .size(12.0)
-                                                .color(palette.muted),
+                            ui.add_enabled_ui(!info.action_pending && !info.snapshot, |ui| {
+                                match &selected {
+                                    SelectedDiff::Staged(path) => {
+                                        if ui
+                                            .add(
+                                                Button::new(
+                                                    RichText::new(format!(
+                                                        "− {}",
+                                                        language.text("取消暂存")
+                                                    ))
+                                                    .size(12.0)
+                                                    .color(palette.muted),
+                                                )
+                                                .small(),
                                             )
-                                            .small(),
-                                        )
-                                        .clicked()
-                                    {
-                                        outcome = DiffModalOutcome::Command(GitCommand::RunAction(
-                                            GitAction::Unstage {
-                                                paths: vec![path.clone()],
-                                            },
-                                        ));
+                                            .clicked()
+                                        {
+                                            outcome = DiffModalOutcome::Command(
+                                                GitCommand::RunAction(GitAction::Unstage {
+                                                    paths: vec![path.clone()],
+                                                }),
+                                            );
+                                        }
                                     }
-                                }
-                                SelectedDiff::Unstaged(path) | SelectedDiff::Untracked(path) => {
-                                    if ui
-                                        .add(
-                                            Button::new(
-                                                RichText::new(format!(
-                                                    "+ {}",
-                                                    language.text("暂存")
-                                                ))
-                                                .size(12.0)
-                                                .color(palette.added),
+                                    SelectedDiff::Unstaged(path)
+                                    | SelectedDiff::Untracked(path) => {
+                                        if ui
+                                            .add(
+                                                Button::new(
+                                                    RichText::new(format!(
+                                                        "+ {}",
+                                                        language.text("暂存")
+                                                    ))
+                                                    .size(12.0)
+                                                    .color(palette.added),
+                                                )
+                                                .small(),
                                             )
-                                            .small(),
-                                        )
-                                        .clicked()
-                                    {
-                                        outcome = DiffModalOutcome::Command(GitCommand::RunAction(
-                                            GitAction::Stage {
-                                                paths: vec![path.clone()],
-                                            },
-                                        ));
+                                            .clicked()
+                                        {
+                                            outcome = DiffModalOutcome::Command(
+                                                GitCommand::RunAction(GitAction::Stage {
+                                                    paths: vec![path.clone()],
+                                                }),
+                                            );
+                                        }
                                     }
+                                    SelectedDiff::Commit(_) => {}
                                 }
-                                SelectedDiff::Commit(_) => {}
                             });
 
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -817,16 +826,22 @@ pub(super) fn show_diff_modal(
 
             // ── Side-by-side column header bar ──
             if state.mode == DiffViewMode::SideBySide {
-                let (left_title, right_title) = match &selected {
-                    SelectedDiff::Staged(_) => (language.text("HEAD"), language.text("已暂存")),
-                    SelectedDiff::Unstaged(_) => {
-                        (language.text("暂存区 / HEAD"), language.text("工作区"))
+                let (left_title, right_title) = if info.snapshot {
+                    ("交付前快照", "交付后快照")
+                } else {
+                    match &selected {
+                        SelectedDiff::Staged(_) => (language.text("HEAD"), language.text("已暂存")),
+                        SelectedDiff::Unstaged(_) => {
+                            (language.text("暂存区 / HEAD"), language.text("工作区"))
+                        }
+                        SelectedDiff::Untracked(_) => (
+                            language.text("原文件（无）"),
+                            language.text("工作区（新文件）"),
+                        ),
+                        SelectedDiff::Commit(_) => {
+                            (language.text("提交前"), language.text("提交后"))
+                        }
                     }
-                    SelectedDiff::Untracked(_) => (
-                        language.text("原文件（无）"),
-                        language.text("工作区（新文件）"),
-                    ),
-                    SelectedDiff::Commit(_) => (language.text("提交前"), language.text("提交后")),
                 };
                 let col_hdr = egui::Frame::new()
                     .fill(palette.canvas)

@@ -33,6 +33,9 @@ const (
 	legacyCookieName = "narolink_device"
 	desktopCookieV2  = "narolink_v2"
 
+	relayWriteTimeout = 45 * time.Second
+	wsRequestTimeout  = 33 * time.Second
+
 	globalSlotsLimit   = 64
 	globalStreamsLimit = 64
 	globalUploadsLimit = 4
@@ -94,6 +97,7 @@ type relay struct {
 	assets          fs.FS
 	store           relayStore
 	oauth           *oauthManager
+	metrics         *relayMetrics
 
 	authLimiter     *rateLimiter
 	registerLimiter *rateLimiter
@@ -104,7 +108,8 @@ type relay struct {
 	streams chan struct{}
 	uploads chan struct{}
 
-	wsReadTimeout time.Duration
+	wsReadTimeout    time.Duration
+	wsRequestTimeout time.Duration
 
 	mu      sync.Mutex
 	devices map[string]*desktop
@@ -168,16 +173,28 @@ func main() {
 	}
 	server := &http.Server{
 		Addr: address, Handler: gateway, ReadHeaderTimeout: 6 * time.Second,
-		ReadTimeout: 40 * time.Second, WriteTimeout: 45 * time.Second,
+		ReadTimeout: 40 * time.Second, WriteTimeout: relayWriteTimeout,
 		IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10,
 	}
 	cert, key := envVar("NARO_TLS_CERT", "NAROLINK_TLS_CERT"), envVar("NARO_TLS_KEY", "NAROLINK_TLS_KEY")
-	log.Printf("Naro relay listening on %s for %s", address, gateway.origin)
-	if cert != "" && key != "" {
-		log.Fatal(server.ListenAndServeTLS(cert, key))
-	}
-	if cert != "" || key != "" {
+	if (cert == "") != (key == "") {
 		log.Fatal("Supply both NARO_TLS_CERT and NARO_TLS_KEY")
+	}
+	if metricsAddr := strings.TrimSpace(os.Getenv("NARO_METRICS_ADDR")); metricsAddr != "" {
+		listener, metricsServer, err := metricsListener(metricsAddr, os.Getenv("NARO_METRICS_TOKEN"), gateway.metrics)
+		if err != nil {
+			log.Fatal(err)
+		}
+		log.Printf("Naro metrics listening on %s", listener.Addr())
+		go func() {
+			if err := metricsServer.Serve(listener); err != nil && err != http.ErrServerClosed {
+				log.Printf("Naro metrics listener stopped: %v", err)
+			}
+		}()
+	}
+	log.Printf("Naro relay listening on %s for %s", address, gateway.origin)
+	if cert != "" {
+		log.Fatal(server.ListenAndServeTLS(cert, key))
 	}
 	log.Fatal(server.ListenAndServe())
 }
@@ -225,7 +242,7 @@ func newRelayWithOptions(publicURL string, opts relayOptions) (*relay, error) {
 		retention = "反代与服务端访问日志的保留期限取决于当前部署配置；应用与代理不记录授权码、令牌、Cookie、邀请秘密、任务正文或附件内容。"
 	}
 	fullOrigin := origin.Scheme + "://" + origin.Host
-	return &relay{
+	r := &relay{
 		origin:          fullOrigin,
 		host:            origin.Host,
 		secure:          secure,
@@ -244,8 +261,11 @@ func newRelayWithOptions(publicURL string, opts relayOptions) (*relay, error) {
 		uploads:         make(chan struct{}, globalUploadsLimit),
 		devices:         make(map[string]*desktop),
 
-		wsReadTimeout: wsReadTimeout,
-	}, nil
+		wsReadTimeout:    wsReadTimeout,
+		wsRequestTimeout: wsRequestTimeout,
+	}
+	r.metrics = newRelayMetrics(r.activeWSCount)
+	return r, nil
 }
 
 func isLoopback(host string) bool {
@@ -267,6 +287,14 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 	path := req.URL.Path
 	switch {
+	case path == "/healthz":
+		w.Header().Set("Cache-Control", "no-store")
+		if req.Method != http.MethodGet && req.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	case strings.HasPrefix(path, "/relay/"):
 		w.Header().Set("Cache-Control", "no-store")
 		r.desktop(w, req)
@@ -278,19 +306,22 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		r.handleAuthProviders(w, req)
 	case strings.HasPrefix(path, "/api/auth/login/"):
 		w.Header().Set("Cache-Control", "no-store")
-		r.handleWebAuthLogin(w, req, strings.TrimPrefix(path, "/api/auth/login/"))
+		r.startWebAuth(w, req, strings.TrimPrefix(path, "/api/auth/login/"), "")
 	case strings.HasPrefix(path, "/api/auth/callback/"):
 		w.Header().Set("Cache-Control", "no-store")
 		r.handleAuthCallback(w, req, strings.TrimPrefix(path, "/api/auth/callback/"))
 	case path == "/api/auth/native/start":
 		w.Header().Set("Cache-Control", "no-store")
-		r.handleNativeAuthStart(w, req)
+		r.handleNativeAuthStart(w, req, "")
 	case path == "/api/auth/native/exchange":
 		w.Header().Set("Cache-Control", "no-store")
 		r.handleNativeAuthExchange(w, req)
 	case path == "/api/auth/logout":
 		w.Header().Set("Cache-Control", "no-store")
 		r.handleAuthLogout(w, req)
+	case path == webLinkFinishPath:
+		w.Header().Set("Cache-Control", "no-store")
+		r.finishWebLink(w, req)
 	case path == "/api/account" || strings.HasPrefix(path, "/api/account/"):
 		w.Header().Set("Cache-Control", "no-store")
 		r.handleAccount(w, req)
@@ -403,7 +434,7 @@ func (r *relay) activeWSCount() int {
 	count := 0
 	for _, dev := range r.devices {
 		dev.mu.Lock()
-		if dev.ws != nil {
+		if dev.ws != nil && dev.ws.isOpen() {
 			count++
 		}
 		dev.mu.Unlock()
@@ -448,6 +479,9 @@ func (r *relay) desktop(w http.ResponseWriter, req *http.Request) {
 func (d *desktop) currentWS() *wsSession {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.ws != nil && !d.ws.isOpen() {
+		return nil
+	}
 	return d.ws
 }
 
@@ -612,7 +646,10 @@ func (r *relay) browser(w http.ResponseWriter, req *http.Request, deviceID, scop
 		return
 	}
 
+	observation := r.observeRequest(req, path)
+	defer observation.finish()
 	if !online || target == nil {
+		observation.result(http.StatusServiceUnavailable, "offline")
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
 			"error": "电脑未连接。请打开 Naro。", "online": false,
 		})
@@ -621,6 +658,7 @@ func (r *relay) browser(w http.ResponseWriter, req *http.Request, deviceID, scop
 
 	// Never allow local-only desktop management routes over relay.
 	if strings.HasPrefix(path, "/api/local/") {
+		observation.result(http.StatusForbidden, "rejected")
 		fail(w, http.StatusForbidden, "此操作仅允许在目标电脑本机执行")
 		return
 	}
@@ -630,6 +668,7 @@ func (r *relay) browser(w http.ResponseWriter, req *http.Request, deviceID, scop
 	globalSlots := r.slots
 	if stream {
 		if !streaming {
+			observation.result(http.StatusNotImplemented, "rejected")
 			fail(w, http.StatusNotImplemented, "电脑端需要更新才能推送实时回复")
 			return
 		}
@@ -640,6 +679,7 @@ func (r *relay) browser(w http.ResponseWriter, req *http.Request, deviceID, scop
 	case deviceSlots <- struct{}{}:
 		defer func() { <-deviceSlots }()
 	default:
+		observation.result(http.StatusServiceUnavailable, "rejected")
 		fail(w, http.StatusServiceUnavailable, "该电脑请求较多，请稍后重试")
 		return
 	}
@@ -647,6 +687,7 @@ func (r *relay) browser(w http.ResponseWriter, req *http.Request, deviceID, scop
 	case globalSlots <- struct{}{}:
 		defer func() { <-globalSlots }()
 	default:
+		observation.result(http.StatusServiceUnavailable, "rejected")
 		fail(w, http.StatusServiceUnavailable, "电脑请求较多，请稍后重试")
 		return
 	}
@@ -665,6 +706,7 @@ func (r *relay) browser(w http.ResponseWriter, req *http.Request, deviceID, scop
 		case target.uploads <- struct{}{}:
 			defer func() { <-target.uploads }()
 		default:
+			observation.result(http.StatusServiceUnavailable, "rejected")
 			fail(w, http.StatusServiceUnavailable, "该电脑有其他消息正在上传")
 			return
 		}
@@ -672,18 +714,24 @@ func (r *relay) browser(w http.ResponseWriter, req *http.Request, deviceID, scop
 		case r.uploads <- struct{}{}:
 			defer func() { <-r.uploads }()
 		default:
+			observation.result(http.StatusServiceUnavailable, "rejected")
 			fail(w, http.StatusServiceUnavailable, "其他消息正在上传")
 			return
 		}
 	}
 	var body json.RawMessage
 	if write {
+		start := time.Now()
 		data, err := io.ReadAll(http.MaxBytesReader(w, req.Body, limit))
+		observation.readBody(start, len(data), err)
 		if err != nil {
 			fail(w, http.StatusRequestEntityTooLarge, "传输内容过大")
 			return
 		}
+		// The server starts its write deadline at the request headers, before the upload.
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(relayWriteTimeout))
 		if !json.Valid(data) {
+			observation.result(http.StatusBadRequest, "rejected")
 			fail(w, http.StatusBadRequest, "JSON 内容无效")
 			return
 		}
@@ -691,10 +739,12 @@ func (r *relay) browser(w http.ResponseWriter, req *http.Request, deviceID, scop
 	}
 	var id [16]byte
 	if _, err := rand.Read(id[:]); err != nil {
+		observation.result(http.StatusInternalServerError, "transport_error")
 		fail(w, 500, "无法创建设备请求")
 		return
 	}
 	key := hex.EncodeToString(id[:])
+	observation.bridgeID = key
 	work := command{
 		ID:           key,
 		Method:       req.Method,
@@ -714,12 +764,14 @@ func (r *relay) browser(w http.ResponseWriter, req *http.Request, deviceID, scop
 
 	ws := target.currentWS()
 	if ws == nil {
+		observation.result(http.StatusServiceUnavailable, "offline")
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
 			"error": "电脑未连接。请打开 Naro。", "online": false,
 		})
 		return
 	}
-	r.browserWS(w, req, target, ws, scope, write && isCookieIssuingPath(path), clientID, id, work)
+	observation.sessionID = ws.logID
+	r.browserWS(w, req, target, ws, scope, write && isCookieIssuingPath(path), clientID, id, work, &observation)
 }
 
 func (r *relay) browserWS(
@@ -732,6 +784,7 @@ func (r *relay) browserWS(
 	clientID string,
 	rawID [16]byte,
 	work command,
+	observation *requestObservation,
 ) {
 	key := work.ID
 	job := &waiting{
@@ -748,8 +801,9 @@ func (r *relay) browserWS(
 		job.wsStream = make(chan []byte, 256)
 	}
 	target.mu.Lock()
-	if target.ws != ws {
+	if target.ws != ws || !ws.isOpen() {
 		target.mu.Unlock()
+		observation.result(http.StatusServiceUnavailable, "offline")
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
 			"error": "电脑未连接。请打开 Naro。", "online": false,
 		})
@@ -763,39 +817,77 @@ func (r *relay) browserWS(
 		target.mu.Unlock()
 	}()
 
-	ctx, cancel := context.WithTimeout(req.Context(), 33*time.Second)
+	dispatchTimeout := r.wsRequestTimeout
+	bulk := ws.usesUploadWindow(len(work.Body))
+	if bulk {
+		dispatchTimeout = wsRequestTransferTimeout(len(work.Body))
+		writeWindow := dispatchTimeout + relayWriteTimeout
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(writeWindow))
+	}
+	ctx, cancel := context.WithTimeout(req.Context(), dispatchTimeout)
 	defer cancel()
 
-	if err := ws.dispatch(ctx, job, rawID); err != nil {
+	dispatchStart := time.Now()
+	err := ws.dispatch(ctx, job, rawID)
+	observation.dispatched(dispatchStart)
+	if err != nil {
+		ws.sendCancel(key)
 		if req.Context().Err() != nil {
-			ws.sendCancel(key)
+			observation.result(0, "client_canceled")
 			return
 		}
+		if ctx.Err() == context.DeadlineExceeded && target.currentWS() == ws {
+			observation.result(http.StatusGatewayTimeout, "dispatch_timeout")
+			fail(w, http.StatusGatewayTimeout, "向电脑转发请求超时")
+			return
+		}
+		observation.result(http.StatusBadGateway, "transport_error")
 		writeJSON(w, http.StatusBadGateway, map[string]any{
 			"error": "电脑连接已断开，请确认状态后再重试", "online": false,
 		})
 		return
 	}
 
+	if bulk {
+		cancel()
+		ctx, cancel = context.WithTimeout(req.Context(), r.wsRequestTimeout)
+		defer cancel()
+	}
+	responseStart := time.Now()
+	disconnected := func() {
+		observation.responded(responseStart, http.StatusBadGateway, "transport_error")
+		writeJSON(w, http.StatusBadGateway, map[string]any{
+			"error": "电脑连接已断开，请确认状态后再重试", "online": false,
+		})
+	}
+	waitExpired := func() {
+		ws.sendCancel(key)
+		if req.Context().Err() != nil {
+			observation.responded(responseStart, 0, "client_canceled")
+			return
+		}
+		observation.responded(responseStart, http.StatusGatewayTimeout, "response_timeout")
+		fail(w, http.StatusGatewayTimeout, "等待电脑响应超时")
+	}
 	if work.Stream {
 		select {
 		case <-job.wsStreamStart:
+			observation.fromDesktop(responseStart, http.StatusOK)
 			serveWSStream(w, req, job)
 		case head := <-job.wsHead:
+			observation.fromDesktop(responseStart, head.status)
 			serveWSResponse(w, req, job, head)
 		case <-job.wsClosed:
-			writeJSON(w, http.StatusBadGateway, map[string]any{
-				"error": "电脑连接已断开，请确认状态后再重试", "online": false,
-			})
+			disconnected()
 		case <-ctx.Done():
-			ws.sendCancel(key)
-			fail(w, http.StatusGatewayTimeout, "等待电脑响应超时")
+			waitExpired()
 		}
 		return
 	}
 
 	select {
 	case head := <-job.wsHead:
+		observation.fromDesktop(responseStart, head.status)
 		if expectCookie && head.status == http.StatusOK && head.setCookie != "" {
 			cookie, err := http.ParseSetCookie(head.setCookie)
 			if err == nil && cookie.Name == desktopCookieV2 && cookie.Value != "" {
@@ -833,19 +925,16 @@ func (r *relay) browserWS(
 		}
 		serveWSResponse(w, req, job, head)
 	case <-job.wsClosed:
-		writeJSON(w, http.StatusBadGateway, map[string]any{
-			"error": "电脑连接已断开，请确认状态后再重试", "online": false,
-		})
+		disconnected()
 	case <-ctx.Done():
-		ws.sendCancel(key)
-		fail(w, http.StatusGatewayTimeout, "等待电脑响应超时")
+		waitExpired()
 	}
 }
 
 func (d *desktop) info() (bool, string, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.ws != nil, d.name, d.streaming
+	return d.ws != nil && d.ws.isOpen(), d.name, d.streaming
 }
 
 func (d *desktop) signV2(value []byte, scope string) []byte {
@@ -902,7 +991,8 @@ func (r *relay) static(w http.ResponseWriter, req *http.Request, name string) {
 	contentTypes := map[string]string{
 		"index.html": "text/html; charset=utf-8", "app.js": "text/javascript; charset=utf-8", "style.css": "text/css; charset=utf-8",
 		"auth-result.css": "text/css; charset=utf-8",
-		"theme.js":        "text/javascript; charset=utf-8", "qr-worker.js": "text/javascript; charset=utf-8", "vendor/jsqr.js": "text/javascript; charset=utf-8",
+		"smart-teams.js":  "text/javascript; charset=utf-8", "smart-teams.css": "text/css; charset=utf-8",
+		"theme.js": "text/javascript; charset=utf-8", "qr-worker.js": "text/javascript; charset=utf-8", "vendor/jsqr.js": "text/javascript; charset=utf-8",
 		"i18n.json":            "application/json; charset=utf-8",
 		"manifest.webmanifest": "application/manifest+json", "sw.js": "text/javascript; charset=utf-8",
 		"icons/180.png": "image/png", "icons/192.png": "image/png", "icons/512.png": "image/png",

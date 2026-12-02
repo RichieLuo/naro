@@ -3,13 +3,15 @@ import SwiftUI
 struct NaroSettingsView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dismiss) private var dismiss
     @Binding var language: NaroLanguage
     @Binding var appearance: NaroAppearance
     @Binding var pendingBehavior: String
     let directory: DeviceDirectory
-    let onDismiss: () -> Void
     @State private var expanded: Field?
     @State private var showPrivacy = false
+    @State private var showLinkOptions = false
+    @State private var changingAccount = false
     @State private var confirmDeleteAccount = false
     @State private var accountError = ""
 
@@ -23,68 +25,40 @@ struct NaroSettingsView: View {
     }
 
     private var palette: NaroWorkspacePalette { NaroWorkspacePalette(colorScheme) }
+    private var pageBackground: Color { colorScheme == .dark ? palette.canvas : palette.paper }
 
     var body: some View {
-        GeometryReader { viewport in
-            ZStack {
-                Rectangle()
-                    .fill(palette.backdrop)
-                    .ignoresSafeArea()
-                    .onTapGesture(perform: close)
-                    .accessibilityHidden(true)
-                dialog(maxHeight: max(1, min(608, viewport.size.height - 32)))
-                    .frame(width: max(1, min(400, viewport.size.width - 38)))
-            }
-            .foregroundStyle(palette.ink)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .overlayPreferenceValue(SettingsFieldBounds.self) { anchors in
-                if let expanded, let anchor = anchors[expanded.rawValue] {
-                    GeometryReader { proxy in
-                        dropdown(expanded, in: proxy[anchor], viewportHeight: proxy.size.height)
+        ScrollView {
+            sections
+                .frame(maxWidth: 480)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 16)
+                .frame(maxWidth: .infinity)
+        }
+        .foregroundStyle(palette.ink)
+        .background(pageBackground.ignoresSafeArea())
+        .overlayPreferenceValue(SettingsFieldBounds.self) { anchors in
+            if let expanded, let anchor = anchors[expanded.rawValue] {
+                GeometryReader { proxy in
+                    let bounds = proxy[anchor]
+                    if bounds.maxY > 0 && bounds.minY < proxy.size.height {
+                        dropdown(expanded, in: bounds, viewportHeight: proxy.size.height)
                             .transition(.scale(scale: 0.94).combined(with: .opacity))
                     }
                 }
             }
-            .animation(reduceMotion ? nil : .snappy(duration: 0.24), value: expanded)
         }
+        .animation(reduceMotion ? nil : .snappy(duration: 0.24), value: expanded)
+        .navigationTitle(language("设置"))
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
+        .toolbarBackground(pageBackground, for: .navigationBar)
+        .toolbarBackground(.visible, for: .navigationBar)
         .accessibilityElement(children: .contain)
         .accessibilityAction(.escape, close)
-    }
-
-    private func dialog(maxHeight: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text(language("设置"))
-                    .font(.system(size: 18, weight: .bold))
-                    .accessibilityAddTraits(.isHeader)
-                Spacer(minLength: 0)
-                Button(action: onDismiss) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(palette.ink)
-                        .frame(width: 34, height: 34)
-                        .background(palette.ink.opacity(colorScheme == .dark ? 0.10 : 0.06), in: Circle())
-                        .frame(width: 44, height: 44)
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(language("关闭"))
-                .accessibilityIdentifier("settings.done")
-                .keyboardShortcut(.escape, modifiers: [])
-            }
-            .padding(.leading, 8)
-            ViewThatFits(in: .vertical) {
-                sections.fixedSize(horizontal: false, vertical: true)
-                ScrollView { sections }
-            }
+        .sheet(isPresented: $showPrivacy) {
+            NaroPrivacySheet(relayURL: directory.relayURLString)
         }
-        .padding(20)
-        .naroGlass(
-            in: RoundedRectangle(cornerRadius: 28, style: .continuous),
-            fallbackFill: palette.paper,
-            fallbackStroke: palette.line
-        )
-        .frame(maxHeight: maxHeight)
     }
 
     private var sections: some View {
@@ -103,65 +77,149 @@ struct NaroSettingsView: View {
             section(language("登录与隐私")) {
                 VStack(alignment: .leading, spacing: 10) {
                     if let account = directory.account {
-                        Text(language("当前登录方式：{provider}", ["provider": account.provider.uppercased()]))
-                            .font(.system(size: 13.5, weight: .semibold))
-                        Text(language("名下电脑：{count} 台", ["count": String(directory.cloudDevices.count)]))
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(palette.muted)
-                        HStack(spacing: 10) {
-                            Button(language("数据与隐私")) { showPrivacy = true }
-                                .font(.system(size: 13, weight: .semibold))
-                            Spacer()
-                            Button(language("退出登录")) {
-                                Task { await directory.logoutCloudAccount() }
-                            }
-                            .font(.system(size: 13, weight: .semibold))
-                        }
-                        if confirmDeleteAccount {
-                            Text(language("将立即删除云端内部用户 ID、第三方登录关联、名下电脑绑定与活跃会话，并立即切断所有远程接入。反代访问日志与备份将按对应中继部署的保留规则自然清除。本机项目文件与 CLI 历史不会被删除。"))
-                                .font(.system(size: 12))
-                                .foregroundStyle(palette.muted)
-                            HStack(spacing: 10) {
-                                Button(language("取消")) { confirmDeleteAccount = false }
-                                    .font(.system(size: 13))
-                                Spacer()
-                                Button(language("确认永久删除"), role: .destructive) {
-                                    Task {
-                                        do {
-                                            try await directory.deleteCloudAccount()
-                                            confirmDeleteAccount = false
-                                        } catch {
-                                            accountError = error.localizedDescription
-                                        }
-                                    }
-                                }
-                                .font(.system(size: 13, weight: .semibold))
-                            }
-                        } else {
-                            Button(language("删除 Naro 账号及云端数据"), role: .destructive) {
-                                confirmDeleteAccount = true
-                                accountError = ""
-                            }
-                            .font(.system(size: 13, weight: .semibold))
-                        }
-                        if !accountError.isEmpty {
-                            Text(accountError).font(.caption).foregroundStyle(.red)
-                        }
+                        accountSettings(account)
                     } else {
                         Text(language("尚未登录 Naro 账号。"))
                             .font(.system(size: 13))
                             .foregroundStyle(palette.muted)
                         RelayLoginSection(directory: directory, showPrivacy: { showPrivacy = true }, issue: $accountError)
-                        if !accountError.isEmpty {
-                            Text(accountError).font(.caption).foregroundStyle(.red)
-                        }
+                    }
+                    if !accountError.isEmpty {
+                        Text(language(accountError)).font(.caption).foregroundStyle(palette.danger)
                     }
                 }
             }
         }
-        .sheet(isPresented: $showPrivacy) {
-            NaroPrivacySheet(relayURL: directory.relayURLString)
+    }
+
+    private func accountSettings(_ account: RelayAccountSession) -> some View {
+        let linked = RelayLoginProvider.allCases.filter { directory.linkedProviders.contains($0.id) }
+        let available = RelayLoginProvider.allCases.filter {
+            directory.configuredProviders?.contains($0.id) == true && !directory.linkedProviders.contains($0.id)
         }
+        return VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(language("当前登录方式：{provider}", ["provider": RelayLoginProvider(rawValue: account.provider)?.name ?? account.provider]))
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(palette.ink)
+                if linked.count > 1 {
+                    Text(language("已绑定：{providers}", ["providers": linked.map(\.name).formatted(.list(type: .and).locale(language.locale))]))
+                }
+                Text(language("名下电脑：{count} 台", ["count": String(directory.cloudDevices.count)]))
+            }
+            .font(.footnote)
+            .foregroundStyle(palette.muted)
+            .padding(.bottom, 10)
+
+            if directory.supportsAccountLinking && !available.isEmpty {
+                Divider()
+                accountAction("绑定其他账号", icon: "link", disclosure: showLinkOptions ? "chevron.up" : "chevron.down") {
+                    showLinkOptions.toggle()
+                }
+                .accessibilityIdentifier("settings.link")
+                if showLinkOptions {
+                    ForEach(available) { provider in
+                        Button {
+                            accountError = ""
+                            Task {
+                                do {
+                                    try await directory.linkAccount(provider: provider)
+                                    showLinkOptions = false
+                                } catch { accountError = error.localizedDescription }
+                            }
+                        } label: {
+                            Text(language("绑定 {provider}", ["provider": provider.name]))
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(palette.accent)
+                                .padding(.leading, 30)
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("settings.link." + provider.id)
+                    }
+                }
+            } else if !directory.providersError.isEmpty {
+                Button(language("重试")) { Task { await directory.refreshAuthProviders(force: true) } }
+                    .font(.footnote)
+                    .accessibilityHint(language(directory.providersError))
+            }
+            Divider()
+            accountAction("数据与隐私", icon: "hand.raised", disclosure: "chevron.right") { showPrivacy = true }
+                .accessibilityIdentifier("settings.privacy")
+            Divider()
+            if confirmDeleteAccount {
+                Text(language("将立即删除云端内部用户 ID、第三方登录关联、名下电脑绑定与活跃会话，并立即切断所有远程接入。反代访问日志与备份将按对应中继部署的保留规则自然清除。本机项目文件与 CLI 历史不会被删除。"))
+                    .font(.footnote)
+                    .foregroundStyle(palette.muted)
+                    .padding(.top, 10)
+                accountAction("取消", icon: "xmark") { confirmDeleteAccount = false }
+                accountAction("确认永久删除", icon: "trash", role: .destructive) {
+                    changingAccount = true
+                    Task {
+                        do {
+                            try await directory.deleteCloudAccount()
+                            confirmDeleteAccount = false
+                        } catch { accountError = error.localizedDescription }
+                        changingAccount = false
+                    }
+                }
+            } else {
+                accountAction("删除 Naro 账号及云端数据", icon: "trash", role: .destructive) {
+                    confirmDeleteAccount = true
+                    accountError = ""
+                }
+                .accessibilityIdentifier("settings.delete")
+            }
+            Button(role: .destructive) {
+                changingAccount = true
+                Task {
+                    await directory.logoutCloudAccount()
+                    changingAccount = false
+                }
+            } label: {
+                Label(language("退出登录"), systemImage: "rectangle.portrait.and.arrow.right")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(palette.danger)
+                    .padding(.horizontal, 16)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .background(palette.dangerSurface, in: .rect(cornerRadius: 12))
+                    .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(palette.danger) }
+                    .contentShape(.rect(cornerRadius: 12))
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("settings.logout")
+            .padding(.top, 8)
+        }
+        .disabled(changingAccount || directory.authBusy)
+        .task(id: account) {
+            accountError = ""
+            confirmDeleteAccount = false
+            showLinkOptions = false
+            async let providers: Void = directory.refreshAuthProviders(force: true)
+            await directory.refreshCloudAccount()
+            await providers
+        }
+    }
+
+    private func accountAction(_ title: String, icon: String, disclosure: String? = nil,
+                               role: ButtonRole? = nil, action: @escaping () -> Void) -> some View {
+        Button(role: role, action: action) {
+            HStack(spacing: 10) {
+                Image(systemName: icon).frame(width: 20)
+                Text(language(title))
+                Spacer(minLength: 0)
+                if let disclosure {
+                    Image(systemName: disclosure)
+                        .font(.caption2.weight(.semibold)).foregroundStyle(palette.muted)
+                }
+            }
+            .font(.subheadline.weight(.medium))
+            .foregroundStyle(role == .destructive ? palette.danger : palette.ink)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private func section<Fields: View>(_ title: String, @ViewBuilder fields: () -> Fields) -> some View {
@@ -302,7 +360,7 @@ struct NaroSettingsView: View {
 
     private func close() {
         if expanded != nil { expanded = nil }
-        else { onDismiss() }
+        else { dismiss() }
     }
 }
 

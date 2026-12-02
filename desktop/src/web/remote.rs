@@ -12,8 +12,11 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{Notify, Semaphore, mpsc, watch};
-use ws::{ConnectOutcome, OP_BINARY, OP_PING, OP_PONG, OP_TEXT, WsMessage, WsReader, WsWriter};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
+use ws::{
+    CloseReason, ConnectOutcome, OP_BINARY, OP_PING, OP_PONG, OP_TEXT, WsMessage, WsReader,
+    WsWriter,
+};
 
 const MAX_WIRE: u64 = 24 * 1024 * 1024;
 const MAX_REQ_BODY: usize = 18 * 1024 * 1024;
@@ -35,6 +38,7 @@ const PONG_TIMEOUT: Duration = Duration::from_secs(15);
 const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(65);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const WINDOW_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
+const REQUEST_WINDOW: usize = 256 * 1024;
 const DEFAULT_RESPONSE_WINDOW: usize = 2 * 1024 * 1024;
 const DEFAULT_STREAM_WINDOW: usize = 256 * 1024;
 
@@ -111,6 +115,8 @@ struct WsInboundText {
     heartbeat_sec: u64,
     #[serde(default)]
     max_chunk_bytes: usize,
+    #[serde(default)]
+    request_window: usize,
     #[serde(default)]
     response_window: usize,
     #[serde(default)]
@@ -241,6 +247,15 @@ impl Outbound {
         self.high.try_send(frame).is_ok()
     }
 
+    fn try_ack_request_chunk(&self, id: &str, bytes: usize) -> bool {
+        self.try_send_high(OutboundFrame {
+            opcode: OP_TEXT,
+            payload: json!({"type": "req_ack", "id": id, "bytes": bytes})
+                .to_string()
+                .into_bytes(),
+        })
+    }
+
     async fn send_json_high(&self, value: &Value) -> bool {
         let Ok(payload) = serde_json::to_vec(value) else {
             return false;
@@ -311,8 +326,49 @@ impl Backoff {
 struct SessionParams {
     heartbeat_sec: u64,
     max_chunk_bytes: usize,
+    request_window: usize,
     response_window: usize,
     stream_window: usize,
+}
+
+impl SessionParams {
+    fn from_ack(ack: WsInboundText) -> Result<Self, CloseReason> {
+        if ack.kind != "hello_ack" {
+            return Err(CloseReason::ReaderClosed);
+        }
+        let heartbeat_sec = if ack.heartbeat_sec > 0 {
+            ack.heartbeat_sec.clamp(5, 55)
+        } else {
+            DEFAULT_HEARTBEAT_SEC
+        };
+        let max_chunk_bytes = if ack.max_chunk_bytes > 0 {
+            ack.max_chunk_bytes.clamp(4096, 256 * 1024)
+        } else {
+            DEFAULT_MAX_CHUNK_BYTES
+        };
+        if ack.request_window != 0
+            && !(max_chunk_bytes..=REQUEST_WINDOW).contains(&ack.request_window)
+        {
+            return Err(CloseReason::ReaderClosed);
+        }
+        let response_window = if ack.response_window > 0 {
+            ack.response_window.clamp(64 * 1024, 8 * 1024 * 1024)
+        } else {
+            DEFAULT_RESPONSE_WINDOW
+        };
+        let stream_window = if ack.stream_window > 0 {
+            ack.stream_window.clamp(32 * 1024, 2 * 1024 * 1024)
+        } else {
+            DEFAULT_STREAM_WINDOW
+        };
+        Ok(Self {
+            heartbeat_sec,
+            max_chunk_bytes,
+            request_window: ack.request_window,
+            response_window,
+            stream_window,
+        })
+    }
 }
 
 impl Remote {
@@ -599,18 +655,25 @@ impl Remote {
             "name": &self.0.device_name,
             "streaming": true,
             "protocol": 1,
+            "request_window": REQUEST_WINDOW,
         });
         let Ok(hello_bytes) = serde_json::to_vec(&hello) else {
             return false;
         };
         if writer.write_frame(OP_TEXT, &hello_bytes).await.is_err() {
+            writer.close(CloseReason::WriteError).await;
             return false;
         }
 
-        let params = match read_hello_ack(&mut reader, &mut writer).await {
-            Some(params) => params,
-            None => {
-                writer.close().await;
+        let ack = read_hello_ack(&mut reader, &mut writer).await;
+        if stop.is_stopped() {
+            writer.close(CloseReason::LocalStop).await;
+            return false;
+        }
+        let params = match ack {
+            Ok(params) => params,
+            Err(reason) => {
+                writer.close(reason).await;
                 return false;
             }
         };
@@ -624,22 +687,22 @@ impl Remote {
             high: high_tx,
             data: data_tx,
         });
-        let (session_cancel_tx, _) = watch::channel(false);
-        let mut writer_cancel = session_cancel_tx.subscribe();
+        let (session_cancel_tx, mut session_watch) = watch::channel(false);
+        let (close_tx, mut close_rx) = oneshot::channel();
 
         let writer_cancel_notify = session_cancel_tx.clone();
         let writer_task = tokio::spawn(async move {
-            loop {
+            let reason = loop {
                 let frame = tokio::select! {
                     biased;
-                    _ = wait_true(&mut writer_cancel) => break,
+                    reason = &mut close_rx => break reason.unwrap_or(CloseReason::LocalStop),
                     frame = high_rx.recv() => match frame {
                         Some(frame) => frame,
-                        None => break,
+                        None => break CloseReason::WriteError,
                     },
                     frame = data_rx.recv() => match frame {
                         Some(frame) => frame,
-                        None => break,
+                        None => break CloseReason::WriteError,
                     },
                 };
                 if writer
@@ -647,11 +710,11 @@ impl Remote {
                     .await
                     .is_err()
                 {
-                    let _ = writer_cancel_notify.send(true);
-                    break;
+                    break CloseReason::WriteError;
                 }
-            }
-            writer.close().await;
+            };
+            let _ = writer_cancel_notify.send(true);
+            writer.close(reason).await;
         });
 
         let request_sem = Arc::new(Semaphore::new(DEVICE_MAX_REQUESTS));
@@ -692,36 +755,36 @@ impl Remote {
         let mut ping_seq: u64 = 0;
 
         let mut stop_rx = stop.subscribe();
-        let mut session_watch = session_cancel_tx.subscribe();
-
-        loop {
+        let close_reason = loop {
             tokio::select! {
-                _ = wait_true(&mut stop_rx) => break,
-                _ = wait_true(&mut session_watch) => break,
+                _ = wait_true(&mut stop_rx) => break CloseReason::LocalStop,
+                _ = wait_true(&mut session_watch) => break CloseReason::WriteError,
                 _ = heartbeat_tick.tick() => {
                     if awaiting_pong_since.is_some() {
-                        break;
+                        continue;
                     }
                     ping_seq = ping_seq.wrapping_add(1);
                     if !outbound.try_send_high(OutboundFrame {
                         opcode: OP_PING,
                         payload: ping_seq.to_be_bytes().to_vec(),
                     }) {
-                        break;
+                        break CloseReason::WriteError;
                     }
                     awaiting_pong_since = Some(Instant::now());
                 }
                 _ = liveness_check.tick() => {
                     if last_rx.elapsed() > READ_IDLE_TIMEOUT {
-                        break;
+                        break CloseReason::ReadIdleTimeout;
                     }
-                    if awaiting_pong_since.is_some_and(|sent| sent.elapsed() > PONG_TIMEOUT) {
-                        break;
+                    // A pong can be queued behind an attachment. Incoming frames still prove
+                    // the relay is responding, so time out only after the traffic also stops.
+                    if awaiting_pong_since.is_some_and(|sent| last_rx.max(sent).elapsed() > PONG_TIMEOUT) {
+                        break CloseReason::HeartbeatTimeout;
                     }
                 }
                 message = inbound_rx.recv() => {
                     let Some(message) = message else {
-                        break;
+                        break CloseReason::ReaderClosed;
                     };
                     last_rx = Instant::now();
                     match message {
@@ -734,10 +797,10 @@ impl Remote {
                         WsMessage::Pong => {
                             awaiting_pong_since = None;
                         }
-                        WsMessage::Close => break,
+                        WsMessage::Close => break CloseReason::ReaderClosed,
                         WsMessage::Text(text) => {
                             if text.len() > MAX_WS_TEXT_BYTES {
-                                break;
+                                break CloseReason::ReaderClosed;
                             }
                             let Ok(msg) = serde_json::from_str::<WsInboundText>(&text) else {
                                 continue;
@@ -842,6 +905,11 @@ impl Remote {
                                 continue;
                             }
                             pending.work.body.extend_from_slice(chunk);
+                            if params.request_window != 0 && !chunk.is_empty()
+                                && !outbound.try_ack_request_chunk(&pending.work.id, chunk.len())
+                            {
+                                break CloseReason::WriteError;
+                            }
                             if eof {
                                 if let Some(completed) = assembling.remove(&raw_id) {
                                     pending_bytes = pending_bytes.saturating_sub(completed.expected_len);
@@ -871,13 +939,14 @@ impl Remote {
                     }
                 }
             }
-        }
+        };
 
         {
             let mut state = self.0.state.lock().unwrap();
             state.active_jobs = None;
             state.outbound = None;
         }
+        let _ = close_tx.send(close_reason);
         let _ = session_cancel_tx.send(true);
         reader_task.abort();
         drop(inbound_rx);
@@ -1138,51 +1207,30 @@ impl Remote {
     }
 }
 
-async fn read_hello_ack(reader: &mut WsReader, writer: &mut WsWriter) -> Option<SessionParams> {
+async fn read_hello_ack(
+    reader: &mut WsReader,
+    writer: &mut WsWriter,
+) -> Result<SessionParams, CloseReason> {
     let deadline = tokio::time::Instant::now() + HELLO_TIMEOUT;
     loop {
         let msg = tokio::time::timeout_at(deadline, reader.read_message(MAX_WS_TEXT_BYTES))
             .await
-            .ok()?
-            .ok()?;
+            .map_err(|_| CloseReason::ReadIdleTimeout)?
+            .map_err(|_| CloseReason::ReaderClosed)?;
         match msg {
             WsMessage::Ping(payload) => {
-                writer.write_frame(OP_PONG, &payload).await.ok()?;
+                writer
+                    .write_frame(OP_PONG, &payload)
+                    .await
+                    .map_err(|_| CloseReason::WriteError)?;
             }
             WsMessage::Pong => {}
             WsMessage::Text(text) => {
-                let ack: WsInboundText = serde_json::from_str(&text).ok()?;
-                if ack.kind != "hello_ack" {
-                    return None;
-                }
-                let heartbeat_sec = if ack.heartbeat_sec > 0 {
-                    ack.heartbeat_sec.clamp(5, 55)
-                } else {
-                    DEFAULT_HEARTBEAT_SEC
-                };
-                let max_chunk_bytes = if ack.max_chunk_bytes > 0 {
-                    ack.max_chunk_bytes.clamp(4096, 256 * 1024)
-                } else {
-                    DEFAULT_MAX_CHUNK_BYTES
-                };
-                let response_window = if ack.response_window > 0 {
-                    ack.response_window.clamp(64 * 1024, 8 * 1024 * 1024)
-                } else {
-                    DEFAULT_RESPONSE_WINDOW
-                };
-                let stream_window = if ack.stream_window > 0 {
-                    ack.stream_window.clamp(32 * 1024, 2 * 1024 * 1024)
-                } else {
-                    DEFAULT_STREAM_WINDOW
-                };
-                return Some(SessionParams {
-                    heartbeat_sec,
-                    max_chunk_bytes,
-                    response_window,
-                    stream_window,
-                });
+                let ack: WsInboundText =
+                    serde_json::from_str(&text).map_err(|_| CloseReason::ReaderClosed)?;
+                return SessionParams::from_ack(ack);
             }
-            WsMessage::Binary(_) | WsMessage::Close => return None,
+            WsMessage::Binary(_) | WsMessage::Close => return Err(CloseReason::ReaderClosed),
         }
     }
 }
@@ -1430,6 +1478,40 @@ mod tests {
     }
 
     #[test]
+    fn request_window_is_optional_and_must_fit_a_chunk() {
+        let parse = |text: &str| SessionParams::from_ack(serde_json::from_str(text).unwrap());
+        let legacy = parse(r#"{"type":"hello_ack"}"#).ok().unwrap();
+        assert_eq!(legacy.request_window, 0);
+        assert_eq!(legacy.max_chunk_bytes, DEFAULT_MAX_CHUNK_BYTES);
+        let negotiated = parse(r#"{"type":"hello_ack","request_window":262144}"#)
+            .ok()
+            .unwrap();
+        assert_eq!(negotiated.request_window, REQUEST_WINDOW);
+        assert!(parse(r#"{"type":"hello_ack","request_window":65535}"#).is_err());
+        assert!(parse(r#"{"type":"hello_ack","request_window":524288}"#).is_err());
+    }
+
+    #[test]
+    fn request_chunks_acknowledge_exact_bytes_on_priority_channel() {
+        let (high, mut high_rx) = mpsc::channel(2);
+        let (data, mut data_rx) = mpsc::channel(1);
+        let outbound = Outbound { high, data };
+        let id = "00112233445566778899aabbccddeeff";
+        for bytes in [DEFAULT_MAX_CHUNK_BYTES, 17] {
+            assert!(outbound.try_ack_request_chunk(id, bytes));
+        }
+        for bytes in [DEFAULT_MAX_CHUNK_BYTES, 17] {
+            let ack = high_rx.try_recv().unwrap();
+            assert_eq!(ack.opcode, OP_TEXT);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&ack.payload).unwrap(),
+                json!({"type": "req_ack", "id": id, "bytes": bytes})
+            );
+        }
+        assert!(data_rx.try_recv().is_err());
+    }
+
+    #[test]
     fn never_uses_legacy_polling_when_relay_lacks_wss() {
         #[derive(Clone, Default)]
         struct OldRelayState {
@@ -1481,7 +1563,12 @@ mod tests {
             (addr, tx)
         });
 
-        let remote = Remote::new("http://127.0.0.1:1".into(), None, [7u8; 32], "bridge".into());
+        let remote = Remote::new(
+            "http://127.0.0.1:1".into(),
+            None,
+            [7u8; 32],
+            "bridge".into(),
+        );
         remote
             .connect(&format!("http://{addr}"), "x".repeat(64))
             .unwrap();
@@ -1543,7 +1630,12 @@ mod tests {
             (addr, tx)
         });
 
-        let remote = Remote::new("http://127.0.0.1:1".into(), None, [9u8; 32], "bridge".into());
+        let remote = Remote::new(
+            "http://127.0.0.1:1".into(),
+            None,
+            [9u8; 32],
+            "bridge".into(),
+        );
         remote
             .connect(&format!("http://{addr}"), "x".repeat(64))
             .unwrap();

@@ -80,6 +80,21 @@ impl Language {
         result
     }
 
+    pub(super) fn elapsed(self, seconds: u64, running: bool) -> String {
+        let duration = [
+            (seconds / 3600, "{count} 小时"),
+            (seconds / 60 % 60, "{count} 分钟"),
+            (seconds % 60, "{count} 秒"),
+        ]
+        .into_iter()
+        .filter(|(value, unit)| *value > 0 || (seconds == 0 && *unit == "{count} 秒"))
+        .map(|(value, unit)| self.format(unit, &[("count", &value.to_string())]))
+        .collect::<Vec<_>>()
+        .join(" ");
+        let pattern = if running { "已运行 {duration}" } else { "用时 {duration}" };
+        self.format(pattern, &[("duration", &duration)])
+    }
+
     pub(super) fn quota_window(self, source: &str) -> Cow<'_, str> {
         if self == Self::Chinese {
             return source.into();

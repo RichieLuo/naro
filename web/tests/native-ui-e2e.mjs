@@ -24,6 +24,12 @@ const server = createServer(async (req,res) => {
     const provider = p.split("/")[3];
     if (p === "/api/access") data = {paired:true,online:true,name:"Naro UI acceptance"};
     else if (p === "/api/activity") data = {running:[],finished:[]};
+    else if (p === "/api/fs/list") {
+      const directory = url.searchParams.get("path") || "/private";
+      data = {path:directory,parent:directory === "/private" ? "/" : "/private",home:"/private",truncated:false,
+        entries:directory === "/private" ? [{name:"extra-project",path:"/private/extra-project",dir:true}] : []};
+    }
+    else if (p === "/api/fs/search") data = {items:[],truncated:false};
     else if (/^\/api\/sessions\/[^/]+$/.test(p)) data = {sessions:sessions.filter(s=>s.provider===provider).map(s=>({...s,title:names.get(s.id)||s.title}))};
     else if (p.endsWith("/actions")) {
       let text=""; for await (const part of req) text+=part;
@@ -57,6 +63,31 @@ await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
 const origin="http://127.0.0.1:"+server.address().port;
 const browsers=[["chromium",chromium,{channel:"chrome"}]];
 if(process.env.WEBKIT_EXECUTABLE)browsers.push(["webkit",webkit,{executablePath:process.env.WEBKIT_EXECUTABLE}]);
+const devicesOnly = process.argv.includes("--devices-only");
+async function checkDeviceList(browser) {
+  const accountId = "a".repeat(32), offlineId = "b".repeat(32), savedId = "c".repeat(32);
+  const devicePath = id => `/devices/${id}/`;
+  const page = await browser.newPage({serviceWorkers:"block", viewport:{width:1280,height:874}});
+  try {
+    await page.addInitScript(({accountPath, savedPath}) => {
+      localStorage.setItem("narolink.devices", JSON.stringify({[accountPath]:"Old name", [savedPath]:"Saved computer"}));
+    }, {accountPath:devicePath(accountId), savedPath:devicePath(savedId)});
+    await page.route("**/api/access", route => route.fulfill({json:{remote:true,paired:true,online:true,name:"Current computer"}}));
+    await page.route("**/api/account", route => route.fulfill({json:{provider:"github",devices:[
+      {id:accountId,name:"Account computer",online:true},
+      {id:offlineId,name:"Offline computer",online:false},
+      {id:accountId,name:"Duplicate",online:false},
+    ]}}));
+    await page.goto(origin);
+    await page.locator("#switch-device").click();
+    const rows = page.locator("#saved-devices .saved-device");
+    assert.deepEqual(await rows.locator("small").allTextContents(), ["在线", "离线", "离线", "在线"]);
+    assert.deepEqual(await rows.allTextContents(), ["Account computer在线", "Offline computer离线", "Saved computer离线", "Current computer在线"]);
+    assert.equal(await rows.first().getAttribute("href"), devicePath(accountId));
+    assert.equal(await rows.nth(1).isDisabled(), true);
+    assert.equal(await rows.last().getAttribute("aria-current"), "page");
+  } finally { await page.close(); }
+}
 async function settled(page) {
   await page.waitForFunction(() => !document.querySelector("#rail").classList.contains("open") && getComputedStyle(document.querySelector("#rail")).visibility === "hidden" || innerWidth > 740);
   await page.evaluate(async () => { await document.fonts.ready; await Promise.all(document.getAnimations().filter(a => a.effect?.getTiming().iterations !== Infinity).map(a => a.finished.catch(()=>{}))); });
@@ -83,6 +114,9 @@ try {
   for(const [engineName,engine,options] of browsers) {
     const browser=await engine.launch({headless:true,...options});
     try {
+      await checkDeviceList(browser);
+      console.log(`${engineName}: device deduplication, availability and navigation passed`);
+      if (devicesOnly) continue;
       for(const width of [402,1280]) {
         names=new Map();goal={objective:"修复会话列表的加载问题",tokenBudget:5000,tokensUsed:120,status:"active"};
         const page=await browser.newPage({viewport:{width,height:874},serviceWorkers:"block",colorScheme:"light"});
@@ -98,9 +132,15 @@ try {
         await settled(page);
         assert.equal((await welcomeTitle.boundingBox()).y,titleTop,"expanding options keeps the new chat heading in place");
         assert.equal(await page.locator("#draft-settings-fields input").count(),0,"Codex has no agent or worktree field");
-        await page.locator("#draft-settings-fields textarea").first().fill("/private/extra-project");
+        await page.locator("#draft-settings-fields").getByRole("button",{name:"选择电脑上的目录",exact:true}).click();
+        const directoryPicker = page.locator(".remote-path-dialog");
+        await directoryPicker.getByRole("button",{name:"浏览电脑文件夹",exact:true}).click();
+        await directoryPicker.getByRole("button",{name:"extra-project"}).click();
+        await directoryPicker.getByRole("button",{name:"添加当前目录",exact:true}).click();
+        await directoryPicker.getByRole("button",{name:"完成",exact:true}).click();
+        await page.locator("#draft-settings-fields .setup-path-chip").getByText("/private/extra-project",{exact:true}).waitFor();
         await page.getByRole("button",{name:"Claude Code",exact:true}).click();
-        assert.equal(await page.locator("#draft-settings-fields textarea").first().inputValue(),"","engine options do not leak");
+        assert.equal(await page.locator("#draft-settings-fields .setup-path-chip").count(),0,"engine options do not leak");
         await page.locator("#draft-settings summary").click();await capture(page,`${engineName}-${width}-setup`);
         if(width<740)await page.locator("#open-drawer").click();
         await page.locator(".project-sessions .session").filter({hasText:"改进会话加载体验"}).click();
@@ -189,5 +229,7 @@ try {
       }
     }finally{await browser.close();}
   }
-  assert.ok(calls.some(c=>c.action==="rename"));assert.ok(calls.some(c=>c.action==="checkpoint_preview"));
+  if (!devicesOnly) {
+    assert.ok(calls.some(c=>c.action==="rename"));assert.ok(calls.some(c=>c.action==="checkpoint_preview"));
+  }
 }finally{await new Promise(resolve=>server.close(resolve));}

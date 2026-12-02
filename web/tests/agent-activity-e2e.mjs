@@ -1,0 +1,234 @@
+import assert from "node:assert/strict";
+import {mkdir, readFile} from "node:fs/promises";
+import {createServer} from "node:http";
+import {pathToFileURL} from "node:url";
+import path from "node:path";
+
+const {chromium, webkit} = await import(process.env.PLAYWRIGHT_MODULE
+  ? pathToFileURL(path.resolve(process.env.PLAYWRIGHT_MODULE)).href : "playwright");
+const root = new URL("../public/", import.meta.url);
+const screenshots = process.env.NARO_UI_SCREENSHOTS;
+if (screenshots) await mkdir(screenshots, {recursive: true});
+
+const session = {provider: "codex", id: "parent", title: "Naro 检查", cwd: "/workspace/naro", updated: 1700000000};
+const legacy = {...session, id: "legacy", title: "旧版智能体"};
+const teamSession = {...session, id: "team", title: "已恢复智能体团队"};
+const agents = [
+  {id: "ios", name: "iOS", description: "核对手机界面。", status: "running"},
+  {id: "web", name: "Web", description: "检查网页端。", status: "complete"},
+  {id: "relay", name: "Relay", description: "分析中继连接。", status: "started"},
+];
+const transcript = (messages, revision) => ({messages, revision, model: "test-model"});
+const reply = {role: "assistant", turn_id: "turn", text: "先检查。随后汇总。", work: {
+  agents,
+  agent_activity: [{id: "spawn", action: "spawn", agent_ids: ["ios", "web", "relay"], text_offset: 4}],
+}, rendered: {sections: [{offset: 0, rendered: {html: "<p>先检查。随后汇总。</p>"}}]}};
+let detailRequests = 0;
+let parentFinished = false;
+const streams = new Set();
+const run = {id: "test-run", session_id: session.id, provider: "codex", title: session.title, prompt: "实际进度", status: "running"};
+const quietRun = {...run, id: "quiet-run", session_id: teamSession.id, title: teamSession.title, prompt: "安装后重新核对"};
+const quietSnapshot = {...quietRun, replies: [{after: null, text: "正在核对安装结果。"}], follow_ups: []};
+const followUp = {after: "next", text: "接着核对。", work: {
+  steps: [{id: "command", kind: "command", text: "pwd", status: "complete", text_offset: 0}],
+  agent_activity: [{id: "message", action: "message", agent_ids: ["ios"], text_offset: 0, step_index: 1}],
+}};
+const snapshot = {...run, turn_elapsed_ms: 24000, replies: [{...reply, after: null}, followUp],
+  follow_ups: [{id: "next", prompt: "再检查一次", delivery: "sent", mode: "steer"}]};
+const completed = {...snapshot, turn_elapsed_ms: 31000, replies: [{...reply, after: null, work: {...reply.work, agents: [
+  {...agents[0], status: "complete"}, ...agents.slice(1),
+]}}, followUp]};
+const finishedParent = {...completed, status: "complete", turn_elapsed_ms: 65000};
+const recordedParent = transcript([
+  {role: "user", text: snapshot.prompt}, completed.replies[0],
+  {role: "user", text: snapshot.follow_ups[0].prompt}, {...followUp, role: "assistant"},
+], "4");
+
+const server = createServer(async (req, res) => {
+  const pathname = new URL(req.url, "http://localhost").pathname;
+  if (pathname.startsWith("/api/")) {
+    let body;
+    if (pathname === "/api/access") body = {paired: true, online: true, name: "测试电脑"};
+    else if (pathname === "/api/activity") body = {running: parentFinished ? [quietRun] : [run, quietRun], finished: []};
+    else if (pathname === "/api/runs/test-run/events" || pathname === "/api/runs/quiet-run/events") {
+      res.writeHead(200, {"Content-Type": "text/event-stream", "Cache-Control": "no-cache"});
+      res.write(`event: snapshot\ndata: ${JSON.stringify(pathname.includes("quiet-run") ? quietSnapshot : snapshot)}\n\n`);
+      if (!pathname.includes("quiet-run")) streams.add(res);
+      req.on("close", () => streams.delete(res));
+      return;
+    } else if (pathname === "/api/runs/test-run") body = parentFinished ? finishedParent : snapshot;
+    else if (pathname === "/api/runs/quiet-run") body = quietSnapshot;
+    else if (pathname === "/api/sessions/codex") body = {sessions: [session, legacy, teamSession]};
+    else if (pathname === "/api/sessions/codex/parent") body = {session, active: parentFinished ? null : run,
+      transcript: parentFinished ? recordedParent : transcript([], "1")};
+    else if (pathname === "/api/sessions/codex/legacy") body = {session: legacy, active: null,
+      transcript: transcript([
+        {role: "assistant", turn_id: "legacy-first", text: "已检查手机端。", work: {agents: [agents[0]]}},
+        {role: "assistant", turn_id: "legacy-last", text: "已委派整理工作。", work: {agents: [{...agents[1], id: "legacy-web"}]}},
+      ], "2")};
+    else if (pathname === "/api/sessions/codex/team") body = {session: teamSession, active: quietRun, transcript: {
+      ...transcript([{role: "assistant", turn_id: "install", text: "两位智能体参与本轮安装。",
+        work: {agents: [agents[0], agents[2]]}}], "3"),
+      agents,
+    }};
+    else if (pathname === "/api/sessions/codex/parent/agents/ios") {
+      detailRequests++;
+      body = {agent: agents[0], elapsed_seconds: 6, messages: [
+        {id: "task", role: "user", text: "核对手机界面。"},
+        {id: "reply", role: "assistant", text: detailRequests > 1 ? "已看到更新。" : "正在核对可见状态。"},
+      ]};
+    } else if (pathname === "/api/sessions/codex/legacy/agents/legacy-web") {
+      res.statusCode = 404;
+      body = {error: "Not found"};
+    } else if (pathname.startsWith("/api/sessions/")) body = {sessions: []};
+    else if (pathname.startsWith("/api/models/")) body = {models: [{id: "test-model", label: "Test model"}], default_model: "test-model"};
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify(body ?? null));
+    return;
+  }
+  try {
+    const name = pathname === "/" ? "index.html" : pathname.slice(1);
+    const contentType = {".html": "text/html", ".js": "text/javascript", ".json": "application/json", ".css": "text/css"};
+    res.setHeader("Content-Type", contentType[path.extname(name)] || "application/octet-stream");
+    res.end(await readFile(new URL(name, root)));
+  } catch {
+    res.writeHead(404).end();
+  }
+});
+await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+const origin = `http://127.0.0.1:${server.address().port}`;
+
+async function capture(page, name) {
+  if (screenshots) await page.screenshot({path: path.join(screenshots, `${name}.png`), animations: "disabled"});
+}
+
+const browsers = [["chrome", chromium, {channel: "chrome"}]];
+if (process.env.WEBKIT_EXECUTABLE) browsers.push(["webkit", webkit, {executablePath: process.env.WEBKIT_EXECUTABLE}]);
+try {
+  for (const [name, engine, options] of browsers) {
+    const browser = await engine.launch(options);
+    try {
+      for (const width of [390, 1280]) {
+        detailRequests = 0;
+        parentFinished = false;
+        const page = await browser.newPage({viewport: {width, height: 844}, serviceWorkers: "block", reducedMotion: "reduce"});
+        const errors = [];
+        page.on("pageerror", error => errors.push(error.message));
+        await page.goto(origin);
+        await page.locator("#workspace").waitFor();
+        if (width < 740) await page.locator("#open-drawer").click();
+        await page.locator(".project-sessions .session").filter({hasText: session.title}).click();
+
+        const activity = page.locator("#live .turn-agents");
+        const spawn = activity.getByText("已创建 3 个智能体", {exact: true});
+        const messageAgent = page.locator("#live").getByRole("button", {name: "已发送消息给 1 个智能体", exact: true});
+        await spawn.waitFor();
+        const timer = page.locator("#live").getByRole("timer");
+        await timer.waitFor();
+        const initialTime = await timer.textContent();
+        assert.match(initialTime, /^已运行 \d+ 秒$/);
+        assert.ok(Number(initialTime.match(/\d+/)[0]) >= 24, "opening a running turn resumes from the host's elapsed time");
+        await page.waitForFunction(before => {
+          const current = document.querySelector("#live [role=timer]")?.textContent;
+          return current && current !== before;
+        }, initialTime);
+        assert.equal(await activity.count(), 1);
+        assert.equal(await activity.first().evaluate(el => el.open), false);
+        assert.deepEqual(await activity.first().evaluate(el => [el.previousElementSibling.textContent, el.nextElementSibling.textContent]),
+          ["先检查。", "随后汇总。"], "agent activity follows the matching reply text only once");
+        assert.ok(await messageAgent.evaluate(el => el.previousElementSibling.classList.contains("turn-work")),
+          "same-offset collaboration and tools retain their execution order");
+        assert.equal(await page.locator("#agent-count").textContent(), "3 个智能体", "agents with the same id in follow-ups count once");
+        const toggle = page.locator("#agent-toggle");
+        const capsule = await toggle.evaluate(async button => {
+          await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          const surface = button.firstElementChild;
+          const style = getComputedStyle(surface);
+          return {target: button.offsetHeight, visual: surface.offsetHeight,
+            blur: style.backdropFilter || style.webkitBackdropFilter,
+            overlap: document.querySelector("#conversation").getBoundingClientRect().bottom - surface.getBoundingClientRect().top};
+        });
+        assert.ok(capsule.visual >= 27 && capsule.visual <= 31 && capsule.target >= 44);
+        assert.match(capsule.blur, /blur\(/);
+        assert.ok(capsule.overlap > capsule.visual * .75, "the glass samples the scrolling conversation under the capsule");
+        await capture(page, `${name}-${width}-activity`);
+
+        await toggle.click();
+        const list = page.locator("#agent-popover");
+        await list.waitFor();
+        assert.deepEqual(await list.locator(".agent-task-status").allTextContents(), ["正在处理", "已完成", "已启动"]);
+        assert.ok(await toggle.evaluate(el => {
+          const style = getComputedStyle(el.firstElementChild);
+          return style.color !== style.backgroundColor;
+        }));
+        await capture(page, `${name}-${width}-agents`);
+        await page.keyboard.press("Escape");
+        assert.equal(await list.isVisible(), false);
+        await toggle.click();
+        await list.getByRole("button", {name: /iOS/}).click();
+
+        const dialog = page.locator("#agent-detail");
+        await dialog.getByText("正在核对可见状态。", {exact: true}).waitFor();
+        assert.equal(await dialog.getByText("核对手机界面。", {exact: true}).count(), 1);
+        assert.match(await dialog.locator("#agent-detail-progress").textContent(), /正在处理.*已运行 6 秒/);
+        assert.equal(await dialog.locator("#agent-detail-context").textContent(), "naro · 测试电脑");
+        await page.waitForFunction(() => {
+          const transform = getComputedStyle(document.querySelector("#agent-detail")).transform;
+          return transform === "none" || new DOMMatrix(transform).isIdentity;
+        });
+        const bounds = await dialog.boundingBox();
+        assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= width + 1);
+        if (width < 740) {
+          assert.ok(Math.abs(bounds.y + bounds.height - 844) < 1, "mobile detail is a bottom sheet");
+          assert.ok(Math.abs(bounds.width - width) < 1, "mobile detail spans the viewport");
+        }
+        await capture(page, `${name}-${width}-detail`);
+        await dialog.getByText("已看到更新。", {exact: true}).waitFor();
+        for (const stream of streams) stream.write(`event: snapshot\ndata: ${JSON.stringify(completed)}\n\n`);
+        await dialog.locator("#agent-detail-progress").filter({hasText: "已完成"}).waitFor();
+        await page.locator("#agent-detail-close").click();
+        assert.equal(await list.isVisible(), false);
+        await messageAgent.click();
+        await dialog.getByRole("heading", {name: "iOS"}).waitFor();
+        await page.locator("#agent-detail-close").click();
+        await spawn.click();
+        await activity.first().getByRole("button", {name: /iOS/}).click();
+        await dialog.getByText("已看到更新。", {exact: true}).waitFor();
+        await page.locator("#agent-detail-close").click();
+
+        parentFinished = true;
+        for (const stream of streams) stream.write(`event: snapshot\ndata: ${JSON.stringify(finishedParent)}\n\n`);
+        await page.locator("#messages").getByText(followUp.text, {exact: true}).waitFor();
+        await page.locator("#live").getByText("用时 1 分钟 5 秒", {exact: true}).waitFor();
+        assert.equal(await timer.count(), 0, "history replacement preserves the final time without a live timer");
+
+        if (width < 740) await page.locator("#open-drawer").click();
+        await page.locator(".project-sessions .session").filter({hasText: legacy.title}).click();
+        await page.locator("#messages").getByText("1 个智能体活动", {exact: true}).last().waitFor();
+        await page.getByRole("button", {name: "2 个智能体", exact: true}).waitFor();
+        await toggle.click();
+        await list.getByRole("button", {name: /Web/}).click();
+        await dialog.getByText("暂时无法读取智能体对话", {exact: true}).waitFor();
+        await dialog.getByText("检查网页端。", {exact: true}).waitFor();
+        await page.locator("#agent-detail-close").click();
+
+        if (width < 740) await page.locator("#open-drawer").click();
+        await page.locator(".project-sessions .session").filter({hasText: teamSession.title}).click();
+        await page.locator("#live").getByText("正在核对安装结果。", {exact: true}).waitFor();
+        assert.equal(await timer.count(), 0, "older hosts can omit timing data");
+        await page.getByRole("button", {name: "3 个智能体", exact: true}).waitFor();
+        await toggle.click();
+        assert.deepEqual(await list.locator(".agent-task-name").allTextContents(), ["iOS", "Web", "Relay"],
+          "the full roster remains available while a turn runs without any new agent activity");
+        assert.deepEqual(errors, []);
+        await page.close();
+        console.log(`${name} ${width}px: agent activity, detail, live refresh, full roster and older host fallback passed`);
+      }
+    } finally {
+      await browser.close();
+    }
+  }
+} finally {
+  for (const stream of streams) stream.end();
+  await new Promise(resolve => server.close(resolve));
+}

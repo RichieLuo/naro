@@ -1,10 +1,11 @@
-use super::{ComposerDraft, RemoteClient, RunCommand, SendFailure};
+use super::{ComposerDraft, HistoryError, RemoteClient, RunCommand, SendFailure};
 use crate::{
     engine::{
         self, CodexQuotaResetOutcome, Inventory, ModelCatalog, Provider, Quota, Session,
         SessionAction, Transcript, TurnRequest, attachments::ImageAttachment, usage::UsageReport,
+        work::AgentDetail,
     },
-    service::{PermissionTarget, RunSummary, SendMode, Service},
+    service::{AttentionRead, PermissionTarget, RunSummary, SendMode, Service, SessionAttention},
 };
 use serde_json::Value;
 
@@ -14,6 +15,20 @@ pub(super) enum Workspace {
 }
 
 impl Workspace {
+    pub fn acknowledge_attention(
+        &self,
+        target: &SessionAttention,
+        read: &AttentionRead,
+    ) -> Result<(), String> {
+        match (self, target.session_id.as_deref()) {
+            (Self::Local(service), Some(id)) => {
+                service.acknowledge_attention(target.provider, id, read)
+            }
+            (Self::Local(service), None) => service.acknowledge_run_attention(&target.run_id, read),
+            (Self::Remote(remote), _) => remote.acknowledge_attention(target, read),
+        }
+    }
+
     pub fn inventory(&self, provider: Provider, refresh: bool) -> Result<Inventory, String> {
         match self {
             Self::Local(service) => service.inventory(provider, refresh),
@@ -119,19 +134,43 @@ impl Workspace {
         }
     }
 
+    pub fn cached_transcript(&self, provider: Provider, id: &str) -> Option<Transcript> {
+        match self {
+            Self::Local(service) => service.cached_transcript(provider, id),
+            Self::Remote(remote) => remote.cached_transcript(provider, id),
+        }
+    }
+
     pub fn history(
         &self,
         provider: Provider,
         id: &str,
         refresh: bool,
-    ) -> Result<(Session, Transcript), String> {
+        since: Option<&str>,
+    ) -> Result<(Session, Option<Transcript>, Option<RunSummary>), HistoryError> {
         match self {
             Self::Local(service) => {
                 let session = service.session(provider, id)?;
                 let transcript = service.transcript(&session, refresh)?;
-                Ok((session, transcript))
+                let active = service.active_run(session.provider, &session.id);
+                Ok((session, Some(transcript), active))
             }
-            Self::Remote(remote) => remote.history(provider, id, refresh),
+            Self::Remote(remote) => remote.history(provider, id, refresh, since),
+        }
+    }
+
+    pub fn agent_detail(
+        &self,
+        provider: Provider,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Result<AgentDetail, String> {
+        match self {
+            Self::Local(service) => {
+                let session = service.session(provider, session_id)?;
+                service.agent_detail(&session, agent_id)
+            }
+            Self::Remote(remote) => remote.agent_detail(provider, session_id, agent_id),
         }
     }
 
@@ -178,6 +217,7 @@ impl Workspace {
                 .map_err(SendFailure::rejected)?
                 .follow_up_with_attachments(
                     mode,
+                    Some(request.provider),
                     request.prompt,
                     images,
                     request.local_files,
@@ -190,6 +230,7 @@ impl Workspace {
                 .follow_up(
                     id,
                     mode,
+                    Some(request.provider),
                     request.prompt,
                     images,
                     Some(request.options),
@@ -223,12 +264,19 @@ impl Workspace {
                     RunCommand::Steer(message_id) => run.steer_queued(message_id)?,
                     RunCommand::Withdraw(message_id) => {
                         let draft = run.withdraw_queued(message_id, true)?;
+                        let selection = draft.options.map(|opts| super::ModelSelection {
+                            model: opts.model,
+                            reasoning_effort: opts.reasoning_effort,
+                            fast_mode: opts.fast_mode,
+                        });
                         return Ok(Some(ComposerDraft {
                             text: draft.prompt,
                             images: draft.images,
                             local_files: draft.local_files,
                             startup: Default::default(),
                             withdrawn: true,
+                            provider: draft.provider,
+                            selection,
                         }));
                     }
                 }
@@ -248,13 +296,20 @@ impl Workspace {
                 } => remote.answer(id, question_id, answers.clone())?,
                 RunCommand::Steer(message_id) => remote.steer_queued(id, message_id)?,
                 RunCommand::Withdraw(message_id) => {
-                    let (text, images) = remote.withdraw_queued(id, message_id)?;
+                    let (text, images, provider, options) = remote.withdraw_queued(id, message_id)?;
+                    let selection = options.map(|opts| super::ModelSelection {
+                        model: opts.model,
+                        reasoning_effort: opts.reasoning_effort,
+                        fast_mode: opts.fast_mode,
+                    });
                     return Ok(Some(ComposerDraft {
                         text,
                         images,
                         local_files: Vec::new(),
                         startup: Default::default(),
                         withdrawn: true,
+                        provider,
+                        selection,
                     }));
                 }
             },

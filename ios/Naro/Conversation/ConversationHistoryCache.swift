@@ -25,6 +25,7 @@ actor ConversationHistoryCache {
     private let maxEntryBytes = 24 * 1024 * 1024
     private let maxBytes = 96 * 1024 * 1024
     private let maxEntries = 64
+    private var recent: [(key: Key, report: JSON, bytes: Int)] = []
     private var requests: [Key: UUID] = [:]
 
     nonisolated static func scope(address: URL, pairing: String) -> String {
@@ -37,10 +38,17 @@ actor ConversationHistoryCache {
 
     func read(_ key: Key) -> JSON? {
         let url = file(for: key)
+        if let index = recent.firstIndex(where: { $0.key == key }) {
+            let entry = recent.remove(at: index)
+            recent.append(entry)
+            touch(url)
+            return entry.report
+        }
         guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= maxEntryBytes,
               let data = try? Data(contentsOf: url), let report = try? JSONDecoder().decode(JSON.self, from: data) else {
             return nil
         }
+        remember(report, for: key, bytes: size)
         touch(url)
         return report
     }
@@ -59,15 +67,18 @@ actor ConversationHistoryCache {
         case .unchanged:
             break
         case .remove:
+            recent.removeAll { $0.key == key }
             try? fileManager.removeItem(at: url)
         case .replace(let report):
             let encoder = JSONEncoder()
             encoder.outputFormatting = .withoutEscapingSlashes
             guard let data = try? encoder.encode(report) else { return }
             guard data.count <= maxEntryBytes else {
+                recent.removeAll { $0.key == key }
                 try? fileManager.removeItem(at: url)
                 return
             }
+            remember(report, for: key, bytes: data.count)
             do {
                 try fileManager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
                 try data.write(to: url, options: [.atomic, .completeFileProtection])
@@ -79,8 +90,17 @@ actor ConversationHistoryCache {
     }
 
     func remove(scope: String) {
+        recent.removeAll { $0.key.scope == scope }
         requests = requests.filter { $0.key.scope != scope }
         try? fileManager.removeItem(at: directory.appending(path: scope, directoryHint: .isDirectory))
+    }
+
+    private func remember(_ report: JSON, for key: Key, bytes: Int) {
+        recent.removeAll { $0.key == key }
+        recent.append((key, report, bytes))
+        while recent.count > 8 || recent.reduce(0, { $0 + $1.bytes }) > 32 * 1024 * 1024 {
+            recent.removeFirst()
+        }
     }
 
     private func file(for key: Key) -> URL {

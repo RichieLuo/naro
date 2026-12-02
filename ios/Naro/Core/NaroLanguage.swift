@@ -25,6 +25,12 @@ enum NaroLanguage: String, CaseIterable, Identifiable {
         }
     }
 
+    func elapsedLabel(_ seconds: Int, running: Bool) -> String {
+        let style = Duration.UnitsFormatStyle(allowedUnits: [.hours, .minutes, .seconds], width: .abbreviated)
+        let duration = Duration.seconds(max(0, seconds)).formatted(style.locale(locale))
+        return self(running ? "已运行 {duration}" : "用时 {duration}", ["duration": duration])
+    }
+
     private static let translations: [String: [String]] = {
         guard let url = Bundle.main.url(forResource: "i18n", withExtension: "json"),
               let data = try? Data(contentsOf: url),

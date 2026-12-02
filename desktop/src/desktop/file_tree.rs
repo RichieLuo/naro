@@ -1,6 +1,8 @@
 //! Desktop workspace directory tree, shown as a right-hand split panel.
 use super::{
-    Language, git::status_color, markdown,
+    Language,
+    git::status_color,
+    markdown,
     style::{Icon, Palette, show_side_panel},
 };
 use crate::git::GitStatus;
@@ -232,8 +234,8 @@ impl FileTree {
                                 }
                                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                     ui.spacing_mut().item_spacing.x = 7.;
-                                    let (rect, _) = ui
-                                        .allocate_exact_size(vec2(16., 16.), Sense::hover());
+                                    let (rect, _) =
+                                        ui.allocate_exact_size(vec2(16., 16.), Sense::hover());
                                     Icon::Folder.paint(ui.painter(), rect.center(), palette.accent);
                                     let name = root
                                         .as_deref()
@@ -306,23 +308,36 @@ impl FileTree {
                                         painter.rect_filled(
                                             rect.shrink2(vec2(6., 1.)),
                                             5,
-                                            if highlight { palette.tint } else { palette.soft },
+                                            if highlight {
+                                                palette.tint
+                                            } else {
+                                                palette.soft
+                                            },
                                         );
                                     }
                                     let left = row_left(rect, *depth);
                                     if entry.dir {
-                                        let chevron = if *expanded { Icon::Down } else { Icon::Right };
+                                        let chevron =
+                                            if *expanded { Icon::Down } else { Icon::Right };
                                         chevron.paint(
                                             painter,
                                             pos2(left + 7., rect.center().y),
                                             palette.muted,
                                         );
                                     }
-                                    let icon = if entry.dir { Icon::Folder } else { Icon::Document };
+                                    let icon = if entry.dir {
+                                        Icon::Folder
+                                    } else {
+                                        Icon::Document
+                                    };
                                     icon.paint(
                                         painter,
                                         pos2(left + 28., rect.center().y),
-                                        if entry.dir { palette.accent } else { palette.muted },
+                                        if entry.dir {
+                                            palette.accent
+                                        } else {
+                                            palette.muted
+                                        },
                                     );
                                     let color = mark.map_or(palette.ink, |mark| {
                                         status_color(&mark[..1.min(mark.len())], palette)
@@ -357,13 +372,17 @@ impl FileTree {
                                         if entry.dir {
                                             toggle = Some(entry.path.clone());
                                         } else {
-                                            command = Some(TreeCommand::OpenFile(entry.path.clone()));
+                                            command =
+                                                Some(TreeCommand::OpenFile(entry.path.clone()));
                                         }
                                     }
                                     response.context_menu(|ui| {
-                                        if ui.button(language.text("在文件夹中显示")).clicked() {
+                                        if ui.button(language.text("在文件夹中显示")).clicked()
+                                        {
                                             let path = entry.path.clone();
-                                            std::thread::spawn(move || markdown::reveal_file(&path));
+                                            std::thread::spawn(move || {
+                                                markdown::reveal_file(&path)
+                                            });
                                             ui.close();
                                         }
                                         if ui.button(language.text("复制路径")).clicked() {
@@ -430,7 +449,8 @@ fn read_directory(dir: &Path) -> Listing {
         let dir = entry
             .file_type()
             .map(|kind| {
-                kind.is_dir() || (kind.is_symlink() && fs::metadata(&path).is_ok_and(|m| m.is_dir()))
+                kind.is_dir()
+                    || (kind.is_symlink() && fs::metadata(&path).is_ok_and(|m| m.is_dir()))
             })
             .unwrap_or(false);
         items.push(Entry { path, name, dir });
@@ -464,7 +484,10 @@ fn build_marks(root: &Path, status: &GitStatus) -> Marks {
     ];
     for (changes, forced) in groups {
         for change in changes {
-            let Ok(relative) = git_root.join(&change.path).strip_prefix(&canonical).map(Path::to_owned)
+            let Ok(relative) = git_root
+                .join(&change.path)
+                .strip_prefix(&canonical)
+                .map(Path::to_owned)
             else {
                 continue;
             };

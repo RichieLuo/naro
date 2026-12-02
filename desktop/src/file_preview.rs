@@ -102,10 +102,28 @@ pub(crate) fn local_file(target: &str, cwd: &Path) -> Option<PathBuf> {
     } else {
         Url::from_directory_path(cwd).ok()?.join(target).ok()?
     };
-    if url.scheme() == "file" && url.host_str().is_none() {
-        return url.to_file_path().ok();
+    match url.scheme() {
+        "sandbox" => sandbox_file(&url),
+        "file" if url.host_str().is_none() => url.to_file_path().ok(),
+        _ => None,
     }
-    None
+}
+
+pub(crate) fn sandbox_file(url: &Url) -> Option<PathBuf> {
+    let path = url.path();
+    if url.scheme() != "sandbox"
+        || url.host_str().is_some()
+        || !path.starts_with('/')
+        || path.starts_with("//")
+        || path.contains('\\')
+    {
+        return None;
+    }
+    let file = Url::parse(&format!("file://{path}")).ok()?;
+    if file.host_str().is_some() {
+        return None;
+    }
+    file.to_file_path().ok()
 }
 
 #[cfg(test)]

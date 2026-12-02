@@ -298,6 +298,7 @@ impl GitPanel {
                 diff_loading: self.diff_loading,
                 diff_error: self.diff_error.as_deref(),
                 action_pending: self.action_pending,
+                snapshot: false,
             },
         );
         match outcome {

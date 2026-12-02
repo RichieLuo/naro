@@ -610,7 +610,10 @@ impl Auth {
             if let Some(existing) = &state.invite
                 && matches!(existing.state, InviteState::PendingApproval(_))
             {
-                return Err((StatusCode::CONFLICT, "目标电脑已有待确认的授权请求，请先处理"));
+                return Err((
+                    StatusCode::CONFLICT,
+                    "目标电脑已有待确认的授权请求，请先处理",
+                ));
             }
             String::new()
         } else {
@@ -624,7 +627,10 @@ impl Auth {
                 return Err((StatusCode::CONFLICT, "此配对邀请已被使用或正在等待确认"));
             }
             if !constant_time_eq(invite.invite_id.as_bytes(), req.invite_id.as_bytes())
-                || !constant_time_eq(invite.invite_secret.as_bytes(), req.invite_secret.as_bytes())
+                || !constant_time_eq(
+                    invite.invite_secret.as_bytes(),
+                    req.invite_secret.as_bytes(),
+                )
             {
                 return Err((StatusCode::UNAUTHORIZED, "配对邀请无效或已过期"));
             }
@@ -724,12 +730,16 @@ impl Auth {
             if let Some(existing) = &state.invite
                 && matches!(existing.state, InviteState::PendingApproval(_))
             {
-                return Err((StatusCode::CONFLICT, "目标电脑已有待确认的授权请求，请先处理"));
+                return Err((
+                    StatusCode::CONFLICT,
+                    "目标电脑已有待确认的授权请求，请先处理",
+                ));
             }
             state.invite = Some(ActiveInvite {
                 invite_id: String::new(),
                 invite_secret: String::new(),
-                expires_at_instant: Instant::now() + Duration::from_secs(DEFAULT_PAIRING_WINDOW_SECS),
+                expires_at_instant: Instant::now()
+                    + Duration::from_secs(DEFAULT_PAIRING_WINDOW_SECS),
                 expires_at_unix: now() + DEFAULT_PAIRING_WINDOW_SECS,
                 state: InviteState::PendingApproval(pending_pairing),
             });
@@ -739,7 +749,10 @@ impl Auth {
                 return Err((StatusCode::GONE, "配对邀请已关闭或过期"));
             };
             if !constant_time_eq(invite.invite_id.as_bytes(), req.invite_id.as_bytes())
-                || !constant_time_eq(invite.invite_secret.as_bytes(), req.invite_secret.as_bytes())
+                || !constant_time_eq(
+                    invite.invite_secret.as_bytes(),
+                    req.invite_secret.as_bytes(),
+                )
             {
                 return Err((StatusCode::UNAUTHORIZED, "配对邀请无效或已过期"));
             }
@@ -1051,9 +1064,13 @@ impl Auth {
             ));
         }
 
-        let pub_bytes = URL_SAFE_NO_PAD
-            .decode(&client.public_key)
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "internal_error", "公钥损坏"))?;
+        let pub_bytes = URL_SAFE_NO_PAD.decode(&client.public_key).map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "公钥损坏",
+            )
+        })?;
         let sig_bytes = URL_SAFE_NO_PAD
             .decode(req.signature.trim())
             .map_err(|_| (StatusCode::BAD_REQUEST, "invalid_signature", "签名格式无效"))?;
@@ -1274,18 +1291,29 @@ fn compute_verification_code(
     format!("{:03}-{:03}", num / 1000, num % 1000)
 }
 
-fn validate_public_key(alg: &str, b64: &str) -> Result<(&'static str, Vec<u8>), (StatusCode, &'static str)> {
+fn validate_public_key(
+    alg: &str,
+    b64: &str,
+) -> Result<(&'static str, Vec<u8>), (StatusCode, &'static str)> {
     let bytes = URL_SAFE_NO_PAD
         .decode(b64.trim())
         .map_err(|_| (StatusCode::BAD_REQUEST, "客户端公钥编码无效"))?;
     match alg.trim() {
         "ed25519" if bytes.len() == 32 => Ok(("ed25519", bytes)),
         "p256" if bytes.len() == 65 && bytes[0] == 0x04 => Ok(("p256", bytes)),
-        _ => Err((StatusCode::BAD_REQUEST, "不支持的客户端密钥算法或公钥长度无效")),
+        _ => Err((
+            StatusCode::BAD_REQUEST,
+            "不支持的客户端密钥算法或公钥长度无效",
+        )),
     }
 }
 
-fn verify_signature(alg: &str, pub_bytes: &[u8], message: &[u8], signature: &[u8]) -> Result<(), ()> {
+fn verify_signature(
+    alg: &str,
+    pub_bytes: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> Result<(), ()> {
     match alg {
         "ed25519" => UnparsedPublicKey::new(&ED25519, pub_bytes)
             .verify(message, signature)
@@ -1546,6 +1574,7 @@ fn sanitize_client_type(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "web" => "web".into(),
         "ios" => "ios".into(),
+        "android" => "android".into(),
         "desktop" => "desktop".into(),
         _ => "web".into(),
     }
@@ -1637,7 +1666,10 @@ mod tests {
 
         // Open 2-minute window
         let win = auth
-            .open_pairing_window(DEFAULT_PAIRING_WINDOW_SECS, Some("https://relay.example.test/devices/abc/"))
+            .open_pairing_window(
+                DEFAULT_PAIRING_WINDOW_SECS,
+                Some("https://relay.example.test/devices/abc/"),
+            )
             .unwrap();
         assert!(win.active);
         let invite_id = win.invite_id.unwrap();
@@ -1810,7 +1842,8 @@ mod tests {
         // Revoking immediately rejects existing cookie AND renewal
         assert!(auth.revoke_client(&approved_client.client_id).unwrap());
         assert_eq!(
-            auth.authorized_remote(&headers, "user-owner-1").unwrap_err(),
+            auth.authorized_remote(&headers, "user-owner-1")
+                .unwrap_err(),
             RemoteAuthError::DeviceRevoked
         );
         let renew_err = auth

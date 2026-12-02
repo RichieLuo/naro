@@ -30,13 +30,19 @@ fn invite_input_accepts_only_valid_v2_invite_links() {
     assert!(parse_invite_input(&format!("{base}#pair=00123456")).is_err());
     assert!(parse_invite_input(&base).is_err());
     assert!(parse_invite_input(&format!("{base}?name=mac#invite=v2.{ID}.{secret}")).is_err());
-    assert!(parse_invite_input(&format!("https://user@example.test/#invite=v2.{ID}.{secret}")).is_err());
+    assert!(
+        parse_invite_input(&format!(
+            "https://user@example.test/#invite=v2.{ID}.{secret}"
+        ))
+        .is_err()
+    );
     assert!(parse_invite_input(&format!("http://192.168.1.2/#invite=v2.{ID}.{secret}")).is_err());
 }
 
 #[test]
 fn remote_wire_preserves_work_and_never_converts_host_files_into_local_paths() {
     let transcript: RemoteTranscript = serde_json::from_value(json!({
+        "agents": [{"id": "child", "name": "Runner", "status": "complete"}],
         "messages": [{
             "role": "user", "text": "Look at this", "turn_id": "turn-1",
             "local_files": [{"path": "/private/file.txt", "directory": false}],
@@ -55,6 +61,9 @@ fn remote_wire_preserves_work_and_never_converts_host_files_into_local_paths() {
     }))
     .unwrap();
     let transcript = Transcript::from(transcript);
+    assert_eq!(transcript.agents.as_ref().unwrap()[0].name, "Runner");
+    let older: RemoteTranscript = serde_json::from_value(json!({"messages": []})).unwrap();
+    assert!(Transcript::from(older).agents.is_none());
     assert!(transcript.messages[0].local_files.is_empty());
     assert!(matches!(
         &transcript.messages[0].attachments[0].image,
@@ -122,14 +131,17 @@ fn remote_client_uses_v2_renewal_and_existing_control_endpoints() {
     });
 
     let temp = tempfile::tempdir().unwrap();
-    let identity = super::super::account::DesktopClientIdentity::load_or_create_in(
-        temp.path().to_path_buf(),
+    let identity =
+        super::super::account::DesktopClientIdentity::load_or_create_in(temp.path().to_path_buf())
+            .unwrap();
+    let address = format!("{origin}/devices/{ID}/");
+    let client = RemoteClient::reconnect_authorized_with_identity(
+        &address,
+        SESSION_TOKEN,
+        "client-1",
+        &identity,
     )
     .unwrap();
-    let address = format!("{origin}/devices/{ID}/");
-    let client =
-        RemoteClient::reconnect_authorized_with_identity(&address, SESSION_TOKEN, "client-1", &identity)
-            .unwrap();
     assert_eq!(client.name(), "Test Mac");
     assert_eq!(client.address(), address);
     assert!(
@@ -141,6 +153,9 @@ fn remote_client_uses_v2_renewal_and_existing_control_endpoints() {
     );
     assert!(client.snapshot("missing").unwrap().is_none());
     assert!(client.snapshot("redirect").is_err());
+    let active = client.snapshot("active").unwrap().unwrap();
+    assert_eq!(active.run.active_provider, Some(Provider::Claude));
+    assert_eq!(active.replies()[0].text, "Current reply");
     assert_eq!(client.image("active", 0).unwrap(), b"test png");
     let file = client.file_preview(FILE_KEY).unwrap();
     assert_eq!(file.name, "说明.md");
@@ -173,6 +188,57 @@ fn remote_client_uses_v2_renewal_and_existing_control_endpoints() {
         "其他权限错误"
     );
     client.stop("active").unwrap();
+    let collaborations: Vec<super::super::collaboration::Collaboration> =
+        client.collaboration_get(&["collaborations"]).unwrap();
+    assert_eq!(
+        collaborations[0].parent_session_id.as_deref(),
+        Some("parent-native")
+    );
+    let catalog = client.collaboration_models("codex").unwrap();
+    assert_eq!(catalog.models[0].id, "real-cli-model");
+    let operation_id = uuid::Uuid::new_v4().to_string();
+    let run: super::super::collaboration::Collaboration = client
+        .collaboration_post(
+            &["collaborations", "c", "actions"],
+            &json!({"operation_id":operation_id,"action":"stop"}),
+        )
+        .unwrap();
+    assert_eq!(run.status, "stopped");
+    let profile: super::super::collaboration::Profile = client
+        .collaboration_post(
+            &["helper-profiles"],
+            &json!({"operation_id":uuid::Uuid::new_v4(),
+            "profile":{"provider":"codex","read_only":true}}),
+        )
+        .unwrap();
+    assert_eq!(profile.provider, "codex");
+    let error = client
+        .collaboration_get::<Value>(&["collaborations-denied"])
+        .unwrap_err();
+    assert!(error.starts_with("403"));
+    assert!(super::super::collaboration::is_access_denied(&error));
+
+    let (_, history, _) = client
+        .history(Provider::Codex, "history", false, None)
+        .unwrap();
+    let history = history.unwrap();
+    client.remember_history(Provider::Codex, "history", &history);
+    let cached = client.cached_transcript(Provider::Codex, "history").unwrap();
+    assert_eq!(cached.messages[0].text, "Previously read");
+    assert!(client.cached_transcript(Provider::Claude, "history").is_none());
+    let (_, revalidated, active) = client
+        .history(
+            Provider::Codex,
+            "history",
+            false,
+            cached.revision.as_deref(),
+        )
+        .unwrap();
+    assert!(revalidated.is_none());
+    assert_eq!(active.unwrap().id, "current-run");
+    let revoked = client.history(Provider::Codex, "revoked", false, None).unwrap_err();
+    assert!(revoked.discard_cached);
+    assert!(client.cached_transcript(Provider::Codex, "history").is_none());
 
     shutdown.send(()).unwrap();
     server.join().unwrap();
@@ -221,12 +287,63 @@ async fn device_api(request: Request) -> AxumResponse {
             assert_eq!(request.uri().query(), Some("refresh=true"));
             Json(json!({"sessions": [], "warning": null})).into_response()
         }
+        "api/sessions/codex/history" => {
+            let transcript = match request.uri().query() {
+                Some("refresh=false&since=rev-1") => Value::Null,
+                Some("refresh=false") => json!({
+                    "messages": [{"role":"assistant","text":"Previously read"}],
+                    "revision": "rev-1"
+                }),
+                query => panic!("Unexpected history query: {query:?}"),
+            };
+            Json(json!({
+                "session": {"provider":"codex","id":"history","title":"History","cwd":"/workspace","updated":1},
+                "transcript": transcript,
+                "active": {"provider":"codex","id":"current-run","session_id":"history","title":"History"},
+            })).into_response()
+        }
+        "api/sessions/codex/revoked" => {
+            (StatusCode::UNAUTHORIZED, Json(json!({"error":"Pairing revoked"}))).into_response()
+        }
+        "api/collaborations" => {
+            assert_eq!(request.method(), Method::GET);
+            Json(json!([{"id":"c","parent_provider":"codex","parent_session_id":"parent-native",
+                "helpers":[{"id":"h","profile":{"provider":"codex"},"session_id":"helper-native"}]}])).into_response()
+        }
+        "api/models/codex" => {
+            assert_eq!(request.uri().query(), Some("settings=true&refresh=true"));
+            Json(json!({"models":[{"id":"real-cli-model"}]})).into_response()
+        }
+        "api/collaborations/c/actions" => {
+            assert_eq!(request.method(), Method::POST);
+            assert_origins_match(&request);
+            let body:Value = serde_json::from_slice(&to_bytes(request.into_body(), 4096).await.unwrap()).unwrap();
+            assert_eq!(body["action"], "stop");
+            assert!(uuid::Uuid::parse_str(body["operation_id"].as_str().unwrap()).is_ok());
+            Json(json!({"id":"c","status":"stopped"})).into_response()
+        }
+        "api/helper-profiles" => {
+            assert_eq!(request.method(), Method::POST);
+            assert_origins_match(&request);
+            let body:Value = serde_json::from_slice(&to_bytes(request.into_body(), 4096).await.unwrap()).unwrap();
+            assert!(uuid::Uuid::parse_str(body["operation_id"].as_str().unwrap()).is_ok());
+            Json(body["profile"].clone()).into_response()
+        }
+        "api/collaborations-denied" => (StatusCode::FORBIDDEN, Json(json!({"error":"privacy denied"}))).into_response(),
         "api/runs/missing" => StatusCode::NOT_FOUND.into_response(),
         "api/runs/redirect" => (
             StatusCode::TEMPORARY_REDIRECT,
             [(header::LOCATION, format!("{scope}api/runs/missing"))],
         )
             .into_response(),
+        "api/runs/active" => AxumResponse::builder()
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"id":"active","provider":"codex","active_provider":"codex",
+                "title":"History","active_provider":"claude","status":"running",
+                "prompt":"Current prompt","output":"Current reply","images":[],"activity":"Working"}"#,
+            ))
+            .unwrap(),
         "api/runs/active/images/0" => AxumResponse::builder()
             .header(header::CONTENT_TYPE, "image/png")
             .body(Body::from("test png"))

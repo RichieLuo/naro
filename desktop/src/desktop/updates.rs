@@ -1,7 +1,11 @@
-use super::{Desktop, Language, View, style::Palette};
+use super::{
+    Desktop, Language, View,
+    style::Palette,
+    ui::{settings_divider, settings_primary_button, settings_row},
+};
 use crate::update::{self, Check, Installation, Release, Restart, Staged};
 use anyhow::Result;
-use eframe::egui::{self, Context, Ui};
+use eframe::egui::{self, Button, Context, Label, Margin, RichText, Ui, vec2};
 use std::{
     sync::{
         Arc,
@@ -155,58 +159,123 @@ impl DesktopUpdates {
 
     pub(super) fn show(&mut self, ui: &mut Ui, language: Language) -> bool {
         let palette = Palette::of(ui);
-        ui.label(language.format(
+        let version_label = language.format(
             "当前版本 {version}",
             &[("version", update::CURRENT_VERSION)],
-        ));
-        let status = match &self.state {
-            State::Idle if self.installation.is_none() => Some("请使用 Naro 安装包进行在线更新。"),
-            State::Checking { .. } => Some("正在检查更新…"),
-            State::Current => Some("已是最新版本。"),
-            State::Unpublished => Some("暂无适用于此设备的在线更新。"),
-            State::Restarting => Some("正在重启更新…"),
-            _ => None,
-        };
-        if let Some(status) = status {
-            ui.colored_label(palette.muted, language.text(status));
-        }
-        let mut download = false;
-        let mut restart = false;
-        match &self.state {
+        );
+        let description = match &self.state {
+            State::Idle if self.installation.is_none() => {
+                Some(language.text("请使用 Naro 安装包进行在线更新。").to_owned())
+            }
+            State::Checking { .. } => Some(language.text("正在检查更新…").to_owned()),
+            State::Current => Some(language.text("已是最新版本。").to_owned()),
+            State::Unpublished => Some(language.text("暂无适用于此设备的在线更新。").to_owned()),
+            State::Restarting => Some(language.text("正在重启更新…").to_owned()),
             State::Available(release) => {
                 let version = release.version.to_string();
-                ui.label(language.format("发现新版本 {version}", &[("version", &version)]));
-                download = ui.button(language.text("下载更新")).clicked();
+                Some(language.format("发现新版本 {version}", &[("version", &version)]))
             }
             State::Downloading {
                 release, received, ..
             } => {
                 let received = received.load(Ordering::Relaxed);
-                let progress = received as f32 / release.size as f32;
                 let label = if received == release.size {
                     "正在验证更新…"
                 } else {
                     "正在下载更新…"
                 };
-                ui.label(language.text(label));
-                ui.add(egui::ProgressBar::new(progress).show_percentage());
+                Some(language.text(label).to_owned())
             }
             State::Ready(staged) => {
                 let version = staged.version.to_string();
-                ui.label(language.format("已下载版本 {version}", &[("version", &version)]));
-                restart = ui.button(language.text("重启并更新")).clicked();
+                Some(language.format("已下载版本 {version}", &[("version", &version)]))
             }
-            _ => {}
+            State::Idle => None,
+        };
+        let mut check = false;
+        let mut download = false;
+        let mut restart = false;
+        let can_check = self.can_check();
+        settings_row(ui, &version_label, description.as_deref(), |ui| {
+            match &self.state {
+                State::Available(_) => {
+                    if can_check
+                        && ui
+                            .add(
+                                Button::new(language.text("检查更新"))
+                                    .corner_radius(7)
+                                    .min_size(vec2(0., 28.)),
+                            )
+                            .clicked()
+                    {
+                        check = true;
+                    }
+                    download = settings_primary_button(ui, language.text("下载更新")).clicked();
+                }
+                State::Ready(_) => {
+                    restart = settings_primary_button(ui, language.text("重启并更新")).clicked();
+                }
+                _ if can_check => {
+                    check = ui
+                        .add(
+                            Button::new(language.text("检查更新"))
+                                .corner_radius(7)
+                                .min_size(vec2(0., 28.)),
+                        )
+                        .clicked();
+                }
+                _ => {}
+            }
+        });
+        if let State::Downloading {
+            release, received, ..
+        } = &self.state
+        {
+            let received = received.load(Ordering::Relaxed);
+            let progress = received as f32 / release.size.max(1) as f32;
+            egui::Frame::new()
+                .inner_margin(Margin {
+                    bottom: 9,
+                    ..Margin::ZERO
+                })
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::ProgressBar::new(progress)
+                            .desired_height(18.)
+                            .show_percentage(),
+                    );
+                });
         }
         if let Some(notice) = self.notice {
-            ui.colored_label(palette.muted, language.text(notice));
+            egui::Frame::new()
+                .inner_margin(Margin {
+                    bottom: 9,
+                    ..Margin::ZERO
+                })
+                .show(ui, |ui| {
+                    ui.add(
+                        Label::new(
+                            RichText::new(language.text(notice))
+                                .size(12.)
+                                .color(palette.muted),
+                        )
+                        .wrap(),
+                    );
+                });
         }
-        ui.horizontal_wrapped(|ui| {
-            if self.can_check() && ui.button(language.text("检查更新")).clicked() {
-                self.check(ui.ctx(), true);
-            }
-            ui.hyperlink_to(language.text("查看发布页面"), update::RELEASES_URL);
-        });
+        settings_divider(ui);
+        egui::Frame::new()
+            .inner_margin(Margin::symmetric(0, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.hyperlink_to(
+                    RichText::new(language.text("查看发布页面")).size(12.5),
+                    update::RELEASES_URL,
+                );
+            });
+        if check {
+            self.check(ui.ctx(), true);
+        }
         if download {
             self.download(ui.ctx());
         }

@@ -1,12 +1,7 @@
 #![allow(dead_code)]
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use reqwest::{
-    StatusCode,
-    blocking::Client,
-    header,
-    redirect::Policy,
-};
+use reqwest::{StatusCode, blocking::Client, header, redirect::Policy};
 use ring::{
     rand::{SecureRandom, SystemRandom},
     signature::{Ed25519KeyPair, KeyPair},
@@ -136,8 +131,7 @@ pub fn fetch_privacy(relay_url: &str) -> Result<RelayPrivacyInfo, String> {
     if !resp.status().is_success() {
         return Err(format!("中继服务器返回错误（{}）", resp.status().as_u16()));
     }
-    resp.json()
-        .map_err(|_| "数据与隐私说明格式无效".to_owned())
+    resp.json().map_err(|_| "数据与隐私说明格式无效".to_owned())
 }
 
 pub fn start_native_login(relay_url: &str, provider: &str) -> Result<NativeLoginPending, String> {
@@ -242,7 +236,10 @@ pub fn register_this_computer(
         .map_err(|_| "中继返回的设备注册数据无效".to_owned())
 }
 
-pub fn fetch_account_info(relay_url: &str, session_token: &str) -> Result<RelayAccountInfo, String> {
+pub fn fetch_account_info(
+    relay_url: &str,
+    session_token: &str,
+) -> Result<RelayAccountInfo, String> {
     let origin = crate::web::normalize_relay_url(relay_url)?;
     let resp = http_client()?
         .get(format!("{origin}/api/account"))
@@ -252,8 +249,7 @@ pub fn fetch_account_info(relay_url: &str, session_token: &str) -> Result<RelayA
     if !resp.status().is_success() {
         return Err(read_error(resp, "登录状态已失效，请重新登录"));
     }
-    resp.json()
-        .map_err(|_| "账号信息格式无效".to_owned())
+    resp.json().map_err(|_| "账号信息格式无效".to_owned())
 }
 
 pub fn logout_relay(relay_url: &str, session_token: &str) {
@@ -334,8 +330,8 @@ impl DesktopClientIdentity {
             }
             Err(err) => return Err(err.to_string()),
         };
-        let keypair =
-            Ed25519KeyPair::from_pkcs8(&bytes).map_err(|_| "本机客户端密钥文件格式无效".to_owned())?;
+        let keypair = Ed25519KeyPair::from_pkcs8(&bytes)
+            .map_err(|_| "本机客户端密钥文件格式无效".to_owned())?;
         Ok(Self { keypair })
     }
 
@@ -358,7 +354,9 @@ struct SavedRemoteClients {
 }
 
 pub fn saved_client_id(device_url: &str) -> Option<String> {
-    let path = crate::settings::state_dir().ok()?.join("remote-clients.json");
+    let path = crate::settings::state_dir()
+        .ok()?
+        .join("remote-clients.json");
     let raw = fs::read(path).ok()?;
     let data: SavedRemoteClients = serde_json::from_slice(&raw).ok()?;
     data.by_device_url.get(device_url).cloned()

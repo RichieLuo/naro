@@ -157,7 +157,19 @@ function rpc(frame) {
       writeFileSync(codexResets,JSON.stringify([params.idempotencyKey]));
       return reply(frame,{outcome:"reset"});
     }
-    case "thread/list": return reply(frame,{data:[
+    case "thread/list":
+      if (params.parentThreadId) {
+        const child = (childId, name) => ({
+          id: childId, parentThreadId: id,
+          source: {subAgent: {thread_spawn: {agent_path: "/root/" + name}}},
+          status: {type: "notLoaded"},
+        });
+        return reply(frame,{data:params.parentThreadId === id ? [
+          child("agent-search", "search"), child("agent-legacy", "compatibility"),
+          ...(readFileSync(rollout,"utf8").includes("external update") ? [child("agent-tests", "tests")] : []),
+        ] : []});
+      }
+      return reply(frame,{data:[
       {id,cwd,path:rollout,name:process.env.NAROLINK_TEST_SESSION_TITLE || "Native Codex History",model:"model-history",updatedAt:1700000000},
       {id:sharedSessionId,cwd:sharedWorkspace,name:"Shared Folder History",updatedAt:1699999999},
       {id:assignedSessionId,cwd,projectId:otherProjectId,name:"Explicitly Assigned History",updatedAt:1699999998},
@@ -166,8 +178,24 @@ function rpc(frame) {
         name:readFileSync(codexNew,"utf8") || null,updatedAt:1700000001,
       }] : []),
     ]});
+    case "thread/read": {
+      const parentThreadId = {"agent-search":id,"agent-tests":id}[params.threadId];
+      if (!parentThreadId) return send({id:frame.id,error:{code:-32602,message:"No native thread"}});
+      return reply(frame,{thread:{id:params.threadId,parentThreadId,cwd,createdAt:1700000000}});
+    }
+    case "thread/turns/list":
+      return reply(frame,{data:[{
+        status:"completed",startedAt:1700000000,completedAt:1700000006,
+      }]});
     case "thread/items/list": {
       const row = (item, turnId = "original-turn") => ({item, turnId});
+      if (["agent-search","agent-tests"].includes(params.threadId)) {
+        return reply(frame,{data:[
+          row({type:"agentMessage",id:"child-answer",phase:"final_answer",text:"The child found the relevant files."}),
+          row({type:"agentMessage",id:"child-note",phase:"commentary",text:"I’ll check the repository."}),
+          row({type:"userMessage",id:"child-task",content:[{type:"text",text:"Review the search results."}]}),
+        ]});
+      }
       const photo = path.join(root,"outside.png");
       const missing = path.join(root,"missing-screenshot.png");
       const attachmentHeader = `# Files mentioned by the user:\n\n## 照片 1.png: ${photo}\n## 失效图片.png: ${missing}\n\n## My request:\n`;
@@ -213,12 +241,14 @@ function rpc(frame) {
       ]});
       const data = [
         row({type:"agentMessage",id:"answer-1",phase:"final_answer",text:
-          "Existing Codex response. [Open site](https://example.com/) [Preview](preview%20file.png) " +
+          "Existing Codex response. [Open site](https://example.com/) " +
+          `[Preview](sandbox:${pathToFileURL(path.join(cwd,"preview file.png")).pathname}) ` +
           `[README](<${path.join(cwd,"README.md").replaceAll("\\","/")}:12>) [README relative](README.md) ` +
           `[README file URL](${pathToFileURL(path.join(cwd,"README.md")).href}) ` +
           "[Outside text](../outside.txt) " +
           "[Outside](../outside.png) [Invalid](javascript:invalid)"}),
         row({...searchAgent,id:"search-finish",kind:"completed"}),
+        row({...searchAgent,id:"search-message",kind:"interacted"}),
         row({...legacyAgent,id:"legacy-finish",tool:"wait",agentsStates:{"agent-legacy":{status:"errored"}}}),
         row({type:"reasoning",id:"old-background",summary:[]},"older-turn"),
         row({...legacyAgent,id:"legacy-start",tool:"spawnAgent",prompt:"Check compatibility",agentsStates:{}}),
@@ -232,6 +262,9 @@ function rpc(frame) {
         row({type:"commandExecution",id:"external-command",command:"git status --short",status:"completed",exitCode:0},"external-turn"),
         row({type:"agentMessage",id:"external-note",phase:"commentary",text:"External progress update"},"external-turn"),
         row({type:"userMessage",content:[{type:"text",text:attachmentHeader + "External prompt"}]},"external-turn"),
+      );
+      if (readFileSync(rollout,"utf8").includes("external final answer")) data.unshift(
+        row({type:"agentMessage",id:"external-answer",phase:"final_answer",text:"External final answer."},"external-turn"),
       );
       if (readFileSync(rollout,"utf8").includes("same-turn follow-up")) data.splice(1,0,
         row({type:"commandExecution",id:"follow-up-command",command:"git status --short",status:"completed",exitCode:0}),
@@ -326,6 +359,11 @@ function rpc(frame) {
       assert.equal(params.summary,existsSync(path.join(root,"codex-summary-disabled")) ? "none" : "detailed");
       if (params.model) selected = params.model;
       reply(frame,{turn:{id:"t1"}});
+      if (prompt === "fail this conversation") {
+        notify("turn/completed",{threadId:params.threadId,turnId:"t1",
+          turn:{status:"failed",error:{message:"Fixture conversation failed"}}});
+        return;
+      }
       if (prompt === "interactive questions") {
         assert.deepEqual(params.collaborationMode,{mode:"plan",settings:{model:"model-two",reasoning_effort:"high",developer_instructions:null}});
         questionTurn = {threadId:params.threadId,turnId:"t1"};
@@ -352,6 +390,48 @@ function rpc(frame) {
         return;
       }
       const suffix = queued ? " · " + prompt : "";
+      if (prompt === "stream a long fenced prompt") {
+        const ctx = {threadId:params.threadId,turnId:"t1"};
+        let text = "下面是可复制的完整提示词。\n\n```markdown\n";
+        const itemId = "long-code-reply";
+        notify("item/agentMessage/delta", {...ctx, itemId, delta:text});
+        let stage = 0;
+        const gate = path.join(root, "ios-long-code-stage");
+        const timer = setInterval(() => {
+          const next = existsSync(gate) ? Number(readFileSync(gate,"utf8")) : 0;
+          if (next <= stage) return;
+          stage = next;
+          if (stage === 1 || stage === 3) {
+            const lines = Array.from({length:90}, (_, i) =>
+              `${stage}.${i + 1}. 保留用户已有改动，检查任务交接、原生会话和验证证据。🙂 ${"Requirements and review evidence. ".repeat(4)}`);
+            const fragments = lines.map(line => line + "\n");
+            let index = 0;
+            const stream = setInterval(() => {
+              const delta = fragments[index++];
+              text += delta;
+              notify("item/agentMessage/delta", {...ctx, itemId, delta});
+              if (index === fragments.length) {
+                clearInterval(stream);
+                writeFileSync(path.join(root, "ios-long-code-ready"), String(stage));
+              }
+            }, stage === 3 && existsSync(path.join(root, "ios-long-code-slow")) ? 140 : 12);
+            stream.unref();
+          } else if (stage === 2) {
+            // A structural snapshot with unchanged code must not replace the live
+            // renderer, reset horizontal scrolling or discard the copied state.
+            notify("item/started", {...ctx, item:{id:"long-code-check",type:"commandExecution",
+              status:"inProgress",command:"git status --short"}});
+            writeFileSync(path.join(root, "ios-long-code-ready"), String(stage));
+          } else if (stage === 4) {
+            clearInterval(timer);
+            notify("item/agentMessage/delta", {...ctx, itemId, delta:"```\n\n交付结束。"});
+            notify("item/completed", {...ctx, item:{id:itemId,type:"agentMessage",phase:"final_answer",text:text + "```\n\n交付结束。"}});
+            notify("turn/completed", {...ctx, turn:{status:"completed"}});
+          }
+        }, 30);
+        timer.unref();
+        return;
+      }
       if (prompt === "wait until cancelled") {
         const ctx = {threadId:params.threadId,turnId:"t1"};
         notify("item/completed",{...ctx,item:{...testAgent,id:"cancel-agent",kind:"started"}});
@@ -394,6 +474,7 @@ function rpc(frame) {
       reply(frame,{turnId:"t1"});
       notify("item/completed",{threadId:params.threadId,item:{id:"steering-" + ++steeringReplies,type:"agentMessage",text:"Steered · " + prompt}});
       if (prompt === "steer while queued") {
+        notify("item/completed",{threadId:params.threadId,item:{...searchAgent,id:"live-search-message",kind:"interacted"}});
         notify("item/completed",{threadId:params.threadId,item:{...searchAgent,id:"live-search-finish",kind:"completed"}});
         return;
       }
@@ -520,6 +601,13 @@ function rpc(frame) {
       if (configSelections.get("reasoning") !== "high") throw new Error("Antigravity thought level was not applied");
       if (configSelections.get("execution-mode") !== "accept-edits") throw new Error("Antigravity permission mode was not applied");
       requirePng(params.prompt.find(item => item.type === "image")?.data);
+      if (params.prompt[0].text === "Read the desktop file") {
+        acp("session/update", {sessionId:acpSessionId, update:{
+          sessionUpdate:"tool_call", toolCallId:"read-desktop", title:"File desktop/src/desktop.rs",
+          name:"read_file", status:"in_progress",
+        }});
+        return;
+      }
       if (params.prompt[0].text === "wait for steering") {
         agySteering = frame;
         update("agent_thought_chunk","Reviewing the original request");
@@ -552,9 +640,11 @@ function rpc(frame) {
       update("agent_thought_chunk","Considering the ");
       update("agent_thought_chunk","requested change");
       update("agent_message_chunk","Model " + selected);
+      const CommandLine = "git status --short -- " + "Sources/a-long-directory-name/ ".repeat(12) + "last-fixture-argument";
       acp("session/update",{sessionId:id,update:{
         sessionUpdate:"tool_call",toolCallId:"approve-command",title:"Run git status",
-        name:"run_command",kind:"execute",status:"pending",rawInput:{command:"git status --short",cwd},
+        name:"run_command",kind:"execute",status:"pending",rawInput:params.prompt[0].text === "Check the Git status"
+          ? {CommandLine, BypassSandbox:true, toolSummary:"Inspect the Git status", cwd} : {command:"git status --short",cwd},
       }});
       const permissionId = params.prompt[0].text === "stop at command approval" ? 76 : 71;
       send({jsonrpc:"2.0",id:permissionId,method:"session/request_permission",params:{

@@ -28,9 +28,11 @@ struct ConversationImageReference: Identifiable {
 }
 
 struct ConversationDeliveryNotice {
+    enum Activity { case sending, steering }
+
     let label: String
     var error: String? = nil
-    var sending = false
+    var activity: Activity? = nil
 }
 
 struct ConversationMessage: View {
@@ -45,7 +47,12 @@ struct ConversationMessage: View {
     var isRunning = false
     var localImages: [ConversationImageReference] = []
     var delivery: ConversationDeliveryNotice? = nil
+    var defaultProvider: String? = nil
     var onEdit: (() -> Void)? = nil
+    var onRetry: (() -> Void)? = nil
+    var findAgent: ((String) -> ConversationAgent?)? = nil
+    var onAgentActivity: (([ConversationAgent]) -> Void)? = nil
+    var userMessageAccessibilityLabel: String? = nil
     var onImage: (ConversationImageReference) -> Void
     var onFile: (String) -> Void
 
@@ -79,10 +86,11 @@ struct ConversationMessage: View {
                     .textSelection(.enabled)
             }
             let hasText = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            if hasText || delivery != nil {
+            let bubbleNotice = delivery.flatMap { $0.activity == .sending ? nil : $0 }
+            if hasText || bubbleNotice != nil {
                 VStack(alignment: .trailing, spacing: 6) {
                     if hasText { Text(userText).textSelection(.enabled) }
-                    if let delivery { deliveryStatus(delivery) }
+                    if let bubbleNotice { deliveryStatus(bubbleNotice) }
                 }
                 .padding(.horizontal, 15)
                 .padding(.vertical, 11)
@@ -94,33 +102,49 @@ struct ConversationMessage: View {
                     )
                 )
             }
-            if hasText { ConversationCopy(text: text) }
+            if hasText || delivery?.activity == .sending {
+                HStack(spacing: 6) {
+                    if let delivery, delivery.activity == .sending { deliveryStatus(delivery) }
+                    if hasText { copyButton }
+                }
+            }
         }
         .frame(maxWidth: .infinity, alignment: .trailing)
         .padding(.leading, 26)
         .accessibilityElement(children: .contain)
-        .accessibilityLabel(language("你的消息", "Your message", "あなたのメッセージ"))
+        .accessibilityLabel(userMessageAccessibilityLabel ?? language("你的消息", "Your message", "あなたのメッセージ"))
     }
 
     private func deliveryStatus(_ notice: ConversationDeliveryNotice) -> some View {
         VStack(alignment: .trailing, spacing: 4) {
             HStack(spacing: 6) {
-                if notice.sending { ProgressView().controlSize(.mini) }
+                if notice.activity != nil { ProgressView().controlSize(.mini) }
                 Text(language(notice.label))
                     .accessibilityIdentifier("conversation.sendStatus")
             }
-            .foregroundStyle(notice.sending ? palette.muted : palette.danger)
+            .foregroundStyle(notice.activity != nil ? palette.muted : palette.danger)
             if let error = notice.error, !error.isEmpty {
                 Text(language(error))
                     .foregroundStyle(palette.muted)
                     .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
             }
-            if let onEdit {
-                Button(language("编辑消息"), action: onEdit)
-                    .buttonStyle(.plain)
-                    .foregroundStyle(palette.accent)
-                    .padding(.vertical, 5)
+            if onRetry != nil || onEdit != nil {
+                HStack(spacing: 12) {
+                    if let onRetry {
+                        Button(language("重试"), action: onRetry)
+                            .buttonStyle(.plain)
+                            .foregroundStyle(palette.accent)
+                            .padding(.vertical, 5)
+                            .accessibilityIdentifier("conversation.retryMessage")
+                    }
+                    if let onEdit {
+                        Button(language("编辑消息"), action: onEdit)
+                            .buttonStyle(.plain)
+                            .foregroundStyle(palette.accent)
+                            .padding(.vertical, 5)
+                    }
+                }
             }
         }
         .font(.footnote)
@@ -133,22 +157,40 @@ struct ConversationMessage: View {
         return value
     }
 
+    private var replyMetaLabel: String? {
+        let provider = entry["provider"].optionalString ?? defaultProvider
+        let providerName = provider.map { SessionInventory.providerName($0) }
+        let modelName = entry["model"].optionalString
+        let parts = [providerName, modelName].compactMap { $0 }.filter { !$0.isEmpty }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
     private var assistantMessage: some View {
-        VStack(alignment: .leading, spacing: 11) {
+        let activitySplitsText = work["agent_activity"].array.contains { $0["text_offset"].int > 0 }
+        return VStack(alignment: .leading, spacing: 11) {
+            if let meta = replyMetaLabel {
+                Text(meta)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(palette.muted)
+                    .accessibilityIdentifier("conversation.replyMeta")
+            }
             if !work["plan"].array.isEmpty { plan(work["plan"].array) }
             ForEach(Array(work["steps"].array.filter({ $0["kind"].string == "note" && !$0["text"].string.isEmpty }).enumerated()), id: \.offset) { _, note in
                 ChatMarkdown(text: note["text"].string, links: links, highlight: searchTerm, onFile: onFile)
             }
-            if !work["agents"].array.isEmpty { agents(work["agents"].array) }
-            ForEach(Array(parts.enumerated()), id: \.offset) { _, part in
+            ForEach(parts) { part in
                 switch part {
                 case .text(let offset, let value):
                     let section = rendered["sections"].array.first { $0["offset"].int == offset }?["rendered"]
-                    let html = entry["naro_streaming_text"].bool ? nil
+                    // Structural snapshots carry HTML, while text deltas do not. Keep the
+                    // active reply on one renderer instead of replacing its entire view tree.
+                    let html = isRunning || entry["naro_streaming_text"].bool || (activitySplitsText && value != text) ? nil
                         : section?["html"].optionalString ?? (offset == 0 && value == text ? rendered["html"].optionalString : nil)
                     markdown(value, html: html)
                 case .steps(let steps):
                     workSteps(steps)
+                case .agentActivity(_, let activity):
+                    agentActivity(activity)
                 }
             }
             if !work["changes"].array.isEmpty {
@@ -159,7 +201,7 @@ struct ConversationMessage: View {
                 ConversationImageStrip(client: client, references: previews, anchor: .leading, onSelect: onImage)
             }
             if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                ConversationCopy(text: text)
+                copyButton
             }
         }
         .font(.body)
@@ -167,30 +209,87 @@ struct ConversationMessage: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private enum Part {
-        case text(Int, String), steps([JSON])
+    private var copyButton: some View {
+        ConversationCopy(text: text) { image in
+            image.font(.caption.weight(.medium))
+                .frame(width: 38, height: 32)
+                .contentShape(Rectangle())
+                .foregroundStyle(.secondary)
+        }
+        .accessibilityIdentifier("conversation.messageCopy")
+    }
+
+    private enum Part: Identifiable {
+        case text(Int, String), steps([JSON]), agentActivity(String, ConversationAgentActivity)
+
+        var id: String {
+            switch self {
+            case .text(let offset, _): "text:\(offset)"
+            case .steps(let entries): "steps:\(entries.first?["id"].string ?? "")"
+            case .agentActivity(let id, _): "agents:\(id)"
+            }
+        }
     }
 
     private var parts: [Part] {
-        let steps = work["steps"].array.filter {
-            let kind = $0["kind"].string
-            return ["command", "tool"].contains(kind) || (["reasoning", "thinking"].contains(kind) && !$0["text"].string.isEmpty)
+        let agents = ConversationAgent.inWork(work)
+        let steps = work["steps"].array
+        var events: [(offset: Int, position: Int, content: Part)] = steps.enumerated().compactMap { index, step in
+            let kind = step["kind"].string
+            let show = ["command", "tool"].contains(kind) || (["reasoning", "thinking"].contains(kind) && !step["text"].string.isEmpty)
+            return show ? (step["text_offset"].int, index * 2 + 1, .steps([step])) : nil
         }
+        var listedAgents: Set<String> = []
+        for entry in work["agent_activity"].array {
+            var seen: Set<String> = []
+            let ids = entry["agent_ids"].array.map(\.string).filter { !$0.isEmpty && seen.insert($0).inserted }
+            let selected = ids.enumerated().map { index, id in
+                agents.first { $0.id == id } ?? findAgent?(id)
+                    ?? ConversationAgent(entry: ["id": .text(id)], ordinal: index + 1)
+            }
+            guard !selected.isEmpty else { continue }
+            listedAgents.formUnion(ids)
+            let position = min(max(0, entry["step_index"].optionalInt ?? steps.count), steps.count) * 2
+            let id = entry["id"].optionalString ?? "\(entry["text_offset"].int):\(position):\(entry["action"].string):\(ids.joined(separator: ","))"
+            events.append((entry["text_offset"].int, position, .agentActivity(id, .init(action: entry["action"].string, agents: selected))))
+        }
+        let unlisted = agents.filter { !listedAgents.contains($0.id) }
+        if !unlisted.isEmpty {
+            events.append((0, 0, .agentActivity("unlisted", .init(action: "", agents: unlisted))))
+        }
+        events.sort { ($0.offset, $0.position) < ($1.offset, $1.position) }
         var result: [Part] = []
         let characters = Array(text.unicodeScalars)
         var offset = 0
-        var index = 0
-        while index < steps.count {
-            let end = min(max(steps[index]["text_offset"].int, offset), characters.count)
+        var pendingSteps: [JSON] = []
+        for event in events {
+            let end = min(max(event.offset, offset), characters.count)
             if end > offset {
+                if !pendingSteps.isEmpty {
+                    result.append(.steps(pendingSteps))
+                    pendingSteps.removeAll(keepingCapacity: true)
+                }
                 result.append(.text(offset, String(String.UnicodeScalarView(characters[offset..<end]))))
             }
-            let first = index
-            index += 1
-            while index < steps.count, steps[index]["text_offset"].int <= end { index += 1 }
-            result.append(.steps(Array(steps[first..<index])))
+            switch event.content {
+            case .steps(let entries): pendingSteps.append(contentsOf: entries)
+            case .agentActivity(_, let activity):
+                if !pendingSteps.isEmpty {
+                    result.append(.steps(pendingSteps))
+                    pendingSteps.removeAll(keepingCapacity: true)
+                }
+                if case .agentActivity(let id, let previous) = result.last, previous.action == activity.action {
+                    var seen = Set(previous.agents.map(\.id))
+                    let agents = previous.agents + activity.agents.filter { seen.insert($0.id).inserted }
+                    result[result.count - 1] = .agentActivity(id, .init(action: activity.action, agents: agents))
+                } else {
+                    result.append(event.content)
+                }
+            case .text: break
+            }
             offset = end
         }
+        if !pendingSteps.isEmpty { result.append(.steps(pendingSteps)) }
         if offset < characters.count {
             result.append(.text(offset, String(String.UnicodeScalarView(characters[offset...]))))
         }
@@ -221,32 +320,35 @@ struct ConversationMessage: View {
         .background(.quaternary.opacity(0.28), in: RoundedRectangle(cornerRadius: 12))
     }
 
-    private func agents(_ entries: [JSON]) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
-            Label(language("子代理"), systemImage: "person.2")
-                .font(.subheadline.weight(.semibold))
-            ForEach(Array(entries.enumerated()), id: \.offset) { index, agent in
-                let name = agent["name"].string
-                let description = agent["description"].string
-                let status = agent["status"].string
-                HStack(alignment: .top) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(name.isEmpty ? (description.isEmpty ? "\(language("子代理")) \(index + 1)" : description) : name)
-                            .font(.subheadline)
-                        if !name.isEmpty, !description.isEmpty {
-                            Text(description).font(.caption).foregroundStyle(.secondary)
-                        }
-                    }
-                    Spacer(minLength: 6)
-                    Text(language(statusName(status)))
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(status == "complete" ? Color.accentColor : .secondary)
+    @ViewBuilder
+    private func agentActivity(_ activity: ConversationAgentActivity) -> some View {
+        if let onAgentActivity {
+            Button { onAgentActivity(activity.agents) } label: {
+                HStack(spacing: 7) {
+                    agentActivityLabel(activity)
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .accessibilityHidden(true)
                 }
+                .frame(minHeight: 28)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .foregroundStyle(palette.muted)
+            .accessibilityIdentifier("conversation.agentActivity.\(activity.action)")
+        } else {
+            agentActivityLabel(activity)
         }
-        .padding(11)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.quaternary.opacity(0.28), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func agentActivityLabel(_ activity: ConversationAgentActivity) -> some View {
+        Label {
+            Text(activity.title(language)).lineLimit(1)
+        } icon: {
+            Image(systemName: ConversationAgent.icon).foregroundStyle(palette.accent)
+        }
+        .font(.subheadline)
+        .foregroundStyle(palette.muted)
     }
 
     private func workSteps(_ entries: [JSON]) -> some View {
@@ -327,7 +429,8 @@ struct ConversationMessage: View {
                     return .systemAction
                 })
         } else {
-            ChatMarkdown(text: text, links: links, highlight: searchTerm, onFile: onFile)
+            ChatMarkdown(text: text, links: links, highlight: searchTerm,
+                         isStreaming: isRunning || entry["naro_streaming_text"].bool, onFile: onFile)
         }
     }
 
@@ -565,25 +668,27 @@ private struct ChatDiff: View {
     }
 }
 
-private struct ConversationCopy: View {
+struct ConversationCopy<Label: View>: View {
     @Environment(\.naroLanguage) private var language
     let text: String
-    @State private var copied = false
+    @ViewBuilder let label: (Image) -> Label
+    @State private var resetAt: ContinuousClock.Instant?
 
     var body: some View {
         Button {
             UIPasteboard.general.string = text
-            copied = true
+            resetAt = .now + .seconds(3)
         } label: {
-            Image(systemName: copied ? "checkmark" : "document.on.document")
-                .font(.caption.weight(.medium))
-                .frame(width: 38, height: 32)
-                .contentShape(Rectangle())
-                .foregroundStyle(.secondary)
+            label(Image(systemName: resetAt == nil ? "document.on.document" : "checkmark"))
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(language(copied ? "已复制" : "复制"))
-        .onChange(of: text) { _, _ in copied = false }
+        .accessibilityLabel(language(resetAt == nil ? "复制" : "已复制"))
+        .onChange(of: text) { _, _ in resetAt = nil }
+        .task(id: resetAt) { [resetAt] in
+            guard let resetAt else { return }
+            try? await Task.sleep(until: resetAt, clock: .continuous)
+            if !Task.isCancelled, self.resetAt == resetAt { self.resetAt = nil }
+        }
     }
 }
 

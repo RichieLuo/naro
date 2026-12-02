@@ -12,13 +12,16 @@ const root = fileURLToPath(new URL("../../", import.meta.url));
 const desktop = path.resolve(process.argv[2] ?? path.join(root, "desktop/target/debug/narolink"));
 const relay = path.resolve(process.argv[3] ?? path.join(root, "relay/dist/naro-relay"));
 const destination = process.argv[4] ?? "platform=iOS Simulator,name=iPhone 18 Pro,OS=latest";
+const localOnly = process.env.NARO_IOS_SMOKE_LOCAL === "1";
 const temporary = await mkdtemp(path.join(os.tmpdir(), "naro-ios-smoke-"));
 const children = new Set();
 let control;
 const controlPort = 19743;
+let releaseSessionList;
 let releaseHistory;
 let releaseSend;
 let releaseModels;
+let releaseUsage;
 
 function launch(program, args, env = {}) {
   const child = spawn(program, args, {env: {...process.env, ...env}, stdio: "inherit"});
@@ -54,7 +57,7 @@ async function start() {
   const relayPort = await port();
   const base = "http://127.0.0.1:" + relayPort;
   const token = randomBytes(32).toString("hex");
-  launch(relay, [], {
+  if (!localOnly) launch(relay, [], {
     NARO_PUBLIC_URL: base, NARO_RELAY_ADDR: "127.0.0.1:" + relayPort, NARO_RELAY_TOKEN: token,
     NARO_TLS_CERT: "", NARO_TLS_KEY: "", NAROLINK_TLS_CERT: "", NAROLINK_TLS_KEY: "",
   });
@@ -86,11 +89,39 @@ async function start() {
     await writeFile(readme, "# Native workspace\n\nUpdated preview.\n");
     if (index === 0) await Promise.all([writeFile(remoteFileAccess, "true"), writeFile(remoteGitAccess, "true")]);
 
+    // Optional local-only replay of public user/assistant text. Never copy tools,
+    // private reasoning, attachments or credentials into a regression fixture.
+    if (index === 0 && process.env.NARO_IOS_REPLAY_TRANSCRIPT) {
+      const source = await readFile(path.resolve(process.env.NARO_IOS_REPLAY_TRANSCRIPT), "utf8");
+      const sessionId = "d637f227-050d-484d-bfa7-d43678be8610";
+      const records = [];
+      let parentUuid = null;
+      for (const line of source.split("\n")) {
+        let row;
+        try { row = JSON.parse(line); } catch { continue; }
+        if (["user", "assistant"].includes(row.type) && !row.isMeta && !row.isSidechain) {
+          const content = row.message?.content;
+          const text = typeof content === "string" ? content : Array.isArray(content)
+            ? content.filter(block => block.type === "text").map(block => block.text).join("\n") : "";
+          if (text && !text.trimStart().startsWith("<task-notification>")) {
+            records.push({type: row.type, uuid: row.uuid, parentUuid, cwd, sessionId,
+              message: {role: row.type, content: [{type: "text", text}]}});
+            parentUuid = row.uuid;
+          }
+        }
+        if (row.uuid === process.env.NARO_IOS_REPLAY_UNTIL) break;
+      }
+      const project = path.join(deviceRoot, "claude/projects/replay");
+      await mkdir(project, {recursive: true});
+      await writeFile(path.join(project, sessionId + ".jsonl"), records.map(row => JSON.stringify(row)).join("\n") + "\n");
+      console.log(`Local conversation replay: ${records.length} public text records`);
+    }
     const cli = path.join(root, "tests/mock-cli.mjs");
+    const desktopPort = await port();
     launch(desktop, ["--web-only"], {
-      NAROLINK_PORT: String(await port()),
+      NAROLINK_PORT: String(desktopPort),
       NAROLINK_PUBLIC_URL: "", NAROLINK_STATE_DIR: state,
-      NAROLINK_RELAY_URL: base, NAROLINK_RELAY_TOKEN: token, NAROLINK_DEVICE_NAME: name,
+      NAROLINK_RELAY_URL: localOnly ? "" : base, NAROLINK_RELAY_TOKEN: localOnly ? "" : token, NAROLINK_DEVICE_NAME: name,
       NAROLINK_CODEX_CLI: cli, NAROLINK_CLAUDE_CLI: cli, NAROLINK_AGY_CLI: cli,
       NAROLINK_TEST_WORKSPACE: cwd, NAROLINK_TEST_PROXY: "",
       NAROLINK_TEST_SESSION_TITLE: "验证 Naro 的长会话标题在 iPhone 上会在末尾截断并为两侧按钮留出空间",
@@ -104,8 +135,11 @@ async function start() {
     });
     const deviceKey = createHmac("sha256", key).update("relay-device-key:v1").digest();
     const id = createHash("sha256").update(deviceKey).digest("hex").slice(0, 32);
-    const address = base + "/devices/" + id + "/";
-    await waitFor(async () => (await (await fetch(address + "api/access")).json()).online);
+    const address = localOnly ? "http://127.0.0.1:" + desktopPort + "/" : base + "/devices/" + id + "/";
+    await waitFor(async () => {
+      const access = await (await fetch(address + "api/access")).json();
+      return localOnly ? access.local === true : access.online === true;
+    });
     return {
       name, address, cwd, deviceRoot, remoteFileAccess, remoteGitAccess,
       code: () => String(createHmac("sha256", key).update("pair:" + Math.floor(Date.now() / 300000))
@@ -113,34 +147,44 @@ async function start() {
     };
   }));
 
-  async function startRun(device, options = {}) {
-    const headers = {Origin: base, "Content-Type": "application/json"};
+  async function runRequest(device, endpoint, body) {
+    const headers = {Origin: new URL(device.address).origin, "Content-Type": "application/json"};
     const pair = await fetch(device.address + "api/pair", {
       method: "POST", headers, body: JSON.stringify({code: device.code()}),
     });
     if (!pair.ok) throw new Error(await pair.text());
     headers.Cookie = pair.headers.get("Set-Cookie").split(";")[0];
-    const result = await fetch(device.address + "api/runs", {
-      method: "POST", headers, body: JSON.stringify({
-        provider: "codex", cwd: device.cwd, session_id: "d637f227-050d-484d-bfa7-d43678be869a",
-        prompt: "wait until cancelled", model: "model-two", reasoning_effort: "high", fast_mode: true,
-        images: [{name: "smoke.png", data: icon.toString("base64")}],
-        ...options,
-      }),
+    const result = await fetch(device.address + "api/runs" + endpoint, {
+      method: body === undefined ? "GET" : "POST", headers, body: JSON.stringify(body),
     });
     if (!result.ok) throw new Error(await result.text());
-    return result.json();
+    return result.status === 204 ? null : result.json();
+  }
+
+  async function startRun(device, options = {}) {
+    return runRequest(device, "", {
+      provider: "codex", cwd: device.cwd, session_id: "d637f227-050d-484d-bfa7-d43678be869a",
+      prompt: "wait until cancelled", model: "model-two", reasoning_effort: "high", fast_mode: true,
+      images: [{name: "smoke.png", data: icon.toString("base64")}],
+      ...options,
+    });
   }
 
   const historyDevice = devices[0];
-  const devicePath = new URL(historyDevice.address).pathname;
+  const upstreamAddress = new URL(historyDevice.address);
+  const devicePath = upstreamAddress.pathname;
   const codexHistoryPath = devicePath + "api/sessions/codex/d637f227-050d-484d-bfa7-d43678be869a";
   const previewPath = devicePath + "api/previews/";
+  let sessionListGate;
   let historyGate;
+  let heldRun;
   let heldRevisions = [];
   let sendGate;
   let heldSends = 0;
+  let heldQueuedSpeed;
   let modelsGate;
+  let usageGate;
+  let heldUsage = [];
   let heldModels = 0;
   let modelRequests = 0;
   let previewRequests = 0;
@@ -148,8 +192,19 @@ async function start() {
 
   control = http.createServer(async (request, response) => {
     try {
-      const url = new URL(request.url, base);
-      if (url.origin === base && url.pathname.startsWith(devicePath)) {
+      const url = new URL(request.url, upstreamAddress);
+      if (url.origin === upstreamAddress.origin && url.pathname.startsWith(devicePath + "api/")) {
+        const endpoint = url.pathname.slice((devicePath + "api/").length);
+        if (request.method === "GET" && usageGate && (endpoint === "usage" || endpoint.startsWith("quotas/"))) {
+          heldUsage.push(endpoint);
+          await usageGate;
+          if (response.destroyed) return;
+        }
+        if (request.method === "GET" && sessionListGate &&
+            /^sessions\/(codex|claude|antigravity)$/.test(url.pathname.slice((devicePath + "api/").length))) {
+          await sessionListGate;
+          if (response.destroyed) return;
+        }
         if (request.method === "GET" && url.pathname.startsWith(previewPath) &&
             !url.pathname.startsWith(previewPath + "inline-")) {
           previewRequests++;
@@ -173,7 +228,13 @@ async function start() {
           const rejected = await sendGate;
           if (response.destroyed) return;
           if (rejected) {
-            request.resume();
+            if (endpoint.endsWith("/messages")) {
+              let body = "";
+              for await (const chunk of request) body += chunk;
+              heldQueuedSpeed = JSON.parse(body).options?.fast_mode;
+            } else {
+              request.resume();
+            }
             response.writeHead(400, {"Content-Type": "application/json"})
               .end(JSON.stringify({error: "The test host rejected this message"}));
             return;
@@ -181,6 +242,11 @@ async function start() {
         }
         if (request.method === "GET" && url.pathname === codexHistoryPath && historyGate) {
           heldRevisions.push(url.searchParams.get("since") ?? "");
+          await historyGate;
+          if (response.destroyed) return;
+        }
+        if (request.method === "GET" && heldRun && historyGate &&
+            (endpoint === `runs/${heldRun}` || endpoint === `runs/${heldRun}/events`)) {
           await historyGate;
           if (response.destroyed) return;
         }
@@ -204,8 +270,18 @@ async function start() {
       } else if (request.method === "POST" && request.url === "/second-device/enable-git-access") {
         await writeFile(devices[1].remoteGitAccess, "true");
         data = {};
+      } else if (request.method === "GET" && request.url === "/history/replay") {
+        data = Boolean(process.env.NARO_IOS_REPLAY_TRANSCRIPT);
       } else if (request.method === "GET" && request.url === "/history/fixture") {
         data = {address: "http://127.0.0.1:" + controlPort + devicePath, code: historyDevice.code()};
+      } else if (request.method === "POST" && request.url === "/sessions/hold") {
+        sessionListGate ??= new Promise(resolve => { releaseSessionList = resolve; });
+        data = {};
+      } else if (request.method === "POST" && request.url === "/sessions/release") {
+        releaseSessionList?.();
+        releaseSessionList = undefined;
+        sessionListGate = undefined;
+        data = {};
       } else if (request.method === "GET" && request.url === "/models/count") {
         data = modelRequests;
       } else if (request.method === "GET" && request.url === "/previews/count") {
@@ -237,38 +313,90 @@ async function start() {
         releaseHistory?.();
         releaseHistory = undefined;
         historyGate = undefined;
+        heldRun = undefined;
         await rm(path.join(historyDevice.deviceRoot, "ios-long-history"), {force: true});
         await rm(path.join(historyDevice.deviceRoot, "ios-resumed-reply-finish"), {force: true});
         await writeFile(path.join(historyDevice.cwd, "mock-rollout.jsonl"), "history\n");
         data = {};
-      } else if (request.method === "POST" && request.url === "/history/hold") {
+      } else if (request.method === "POST" && url.pathname === "/history/hold") {
         heldRevisions = [];
+        heldRun = url.searchParams.get("run");
         if (!historyGate) historyGate = new Promise(resolve => { releaseHistory = resolve; });
         data = {};
       } else if (request.method === "GET" && request.url === "/history/held") {
         data = heldRevisions;
+      } else if (request.method === "POST" && request.url === "/usage/hold") {
+        heldUsage = [];
+        usageGate ??= new Promise(resolve => { releaseUsage = resolve; });
+        data = {};
+      } else if (request.method === "GET" && request.url === "/usage/held") {
+        data = heldUsage;
+      } else if (request.method === "POST" && request.url === "/usage/release") {
+        releaseUsage?.();
+        releaseUsage = undefined;
+        usageGate = undefined;
+        data = {};
       } else if (request.method === "POST" && request.url === "/send/hold") {
         heldSends = 0;
+        heldQueuedSpeed = undefined;
         sendGate ??= new Promise(resolve => { releaseSend = resolve; });
         data = {};
       } else if (request.method === "GET" && request.url === "/send/held") {
         data = heldSends;
+      } else if (request.method === "GET" && request.url === "/send/queued-speed") {
+        data = heldQueuedSpeed ?? null;
       } else if (request.method === "POST" && (request.url === "/send/reject" || request.url === "/send/accept")) {
         releaseSend?.(request.url === "/send/reject");
         releaseSend = undefined;
         sendGate = undefined;
         data = {};
-      } else if (request.method === "POST" && request.url === "/history/update-and-release") {
-        await writeFile(path.join(historyDevice.cwd, "mock-rollout.jsonl"), "history\nexternal update\n");
+      } else if (request.method === "POST" && ["/history/release", "/history/update-and-release"].includes(request.url)) {
+        if (request.url === "/history/update-and-release") {
+          await writeFile(path.join(historyDevice.cwd, "mock-rollout.jsonl"), "history\nexternal update\n");
+        }
         releaseHistory?.();
         releaseHistory = undefined;
         historyGate = undefined;
+        heldRun = undefined;
+        data = {};
+      } else if (request.method === "POST" && request.url === "/history/external-final") {
+        await writeFile(path.join(historyDevice.cwd, "mock-rollout.jsonl"), "history\nexternal update\nexternal final answer\n");
         data = {};
       } else if (request.method === "POST" && request.url === "/run") {
         data = await startRun(devices[0]);
-      } else if (request.method === "POST" && request.url === "/run/antigravity-approval") {
+      } else if (request.method === "POST" && /^\/run\/[0-9a-f-]+\/stop$/.test(url.pathname)) {
+        const id = url.pathname.split("/")[2];
+        await runRequest(devices[0], `/${id}/stop`, {});
+        await waitFor(async () => (await runRequest(devices[0], `/${id}`)).status === "stopped");
+        data = {};
+      } else if (request.method === "POST" && /^\/run\/[0-9a-f-]+\/queue$/.test(url.pathname)) {
+        const id = url.pathname.split("/")[2];
+        await runRequest(devices[0], `/${id}/messages`, {mode: "queue", prompt: "Keep the parked follow-up", images: []});
+        data = {};
+      } else if (request.method === "POST" && request.url === "/run/attention-reply") {
+        data = await startRun(devices[0], {prompt: "Reply while the sidebar is open"});
+      } else if (request.method === "POST" && request.url === "/run/attention-error") {
+        data = await startRun(devices[0], {prompt: "fail this conversation"});
+      } else if (request.method === "POST" && request.url === "/run/long-code") {
+        await Promise.all(["ios-long-code-stage", "ios-long-code-ready", "ios-long-code-slow"].map(name =>
+          rm(path.join(devices[0].deviceRoot, name), {force: true})));
+        data = await startRun(devices[0], {prompt: "stream a long fenced prompt"});
+      } else if (request.method === "POST" && /^\/long-code\/stage\/[1-4]$/.test(url.pathname)) {
+        const stage = url.pathname.split("/").at(-1);
+        const writeStage = () => writeFile(path.join(devices[0].deviceRoot, "ios-long-code-stage"), stage);
+        const wait = Math.min(5000, Math.max(0, Number(url.searchParams.get("delay_ms")) || 0));
+        if (wait) setTimeout(() => { void writeStage().catch(() => {}); }, wait).unref();
+        else await writeStage();
+        data = {};
+      } else if (request.method === "POST" && request.url === "/long-code/slow") {
+        await writeFile(path.join(devices[0].deviceRoot, "ios-long-code-slow"), "");
+        data = {};
+      } else if (request.method === "GET" && request.url === "/long-code/ready") {
+        data = Number(await readFile(path.join(devices[0].deviceRoot, "ios-long-code-ready"), "utf8").catch(() => "0"));
+      } else if (request.method === "POST" && ["/run/antigravity-file", "/run/antigravity-approval"].includes(request.url)) {
         data = await startRun(devices[0], {
-          provider: "antigravity", prompt: "Check the Git status", fast_mode: null, permission_mode: "accept-edits",
+          provider: "antigravity", fast_mode: null, permission_mode: "accept-edits",
+          prompt: request.url === "/run/antigravity-file" ? "Read the desktop file" : "Check the Git status",
         });
       } else if (request.method === "POST" && request.url === "/delta") {
         await writeFile(path.join(devices[0].deviceRoot, "codex-stream-next"), "");
@@ -296,7 +424,7 @@ async function start() {
     "-scheme", "Naro", "-destination", destination,
     "-derivedDataPath", path.join(root, "ios/build"),
     "-parallel-testing-enabled", "NO",
-    "-only-testing:" + (process.env.NARO_IOS_TEST_SUITE ?? "NaroUITests"), "test",
+    ...(process.env.NARO_IOS_TEST_SUITE ?? "NaroUITests").split(",").map(suite => "-only-testing:" + suite.trim()), "test",
   ]);
   process.exitCode = await new Promise((resolve, reject) => {
     test.once("error", reject);
@@ -307,9 +435,11 @@ async function start() {
 try {
   await start();
 } finally {
+  releaseSessionList?.();
   releaseHistory?.();
   releaseSend?.();
   releaseModels?.();
+  releaseUsage?.();
   control?.close();
   await Promise.all([...children].map(child => new Promise(resolve => {
     if (child.exitCode !== null || child.signalCode !== null) return resolve();

@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/binary"
@@ -11,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"strings"
@@ -52,6 +54,7 @@ const (
 type wsFrame struct {
 	opcode  byte
 	payload []byte
+	upload  *wsRequestUpload
 }
 
 type wsChunk struct {
@@ -74,6 +77,7 @@ type wsTextMsg struct {
 	Protocol       int    `json:"protocol,omitempty"`
 	HeartbeatSec   int    `json:"heartbeat_sec,omitempty"`
 	MaxChunkBytes  int    `json:"max_chunk_bytes,omitempty"`
+	RequestWindow  int    `json:"request_window,omitempty"`
 	ResponseWindow int    `json:"response_window,omitempty"`
 	StreamWindow   int    `json:"stream_window,omitempty"`
 	Method         string `json:"method,omitempty"`
@@ -94,33 +98,69 @@ type wsTextMsg struct {
 }
 
 type wsSession struct {
-	conn   net.Conn
-	brw    *bufio.ReadWriter
-	target *desktop
-	highCh chan wsFrame
-	dataCh chan wsFrame
-	done   chan struct{}
-	once   sync.Once
+	conn    net.Conn
+	brw     *bufio.ReadWriter
+	target  *desktop
+	metrics *relayMetrics
+	logID   string
+	started time.Time
+	highCh  chan wsFrame
+	dataCh  chan wsFrame
+	uploads *wsUploadWindow
+	done    chan struct{}
+	once    sync.Once
 }
 
-func newWSSession(conn net.Conn, brw *bufio.ReadWriter, target *desktop) *wsSession {
+func newWSSession(conn net.Conn, brw *bufio.ReadWriter, target *desktop, metrics *relayMetrics, requestWindow int) *wsSession {
+	var id [8]byte
+	var logID string
+	if _, err := rand.Read(id[:]); err == nil {
+		logID = hex.EncodeToString(id[:])
+	}
 	return &wsSession{
-		conn:   conn,
-		brw:    brw,
-		target: target,
-		highCh: make(chan wsFrame, 64),
-		dataCh: make(chan wsFrame, 32),
-		done:   make(chan struct{}),
+		conn:    conn,
+		brw:     brw,
+		target:  target,
+		metrics: metrics,
+		logID:   logID,
+		started: time.Now(),
+		highCh:  make(chan wsFrame, 64),
+		dataCh:  make(chan wsFrame, 32),
+		uploads: newWSUploadWindow(requestWindow),
+		done:    make(chan struct{}),
 	}
 }
 
-func (s *wsSession) close() {
+func (s *wsSession) isOpen() bool {
+	select {
+	case <-s.done:
+		return false
+	default:
+		return true
+	}
+}
+
+func (s *wsSession) close(reason string) {
 	s.once.Do(func() {
 		close(s.done)
+		s.metrics.recordDisconnect(reason)
 		_ = s.conn.SetWriteDeadline(time.Now().Add(time.Second))
 		_ = writeWSFrame(s.conn, wsOpClose, []byte{0x03, 0xe8}) // 1000 normal closure
 		_ = s.conn.Close()
+		slog.Info("relay_websocket_closed", "ws_session", s.logID, "reason", reason,
+			"connected_ms", time.Since(s.started).Milliseconds())
 	})
+}
+
+func wsFailureReason(operation string, err error) string {
+	var networkError net.Error
+	if errors.As(err, &networkError) && networkError.Timeout() {
+		return operation + "_timeout"
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
+		return operation + "_closed"
+	}
+	return operation + "_error"
 }
 
 func (s *wsSession) sendHigh(ctx context.Context, frame wsFrame) bool {
@@ -202,6 +242,11 @@ func (s *wsSession) sendAck(id string, n int) {
 
 func (s *wsSession) dispatch(ctx context.Context, job *waiting, rawID [16]byte) error {
 	body := []byte(job.work.Body)
+	var upload *wsRequestUpload
+	if s.usesUploadWindow(len(body)) {
+		upload = s.uploads.start(job.work.ID)
+		defer upload.finish()
+	}
 	start := wsTextMsg{
 		Type:         "req_start",
 		ID:           job.work.ID,
@@ -229,12 +274,18 @@ func (s *wsSession) dispatch(ctx context.Context, job *waiting, rawID [16]byte) 
 			end = len(body)
 			flags = wsBinFlagEOF
 		}
+		if upload != nil {
+			queue, err := upload.wait(ctx, s.done, job.wsClosed, end-offset)
+			if err != nil || !queue {
+				return err
+			}
+		}
 		chunk := make([]byte, wsBinHeaderLen+(end-offset))
 		chunk[0] = wsBinReqChunk
 		chunk[1] = flags
 		copy(chunk[2:18], rawID[:])
 		copy(chunk[18:], body[offset:end])
-		frame := wsFrame{opcode: wsOpBinary, payload: chunk}
+		frame := wsFrame{opcode: wsOpBinary, payload: chunk, upload: upload}
 		var ok bool
 		if high {
 			ok = s.sendHigh(ctx, frame)
@@ -244,6 +295,10 @@ func (s *wsSession) dispatch(ctx context.Context, job *waiting, rawID [16]byte) 
 		if !ok {
 			return errors.New("ws upload interrupted")
 		}
+	}
+	if upload != nil {
+		_, err := upload.wait(ctx, s.done, job.wsClosed, 0)
+		return err
 	}
 	return nil
 }
@@ -255,7 +310,7 @@ func (s *wsSession) writeLoop() {
 			return
 		case frame := <-s.highCh:
 			if err := s.writeOne(frame); err != nil {
-				s.close()
+				s.close(wsFailureReason("write", err))
 				return
 			}
 			continue
@@ -266,12 +321,12 @@ func (s *wsSession) writeLoop() {
 			return
 		case frame := <-s.highCh:
 			if err := s.writeOne(frame); err != nil {
-				s.close()
+				s.close(wsFailureReason("write", err))
 				return
 			}
 		case frame := <-s.dataCh:
 			if err := s.writeOne(frame); err != nil {
-				s.close()
+				s.close(wsFailureReason("write", err))
 				return
 			}
 		}
@@ -279,6 +334,9 @@ func (s *wsSession) writeLoop() {
 }
 
 func (s *wsSession) writeOne(frame wsFrame) error {
+	if frame.upload != nil && !frame.upload.beginWrite(len(frame.payload)-wsBinHeaderLen) {
+		return nil
+	}
 	if err := s.conn.SetWriteDeadline(time.Now().Add(wsWriteTimeout)); err != nil {
 		return err
 	}
@@ -337,12 +395,14 @@ func (r *relay) desktopWS(w http.ResponseWriter, req *http.Request, id string, d
 		return
 	}
 	target := r.registerDevice(id, deviceKey, ownerID)
-	session := newWSSession(conn, brw, target)
+	requestWindow := negotiatedWSRequestWindow(hello.RequestWindow)
+	session := newWSSession(conn, brw, target, r.metrics, requestWindow)
 	ack := wsTextMsg{
 		Type:           "hello_ack",
 		Protocol:       wsProtocolVersion,
 		HeartbeatSec:   wsHeartbeatSec,
 		MaxChunkBytes:  wsMaxChunkBytes,
+		RequestWindow:  requestWindow,
 		ResponseWindow: wsResponseWindow,
 		StreamWindow:   wsStreamWindow,
 	}
@@ -364,13 +424,13 @@ func (r *relay) desktopWS(w http.ResponseWriter, req *http.Request, id string, d
 	r.store.TouchDevice(id, name)
 	old := target.attachWS(session, name, hello.Streaming)
 	if old != nil {
-		old.close()
+		old.close("replaced")
 	}
 
 	go session.writeLoop()
-	session.readLoop(r.wsReadTimeout)
+	reason := session.readLoop(r.wsReadTimeout)
 	target.detachWS(session)
-	session.close()
+	session.close(reason)
 }
 
 func (d *desktop) attachWS(session *wsSession, name string, streaming bool) *wsSession {
@@ -403,10 +463,10 @@ func (d *desktop) detachWS(session *wsSession) {
 	}
 }
 
-func (s *wsSession) readLoop(readTimeout time.Duration) {
+func (s *wsSession) readLoop(readTimeout time.Duration) string {
 	for {
 		if err := s.conn.SetReadDeadline(time.Now().Add(readTimeout)); err != nil {
-			return
+			return wsFailureReason("read", err)
 		}
 		op, payload, err := readWSMessage(s.brw.Reader, wsMaxBinaryBytes, func(ping []byte) error {
 			if err := s.conn.SetReadDeadline(time.Now().Add(readTimeout)); err != nil {
@@ -416,12 +476,12 @@ func (s *wsSession) readLoop(readTimeout time.Duration) {
 			return nil
 		})
 		if err != nil {
-			return
+			return wsFailureReason("read", err)
 		}
 		switch op {
 		case wsOpText:
 			if len(payload) > wsMaxTextBytes {
-				return
+				return "invalid_frame"
 			}
 			var msg wsTextMsg
 			if err := json.Unmarshal(payload, &msg); err != nil {
@@ -433,9 +493,27 @@ func (s *wsSession) readLoop(readTimeout time.Duration) {
 		case wsOpPong:
 			// Read deadline already refreshed.
 		case wsOpClose:
-			return
+			return wsPeerCloseReason(payload)
 		}
 	}
+}
+
+func wsPeerCloseReason(payload []byte) string {
+	if len(payload) >= 2 && binary.BigEndian.Uint16(payload[:2]) == 1000 {
+		switch string(payload[2:]) {
+		case "heartbeat_timeout":
+			return "peer_heartbeat_timeout"
+		case "read_idle_timeout":
+			return "peer_read_idle_timeout"
+		case "reader_closed":
+			return "peer_reader_closed"
+		case "local_stop":
+			return "peer_local_stop"
+		case "write_error":
+			return "peer_write_error"
+		}
+	}
+	return "peer_closed"
 }
 
 func (s *wsSession) lookupJob(id string) *waiting {
@@ -450,6 +528,10 @@ func (s *wsSession) lookupJob(id string) *waiting {
 
 func (s *wsSession) handleText(msg wsTextMsg) {
 	switch msg.Type {
+	case "req_ack":
+		if s.uploads != nil {
+			s.uploads.acknowledge(msg.ID, msg.Bytes)
+		}
 	case "res_start":
 		job := s.lookupJob(msg.ID)
 		if job == nil || msg.Status < 200 || msg.Status > 599 {
@@ -463,6 +545,9 @@ func (s *wsSession) handleText(msg wsTextMsg) {
 		}
 		select {
 		case job.wsHead <- head:
+			if s.uploads != nil {
+				s.uploads.responseStarted(msg.ID)
+			}
 		default:
 		}
 	case "res_abort":

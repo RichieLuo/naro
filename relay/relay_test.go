@@ -27,7 +27,7 @@ type testWSClient struct {
 	mu   sync.Mutex
 }
 
-func dialTestWS(t *testing.T, serverURL, token, deviceID string, deviceKey [32]byte, name string) (*testWSClient, wsTextMsg) {
+func dialTestWS(t *testing.T, serverURL, token, deviceID string, deviceKey [32]byte, name string, window ...int) (*testWSClient, wsTextMsg) {
 	t.Helper()
 	u, err := url.Parse(serverURL)
 	if err != nil {
@@ -68,7 +68,11 @@ func dialTestWS(t *testing.T, serverURL, token, deviceID string, deviceKey [32]b
 		t.Fatalf("bad Sec-WebSocket-Accept: %q", resp.Header.Get("Sec-WebSocket-Accept"))
 	}
 	c := &testWSClient{conn: conn, br: br}
-	c.writeJSON(t, wsTextMsg{Type: "hello", Name: name, Streaming: true, Protocol: 1})
+	hello := wsTextMsg{Type: "hello", Name: name, Streaming: true, Protocol: 1}
+	if len(window) > 0 {
+		hello.RequestWindow = window[0]
+	}
+	c.writeJSON(t, hello)
 	op, payload, err := c.readFrame()
 	if err != nil || op != wsOpText {
 		conn.Close()
@@ -565,11 +569,15 @@ func TestWSDisconnectCleansUpWaitingWithoutRequeue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp.Body.Close()
+	defer resp.Body.Close()
 	elapsed := time.Since(start)
 	<-gotReq
 	if resp.StatusCode != http.StatusBadGateway {
 		t.Fatalf("expected immediate 502 on mid-request disconnect, got %d", resp.StatusCode)
+	}
+	var result map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil || result["online"] != false {
+		t.Fatalf("expected an explicit offline response, got %v, %v", result, err)
 	}
 	if elapsed > 3*time.Second {
 		t.Fatalf("waiting request did not fail promptly on disconnect: %v", elapsed)
@@ -581,6 +589,78 @@ func TestWSDisconnectCleansUpWaitingWithoutRequeue(t *testing.T) {
 	var hdr [2]byte
 	if _, err := io.ReadFull(ws2.br, hdr[:]); err == nil {
 		t.Fatal("aborted side-effecting request was re-dispatched to reconnected session")
+	}
+}
+
+type writeDeadlineRecorder struct {
+	*httptest.ResponseRecorder
+	deadline time.Time
+}
+
+func (w *writeDeadlineRecorder) SetWriteDeadline(deadline time.Time) error {
+	w.deadline = deadline
+	return nil
+}
+
+func TestWSDispatchTimeoutCancelsPartialRequest(t *testing.T) {
+	r, err := newRelay("http://127.0.0.1:7319")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(r.store.Close)
+	r.wsRequestTimeout = 30 * time.Millisecond
+	userID, userCookie := testUserAndSession(t, r, "github", "slow-upload")
+	devID, devKey, _ := registerTestDevice(t, r, userID, "slow-upload-device", "Host")
+	dev := r.registerDevice(devID, devKey, userID)
+	ws := &wsSession{highCh: make(chan wsFrame, 2), dataCh: make(chan wsFrame, 1), done: make(chan struct{})}
+	dev.attachWS(ws, "Host", true)
+
+	scope := "/devices/" + devID + "/"
+	body := `{"prompt":"` + strings.Repeat("a", wsMaxChunkBytes) + `"}`
+	req := httptest.NewRequest(http.MethodPost, r.origin+scope+"api/runs", strings.NewReader(body))
+	req.Header.Set("Origin", r.origin)
+	req.AddCookie(userCookie)
+	req.AddCookie(&http.Cookie{Name: scopedCookieV2, Value: dev.wrapV2(testV2Inner("slow"), scope)})
+	w := &writeDeadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	before := time.Now()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusGatewayTimeout || !strings.Contains(w.Body.String(), "向电脑转发请求超时") {
+		t.Fatalf("expected forwarding timeout, got %d: %s", w.Code, w.Body)
+	}
+	if w.deadline.Before(before.Add(relayWriteTimeout)) || w.deadline.After(time.Now().Add(relayWriteTimeout)) {
+		t.Fatalf("expected a new write deadline, got %v", w.deadline)
+	}
+	if dev.currentWS() != ws {
+		t.Fatal("timed-out dispatch disconnected the desktop")
+	}
+	if len(ws.highCh) != 2 || len(ws.dataCh) != 1 {
+		t.Fatalf("expected request start, one chunk and cancellation, got high=%d data=%d", len(ws.highCh), len(ws.dataCh))
+	}
+	var start, cancel wsTextMsg
+	if err := json.Unmarshal((<-ws.highCh).payload, &start); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal((<-ws.highCh).payload, &cancel); err != nil {
+		t.Fatal(err)
+	}
+	if start.Type != "req_start" || start.ID == "" || cancel.Type != "req_cancel" || cancel.ID != start.ID {
+		t.Fatalf("expected cancellation of the partially dispatched request, got %s and %s", start.Type, cancel.Type)
+	}
+	if chunk := <-ws.dataCh; chunk.payload[1]&wsBinFlagEOF != 0 {
+		t.Fatal("the request was fully dispatched before cancellation")
+	}
+	metrics := httptest.NewRecorder()
+	r.metrics.ServeHTTP(metrics, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	for _, line := range []string{
+		`naro_relay_desktop_sends_total{operation="run_start",outcome="dispatch_timeout"} 1`,
+		`naro_relay_request_duration_seconds_count{phase="upload"} 1`,
+		`naro_relay_request_duration_seconds_count{phase="dispatch"} 1`,
+		`naro_relay_request_duration_seconds_count{phase="response"} 0`,
+	} {
+		if !strings.Contains(metrics.Body.String(), line+"\n") {
+			t.Fatalf("expected metrics line %q", line)
+		}
 	}
 }
 

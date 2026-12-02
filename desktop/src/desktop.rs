@@ -3,6 +3,7 @@ use crate::engine::attachments::{
 };
 mod account;
 mod chat_menu;
+mod collaboration;
 mod file_tree;
 mod files;
 mod git;
@@ -27,8 +28,12 @@ use crate::{
         self, CodexQuotaResetOutcome, CollaborationMode, Inventory, ModelCatalog, ModelOptions,
         Project, Provider, QuestionAnswers, Quota, Session, Transcript, TurnRequest,
         usage::{UsagePeriod, UsageReport},
+        work::AgentDetail,
     },
-    service::{Activity, PermissionTarget, RunSummary, SendMode, Service, Snapshot, Status},
+    service::{
+        Activity, AttentionError, AttentionRead, PermissionTarget, RunSummary, SendMode, Service,
+        SessionAttention, Snapshot, Status,
+    },
     settings::{self, CliPathError, CliPaths, STATE_APP_ID},
     update,
     web::Gateway,
@@ -148,7 +153,13 @@ enum Update {
     Quota(Provider, Result<Quota, String>),
     TokenUsage(Result<UsageReport, String>),
     CodexQuotaReset(Result<CodexQuotaResetOutcome, String>),
-    Transcript(u64, Result<(Session, Transcript), String>, bool),
+    Transcript(
+        u64,
+        Result<HistoryRead, HistoryError>,
+        bool,
+        Option<String>,
+    ),
+    AgentDetail(uuid::Uuid, Result<AgentDetail, String>),
     Submitted(uuid::Uuid, Result<Option<RunSummary>, SendFailure>),
     NativeAction(NativeRequest, Result<serde_json::Value, String>),
     NativeSearch(u64, Result<serde_json::Value, String>),
@@ -162,7 +173,8 @@ enum Update {
     ProvidersLoaded(String, Result<Vec<account::ProviderMeta>, String>),
     PrivacyLoaded(Result<account::RelayPrivacyInfo, String>),
     AccountDeleted(Result<(), String>),
-    Activity(Result<remote::RemoteActivity, String>),
+    Activity(u64, Result<remote::RemoteActivity, String>),
+    AttentionRead(SessionAttention, AttentionRead, bool),
     Snapshot(u64, String, Result<Option<Snapshot>, String>),
     OutgoingSnapshot(u64, String, Result<Option<Snapshot>, String>),
     Permission(u64, Result<Option<String>, String>),
@@ -184,6 +196,7 @@ struct Desktop {
     recent_device: Option<(RemoteClient, SavedView)>,
     workspace_epoch: u64,
     gateway: Gateway,
+    collaborations: collaboration::Collaborations,
     inbox: Receiver<(u64, Update)>,
     outbox: Sender<(u64, Update)>,
     inventories: HashMap<Provider, Result<Inventory, String>>,
@@ -192,6 +205,9 @@ struct Desktop {
     inventory_pending: HashSet<Provider>,
     catalog_epoch: u64,
     running: Vec<RunSummary>,
+    attention: Vec<SessionAttention>,
+    attention_read_pending: bool,
+    attention_read_retry: Instant,
     last_runs: Instant,
     activity_pending: bool,
     last_snapshot: Instant,
@@ -205,8 +221,11 @@ struct Desktop {
     recent_run: Option<String>,
     title_revision: u64,
     view: View,
+    history_serial: u64,
     parked_outgoing: HashMap<OutgoingConversation, ParkedOutgoing>,
     model_preferences: HashMap<Provider, ModelSelection>,
+    conversation_speeds: ConversationSpeeds,
+    recent_run_snapshots: RecentRunSnapshots,
     clipboard: Rc<input::ComposerClipboard>,
     language: Language,
     appearance: style::Appearance,
@@ -227,11 +246,8 @@ struct Desktop {
     quota_dialog: bool,
     showing_account_quota: bool,
     quota_provider: Provider,
-    quota_pending: HashSet<Provider>,
-    quotas: HashMap<Provider, Result<Quota, String>>,
-    token_usage: Option<UsageReport>,
-    token_usage_error: Option<String>,
-    token_usage_pending: bool,
+    quotas: HashMap<Provider, UsageData<Quota>>,
+    token_usage: UsageData<UsageReport>,
     token_period: UsagePeriod,
     codex_quota_reset: CodexQuotaReset,
     target_device_url: String,
@@ -281,6 +297,25 @@ struct SavedView {
     view: View,
     folder: PathBuf,
     model_preferences: HashMap<Provider, ModelSelection>,
+}
+
+fn conversation_request(
+    mut value: serde_json::Value,
+    local_files: Vec<LocalAttachment>,
+) -> Result<TurnRequest, serde_json::Error> {
+    // TurnRequest flattens ModelOptions; local_files is trusted desktop-only and skipped by serde.
+    if let Some(serde_json::Value::Object(options)) = value
+        .as_object_mut()
+        .and_then(|body| body.remove("options"))
+    {
+        value
+            .as_object_mut()
+            .expect("request object")
+            .extend(options);
+    }
+    let mut request: TurnRequest = serde_json::from_value(value)?;
+    request.local_files = local_files;
+    Ok(request)
 }
 
 const MODEL_CATALOG_STORAGE_KEY: &str = "model_catalogs_v1";
@@ -459,18 +494,130 @@ impl ModelCatalogCache {
     }
 }
 
-#[derive(Clone, Hash, PartialEq, Eq)]
+#[derive(Clone, Deserialize, Hash, PartialEq, Eq, Serialize)]
 struct OutgoingConversation {
-    device: Option<String>,
+    scope: ModelCatalogScope,
     provider: Provider,
     target: OutgoingTarget,
 }
 
-#[derive(Clone, Hash, PartialEq, Eq)]
+#[derive(Clone, Deserialize, Hash, PartialEq, Eq, Serialize)]
 enum OutgoingTarget {
     Session(String),
     Run(String),
     New(PathBuf, Option<String>),
+}
+
+impl OutgoingConversation {
+    fn for_run(scope: ModelCatalogScope, run: &RunSummary) -> Self {
+        Self {
+            scope,
+            provider: run.provider,
+            target: run.session_id.as_ref().map_or_else(
+                || OutgoingTarget::Run(run.id.clone()),
+                |id| OutgoingTarget::Session(id.clone()),
+            ),
+        }
+    }
+}
+
+const CONVERSATION_SPEEDS_STORAGE_KEY: &str = "conversation_speeds";
+
+#[derive(Deserialize, Serialize)]
+struct ConversationSpeed {
+    model: String,
+    fast: bool,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct ConversationSpeeds(HashMap<OutgoingConversation, HashMap<Provider, ConversationSpeed>>);
+
+impl ConversationSpeeds {
+    fn get(&self, key: &OutgoingConversation, provider: Provider, model: &str) -> Option<bool> {
+        let speed = self.0.get(key)?.get(&provider)?;
+        (speed.model == model).then_some(speed.fast)
+    }
+
+    fn save(&mut self, key: OutgoingConversation, provider: Provider, model: String, fast: bool) {
+        self.0
+            .entry(key)
+            .or_default()
+            .insert(provider, ConversationSpeed { model, fast });
+    }
+
+    fn remember_submission(&mut self, key: &OutgoingConversation, message: &OutgoingMessage) {
+        if let (Some(model), Some(fast)) = (&message.options.model, message.options.fast_mode) {
+            self.0
+                .entry(key.clone())
+                .or_default()
+                .entry(message.provider)
+                .or_insert_with(|| ConversationSpeed {
+                    model: model.clone(),
+                    fast,
+                });
+        }
+    }
+
+    fn associate_session(&mut self, scope: &ModelCatalogScope, run: &RunSummary) {
+        let Some(session) = &run.session_id else {
+            return;
+        };
+        let mut key = OutgoingConversation {
+            scope: scope.clone(),
+            provider: run.provider,
+            target: OutgoingTarget::Run(run.id.clone()),
+        };
+        if let Some(speeds) = self.0.remove(&key) {
+            key.target = OutgoingTarget::Session(session.clone());
+            let saved = self.0.entry(key).or_default();
+            for (provider, speed) in speeds {
+                saved.entry(provider).or_insert(speed);
+            }
+        }
+    }
+}
+
+struct RecentRunSnapshot {
+    scope: ModelCatalogScope,
+    snapshot: Snapshot,
+    history_count: usize,
+}
+
+#[derive(Default)]
+struct RecentRunSnapshots(VecDeque<RecentRunSnapshot>);
+
+impl RecentRunSnapshots {
+    fn remember(&mut self, scope: ModelCatalogScope, snapshot: Snapshot, history_count: usize) {
+        self.0.retain(|entry| {
+            let previous = &entry.snapshot.run;
+            entry.scope != scope
+                || !(previous.id == snapshot.run.id
+                    || (previous.provider == snapshot.run.provider
+                        && previous.session_id.is_some()
+                        && previous.session_id == snapshot.run.session_id))
+        });
+        self.0.push_back(RecentRunSnapshot {
+            scope,
+            snapshot,
+            history_count,
+        });
+        if self.0.len() > 12 {
+            self.0.pop_front();
+        }
+    }
+
+    fn take(&mut self, scope: &ModelCatalogScope, view: &View) -> Option<RecentRunSnapshot> {
+        let index = self.0.iter().rposition(|entry| {
+            let run = &entry.snapshot.run;
+            &entry.scope == scope
+                && run.provider == view.provider
+                && view.run.as_ref().map_or_else(
+                    || view.id.is_some() && view.id == run.session_id,
+                    |id| id == &run.id,
+                )
+        })?;
+        self.0.remove(index)
+    }
 }
 
 #[derive(Default)]
@@ -563,6 +710,85 @@ struct NativeSearch {
     error: Option<String>,
 }
 
+struct HistoryRead {
+    session: Session,
+    transcript: Option<Transcript>,
+    active: Option<RunSummary>,
+    snapshot_serial: u64,
+    first_message: usize,
+}
+
+const CLAUDE_HISTORY_MISSING: &str = "Claude Code 的原始会话文件已经移动或清理";
+
+#[derive(Debug)]
+struct HistoryError {
+    message: String,
+    discard_cached: bool,
+}
+
+impl From<String> for HistoryError {
+    fn from(message: String) -> Self {
+        let discard_cached = matches!(
+            message.as_str(),
+            "找不到这个原始会话，请刷新历史" | CLAUDE_HISTORY_MISSING
+        );
+        Self {
+            message,
+            discard_cached,
+        }
+    }
+}
+
+struct UsageData<T> {
+    value: Option<T>,
+    error: Option<String>,
+    updated: Option<Instant>,
+    pending: bool,
+}
+
+impl<T> Default for UsageData<T> {
+    fn default() -> Self {
+        Self {
+            value: None,
+            error: None,
+            updated: None,
+            pending: false,
+        }
+    }
+}
+
+impl<T> UsageData<T> {
+    fn start(&mut self, force: bool) -> bool {
+        if self.pending
+            || (!force
+                && self
+                    .updated
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(30)))
+        {
+            return false;
+        }
+        self.pending = true;
+        if self.value.is_none() {
+            self.error = None;
+        }
+        true
+    }
+
+    fn finish(&mut self, result: Result<T, String>) {
+        self.pending = false;
+        match result {
+            Ok(value) => {
+                self.value = Some(value);
+                self.error = None;
+                self.updated = Some(Instant::now());
+            }
+            Err(error) => {
+                self.error = Some(error);
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct NativeRequest {
     serial: u64,
@@ -608,6 +834,7 @@ enum ActionBody {
         preview: Option<(String, serde_json::Value)>,
     },
     Context,
+    TurnSettings(StartupDraft),
     Extensions {
         result: Option<serde_json::Value>,
         full: bool,
@@ -626,6 +853,7 @@ impl ActionBody {
             Self::Review { .. } => "Review",
             Self::Rewind { .. } => "文件回退",
             Self::Context => "上下文用量",
+            Self::TurnSettings(_) => "本轮设置",
             Self::Extensions { .. } => "MCP／扩展",
             Self::Confirm { label, .. } => label,
         }
@@ -634,12 +862,23 @@ impl ActionBody {
 
 struct View {
     provider: Provider,
+    target_provider: Provider,
+    needs_model_reselect: Option<String>,
     project_id: Option<String>,
     session: Option<Session>,
     id: Option<String>,
     run: Option<String>,
     snapshot: Option<Snapshot>,
+    finished_turn_elapsed_ms: Option<u64>,
     transcript: Transcript,
+    history_loading: bool,
+    history_loaded: bool,
+    history_request_warning: Option<String>,
+    history_attention_reply: Option<String>,
+    attention_run: Option<String>,
+    unavailable_attention_reply: Option<String>,
+    attention_error: Option<AttentionError>,
+    agent_inspection: Option<ui::AgentInspection>,
     context_report: Option<engine::work::ContextUsage>,
     outgoing: Vec<OutgoingMessage>,
     submission: Option<uuid::Uuid>,
@@ -650,6 +889,8 @@ struct View {
     run_model: Option<String>,
     permission_mode: Option<String>,
     collaboration_mode: Option<CollaborationMode>,
+    helper_authorization: collaboration::Draft,
+    helper_forms: ui::HelperForms,
     question_form: Option<ui::QuestionForm>,
     draft: String,
     startup: StartupDraft,
@@ -668,10 +909,14 @@ struct ComposerDraft {
     local_files: Vec<LocalAttachment>,
     startup: StartupDraft,
     withdrawn: bool,
+    provider: Option<Provider>,
+    selection: Option<ModelSelection>,
 }
 
 struct OutgoingMessage {
     id: uuid::Uuid,
+    provider: Provider,
+    options: ModelOptions,
     draft: ComposerDraft,
     run: Option<String>,
     follow_up: bool,
@@ -763,12 +1008,23 @@ impl View {
     fn new(provider: Provider) -> Self {
         Self {
             provider,
+            target_provider: provider,
+            needs_model_reselect: None,
             project_id: None,
             session: None,
             id: None,
             run: None,
             snapshot: None,
+            finished_turn_elapsed_ms: None,
             transcript: Transcript::default(),
+            history_loading: false,
+            history_loaded: false,
+            history_request_warning: None,
+            history_attention_reply: None,
+            attention_run: None,
+            unavailable_attention_reply: None,
+            attention_error: None,
+            agent_inspection: None,
             context_report: None,
             outgoing: Vec::new(),
             submission: None,
@@ -779,6 +1035,8 @@ impl View {
             run_model: None,
             permission_mode: None,
             collaboration_mode: None,
+            helper_authorization: collaboration::Draft::default(),
+            helper_forms: ui::HelperForms::default(),
             question_form: None,
             draft: String::new(),
             startup: StartupDraft::default(),
@@ -815,30 +1073,96 @@ impl View {
     }
 
     fn is_new(&self) -> bool {
-        self.id.is_none() && self.run.is_none() && self.snapshot.is_none()
+        self.id.is_none()
+            && self.run.is_none()
+            && self.snapshot.is_none()
+            && self.attention_run.is_none()
+    }
+
+    fn visible_attention_read(&self, entry: &SessionAttention) -> AttentionRead {
+        AttentionRead {
+            unread_reply: entry
+                .unread_reply
+                .as_ref()
+                .filter(|run_id| {
+                    self.history_attention_reply.as_ref() == Some(run_id)
+                        || self.unavailable_attention_reply.as_ref() == Some(run_id)
+                        || self.snapshot.as_ref().is_some_and(|snapshot| {
+                            snapshot.status != Status::Running && &snapshot.run.id == *run_id
+                        })
+                })
+                .cloned(),
+            unread_error: entry
+                .unread_error
+                .as_ref()
+                .filter(|error| {
+                    self.attention_error
+                        .as_ref()
+                        .is_some_and(|shown| shown.run_id == error.run_id)
+                })
+                .map(|error| error.run_id.clone()),
+        }
     }
 
     fn selected_model<'a>(&'a self, catalog: Option<&'a ModelCatalog>) -> Option<&'a str> {
-        self.selection
-            .model
-            .as_deref()
-            .or(self.run_model.as_deref())
-            .or(self.transcript.model.as_deref())
-            .or_else(|| self.session.as_ref()?.model.as_deref())
-            .or_else(|| {
-                if self.id.is_none() && self.run.is_none() {
-                    catalog?.default_model.as_deref()
-                } else {
-                    None
-                }
-            })
+        if self.needs_model_reselect.is_some() {
+            return None;
+        }
+        if let Some(model) = self.selection.model.as_deref() {
+            return Some(model);
+        }
+        let active_provider = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.run.active_provider)
+            .or_else(|| self.session.as_ref().and_then(|s| s.active_provider))
+            .unwrap_or(self.provider);
+        let matches_active = self.target_provider == active_provider;
+        if matches_active {
+            if let Some(model) = self
+                .run_model
+                .as_deref()
+                .or(self.transcript.model.as_deref())
+                .or_else(|| self.session.as_ref()?.model.as_deref())
+            {
+                return Some(model);
+            }
+        }
+        if self.id.is_none() && self.run.is_none() || !matches_active {
+            catalog?.default_model.as_deref()
+        } else {
+            None
+        }
     }
 
     fn permission_target(&self) -> PermissionTarget {
+        if let Some(bound) = self
+            .session
+            .as_ref()
+            .and_then(|session| session.bindings.get(&self.target_provider))
+        {
+            return PermissionTarget {
+                session_id: Some(bound.clone()),
+                run_id: None,
+            };
+        }
+        if self.target_provider != self.provider {
+            return PermissionTarget {
+                session_id: None,
+                run_id: None,
+            };
+        }
         PermissionTarget {
             session_id: self.id.clone(),
             run_id: self.run.clone(),
         }
+    }
+
+    fn active_run_provider(&self) -> Provider {
+        self.snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.run.active_provider)
+            .unwrap_or(self.provider)
     }
 
     fn selected_permission<'a>(&'a self, catalog: Option<&ModelCatalog>) -> Option<&'a str> {
@@ -853,6 +1177,55 @@ impl View {
 
     fn pending(&self) -> bool {
         self.submission.is_some()
+    }
+
+    fn matches_run(&self, run: &RunSummary) -> bool {
+        (run.provider == self.provider && self.id.is_some() && run.session_id == self.id)
+            || self.session.as_ref().is_some_and(|session| {
+                run.provider == session.provider && run.session_id.as_ref() == Some(&session.id)
+            })
+    }
+
+    fn activity_run<'a>(
+        &self,
+        running: &'a [RunSummary],
+        finished: &[RunSummary],
+    ) -> Option<&'a RunSummary> {
+        if self.pending()
+            || self
+                .run
+                .as_ref()
+                .is_some_and(|id| !finished.iter().any(|run| &run.id == id))
+        {
+            return None;
+        }
+        running.iter().find(|run| {
+            self.matches_run(run)
+                && self.run.as_ref() != Some(&run.id)
+                && self.last_finished.as_ref() != Some(&run.id)
+        })
+    }
+
+    fn track_run(&mut self, run: &RunSummary) -> bool {
+        if self.run.as_ref() == Some(&run.id) {
+            return false;
+        }
+        self.run = Some(run.id.clone());
+        self.run_model.clone_from(&run.model);
+        if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.run.id != run.id)
+        {
+            self.snapshot = None;
+        }
+        self.finished_turn_elapsed_ms = None;
+        self.context_report = None;
+        self.stopping = false;
+        self.question_form = None;
+        self.attention_run = None;
+        self.unavailable_attention_reply = None;
+        true
     }
 
     fn has_draft(&self) -> bool {
@@ -876,7 +1249,19 @@ impl View {
             local_files: std::mem::replace(&mut self.local_files, draft.local_files),
             startup: std::mem::replace(&mut self.startup, draft.startup),
             withdrawn: std::mem::replace(&mut self.editing_withdrawn, draft.withdrawn),
+            provider: Some(self.target_provider),
+            selection: Some(self.selection.clone()),
         };
+        if let Some(provider) = draft.provider {
+            self.target_provider = provider;
+            if self.is_new() {
+                self.provider = provider;
+            }
+        }
+        if let Some(selection) = draft.selection {
+            self.selection = selection;
+            self.needs_model_reselect = None;
+        }
         if has_draft {
             self.other_drafts.push_back(previous);
         }
@@ -1014,6 +1399,7 @@ impl Desktop {
             recent_device: None,
             workspace_epoch: 0,
             gateway,
+            collaborations: collaboration::Collaborations::default(),
             inbox,
             outbox,
             inventories: HashMap::new(),
@@ -1022,6 +1408,9 @@ impl Desktop {
             inventory_pending: HashSet::new(),
             catalog_epoch: 0,
             running: Vec::new(),
+            attention: Vec::new(),
+            attention_read_pending: false,
+            attention_read_retry: Instant::now(),
             last_runs: Instant::now(),
             activity_pending: false,
             last_snapshot: Instant::now(),
@@ -1035,11 +1424,17 @@ impl Desktop {
             recent_run: None,
             title_revision: 0,
             view: View::new(Provider::Codex),
+            history_serial: 0,
             parked_outgoing: HashMap::new(),
             model_preferences: cc
                 .storage
                 .and_then(|storage| eframe::get_value(storage, "model_preferences"))
                 .unwrap_or_default(),
+            conversation_speeds: cc
+                .storage
+                .and_then(|storage| eframe::get_value(storage, CONVERSATION_SPEEDS_STORAGE_KEY))
+                .unwrap_or_default(),
+            recent_run_snapshots: RecentRunSnapshots::default(),
             clipboard,
             language: cc
                 .storage
@@ -1075,11 +1470,8 @@ impl Desktop {
             quota_dialog: false,
             showing_account_quota: false,
             quota_provider: Provider::Codex,
-            quota_pending: HashSet::new(),
             quotas: HashMap::new(),
-            token_usage: None,
-            token_usage_error: None,
-            token_usage_pending: false,
+            token_usage: UsageData::default(),
             token_period: UsagePeriod::default(),
             codex_quota_reset: CodexQuotaReset::default(),
             target_device_url: String::new(),
@@ -1324,6 +1716,7 @@ impl Desktop {
             && !self.run_command_pending
             && self.action_pending.is_empty()
             && !self.codex_quota_reset.pending
+            && self.collaborations.writing.is_empty()
     }
 
     fn can_navigate_in_workspace(&self) -> bool {
@@ -1360,7 +1753,12 @@ impl Desktop {
         self.reload_workspace(ctx);
     }
 
-    fn replace_view(&mut self, saved: SavedView) -> SavedView {
+    fn replace_view(&mut self, mut saved: SavedView) -> SavedView {
+        // A workspace switch must never park authorization or private helper answers for replay.
+        self.view.helper_authorization = collaboration::Draft::default();
+        self.view.helper_forms = ui::HelperForms::default();
+        saved.view.helper_authorization = collaboration::Draft::default();
+        saved.view.helper_forms = ui::HelperForms::default();
         SavedView {
             view: std::mem::replace(&mut self.view, saved.view),
             folder: std::mem::replace(&mut self.folder, saved.folder),
@@ -1373,6 +1771,9 @@ impl Desktop {
 
     fn reload_workspace(&mut self, ctx: &egui::Context) {
         self.workspace_epoch += 1;
+        self.collaborations = collaboration::Collaborations::default();
+        self.view.helper_authorization = collaboration::Draft::default();
+        self.view.helper_forms = ui::HelperForms::default();
         self.catalog_epoch += 1;
         self.begin_navigation();
         self.inventories.clear();
@@ -1381,6 +1782,9 @@ impl Desktop {
         self.models = self.model_catalogs.catalogs(&scope);
         self.inventory_pending.clear();
         self.running.clear();
+        self.attention.clear();
+        self.attention_read_pending = false;
+        self.attention_read_retry = Instant::now();
         self.recent_run = None;
         self.title_revision = 0;
         self.activity_pending = false;
@@ -1394,10 +1798,7 @@ impl Desktop {
         self.action_pending.clear();
         self.quota_dialog = false;
         self.quotas.clear();
-        self.quota_pending.clear();
-        self.token_usage = None;
-        self.token_usage_error = None;
-        self.token_usage_pending = false;
+        self.token_usage = UsageData::default();
         self.codex_quota_reset = CodexQuotaReset::default();
         self.pair_dialog = false;
         self.pairing_qr = None;
@@ -1475,38 +1876,46 @@ impl Desktop {
         {
             // Only a cold first load validates preferences. A background update of an
             // existing list must not override a model/effort the user has just chosen.
-            if !self.models.contains_key(&provider)
-                && self.view.provider == provider
-                && self.view.is_new()
-            {
-                self.view.selection.retain_supported(catalog);
+            if !self.models.contains_key(&provider) && self.view.target_provider == provider {
+                if let Some(saved) = self.view.selection.model.clone()
+                    && !catalog.models.iter().any(|model| model.id == saved)
+                {
+                    self.view.needs_model_reselect = Some(saved);
+                    self.view.selection = ModelSelection::default();
+                } else if self.view.is_new() || self.view.target_provider != self.view.provider {
+                    self.view.selection.retain_supported(catalog);
+                }
             }
             // Unchanged responses never replace the displayed catalog at all.
             self.models.insert(provider, catalog.clone());
         }
     }
 
-    fn load_quota(&mut self, ctx: &egui::Context, provider: Provider) {
+    fn load_quota(&mut self, ctx: &egui::Context, provider: Provider, force: bool) {
         if provider == Provider::Codex && self.codex_quota_reset.pending {
             return;
         }
-        if self.quota_pending.insert(provider) {
+        if self.quotas.entry(provider).or_default().start(force) {
             self.background(ctx, move |workspace| {
                 Update::Quota(provider, workspace.quota(provider))
             });
         }
     }
 
-    fn load_token_usage(&mut self, ctx: &egui::Context) {
-        if self.token_usage_pending {
-            return;
+    fn load_token_usage(&mut self, ctx: &egui::Context, force: bool) {
+        if self.token_usage.start(force) {
+            self.background(ctx, |workspace| Update::TokenUsage(workspace.token_usage()));
         }
-        self.token_usage_pending = true;
-        self.token_usage_error = None;
-        self.background(ctx, |service| Update::TokenUsage(service.token_usage()));
     }
 
     fn submit_quota_reset(&mut self, ctx: &egui::Context) {
+        if self
+            .quotas
+            .get(&Provider::Codex)
+            .is_some_and(|entry| entry.pending)
+        {
+            return;
+        }
         let reset = &mut self.codex_quota_reset;
         if let Some(id) = reset.request
             && !reset.pending
@@ -1597,18 +2006,52 @@ impl Desktop {
     }
 
     fn restore_model_preference(&mut self) {
-        let provider = self.view.provider;
-        self.view.selection = self
+        let provider = self.view.target_provider;
+        let mut selection = self
             .model_preferences
             .get(&provider)
             .cloned()
             .unwrap_or_default();
+        self.view.needs_model_reselect = None;
+        if let Some(catalog) = self.models.get(&provider) {
+            if let Some(saved) = selection.model.clone()
+                && !catalog.models.iter().any(|model| model.id == saved)
+            {
+                self.view.needs_model_reselect = Some(saved);
+                selection = ModelSelection::default();
+            } else {
+                selection.retain_supported(catalog);
+            }
+        }
+        self.view.selection = selection;
+    }
+
+    fn select_target_provider(&mut self, ctx: &egui::Context, next: Provider) {
+        if self.view.target_provider == next {
+            return;
+        }
+        self.view.target_provider = next;
+        if self.view.is_new() {
+            self.view.provider = next;
+            if next != Provider::Codex {
+                self.view.project_id = None;
+            }
+            if next != Provider::Claude {
+                self.view.startup.worktree.clear();
+            }
+        }
+        if next != Provider::Codex {
+            self.view.collaboration_mode = None;
+        }
+        self.restore_model_preference();
+        self.restore_permission_mode(ctx);
+        self.load_models(ctx, next, false);
     }
 
     fn restore_permission_mode(&mut self, ctx: &egui::Context) {
         self.permission_serial += 1;
         let serial = self.permission_serial;
-        let provider = self.view.provider;
+        let provider = self.view.target_provider;
         let target = self.view.permission_target();
         self.view.permission_mode = None;
         if self.remote.is_some() {
@@ -1624,7 +2067,7 @@ impl Desktop {
     fn save_permission_mode(&mut self, ctx: &egui::Context, mode: Option<String>) {
         self.permission_serial += 1;
         let serial = self.permission_serial;
-        let provider = self.view.provider;
+        let provider = self.view.target_provider;
         let target = self.view.permission_target();
         if self.remote.is_some() {
             self.permission_pending = true;
@@ -1658,6 +2101,12 @@ impl Desktop {
 
     fn begin_navigation(&mut self) {
         self.epoch += 1;
+        self.history_serial += 1;
+        self.view.history_loading = false;
+        self.view.history_attention_reply = None;
+        self.view.unavailable_attention_reply = None;
+        self.view.attention_error = None;
+        self.view.agent_inspection = None;
         self.snapshot_error = None;
         self.reset_snapshot_poll();
     }
@@ -1671,13 +2120,49 @@ impl Desktop {
             OutgoingTarget::New(self.folder.clone(), self.view.project_id.clone())
         };
         OutgoingConversation {
-            device: self
-                .remote
-                .as_ref()
-                .map(|client| client.address().to_owned()),
+            scope: self.model_catalog_scope(),
             provider: self.view.provider,
             target,
         }
+    }
+
+    fn selected_fast_mode(&self, catalog: Option<&ModelCatalog>) -> Option<bool> {
+        let model = self.view.selected_model(catalog)?;
+        if catalog
+            .and_then(|catalog| catalog.models.iter().find(|choice| choice.id == model))
+            .is_some_and(|choice| !choice.fast_mode)
+        {
+            return None;
+        }
+        self.view.selection.fast_mode.or_else(|| {
+            if self.view.is_new() {
+                return None;
+            }
+            self.conversation_speeds.get(
+                &self.outgoing_conversation(),
+                self.view.target_provider,
+                model,
+            )
+        })
+    }
+
+    fn remember_conversation_speed(&mut self, model: String, fast: bool) {
+        let key = self.outgoing_conversation();
+        if !matches!(key.target, OutgoingTarget::New(..)) {
+            self.conversation_speeds
+                .save(key, self.view.target_provider, model, fast);
+        }
+    }
+
+    fn park_conversation(&mut self) {
+        if let Some(snapshot) = self.view.snapshot.take() {
+            self.recent_run_snapshots.remember(
+                self.model_catalog_scope(),
+                snapshot,
+                self.view.transcript.messages.len(),
+            );
+        }
+        self.park_outgoing();
     }
 
     fn park_outgoing(&mut self) {
@@ -1716,8 +2201,7 @@ impl Desktop {
                         let snapshot = run.snapshot();
                         View::reconcile_messages(&mut self.view.outgoing, &snapshot);
                         if snapshot.status == Status::Running && self.view.run.is_none() {
-                            self.view.run = Some(id);
-                            self.view.run_model = snapshot.run.model;
+                            self.view.track_run(&snapshot.run);
                         }
                     } else {
                         self.view.mark_missing_run(&id, "");
@@ -1924,7 +2408,7 @@ impl Desktop {
         } else {
             self.view.provider
         };
-        self.park_outgoing();
+        self.park_conversation();
         if let Some(folder) = folder {
             self.folder = folder;
         }
@@ -1942,52 +2426,251 @@ impl Desktop {
         if !self.can_navigate_in_workspace() {
             return;
         }
-        self.park_outgoing();
+        self.park_conversation();
         self.begin_navigation();
         self.note = None;
         self.view = View::new(session.provider);
+        self.view.target_provider = session.active_provider.unwrap_or(session.provider);
         self.view.id = Some(session.id.clone());
         self.view.title = Some(session.title.clone());
-        if let Some(run) = self.running.iter().find(|turn| {
-            turn.provider == session.provider && turn.session_id.as_deref() == Some(&session.id)
-        }) {
-            self.view.run = Some(run.id.clone());
-            self.view.run_model.clone_from(&run.model);
+        let active_run = if self.remote.is_some() {
+            self.running
+                .iter()
+                .find(|run| self.view.matches_run(run))
+                .cloned()
+        } else {
+            self.service.active_run(session.provider, &session.id)
+        };
+        if let Some(run) = active_run {
+            self.view.track_run(&run);
+            if let Some(active) = run.active_provider {
+                self.view.target_provider = active;
+            }
         }
         self.view.session = Some(session);
-        self.restore_outgoing(ctx);
-        self.restore_permission_mode(ctx);
-        self.view.transcript.warning = Some("正在读取原会话…".into());
-        self.load_models(ctx, self.view.provider, false);
-        self.read_history(ctx, false);
+        self.restore_conversation(ctx);
     }
 
     fn open_run(&mut self, ctx: &egui::Context, run: RunSummary) {
         if !self.can_navigate_in_workspace() {
             return;
         }
-        self.park_outgoing();
+        self.park_conversation();
         self.begin_navigation();
         self.note = None;
         self.view = View::new(run.provider);
-        self.view.run = Some(run.id);
-        self.view.run_model = run.model;
+        self.view.target_provider = run.active_provider.unwrap_or(run.provider);
+        self.view.track_run(&run);
         self.view.title = Some(run.title);
         self.view.id = run.session_id;
-        self.restore_outgoing(ctx);
-        self.restore_permission_mode(ctx);
-        self.load_models(ctx, self.view.provider, false);
-        self.read_history(ctx, false);
+        self.restore_conversation(ctx);
     }
 
-    fn read_history(&self, ctx: &egui::Context, refresh: bool) {
-        if let Some(id) = &self.view.id {
-            let provider = self.view.provider;
-            let id = id.clone();
-            let epoch = self.epoch;
-            self.background(ctx, move |workspace| {
-                Update::Transcript(epoch, workspace.history(provider, &id, refresh), refresh)
+    fn open_attention(&mut self, ctx: &egui::Context, attention: SessionAttention) {
+        if !self.can_navigate_in_workspace() {
+            return;
+        }
+        let run = self
+            .running
+            .iter()
+            .find(|run| run.id == attention.run_id)
+            .cloned()
+            .unwrap_or(RunSummary {
+                id: attention.run_id.clone(),
+                client_message_id: None,
+                provider: attention.provider,
+                active_provider: None,
+                session_id: attention.session_id.clone(),
+                title: attention.title,
+                model: None,
             });
+        self.open_run(ctx, run);
+        if attention.session_id.is_none() {
+            self.view.attention_run = Some(attention.run_id);
+        }
+    }
+
+    fn active_attention(&self) -> Option<&SessionAttention> {
+        self.attention.iter().find(|entry| {
+            entry.provider == self.view.provider
+                && match entry.session_id.as_deref() {
+                    Some(id) => self.view.id.as_deref() == Some(id),
+                    None => [
+                        self.view.run.as_deref(),
+                        self.view.last_finished.as_deref(),
+                        self.view.attention_run.as_deref(),
+                    ]
+                    .into_iter()
+                    .any(|id| id == Some(entry.run_id.as_str())),
+                }
+        })
+    }
+
+    fn acknowledge_visible_attention(&mut self, ctx: &egui::Context) {
+        if self.activity_pending
+            || self.attention_read_pending
+            || Instant::now() < self.attention_read_retry
+            || !ctx.input(|input| input.focused && input.viewport().minimized != Some(true))
+            || ctx.memory(|memory| memory.top_modal_layer().is_some())
+        {
+            return;
+        }
+        let Some(entry) = self.active_attention() else {
+            return;
+        };
+        let read = self.view.visible_attention_read(entry);
+        if read.unread_reply.is_none() && read.unread_error.is_none() {
+            return;
+        }
+        let entry = entry.clone();
+        self.attention_read_pending = true;
+        self.background(ctx, move |workspace| {
+            let succeeded = workspace.acknowledge_attention(&entry, &read).is_ok();
+            Update::AttentionRead(entry, read, succeeded)
+        });
+    }
+
+    fn restore_cached_history(&mut self) {
+        if let Some(id) = &self.view.id
+            && let Some(transcript) = self.workspace().cached_transcript(self.view.provider, id)
+        {
+            self.view.transcript = transcript;
+            self.view.history_loaded = true;
+        }
+    }
+
+    fn restore_conversation(&mut self, ctx: &egui::Context) {
+        let cached = self
+            .recent_run_snapshots
+            .take(&self.model_catalog_scope(), &self.view);
+        if let Some(entry) = &cached {
+            if self.view.id.is_none() {
+                self.view.id.clone_from(&entry.snapshot.run.session_id);
+            }
+        }
+        self.restore_cached_history();
+        if let Some(RecentRunSnapshot {
+            snapshot,
+            history_count,
+            ..
+        }) = cached
+        {
+            if snapshot.status == Status::Running {
+                self.view.run = Some(snapshot.run.id.clone());
+            } else {
+                self.view.run = None;
+                self.view.last_finished = Some(snapshot.run.id.clone());
+            }
+            if snapshot.status == Status::Running
+                || !snapshot.appears_in(&self.view.transcript, history_count)
+            {
+                self.view.run_model.clone_from(&snapshot.run.model);
+                self.view.snapshot = Some(snapshot);
+            } else {
+                self.view.finished_turn_elapsed_ms = snapshot.turn_elapsed_ms;
+            }
+        }
+        self.restore_outgoing(ctx);
+        self.restore_permission_mode(ctx);
+        self.load_models(ctx, self.view.target_provider, false);
+        if self.remote.is_some() || !self.view.history_loaded || !self.view.busy() {
+            let refresh = self.view.run.is_none() && self.view.snapshot.is_some();
+            self.read_history(ctx, refresh);
+        }
+    }
+
+    fn read_history(&mut self, ctx: &egui::Context, refresh: bool) {
+        self.request_history(ctx, refresh, None);
+    }
+
+    fn request_history(&mut self, ctx: &egui::Context, refresh: bool, search: Option<String>) {
+        let Some(id) = self.view.id.clone() else {
+            return;
+        };
+        if self.view.history_loading && !refresh {
+            return;
+        }
+        self.history_serial += 1;
+        let serial = self.history_serial;
+        let snapshot_serial = self.snapshot_serial;
+        self.view.history_loading = true;
+        let provider = self.view.provider;
+        let unread_reply = self
+            .active_attention()
+            .and_then(|entry| entry.unread_reply.clone());
+        let reload = refresh || unread_reply.is_some() || search.is_some();
+        let since = self.view.transcript.revision.clone();
+        self.background(ctx, move |workspace| {
+            let result = workspace
+                .history(provider, &id, reload, since.as_deref())
+                .map(|(session, transcript, active)| {
+                    let first_message = search
+                        .as_deref()
+                        .and_then(|query| {
+                            let messages = &transcript.as_ref()?.messages;
+                            let occurrence = workspace.occurrences(&session, query).ok()?;
+                            let turn = occurrence["data"][0]["turnId"].as_str()?;
+                            messages
+                                .iter()
+                                .position(|message| message.turn_id.as_deref() == Some(turn))
+                        })
+                        .unwrap_or_default();
+                    HistoryRead {
+                        session,
+                        transcript,
+                        active,
+                        snapshot_serial,
+                        first_message,
+                    }
+                });
+            Update::Transcript(serial, result, refresh, unread_reply)
+        });
+    }
+
+    fn discard_cached_history(&mut self, warning: String) {
+        if let Some(id) = &self.view.id {
+            if let Some(remote) = &self.remote {
+                remote.forget_history(self.view.provider, id);
+            } else {
+                self.service.forget_transcript(self.view.provider, id);
+            }
+        }
+        self.view.transcript = Transcript::default();
+        self.view.history_loaded = false;
+        self.view.history_attention_reply = None;
+        self.view.history_request_warning = Some(warning);
+        self.view.finished_turn_elapsed_ms = None;
+        self.view.context_report = None;
+    }
+
+    fn apply_history(&mut self, history: Transcript, refresh: bool, unread_reply: Option<String>) {
+        if refresh
+            && self.view.snapshot.as_ref().is_some_and(|snapshot| {
+                snapshot.status != Status::Running
+                    && !snapshot.appears_in(&history, self.view.transcript.messages.len())
+            })
+        {
+            self.view.history_request_warning = history.warning;
+            return;
+        }
+        if self.view.transcript.revision != history.revision
+            || self.view.transcript.messages.len() != history.messages.len()
+        {
+            self.view.finished_turn_elapsed_ms = None;
+        }
+        if unread_reply.is_some() {
+            self.view.history_attention_reply = unread_reply.filter(|_| {
+                history.messages.iter().any(|entry| entry.role == engine::Role::Assistant)
+            });
+        }
+        self.view.transcript = history;
+        self.view.history_loaded = true;
+        self.view.context_report = None;
+        if refresh && !self.view.busy() {
+            if let Some(snapshot) = self.view.snapshot.take() {
+                self.view.finished_turn_elapsed_ms = snapshot.turn_elapsed_ms;
+            }
+            self.view.run_model = None;
         }
     }
 
@@ -2075,68 +2758,108 @@ impl Desktop {
         {
             return;
         }
+        let target_provider = self.view.target_provider;
+        let catalog = self.models.get(&target_provider);
+        if self.view.needs_model_reselect.is_some()
+            && self.view.selection.model.is_none()
+        {
+            self.note = Some("请先在模型设置面板中重新选择可用模型。".into());
+            return;
+        }
         let message_id = uuid::Uuid::new_v4();
-        let catalog = self.models.get(&self.view.provider);
-        let request = TurnRequest {
-            provider: self.view.provider,
-            client_message_id: Some(message_id),
-            session_id: self.view.id.clone(),
-            project_id: self.view.project_id.clone(),
-            additional_directories: self
+        if self.collaborations.disabled_for(
+            target_provider,
+            self.view.id.as_deref(),
+            self.view.run.as_deref(),
+        ) {
+            self.view.helper_authorization.disable_next_turn = true;
+        }
+        let authorization = self
+            .view
+            .helper_authorization
+            .request_value(self.view.run.is_some());
+        if authorization
+            .as_ref()
+            .is_some_and(|value| value["enabled"] != false)
+        {
+            if let Err(error) = self.collaborations.validate(
+                &self.view.helper_authorization.authorization,
+                target_provider,
+            ) {
+                self.view.helper_authorization.error = Some(error);
+                self.view.helper_authorization.open = true;
+                return;
+            }
+        }
+        let options = ModelOptions {
+            model: self.view.selected_model(catalog).map(str::to_owned),
+            reasoning_effort: self.view.selection.reasoning_effort.clone(),
+            fast_mode: self.selected_fast_mode(catalog),
+            permission_mode: self
                 .view
-                .startup
-                .additional_directories
-                .lines()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-                .collect(),
-            context_files: self
-                .view
-                .startup
-                .context_files
-                .lines()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-                .collect(),
-            agent: (self.view.provider != Provider::Codex
-                && !self.view.startup.agent.trim().is_empty())
-            .then(|| self.view.startup.agent.trim().into()),
-            worktree: (self.view.id.is_none()
-                && self.view.provider == Provider::Claude
-                && !self.view.startup.worktree.trim().is_empty())
-            .then(|| self.view.startup.worktree.trim().into()),
-            options: ModelOptions {
-                model: self.view.selected_model(catalog).map(str::to_owned),
-                reasoning_effort: self.view.selection.reasoning_effort.clone(),
-                fast_mode: self.view.selection.fast_mode,
-                permission_mode: self
-                    .view
-                    .selected_permission(catalog)
-                    .or_else(|| {
-                        if self.view.provider == Provider::Codex {
-                            catalog?.default_permission_mode
-                        } else {
-                            None
-                        }
-                    })
-                    .map(str::to_owned),
-                approval_policy: None,
-                collaboration_mode: self.view.collaboration_mode,
-            },
-            cwd: self
-                .view
+                .selected_permission(catalog)
+                .or_else(|| {
+                    if target_provider == Provider::Codex {
+                        catalog?.default_permission_mode
+                    } else {
+                        None
+                    }
+                })
+                .map(str::to_owned),
+            approval_policy: None,
+            collaboration_mode: (target_provider == Provider::Codex)
+                .then_some(self.view.collaboration_mode)
+                .flatten(),
+        };
+        let target_session_id = if target_provider == self.view.provider {
+            self.view.id.clone()
+        } else {
+            self.view
                 .session
                 .as_ref()
-                .map(|session| session.cwd.clone())
-                .unwrap_or_else(|| self.folder.clone()),
-            prompt: self.view.draft.clone(),
-            images: Vec::new(),
-            local_files: self.view.local_files.clone(),
+                .and_then(|session| session.bindings.get(&target_provider).cloned())
+        };
+        // Deserialize the optional wire authorization at the boundary; helper_tools is host-only.
+        let request: TurnRequest = match conversation_request(
+            serde_json::json!({
+                "provider": target_provider,
+                "conversation_provider": self.view.id.is_some().then_some(self.view.provider),
+                "conversation_session_id": self.view.id,
+                "materials_only": false,
+                "client_message_id": message_id,
+                "session_id": target_session_id,
+                "project_id": (target_provider == Provider::Codex).then_some(self.view.project_id.clone()).flatten(),
+                "additional_directories": self.view.startup.additional_directories.lines()
+                    .map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from).collect::<Vec<_>>(),
+                "context_files": self.view.startup.context_files.lines()
+                    .map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from).collect::<Vec<_>>(),
+                "agent": (target_provider != Provider::Codex && !self.view.startup.agent.trim().is_empty())
+                    .then(|| self.view.startup.agent.trim()),
+                "worktree": (self.view.id.is_none() && target_provider == Provider::Claude
+                    && !self.view.startup.worktree.trim().is_empty()).then(|| self.view.startup.worktree.trim()),
+                "options": options,
+                "cwd": self.view.session.as_ref().map(|session| &session.cwd).unwrap_or(&self.folder),
+                "prompt": self.view.draft,
+                "images": [],
+                "local_files": self.view.local_files,
+                "collaboration": authorization,
+            }),
+            self.view.local_files.clone(),
+        ) {
+            Ok(request) => request,
+            Err(error) => {
+                self.note = Some(format!("无法构建会话请求：{error}"));
+                return;
+            }
         };
         let run = self.view.run.clone();
-        let mode = if request.provider.supports_steering() && !self.view.editing_withdrawn {
+        self.view.helper_authorization.sent(run.is_some());
+        let active_run_provider = self.view.active_run_provider();
+        let mode = if run.is_some()
+            && target_provider == active_run_provider
+            && target_provider.supports_steering()
+            && !self.view.editing_withdrawn
+        {
             self.send_mode
         } else {
             SendMode::Queue
@@ -2150,14 +2873,23 @@ impl Desktop {
             .flat_map(|snapshot| snapshot.follow_ups.iter().map(|entry| entry.id.clone()))
             .collect();
         let images = std::mem::take(&mut self.view.attachments);
+        let mut selection_snapshot = self.view.selection.clone();
+        if options.fast_mode.is_some() {
+            selection_snapshot.model.clone_from(&options.model);
+            selection_snapshot.fast_mode = options.fast_mode;
+        }
         self.view.outgoing.push(OutgoingMessage {
             id: message_id,
+            provider: target_provider,
+            options,
             draft: ComposerDraft {
                 text: std::mem::take(&mut self.view.draft),
                 images: images.clone(),
                 local_files: std::mem::take(&mut self.view.local_files),
                 startup: self.view.startup.clone(),
                 withdrawn: std::mem::take(&mut self.view.editing_withdrawn),
+                provider: Some(target_provider),
+                selection: Some(selection_snapshot),
             },
             run: run.clone(),
             follow_up: run.is_some(),
@@ -2169,6 +2901,99 @@ impl Desktop {
         self.view.submission = Some(message_id);
         self.view.reveal_outgoing = true;
         self.note = None;
+        self.background(ctx, move |workspace| {
+            Update::Submitted(
+                message_id,
+                workspace.submit(run.as_deref(), mode, request, images),
+            )
+        });
+    }
+
+    fn retry_outgoing(&mut self, ctx: &egui::Context, message_id: uuid::Uuid) {
+        if self.view.pending() || self.view.stopping || self.permission_pending {
+            return;
+        }
+        let Some(index) = self
+            .view
+            .outgoing
+            .iter()
+            .position(|message| message.id == message_id)
+        else {
+            return;
+        };
+        let run = self.view.run.clone();
+        let active_run_provider = self.view.active_run_provider();
+        let target_provider = self.view.outgoing[index].provider;
+        let options = self.view.outgoing[index].options.clone();
+        let draft = self.view.outgoing[index].draft.clone();
+        let target_session_id = if target_provider == self.view.provider {
+            self.view.id.clone()
+        } else {
+            self.view
+                .session
+                .as_ref()
+                .and_then(|session| session.bindings.get(&target_provider).cloned())
+        };
+        let request: TurnRequest = match conversation_request(
+            serde_json::json!({
+                "provider": target_provider,
+                "conversation_provider": self.view.id.is_some().then_some(self.view.provider),
+                "conversation_session_id": self.view.id,
+                "materials_only": false,
+                "client_message_id": message_id,
+                "session_id": target_session_id,
+                "project_id": (target_provider == Provider::Codex).then_some(self.view.project_id.clone()).flatten(),
+                "additional_directories": draft.startup.additional_directories.lines()
+                    .map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from).collect::<Vec<_>>(),
+                "context_files": draft.startup.context_files.lines()
+                    .map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from).collect::<Vec<_>>(),
+                "agent": (target_provider != Provider::Codex && !draft.startup.agent.trim().is_empty())
+                    .then(|| draft.startup.agent.trim()),
+                "worktree": (self.view.id.is_none() && target_provider == Provider::Claude
+                    && !draft.startup.worktree.trim().is_empty()).then(|| draft.startup.worktree.trim()),
+                "options": options,
+                "cwd": self.view.session.as_ref().map(|session| &session.cwd).unwrap_or(&self.folder),
+                "prompt": draft.text,
+                "images": [],
+                "local_files": draft.local_files,
+                "collaboration": null,
+            }),
+            draft.local_files.clone(),
+        ) {
+            Ok(request) => request,
+            Err(error) => {
+                self.note = Some(format!("无法重试发送：{error}"));
+                return;
+            }
+        };
+        let mode = if run.is_some()
+            && target_provider == active_run_provider
+            && target_provider.supports_steering()
+            && !draft.withdrawn
+        {
+            self.send_mode
+        } else {
+            SendMode::Queue
+        };
+        let previous_follow_ups = self
+            .view
+            .snapshot
+            .as_ref()
+            .filter(|snapshot| run.as_ref() == Some(&snapshot.run.id))
+            .into_iter()
+            .flat_map(|snapshot| snapshot.follow_ups.iter().map(|entry| entry.id.clone()))
+            .collect();
+        let entry = &mut self.view.outgoing[index];
+        entry.run = run.clone();
+        entry.follow_up = run.is_some();
+        entry.previous_follow_ups = previous_follow_ups;
+        entry.follow_up_id = None;
+        entry.accepted = false;
+        entry.failure = None;
+        self.view.submission = Some(message_id);
+        self.view.reveal_outgoing = true;
+        self.note = None;
+        let images = draft.images;
         self.background(ctx, move |workspace| {
             Update::Submitted(
                 message_id,
@@ -2213,6 +3038,12 @@ impl Desktop {
         self.last_snapshot = Instant::now() - Duration::from_secs(1);
         match result {
             Ok(draft) => {
+                if matches!(
+                    command,
+                    RunCommand::Approve { .. } | RunCommand::ApproveOption { .. }
+                ) {
+                    self.last_runs = Instant::now() - Duration::from_secs(2);
+                }
                 if let Some(draft) = draft {
                     if let RunCommand::Withdraw(message_id) = &command {
                         self.view
@@ -2487,12 +3318,10 @@ impl Desktop {
                         .iter()
                         .position(|item| item.id == message_id)
                 {
-                    let mut destination = key.clone();
-                    destination.target = run.session_id.as_ref().map_or_else(
-                        || OutgoingTarget::Run(run.id.clone()),
-                        |id| OutgoingTarget::Session(id.clone()),
-                    );
+                    let destination = OutgoingConversation::for_run(key.scope.clone(), run);
                     let item = parked.messages.remove(index);
+                    self.conversation_speeds
+                        .remember_submission(&destination, &item);
                     self.parked_outgoing
                         .entry(destination)
                         .or_default()
@@ -2506,10 +3335,15 @@ impl Desktop {
         OutgoingMessage::record_result(&mut self.view.outgoing, message_id, &result);
         if let Ok(run) = result {
             if let Some(run) = run {
+                if self.view.is_new()
+                    && let Some(message) =
+                        self.view.outgoing.iter().find(|item| item.id == message_id)
+                {
+                    let key = OutgoingConversation::for_run(self.model_catalog_scope(), &run);
+                    self.conversation_speeds.remember_submission(&key, message);
+                }
+                self.view.track_run(&run);
                 self.view.title = Some(run.title);
-                self.view.run = Some(run.id);
-                self.view.run_model = run.model;
-                self.view.snapshot = None;
             } else {
                 self.view.reconcile_outgoing();
             }
@@ -2581,7 +3415,8 @@ impl Desktop {
                         ctx.open_url(egui::OpenUrl::new_tab(pending.auth_url.clone()));
                         self.login_pending = Some(pending);
                         self.last_login_poll = Instant::now();
-                        self.relay_note = Some("已在系统浏览器打开第三方登录页，完成授权后将自动返回…".into());
+                        self.relay_note =
+                            Some("已在系统浏览器打开第三方登录页，完成授权后将自动返回…".into());
                     }
                     Err(error) => self.relay_note = Some(error),
                 },
@@ -2700,10 +3535,24 @@ impl Desktop {
                         Err(err) => self.delete_account_error = Some(err),
                     }
                 }
-                Update::Activity(result) => {
+                Update::Activity(snapshot_serial, result) => {
                     self.activity_pending = false;
+                    if snapshot_serial != self.snapshot_serial {
+                        self.last_runs = Instant::now() - Duration::from_secs(2);
+                        continue;
+                    }
                     match result {
                         Ok(activity) => {
+                            if activity.remote_file_access == Some(false)
+                                && !self.collaborations.access_revoked
+                            {
+                                self.collaborations
+                                    .revoke(remote::REMOTE_FILE_ACCESS_DENIED.into());
+                                self.view.helper_authorization = collaboration::Draft::default();
+                                self.view.helper_forms = ui::HelperForms::default();
+                                self.files = files::FileViewer::default();
+                                self.markdown = egui_commonmark::CommonMarkCache::default();
+                            }
                             self.thumbnails
                                 .set_remote_file_access(activity.remote_file_access);
                             if self.remote_error.take().is_some() {
@@ -2716,7 +3565,44 @@ impl Desktop {
                             }
                             self.apply_activity(ctx, activity.activity);
                         }
-                        Err(error) => self.remote_error = Some(error),
+                        Err(error) => {
+                            if collaboration::is_access_denied(&error)
+                                && !self.collaborations.access_revoked
+                            {
+                                self.collaborations.revoke(error.clone());
+                                self.view.helper_authorization = collaboration::Draft::default();
+                                self.view.helper_forms = ui::HelperForms::default();
+                                self.files = files::FileViewer::default();
+                                self.markdown = egui_commonmark::CommonMarkCache::default();
+                            }
+                            self.remote_error = Some(error);
+                        }
+                    }
+                }
+                Update::AttentionRead(target, read, succeeded) => {
+                    self.attention_read_pending = false;
+                    if succeeded {
+                        if let Some(entry) = self.attention.iter_mut().find(|entry| {
+                            entry.provider == target.provider
+                                && entry.session_id == target.session_id
+                                && (entry.session_id.is_some() || entry.run_id == target.run_id)
+                        }) {
+                            if entry.unread_reply == read.unread_reply {
+                                entry.unread_reply = None;
+                            }
+                            if entry.unread_error.as_ref().map(|error| &error.run_id)
+                                == read.unread_error.as_ref()
+                            {
+                                entry.unread_error = None;
+                            }
+                        }
+                        self.attention.retain(|entry| {
+                            entry.unread_reply.is_some()
+                                || entry.unread_error.is_some()
+                                || entry.pending_approval.is_some()
+                        });
+                    } else {
+                        self.attention_read_retry = Instant::now() + Duration::from_millis(1500);
                     }
                 }
                 Update::Snapshot(serial, id, result) if serial == self.snapshot_serial => {
@@ -2744,9 +3630,12 @@ impl Desktop {
                 Update::OutgoingSnapshot(epoch, id, result) if epoch == self.epoch => {
                     match result {
                         Ok(Some(snapshot))
-                            if snapshot.status == Status::Running && !self.view.busy() =>
+                            if snapshot.status == Status::Running
+                                && snapshot.run.id == id
+                                && self.view.last_finished.as_ref() != Some(&id)
+                                && !self.view.busy() =>
                         {
-                            self.view.run = Some(id.clone());
+                            self.view.track_run(&snapshot.run);
                             self.apply_snapshot(ctx, &id, snapshot);
                             self.reset_snapshot_poll();
                         }
@@ -2789,8 +3678,7 @@ impl Desktop {
                     self.inventories.insert(provider, result);
                 }
                 Update::Quota(provider, result) => {
-                    self.quota_pending.remove(&provider);
-                    self.quotas.insert(provider, result);
+                    self.quotas.entry(provider).or_default().finish(result);
                 }
                 Update::NativeSearch(serial, result) if serial == self.native_search.serial => {
                     self.native_search.pending = false;
@@ -2806,11 +3694,7 @@ impl Desktop {
                     self.finish_native_action(ctx, request, result)
                 }
                 Update::TokenUsage(report) => {
-                    self.token_usage_pending = false;
-                    match report {
-                        Ok(report) => self.token_usage = Some(report),
-                        Err(error) => self.token_usage_error = Some(error),
-                    }
+                    self.token_usage.finish(report);
                 }
                 Update::CodexQuotaReset(result) => {
                     let reset = &mut self.codex_quota_reset;
@@ -2819,46 +3703,105 @@ impl Desktop {
                         Ok(outcome) => {
                             reset.request = None;
                             reset.message = Some(outcome.message());
-                            self.load_quota(ctx, Provider::Codex);
+                            if let Some(quota) = self
+                                .quotas
+                                .get_mut(&Provider::Codex)
+                                .and_then(|entry| entry.value.as_mut())
+                            {
+                                quota.reset_credits = None;
+                            }
+                            self.load_quota(ctx, Provider::Codex, true);
                         }
                         Err(error) => reset.error = Some(error),
                     }
                 }
-                Update::Transcript(epoch, result, refresh) if epoch == self.epoch => match result {
-                    Ok((session, history)) => {
-                        if !self.view.busy() && (session.named || self.view.title.is_none()) {
-                            self.view.title = Some(session.title.clone());
-                        }
-                        self.view.session = Some(session);
-                        let replace = !refresh
-                            || self.view.snapshot.as_ref().is_none_or(|snapshot| {
-                                snapshot.appears_in(&history, self.view.transcript.messages.len())
-                            });
-                        if replace {
-                            self.view.transcript = history;
-                            self.view.context_report = None;
-                            if refresh && !self.view.busy() {
-                                self.view.snapshot = None;
-                                self.view.run_model = None;
+                Update::Transcript(serial, result, refresh, unread_reply)
+                    if serial == self.history_serial =>
+                {
+                    let reply_arrived_while_loading = self
+                        .active_attention()
+                        .and_then(|entry| entry.unread_reply.as_ref())
+                        .is_some_and(|current| Some(current) != unread_reply.as_ref());
+                    self.view.history_loading = false;
+                    match result {
+                        Ok(HistoryRead {
+                            session,
+                            transcript,
+                            active,
+                            snapshot_serial,
+                            first_message,
+                        }) => {
+                            self.view.history_request_warning = None;
+                            if snapshot_serial == self.snapshot_serial
+                                && !self.view.pending()
+                                && let Some(run) = active
+                                && run.provider == session.provider
+                                && run.session_id.as_ref() == Some(&session.id)
+                                && self.view.last_finished.as_ref() != Some(&run.id)
+                                && self.view.track_run(&run)
+                            {
+                                self.reset_snapshot_poll();
                             }
-                        } else {
-                            self.view.transcript.warning = history.warning;
+                            if !self.view.busy() && (session.named || self.view.title.is_none()) {
+                                self.view.title = Some(session.title.clone());
+                            }
+                            if let Some(mut history) = transcript {
+                                if history.messages.is_empty()
+                                    && history.warning.as_deref() == Some(CLAUDE_HISTORY_MISSING)
+                                {
+                                    self.discard_cached_history(CLAUDE_HISTORY_MISSING.into());
+                                } else if history.messages.is_empty()
+                                    && history.revision.is_none()
+                                    && (history.warning.is_some() || self.view.busy())
+                                {
+                                    self.view.history_request_warning = history.warning;
+                                } else {
+                                    if let Some(remote) = &self.remote {
+                                        remote.remember_history(
+                                            session.provider,
+                                            &session.id,
+                                            &history,
+                                        );
+                                    }
+                                    history.messages.drain(..first_message);
+                                    self.apply_history(history, refresh, unread_reply);
+                                }
+                            }
+                            self.view.session = Some(session);
+                        }
+                        Err(problem) => {
+                            if problem.discard_cached {
+                                self.discard_cached_history(problem.message);
+                            } else {
+                                self.view.history_request_warning = Some(problem.message);
+                            }
                         }
                     }
-                    Err(problem) => self.view.transcript.warning = Some(problem),
-                },
+                    if reply_arrived_while_loading && !self.view.busy() {
+                        self.read_history(ctx, true);
+                    }
+                }
+                Update::AgentDetail(request, result) => {
+                    if let Some(inspection) = &mut self.view.agent_inspection {
+                        inspection.receive(request, result);
+                    }
+                }
                 _ => {}
             }
         }
         let remote = self.remote.is_some();
         let activity_interval = if remote { 1_500 } else { 400 };
         if !self.activity_pending
+            && !self.attention_read_pending
             && self.last_runs.elapsed() >= Duration::from_millis(activity_interval)
         {
             self.last_runs = Instant::now();
             if let Some(remote) = self.remote.clone() {
                 self.activity_pending = true;
-                self.background(ctx, move |_| Update::Activity(remote.activity()));
+                let snapshot_serial = self.snapshot_serial;
+                self.background(ctx, move |_| {
+                    Update::Activity(snapshot_serial, remote.activity())
+                });
             } else {
                 self.apply_activity(ctx, self.service.activity());
             }
@@ -2884,10 +3827,13 @@ impl Desktop {
                     }
                     Err(problem) => {
                         self.view.mark_missing_run(&id, &problem);
+                        self.view.last_finished = Some(id);
                         self.view.run = None;
                         self.view.run_model = None;
+                        self.view.snapshot = None;
                         self.view.stopping = false;
                         self.note = Some(problem);
+                        self.read_history(ctx, true);
                     }
                 }
             }
@@ -2926,7 +3872,30 @@ impl Desktop {
     }
 
     fn apply_activity(&mut self, ctx: &egui::Context, activity: Activity) {
-        let recovered = (!self.view.busy())
+        let scope = self.model_catalog_scope();
+        for run in activity.running.iter().chain(&activity.finished) {
+            self.conversation_speeds.associate_session(&scope, run);
+        }
+        let previous_reply = self
+            .active_attention()
+            .and_then(|entry| entry.unread_reply.clone());
+        self.attention = activity.attention;
+        let new_reply = self
+            .active_attention()
+            .and_then(|entry| entry.unread_reply.as_ref());
+        let refresh_reply = new_reply.is_some()
+            && new_reply != previous_reply.as_ref()
+            && new_reply != self.view.history_attention_reply.as_ref()
+            && self
+                .view
+                .snapshot
+                .as_ref()
+                .is_none_or(|snapshot| Some(&snapshot.run.id) != new_reply);
+        let active = self
+            .view
+            .activity_run(&activity.running, &activity.finished)
+            .cloned();
+        let recovered = (!self.view.busy() && active.is_none())
             .then(|| {
                 activity
                     .running
@@ -2958,31 +3927,36 @@ impl Desktop {
             self.title_revision = activity.title_revision;
             self.refresh_inventory(ctx, false);
         }
-        if let Some(run) = recovered {
-            self.view.run = Some(run.id);
-            self.view.run_model = run.model;
-            self.reset_snapshot_poll();
-        } else if !self.view.busy()
-            && let Some(id) = &self.view.id
-        {
-            let matches = |run: &&RunSummary| {
-                run.provider == self.view.provider && run.session_id.as_ref() == Some(id)
-            };
-            if let Some(run) = self.running.iter().find(matches)
-                && self.view.last_finished.as_deref() != Some(&run.id)
-            {
-                self.view.run = Some(run.id.clone());
-                self.view.run_model.clone_from(&run.model);
-            } else if let Some(run) = activity.finished.iter().find(matches)
+        if let Some(run) = active.or(recovered) {
+            let previous_snapshot = self.view.snapshot.is_some();
+            if self.view.track_run(&run) {
+                self.reset_snapshot_poll();
+                if previous_snapshot {
+                    self.read_history(ctx, true);
+                }
+            }
+        } else if !self.view.busy() && self.view.id.is_some() {
+            if let Some(run) = activity
+                .finished
+                .iter()
+                .find(|run| self.view.matches_run(run))
                 && self.view.last_finished.as_ref() != Some(&run.id)
             {
                 self.view.last_finished = Some(run.id.clone());
+                self.read_history(ctx, true);
+            } else if refresh_reply && !self.view.history_loading {
                 self.read_history(ctx, true);
             }
         }
     }
 
     fn apply_snapshot(&mut self, ctx: &egui::Context, id: &str, snapshot: Snapshot) {
+        if self.view.run.as_deref() != Some(id) || snapshot.run.id != id {
+            return;
+        }
+        let scope = self.model_catalog_scope();
+        self.conversation_speeds
+            .associate_session(&scope, &snapshot.run);
         self.view.context_report = None;
         if self.view.id.is_none() {
             self.view.id.clone_from(&snapshot.run.session_id);
@@ -2992,6 +3966,7 @@ impl Desktop {
         }
         self.view.title = Some(snapshot.run.title.clone());
         let finished = snapshot.status != Status::Running;
+        self.view.finished_turn_elapsed_ms = None;
         self.view.snapshot = Some(snapshot);
         self.view.reconcile_outgoing();
         if finished {
@@ -3004,6 +3979,11 @@ impl Desktop {
             } else {
                 self.running = self.service.running();
             }
+            if let Some(run) = self.running.iter().find(|run| self.view.matches_run(run))
+                && self.view.track_run(run)
+            {
+                self.reset_snapshot_poll();
+            }
             self.read_history(ctx, true);
             self.refresh_inventory(ctx, false);
             if self.git.is_open() || self.tree.is_open() {
@@ -3015,7 +3995,30 @@ impl Desktop {
 }
 
 impl eframe::App for Desktop {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        visuals.panel_fill.to_normalized_gamma_f32()
+    }
+
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if self.remote.is_none() {
+            self.collaborations.connect_local(
+                ctx,
+                self.gateway.local_url(),
+                &self.gateway.pairing_code(),
+            );
+        }
+        let api = self
+            .remote
+            .as_ref()
+            .map(|api| collaboration::Api::Remote(api.clone()));
+        let privacy_generation = self.collaborations.privacy_generation;
+        self.collaborations.poll(ctx, api);
+        if self.collaborations.privacy_generation != privacy_generation {
+            self.view.helper_authorization = collaboration::Draft::default();
+            self.view.helper_forms = ui::HelperForms::default();
+            self.files = files::FileViewer::default();
+            self.markdown = egui_commonmark::CommonMarkCache::default();
+        }
         self.poll(ctx);
         self.updates.poll(ctx);
         if ctx.input(|input| input.events.contains(&egui::Event::WindowFocused(true))) {
@@ -3044,6 +4047,11 @@ impl eframe::App for Desktop {
             None => (&self.model_preferences, &self.folder),
         };
         eframe::set_value(storage, "model_preferences", preferences);
+        eframe::set_value(
+            storage,
+            CONVERSATION_SPEEDS_STORAGE_KEY,
+            &self.conversation_speeds,
+        );
         if let Some(path) = folder.to_str() {
             storage.set_string("folder", path.to_owned());
         }
@@ -3053,6 +4061,60 @@ impl eframe::App for Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remembered_usage_skips_fresh_reopens_and_survives_a_failed_refresh() {
+        let mut usage = UsageData::default();
+        assert!(usage.start(false));
+        assert!(!usage.start(false));
+        usage.finish(Ok(42));
+        assert!(!usage.start(false));
+        assert!(usage.start(true));
+        assert_eq!(usage.value, Some(42));
+        assert!(!usage.start(true));
+        usage.finish(Err("Connection interrupted".into()));
+        assert_eq!(usage.value, Some(42));
+        assert_eq!(usage.error.as_deref(), Some("Connection interrupted"));
+        usage.updated = Some(Instant::now() - Duration::from_secs(31));
+        assert!(usage.start(false));
+        usage.finish(Ok(43));
+        assert_eq!(usage.value, Some(43));
+        assert!(usage.error.is_none());
+    }
+
+    #[test]
+    fn visible_attention_read_only_acknowledges_the_displayed_outcome() {
+        let mut view = View::new(Provider::Codex);
+        view.history_attention_reply = Some("previous-reply".into());
+        view.attention_error = Some(AttentionError {
+            run_id: "previous-error".into(),
+            message: "Previous error".into(),
+        });
+        let entry = serde_json::from_value::<SessionAttention>(serde_json::json!({
+            "provider": "codex",
+            "session_id": "session",
+            "run_id": "current-reply",
+            "title": "Conversation",
+            "unread_reply": "current-reply",
+            "unread_error": {"run_id": "current-error", "message": "Current error"},
+            "pending_approval": {"run_id": "approval-run", "approval_id": "approval"}
+        }))
+        .unwrap();
+
+        let read = view.visible_attention_read(&entry);
+        assert!(read.unread_reply.is_none());
+        assert!(read.unread_error.is_none());
+
+        view.attention_error = entry.unread_error.clone();
+        let read = view.visible_attention_read(&entry);
+        assert!(read.unread_reply.is_none());
+        assert_eq!(read.unread_error.as_deref(), Some("current-error"));
+
+        view.unavailable_attention_reply = entry.unread_reply.clone();
+        let read = view.visible_attention_read(&entry);
+        assert_eq!(read.unread_reply.as_deref(), Some("current-reply"));
+        assert_eq!(read.unread_error.as_deref(), Some("current-error"));
+    }
 
     #[derive(Default)]
     struct CatalogStorage(HashMap<String, String>);
@@ -3366,12 +4428,23 @@ mod tests {
         let mut view = View::new(Provider::Codex);
         view.outgoing.push(OutgoingMessage {
             id,
+            provider: Provider::Codex,
+            options: ModelOptions {
+                model: None,
+                reasoning_effort: None,
+                fast_mode: None,
+                permission_mode: None,
+                approval_policy: None,
+                collaboration_mode: None,
+            },
             draft: ComposerDraft {
                 text: "same prompt".into(),
                 images: Vec::new(),
                 local_files: Vec::new(),
                 startup: StartupDraft::default(),
                 withdrawn: false,
+                provider: Some(Provider::Codex),
+                selection: None,
             },
             run: Some("run".into()),
             follow_up: true,
@@ -3439,6 +4512,11 @@ mod tests {
                 updated: 0,
                 preview: None,
                 rollout: None,
+                conversation_id: None,
+                active_provider: None,
+                linked_providers: Vec::new(),
+                bindings: Default::default(),
+                worktree: None,
             },
             action: engine::SessionAction::Fork,
         };
@@ -3470,6 +4548,8 @@ mod tests {
             local_files: Vec::new(),
             startup: replacement.clone(),
             withdrawn: false,
+            provider: None,
+            selection: None,
         });
         assert_eq!(view.startup, replacement);
         let previous = view.other_drafts.pop_front().unwrap();
@@ -3543,5 +4623,155 @@ mod tests {
         selection.retain_supported(&catalog);
         assert_eq!(selection.model, None);
         assert_eq!(selection.fast_mode, None);
+    }
+
+    #[test]
+    fn conversation_speed_moves_to_the_assigned_session_and_keeps_standard() {
+        let scope = ModelCatalogScope::Local;
+        let remote = ModelCatalogScope::remote("https://device.example", b"pairing");
+        let mut run = RunSummary {
+            id: "run".into(),
+            client_message_id: None,
+            provider: Provider::Codex,
+            active_provider: None,
+            session_id: None,
+            title: "Conversation".into(),
+            model: Some("chosen".into()),
+        };
+        let run_key = OutgoingConversation::for_run(scope.clone(), &run);
+        let mut speeds = ConversationSpeeds::default();
+        speeds.save(run_key.clone(), Provider::Codex, "chosen".into(), true);
+        run.session_id = Some("session".into());
+        speeds.associate_session(&remote, &run);
+        assert_eq!(speeds.get(&run_key, Provider::Codex, "chosen"), Some(true));
+        speeds.associate_session(&scope, &run);
+        let session_key = OutgoingConversation::for_run(scope, &run);
+        assert_eq!(speeds.get(&run_key, Provider::Codex, "chosen"), None);
+        assert_eq!(
+            speeds.get(&session_key, Provider::Codex, "chosen"),
+            Some(true)
+        );
+        assert_eq!(speeds.get(&session_key, Provider::Codex, "other"), None);
+        assert_eq!(speeds.get(&session_key, Provider::Claude, "chosen"), None);
+
+        speeds.save(session_key.clone(), Provider::Codex, "chosen".into(), false);
+        let mut storage = CatalogStorage::default();
+        eframe::set_value(&mut storage, CONVERSATION_SPEEDS_STORAGE_KEY, &speeds);
+        let restored: ConversationSpeeds =
+            eframe::get_value(&storage, CONVERSATION_SPEEDS_STORAGE_KEY).unwrap();
+        assert_eq!(
+            restored.get(&session_key, Provider::Codex, "chosen"),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn live_run_cache_restores_the_visible_reply_by_session_before_refresh() {
+        let snapshot: Snapshot = serde_json::from_value(serde_json::json!({
+            "id": "run", "provider": "codex", "session_id": "session", "title": "Conversation",
+            "status": "running", "prompt": "Hello", "output": "Partial reply", "images": [],
+            "activity": "Working"
+        }))
+        .unwrap();
+        let scope = ModelCatalogScope::Local;
+        let mut cache = RecentRunSnapshots::default();
+        cache.remember(scope.clone(), snapshot, 3);
+        let mut view = View::new(Provider::Codex);
+        view.id = Some("other".into());
+        assert!(cache.take(&scope, &view).is_none());
+        view.id = Some("session".into());
+        assert!(
+            cache
+                .take(&ModelCatalogScope::remote("device", b"pairing"), &view)
+                .is_none()
+        );
+        view.run = Some("newer-run".into());
+        assert!(cache.take(&scope, &view).is_none());
+        view.run = None;
+        let cached = cache.take(&scope, &view).unwrap();
+        assert_eq!(cached.history_count, 3);
+        assert_eq!(cached.snapshot.output, "Partial reply");
+        assert_eq!(cached.snapshot.status, Status::Running);
+    }
+
+    #[test]
+    fn activity_replaces_only_the_finished_run_in_the_same_conversation() {
+        for provider in Provider::ALL {
+            let previous: Snapshot = serde_json::from_value(serde_json::json!({
+                "id": "previous", "provider": provider, "session_id": "session", "title": "Conversation",
+                "status": "running", "prompt": "Old prompt", "output": "Old reply",
+                "images": [], "activity": "Working"
+            }))
+            .unwrap();
+            let current = RunSummary {
+                id: "current".into(),
+                model: Some("new-model".into()),
+                ..previous.run.clone()
+            };
+            let unrelated = RunSummary {
+                id: "unrelated".into(),
+                session_id: Some("elsewhere".into()),
+                ..previous.run.clone()
+            };
+            let mut view = View::new(provider);
+            view.id = Some("session".into());
+            view.draft = "Unsent draft".into();
+            view.track_run(&previous.run);
+            view.snapshot = Some(previous.clone());
+
+            let running = [unrelated, current];
+            assert!(view.activity_run(&running, &[]).is_none());
+            let active = view
+                .activity_run(&running, std::slice::from_ref(&previous.run))
+                .unwrap();
+            assert_eq!(active.id, "current");
+            assert!(view.track_run(active));
+            assert!(view.snapshot.is_none());
+            assert_eq!(view.run_model.as_deref(), Some("new-model"));
+            assert_eq!(view.draft, "Unsent draft");
+
+            assert!(
+                view.activity_run(std::slice::from_ref(&previous.run), &[])
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn switching_target_provider_preserves_draft_and_flags_unavailable_saved_model() {
+        let mut view = View::new(Provider::Codex);
+        view.id = Some("codex-thread-1".into());
+        view.draft = "Keep this draft text".into();
+        view.local_files.push(LocalAttachment {
+            path: "/work/spec.md".into(),
+            directory: false,
+        });
+        let claude_catalog = ModelCatalog {
+            models: vec![engine::Model {
+                id: "claude-sonnet-4-6".into(),
+                label: "Claude Sonnet 4.6".into(),
+                reasoning_efforts: vec!["high".into()],
+                default_reasoning_effort: Some("high".into()),
+                fast_mode: true,
+                default_fast_mode: Some(false),
+            }],
+            default_model: Some("claude-sonnet-4-6".into()),
+            ..Default::default()
+        };
+        view.target_provider = Provider::Claude;
+        view.needs_model_reselect = Some("claude-retired".into());
+        assert_eq!(view.draft, "Keep this draft text");
+        assert_eq!(view.local_files.len(), 1);
+        assert_eq!(
+            view.selected_model(Some(&claude_catalog)),
+            None,
+            "stale saved model must require re-selection"
+        );
+        view.needs_model_reselect = None;
+        view.selection.model = Some("claude-sonnet-4-6".into());
+        assert_eq!(
+            view.selected_model(Some(&claude_catalog)),
+            Some("claude-sonnet-4-6")
+        );
     }
 }

@@ -12,6 +12,298 @@ final class ConversationFlowUITests: XCTestCase {
 
     override func setUp() { continueAfterFailure = false }
 
+    func testRunningIndicatorAlsoAppearsOnProjectSession() async throws {
+        let device: Device
+        do { device = try await control("history/fixture") }
+        catch { throw XCTSkip("Start the local fixture with ios/tests/run-smoke.mjs") }
+        let app = XCUIApplication()
+        app.launchArguments = ["-naro.ios.language", "zh-CN", "-naro.ios.selected-device", "unpaired"]
+        app.launchEnvironment["NARO_UI_TEST_LOOPBACK_PAIRING"] = device.address + "#pair=" + device.code
+        app.launch()
+
+        let sidebar = app.buttons["home.sessions"]
+        XCTAssertTrue(sidebar.waitForExistence(timeout: 10))
+        sidebar.tap()
+        app.buttons["sessions.filter.codex"].tap()
+        let project = app.buttons["sessions.row.codex:d637f227-050d-484d-bfa7-d43678be869a"]
+        XCTAssertTrue(project.waitForExistence(timeout: 8))
+        XCTAssertNotEqual(project.value as? String, "正在运行")
+
+        let run: Run = try await control("run", method: "POST")
+        let running = app.buttons["sessions.running." + run.id]
+        XCTAssertTrue(running.waitForExistence(timeout: 12))
+        await expectText("正在运行", in: project)
+        XCTAssertEqual(running.value as? String, "正在运行")
+        capture("running-section-and-project-session", in: app)
+
+        running.tap()
+        let stop = app.buttons["conversation.stop"]
+        XCTAssertTrue(stop.waitForExistence(timeout: 8))
+        let elapsed = app.staticTexts["conversation.elapsed"]
+        XCTAssertTrue(elapsed.waitForExistence(timeout: 8))
+        let initialTime = elapsed.label
+        XCTAssertTrue(initialTime.hasPrefix("已运行"))
+        await fulfillment(of: [XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "label != %@", initialTime), object: elapsed
+        )], timeout: 5)
+        capture("main-conversation-elapsed", in: app)
+        stop.tap()
+        XCTAssertTrue(stop.waitForNonExistence(timeout: 10))
+        await fulfillment(of: [XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "label BEGINSWITH %@", "用时"), object: elapsed
+        )], timeout: 5)
+        sidebar.tap()
+        XCTAssertTrue(running.waitForNonExistence(timeout: 12))
+        XCTAssertTrue(project.waitForExistence(timeout: 8))
+        XCTAssertNotEqual(project.value as? String, "正在运行")
+    }
+
+    func testSidebarMarksUnreadReplyAndErrorUntilOpened() async throws {
+        let device: Device
+        do { device = try await control("history/fixture") }
+        catch { throw XCTSkip("Start the local fixture with ios/tests/run-smoke.mjs") }
+        let _: Empty = try await control("history/long", method: "POST")
+        addTeardownBlock {
+            let _: Empty = try await self.control("history/long/clear", method: "POST")
+        }
+        let app = XCUIApplication()
+        app.launchArguments = ["-naro.ios.language", "zh-CN", "-naro.ios.selected-device", "unpaired"]
+        app.launchEnvironment["NARO_UI_TEST_LOOPBACK_PAIRING"] = device.address + "#pair=" + device.code
+        app.launch()
+
+        let sidebar = app.buttons["home.sessions"]
+        XCTAssertTrue(sidebar.waitForExistence(timeout: 10))
+        sidebar.tap()
+        app.buttons["sessions.filter.codex"].tap()
+        let row = app.buttons["sessions.row.codex:d637f227-050d-484d-bfa7-d43678be869a"]
+        XCTAssertTrue(row.waitForExistence(timeout: 8))
+        row.tap()
+        let transcript = app.scrollViews["conversation.transcript"]
+        let previous = transcript.staticTexts["Latest reply 36"].firstMatch
+        await fulfillment(of: [XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "hittable == true"), object: previous
+        )], timeout: 10)
+        transcript.swipeDown(velocity: .slow)
+        transcript.swipeDown(velocity: .slow)
+        XCTAssertTrue(app.buttons["滚动到底部"].waitForExistence(timeout: 5))
+        XCTAssertFalse(previous.isHittable)
+        sidebar.tap()
+
+        let _: Run = try await control("run/attention-reply", method: "POST")
+        await expectText("未读回复", in: row)
+        row.tap()
+        let reply = transcript.staticTexts["Model model-two confirmed"].firstMatch
+        await fulfillment(of: [XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "hittable == true"), object: reply
+        )], timeout: 10)
+        sidebar.tap()
+        XCTAssertTrue(row.waitForExistence(timeout: 8))
+        await fulfillment(of: [XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "NOT (value CONTAINS %@)", "未读回复"), object: row
+        )], timeout: 8)
+
+        let _: Run = try await control("run/attention-error", method: "POST")
+        await expectText("会话出错", in: row)
+        capture("unread-conversation-error", in: app)
+        row.tap()
+        XCTAssertTrue(app.staticTexts["conversation.runError"].waitForExistence(timeout: 8))
+        sidebar.tap()
+        XCTAssertTrue(row.waitForExistence(timeout: 8))
+        XCTAssertFalse((row.value as? String ?? "").contains("会话出错"))
+    }
+
+    func testAgentActivityOpensListAndConversation() async throws {
+        let device: Device
+        do {
+            device = try await control("history/fixture")
+        } catch {
+            throw XCTSkip("Start the local Rust and Go fixture with ios/tests/run-smoke.mjs")
+        }
+        let app = XCUIApplication()
+        app.launchArguments = ["-naro.ios.language", "zh-CN", "-naro.ios.selected-device", "unpaired"]
+        app.launchEnvironment["NARO_UI_TEST_LOOPBACK_PAIRING"] = device.address + "#pair=" + device.code
+        app.launch()
+        XCTAssertTrue(app.buttons["home.sessions"].waitForExistence(timeout: 10))
+        selectSession("d637f227-050d-484d-bfa7-d43678be869a", provider: "codex", in: app)
+
+        let pill = app.buttons["conversation.agents"]
+        XCTAssertTrue(pill.waitForExistence(timeout: 8))
+        XCTAssertEqual(pill.label, "2 个智能体")
+        capture("01-agent-pill", in: app)
+        let spawn = app.buttons["conversation.agentActivity.spawn"].firstMatch
+        XCTAssertTrue(spawn.waitForExistence(timeout: 5))
+        for _ in 0..<3 where !spawn.isHittable { app.swipeDown() }
+        XCTAssertTrue(spawn.isHittable)
+        spawn.tap()
+        let search = app.buttons["conversation.agent.agent-search"]
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        capture("02-agent-list", in: app)
+        search.tap()
+        let title = app.staticTexts["conversation.agentDetailTitle"]
+        XCTAssertTrue(title.waitForExistence(timeout: 5))
+        XCTAssertEqual(title.label, "search")
+        XCTAssertEqual(app.staticTexts["conversation.agentDetailStatus"].label, "已完成")
+        XCTAssertTrue(app.staticTexts["The child found the relevant files."].waitForExistence(timeout: 8))
+        capture("03-agent-conversation", in: app)
+        app.buttons["关闭"].tap()
+
+        let run: Run = try await control("run", method: "POST")
+        app.buttons["home.sessions"].tap()
+        let running = app.buttons["sessions.running." + run.id]
+        XCTAssertTrue(running.waitForExistence(timeout: 12))
+        running.tap()
+        await fulfillment(of: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == true && label == %@", "3 个智能体"),
+            object: pill)], timeout: 8)
+        pill.tap()
+        let live = app.buttons["conversation.agent.agent-tests"]
+        XCTAssertTrue(live.waitForExistence(timeout: 5))
+        XCTAssertTrue(live.label.contains("正在处理"))
+        live.tap()
+        XCTAssertTrue(title.waitForExistence(timeout: 5))
+        XCTAssertEqual(app.staticTexts["conversation.agentDetailStatus"].label, "正在处理")
+        app.buttons["关闭"].tap()
+        app.buttons["conversation.stop"].tap()
+        await fulfillment(of: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"),
+            object: app.buttons["conversation.stop"])], timeout: 10)
+    }
+
+    func testLongFencedReplyKeepsRendererAndRemainsInteractive() async throws {
+        let device: Device
+        do { device = try await control("history/fixture") }
+        catch { throw XCTSkip("Start the local fixture with ios/tests/run-smoke.mjs") }
+        let app = XCUIApplication()
+        app.launchArguments = ["-naro.ios.language", "zh-CN", "-naro.ios.selected-device", "unpaired"]
+        app.launchEnvironment["NARO_UI_TEST_LOOPBACK_PAIRING"] = device.address + "#pair=" + device.code
+        app.launch()
+        XCTAssertTrue(app.buttons["home.sessions"].waitForExistence(timeout: 10))
+        let run: Run = try await control("run/long-code", method: "POST")
+        app.buttons["home.sessions"].tap()
+        let running = app.buttons["sessions.running." + run.id]
+        XCTAssertTrue(running.waitForExistence(timeout: 12))
+        running.tap()
+        let transcript = app.scrollViews["conversation.transcript"]
+        let copy = app.buttons["conversation.codeCopy"].firstMatch
+        XCTAssertTrue(copy.waitForExistence(timeout: 10))
+        let messageCopy = try XCTUnwrap(app.buttons.matching(identifier: "conversation.messageCopy")
+            .allElementsBoundByIndex.last(where: \.isHittable))
+        messageCopy.tap()
+        XCTAssertEqual(messageCopy.label, "已复制")
+        XCTAssertEqual(copy.label, "复制")
+        try await Task.sleep(for: .milliseconds(1500))
+        messageCopy.tap()
+        try await Task.sleep(for: .milliseconds(1600))
+        XCTAssertEqual(messageCopy.label, "已复制", "A second tap restarts the confirmation timer")
+        XCTAssertTrue(messageCopy.wait(for: \.label, toEqual: "复制", timeout: 3))
+        let _: Empty = try await control("long-code/stage/1", method: "POST")
+        try await waitForLongCodeStage(1)
+        for _ in 0..<8 where !copy.isHittable { transcript.swipeDown(velocity: .fast) }
+        XCTAssertTrue(copy.isHittable)
+        capture("long-code-before-structural-snapshot", in: app)
+        let toolbarY = copy.frame.midY
+        let tappedAt = ContinuousClock.now
+        copy.tap()
+        XCTAssertEqual(copy.label, "已复制")
+        let _: Empty = try await control("long-code/stage/2", method: "POST")
+        try await waitForLongCodeStage(2)
+        // Wait for the host's structural snapshot, not merely its text deltas.
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertTrue(copy.exists, "A structural snapshot must keep the live code renderer")
+        if ContinuousClock.now - tappedAt < .seconds(2) {
+            XCTAssertEqual(copy.label, "已复制", "A snapshot must preserve the active confirmation")
+        }
+        XCTAssertTrue(copy.wait(for: \.label, toEqual: "复制", timeout: 4))
+        // One newly inserted, collapsed work row legitimately moves the code down.
+        // It must not reset the reader to the top/bottom of this very tall reply.
+        let toolbarAfterWork = copy.frame.midY
+        XCTAssertGreaterThanOrEqual(toolbarAfterWork, toolbarY - 3)
+        XCTAssertLessThanOrEqual(toolbarAfterWork - toolbarY, 60)
+        capture("long-code-after-structural-snapshot", in: app)
+
+        let _: Empty = try await control("long-code/stage/3", method: "POST")
+        // The model picker must remain usable while another large burst is streaming.
+        let picker = app.buttons["conversation.models"]
+        XCTAssertTrue(picker.isHittable)
+        picker.tap()
+        openModelDropdown(in: app)
+        XCTAssertTrue(app.buttons["conversation.model.model-two"].waitForExistence(timeout: 5))
+        app.buttons["conversation.model.model-two"].tap()
+        picker.tap()
+        try await waitForLongCodeStage(3)
+        XCTAssertTrue(copy.exists)
+        XCTAssertEqual(copy.frame.midY, toolbarAfterWork, accuracy: 3, "More text must not pull the reader to the bottom")
+        capture("long-code-streaming-manual-scroll", in: app)
+        let _: Empty = try await control("long-code/stage/4", method: "POST")
+        await fulfillment(of: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"),
+            object: app.buttons["conversation.stop"])], timeout: 10)
+        XCTAssertTrue(app.textFields["conversation.composer"].isHittable)
+    }
+
+    func testSlowManualDragDuringStreamingStaysAtReadingPosition() async throws {
+        let device: Device
+        do { device = try await control("history/fixture") }
+        catch { throw XCTSkip("Start the local fixture with ios/tests/run-smoke.mjs") }
+        let app = XCUIApplication()
+        app.launchArguments = ["-naro.ios.language", "zh-CN", "-naro.ios.selected-device", "unpaired"]
+        app.launchEnvironment["NARO_UI_TEST_LOOPBACK_PAIRING"] = device.address + "#pair=" + device.code
+        app.launch()
+        XCTAssertTrue(app.buttons["home.sessions"].waitForExistence(timeout: 10))
+        let run: Run = try await control("run/long-code", method: "POST")
+        app.buttons["home.sessions"].tap()
+        let running = app.buttons["sessions.running." + run.id]
+        XCTAssertTrue(running.waitForExistence(timeout: 12))
+        running.tap()
+        let copy = app.buttons["conversation.codeCopy"].firstMatch
+        XCTAssertTrue(copy.waitForExistence(timeout: 10))
+        let _: Empty = try await control("long-code/stage/1", method: "POST")
+        try await waitForLongCodeStage(1)
+        try await Task.sleep(for: .milliseconds(500))
+        let transcript = app.scrollViews["conversation.transcript"]
+        let jump = app.buttons["滚动到底部"]
+        let activity = transcript.staticTexts["conversation.activity"]
+        await fulfillment(of: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == true"), object: activity)], timeout: 5)
+        XCTAssertFalse(jump.exists)
+        let before = copy.frame.midY
+        let _: Empty = try await control("long-code/slow", method: "POST")
+        // Begin emitting after touch-down, not while XCTest is resolving the
+        // gesture coordinates. That pre-touch growth legitimately follows latest
+        // and must not be counted as motion against the reader's gesture.
+        let _: Empty = try await control("long-code/stage/3?delay_ms=1500", method: "POST")
+        let start = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        // Leave room for UIKit's pan-recognition slop while keeping every frame's
+        // movement well below the old 6-point per-update detection threshold.
+        let end = start.withOffset(CGVector(dx: 0, dy: 180))
+        start.press(forDuration: 0.05, thenDragTo: end, withVelocity: 60, thenHoldForDuration: 0.1)
+        let after = copy.frame.midY
+        // UIKit subtracts pan-recognition slop (which varies under simulator
+        // load); assert direction and a bounded distance, not an exact drag gain.
+        XCTAssertGreaterThan(after - before, 5, "The viewport must follow a slow upward-reading gesture, not streaming text")
+        XCTAssertLessThan(after - before, 230, "A short drag must not fling to an unrelated history position")
+        print("Slow manual drag moved the reading anchor by \(after - before) points")
+        XCTAssertTrue(jump.waitForExistence(timeout: 3))
+        var samples = [after]
+        for _ in 0..<12 {
+            try await Task.sleep(for: .milliseconds(350))
+            samples.append(copy.frame.midY)
+        }
+        XCTAssertLessThanOrEqual(samples.max()! - samples.min()!, 3,
+            "After release, new text must not repeatedly pull the reading position: \(samples)")
+        capture("slow-manual-drag-while-streaming", in: app)
+        jump.tap()
+        await fulfillment(of: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == true"), object: activity)], timeout: 5)
+        XCTAssertTrue(jump.waitForNonExistence(timeout: 3))
+        app.buttons["conversation.stop"].tap()
+        XCTAssertTrue(app.buttons["conversation.stop"].waitForNonExistence(timeout: 10))
+    }
+
+    private func waitForLongCodeStage(_ stage: Int) async throws {
+        for _ in 0..<100 {
+            let ready: Int = try await control("long-code/ready")
+            if ready >= stage { return }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        XCTFail("The long fenced reply did not reach stage \(stage)")
+    }
+
     func testModelCatalogSurvivesRelaunchWhileBackgroundRefreshIsBlocked() async throws {
         let device: Device
         do {
@@ -33,10 +325,13 @@ final class ConversationFlowUITests: XCTestCase {
         XCTAssertTrue(app.buttons["home.sessions"].waitForExistence(timeout: 10))
 
         let models = app.buttons["conversation.models"]
+        let dropdown = app.buttons["conversation.modelDropdown"]
         models.tap()
+        openModelDropdown(in: app)
         let choice = app.buttons["conversation.model.model-two"]
         XCTAssertTrue(choice.waitForExistence(timeout: 10))
         choice.tap()
+        XCTAssertEqual(dropdown.value as? String, "Model Two")
         models.tap()
         var initialRequests = 0
         for _ in 0..<20 {
@@ -48,7 +343,7 @@ final class ConversationFlowUITests: XCTestCase {
         let session = "d637f227-050d-484d-bfa7-d43678be869a"
         selectSession(session, provider: "codex", in: app)
         models.tap()
-        XCTAssertTrue(choice.waitForExistence(timeout: 5))
+        XCTAssertTrue(dropdown.waitForExistence(timeout: 5))
         models.tap()
         let repeatedRequests: Int = try await control("models/count")
         XCTAssertEqual(repeatedRequests, initialRequests, "Switching conversations must reuse models")
@@ -65,8 +360,10 @@ final class ConversationFlowUITests: XCTestCase {
         app.launch()
         XCTAssertTrue(app.buttons["home.sessions"].waitForExistence(timeout: 10))
         models.tap()
-        XCTAssertTrue(choice.waitForExistence(timeout: 3), "Persisted models must not wait for startup refresh")
+        XCTAssertTrue(dropdown.waitForExistence(timeout: 3), "Persisted models must not wait for startup refresh")
         XCTAssertTrue(app.buttons["conversation.refreshModels"].isEnabled, "Automatic warm refresh stays invisible")
+        dropdown.tap()
+        XCTAssertTrue(choice.waitForExistence(timeout: 5))
         choice.tap()
         XCTAssertTrue((models.value as? String)?.contains("Model Two") == true)
         var held = 0
@@ -80,50 +377,35 @@ final class ConversationFlowUITests: XCTestCase {
         let _: Empty = try await control("models/release", method: "POST")
     }
 
-    func testAntigravityCommandApprovalUsesNativeButtons() async throws {
-        let devices: [Device]
-        do {
-            devices = try await control("fixture")
-        } catch {
-            throw XCTSkip("Start the local Rust and Go fixture with ios/tests/run-smoke.mjs")
+    func testAntigravityElapsedAppearsBelowFileActivity() async throws {
+        guard let device: Device = try? await control("history/fixture"),
+              URL(string: device.address)?.path == "/" else {
+            throw XCTSkip("Run ios/tests/run-smoke.mjs with NARO_IOS_SMOKE_LOCAL=1")
         }
-        let device = try XCTUnwrap(devices.first)
         let app = XCUIApplication()
         app.launchArguments = ["-naro.ios.language", "zh-CN", "-naro.ios.selected-device", "unpaired"]
+        app.launchEnvironment["NARO_UI_TEST_LOOPBACK_PAIRING"] = device.address + "#pair=" + device.code
         app.launch()
+        let sidebar = app.buttons["home.sessions"]
+        XCTAssertTrue(sidebar.waitForExistence(timeout: 10))
+        let run: Run = try await control("run/antigravity-file", method: "POST")
+        sidebar.tap()
+        let row = app.buttons["sessions.running." + run.id]
+        XCTAssertTrue(row.waitForExistence(timeout: 12))
+        row.tap()
 
-        let address = app.textFields["pairing.address"]
-        XCTAssertTrue(address.waitForExistence(timeout: 8))
-        address.tap()
-        address.typeText(device.address)
-        let code = app.textFields["pairing.code"]
-        code.tap()
-        code.typeText(device.code)
-        app.buttons["pairing.connect"].tap()
-        XCTAssertTrue(app.buttons["home.sessions"].waitForExistence(timeout: 10))
-
-        let run: Run = try await control("run/antigravity-approval", method: "POST")
-        app.buttons["home.sessions"].tap()
-        let running = app.buttons["sessions.running." + run.id]
-        XCTAssertTrue(running.waitForExistence(timeout: 12))
-        running.tap()
-
-        let allow = app.buttons["Allow once"]
-        XCTAssertTrue(allow.waitForExistence(timeout: 10))
-        XCTAssertTrue(app.buttons["Always allow git status"].exists)
-        XCTAssertTrue(app.buttons["Reject once"].exists)
-        XCTAssertTrue(app.buttons["Always reject git status"].exists)
-        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "git status --short")).firstMatch.exists)
-        XCTAssertFalse(app.buttons["需要你的回答"].exists)
-        XCTAssertFalse(app.staticTexts["需要你回答"].exists)
-        capture("antigravity-command-approval", in: app)
-
-        allow.tap()
-        XCTAssertTrue(app.staticTexts["approved"].firstMatch.waitForExistence(timeout: 10))
-        XCTAssertFalse(allow.exists)
+        let activity = app.staticTexts["conversation.activity"]
+        let elapsed = app.staticTexts["conversation.elapsed"]
+        let fileLabel = NSPredicate(format: "label == %@", "Antigravity · File desktop/src/desktop.rs")
+        await fulfillment(of: [XCTNSPredicateExpectation(predicate: fileLabel, object: activity)], timeout: 8)
+        XCTAssertTrue(elapsed.isHittable)
+        XCTAssertGreaterThanOrEqual(elapsed.frame.minY, activity.frame.maxY)
+        XCTAssertEqual(elapsed.frame.minX, activity.frame.minX, accuracy: 1)
+        capture("antigravity-file-elapsed", in: app)
+        app.buttons["conversation.stop"].tap()
     }
 
-    func testKeepOutgoingMessagesVisibleWhileSendingAndAfterRejection() async throws {
+    func testAntigravityCommandApprovalUsesNativeButtons() async throws {
         let device: Device
         do {
             device = try await control("history/fixture")
@@ -132,16 +414,66 @@ final class ConversationFlowUITests: XCTestCase {
         }
         let app = XCUIApplication()
         app.launchArguments = ["-naro.ios.language", "zh-CN", "-naro.ios.selected-device", "unpaired"]
+        app.launchEnvironment["NARO_UI_TEST_LOOPBACK_PAIRING"] = device.address + "#pair=" + device.code
         app.launch()
+        XCTAssertTrue(app.buttons["home.sessions"].waitForExistence(timeout: 10))
 
-        let address = app.textFields["pairing.address"]
-        XCTAssertTrue(address.waitForExistence(timeout: 8))
-        address.tap()
-        address.typeText(device.address)
-        let code = app.textFields["pairing.code"]
-        code.tap()
-        code.typeText(device.code)
-        app.buttons["pairing.connect"].tap()
+        let run: Run = try await control("run/antigravity-approval", method: "POST")
+        app.buttons["home.sessions"].tap()
+        let running = app.buttons["sessions.running." + run.id]
+        XCTAssertTrue(running.waitForExistence(timeout: 12))
+        await expectText("正在运行 · 权限待确认", in: running)
+        running.tap()
+
+        let allow = app.buttons["Allow once"]
+        XCTAssertTrue(allow.waitForExistence(timeout: 10))
+        app.buttons["home.sessions"].tap()
+        await expectText("正在运行 · 权限待确认", in: running)
+        running.tap()
+        XCTAssertTrue(app.buttons["Always allow git status"].exists)
+        XCTAssertTrue(app.buttons["Reject once"].exists)
+        XCTAssertTrue(app.buttons["Always reject git status"].exists)
+        let summary = app.buttons["conversation.approval.summary"]
+        let details = app.staticTexts["conversation.approval.details"]
+        XCTAssertTrue(summary.isHittable)
+        XCTAssertTrue(summary.label.hasPrefix("git status --short"))
+        XCTAssertFalse(details.exists)
+        capture("antigravity-command-approval", in: app)
+
+        summary.tap()
+        let close = app.buttons["conversation.approval.close"]
+        XCTAssertTrue(close.waitForExistence(timeout: 5))
+        XCTAssertTrue(details.exists)
+        XCTAssertTrue(details.label.contains("CommandLine"))
+        XCTAssertTrue(details.label.contains("BypassSandbox"))
+        XCTAssertTrue(details.label.contains("last-fixture-argument"))
+        capture("antigravity-command-approval-details", in: app)
+        close.tap()
+        XCTAssertTrue(close.waitForNonExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["需要你的回答"].exists)
+        XCTAssertFalse(app.staticTexts["需要你回答"].exists)
+
+        allow.tap()
+        XCTAssertTrue(app.staticTexts["approved"].firstMatch.waitForExistence(timeout: 10))
+        XCTAssertFalse(allow.exists)
+        app.buttons["home.sessions"].tap()
+        XCTAssertTrue(running.waitForNonExistence(timeout: 8))
+    }
+
+    func testKeepOutgoingMessagesVisibleWhileSendingAndAfterRejection() async throws {
+        let device: Device
+        do {
+            device = try await control("history/fixture")
+        } catch {
+            throw XCTSkip("Run the loopback fixture with NARO_IOS_SMOKE_LOCAL=1")
+        }
+        guard URL(string: device.address)?.path == "/" else {
+            throw XCTSkip("Run the loopback fixture with NARO_IOS_SMOKE_LOCAL=1")
+        }
+        let app = XCUIApplication()
+        app.launchArguments = ["-naro.ios.language", "zh-CN", "-naro.ios.selected-device", "unpaired"]
+        app.launchEnvironment["NARO_UI_TEST_LOOPBACK_PAIRING"] = device.address + "#pair=" + device.code
+        app.launch()
         XCTAssertTrue(app.buttons["home.sessions"].waitForExistence(timeout: 10))
 
         let id = "d637f227-050d-484d-bfa7-d43678be869a"
@@ -159,6 +491,12 @@ final class ConversationFlowUITests: XCTestCase {
         XCTAssertTrue(bubble.waitForExistence(timeout: 5))
         XCTAssertTrue(status.waitForExistence(timeout: 5))
         XCTAssertEqual(status.label, "发送中")
+        let message = app.otherElements.matching(identifier: "你的消息").containing(.staticText, identifier: prompt).firstMatch
+        let copy = message.buttons["复制"]
+        XCTAssertTrue(copy.exists)
+        XCTAssertLessThan(bubble.frame.maxY, status.frame.minY)
+        XCTAssertLessThanOrEqual(status.frame.maxX, copy.frame.minX)
+        XCTAssertEqual(status.frame.midY, copy.frame.midY, accuracy: 2)
         try await resolveHeldSend("reject")
         await fulfillment(of: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "发送失败"), object: status)], timeout: 5)
         XCTAssertTrue(bubble.exists)
@@ -299,15 +637,8 @@ final class ConversationFlowUITests: XCTestCase {
         }
         let app = XCUIApplication()
         app.launchArguments = ["-naro.ios.language", "zh-CN", "-naro.ios.selected-device", "unpaired"]
+        app.launchEnvironment["NARO_UI_TEST_LOOPBACK_PAIRING"] = device.address + "#pair=" + device.code
         app.launch()
-        let address = app.textFields["pairing.address"]
-        XCTAssertTrue(address.waitForExistence(timeout: 8))
-        address.tap()
-        address.typeText(device.address)
-        let code = app.textFields["pairing.code"]
-        code.tap()
-        code.typeText(device.code)
-        app.buttons["pairing.connect"].tap()
         XCTAssertTrue(app.buttons["home.sessions"].waitForExistence(timeout: 10))
 
         let id = "d637f227-050d-484d-bfa7-d43678be869a"
@@ -316,7 +647,7 @@ final class ConversationFlowUITests: XCTestCase {
         let jump = app.buttons["滚动到底部"]
         selectSession(id, provider: "codex", in: app)
         await fulfillment(of: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == true"), object: latest)], timeout: 12)
-        XCTAssertTrue(jump.waitForNonExistence(timeout: 3))
+        XCTAssertFalse(jump.exists)
         capture("long-history-initial-bottom", in: app)
 
         // Re-enter through the history cache while the host refresh is still pending.
@@ -324,7 +655,7 @@ final class ConversationFlowUITests: XCTestCase {
         let _: Empty = try await control("history/hold", method: "POST")
         selectSession(id, provider: "codex", in: app)
         await fulfillment(of: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == true"), object: latest)], timeout: 8)
-        XCTAssertTrue(jump.waitForNonExistence(timeout: 3))
+        XCTAssertFalse(jump.exists)
         let _: Empty = try await control("history/update-and-release", method: "POST")
 
         transcript.swipeDown(velocity: .slow)
@@ -341,6 +672,165 @@ final class ConversationFlowUITests: XCTestCase {
         await fulfillment(of: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == true"), object: updated)], timeout: 8)
         XCTAssertTrue(jump.waitForNonExistence(timeout: 3))
         capture("long-history-jump-to-latest", in: app)
+
+        transcript.swipeDown(velocity: .slow)
+        XCTAssertTrue(jump.waitForExistence(timeout: 5))
+        XCTAssertFalse(updated.isHittable)
+        transcript.swipeUp(velocity: .fast)
+        await fulfillment(of: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == true"), object: updated)], timeout: 8)
+        XCTAssertTrue(jump.waitForNonExistence(timeout: 3))
+    }
+
+    func testCompletedClaudeConversationCanScrollBackToLatestRepeatedly() async throws {
+        let device: Device
+        do { device = try await control("history/fixture") }
+        catch { throw XCTSkip("Start the fixture with a local public-text conversation replay") }
+        let replay: Bool = try await control("history/replay")
+        guard replay else { throw XCTSkip("Set NARO_IOS_REPLAY_TRANSCRIPT to replay the reported conversation") }
+        let app = XCUIApplication()
+        app.launchArguments = ["-naro.ios.language", "zh-CN", "-naro.ios.selected-device", "unpaired"]
+        app.launchEnvironment["NARO_UI_TEST_LOOPBACK_PAIRING"] = device.address + "#pair=" + device.code
+        app.launch()
+        XCTAssertTrue(app.buttons["home.sessions"].waitForExistence(timeout: 10))
+        selectSession("d637f227-050d-484d-bfa7-d43678be8610", provider: "claude", in: app)
+        let transcript = app.scrollViews["conversation.transcript"]
+        let latest = transcript.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "真机上是否彻底消除")).firstMatch
+        XCTAssertTrue(latest.waitForExistence(timeout: 20))
+        await fulfillment(of: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == true"), object: latest)], timeout: 15)
+        capture("completed-claude-history-initial-latest", in: app)
+        let earlier = transcript.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "增量缓冲的顺序、Unicode")).firstMatch
+        let upper = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.28))
+        let lower = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.74))
+        for cycle in 0..<3 {
+            for _ in 0..<14 {
+                if earlier.exists && earlier.isHittable { break }
+                upper.press(forDuration: 0.05, thenDragTo: lower, withVelocity: .fast, thenHoldForDuration: 0)
+            }
+            XCTAssertTrue(earlier.isHittable, "Cycle \(cycle): must reach the earlier answer shown in the user's screenshot")
+            capture("completed-claude-history-earlier-\(cycle)", in: app)
+            var reachedLatest = false
+            for _ in 0..<18 {
+                if latest.exists && latest.isHittable { reachedLatest = true; break }
+                lower.press(forDuration: 0.05, thenDragTo: upper, withVelocity: .slow, thenHoldForDuration: 0)
+            }
+            XCTAssertTrue(reachedLatest || latest.isHittable,
+                "Cycle \(cycle): upward swipes must return to the actual latest answer, not loop around older rows")
+            capture("completed-claude-history-returned-latest-\(cycle)", in: app)
+        }
+    }
+
+    func testManualHistoryScrollDoesNotOscillateAfterReleaseOrRefresh() async throws {
+        let device: Device
+        do { device = try await control("history/fixture") }
+        catch { throw XCTSkip("Start the local fixture with ios/tests/run-smoke.mjs") }
+        let _: Empty = try await control("history/long", method: "POST")
+        addTeardownBlock {
+            let _: Empty = try await self.control("history/long/clear", method: "POST")
+        }
+        let app = XCUIApplication()
+        app.launchArguments = ["-naro.ios.language", "zh-CN", "-naro.ios.selected-device", "unpaired"]
+        app.launchEnvironment["NARO_UI_TEST_LOOPBACK_PAIRING"] = device.address + "#pair=" + device.code
+        app.launch()
+        XCTAssertTrue(app.buttons["home.sessions"].waitForExistence(timeout: 10))
+        selectSession("d637f227-050d-484d-bfa7-d43678be869a", provider: "codex", in: app)
+        let transcript = app.scrollViews["conversation.transcript"]
+        let latest = transcript.staticTexts["Latest reply 36"].firstMatch
+        XCTAssertTrue(latest.waitForExistence(timeout: 10))
+        await fulfillment(of: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == true"), object: latest)], timeout: 10)
+        // Several real, alternating drags cross variable-height lazy rows. The
+        // final release must leave the reader where their gesture put them.
+        let upper = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.3))
+        let lower = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.78))
+        for _ in 0..<3 { upper.press(forDuration: 0.05, thenDragTo: lower, withVelocity: .fast, thenHoldForDuration: 0) }
+        lower.press(forDuration: 0.05, thenDragTo: upper, withVelocity: .slow, thenHoldForDuration: 0)
+        upper.press(forDuration: 0.05, thenDragTo: lower, withVelocity: .slow, thenHoldForDuration: 0)
+        try await Task.sleep(for: .milliseconds(700))
+        let candidates = transcript.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@ OR label BEGINSWITH %@", "History prompt ", "Latest reply "))
+        let bounds = transcript.frame.insetBy(dx: 0, dy: 180)
+        let anchor = try XCTUnwrap(candidates.allElementsBoundByIndex.first { bounds.contains(CGPoint(x: $0.frame.midX, y: $0.frame.midY)) },
+            "A known history row must remain visible after manual scrolling")
+        let label = anchor.label
+        let referenceY = anchor.frame.midY
+        XCTAssertTrue(app.buttons["滚动到底部"].exists)
+        XCTAssertFalse(latest.isHittable)
+        capture("manual-history-scroll-released", in: app)
+        let _: Empty = try await control("history/long/update", method: "POST")
+        var samples: [CGFloat] = []
+        for _ in 0..<12 {
+            try await Task.sleep(for: .milliseconds(400))
+            let row = transcript.staticTexts[label].firstMatch
+            XCTAssertTrue(row.exists, "The reading anchor must not be recycled out of view after release")
+            samples.append(row.frame.midY)
+        }
+        XCTAssertLessThanOrEqual((samples + [referenceY]).max()! - (samples + [referenceY]).min()!, 3,
+            "Manual reading must not oscillate during background history polls: \(samples), start \(referenceY)")
+        XCTAssertFalse(transcript.staticTexts["Latest reply 37"].firstMatch.isHittable)
+        capture("manual-history-scroll-after-background-refresh", in: app)
+        app.buttons["滚动到底部"].tap()
+        await fulfillment(of: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == true"),
+            object: transcript.staticTexts["Latest reply 37"].firstMatch)], timeout: 10)
+    }
+
+    func testSessionLoadingIndicatorsAreCentered() async throws {
+        let device: Device
+        do {
+            device = try await control("history/fixture")
+        } catch {
+            throw XCTSkip("Start the local Rust and Go fixture with ios/tests/run-smoke.mjs")
+        }
+        guard URL(string: device.address)?.path == "/" else {
+            throw XCTSkip("Set NARO_IOS_SMOKE_LOCAL=1 to test the loopback loading states")
+        }
+        let _: Empty = try await control("sessions/hold", method: "POST")
+        addTeardownBlock {
+            let port = ProcessInfo.processInfo.environment["NARO_IOS_FIXTURE_PORT"] ?? "19743"
+            for endpoint in ["sessions/release", "history/release"] {
+                var request = URLRequest(url: URL(string: "http://127.0.0.1:" + port + "/" + endpoint)!)
+                request.httpMethod = "POST"
+                request.timeoutInterval = 2
+                _ = try await URLSession.shared.data(for: request)
+            }
+        }
+        let app = XCUIApplication()
+        app.launchArguments = ["-naro.ios.language", "zh-CN", "-naro.ios.selected-device", "unpaired"]
+        app.launchEnvironment["NARO_UI_TEST_LOOPBACK_PAIRING"] = device.address + "#pair=" + device.code
+        app.launch()
+        let sessions = app.buttons["home.sessions"]
+        XCTAssertTrue(sessions.waitForExistence(timeout: 10))
+        sessions.tap()
+
+        let list = app.scrollViews["sessions.list"]
+        let listLoading = app.descendants(matching: .any)["sessions.loading"].firstMatch
+        XCTAssertTrue(listLoading.waitForExistence(timeout: 8))
+        XCTAssertTrue(list.exists)
+        XCTAssertEqual(listLoading.frame.midX, list.frame.midX, accuracy: 2)
+        XCTAssertEqual(listLoading.frame.midY, list.frame.midY, accuracy: 2)
+        capture("session-list-centered-loading", in: app)
+
+        let _: Empty = try await control("history/hold", method: "POST")
+        let _: Empty = try await control("sessions/release", method: "POST")
+        app.buttons["sessions.filter.codex"].tap()
+        let session = app.buttons["sessions.row.codex:d637f227-050d-484d-bfa7-d43678be869a"]
+        XCTAssertTrue(session.waitForExistence(timeout: 10))
+        session.tap()
+
+        let transcript = app.scrollViews["conversation.transcript"]
+        let historyLoading = app.descendants(matching: .any)["conversation.historyLoading"].firstMatch
+        XCTAssertTrue(historyLoading.waitForExistence(timeout: 8))
+        XCTAssertTrue(transcript.exists)
+        XCTAssertEqual(historyLoading.frame.midX, transcript.frame.midX, accuracy: 2)
+        // The scroll view extends behind both glass bars. Use the first control in the bottom bar.
+        let composer = app.descendants(matching: .any)["conversation.composer"].firstMatch
+        let helpers = app.buttons["conversation.helpers"]
+        XCTAssertTrue(composer.exists)
+        let bottomEdge = helpers.exists ? min(helpers.frame.minY, composer.frame.minY) : composer.frame.minY
+        let visibleMidY = (sessions.frame.maxY + bottomEdge) / 2
+        XCTAssertEqual(historyLoading.frame.midY, visibleMidY, accuracy: 10)
+        capture("session-history-centered-loading", in: app)
+
+        let _: Empty = try await control("history/release", method: "POST")
+        XCTAssertTrue(app.buttons["preview file.png"].firstMatch.waitForExistence(timeout: 10))
+        XCTAssertTrue(historyLoading.waitForNonExistence(timeout: 3))
     }
 
     func testReopenHistoryWhileRefreshIsBlockedAndAfterRelaunch() async throws {
@@ -352,21 +842,14 @@ final class ConversationFlowUITests: XCTestCase {
         }
         let app = XCUIApplication()
         app.launchArguments = ["-naro.ios.language", "zh-CN", "-naro.ios.selected-device", "unpaired"]
+        app.launchEnvironment["NARO_UI_TEST_LOOPBACK_PAIRING"] = device.address + "#pair=" + device.code
         app.launch()
-
-        let address = app.textFields["pairing.address"]
-        XCTAssertTrue(address.waitForExistence(timeout: 8))
-        address.tap()
-        address.typeText(device.address)
-        let code = app.textFields["pairing.code"]
-        code.tap()
-        code.typeText(device.code)
-        app.buttons["pairing.connect"].tap()
         XCTAssertTrue(app.buttons["home.sessions"].waitForExistence(timeout: 10))
 
         let id = "d637f227-050d-484d-bfa7-d43678be869a"
         let codexReply = app.buttons["preview file.png"].firstMatch
         let antigravityReply = app.staticTexts["Existing Antigravity response"].firstMatch
+        let historyLoading = app.descendants(matching: .any)["conversation.historyLoading"].firstMatch
         selectSession(id, provider: "codex", in: app)
         XCTAssertTrue(codexReply.waitForExistence(timeout: 10))
         selectSession(id, provider: "antigravity", in: app)
@@ -376,6 +859,7 @@ final class ConversationFlowUITests: XCTestCase {
         let _: Empty = try await control("history/hold", method: "POST")
         selectSession(id, provider: "codex", in: app)
         XCTAssertTrue(codexReply.waitForExistence(timeout: 5))
+        XCTAssertFalse(historyLoading.exists)
         XCTAssertFalse(antigravityReply.exists)
         let firstRevisions = try await heldHistoryRequests(count: 1)
         let revision = try XCTUnwrap(firstRevisions.first)
@@ -383,16 +867,155 @@ final class ConversationFlowUITests: XCTestCase {
 
         app.terminate()
         app.launchArguments = ["-naro.ios.language", "zh-CN"]
+        app.launchEnvironment = [:]
         app.launch()
         XCTAssertTrue(app.buttons["home.sessions"].waitForExistence(timeout: 10))
         selectSession(id, provider: "codex", in: app)
         XCTAssertTrue(codexReply.waitForExistence(timeout: 5))
+        XCTAssertFalse(historyLoading.exists)
         let reopenedRevisions = try await heldHistoryRequests(count: 2)
         XCTAssertEqual(reopenedRevisions.last, revision)
 
         let _: Empty = try await control("history/update-and-release", method: "POST")
         let newPrompt = app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "External prompt")).firstMatch
         XCTAssertTrue(newPrompt.waitForExistence(timeout: 12))
+        let _: Empty = try await control("history/external-final", method: "POST")
+        let final = app.staticTexts["External final answer."]
+        await fulfillment(of: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == true"), object: final)], timeout: 12)
+        let agents = app.buttons["conversation.agents"]
+        XCTAssertEqual(agents.label, "3 个智能体", "The Codex session roster can include agents outside the visible transcript")
+    }
+
+    func testReopenActiveConversationKeepsReplyAndExplicitSpeed() async throws {
+        let device: Device
+        do { device = try await control("history/fixture") }
+        catch { throw XCTSkip("Start the local fixture with ios/tests/run-smoke.mjs") }
+        addTeardownBlock {
+            let _: Empty = try await self.control("history/release", method: "POST")
+            let _: Empty = try await self.control("send/reject", method: "POST")
+        }
+        let app = XCUIApplication()
+        app.launchArguments = ["-naro.ios.language", "zh-CN", "-naro.ios.selected-device", "unpaired", "-naro.ios.send-mode", "queue"]
+        app.launchEnvironment["NARO_UI_TEST_LOOPBACK_PAIRING"] = device.address + "#pair=" + device.code
+        app.launch()
+        let sidebar = app.buttons["home.sessions"]
+        XCTAssertTrue(sidebar.waitForExistence(timeout: 10))
+
+        let run: Run = try await control("run", method: "POST")
+        sidebar.tap()
+        let running = app.buttons["sessions.running." + run.id]
+        XCTAssertTrue(running.waitForExistence(timeout: 10))
+        running.tap()
+        let speed = app.buttons["conversation.fast"]
+        XCTAssertTrue(speed.waitForExistence(timeout: 8))
+        XCTAssertEqual(speed.label, "快速模式")
+        speed.tap()
+        XCTAssertEqual(speed.label, "标准速度")
+        let _: Empty = try await control("delta", method: "POST")
+        let reply = app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "第二段🙂")).firstMatch
+        XCTAssertTrue(reply.waitForExistence(timeout: 8))
+
+        let id = "d637f227-050d-484d-bfa7-d43678be869a"
+        selectSession(id, provider: "antigravity", in: app)
+        XCTAssertTrue(app.staticTexts["Existing Antigravity response"].firstMatch.waitForExistence(timeout: 8))
+        let _: Empty = try await control("history/hold?run=" + run.id, method: "POST")
+        sidebar.tap()
+        app.buttons["sessions.filter.codex"].tap()
+        XCTAssertTrue(running.waitForExistence(timeout: 8))
+        running.tap()
+        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.descendants(matching: .any)["conversation.historyLoading"].firstMatch.exists)
+        XCTAssertEqual(speed.label, "标准速度")
+
+        speed.tap()
+        XCTAssertEqual(speed.label, "快速模式")
+        selectSession(id, provider: "antigravity", in: app)
+        sidebar.tap()
+        app.buttons["sessions.filter.codex"].tap()
+        XCTAssertTrue(running.waitForExistence(timeout: 8))
+        running.tap()
+        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        XCTAssertEqual(speed.label, "快速模式")
+
+        let _: Empty = try await control("history/release", method: "POST")
+        let _: Empty = try await control("send/hold", method: "POST")
+        let composer = app.descendants(matching: .any)["conversation.composer"].firstMatch
+        composer.tap()
+        composer.typeText("Use the restored speed")
+        let send = app.buttons["conversation.send"]
+        XCTAssertTrue(send.wait(for: \.isEnabled, toEqual: true, timeout: 5))
+        send.tap()
+        try await resolveHeldSend("reject")
+        let status = app.staticTexts["conversation.sendStatus"]
+        XCTAssertTrue(status.wait(for: \.label, toEqual: "发送失败", timeout: 5))
+        let queuedSpeed: Bool? = try await control("send/queued-speed")
+        XCTAssertEqual(queuedSpeed, true)
+
+        speed.tap()
+        XCTAssertEqual(speed.label, "标准速度")
+        app.terminate()
+        app.launchArguments = ["-naro.ios.language", "zh-CN"]
+        app.launchEnvironment = [:]
+        app.launch()
+        XCTAssertTrue(sidebar.waitForExistence(timeout: 10))
+        sidebar.tap()
+        app.buttons["sessions.filter.codex"].tap()
+        XCTAssertTrue(running.waitForExistence(timeout: 8))
+        running.tap()
+        XCTAssertTrue(speed.waitForExistence(timeout: 8))
+        XCTAssertEqual(speed.label, "标准速度")
+
+        app.buttons["conversation.stop"].tap()
+        XCTAssertTrue(app.buttons["conversation.stop"].waitForNonExistence(timeout: 10))
+    }
+
+    func testOpeningNewActiveRunReplacesParkedRunBeforeHistoryRefresh() async throws {
+        let device: Device
+        do { device = try await control("history/fixture") }
+        catch { throw XCTSkip("Start the local fixture with ios/tests/run-smoke.mjs") }
+        addTeardownBlock {
+            let _: Empty = try await self.control("history/release", method: "POST")
+        }
+        let app = XCUIApplication()
+        app.launchArguments = ["-naro.ios.language", "zh-CN", "-naro.ios.selected-device", "unpaired"]
+        app.launchEnvironment["NARO_UI_TEST_LOOPBACK_PAIRING"] = device.address + "#pair=" + device.code
+        app.launch()
+        let sidebar = app.buttons["home.sessions"]
+        XCTAssertTrue(sidebar.waitForExistence(timeout: 10))
+        let old: Run = try await control("run", method: "POST")
+        sidebar.tap()
+        app.buttons["sessions.filter.codex"].tap()
+        let oldRow = app.buttons["sessions.running." + old.id]
+        XCTAssertTrue(oldRow.waitForExistence(timeout: 8))
+        oldRow.tap()
+        XCTAssertTrue(app.staticTexts["wait until cancelled"].firstMatch.waitForExistence(timeout: 8))
+        let _: Empty = try await control("run/" + old.id + "/queue", method: "POST")
+        let parkedFollowUp = app.staticTexts["Keep the parked follow-up"].firstMatch
+        XCTAssertTrue(parkedFollowUp.waitForExistence(timeout: 8))
+
+        let id = "d637f227-050d-484d-bfa7-d43678be869a"
+        selectSession(id, provider: "antigravity", in: app)
+        XCTAssertTrue(app.staticTexts["Existing Antigravity response"].firstMatch.waitForExistence(timeout: 8))
+        let _: Empty = try await control("run/" + old.id + "/stop", method: "POST")
+        let newest: Run = try await control("run/long-code", method: "POST")
+        let _: Empty = try await control("history/hold?run=" + old.id, method: "POST")
+
+        sidebar.tap()
+        app.buttons["sessions.filter.codex"].tap()
+        let newestRow = app.buttons["sessions.running." + newest.id]
+        XCTAssertTrue(newestRow.waitForExistence(timeout: 8))
+        newestRow.tap()
+        let newestPrompt = app.staticTexts["stream a long fenced prompt"].firstMatch
+        XCTAssertTrue(newestPrompt.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["conversation.stop"].exists)
+
+        let _: Empty = try await control("history/release", method: "POST")
+        XCTAssertTrue(parkedFollowUp.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["未发送"].firstMatch.waitForExistence(timeout: 5))
+        let _: Empty = try await control("long-code/stage/4", method: "POST")
+        let final = app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "交付结束")).firstMatch
+        XCTAssertTrue(final.waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["conversation.stop"].waitForNonExistence(timeout: 8))
     }
 
     func testReusesConversationImageAfterClosingSwitchingAndRelaunching() async throws {
@@ -489,25 +1112,19 @@ final class ConversationFlowUITests: XCTestCase {
     }
 
     func testPreviewModelAndWithdrawWithoutLosingDraft() async throws {
-        let devices: [Device]
+        let device: Device
         do {
-            devices = try await control("fixture")
+            device = try await control("history/fixture")
         } catch {
-            throw XCTSkip("Start the local Rust and Go fixture with ios/tests/run-smoke.mjs")
+            throw XCTSkip("Start the fixture with ios/tests/run-smoke.mjs")
         }
-        let device = try XCTUnwrap(devices.first)
+        guard URL(string: device.address)?.path == "/" else {
+            throw XCTSkip("Run the fixture with NARO_IOS_SMOKE_LOCAL=1")
+        }
         let app = XCUIApplication()
         app.launchArguments = ["-naro.ios.language", "zh-CN", "-naro.ios.selected-device", "unpaired"]
+        app.launchEnvironment["NARO_UI_TEST_LOOPBACK_PAIRING"] = device.address + "#pair=" + device.code
         app.launch()
-
-        let address = app.textFields["pairing.address"]
-        XCTAssertTrue(address.waitForExistence(timeout: 8))
-        address.tap()
-        address.typeText(device.address)
-        let code = app.textFields["pairing.code"]
-        code.tap()
-        code.typeText(device.code)
-        app.buttons["pairing.connect"].tap()
         XCTAssertTrue(app.buttons["home.sessions"].waitForExistence(timeout: 10))
 
         app.buttons["home.sessions"].tap()
@@ -577,6 +1194,14 @@ final class ConversationFlowUITests: XCTestCase {
         app.buttons["conversation.send"].tap()
         let withdraw = app.buttons["撤回修改"]
         XCTAssertTrue(withdraw.waitForExistence(timeout: 10))
+        let steer = app.buttons["引导会话"]
+        let queuedPrompt = app.staticTexts[queued]
+        XCTAssertTrue(steer.exists)
+        XCTAssertTrue(queuedPrompt.exists)
+        XCTAssertLessThan(withdraw.frame.maxX, steer.frame.minX)
+        let rightInset = app.frame.maxX - steer.frame.maxX
+        let leftInset = queuedPrompt.frame.minX - app.frame.minX
+        XCTAssertEqual(rightInset, leftInset, accuracy: 4)
         capture("03-queued-message", in: app)
 
         composer.tap()
@@ -602,6 +1227,112 @@ final class ConversationFlowUITests: XCTestCase {
     private func expectText(_ value: String, in element: XCUIElement) async {
         let expectation = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", value), object: element)
         await fulfillment(of: [expectation], timeout: 8)
+    }
+
+    func testSwitchEngineInModelPanelPreservesDraftAndContinuesConversation() async throws {
+        let device: Device
+        do {
+            device = try await control("history/fixture")
+        } catch {
+            throw XCTSkip("Start the local Rust fixture with ios/tests/run-smoke.mjs")
+        }
+        let app = XCUIApplication()
+        app.launchArguments = ["-naro.ios.language", "zh-CN", "-naro.ios.selected-device", "unpaired"]
+        app.launchEnvironment["NARO_UI_TEST_LOOPBACK_PAIRING"] = device.address + "#pair=" + device.code
+        app.launch()
+        XCTAssertTrue(app.buttons["home.sessions"].waitForExistence(timeout: 15))
+
+        // Open existing historical Codex session and verify reply meta is rendered.
+        let session = "d637f227-050d-484d-bfa7-d43678be869a"
+        selectSession(session, provider: "codex", in: app)
+        XCTAssertTrue(app.staticTexts["conversation.replyMeta"].firstMatch.waitForExistence(timeout: 8))
+
+        // Type a draft before switching engines in Model Settings panel.
+        let composer = app.descendants(matching: .any)["conversation.composer"].firstMatch
+        XCTAssertTrue(composer.waitForExistence(timeout: 8))
+        composer.tap()
+        let draftText = "Continue this task in Claude from iOS"
+        composer.typeText(draftText)
+
+        // Open Model Settings panel: top shows Codex, Claude Code, Antigravity.
+        let models = app.buttons["conversation.models"]
+        models.tap()
+        let codexBtn = app.buttons["conversation.modelPanel.engine.codex"]
+        let claudeBtn = app.buttons["conversation.modelPanel.engine.claude"]
+        let agyBtn = app.buttons["conversation.modelPanel.engine.antigravity"]
+        XCTAssertTrue(codexBtn.waitForExistence(timeout: 8))
+        XCTAssertTrue(claudeBtn.exists)
+        XCTAssertTrue(agyBtn.exists)
+
+        let dropdown = app.buttons["conversation.modelDropdown"]
+        let codexChoice = app.buttons["conversation.model.model-two"]
+        XCTAssertFalse(codexChoice.exists)
+        openModelDropdown(in: app)
+        XCTAssertTrue(codexChoice.waitForExistence(timeout: 5))
+        capture("model-dropdown-open", in: app)
+        codexChoice.tap()
+        XCTAssertFalse(codexChoice.exists)
+        XCTAssertEqual(dropdown.value as? String, "Model Two")
+        XCTAssertTrue(app.buttons["计划模式"].isHittable)
+        let effort = app.descendants(matching: .any)["conversation.effort"].firstMatch
+        XCTAssertTrue(effort.isHittable)
+        effort.coordinate(withNormalizedOffset: CGVector(dx: 0.02, dy: 0.5)).tap()
+        XCTAssertEqual(app.staticTexts["conversation.effortSelection"].label, "medium")
+        capture("model-dropdown-closed", in: app)
+
+        // Switch to Antigravity, then Claude Code -> draft is preserved and models/speed update without starting a run!
+        agyBtn.tap()
+        openModelDropdown(in: app)
+        XCTAssertTrue(app.buttons["conversation.model.model-fixed"].waitForExistence(timeout: 8))
+        app.buttons["conversation.model.model-fixed"].tap()
+        claudeBtn.tap()
+        openModelDropdown(in: app)
+        XCTAssertTrue(app.buttons["conversation.model.model-two"].waitForExistence(timeout: 8))
+        app.buttons["conversation.model.model-two"].tap()
+        XCTAssertFalse(app.buttons["conversation.speed.fast"].exists, "Speed must not be duplicated in the model panel")
+        XCTAssertFalse(app.buttons["conversation.speed.standard"].exists)
+        models.tap()
+
+        // The composer lightning button is the only speed control and still toggles both ways.
+        let fast = app.buttons["conversation.fast"]
+        XCTAssertTrue(fast.waitForExistence(timeout: 8))
+        XCTAssertEqual(fast.label, "标准速度")
+        fast.tap()
+        XCTAssertEqual(fast.label, "快速模式")
+        fast.tap()
+        XCTAssertEqual(fast.label, "标准速度")
+        fast.tap()
+        XCTAssertEqual(fast.label, "快速模式")
+
+        // Composer summary shows the chosen model without engine prefix, and draft text is still intact.
+        let summaryValue = models.value as? String ?? ""
+        XCTAssertTrue(summaryValue.localizedCaseInsensitiveContains("model-two") || summaryValue.contains("Model Two"), "Expected model-two in model summary, got: \(summaryValue)")
+        XCTAssertFalse(summaryValue.contains("Claude"), "Composer must not show engine prefix, got: \(summaryValue)")
+        XCTAssertTrue((composer.value as? String)?.contains(draftText) == true)
+
+        // Send message on Claude Code inside the same Codex conversation!
+        let send = app.buttons["conversation.send"]
+        XCTAssertTrue(send.waitForExistence(timeout: 5))
+        send.tap()
+
+        // Wait until reply settles, then verify Claude Code reply meta appears alongside Codex in the same conversation!
+        let claudeMeta = app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'Claude Code'")).firstMatch
+        XCTAssertTrue(claudeMeta.waitForExistence(timeout: 15))
+
+        // Switch back to Codex in Model Settings panel and verify Codex engine selection works cleanly.
+        models.tap()
+        XCTAssertTrue(codexBtn.waitForExistence(timeout: 5))
+        codexBtn.tap()
+        XCTAssertTrue(app.buttons["conversation.modelDropdown"].waitForExistence(timeout: 5))
+        models.tap()
+        let codexSummary = models.value as? String ?? ""
+        XCTAssertFalse(codexSummary.contains("Codex"), "Composer must not show engine prefix, got: \(codexSummary)")
+    }
+
+    private func openModelDropdown(in app: XCUIApplication) {
+        let dropdown = app.buttons["conversation.modelDropdown"]
+        XCTAssertTrue(dropdown.waitForExistence(timeout: 8))
+        dropdown.tap()
     }
 
     private func selectSession(_ id: String, provider: String, in app: XCUIApplication) {

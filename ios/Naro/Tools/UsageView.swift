@@ -7,8 +7,6 @@ struct UsageView: View {
     @State private var page = Page.tokens
     @State private var period = Period.day
     @State private var provider: String
-    @State private var report: JSON?
-    @State private var quotas: [String: JSON] = [:]
     @State private var requestID: UUID?
     @State private var loading = false
     @State private var error: String?
@@ -48,11 +46,13 @@ struct UsageView: View {
     }
 
     private var tokenWindow: JSON? {
-        report?["windows"].array.first { $0["period"].string == period.rawValue }
+        client.usageReports["/usage"]?["windows"].array.first { $0["period"].string == period.rawValue }
     }
 
+    private var selectedQuota: JSON? { client.usageReports["/quotas/\(provider)"] }
+
     private var hasSelectedReport: Bool {
-        page == .tokens ? tokenWindow != nil : quotas[provider] != nil
+        page == .tokens ? tokenWindow != nil : selectedQuota != nil
     }
 
     private var resetKey: String {
@@ -108,12 +108,12 @@ struct UsageView: View {
                     ProgressView()
                 } else {
                     Button {
-                        Task { await load() }
+                        Task { await load(force: true) }
                     } label: {
                         Image(systemName: "arrow.clockwise")
                             .accessibilityLabel(language(page == .tokens ? "刷新用量" : "刷新额度"))
                     }
-                    .disabled(loading)
+                    .disabled(loading || (page == .quota && provider == "codex" && resetting))
                 }
             }
         }
@@ -122,7 +122,7 @@ struct UsageView: View {
             resetID = UserDefaults.standard.string(forKey: resetKey)
             if resetID != nil { resetNotice = "上一次重置结果尚未确认。" }
         }
-        .refreshable { await load() }
+        .refreshable { await load(force: true) }
         .confirmationDialog(language("重置 Codex 额度"), isPresented: $confirmation, titleVisibility: .visible) {
             Button(language("确认重置")) {
                 reset(id: UUID().uuidString)
@@ -275,7 +275,7 @@ struct UsageView: View {
 
     @ViewBuilder
     private var quotaSections: some View {
-        let quota = quotas[provider]
+        let quota = selectedQuota
         if let quota {
             let limits = quota["limits"].array
             if limits.isEmpty {
@@ -385,22 +385,20 @@ struct UsageView: View {
         return exactCount(value / 1_000_000, decimals: 2) + "M"
     }
 
-    private func load() async {
-        let request = UUID()
+    private func load(force: Bool = false) async {
         let endpoint = selectedRequest
-        let engine = provider
+        let request = UUID()
         requestID = request
+        if !force, client.hasFreshUsageReport(endpoint) {
+            loading = false
+            error = nil
+            return
+        }
         loading = true
         error = nil
         defer { if requestID == request { loading = false } }
         do {
-            let content = try await client.request(endpoint)
-            guard requestID == request, selectedRequest == endpoint, !Task.isCancelled else { return }
-            if endpoint == "/usage" {
-                report = content
-            } else {
-                quotas[engine] = content
-            }
+            try await client.loadUsageReport(endpoint)
         } catch {
             guard requestID == request, selectedRequest == endpoint, !Task.isCancelled else { return }
             if endpoint == "/usage", (error as? NaroProblem)?.status == 404 {
@@ -426,8 +424,8 @@ struct UsageView: View {
                 }
                 resetID = nil
                 resetNotice = result["message"].optionalString
-                quotas["codex"] = nil
-                if page == .quota && provider == "codex" { await load() }
+                client.invalidateCodexQuota()
+                if page == .quota && provider == "codex" { await load(force: true) }
             } catch {
                 resetNotice = error.localizedDescription
             }

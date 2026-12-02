@@ -36,6 +36,7 @@ struct NaroSessionRow: Identifiable, Sendable {
     init?(_ data: JSON) {
         guard let provider = data["provider"].optionalString,
               let sessionID = data["id"].optionalString, !sessionID.isEmpty else { return nil }
+        let linked = data["linked_providers"].array.map(\.string).filter { !$0.isEmpty }
         choice = SessionChoice(target: ConversationTarget(
             id: "\(provider):\(sessionID)",
             provider: provider,
@@ -43,7 +44,9 @@ struct NaroSessionRow: Identifiable, Sendable {
             cwd: data["cwd"].string,
             projectID: data["project_id"].optionalString,
             title: data["title"].string,
-            initialRunID: nil
+            initialRunID: nil,
+            activeProvider: data["active_provider"].optionalString,
+            linkedProviders: linked
         ))
         updated = data["updated"].optionalInt.flatMap { $0 > 0 ? Date(timeIntervalSince1970: Double($0)) : nil }
     }
@@ -70,6 +73,8 @@ final class SessionInventory {
     private var issues: [String: String] = [:]
     private var inventoryRevision = 0
     private var activityInFlight = false
+    private var attentionRevision = 0
+    private var attentionByID: [String: SessionAttention] = [:]
     private var lastCompletion: String?
     private var titleRevision = 0
     @ObservationIgnored private var rowsBySource: [String: [NaroSessionRow]] = [:]
@@ -77,13 +82,23 @@ final class SessionInventory {
     @ObservationIgnored private var deferredReplies: [String: InventoryReply] = [:]
     private var sessionsByID: [String: SessionChoice] = [:]
     private(set) var loading = false
-    private(set) var rows: [NaroSessionRow] = []
+    private var allRows: [NaroSessionRow] = []
+    var rows: [NaroSessionRow] {
+        allRows.filter { !isHelperSession(provider: $0.choice.target.provider, sessionID: $0.choice.target.sessionID) }
+    }
     private(set) var projects: [NaroProject] = []
     private(set) var running: [JSON] = []
+    private(set) var activityRequestedAt: ContinuousClock.Instant?
     private(set) var finished: [JSON] = []
 
     init(client: NaroClient) {
         self.client = client
+    }
+
+    func isHelperSession(provider: String, sessionID: String?, runID: String? = nil) -> Bool {
+        if let runID, client.collaborations.memberRunIDs.contains(runID) { return true }
+        guard let sessionID, let key = ConversationCollaboration.sessionKey(provider: provider, session: sessionID) else { return false }
+        return client.collaborations.memberSessionKeys.contains(key)
     }
 
     var folders: [String] {
@@ -115,8 +130,45 @@ final class SessionInventory {
         sessionsByID["\(provider):\(id)"]
     }
 
+    func attention(for target: ConversationTarget, runID: String? = nil) -> SessionAttention? {
+        if let sessionID = target.sessionID, let attention = attentionByID["\(target.provider):\(sessionID)"] {
+            return attention
+        }
+        if let runID = runID ?? target.initialRunID, let attention = attentionByID["run:\(runID)"] {
+            return attention
+        }
+        return attentionByID[target.id]
+    }
+
+    func unlistedAttention(provider: String, query: String, runningIDs: Set<String>) -> [SessionChoice] {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return attentionByID.values.filter { item in
+            (provider == "all" || item.provider == provider) && sessionsByID[item.id] == nil
+                && !runningIDs.contains(item.id)
+                && !isHelperSession(provider: item.provider, sessionID: item.sessionID, runID: item.runID)
+                && (term.isEmpty || item.title.localizedCaseInsensitiveContains(term)
+                    || Self.providerName(item.provider).localizedCaseInsensitiveContains(term))
+        }.sorted { ($0.title, $0.id) < ($1.title, $1.id) }.map(\.choice)
+    }
+
+    func acknowledge(_ receipt: SessionAttention.Receipt) async -> Bool {
+        do {
+            _ = try await client.request(receipt.endpoint, body: receipt.payload, quiet: true)
+        } catch {
+            return false
+        }
+        attentionRevision += 1
+        if var current = attentionByID[receipt.id] {
+            if current.unreadReply == receipt.reply { current.unreadReply = nil }
+            if current.unreadError?.runID == receipt.failure?.runID { current.unreadError = nil }
+            attentionByID[receipt.id] = current.statuses.isEmpty ? nil : current
+        }
+        return true
+    }
+
     func activeChoice(_ run: JSON) -> SessionChoice? {
-        guard let id = run["id"].optionalString, !id.isEmpty,
+        guard !isHelperSession(provider: run["provider"].string, sessionID: run["session_id"].optionalString, runID: run["id"].optionalString),
+              let id = run["id"].optionalString, !id.isEmpty,
               let provider = run["provider"].optionalString else { return nil }
         let sessionID = run["session_id"].optionalString
         let known = sessionID.flatMap { session(provider: provider, id: $0)?.target }
@@ -127,7 +179,9 @@ final class SessionInventory {
             cwd: known?.cwd ?? "",
             projectID: known?.projectID,
             title: run["title"].optionalString ?? known?.title ?? "",
-            initialRunID: id
+            initialRunID: id,
+            activeProvider: run["active_provider"].optionalString ?? known?.activeProvider,
+            linkedProviders: known?.linkedProviders ?? []
         ))
     }
 
@@ -160,7 +214,7 @@ final class SessionInventory {
         var slot: [String: Int] = [:]
         for row in rows {
             let target = row.choice.target
-            guard provider == "all" || provider == target.provider else { continue }
+            guard provider == "all" || provider == target.provider || target.linkedProviders.contains(provider) else { continue }
             let owners = ownership[target.cwd] ?? []
             let project: NaroProject?
             if let id = target.projectID {
@@ -170,6 +224,7 @@ final class SessionInventory {
             }
             if !term.isEmpty {
                 let fields = [target.title, target.cwd, project?.name ?? "", Self.providerName(target.provider)]
+                    + target.linkedProviders.map { Self.providerName($0) }
                 guard fields.contains(where: { $0.localizedCaseInsensitiveContains(term) }) else { continue }
             }
 
@@ -269,22 +324,30 @@ final class SessionInventory {
         lists[provider] = data
         if provider == "codex" { projects = data["projects"].array.compactMap(NaroProject.init) }
         rowsBySource[provider] = reply.rows
-        rows = Self.providers.flatMap { rowsBySource[$0] ?? [] }
+        allRows = Self.providers.flatMap { rowsBySource[$0] ?? [] }
             .sorted { ($0.updated ?? .distantPast) > ($1.updated ?? .distantPast) }
-        sessionsByID = Dictionary(rows.map { ($0.id, $0.choice) }, uniquingKeysWith: { first, _ in first })
+        sessionsByID = Dictionary(allRows.map { ($0.id, $0.choice) }, uniquingKeysWith: { first, _ in first })
     }
 
     func poll() async {
         guard !activityInFlight else { return }
         activityInFlight = true
         defer { activityInFlight = false }
+        let revision = attentionRevision
+        let requestedAt = ContinuousClock.now
         guard let activity = try? await client.request("/activity"), !Task.isCancelled else { return }
+        if revision == attentionRevision {
+            let entries = activity["attention"].array.compactMap(SessionAttention.init)
+            let attention = Dictionary(entries.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            if attention != attentionByID { attentionByID = attention }
+        }
         let next = activity["running"].array
         let oldOrder = running.map { $0["id"].string }
         let byID = Dictionary(next.map { ($0["id"].string, $0) }, uniquingKeysWith: { first, _ in first })
         let oldIDs = Set(oldOrder)
         let ordered = oldOrder.compactMap { byID[$0] } + next.filter { !oldIDs.contains($0["id"].string) }
         if ordered != running { running = ordered }
+        activityRequestedAt = requestedAt
         let completed = activity["finished"].array
         if completed != finished { finished = completed }
         let newest = completed.first?["id"].optionalString

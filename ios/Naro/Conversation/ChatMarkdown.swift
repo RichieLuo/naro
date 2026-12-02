@@ -7,6 +7,7 @@ struct ChatMarkdown: View {
     let text: String
     var links: [String: String] = [:]
     var highlight: String? = nil
+    var isStreaming = false
     var onFile: ((String) -> Void)? = nil
 
     var body: some View {
@@ -52,7 +53,7 @@ struct ChatMarkdown: View {
                         }
                     }
                 case .code(let language, let code):
-                    ChatCodeBlock(code: code, syntax: language, highlight: highlight)
+                    ChatCodeBlock(code: code, syntax: language, highlight: highlight, isStreaming: isStreaming)
                 case .table(let header, let rows):
                     table(header, rows: rows)
                 case .rule:
@@ -299,7 +300,7 @@ struct ChatCodeBlock: View {
     let code: String
     var syntax = ""
     var highlight: String? = nil
-    @State private var copied = false
+    var isStreaming = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -308,16 +309,11 @@ struct ChatCodeBlock: View {
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
                 Spacer()
-                Button {
-                    UIPasteboard.general.string = code
-                    copied = true
-                } label: {
-                    Image(systemName: copied ? "checkmark" : "document.on.document")
-                        .font(.system(size: 14))
+                ConversationCopy(text: code) { image in
+                    image.font(.system(size: 14))
                         .frame(width: 36, height: 38)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(language(copied ? "已复制" : "复制"))
+                .accessibilityIdentifier("conversation.codeCopy")
             }
             .padding(.leading, 12)
             .background(.quaternary.opacity(0.55))
@@ -331,12 +327,13 @@ struct ChatCodeBlock: View {
         }
         .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 12))
         .clipShape(RoundedRectangle(cornerRadius: 12))
-        .onChange(of: code) { _, _ in copied = false }
     }
 
     private var styled: AttributedString {
         var value = AttributedString(code)
-        if !syntax.isEmpty, code.utf8.count < 60_000 {
+        // Re-highlighting the entire growing fence on every token stalls the main
+        // actor. Keep streaming code plain; highlight once the reply is complete.
+        if !isStreaming, !syntax.isEmpty, code.utf8.count < 60_000 {
             let pattern = #"(?m)(//[^\n]*|#[^\n]+|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')|\b(\d+(?:\.\d+)?)\b|\b(as|async|await|bool|break|case|catch|class|const|continue|def|defer|do|else|enum|false|fn|for|func|function|guard|if|impl|import|in|interface|let|match|mut|nil|null|package|pub|return|static|struct|switch|throw|true|try|type|use|var|void|while)\b"#
             if let regex = try? NSRegularExpression(pattern: pattern) {
                 for match in regex.matches(in: code, range: NSRange(code.startIndex..., in: code)) {

@@ -121,6 +121,11 @@ fn info(path: &Path) -> Option<Session> {
         updated: unix_time(modified),
         preview,
         rollout: None,
+        conversation_id: None,
+        active_provider: None,
+        linked_providers: Vec::new(),
+        bindings: Default::default(),
+        worktree: None,
     })
 }
 
@@ -297,9 +302,27 @@ struct ToolResult {
     failed: bool,
     task_id: Option<String>,
     background: bool,
+    native_output: Option<String>,
+    exit_code: Option<i64>,
 }
 
 impl ToolResult {
+    fn apply_command_evidence(&self, step: &mut Step) {
+        if step.kind != StepKind::Command {
+            return;
+        }
+        if let Some(output) = &self.native_output {
+            let command = step.text.lines().next().unwrap_or_default();
+            step.text = format!(
+                "{command}\n{}",
+                cut(output, MAX_STEP_TEXT.saturating_sub(command.len() + 1))
+            );
+        }
+        if self.exit_code.is_some() {
+            step.exit_code = self.exit_code;
+        }
+    }
+
     fn agent_status(&self) -> Option<AgentStatus> {
         if self.failed {
             Some(AgentStatus::Failed)
@@ -325,6 +348,23 @@ fn tool_results(row: &Value) -> impl Iterator<Item = ToolResult> + '_ {
                     .filter(|id| likely_id(id))
                     .map(str::to_owned),
                 background: details["status"] == "async_launched" || details["isAsync"] == true,
+                native_output: if details["stdout"].is_string() || details["stderr"].is_string() {
+                    let stdout = details["stdout"].as_str().unwrap_or_default();
+                    let stderr = details["stderr"].as_str().unwrap_or_default();
+                    let mut output = cut(stdout, MAX_STEP_TEXT).to_owned();
+                    if !stderr.is_empty() && output.len() < MAX_STEP_TEXT {
+                        if !output.is_empty() {
+                            output.push('\n');
+                        }
+                        output.push_str(cut(stderr, MAX_STEP_TEXT.saturating_sub(output.len())));
+                    }
+                    Some(output)
+                } else {
+                    None
+                },
+                exit_code: details["exit_code"]
+                    .as_i64()
+                    .or_else(|| details["exitCode"].as_i64()),
             })
         })
 }
@@ -408,6 +448,7 @@ fn merge_history(
             .flat_map(|entry| &mut entry.work.steps)
             .find(|step| step.id == result.id)
         {
+            result.apply_command_evidence(step);
             step.status = if result.failed {
                 StepStatus::Failed
             } else {
@@ -428,12 +469,18 @@ fn merge_history(
     {
         agent.status = Some(notice.status);
     }
-    let Some(entry) = row.message else { return };
+    let Some(mut entry) = row.message else { return };
+    if entry.role == Role::Assistant && entry.model.is_none() {
+        entry.model = row.model.clone();
+    }
     if entry.role == Role::Assistant
         && let Some(previous) = messages
             .last_mut()
             .filter(|entry| entry.role == Role::Assistant)
     {
+        if entry.model.is_some() {
+            previous.model = entry.model;
+        }
         let mut text_offset = previous.text.chars().count();
         if !entry.text.is_empty() {
             if !previous.text.is_empty() {
@@ -568,6 +615,7 @@ pub(super) fn transcript(session: &Session) -> Result<Transcript, String> {
     }
     Ok(Transcript {
         messages,
+        agents: None,
         model,
         warning: truncated.then(|| "已略过部分较大的 Claude Code 记录。".into()),
         revision: None,
@@ -575,7 +623,19 @@ pub(super) fn transcript(session: &Session) -> Result<Transcript, String> {
 }
 
 fn command(workspace: &Path, args: &[&str], fast_mode: Option<bool>) -> Result<Process, String> {
+    turn_command(workspace, args, fast_mode, false)
+}
+
+fn turn_command(
+    workspace: &Path,
+    args: &[&str],
+    fast_mode: Option<bool>,
+    materials_only: bool,
+) -> Result<Process, String> {
     let mut settings = json!({});
+    if materials_only {
+        settings = json!({"disableAllHooks":true,"enabledPlugins":{},"permissions":{"deny":["*"]}});
+    }
     if let Some(fast) = fast_mode {
         settings["fastMode"] = json!(fast);
     }
@@ -596,8 +656,20 @@ fn command(workspace: &Path, args: &[&str], fast_mode: Option<bool>) -> Result<P
             &settings,
         ])
         .args(args);
-    command.env("CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING", "1");
-    Process::spawn(&mut command, workspace)
+    if materials_only {
+        command.args([
+            "--safe-mode",
+            "--strict-mcp-config",
+            "--mcp-config",
+            "{\"mcpServers\":{}}",
+            "--disable-slash-commands",
+        ]);
+        command.env_remove("CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING");
+        Process::spawn_materials(&mut command, workspace, Provider::Claude)
+    } else {
+        command.env("CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING", "1");
+        Process::spawn(&mut command, workspace)
+    }
 }
 
 fn initialize(process: &Process, cancel: &AtomicBool) -> Result<Value, String> {
@@ -925,18 +997,58 @@ fn user_content(prompt: &str, images: &[attachments::ImageAttachment]) -> Vec<Va
     content
 }
 
+fn helper_bridge(
+    request: &TurnRequest,
+) -> Result<Option<crate::collaboration_bridge::McpBridge>, String> {
+    if request.materials_only {
+        return Ok(None);
+    }
+    request
+        .helper_tools
+        .as_ref()
+        .map(crate::collaboration_bridge::McpBridge::new)
+        .transpose()
+}
+
 pub(super) fn run(request: &TurnRequest, turn: &Turn<'_>) -> Result<(), String> {
+    // Keep private credentials alive until the native CLI and its MCP child exit.
+    let helper_bridge = helper_bridge(request)?;
+    let helper_config = helper_bridge.as_ref().map(|bridge| bridge.claude_config());
     let mut args = vec![
         "--replay-user-messages",
         "--permission-mode",
-        request
-            .options
-            .permission_mode
-            .as_deref()
-            .unwrap_or(DEFAULT_PERMISSION_MODE),
+        if request.materials_only {
+            "dontAsk"
+        } else {
+            request
+                .options
+                .permission_mode
+                .as_deref()
+                .unwrap_or(DEFAULT_PERMISSION_MODE)
+        },
         "--tools",
-        "default",
+        if request.materials_only {
+            ""
+        } else {
+            "default"
+        },
     ];
+    let helper_instructions = request
+        .helper_tools
+        .as_ref()
+        .map(|conn| conn.instructions_text());
+    if let Some(config) = helper_config.as_deref() {
+        args.extend([
+            "--mcp-config",
+            config,
+            "--append-system-prompt",
+            helper_instructions.unwrap_or(crate::collaboration_bridge::CALLER_INSTRUCTIONS),
+            // Claude 2.1.325 otherwise reuses the original system-prompt
+            // snapshot on resume, ignoring this turn's authorization guidance.
+            "--system-prompt-snapshot",
+            "off",
+        ]);
+    }
     if let Some(id) = &request.session_id {
         args.extend(["--resume", id]);
     }
@@ -960,7 +1072,12 @@ pub(super) fn run(request: &TurnRequest, turn: &Turn<'_>) -> Result<(), String> 
     if let Some(effort) = &request.options.reasoning_effort {
         args.extend(["--effort", effort]);
     }
-    let process = command(&request.cwd, &args, request.options.fast_mode)?;
+    let process = turn_command(
+        &request.cwd,
+        &args,
+        request.options.fast_mode,
+        request.materials_only,
+    )?;
     initialize(&process, turn.cancel)?;
     let _ = process.send(json!({"type":"control_request","request_id":"naro-context",
         "request":{"subtype":"get_context_usage"}}));
@@ -1044,6 +1161,24 @@ pub(super) fn run(request: &TurnRequest, turn: &Turn<'_>) -> Result<(), String> 
         };
         if let Some(model) = model {
             turn.send(Event::Model(model.to_owned()));
+            turn.send(Event::ReportedModel {
+                model: model.to_owned(),
+                source: if frame_type == "assistant" {
+                    "claude.assistant.message.model"
+                } else {
+                    "claude.system.init.model"
+                }
+                .into(),
+            });
+        }
+        if request.materials_only
+            && frame_type == "system"
+            && frame["subtype"] == "init"
+            && frame["tools"]
+                .as_array()
+                .is_none_or(|tools| !tools.is_empty())
+        {
+            return Err("Claude Code did not confirm an empty native tool set".into());
         }
         if matches!(frame_type, "system" | "result")
             && session_id.is_none()
@@ -1125,6 +1260,10 @@ pub(super) fn run(request: &TurnRequest, turn: &Turn<'_>) -> Result<(), String> 
                     .ok_or("Claude Code 审批缺少 ID")?;
                 let call = &frame["request"];
                 let name = call["tool_name"].as_str().unwrap_or_default();
+                if request.materials_only {
+                    process.send(materials_denial(id))?;
+                    continue;
+                }
                 if call["subtype"] == "can_use_tool" && name == "AskUserQuestion" {
                     ask(&process, turn, id, &call["input"])?;
                     continue;
@@ -1260,6 +1399,13 @@ fn ask(process: &Process, turn: &Turn<'_>, id: &str, input: &Value) -> Result<()
             json!({"behavior":"deny","message":"Invalid questions"}),
         ))
     }
+}
+
+fn materials_denial(id: &str) -> Value {
+    control_response(
+        id,
+        json!({"behavior":"deny","message":"Naro materials-only turns deny every tool, permission change, agent and extension"}),
+    )
 }
 
 fn control_response(id: &str, response: Value) -> Value {
@@ -1695,6 +1841,14 @@ impl Output {
                 self.agent_ids.insert(task_id, result.id);
             }
         } else {
+            if let Some(step) = self
+                .tools
+                .steps
+                .iter_mut()
+                .find(|step| step.id == result.id)
+            {
+                result.apply_command_evidence(step);
+            }
             self.finish_tool(&result.id, result.failed, turn);
         }
     }

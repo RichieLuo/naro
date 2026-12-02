@@ -1,3 +1,5 @@
+import {createConversationHelpers} from "/smart-teams.js";
+
 const engines = {
   codex: {label: "Codex", short: "Codex", steering: true},
   claude: {label: "Claude Code", short: "Claude", steering: true},
@@ -10,17 +12,22 @@ const deviceScope = devicePath.test(location.pathname) ? location.pathname : "/"
 const devicePrefix = deviceScope.slice(0, -1);
 const devicesKey = "narolink.devices";
 const bySession = (session, view) => session.provider === view.provider && session.id === view.sessionId;
-const isNewView = view => !view.sessionId && !view.run && !view.snapshot;
+const isNewView = view => !view.sessionId && !view.run && !view.snapshot && !view.attentionRun;
 const emptyView = provider => ({
-  provider, sessionId: null, data: null, messages: [], warning: "", run: null, busy: false, snapshot: null, lastFinished: null, files: [],
-  model: null, runModel: null, historyModel: null, effort: null, fast: null,
+  provider, targetProvider: provider, needsModelReselect: null,
+  sessionId: null, data: null, messages: [], warning: "", run: null, busy: false, snapshot: null, lastFinished: null, files: [],
+  earlierRuns: [], runEpoch: 0,
+  model: null, runModel: null, runProvider: null, historyModel: null, effort: null, fast: null, fastModel: null,
   permissionMode: undefined, permissionLoad: null, permissionSaving: false, permissionPersistence: true,
   collaborationMode: null, stopping: false,
-  replyReveal: null,
+  replyReveal: null, turnClockStartedAt: null, finishedTurnElapsed: null,
   location: "", cwd: "", sending: false, draftId: Symbol(),
   withdrawing: null, editingWithdrawn: false, otherDrafts: [],
-  historyRevision: null, historyWarning: "", historyRestore: null, historyEpoch: 0, historyPending: false, historyLoaded: false, followLatest: true,
+  historyRevision: null, historyAgents: null, historyWarning: "", historyRestore: null, historyEpoch: 0,
+  historyOpening: false, historyPending: false, historyLoaded: false, followLatest: true,
 });
+const activeTargetProvider = (target = view) => target.targetProvider || target.provider;
+const activeRunProviderOf = (target = view) => target.snapshot?.active_provider || target.runProvider || target.provider;
 
 let paired = false;
 let filter = "all";
@@ -48,6 +55,11 @@ let modelPanelKey = "";
 let permissionPanelKey = "";
 let permissionWrite = Promise.resolve();
 let running = [];
+const finishedRuns = new Set();
+let attention = new Map();
+let attentionReads = new Set();
+let attentionVersion = 0;
+let attentionFrame = null;
 let lastCompleted = null;
 let lastTitleRevision = 0;
 let syncing = false;
@@ -57,10 +69,13 @@ let runWatcher = null;
 let historyLoading = false;
 let inventoryEpoch = 0;
 let liveKey = "";
+let runClockTimer;
 let pendingKey = "";
 const folderKey = "narolink.last-folder" + devicePrefix;
 const projectKey = "narolink.last-project" + devicePrefix;
 const modelPreferenceKey = id => "narolink.model-preference" + devicePrefix + ":" + id;
+const sessionSpeedKey = (provider, sessionId, engine) =>
+  "narolink.session-speed" + devicePrefix + ":" + JSON.stringify([provider, sessionId, engine]);
 const modelCatalogKey = id => "narolink.model-catalog:v1:" + deviceScope + ":" + id;
 const sendModeKey = "narolink.send-mode";
 let sendMode = localStorage.getItem(sendModeKey) === "steer" ? "steer" : "queue";
@@ -75,6 +90,7 @@ const staticAttributes = [...document.querySelectorAll("[data-i18n-attrs]")].fla
   node.dataset.i18nAttrs.split(" ").map(name => [node, name, node.getAttribute(name)]));
 const notices = new Map();
 const narrowLayout = matchMedia("(max-width: 740px)");
+const settingsLayout = matchMedia("(max-width: 740px), (pointer: coarse) and (max-height: 600px)");
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 const composerSettings = [[$("models"), $("model-panel")], [$("permissions"), $("permission-panel")]];
 const picker = $("destination-picker");
@@ -85,10 +101,17 @@ const scanVideo = $("scan-video");
 const scanStatus = $("scan-status");
 let scanSession = null;
 const privacyDialog = $("privacy-dialog");
+const agentDialog = $("agent-detail");
 const clientIdsKey = "narolink.client-ids.v2";
 let remoteRelayMode = false;
 let cloudAccount = null;
 let configuredProviders = null;
+const accountProviderNames = {google: "Google", github: "GitHub", apple: "Apple", x: "X"};
+const accountLinkKey = "narolink.account-link";
+const accountLinkChannel = typeof BroadcastChannel === "function" ? new BroadcastChannel(accountLinkKey) : null;
+let supportsAccountLinking = false;
+let startingAccountLink = false;
+let pendingAccountLink = null;
 let activePairingPoll = null;
 let webCryptoDb = null;
 
@@ -232,9 +255,9 @@ function updateGateMode() {
   if (gateActions) gateActions.hidden = showLogin;
   if (gateDevices) gateDevices.hidden = remoteRelayMode;
   if (showLogin) {
-    const ret = encodeURIComponent(location.pathname + location.hash);
+    const ret = encodeURIComponent(location.pathname + (location.hash === "#settings" ? "" : location.hash));
     let visibleCount = 0;
-    for (const id of ["google", "github", "apple", "x"]) {
+    for (const id of Object.keys(accountProviderNames)) {
       const link = $("login-" + id);
       if (!link) continue;
       link.href = `/api/auth/login/${id}?return_to=${ret}`;
@@ -246,6 +269,7 @@ function updateGateMode() {
     if (emptyNote) emptyNote.hidden = !configuredProviders || visibleCount > 0;
   }
   renderPairInstructions();
+  renderAccountSettings();
 }
 
 function renderAccountDevices(devices = []) {
@@ -254,15 +278,15 @@ function renderAccountDevices(devices = []) {
   const empty = $("account-devices-empty");
   if (!wrap || !list) return;
   wrap.hidden = false;
-  if (!devices.length) {
+  const rows = deviceRows(devices);
+  if (!rows.size) {
     list.replaceChildren();
     if (empty) empty.hidden = false;
     return;
   }
   if (empty) empty.hidden = true;
-  list.replaceChildren(...devices.map(dev => {
-    const targetScope = `/devices/${dev.id}/`;
-    const btn = element("button", dev.name || dev.id.slice(0, 8), "saved-device");
+  list.replaceChildren(...Array.from(rows, ([targetScope, dev]) => {
+    const btn = element("button", displayDeviceName(dev.name, targetScope), "saved-device");
     btn.type = "button";
     btn.disabled = !dev.online;
     btn.append(element("small", t(dev.online ? "在线" : "离线")));
@@ -280,30 +304,125 @@ function renderAccountDevices(devices = []) {
 
 function renderAccountSettings() {
   const summary = $("account-settings-summary");
-  const devicesEl = $("account-settings-devices");
-  const logoutBtn = $("settings-logout");
-  const deleteWrap = $("settings-delete-wrap");
-  if (!summary) return;
+  const linkedText = $("settings-linked-providers");
+  const choices = $("settings-link-accounts");
+  $("settings-logout").hidden = !cloudAccount;
+  $("settings-delete-wrap").hidden = !cloudAccount;
   if (!cloudAccount) {
     setText(summary, t(remoteRelayMode ? "尚未登录 Naro 账号。" : "当前为本机模式，无需云端登录。"));
-    devicesEl.hidden = true;
-    logoutBtn.hidden = true;
-    deleteWrap.hidden = true;
+    linkedText.hidden = true;
+    choices.hidden = true;
     return;
   }
-  const provLabel = {google: "Google", github: "GitHub", apple: "Apple", x: "X"}[cloudAccount.provider] || cloudAccount.provider;
-  setText(summary, t("已通过 {provider} 登录", {provider: provLabel}));
-  logoutBtn.hidden = false;
-  deleteWrap.hidden = false;
-  const devs = cloudAccount.devices || [];
-  if (devs.length) {
-    devicesEl.hidden = false;
-    devicesEl.replaceChildren(...devs.map(d =>
-      element("p", `${d.name} · ${t(d.online ? "在线" : "离线")}`, "auth-privacy-note")));
-  } else {
-    devicesEl.hidden = true;
+  const linked = new Set([cloudAccount.provider, ...(cloudAccount.providers || [])]);
+  const provider = accountProviderNames[cloudAccount.provider] || cloudAccount.provider;
+  setText(summary, t("已通过 {provider} 登录", {provider}));
+  linkedText.hidden = linked.size < 2;
+  if (!linkedText.hidden) {
+    const labels = Array.from(linked, id => accountProviderNames[id] || id);
+    setText(linkedText, t("已绑定：{providers}", {providers: new Intl.ListFormat(language).format(labels)}));
+  }
+  const available = Object.keys(accountProviderNames).filter(id => configuredProviders?.has(id) && !linked.has(id));
+  choices.hidden = !supportsAccountLinking || !available.length;
+  $("settings-link-providers").replaceChildren(...available.map(id => {
+    if (pendingAccountLink?.provider === id && pendingAccountLink.continueURL && !pendingAccountLink.opened) {
+      const entry = element("a", t("使用 " + accountProviderNames[id] + " 继续"), "secondary");
+      entry.href = pendingAccountLink.continueURL;
+      entry.target = "_blank";
+      entry.rel = "noopener";
+      entry.addEventListener("click", () => {
+        pendingAccountLink.opened = true;
+        setTimeout(renderAccountSettings, 0);
+      });
+      return entry;
+    }
+    const entry = button(t("绑定 {provider}", {provider: accountProviderNames[id]}), "secondary", () => linkAccount(id));
+    entry.disabled = startingAccountLink;
+    return entry;
+  }));
+}
+
+async function linkAccount(provider) {
+  if (!cloudAccount || startingAccountLink) return;
+  const userID = cloudAccount.user_id;
+  const id = crypto.randomUUID?.();
+  let popup = id && accountLinkChannel && window.open("about:blank", "_blank");
+  if (popup) {
+    popup.opener = null;
+    try {
+      popup.sessionStorage.setItem(accountLinkKey, id);
+    } catch {
+      popup.close();
+      popup = null;
+    }
+  }
+  pendingAccountLink = {id, userID, provider};
+  startingAccountLink = true;
+  renderAccountSettings();
+  notice($("account-settings-notice"), "");
+  try {
+    const back = new URL(location.href);
+    if (!popup && id && accountLinkChannel) back.searchParams.set("account_link", id);
+    const returnTo = encodeURIComponent(back.pathname + back.search + "#settings");
+    const resp = await fetch("/api/account/link/web/start?return_to=" + returnTo, {
+      method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({provider}), cache: "no-store",
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data.auth_url) throw new Error(data.error || "账号绑定失败，请重试。");
+    const url = new URL(data.auth_url);
+    if (url.protocol !== "https:" && !(isLoopbackOrigin() && url.protocol === "http:" && url.hostname === location.hostname)) {
+      throw new Error("账号绑定失败，请重试。");
+    }
+    if (cloudAccount?.user_id !== userID) {
+      popup?.close();
+      return;
+    }
+    if (popup) {
+      if (!popup.closed) popup.location.replace(url.href);
+    } else {
+      // An ordinary link lets popup-restricted browsers keep the chat and its attachments in this tab.
+      pendingAccountLink.continueURL = url.href;
+    }
+  } catch (problem) {
+    popup?.close();
+    notice($("account-settings-notice"), problem.message || "账号绑定失败，请重试。");
+  } finally {
+    startingAccountLink = false;
+    renderAccountSettings();
+    $("settings-link-providers").querySelector("a")?.focus();
   }
 }
+
+accountLinkChannel?.addEventListener("message", async ({data}) => {
+  if (!pendingAccountLink || data?.id !== pendingAccountLink.id || pendingAccountLink.userID !== cloudAccount?.user_id) return;
+  const {userID} = pendingAccountLink;
+  pendingAccountLink = null;
+  if (data.error) {
+    renderAccountSettings();
+    notice($("account-settings-notice"), data.error);
+    return;
+  }
+  const account = await fetchCloudAccount();
+  if (cloudAccount?.user_id !== userID) return;
+  if (account?.user_id !== userID) {
+    notice($("account-settings-notice"), "账号绑定失败，请重试。");
+    return;
+  }
+  cloudAccount = account;
+  $("settings-link-accounts").open = false;
+  renderAccountSettings();
+});
+
+window.addEventListener("focus", async () => {
+  const attempt = pendingAccountLink;
+  if (!attempt?.opened || (accountLinkChannel && attempt.id)) return;
+  const account = await fetchCloudAccount();
+  if (pendingAccountLink !== attempt || account?.user_id !== attempt.userID || cloudAccount?.user_id !== attempt.userID) return;
+  if (!account.providers?.includes(attempt.provider)) return;
+  pendingAccountLink = null;
+  cloudAccount = account;
+  renderAccountSettings();
+});
 
 function cancelRemotePairing() {
   if (activePairingPoll) {
@@ -416,6 +535,10 @@ async function tryRenewAuthorizedClient() {
 }
 
 const settingsDialog = $("settings-dialog");
+const settingsPage = $("settings-page");
+const settingsContent = $("settings-content");
+const settingsScroll = $("settings-scroll");
+let dismissSettingsMenu = null;
 const filePreviewDialog = $("file-preview");
 let filePreview = null;
 // A page is bound to one device. Keep image bytes in memory for its pairing only.
@@ -440,13 +563,16 @@ const quotaPage = $("quota-page");
 let usageSection = null;
 let tokenPeriod = "24h";
 let tokenRequest = 0;
-let tokenReport = null;
+const usageReports = new Map();
+const usageRequests = new Map();
+const usageRefreshInterval = 30_000;
 let quotaDate;
 let quotaAmount;
 let quotaProvider = "codex";
 let quotaRequest = 0;
 let chatScroll = null;
 let quotaResetCount = null;
+let quotaLoadFailed = false;
 let quotaResetAttempt = null;
 let quotaResetNotice = "";
 const quotaResetKey = "narolink.quota-reset" + devicePrefix;
@@ -467,6 +593,14 @@ function t(source, values) {
   return values ? text.replace(/\{(\w+)\}/g, (match, name) => Object.hasOwn(values, name) ? values[name] : match) : text;
 }
 
+function elapsedLabel(seconds, running) {
+  const duration = [[Math.floor(seconds / 3600), "{count} 小时"],
+    [Math.floor(seconds / 60 % 60), "{count} 分钟"], [seconds % 60, "{count} 秒"]]
+    .filter(([count, unit]) => count || seconds === 0 && unit === "{count} 秒")
+    .map(([count, unit]) => t(unit, {count})).join(" ");
+  return t(running ? "已运行 {duration}" : "用时 {duration}", {duration});
+}
+
 function applyLanguage(selected) {
   language = translationIndex.has(selected) ? selected : defaultLanguage;
   document.documentElement.lang = language;
@@ -482,6 +616,7 @@ function applyLanguage(selected) {
   renderLanguageChoice(language);
   renderSendModeChoice(sendMode);
   renderAppearanceChoice(window.naroAppearance.preference);
+  renderAccountSettings();
   for (const [node, source] of notices) setText(node, t(source));
   renderPairInstructions();
   if (paired) {
@@ -491,7 +626,11 @@ function applyLanguage(selected) {
     if (typeof renderGit === "function") renderGit();
     if (usageSection) labelUsageRefresh();
     if (usageSection === "tokens") renderTokenUsage();
-    else if (usageSection === "quota") loadQuota();
+    else if (usageSection === "quota") {
+      const cached = usageReports.get("/quotas/" + quotaProvider);
+      if (cached) renderAccountQuota(cached.value);
+      renderQuotaReset();
+    }
   }
 }
 
@@ -514,7 +653,7 @@ function setText(node, text) {
 }
 
 function scrollToLatest() {
-  if ((isNewView(view) && $("live").hidden) || !view.followLatest || !quotaPage.hidden) return;
+  if ((isNewView(view) && $("live").hidden) || !view.followLatest || !chatPageVisible()) return;
   const bottom = Math.max(0, conversation.scrollHeight - conversation.clientHeight);
   if (Math.abs(conversation.scrollTop - bottom) > 0.5) conversation.scrollTop = bottom;
 }
@@ -578,6 +717,20 @@ function rememberDevice(name) {
   localStorage.setItem(devicesKey, JSON.stringify(Object.fromEntries(devices)));
 }
 
+function deviceRows(accountDevices, saved = new Map()) {
+  const rows = new Map();
+  for (const dev of accountDevices) {
+    const path = `/devices/${dev.id}/`;
+    if (devicePath.test(path) && !rows.has(path)) {
+      rows.set(path, {name: dev.name || saved.get(path) || defaultDeviceName(path), online: dev.online});
+    }
+  }
+  for (const [path, name] of saved) {
+    if (!rows.has(path)) rows.set(path, {name: name || defaultDeviceName(path), online: false});
+  }
+  return rows;
+}
+
 function openHistoryDatabase() {
   historyDatabase ??= new Promise(resolve => {
     const request = indexedDB.open("narolink-conversation-history", 1);
@@ -614,16 +767,38 @@ function historyKey(target) {
   return [deviceScope, target.provider, target.sessionId];
 }
 
-function rememberRecentHistory(target, transcript) {
-  const key = JSON.stringify(historyKey(target));
+function recentHistoryKey(target) {
+  return JSON.stringify(target.sessionId ? historyKey(target) : [deviceScope, target.provider, "run", target.run]);
+}
+
+function updateRecentHistory(key, update) {
+  const entry = {...recentHistory.get(key), ...update};
   recentHistory.delete(key);
-  recentHistory.set(key, transcript);
+  if (entry.transcript || entry.live) recentHistory.set(key, entry);
   if (recentHistory.size > historyMemoryLimit) recentHistory.delete(recentHistory.keys().next().value);
 }
 
+function rememberRecentHistory(target, transcript) {
+  updateRecentHistory(recentHistoryKey(target), {transcript});
+}
+
+function rememberVisibleRun(target) {
+  if (!target.sessionId && !target.run) return;
+  const {snapshot, earlierRuns, turnClockStartedAt} = target;
+  const live = (snapshot || earlierRuns.length) && new Blob([JSON.stringify([snapshot, earlierRuns])]).size <= historyMemoryEntryBytes
+    ? {snapshot, earlierRuns, turnClockStartedAt, engine: activeTargetProvider(target), fast: target.fast, fastModel: target.fastModel}
+    : null;
+  updateRecentHistory(recentHistoryKey(target), {live});
+}
+
 function restoreHistory(target, transcript) {
+  const revision = transcript.revision ?? null;
+  if (target.historyRevision !== revision || target.messages.length !== transcript.messages.length) {
+    target.finishedTurnElapsed = null;
+  }
   target.messages = transcript.messages;
-  target.historyRevision = transcript.revision ?? null;
+  if (Array.isArray(transcript.agents)) target.historyAgents = transcript.agents;
+  target.historyRevision = revision;
   target.historyModel = transcript.model ?? null;
   target.historyWarning = target.warning = transcript.warning ?? "";
   target.historyLoaded = true;
@@ -633,8 +808,7 @@ function saveHistory(target, transcript) {
   const key = historyKey(target);
   const payload = JSON.stringify(transcript);
   const bytes = payload.length > historyDiskEntryBytes ? Infinity : new Blob([payload]).size;
-  if (bytes <= historyMemoryEntryBytes) rememberRecentHistory(target, transcript);
-  else recentHistory.delete(JSON.stringify(key));
+  rememberRecentHistory(target, bytes <= historyMemoryEntryBytes ? transcript : null);
   if (bytes > historyDiskEntryBytes) {
     forgetHistory(target);
     return;
@@ -683,10 +857,37 @@ async function readHistory(target) {
 }
 
 function restoreRecentHistory(target) {
-  const cached = recentHistory.get(JSON.stringify(historyKey(target)));
+  const key = recentHistoryKey(target);
+  const cached = recentHistory.get(key);
   if (!cached) return;
-  restoreHistory(target, cached);
-  rememberRecentHistory(target, cached);
+  updateRecentHistory(key);
+  if (cached.transcript) restoreHistory(target, cached.transcript);
+  const live = cached.live;
+  if (!live) return;
+  target.earlierRuns = live.earlierRuns.slice();
+  if (!live.snapshot) return;
+  if (live.snapshot.status === "running" && finishedRuns.has(live.snapshot.id)) return;
+  if (target.run && target.run !== live.snapshot.id) {
+    retainEarlierRun(target, live.snapshot);
+    return;
+  }
+  target.snapshot = live.snapshot;
+  target.runModel = live.snapshot.model ?? target.runModel;
+  target.runProvider = live.snapshot.active_provider ?? target.runProvider;
+  target.turnClockStartedAt = live.turnClockStartedAt;
+  if (!target.sessionId && activeTargetProvider(target) === live.engine) {
+    target.fast = live.fast;
+    target.fastModel = live.fastModel;
+  }
+  if (live.snapshot.status === "running") {
+    target.run = live.snapshot.id;
+    target.busy = true;
+    target.restoringRun = true;
+  } else {
+    target.run = null;
+    target.busy = false;
+    target.lastFinished = live.snapshot.id;
+  }
 }
 
 function forgetHistory(target = null) {
@@ -704,20 +905,27 @@ function forgetHistory(target = null) {
 }
 
 function showDevices() {
-  const devices = [...savedDevices()].map(([path, name]) => {
-    const link = element("a", displayDeviceName(name, path), "saved-device");
-    link.href = path;
-    if (paired && path === deviceScope) {
-      link.setAttribute("aria-current", "page");
-      link.append(element("small", t("当前设备")));
-    }
-    return link;
-  });
-  $("saved-devices").replaceChildren(...devices);
-  $("saved-devices").hidden = devices.length === 0;
+  const render = () => {
+    const saved = savedDevices();
+    const rows = deviceRows(cloudAccount?.devices || [], saved);
+    const devices = Array.from(rows, ([path, dev]) => {
+      const current = paired && path === deviceScope;
+      const online = current ? !$("network-status").classList.contains("offline") : dev.online;
+      const row = element(saved.has(path) || online ? "a" : "button", displayDeviceName(dev.name, path), "saved-device");
+      if (row.tagName === "A") row.href = saved.has(path) ? path : `${path}#connect`;
+      else { row.type = "button"; row.disabled = true; }
+      if (current) row.setAttribute("aria-current", "page");
+      row.append(element("small", t(online ? "在线" : "离线")));
+      return row;
+    });
+    $("saved-devices").replaceChildren(...devices);
+    $("saved-devices").hidden = devices.length === 0;
+  };
+  render();
   $("disconnect").hidden = !paired;
   notice($("device-notice"), "");
   deviceDialog.showModal();
+  if (remoteRelayMode) void loadCloudAccount().then(() => { if (deviceDialog.open) render(); });
 }
 
 function connectionAddress(value) {
@@ -913,10 +1121,14 @@ function setConnection(online) {
   }
 }
 
+function syncHomeVisibility() {
+  $("gate").hidden = paired || !settingsPage.hidden;
+  $("workspace").hidden = !paired || !settingsPage.hidden;
+}
+
 function setPaired(value, name) {
   paired = value;
-  $("gate").hidden = value;
-  $("workspace").hidden = !value;
+  syncHomeVisibility();
   if (value) {
     restoreModelCatalogs();
     void openHistoryDatabase();
@@ -931,9 +1143,11 @@ function setPaired(value, name) {
     const retryId = savedQuotaReset();
     if (retryId) quotaResetAttempt = {id: retryId, error: "上一次重置结果尚未确认。"};
     syncQuotaPage();
+    helperUI.setPaired(true);
     refreshHistories(false);
     syncRunning();
   } else {
+    helperUI.setPaired(false);
     forgetHistory();
     clearChatImages();
     releaseThumbnails($("workspace"));
@@ -943,9 +1157,14 @@ function setPaired(value, name) {
     closePicker();
     if (settingsDialog.open) settingsDialog.close();
     if (filePreviewDialog.open) filePreviewDialog.close();
+    closeAgentOverview();
+    if (agentDialog.open) agentDialog.close();
     syncQuotaPage();
-    tokenReport = null;
+    chatScroll = null;
+    usageReports.clear();
+    usageRequests.clear();
     renderTokenUsage();
+    $("quota-details").replaceChildren();
     quotaResetAttempt = null;
     quotaResetNotice = "";
     ++inventoryEpoch;
@@ -961,8 +1180,36 @@ function setPaired(value, name) {
     closeComposerSettings();
     closeSessionSurfaces(false,true);
     running = [];
+    finishedRuns.clear();
+    attention = new Map();
+    attentionReads = new Set();
+    ++attentionVersion;
     renderQuestion();
   }
+}
+
+function chatPageVisible() {
+  return paired && quotaPage.hidden && settingsPage.hidden;
+}
+
+function saveChatPage() {
+  if (chatPageVisible()) chatScroll = {view, top: conversation.scrollTop};
+  if (questionDialog.open) {
+    questionDialog.close();
+    if (questionForm) questionForm.deferred = true;
+  }
+}
+
+function restoreChatPage() {
+  if (!chatPageVisible()) return;
+  if (view.followLatest) scrollToLatest();
+  else if (view === chatScroll?.view) conversation.scrollTop = chatScroll.top;
+  chatScroll = null;
+  if (questionForm?.deferred) {
+    questionForm.deferred = false;
+    openQuestion();
+  }
+  scheduleAttentionRead();
 }
 
 function syncQuotaPage() {
@@ -974,17 +1221,13 @@ function syncQuotaPage() {
   ++quotaRequest;
   ++tokenRequest;
   if (entering) {
-    chatScroll = {view, top: conversation.scrollTop};
+    saveChatPage();
     quotaProvider = view.provider;
     drawer(false);
     closePicker();
     closeComposerSettings();
     if (deviceDialog.open) deviceDialog.close();
     if (settingsDialog.open) settingsDialog.close();
-    if (questionDialog.open) {
-      questionDialog.close();
-      if (questionForm) questionForm.deferred = true;
-    }
   }
   quotaPage.hidden = !open;
   $("rail").hidden = open;
@@ -1003,21 +1246,14 @@ function syncQuotaPage() {
     else loadQuota();
     return;
   }
-  $("quota-details").replaceChildren();
   quotaResetCount = null;
   if (quotaResetAttempt && !quotaResetAttempt.pending && !quotaResetAttempt.error) {
     quotaResetAttempt = null;
   }
-  if (paired) {
-    if (view.followLatest) scrollToLatest();
-    else if (view === chatScroll?.view) conversation.scrollTop = chatScroll.top;
+  if (chatPageVisible()) {
     $(narrowLayout.matches ? "open-drawer" : "open-quota").focus({preventScroll: true});
-    if (questionForm?.deferred) {
-      questionForm.deferred = false;
-      openQuestion();
-    }
+    restoreChatPage();
   }
-  chatScroll = null;
 }
 
 function labelUsageRefresh() {
@@ -1027,34 +1263,56 @@ function labelUsageRefresh() {
   refresh.title = label;
 }
 
-async function loadTokenUsage() {
-  const request = ++tokenRequest;
+function refreshUsageReport(path, force) {
+  const pending = usageRequests.get(path);
+  if (pending) return pending;
+  const cached = usageReports.get(path);
+  if (!force && cached && performance.now() - cached.updated < usageRefreshInterval) return null;
+  const request = api(path).then(value => {
+    if (usageRequests.get(path) !== request) return null;
+    const report = cached && JSON.stringify(cached.value) === JSON.stringify(value) ? cached.value : value;
+    usageReports.set(path, {value: report, updated: performance.now()});
+    return report;
+  }).finally(() => {
+    if (usageRequests.get(path) === request) usageRequests.delete(path);
+  });
+  usageRequests.set(path, request);
+  return request;
+}
+
+function setUsageRefreshing(refreshing) {
   const refresh = $("refresh-quota");
+  refresh.disabled = Boolean(refreshing);
+  refresh.classList.toggle("is-spinning", refresh.disabled);
+}
+
+async function loadTokenUsage(force = false) {
+  const request = ++tokenRequest;
   const status = $("token-status");
-  refresh.disabled = true;
-  refresh.classList.add("is-spinning");
-  notice(status, "正在读取 Token 用量…");
+  const cached = usageReports.get("/usage")?.value;
+  const pending = refreshUsageReport("/usage", force);
+  if (cached) renderTokenUsage();
+  setUsageRefreshing(pending);
+  notice(status, !cached && pending ? "正在读取 Token 用量…" : "");
+  if (!pending) return;
   try {
-    const report = await api("/usage");
-    if (request !== tokenRequest) return;
-    tokenReport = report;
-    renderTokenUsage();
-    notice(status, "");
+    const report = await pending;
+    if (request === tokenRequest && report) {
+      if (report !== cached) renderTokenUsage();
+      notice(status, "");
+    }
   } catch (problem) {
     if (request === tokenRequest) {
       notice(status, problem.status === 404 ? "请更新目标电脑上的 Naro 以查看 Token 用量。" : problem.message);
     }
   } finally {
-    if (request === tokenRequest) {
-      refresh.disabled = false;
-      refresh.classList.remove("is-spinning");
-    }
+    if (request === tokenRequest) setUsageRefreshing(false);
   }
 }
 
 function renderTokenUsage() {
   const details = $("token-details");
-  const period = tokenReport?.windows?.find(window => window.period === tokenPeriod);
+  const period = usageReports.get("/usage")?.value?.windows?.find(window => window.period === tokenPeriod);
   if (!period) {
     details.replaceChildren();
     return;
@@ -1179,86 +1437,92 @@ function tokenProviderRow(provider, grandTotal) {
   return row;
 }
 
-async function loadQuota() {
+async function loadQuota(force = false) {
   const request = ++quotaRequest;
   const selected = quotaProvider;
-  const refresh = $("refresh-quota");
+  const path = "/quotas/" + selected;
   const status = $("quota-status");
-  const details = $("quota-details");
-  refresh.disabled = true;
-  refresh.classList.add("is-spinning");
+  const cached = usageReports.get(path)?.value;
+  const resetting = selected === "codex" && quotaResetAttempt?.pending;
+  const pending = resetting ? null : refreshUsageReport(path, force);
+  setUsageRefreshing(pending);
   for (const choice of $("quota-engines").children) {
     choice.setAttribute("aria-pressed", String(choice.value === selected));
   }
-  if (details.dataset.provider !== selected) {
-    details.replaceChildren();
-    quotaResetCount = null;
-  }
+  quotaLoadFailed = false;
+  renderAccountQuota(cached);
+  const initialStatus = cached
+    ? (cached.limits?.length ? "" : "暂未返回用量窗口。")
+    : (pending ? "正在读取额度…" : "");
+  notice(status, initialStatus);
   renderQuotaReset();
-  notice(status, "正在读取额度…");
+  if (!pending) return;
   try {
-    const quota = await api("/quotas/" + selected);
-    if (request !== quotaRequest || quotaPage.hidden) return;
-    notice(status, quota.limits.length ? "" : "暂未返回用量窗口。");
-    const rows = document.createDocumentFragment();
-    const animatedMeters = [];
-    for (const limit of quota.limits) {
-      const group = element("section", "", "quota-group");
-      group.append(element("h2", t(limit.name)));
-      for (const window of limit.windows) {
-        const row = element("div", "", "quota-window");
-        const heading = element("div", "", "quota-row");
-        const percent = window.remaining_percent;
-        const remaining = percent === null ? quotaAmount.format(window.remaining_amount) : percent + "%";
-        heading.append(element("span", quotaWindow(window.label)), element("strong", t("剩余 {amount}", {amount: remaining})));
-        row.append(heading);
-        if (percent !== null) {
-          const meter = element("progress");
-          meter.max = 100;
-          meter.value = reducedMotion.matches ? percent : 0;
-          meter.setAttribute("aria-hidden", "true");
-          row.append(meter);
-          if (!reducedMotion.matches && percent > 0) animatedMeters.push([meter, percent]);
-        }
-        if (window.resets_at !== null) {
-          const reset = new Date(window.resets_at * 1000);
-          if (!Number.isNaN(reset.getTime())) {
-            const time = element("time", t("{time} 重置", {time: quotaDate.format(reset)}));
-            time.dateTime = reset.toISOString();
-            row.append(time);
-          }
-        }
-        group.append(row);
-      }
-      rows.append(group);
-    }
-    const credits = quota.unlimited_credits ? t("不限") : quota.credit_balance;
-    if (credits !== null) rows.append(quotaSummary(t("积分余额"), credits));
-    details.replaceChildren(rows);
-    if (animatedMeters.length) {
-      const start = performance.now();
-      const duration = 340;
-      const step = now => {
-        const t = Math.min(1, (now - start) / duration);
-        const eased = 1 - (1 - t) ** 3;
-        for (const [meter, target] of animatedMeters) meter.value = target * eased;
-        if (t < 1 && request === quotaRequest && !quotaPage.hidden) requestAnimationFrame(step);
-      };
-      requestAnimationFrame(step);
-    }
-    details.dataset.provider = selected;
-    quotaResetCount = quota.reset_credits;
+    const quota = await pending;
+    if (request !== quotaRequest || !quota) return;
+    if (quota !== cached) renderAccountQuota(quota, !cached);
+    notice(status, quota.limits?.length ? "" : "暂未返回用量窗口。");
   } catch (problem) {
-    if (request === quotaRequest && !quotaPage.hidden) {
-      quotaResetCount = null;
+    if (request === quotaRequest) {
+      quotaLoadFailed = true;
       notice(status, problem.message);
     }
   } finally {
     if (request === quotaRequest) {
-      refresh.disabled = false;
-      refresh.classList.remove("is-spinning");
+      setUsageRefreshing(false);
       renderQuotaReset();
     }
+  }
+}
+
+function renderAccountQuota(quota, animate = false) {
+  const details = $("quota-details");
+  quotaResetCount = quota?.reset_credits ?? null;
+  const rows = document.createDocumentFragment();
+  const animatedMeters = [];
+  const animateMeters = animate && !reducedMotion.matches;
+  for (const limit of quota?.limits ?? []) {
+    const group = element("section", "", "quota-group");
+    group.append(element("h2", t(limit.name)));
+    for (const window of limit.windows) {
+      const row = element("div", "", "quota-window");
+      const heading = element("div", "", "quota-row");
+      const percent = window.remaining_percent;
+      const remaining = percent == null ? quotaAmount.format(window.remaining_amount) : percent + "%";
+      heading.append(element("span", quotaWindow(window.label)), element("strong", t("剩余 {amount}", {amount: remaining})));
+      row.append(heading);
+      if (percent != null) {
+        const meter = element("progress");
+        meter.max = 100;
+        meter.value = animateMeters ? 0 : percent;
+        meter.setAttribute("aria-hidden", "true");
+        row.append(meter);
+        if (animateMeters && percent > 0) animatedMeters.push([meter, percent]);
+      }
+      if (window.resets_at != null) {
+        const reset = new Date(window.resets_at * 1000);
+        if (!Number.isNaN(reset.getTime())) {
+          const time = element("time", t("{time} 重置", {time: quotaDate.format(reset)}));
+          time.dateTime = reset.toISOString();
+          row.append(time);
+        }
+      }
+      group.append(row);
+    }
+    rows.append(group);
+  }
+  const credits = quota?.unlimited_credits ? t("不限") : quota?.credit_balance;
+  if (credits != null) rows.append(quotaSummary(t("积分余额"), credits));
+  details.replaceChildren(rows);
+  if (animatedMeters.length) {
+    const start = performance.now();
+    const step = now => {
+      const elapsed = Math.min(1, (now - start) / 340);
+      const eased = 1 - (1 - elapsed) ** 3;
+      for (const [meter, target] of animatedMeters) meter.value = target * eased;
+      if (elapsed < 1 && animatedMeters[0][0].isConnected) requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
   }
 }
 
@@ -1277,7 +1541,7 @@ function renderQuotaReset() {
     (quotaResetCount === null && !attempt && !quotaResetNotice);
   notice($("quota-reset-count"), quotaResetCount === null ? "" : t("可用重置次数 {count}", {count: quotaResetCount}));
   const start = $("start-quota-reset");
-  start.disabled = !(quotaResetCount > 0) || $("refresh-quota").disabled;
+  start.disabled = !(quotaResetCount > 0) || quotaLoadFailed || attempt?.pending || $("refresh-quota").disabled;
   start.hidden = Boolean(attempt) || quotaResetCount === null;
   start.setAttribute("aria-expanded", String(Boolean(attempt)));
   $("quota-reset-confirm").hidden = !attempt;
@@ -1302,7 +1566,7 @@ function rememberQuotaReset(id) {
 
 async function submitQuotaReset() {
   const attempt = quotaResetAttempt;
-  if (!attempt || attempt.pending) return;
+  if (!attempt || attempt.pending || quotaProvider === "codex" && $("refresh-quota").disabled) return;
   rememberQuotaReset(attempt.id);
   attempt.pending = true;
   attempt.error = "";
@@ -1314,7 +1578,11 @@ async function submitQuotaReset() {
     quotaResetAttempt = null;
     quotaResetNotice = result.message;
     quotaResetCount = null;
-    if (usageSection === "quota" && quotaProvider === "codex") loadQuota();
+    const path = "/quotas/codex";
+    const cached = usageReports.get(path);
+    usageRequests.delete(path);
+    if (cached) usageReports.set(path, {value: {...cached.value, reset_credits: null}, updated: -Infinity});
+    if (usageSection === "quota" && quotaProvider === "codex") loadQuota(true);
   } catch (problem) {
     attempt.error = problem.message;
   } finally {
@@ -1355,15 +1623,134 @@ function button(text, className, action) {
   return node;
 }
 
+function runningSpinner() {
+  const spinner = element("span", "", "running-spinner");
+  spinner.setAttribute("aria-hidden", "true");
+  return spinner;
+}
+
+const attentionKey = (provider, sessionId, runId) => sessionId ? `${provider}:${sessionId}` : `run:${runId}`;
+const attentionFor = (provider, sessionId, runId) => attention.get(attentionKey(provider, sessionId, runId));
+const attentionLabels = {pending_approval: "权限待确认", unread_error: "会话出错", unread_reply: "未读回复"};
+const attentionMarksFor = status => Object.keys(attentionLabels).filter(kind => status?.[kind]);
+
+function attentionMarks(kinds) {
+  const marks = element("span", "", "session-attention");
+  marks.setAttribute("aria-hidden", "true");
+  for (const kind of kinds) {
+    const mark = element("span", "", "attention-mark");
+    mark.dataset.attention = kind;
+    mark.title = t(attentionLabels[kind]);
+    if (kind === "pending_approval") {
+      mark.classList.add("model-status-icon");
+      mark.dataset.icon = "lock";
+    }
+    if (kind === "unread_error") mark.textContent = "!";
+    marks.append(mark);
+  }
+  return marks;
+}
+
+function updateSessionRowStatus(row, title, subtitle, status, isRunning) {
+  const kinds = attentionMarksFor(status);
+  const labels = kinds.map(kind => t(attentionLabels[kind]));
+  if (isRunning) labels.push(t("正在运行"));
+  const meta = row.querySelector(".session-meta");
+  meta.firstElementChild.replaceWith(attentionMarks(kinds));
+  meta.hidden = !labels.length;
+  if (labels.length) row.setAttribute("aria-label", [title, subtitle, ...labels].filter(Boolean).join(" · "));
+  else row.removeAttribute("aria-label");
+}
+
+function scheduleAttentionRead() {
+  if (!paired || !attention.size || attentionFrame !== null) return;
+  attentionFrame = requestAnimationFrame(() => {
+    attentionFrame = null;
+    void readVisibleAttention();
+  });
+}
+
+async function loadAttentionReply(target, token) {
+  if (target.loadingAttentionReply || target.historyOpening) return;
+  target.loadingAttentionReply = token;
+  try {
+    const snapshot = await api("/runs/" + encodeURIComponent(token), undefined, {quiet: true});
+    if (view !== target || snapshot?.id !== token || snapshot.status === "running") return;
+    const recorded = appearsInHistory(snapshot, target.messages);
+    if (!recorded && target.snapshot?.id !== token) target.attentionReply = {token, snapshot};
+    target.readableReply = token;
+    renderRun();
+    scheduleAttentionRead();
+  } catch (problem) {
+    if (view !== target || ![400, 404, 410].includes(problem.status)) return;
+    if (target.sessionId && !(await openHistory(target, true))) return;
+    if (view !== target) return;
+    if (!target.sessionId) target.attentionReply = {token};
+    target.readableReply = token;
+    renderRun();
+    scheduleAttentionRead();
+  } finally {
+    target.loadingAttentionReply = null;
+  }
+}
+
+async function readVisibleAttention() {
+  if (!chatPageVisible() || document.hidden || !document.hasFocus() || !$("scrim").hidden ||
+      document.querySelector("dialog[open]")) return;
+  const target = view;
+  const runId = target.run || target.lastFinished || target.attentionRun;
+  const key = attentionKey(target.provider, target.sessionId, runId);
+  const item = attention.get(key);
+  if (!item) return;
+  const {unread_reply: reply, unread_error: failure} = item;
+  if (failure && target.attentionError?.run_id !== failure.run_id) {
+    target.attentionError = failure;
+    renderRun();
+    scheduleAttentionRead();
+    return;
+  }
+  if (!target.followLatest || conversation.scrollHeight - conversation.clientHeight - conversation.scrollTop >= 16) return;
+  const read = {};
+  if (reply && target.readableReply === reply) read.unread_reply = reply;
+  else if (reply) void loadAttentionReply(target, reply);
+  if (failure) read.unread_error = failure.run_id;
+  const requests = attentionReads;
+  if (!Object.keys(read).length || requests.has(key)) return;
+  const path = item.session_id ? `/sessions/${item.provider}/${encodeURIComponent(item.session_id)}/attention`
+    : `/runs/${encodeURIComponent(item.run_id)}/attention`;
+  requests.add(key);
+  try {
+    await api(path, read, {quiet: true});
+    if (requests !== attentionReads) return;
+    updateReadAttention(key, current => {
+      if (read.unread_reply && current.unread_reply === read.unread_reply) delete current.unread_reply;
+      if (read.unread_error && current.unread_error?.run_id === read.unread_error) delete current.unread_error;
+    });
+  } catch {} finally {
+    requests.delete(key);
+  }
+}
+
+function updateReadAttention(key, mutate) {
+  // A GET that started before a successful acknowledgement may carry the old marker.
+  ++attentionVersion;
+  if (!attention.has(key)) return;
+  const item = {...attention.get(key)};
+  mutate(item);
+  if (attentionMarksFor(item).length) attention.set(key, item);
+  else attention.delete(key);
+  renderSidebar();
+}
+
 function rotateRunningSpinners(now) {
   // Use the page clock so a newly attached row starts at the current angle.
   const angle = (now % runningSpinnerPeriod) / runningSpinnerPeriod;
-  runningList.style.setProperty("--running-angle", `${angle}turn`);
+  $("rail").style.setProperty("--running-angle", `${angle}turn`);
   runningSpinnerFrame = requestAnimationFrame(rotateRunningSpinners);
 }
 
 function syncRunningSpinners() {
-  const visible = paired && !usageSection && !document.hidden && runningList.firstElementChild &&
+  const visible = chatPageVisible() && !document.hidden && runningList.firstElementChild &&
     (!narrowLayout.matches || $("rail").classList.contains("open"));
   if (visible && !reducedMotion.matches) {
     if (runningSpinnerFrame === null) rotateRunningSpinners(performance.now());
@@ -1385,6 +1772,7 @@ function drawer(open) {
   document.querySelector(".main").inert = open;
   syncRunningSpinners();
   if (open) $("close-drawer").focus({preventScroll: true});
+  else scheduleAttentionRead();
 }
 
 function setupRailResize() {
@@ -1464,7 +1852,7 @@ function setupRailResize() {
 
 function enableConversationSwipe() {
   let start = null;
-  const canOpenDrawer = () => narrowLayout.matches && paired && quotaPage.hidden && $("scrim").hidden &&
+  const canOpenDrawer = () => narrowLayout.matches && chatPageVisible() && $("scrim").hidden &&
     !document.querySelector("dialog[open]") && (window.visualViewport?.scale ?? 1) < 1.05 &&
     window.getSelection()?.isCollapsed !== false;
 
@@ -1511,26 +1899,38 @@ function renderFilters() {
   }));
 }
 
+function selectTargetProvider(next, {closePanel = false} = {}) {
+  const current = activeTargetProvider(view);
+  if (current === next) return;
+  if (closePanel) closeComposerSettings();
+  view.targetProvider = next;
+  if (isNewView(view)) {
+    provider = next;
+    view.provider = next;
+    if (next !== "codex" && view.location.startsWith("project:")) {
+      view.location = view.cwd ? "folder:" + view.cwd : "";
+    }
+  }
+  if (next !== "codex") view.collaborationMode = null;
+  restoreModelPreference(view, true);
+  restoreSessionSpeed(view);
+  restorePermissionMode(view);
+  renderHeader();
+  if (isNewView(view)) {
+    renderEngineChoices();
+    renderDestinations();
+  }
+  renderControls();
+  loadModels(next);
+}
+
 function renderEngineChoices() {
   $("new-engines").replaceChildren(...providers.map(id => {
     const node = button(engines[id].label, "provider-choice", () => {
-      if (view.busy || id === view.provider) return;
-      closeComposerSettings();
-      provider = id;
-      view.provider = id;
-      if (id !== "codex" && view.location.startsWith("project:")) {
-        view.location = view.cwd ? "folder:" + view.cwd : "";
-      }
-      restoreModelPreference(view);
-      restorePermissionMode(view);
-      view.collaborationMode = null;
-      renderHeader();
-      renderEngineChoices();
-      renderDestinations();
-      renderControls();
-      loadModels(id);
+      if (view.busy || id === activeTargetProvider(view)) return;
+      selectTargetProvider(id, {closePanel: true});
     });
-    node.setAttribute("aria-pressed", String(id === view.provider));
+    node.setAttribute("aria-pressed", String(id === activeTargetProvider(view)));
     return node;
   }));
 }
@@ -1693,6 +2093,15 @@ function renderDestinations() {
 function renderSidebar() {
   renderNativeSearch();
   const query = $("session-search").value.trim().toLowerCase();
+  const visibleProvider = id => filter === "all" || id === filter;
+  const runningTasks = running.filter(task => !helperUI.ownsSession(task.session_id) &&
+    visibleProvider(task.provider));
+  const sessions = listedSessions();
+  const inventoryKeys = new Set(sessions.map(session => attentionKey(session.provider, session.id)));
+  const activeKeys = new Set(runningTasks.map(task => attentionKey(task.provider, task.session_id, task.id)));
+  const otherAttention = [...attention].filter(([key, item]) => !inventoryKeys.has(key) && !activeKeys.has(key) &&
+    visibleProvider(item.provider) && !helperUI.ownsSession(item.session_id) &&
+    (!query || item.title.toLowerCase().includes(query) || engines[item.provider].label.toLowerCase().includes(query)));
   const catalog = nativeProjects();
   const native = new Map(catalog.map(project => [project.id, project]));
   const byRoot = projectsByRoot(catalog);
@@ -1701,11 +2110,13 @@ function renderSidebar() {
     return data?.error ? engines[id].label + " · " + t(data.error) : data?.warning;
   }).filter(Boolean);
   const projects = new Map();
-  for (const session of listedSessions()) {
-    if (filter !== "all" && session.provider !== filter) continue;
+  for (const session of sessions) {
+    if (helperUI.ownsSession(session.id)) continue;
+    if (filter !== "all" && session.provider !== filter && !(session.linked_providers || []).includes(filter)) continue;
     const useRoot = !session.project_id && (session.provider === "codex" || filter === "all");
     const project = useRoot ? byRoot.get(session.cwd) : native.get(session.project_id);
-    if (query && ![session.title, session.cwd, project?.name, engines[session.provider]?.label]
+    if (query && ![session.title, session.cwd, project?.name, engines[session.provider]?.label,
+      ...(session.linked_providers || []).map(id => engines[id]?.label)]
       .some(text => text?.toLowerCase().includes(query))) continue;
     const path = project?.roots[0] || session.cwd || "";
     const key = project ? "project:" + project.id : "folder:" + path;
@@ -1720,8 +2131,10 @@ function renderSidebar() {
       }
     }
   }
-  notice($("inventory-notice"), errors[0] || (!projects.size && !running.length &&
-    (historyLoading ? "正在读取电脑上的会话…" : query ? "没有匹配的项目或会话" : "暂无本机项目或会话")));
+  const empty = !projects.size && !otherAttention.length && !running.some(task => !helperUI.ownsSession(task.session_id));
+  $("inventory-loading").hidden = !historyLoading || !empty || errors.length > 0;
+  notice($("inventory-notice"), errors[0] || (empty && !historyLoading &&
+    (query ? "没有匹配的项目或会话" : "暂无本机项目或会话")));
   const names = new Map();
   for (const {project, path} of projects.values()) {
     const name = project?.name || folderName(path);
@@ -1736,38 +2149,57 @@ function renderSidebar() {
     const description = [kind, path].filter(Boolean).join(" · ");
     const active = rows.some(session => bySession(session, view));
     const expanded = projectsOpen.get(key) ?? (index === 0 || active || Boolean(query));
+    const statuses = [...new Set(rows.flatMap(session => attentionMarksFor(attentionFor(session.provider, session.id))))];
     const group = element("section", "", "project");
     const list = element("div", "", "project-sessions");
     list.id = "project-sessions-" + index;
     list.hidden = !expanded;
+    const projectTitle = name || path || t("会话");
+    const updateHeaderStatus = () => {
+      if (statuses.length && list.hidden) {
+        header.setAttribute("aria-label", [projectTitle, rows.length, ...statuses.map(kind => t(attentionLabels[kind]))].join(" · "));
+      } else header.removeAttribute("aria-label");
+    };
     const header = button("", "project-heading", () => {
       const open = list.hidden;
       projectsOpen.set(key, open);
       list.hidden = !open;
       header.setAttribute("aria-expanded", String(open));
+      updateHeaderStatus();
     });
     header.title = path;
     header.setAttribute("aria-expanded", String(expanded));
     header.setAttribute("aria-controls", list.id);
+    updateHeaderStatus();
     const title = element("span", "", "project-title");
-    title.append(element("strong", name || path || t("会话")));
+    title.append(element("strong", projectTitle));
     if (name && (paths.size > 1 || kind)) {
       title.append(element("small", description, "project-path"));
     }
-    header.append(element("span", "", "chevron"), element("span", "", "folder-mark"),
-      title, element("span", String(rows.length), "project-count"));
+    const projectMeta = element("span", "", "project-meta");
+    if (statuses.length) projectMeta.append(attentionMarks(statuses));
+    projectMeta.append(element("span", String(rows.length), "project-count"));
+    header.append(element("span", "", "chevron"), element("span", "", "folder-mark"), title, projectMeta);
     list.append(...rows.map(session => {
-      const row = button("", "session", () => {
+      const task = runningTasks.find(task => task.provider === session.provider && task.session_id === session.id);
+      const row = button("", task ? "session running" : "session", () => {
         projectsOpen.set(key, true);
-        openSession(session);
+        openSession(session, task);
       });
       row.setAttribute("aria-current", String(bySession(session, view)));
       row.title = session.title + "\n" + session.cwd;
       const copy = element("span", "", "session-copy");
       const date = session.updated ? new Date(session.updated * 1000).toLocaleDateString(language, {month: "short", day: "numeric"}) : "";
-      copy.append(element("strong", session.title),
-        element("small", [engines[session.provider].label, date].filter(Boolean).join(" · ")));
-      row.append(copy);
+      const engineLabel = session.linked_providers?.length > 1
+        ? session.linked_providers.map(id => engines[id]?.label || id).join(" · ")
+        : (engines[session.active_provider || session.provider]?.label || engines[session.provider].label);
+      const subtitle = [engineLabel, date].filter(Boolean).join(" · ");
+      copy.append(element("strong", session.title), element("small", subtitle));
+      const meta = element("span", "", "session-meta");
+      meta.append(attentionMarks([]));
+      if (task) meta.append(runningSpinner());
+      row.append(copy, meta);
+      updateSessionRowStatus(row, session.title, subtitle, attentionFor(session.provider, session.id), Boolean(task));
       return row;
     }));
     const heading = element("div", "", "project-bar");
@@ -1790,27 +2222,44 @@ function renderSidebar() {
     return group;
   });
   $("session-list").replaceChildren(...groups);
-  const tasks = running.filter(task => filter === "all" || task.provider === filter).map(task => {
+  const tasks = runningTasks.map(task => {
     const current = view.run === task.id;
-    return [task.id, [task, current], row => {
+    const status = attentionFor(task.provider, task.session_id, task.id);
+    return [task.id, [task, current, status], row => {
       if (!row) {
         row = button("", "session running");
         const copy = element("span", "", "session-copy");
         copy.append(element("strong"), element("small"));
-        const spinner = element("span", "", "running-spinner");
-        spinner.setAttribute("aria-hidden", "true");
-        row.append(copy, spinner);
+        const meta = element("span", "", "session-meta");
+        meta.append(attentionMarks([]), runningSpinner());
+        row.append(copy, meta);
       }
-      const engine = engines[task.provider].label;
+      const engine = engines[task.active_provider || task.provider]?.label || engines[task.provider].label;
       row.onclick = () => openRunning(task);
       row.setAttribute("aria-current", String(current));
-      row.setAttribute("aria-label", t("{title}，{engine}，正在运行", {title: task.title, engine}));
+      updateSessionRowStatus(row, task.title, engine, status, true);
       const copy = row.firstElementChild;
       setText(copy.firstElementChild, task.title);
       setText(copy.lastElementChild, engine);
       return row;
     }];
   });
+  for (const [key, item] of otherAttention) {
+    const current = item.session_id ? item.provider === view.provider && item.session_id === view.sessionId
+      : item.run_id === view.attentionRun;
+    tasks.push(["attention:" + key, [item, current], () => {
+      const row = button("", "session", () => openAttention(item));
+      const copy = element("span", "", "session-copy");
+      const engine = engines[item.provider].label;
+      copy.append(element("strong", item.title), element("small", engine));
+      const meta = element("span", "", "session-meta");
+      meta.append(attentionMarks([]));
+      row.append(copy, meta);
+      row.setAttribute("aria-current", String(current));
+      updateSessionRowStatus(row, item.title, engine, item, false);
+      return row;
+    }]);
+  }
   renderList(runningList, tasks);
   syncRunningSpinners();
   if (!view.sessionId && !view.run) {
@@ -1893,20 +2342,20 @@ function loadModels(id, refresh = false) {
   if (active) {
     // A manual refresh can join the startup comparison without issuing another read.
     if (refresh) modelLoading.add(id);
-    if (view.provider === id) renderModels();
+    if (activeTargetProvider(view) === id) renderModels();
     return active;
   }
   if (!refresh && (modelChecked.has(id) || Date.now() < (modelRetryAt.get(id) ?? 0))) {
-    if (view.provider === id) renderModels();
+    if (activeTargetProvider(view) === id) renderModels();
     return Promise.resolve();
   }
   if (refresh || !previous) modelLoading.add(id);
   modelErrors.delete(id);
-  if (view.provider === id) renderModels();
+  if (activeTargetProvider(view) === id) renderModels();
   let changed = false;
   // Force only the startup comparison and explicit refresh, never session/panel opens.
   const request = api("/models/" + id + "?settings=true&refresh=true", undefined,
-    {quiet: Boolean(previous) || view.provider !== id}).then(catalog => {
+    {quiet: Boolean(previous) || activeTargetProvider(view) !== id}).then(catalog => {
     if (pending !== modelRequests) return;
     const listing = modelCatalog(catalog);
     if (!listing) throw new Error("无法读取模型列表。");
@@ -1919,64 +2368,129 @@ function loadModels(id, refresh = false) {
       models.set(id, listing);
       try { localStorage.setItem(modelCatalogKey(id), JSON.stringify(listing)); } catch {}
     }
-    if (!previous && view.provider === id && isNewView(view)) retainSupportedModelSelection(view, listing);
+    if (!previous && activeTargetProvider(view) === id && (isNewView(view) || activeTargetProvider(view) !== view.provider)) {
+      retainSupportedModelSelection(view, listing, activeTargetProvider(view) !== view.provider);
+    }
   }).catch(problem => {
     if (pending !== modelRequests) return;
     if (previous) modelChecked.add(id);
     else {
       modelRetryAt.set(id, Date.now() + modelRetryDelay);
-      if (view.provider === id) modelErrors.set(id, problem.message);
+      if (activeTargetProvider(view) === id) modelErrors.set(id, problem.message);
     }
   }).finally(() => {
     pending.delete(id);
     if (pending === modelRequests) {
       const visibleLoading = modelLoading.delete(id);
-      if (view.provider === id && (changed || visibleLoading || modelErrors.has(id))) renderModels();
+      if (activeTargetProvider(view) === id && (changed || visibleLoading || modelErrors.has(id))) renderModels();
     }
   });
   pending.set(id, request);
   return request;
 }
 
-function selectedModel(target, catalog = models.get(target.provider)) {
-  const initial = !target.sessionId && !target.run ? catalog?.default_model : null;
-  return [target.model, target.runModel, target.historyModel, target.data?.model, initial]
-    .find(id => id && id.toLowerCase() !== "default") ?? null;
+function selectedModel(target, catalog) {
+  const engine = activeTargetProvider(target);
+  catalog = catalog ?? models.get(engine);
+  if (target.needsModelReselect) return null;
+  if (target.model && target.model.toLowerCase() !== "default") return target.model;
+  const activeEngine = target.snapshot?.active_provider || target.data?.active_provider || target.provider;
+  const matchesActive = engine === activeEngine;
+  const initial = (!target.sessionId && !target.run) || !matchesActive ? catalog?.default_model : null;
+  const candidates = matchesActive
+    ? [target.runModel, target.historyModel, target.data?.model, initial]
+    : [initial];
+  return candidates.find(id => id && id.toLowerCase() !== "default") ?? null;
 }
 
 function setModel(id) {
   const changed = id !== selectedModel(view);
   view.model = id;
+  view.needsModelReselect = null;
   if (changed) {
     view.effort = null;
     view.fast = null;
+    view.fastModel = null;
+    saveSessionSpeed(view);
   }
   rememberModelPreference();
 }
 
 function rememberModelPreference() {
-  const {provider, model, effort, fast} = view;
+  const engine = activeTargetProvider(view);
+  const {model, effort} = view;
+  const fast = selectedFast(view, model);
   try {
-    localStorage.setItem(modelPreferenceKey(provider), JSON.stringify({model, effort, fast}));
+    localStorage.setItem(modelPreferenceKey(engine), JSON.stringify({model, effort, fast}));
   } catch {}
 }
 
-function restoreModelPreference(target) {
+function restoreModelPreference(target, validateLoaded = false) {
+  const engine = activeTargetProvider(target);
   let saved;
-  try { saved = JSON.parse(localStorage.getItem(modelPreferenceKey(target.provider))); } catch {}
+  try { saved = JSON.parse(localStorage.getItem(modelPreferenceKey(engine))); } catch {}
   target.model = typeof saved?.model === "string" && saved.model ? saved.model : null;
   target.effort = target.model && typeof saved.effort === "string" ? saved.effort : null;
   target.fast = target.model && typeof saved.fast === "boolean" ? saved.fast : null;
+  target.fastModel = target.fast === null ? null : target.model;
+  target.needsModelReselect = null;
+  if (validateLoaded && models.has(engine)) {
+    retainSupportedModelSelection(target, models.get(engine), true);
+  }
+}
+
+function selectedFast(target, model, catalog) {
+  if (!model || target.fastModel !== model) return null;
+  if (catalog && !catalog.models?.find(item => item.id === model)?.fast_mode) return null;
+  return target.fast;
+}
+
+function restoreSessionSpeed(target) {
+  if (!target.sessionId) return;
+  let selection;
+  try {
+    selection = JSON.parse(localStorage.getItem(sessionSpeedKey(target.provider, target.sessionId, activeTargetProvider(target))));
+  } catch {}
+  target.fast = typeof selection?.fast === "boolean" ? selection.fast : null;
+  target.fastModel = target.fast === null ? null : selection.model;
+}
+
+function saveSessionSpeed(target) {
+  if (!target.sessionId) return;
+  const key = sessionSpeedKey(target.provider, target.sessionId, activeTargetProvider(target));
+  try {
+    if (target.fastModel && typeof target.fast === "boolean") {
+      localStorage.setItem(key, JSON.stringify({model: target.fastModel, fast: target.fast}));
+    } else {
+      localStorage.removeItem(key);
+    }
+  } catch {}
+}
+
+function bindInitialSessionSpeed(entry, sessionId) {
+  if (entry.sessionId || !sessionId) return;
+  const {model, fast_mode: fast} = entry.options;
+  const key = sessionSpeedKey(entry.provider, sessionId, entry.targetProvider);
+  try {
+    if (model && typeof fast === "boolean" && localStorage.getItem(key) === null) {
+      localStorage.setItem(key, JSON.stringify({model, fast}));
+    }
+  } catch {}
 }
 
 function permissionTarget(target) {
+  const engine = activeTargetProvider(target);
+  const bound = target.data?.bindings?.[engine];
+  if (bound) return {session_id: bound};
+  if (engine !== target.provider) return {};
   if (target.sessionId) return {session_id: target.sessionId};
   return target.run ? {run_id: target.run} : {};
 }
 
 function restorePermissionMode(target, forSend = false) {
+  const engine = activeTargetProvider(target);
   const query = new URLSearchParams(permissionTarget(target));
-  const route = "/permissions/" + target.provider + (query.size ? "?" + query : "");
+  const route = "/permissions/" + engine + (query.size ? "?" + query : "");
   target.permissionMode = undefined;
   const request = permissionWrite.then(() => api(route)).catch(problem => {
     // A newer relay can still serve a device with an older desktop app.
@@ -2007,11 +2521,11 @@ function savePermissionMode(target, mode) {
     target.permissionMode = mode;
     return;
   }
-  const provider = target.provider;
+  const engine = activeTargetProvider(target);
   const selection = {...permissionTarget(target), permission_mode: mode};
   target.permissionSaving = true;
-  permissionWrite = permissionWrite.then(() => api("/permissions/" + provider, selection)).then(() => {
-    if (target.provider === provider) target.permissionMode = mode;
+  permissionWrite = permissionWrite.then(() => api("/permissions/" + engine, selection)).then(() => {
+    if (activeTargetProvider(target) === engine) target.permissionMode = mode;
   }).catch(problem => {
     if (view === target) notice(composerNotice, problem.message);
   }).finally(() => {
@@ -2026,12 +2540,17 @@ function selectedPermission(target, catalog) {
   return !catalog || catalog.permission_modes?.some(choice => choice.id === mode) ? mode : null;
 }
 
-function retainSupportedModelSelection(target, catalog) {
+function retainSupportedModelSelection(target, catalog, markMissing = false) {
   if (!target.model) return;
   const model = catalog.models?.find(item => item.id === target.model);
-  if (!model) target.model = null;
+  if (!model) {
+    if (markMissing) target.needsModelReselect = target.model;
+    target.model = null;
+  } else {
+    target.needsModelReselect = null;
+  }
   if (!model?.reasoning_efforts?.some(item => item.id === target.effort)) target.effort = null;
-  if (!model?.fast_mode) target.fast = null;
+  if (!model?.fast_mode) target.fast = target.fastModel = null;
 }
 
 function closeComposerSettings(restoreFocus = false) {
@@ -2199,6 +2718,7 @@ function permissionIcon(mode) {
 }
 
 function renderPermissions(catalog) {
+  const engine = activeTargetProvider(view);
   const modes = catalog?.permission_modes ?? [];
   const trigger = $("permissions");
   const panel = $("permission-panel");
@@ -2207,13 +2727,14 @@ function renderPermissions(catalog) {
     if (!panel.hidden) closeComposerSettings();
     return;
   }
-  const category = t(view.provider === "antigravity" ? "CLI 执行模式" : "权限");
+  const category = t(engine === "antigravity" ? "CLI 执行模式" : "权限");
   const defaultMode = catalog.default_permission_mode ?? null;
   const selectedMode = selectedPermission(view, catalog) ?? defaultMode;
   const permission = modes.find(mode => mode.id === selectedMode);
-  const running = view.snapshot?.status === "running" ? view.snapshot.active_permission_mode : null;
+  const running = view.snapshot?.status === "running" && activeRunProviderOf(view) === engine
+    ? view.snapshot.active_permission_mode : null;
   const runningLabel = running ? t("当前回复使用{mode}。", {mode: t(running.label)}) : null;
-  const followsSession = defaultMode === null && view.provider !== "codex";
+  const followsSession = defaultMode === null && engine !== "codex";
   const label = permission ? t(permission.label) : (followsSession && selectedMode === null ? t("跟随会话") : null);
   const description = runningLabel ?? (label ? t("{category}：{mode}", {category, mode: label}) : category);
   if (trigger.title !== description) {
@@ -2226,7 +2747,7 @@ function renderPermissions(catalog) {
   if (panel.hidden) return;
 
   const disabled = view.permissionSaving || view.sending;
-  const key = JSON.stringify([language, category, modes, followsSession, selectedMode, runningLabel, view.busy, disabled]);
+  const key = JSON.stringify([language, engine, category, modes, followsSession, selectedMode, runningLabel, view.busy, disabled]);
   if (permissionPanelKey === key) return;
   permissionPanelKey = key;
   setText($("permission-heading"), category);
@@ -2245,22 +2766,26 @@ function renderPermissions(catalog) {
 }
 
 function renderModels() {
-  const catalog = models.get(view.provider);
+  const engine = activeTargetProvider(view);
+  const catalog = models.get(engine);
   renderPermissions(catalog);
   const choices = (catalog?.models || []).filter(model => model.id && model.id.toLowerCase() !== "default");
   const id = selectedModel(view, catalog);
   const selected = choices.find(model => model.id === id);
   const efforts = selected?.reasoning_efforts || [];
   const effort = efforts.find(item => item.id === (view.effort ?? selected?.default_reasoning_effort));
-  const loading = modelLoading.has(view.provider);
-  const label = selected?.label || id || t((loading && !catalog) || view.historyPending ? "正在读取模型…" : "选择模型");
-  const summary = [label, effort && t(effort.label), view.collaborationMode === "plan" ? t("计划模式") : null]
+  const fast = selected?.fast_mode ? (selectedFast(view, id) ?? selected.default_fast_mode ?? false) : false;
+  const loading = modelLoading.has(engine);
+  const label = selected?.label || id || t((loading && !catalog) || view.historyPending
+    ? "正在读取模型…"
+    : (view.needsModelReselect ? "请重新选择模型" : "选择模型"));
+  const summary = [label, effort && t(effort.label),
+    engine === "codex" && view.collaborationMode === "plan" ? t("计划模式") : null]
     .filter(Boolean).join(" · ");
   setText($("model-summary"), summary);
   const speedToggle = $("model-speed");
   speedToggle.hidden = !selected?.fast_mode;
   if (!speedToggle.hidden) {
-    const fast = view.fast ?? selected.default_fast_mode ?? false;
     speedToggle.setAttribute("aria-pressed", String(fast));
     speedToggle.title = t(fast ? "快速模式" : "标准速度");
     speedToggle.setAttribute("aria-label", t("快速模式"));
@@ -2275,9 +2800,10 @@ function renderModels() {
   const refresh = $("refresh-models");
   refresh.disabled = loading;
   refresh.classList.toggle("is-spinning", loading);
-  const problem = modelErrors.get(view.provider);
+  const problem = modelErrors.get(engine);
+  const needsReselect = view.needsModelReselect || (catalog && !loading && choices.length && id && !selected ? id : null);
   const options = $("model-options");
-  const key = JSON.stringify([language, view.provider, catalog, id,
+  const key = JSON.stringify([language, engine, catalog, id, needsReselect,
     view.collaborationMode, problem, view.busy]);
   if (modelPanelKey === key) {
     updateEffortSelection(options.querySelector(".model-effort"), effort?.id);
@@ -2289,8 +2815,25 @@ function renderModels() {
   const unique = new Map(choices.map(model => [model.id, model.label || model.id]));
   if (id && !unique.has(id)) unique.set(id, id);
   options.replaceChildren();
+  const engineSection = element("div", "", "model-section model-engine-section");
+  engineSection.append(element("h3", t("引擎")));
+  const engineList = element("div", "", "model-engine-list");
+  for (const option of providers) {
+    const choice = button(engines[option].label, "model-engine-choice", () => selectTargetProvider(option));
+    choice.dataset.engine = option;
+    choice.dataset.choice = "engine:" + option;
+    choice.setAttribute("aria-pressed", String(option === engine));
+    engineList.append(choice);
+  }
+  engineSection.append(engineList);
+  options.append(engineSection);
+  if (problem) options.append(element("p", t(problem), "model-hint model-error"));
+  if (needsReselect) {
+    options.append(element("p", t("模型「{model}」当前不可用，请重新选择模型。", {model: needsReselect}), "model-hint model-reselect"));
+  } else if (catalog && !loading && choices.length && !selected) {
+    options.append(element("p", t("请重新选择模型"), "model-hint model-reselect"));
+  }
   if (unique.size) options.append(modelChoices(t("模型"), [...unique], id, setModel, "model-list-section"));
-  if (problem) options.append(element("p", t(problem), "model-hint"));
   if (catalog?.collaboration_modes?.length) {
     options.append(modelChoices(t("协作模式"), catalog.collaboration_modes.map(mode => [mode, t(mode === "plan" ? "计划模式" : "执行")]),
       view.collaborationMode ?? "default", value => { view.collaborationMode = value; }, "model-pills"));
@@ -2300,6 +2843,7 @@ function renderModels() {
       effort?.id, value => {
         view.model = id;
         view.effort = value;
+        view.needsModelReselect = null;
         rememberModelPreference();
       }, "model-effort");
     enableEffortControl(section, efforts, effort?.id);
@@ -2317,6 +2861,7 @@ function renderModels() {
 function startNew(engine, path = null, projectId = null) {
   closeComposerSettings();
   closePicker();
+  rememberVisibleRun(view);
   stopWatchingRun();
   provider = engine;
   clearFiles(view);
@@ -2342,21 +2887,42 @@ function startNewFromCurrent() {
 
 async function openSession(session, task = null) {
   closeComposerSettings();
+  rememberVisibleRun(view);
   stopWatchingRun();
   provider = session.provider;
   clearFiles(view);
-  view = {...emptyView(provider), sessionId: session.id, data: session, warning: "正在读取原会话…",
-    run: task?.id || null, runModel: task?.model ?? null, busy: Boolean(task)};
+  if (finishedRuns.has(task?.id)) task = null;
+  const initialTarget = task?.active_provider || session.active_provider || provider;
+  view = {...emptyView(provider), targetProvider: initialTarget, sessionId: session.id, data: session, historyOpening: true,
+    run: task?.id || null, runModel: task?.model ?? null, runProvider: task?.active_provider ?? null, busy: Boolean(task)};
   const target = view;
   restoreRecentHistory(target);
+  restoreSessionSpeed(target);
   restorePermissionMode(target);
   $("prompt").value = "";
   notice(composerNotice, "");
   drawer(false);
+  const history = openSessionHistory(target);
   paint();
-  loadModels(provider);
+  loadModels(initialTarget);
   if (target.run) watchRun(target);
-  await openSessionHistory(target);
+  await history;
+}
+
+function openAttention(item) {
+  if (item.session_id) {
+    return openSession({provider: item.provider, id: item.session_id, title: item.title, cwd: ""});
+  }
+  closeComposerSettings();
+  rememberVisibleRun(view);
+  stopWatchingRun();
+  clearFiles(view);
+  provider = item.provider;
+  view = {...emptyView(provider), attentionRun: item.run_id, title: item.title};
+  $("prompt").value = "";
+  notice(composerNotice, "");
+  drawer(false);
+  paint();
 }
 
 function openSessionHistory(target) {
@@ -2366,7 +2932,11 @@ function openSessionHistory(target) {
   } else {
     target.historyRestore = readHistory(target).then(cached => {
       target.historyRestore = null;
-      if (view !== target || !cached) return;
+      if (view !== target) return;
+      if (!cached) {
+        renderMessages();
+        return;
+      }
       restoreHistory(target, cached.transcript);
       if (cached.bytes <= historyMemoryEntryBytes) rememberRecentHistory(target, cached.transcript);
       renderHistory();
@@ -2381,13 +2951,16 @@ function renderHistory() {
   renderRun();
   renderControls();
   scrollToLatest();
+  scheduleAttentionRead();
 }
 
 function invalidateHistory(target) {
   forgetHistory(target);
   target.historyLoaded = false;
   target.historyRevision = target.historyModel = null;
+  target.historyAgents = null;
   target.historyWarning = "";
+  target.finishedTurnElapsed = null;
   target.messages = [];
 }
 
@@ -2395,19 +2968,26 @@ async function openHistory(target, refresh = false) {
   if (target.historyRestore) await target.historyRestore;
   if (view !== target || !target.sessionId || (target.historyPending && !refresh)) return;
   const epoch = ++target.historyEpoch;
+  const runEpoch = target.runEpoch;
   target.historyPending = true;
   const query = refresh ? "?refresh=true" : target.historyRevision ? "?since=" + encodeURIComponent(target.historyRevision) : "";
   let changed = false;
+  let hasLatestReply = false;
   try {
     const result = await api("/sessions/" + target.provider + "/" + encodeURIComponent(target.sessionId) + query);
     if (view !== target || epoch !== target.historyEpoch) return;
     changed = result.session.model !== target.data?.model || result.session.title !== target.data?.title;
     target.data = {...result.session,archived:target.data?.archived || false};
-    if (result.transcript) {
-      const {messages, warning, revision, model} = result.transcript;
+    // The durable transcript can include turns already shown by the live stream.
+    const awaitingRunCompletion = target.snapshot?.status === "running" && target.busy &&
+      (target.historyLoaded || !result.active);
+    if (result.transcript && !awaitingRunCompletion) {
+      const history = result.transcript;
+      const {messages, warning, revision} = history;
       const active = target.busy || Boolean(result.active);
-      const afterRun = !target.busy && target.snapshot;
+      const afterRun = target.snapshot?.status !== "running" && target.snapshot;
       changed = true;
+      if (Array.isArray(history.agents)) target.historyAgents = history.agents;
       // The computer may return an empty placeholder while a run is live or the engine cannot read history.
       const available = Array.isArray(messages) && (messages.length > 0 || !warning && (!active || revision));
       if (warning === "Claude Code 的原始会话文件已经移动或清理") {
@@ -2415,15 +2995,21 @@ async function openHistory(target, refresh = false) {
         target.warning = warning;
       } else if (available &&
         (!afterRun || appearsInHistory(afterRun, messages.slice(target.messages.length)))) {
-        restoreHistory(target, {messages, revision, model, warning});
+        const added = messages.slice(target.messages.length);
+        target.earlierRuns = target.earlierRuns.filter(snapshot => !appearsInHistory(snapshot, added));
+        restoreHistory(target, history);
+        if (target.attentionReply?.snapshot && appearsInHistory(target.attentionReply.snapshot, messages)) {
+          target.attentionReply = null;
+        }
         if (afterRun) {
+          target.finishedTurnElapsed = afterRun.turn_elapsed_ms;
           target.snapshot = null;
           target.runModel = null;
         }
-        if (!active) {
-          if (messages.length || revision) saveHistory(target, {messages, revision, model, warning});
-          else forgetHistory(target);
-        }
+        if (messages.length || revision || target.historyAgents?.length) {
+          saveHistory(target, {...history, agents: target.historyAgents ?? undefined});
+        } else if (!active) forgetHistory(target);
+        if (!active) hasLatestReply = messages.some(entry => entry.role === "assistant");
       } else if (warning || !target.historyLoaded) {
         target.warning = warning;
       }
@@ -2431,12 +3017,8 @@ async function openHistory(target, refresh = false) {
       target.warning = target.historyWarning;
       changed = true;
     }
-    if (result.active && !target.run && result.active.id !== target.lastFinished) {
-      target.run = result.active.id;
-      target.runModel = result.active.model ?? null;
-      target.busy = true;
-      changed = true;
-      watchRun(target);
+    if (result.active && runEpoch === target.runEpoch && !hasDifferentStartup(target, result.active)) {
+      changed = followActiveRun(target, result.active) || changed;
     }
   } catch (problem) {
     if (view === target && epoch === target.historyEpoch) {
@@ -2446,9 +3028,13 @@ async function openHistory(target, refresh = false) {
       target.warning = problem.message;
     }
   } finally {
-    if (epoch === target.historyEpoch) target.historyPending = false;
+    if (epoch === target.historyEpoch) {
+      changed ||= target.historyOpening;
+      target.historyOpening = target.historyPending = false;
+    }
   }
   if (view === target && changed) renderHistory();
+  return hasLatestReply;
 }
 
 function appearsInHistory(snapshot, messages) {
@@ -2469,6 +3055,13 @@ function appearsInHistory(snapshot, messages) {
     !agents.some(recorded => recorded.id === agent.id &&
       (!agent.status || snapshot.status === "stopped" || agent.status === recorded.status))))) return false;
   if (snapshot.provider !== "codex" || !snapshot.replies?.length) return true;
+  const actions = visible.flatMap(entry => entry.work?.agent_activity || []);
+  const actionRecorded = event => actions.some(recorded => {
+    if (recorded.action !== event.action) return false;
+    return recorded.id === event.id || (recorded.agent_ids.length === event.agent_ids.length &&
+      event.agent_ids.every(id => recorded.agent_ids.includes(id)));
+  });
+  if (!snapshot.replies.every(reply => (reply.work?.agent_activity || []).every(actionRecorded))) return false;
   const recordedReplies = new Map();
   for (const [index, entry] of visible.entries()) {
     if (!entry.text) continue;
@@ -2490,18 +3083,28 @@ function openRunning(task) {
     return;
   }
   closeComposerSettings();
+  rememberVisibleRun(view);
   stopWatchingRun();
   clearFiles(view);
-  view = {...emptyView(task.provider), sessionId: task.session_id, run: task.id, runModel: task.model ?? null,
-    busy: true, title: task.title};
+  const initialTarget = task.active_provider || task.provider;
+  view = {...emptyView(task.provider), targetProvider: initialTarget, sessionId: task.session_id, run: task.id, runModel: task.model ?? null,
+    runProvider: task.active_provider ?? null, historyOpening: Boolean(task.session_id), busy: true, title: task.title};
   const target = view;
-  if (target.sessionId) restoreRecentHistory(target);
+  restoreRecentHistory(target);
+  if (!target.sessionId && !target.fastModel) {
+    const starting = outgoingFor(target).find(entry => !entry.followUp && entry.targetProvider === initialTarget);
+    if (typeof starting?.options.fast_mode === "boolean") {
+      target.fast = starting.options.fast_mode;
+      target.fastModel = starting.options.model;
+    }
+  }
+  restoreSessionSpeed(target);
   restorePermissionMode(target);
   drawer(false);
-  paint();
-  loadModels(view.provider);
-  watchRun(target);
   if (target.sessionId) void openSessionHistory(target);
+  paint();
+  loadModels(initialTarget);
+  watchRun(target);
 }
 
 // Session controls deliberately separate actions from per-draft configuration.
@@ -3237,6 +3840,7 @@ function renderNativeSearch() {
   if (nativeSearch.error) { area.append(sessionStatus(nativeSearch.error)); return; }
   if (!nativeSearch.hits.length) { area.append(sessionStatus("没有匹配的消息")); return; }
   for (const hit of nativeSearch.hits) {
+    if (helperUI.ownsSession(hit.thread.id)) continue;
     const row = button("","search-hit",async () => {
       const thread = hit.thread, term = nativeSearch.query, archived = nativeSearch.archived;
       await openSession({provider:"codex",id:thread.id,title:thread.name || thread.preview || t("未命名会话"),cwd:thread.cwd,project_id:thread.projectId,archived});
@@ -3252,7 +3856,13 @@ function renderNativeSearch() {
         else feedback("匹配消息尚未载入，可在原会话中继续查看。");
       } catch (error) { if (target === view) notice(composerNotice,error.message); }
     });
-    row.append(element("strong",hit.thread.name || hit.thread.preview || t("未命名会话")),element("small",hit.snippet || "")); area.append(row);
+    const title = hit.thread.name || hit.thread.preview || t("未命名会话");
+    const kinds = attentionMarksFor(attentionFor("codex", hit.thread.id));
+    const heading = element("span", "", "search-hit-heading");
+    heading.append(element("strong", title), attentionMarks(kinds));
+    row.append(heading, element("small", hit.snippet || ""));
+    if (kinds.length) row.setAttribute("aria-label", [title, hit.snippet, ...kinds.map(kind => t(attentionLabels[kind]))].filter(Boolean).join(" · "));
+    area.append(row);
   }
 }
 async function searchNativeMessages() {
@@ -3517,7 +4127,7 @@ function renderHeader() {
   const projectName = project?.name || folderName(path);
   setText($("chat-path"), projectName);
   $("chat-path").hidden = !projectName;
-  setText($("active-provider"), engines[view.provider].label);
+  setText($("active-provider"), engines[activeTargetProvider(view)]?.label || engines[view.provider].label);
   $("chat-details").hidden = isNew;
   $("new-view").hidden = !isNew;
   if (!isNew) closePicker();
@@ -3653,6 +4263,7 @@ function updateRemoteFileAccess(allowed) {
   if (typeof allowed !== "boolean" || allowed === remoteFileAccess) return;
   const previous = remoteFileAccess;
   remoteFileAccess = allowed;
+  helperUI.privacyChanged(allowed);
   if (!allowed) {
     clearChatImages(isWorkspaceImage);
     if (isWorkspaceImage(filePreview?.path)) filePreviewDialog.close();
@@ -3774,34 +4385,49 @@ function addCodeCopyButtons(body) {
 }
 
 function message(role, text, {rendered, work, key, running = false, attachments, local_files: localFiles, delivery,
-  includeNotes = true, streamingText = false} = {},
+  includeNotes = true, relatedAgents, streamingText = false, provider: msgProvider, model: msgModel} = {},
   row = element("article", "", "message " + role)) {
   const parts = [];
   if (role !== "assistant") {
     const display = text.trimEnd();
+    const sending = delivery?.label === "发送中";
+    const bubbleDelivery = sending ? null : delivery;
     if (attachments?.length) parts.push(["images", attachments, () => sentImages(attachments)]);
     if (localFiles?.length) parts.push(["files", localFiles, () => sentFiles(localFiles)]);
-    if (display || delivery) {
-      parts.push(["bubble", [display, delivery?.label, delivery?.error, delivery?.editId], () => {
+    if (display || bubbleDelivery) {
+      parts.push(["bubble", [display, bubbleDelivery], () => {
         const bubble = element("div", "", "message-bubble");
         if (display) bubble.append(element("div", display, "message-text"));
-        if (delivery) {
+        if (bubbleDelivery) {
           const status = element("div", "", "message-delivery");
-          status.classList.toggle("message-delivery-error", Boolean(delivery.error) || delivery.label === "发送失败" || delivery.label === "发送未确认");
-          const label = element("span", t(delivery.label));
+          status.classList.toggle("message-delivery-error", Boolean(bubbleDelivery.error) || bubbleDelivery.label === "发送失败" || bubbleDelivery.label === "发送未确认");
+          const label = element("span", t(bubbleDelivery.label));
           label.setAttribute("role", "status");
           status.append(label);
-          if (delivery.error) status.append(element("span", t(delivery.error), "message-delivery-detail"));
-          if (delivery.editId) status.append(button(t("编辑消息"), "message-edit", () => editOutgoing(delivery.editId)));
+          if (bubbleDelivery.error) status.append(element("span", t(bubbleDelivery.error), "message-delivery-detail"));
+          if (bubbleDelivery.retryId) status.append(button(t("重试"), "message-retry", () => retryOutgoing(bubbleDelivery.retryId)));
+          if (bubbleDelivery.editId) status.append(button(t("编辑消息"), "message-edit", () => editOutgoing(bubbleDelivery.editId)));
           bubble.append(status);
         }
         return bubble;
       }]);
     }
-    if (display) parts.push(["copy", text, () => copyTextButton(text)]);
+    if (display || sending) parts.push(["actions", [text, sending], (actions = element("div", "", "message-actions")) => {
+      const controls = [];
+      if (sending) controls.push(["sending", true, () => {
+        const status = element("span", t("发送中"), "message-delivery");
+        status.setAttribute("role", "status");
+        return status;
+      }]);
+      if (display) controls.push(["copy", text, () => copyTextButton(text)]);
+      renderList(actions, controls);
+      return actions;
+    }]);
     renderList(row, parts);
     return row;
   }
+  const metaLabel = [engines[msgProvider]?.label, msgModel].filter(Boolean).join(" · ");
+  if (metaLabel) parts.push(["meta", metaLabel, () => element("div", metaLabel, "message-meta")]);
   if (work?.plan?.length) parts.push(["plan", work.plan, previous => {
     const label = t("计划");
     const panel = previous || disclosure("turn-plan", key + ":plan", label, false);
@@ -3818,11 +4444,13 @@ function message(role, text, {rendered, work, key, running = false, attachments,
       if (step.kind === "note" && step.text) parts.push(["note:" + step.id, step.text, () => markup(step.text)]);
     }
   }
-  if (work?.agents?.length) {
-    parts.push(["agents", work.agents, panel => agentTasks(work.agents, panel)]);
-  }
-  const activity = steps.filter(visibleWorkStep);
   const characters = [...text];
+  const activity = steps.flatMap((step, index) => visibleWorkStep(step)
+    ? [{step, offset: step.text_offset ?? 0, order: index * 2 + 1}] : []);
+  if (relatedAgents?.length) {
+    activity.push(...agentActivities(work, relatedAgents, characters.length));
+    activity.sort((a, b) => a.offset - b.offset || a.order - b.order);
+  }
   let offset = 0;
   const appendBody = end => {
     const start = offset;
@@ -3831,15 +4459,22 @@ function message(role, text, {rendered, work, key, running = false, attachments,
     if (!content.trim()) return;
     const tail = end === characters.length;
     const section = rendered?.sections?.find(section => section.offset === start)?.rendered;
-    const html = streamingText && tail ? undefined : section?.html ?? (start === 0 && tail ? rendered?.html : undefined);
+    const nextSection = rendered?.sections?.find(section => section.offset > start);
+    const sectionHtml = end === (nextSection?.offset ?? characters.length) ? section?.html : undefined;
+    const html = streamingText && tail ? undefined : sectionHtml ?? (start === 0 && tail ? rendered?.html : undefined);
     parts.push(["body:" + start, [content, html], () => renderedMarkup(content, html)]);
   };
   for (let index = 0; index < activity.length;) {
-    const end = Math.min(Math.max(activity[index].text_offset ?? 0, offset), characters.length);
+    const current = activity[index++];
+    const end = Math.min(Math.max(current.offset, offset), characters.length);
     appendBody(end);
-    const first = index++;
-    while (index < activity.length && (activity[index].text_offset ?? 0) <= end) index++;
-    const group = activity.slice(first, index);
+    if (current.agentEvent) {
+      const eventKey = current.agentEvent.id ? `${key}:agents:${current.agentEvent.id}` : `${key}:agent-summary`;
+      parts.push([eventKey, [current.agentEvent.action, current.agents], panel => agentActivity(current, eventKey, panel)]);
+      continue;
+    }
+    const group = [current.step];
+    while (activity[index]?.step && activity[index].offset <= end) group.push(activity[index++].step);
     const groupKey = key + ":work:" + group[0].id;
     const html = group.map(step => rendered?.work_steps?.[step.id]);
     parts.push(["work:" + group[0].id, [group, html, running], panel => workSteps(group, html, groupKey, running, panel)]);
@@ -3860,7 +4495,7 @@ function copyTextButton(text, label = "复制", onFailure = () => notice(compose
       await navigator.clipboard.writeText(text);
       showCopied(true);
       clearTimeout(timer);
-      timer = setTimeout(() => showCopied(false), 1800);
+      timer = setTimeout(() => showCopied(false), 3000);
     } catch {
       onFailure();
     }
@@ -3914,26 +4549,281 @@ function visibleWorkStep(step) {
   return step.kind !== "note" && (!thinkingWorkStep(step) || Boolean(step.text?.trim()));
 }
 
-function agentTasks(agents, previous) {
-  const panel = previous || element("section", "", "turn-agents");
-  if (!previous) {
-    panel.append(element("h3", "", "agent-heading"), element("ul", "", "agent-list"));
+const agentActionLabels = {
+  spawn: "已创建 {count} 个智能体", message: "已发送消息给 {count} 个智能体",
+  resume: "已恢复 {count} 个智能体", wait: "等待 {count} 个智能体", close: "已关闭 {count} 个智能体",
+};
+const agentStatusLabels = {...workStatuses, running: "正在处理", started: "已启动"};
+const agentToggle = $("agent-toggle");
+const agentPopover = $("agent-popover");
+let agentSelection = null;
+let agentOverviewView = null;
+
+function agentActivities(work, agents, length) {
+  const end = (work.steps?.length || 0) * 2;
+  const byId = new Map(agents.map(agent => [agent.id, agent]));
+  const mentioned = new Set();
+  const activity = (work.agent_activity || []).flatMap(agentEvent => {
+    const ids = [...new Set(agentEvent.agent_ids)];
+    const targets = ids.map(id => byId.get(id));
+    for (const id of ids) mentioned.add(id);
+    return targets.length ? [{agentEvent, agents: targets, offset: agentEvent.text_offset ?? 0,
+      order: (agentEvent.step_index ?? work.steps?.length ?? 0) * 2}] : [];
+  });
+  const missing = agents.filter(agent => !mentioned.has(agent.id));
+  if (missing.length) activity.push({agentEvent: {}, agents: missing, offset: length, order: end});
+  return activity;
+}
+
+function agentActivity({agentEvent, agents}, key, previous) {
+  const label = t(agentActionLabels[agentEvent.action] || "{count} 个智能体活动", {count: agents.length});
+  if (agents.length === 1) {
+    const action = previous?.tagName === "BUTTON" ? previous : button("", "agent-activity-action", event => {
+      openAgentDetail(event.currentTarget.agent, 0, event.currentTarget);
+    });
+    action.agent = agents[0];
+    action.setAttribute("aria-haspopup", "dialog");
+    action.replaceChildren(agentMark(), element("span", label, "agent-summary-label"), agentChevron());
+    return action;
   }
-  setText(panel.firstElementChild, t("子代理"));
-  renderList(panel.lastElementChild, agents.map((agent, index) => [agent.id, [agent, index], () => {
-    const item = element("li", "", "agent-task");
-    const name = agent.name || agent.description || t("子代理 {count}", {count: index + 1});
-    const content = element("div", "", "agent-task-content");
-    content.append(element("div", name, "agent-task-name"));
-    if (agent.name && agent.description) {
-      content.append(element("div", agent.description, "agent-task-description"));
-    }
-    const status = agent.status === "started" ? "已启动" : workStatuses[agent.status] || "状态待确认";
-    item.append(content, element("span", t(status), "agent-status " + (agent.status || "unknown")));
-    return item;
-  }]));
+  if (previous?.tagName !== "DETAILS") previous = null;
+  const panel = previous || disclosure("turn-agents", key, "", false);
+  const summary = panel.firstElementChild;
+  if (!previous) {
+    summary.append(agentMark(), element("span", "", "agent-summary-label"), agentChevron());
+    panel.append(element("ul", "", "agent-list"));
+    summary.addEventListener("click", () => { if (narrowLayout.matches && !panel.open) view.followLatest = false; });
+  }
+  setText(summary.children[1], label);
+  renderAgentRows(panel.lastElementChild, agents);
   return panel;
 }
+
+function agentMark() {
+  return agentToggle.querySelector(".agent-mark").cloneNode(true);
+}
+
+function agentChevron() {
+  const chevron = element("span", "", "chevron");
+  chevron.setAttribute("aria-hidden", "true");
+  return chevron;
+}
+
+function agentName(agent, index) {
+  return agent.name || t("子代理 {count}", {count: index + 1});
+}
+
+function agentStatus(agent) {
+  return t(agentStatusLabels[agent.status] || "状态待确认");
+}
+
+function agentStatusMark(agent) {
+  const mark = element("span", "", "agent-state-mark");
+  mark.dataset.status = agent.status || "unknown";
+  mark.setAttribute("aria-hidden", "true");
+  return mark;
+}
+
+function renderAgentRows(list, agents) {
+  renderList(list, agents.map((agent, index) => [agent.id, [agent, index], previous => {
+    const item = previous || element("li");
+    if (!previous) {
+      const action = button("", "agent-task", event => openAgentDetail(item.agent, item.agentIndex, event.currentTarget));
+      action.setAttribute("aria-haspopup", "dialog");
+      item.append(action);
+    }
+    item.agent = agent;
+    item.agentIndex = index;
+    const content = element("span", "", "agent-task-content");
+    content.append(element("span", agentName(agent, index), "agent-task-name"),
+      element("span", agentStatus(agent), "agent-task-status"));
+    item.firstElementChild.replaceChildren(agentStatusMark(agent), content, agentChevron());
+    return item;
+  }]));
+}
+
+function currentAgents(catalog = agentCatalog()) {
+  const replies = currentAgentReplies();
+  if (view.provider === "codex") {
+    const ids = new Set(view.historyAgents?.map(agent => agent.id));
+    return agentsIn(view.historyAgents ? replies : [...view.messages, ...replies], catalog, ids);
+  }
+  if (view.snapshot || view.busy) return agentsIn(replies, catalog);
+  const latest = view.messages.findLastIndex(entry => entry.work?.agents?.length || entry.work?.agent_activity?.length);
+  if (latest < 0) return [];
+  const last = view.messages[latest];
+  return agentsIn(last.turn_id ? view.messages.filter(entry => entry.turn_id === last.turn_id) : [last], catalog);
+}
+
+function currentAgentReplies() {
+  if (view.busy && view.snapshot?.id !== view.run) return [];
+  return view.snapshot?.replies || [];
+}
+
+function indexAgents(entries, catalog = new Map()) {
+  for (const entry of entries) {
+    mergeAgents(catalog, entry.work?.agents);
+  }
+  return catalog;
+}
+
+function mergeAgents(catalog, agents = []) {
+  for (const agent of agents) catalog.set(agent.id, {...catalog.get(agent.id), ...agent});
+}
+
+const historyAgentCatalogs = new WeakMap();
+function agentCatalog(replies = currentAgentReplies()) {
+  if (!historyAgentCatalogs.has(view.messages)) historyAgentCatalogs.set(view.messages, indexAgents(view.messages));
+  const catalog = new Map(historyAgentCatalogs.get(view.messages));
+  mergeAgents(catalog, view.historyAgents ?? undefined);
+  return indexAgents(replies, catalog);
+}
+
+function agentsIn(entries, catalog, ids = new Set()) {
+  for (const {work} of entries) {
+    for (const agent of work?.agents || []) ids.add(agent.id);
+    for (const event of work?.agent_activity || []) for (const id of event.agent_ids) ids.add(id);
+  }
+  return [...ids].map(id => catalog.get(id) || {id});
+}
+
+function closeAgentOverview(restoreFocus = false) {
+  if (agentPopover.hidden) return false;
+  agentPopover.hidden = true;
+  agentToggle.setAttribute("aria-expanded", "false");
+  if (restoreFocus) agentToggle.focus({preventScroll: true});
+  return true;
+}
+
+function renderAgentOverview(catalog) {
+  if (agentOverviewView !== view) {
+    agentOverviewView = view;
+    closeAgentOverview();
+    if (agentDialog.open) agentDialog.close();
+  }
+  const agents = currentAgents(catalog);
+  $("agent-overview").hidden = !agents.length;
+  if (!agents.length) closeAgentOverview();
+  else {
+    setText($("agent-count"), t("{count} 个智能体", {count: agents.length}));
+    if (!agentPopover.hidden) renderAgentRows($("agent-overview-list"), agents);
+  }
+  if (agentDialog.open && agentSelection?.target === view) {
+    const state = agentSelection;
+    const current = catalog.get(state.agent.id);
+    const ended = liveAgent(state.agent) && current && !liveAgent(current);
+    if (current) state.agent = current;
+    renderAgentDetail(state);
+    if (ended && state.loading) state.loadFinal = true;
+    else if (ended || !state.requested) void loadAgentDetail(state);
+  }
+}
+
+function liveAgent(agent) {
+  return agent.status === "running" || agent.status === "started";
+}
+
+function agentDetailAgent({agent, detail}) {
+  const reported = detail?.agent;
+  const status = liveAgent(agent) && reported?.status && !liveAgent(reported)
+    ? reported.status : agent.status || reported?.status;
+  return {...agent, status, name: agent.name || reported?.name, description: agent.description || reported?.description};
+}
+
+function openAgentDetail(agent, index, trigger) {
+  const fromOverview = agentPopover.contains(trigger);
+  closeAgentOverview();
+  closeComposerSettings();
+  const state = {target: view, agent, index, trigger: fromOverview ? agentToggle : trigger, detail: null,
+    loading: false, unavailable: false, requested: false, timer: null};
+  agentSelection = state;
+  $("agent-detail-body").scrollTop = 0;
+  void loadAgentDetail(state);
+  renderAgentDetail(state);
+  agentDialog.showModal();
+  $("agent-detail-title").focus({preventScroll: true});
+}
+
+async function loadAgentDetail(state) {
+  const {target, agent} = state;
+  if (target.provider !== "codex" || !target.sessionId || state.loading || state.unavailable) return;
+  const path = [target.provider, target.sessionId, "agents", agent.id].map(encodeURIComponent).join("/");
+  clearTimeout(state.timer);
+  state.requested = state.loading = true;
+  renderAgentDetail(state);
+  try {
+    const detail = await api(`/sessions/${path}`, undefined, {quiet: true});
+    if (agentSelection !== state || view !== target || !agentDialog.open) return;
+    if (Array.isArray(detail?.messages)) state.detail = detail;
+    else state.unavailable = true;
+  } catch (error) {
+    if (error.status === 404 || error.status === 405 || error.status === 501) state.unavailable = true;
+    state.failed = true;
+  } finally {
+    if (agentSelection === state && view === target && agentDialog.open) {
+      state.loading = false;
+      renderAgentDetail(state);
+      if (state.loadFinal) {
+        state.loadFinal = false;
+        void loadAgentDetail(state);
+      } else if (!state.unavailable && liveAgent(agentDetailAgent(state))) {
+        state.timer = setTimeout(() => loadAgentDetail(state), 2500);
+      }
+    }
+  }
+}
+
+function renderAgentDetail(state) {
+  const {target, detail} = state;
+  const agent = agentDetailAgent(state);
+  setText($("agent-detail-title"), agentName(agent, state.index));
+  const context = [folderName(target.snapshot?.cwd || target.data?.cwd || target.cwd), deviceName].filter(Boolean).join(" · ");
+  setText($("agent-detail-context"), context || engines[target.provider].label);
+  const elapsed = detail?.elapsed_seconds ?? (detail?.started_at && liveAgent(agent)
+    ? Math.max(0, Math.floor(Date.now() / 1000 - detail.started_at)) : null);
+  const progress = $("agent-detail-progress");
+  setText(progress, [agentStatus(agent), Number.isFinite(elapsed) && elapsedLabel(Math.floor(elapsed), true)].filter(Boolean).join(" · "));
+  progress.dataset.status = agent.status || "unknown";
+
+  const entries = (detail?.messages || []).map((entry, index) => {
+    const key = `agent:${agent.id}:${entry.id || index}`;
+    return [key, entry, row => message(entry.role, entry.text || "", {...entry, key, running: liveAgent(agent)}, row)];
+  });
+  if (!entries.length && agent.description) entries.push(["assigned-task", agent.description, () => {
+    const task = element("section", "", "agent-detail-task");
+    task.append(element("h3", t("委派任务")), markup(agent.description));
+    return task;
+  }]);
+  renderList($("agent-detail-messages"), entries);
+  const readState = $("agent-detail-state");
+  const readLabel = detail?.messages?.length ? "" : detail ? "暂无对话记录" :
+    target.provider !== "codex" ? "该引擎未提供智能体对话" :
+    state.loading ? "正在读取智能体对话…" : state.unavailable || state.failed ? "暂时无法读取智能体对话" :
+    agent.description ? "" : "暂无对话记录";
+  setText(readState, t(readLabel));
+  readState.hidden = !readLabel;
+}
+
+agentToggle.addEventListener("click", () => {
+  if (closeAgentOverview()) return;
+  closeComposerSettings();
+  agentToggle.setAttribute("aria-expanded", "true");
+  agentPopover.hidden = false;
+  renderAgentRows($("agent-overview-list"), currentAgents());
+  agentPopover.querySelector("button")?.focus({preventScroll: true});
+});
+document.addEventListener("pointerdown", event => {
+  if (!$("agent-overview").contains(event.target)) closeAgentOverview();
+});
+$("agent-detail-close").addEventListener("click", () => agentDialog.close());
+agentDialog.addEventListener("click", event => { if (event.target === agentDialog) agentDialog.close(); });
+agentDialog.addEventListener("close", () => {
+  if (agentDialog.open || !agentSelection) return;
+  const {timer, target, trigger} = agentSelection;
+  clearTimeout(timer);
+  agentSelection = null;
+  if (view === target) trigger.focus({preventScroll: true});
+});
 
 function workSteps(steps, html, key, running, previous) {
   const label = t((steps.every(thinkingWorkStep) && "思考") ||
@@ -4143,16 +5033,23 @@ function loadImageThumbnail(link, href, name, unavailable) {
 
 function renderMessages() {
   const area = $("messages");
-  const preview = !view.messages.length && !view.busy && !view.snapshot ? view.data?.preview : "";
+  const opening = view.historyOpening && !view.historyLoaded && !view.snapshot;
+  $("history-loading").hidden = !opening || Boolean(view.historyRestore);
+  const preview = !opening && !view.messages.length && !view.busy && !view.snapshot ? view.data?.preview : "";
   notice($("history-notice"), view.warning || (preview && "原会话预览") || "");
-  if (view.renderedHistory === view.messages && view.renderedPreview === preview && view.renderedLanguage === language) return;
+  if (view.renderedHistory === view.messages && view.renderedHistoryAgents === view.historyAgents &&
+    view.renderedPreview === preview && view.renderedLanguage === language) return;
   view.renderedHistory = view.messages;
+  view.renderedHistoryAgents = view.historyAgents;
   view.renderedPreview = preview;
   view.renderedLanguage = language;
   const session = `${view.provider}:${view.sessionId}`;
+  const catalog = agentCatalog([]);
   const rows = view.messages.map((entry, index) => {
     const key = `${session}:${entry.role}:${index}`;
-    return [key, entry, row => message(entry.role, entry.text, {...entry, key}, row)];
+    const relatedAgents = agentsIn([entry], catalog);
+    return [key, [entry, relatedAgents], row => message(entry.role, entry.text,
+      {...entry, provider: entry.provider || view.provider, key, relatedAgents}, row)];
   });
   if (preview) rows.push([session + ":preview", preview, () => message("user", preview)]);
   renderList(area, rows);
@@ -4160,18 +5057,46 @@ function renderMessages() {
 
 function renderRun() {
   const snap = view.snapshot;
+  const approvalDialog = $("approval-details");
+  if (approvalDialog.open && approvalDialog.dataset.approval !== snap?.approval?.id) approvalDialog.close();
+  const earlier = view.earlierRuns;
+  const token = view.attentionReply?.token;
+  const recovered = token && (snap?.id === token || earlier.some(run => run.id === token)) ? null : view.attentionReply;
+  const failure = view.attentionError;
+  const starting = view.busy && view.run && !snap;
+  const finishedElapsed = !snap && !recovered && !view.run ? view.finishedTurnElapsed : null;
+  const catalog = agentCatalog();
+  renderAgentOverview(catalog);
   const followUps = snap?.follow_ups || [];
   const sent = followUps.filter(entry => entry.delivery === "sent");
   const outgoing = outgoingFor(view).filter(entry => entry.label);
   const undelivered = followUps.filter(entry => entry.delivery === "unsent" || entry.mode === "steer" && entry.delivery === "pending");
-  const key = snap ? JSON.stringify([snap.id, snap.session_id, snap.output, snap.activity, snap.status, snap.approval?.id, snap.error,
+  const timing = snap?.status === "running" ? Number.isFinite(snap.turn_elapsed_ms) : snap?.turn_elapsed_ms;
+  const key = snap ? JSON.stringify([snap.id, snap.session_id, snap.output, snap.activity, snap.status, timing, snap.approval?.id, snap.error,
     snap.active_permission_mode?.id, sent.map(entry => [entry.id, entry.output]), snap.replies, view.replyReveal?.end]) : "";
-  const deliveryKey = JSON.stringify([language, key, undelivered, outgoing.map(entry => [entry.id, entry.label, entry.error])]);
+  const referencedAgents = snap?.replies ? agentsIn(snap.replies, catalog) : [];
+  const deliveryKey = JSON.stringify([language, key, earlier.map(run => run.id), starting, recovered?.token, failure,
+    finishedElapsed, referencedAgents, undelivered,
+    outgoing.map(entry => [entry.id, entry.label, entry.error])]);
   if (deliveryKey === liveKey) return;
   liveKey = deliveryKey;
   const area = $("live");
-  area.hidden = !snap && !outgoing.length;
-  const rows = snap ? liveReplyRows(snap, sent, outgoing) : [];
+  area.hidden = !snap && !earlier.length && !starting && !outgoing.length && !recovered && !failure && !Number.isFinite(finishedElapsed);
+  const rows = [];
+  for (const run of earlier) {
+    rows.push(...liveReplyRows(run, (run.follow_ups || []).filter(entry => entry.delivery === "sent"), [],
+      agentCatalog(run.replies || [])));
+  }
+  if (recovered?.snapshot) {
+    const reply = recovered.snapshot;
+    rows.push(...liveReplyRows(reply, (reply.follow_ups || []).filter(entry => entry.delivery === "sent"), [],
+      agentCatalog(reply.replies || [])));
+  } else if (recovered) {
+    rows.push(["completed:" + recovered.token, recovered.token,
+      () => element("div", t("回复已完成，原会话未保存"), "notice")]);
+  }
+  if (snap) rows.push(...liveReplyRows(snap, sent, outgoing, catalog));
+  if (Number.isFinite(finishedElapsed)) rows.push(runActivityRow("finished:activity", "", finishedElapsed, false));
   for (const entry of undelivered) {
     if (outgoing.some(local => local.runId === snap.id && local.serverId === entry.id)) continue;
     const delivery = {label: entry.delivery === "pending" ? "正在引导" : entry.mode === "steer" ? "发送未确认" : "发送失败", error: entry.error};
@@ -4182,8 +5107,50 @@ function renderRun() {
     const options = outgoingPrompt(entry);
     rows.push(["outgoing:" + entry.id, [entry.prompt, options], row => message("user", entry.prompt, options, row)]);
   }
+  if (starting) rows.push(runActivityRow(view.run + ":activity", "正在回复", null, true));
+  if (failure && (snap?.id !== failure.run_id || !snap.session_id || !snap.error)) {
+    rows.push(["failure:" + failure.run_id, failure, () => element("div", t(failure.message), "notice attention-error")]);
+  }
   renderList(area, rows);
+  refreshRunClock();
   scrollToLatest();
+}
+
+function runActivityRow(key, activity, elapsed, running) {
+  const timing = Number.isFinite(elapsed) ? (running ? 0 : elapsed) : null;
+  return [key, [activity, timing, running], row => {
+    const status = row ?? element("div", "", "activity");
+    if (!row) {
+      const label = element("span", "", "activity-label");
+      label.setAttribute("role", "status");
+      status.append(label, element("span", "", "activity-elapsed"));
+    }
+    const [label, timer] = status.children;
+    const translated = t(activity);
+    label.hidden = !activity;
+    label.title = translated;
+    setText(label, translated);
+    timer.hidden = timing === null;
+    if (running && timing !== null) {
+      timer.setAttribute("role", "timer");
+      timer.setAttribute("aria-live", "off");
+    } else {
+      timer.removeAttribute("role");
+      timer.removeAttribute("aria-live");
+      setText(timer, timing === null ? "" : elapsedLabel(Math.floor(timing / 1000), false));
+    }
+    return status;
+  }];
+}
+
+function refreshRunClock() {
+  clearTimeout(runClockTimer);
+  if (!Number.isFinite(view.turnClockStartedAt)) return;
+  const timer = $("live").querySelector(".activity-elapsed[role=timer]");
+  if (!timer) return;
+  const elapsed = Math.max(0, performance.now() - view.turnClockStartedAt);
+  setText(timer, elapsedLabel(Math.floor(elapsed / 1000), true));
+  if (!document.hidden) runClockTimer = setTimeout(refreshRunClock, Math.ceil(1000 - elapsed % 1000));
 }
 
 function renderPendingQueue() {
@@ -4197,7 +5164,37 @@ function renderPendingQueue() {
   scrollToLatest();
 }
 
-function liveReplyRows(snap, sent, outgoing) {
+function approvalPreview(approval) {
+  const details = (approval.details || "").trim();
+  const structured = details.startsWith("{") || details.startsWith("[");
+  let input;
+  if (structured) {
+    try { input = JSON.parse(details); } catch {}
+  }
+  const raw = input?.rawInput;
+  const firstText = (...values) => values.find(value => typeof value === "string" && value.trim())?.trim();
+  const command = firstText(raw?.CommandLine, raw?.command, input?.CommandLine, input?.command);
+  const isCommand = Boolean(command) || input?.kind === "execute" || input?.name === "run_command"
+    || approval.title === "Bash" || approval.title === "Codex 请求执行命令";
+  const plain = details.replace(/^命令\r?\n/, "").split(/\r?\n\r?\n/, 1)[0];
+  const summary = command || firstText(raw?.toolSummary, raw?.description, input?.description, input?.file_path,
+    input?.path, input?.pattern, input?.url, input?.plan) || (!structured && plain) || t("查看审批详情");
+  const chars = Array.from(summary);
+  return {isCommand, summary: chars.length > 240 ? chars.slice(0, 240).join("") + "…" : summary};
+}
+
+function showApprovalDetails(approval, mode) {
+  const dialog = $("approval-details");
+  const details = approval.details || "";
+  setText($("approval-details-action"), approval.title && !details.includes(approval.title) ? t(approval.title) : "");
+  setText($("approval-details-mode"), mode ? t("当前回复使用{mode}。", {mode: t(mode.label)}) : "");
+  setText($("approval-details-content"), details);
+  dialog.dataset.approval = approval.id;
+  if (!dialog.open) dialog.showModal();
+  $("approval-details-body").scrollTop = 0;
+}
+
+function liveReplyRows(snap, sent, outgoing, catalog) {
   const replies = snap.replies || [{after: null, text: snap.output}, ...sent.map(entry => ({after: entry.id, text: entry.output}))]
     .filter(entry => entry.text);
   const byPrompt = new Map(replies.map(reply => [reply.after, reply]));
@@ -4225,29 +5222,34 @@ function liveReplyRows(snap, sent, outgoing) {
     const running = id === lastPrompt && snap.status === "running";
     const end = running && view.replyReveal?.after === id ? view.replyReveal.end : null;
     const text = end === null ? reply?.text : reply?.text.slice(0, end);
-    if (reply && (text || reply.rendered?.previews?.length || reply.work?.changes?.length || reply.work?.agents?.length ||
+    const relatedAgents = reply ? agentsIn([reply], catalog) : [];
+    if (reply && (text || reply.rendered?.previews?.length || reply.work?.changes?.length || relatedAgents.length ||
       reply.work?.steps?.some(visibleWorkStep))) {
       const replyKey = key + ":reply";
-      rows.push([replyKey, [reply, running, end], row => message("assistant", text,
-        {...reply, key: replyKey, running, includeNotes: false, streamingText: end !== null || reply.streamingText}, row)]);
+      rows.push([replyKey, [reply, running, end, relatedAgents], row => message("assistant", text,
+        {...reply, key: replyKey, running, includeNotes: false, relatedAgents, streamingText: end !== null || reply.streamingText}, row)]);
     }
   }
-  const activity = snap.status === "stopped" ? "已停止" : snap.status === "running" && (snap.activity || "正在回复");
-  if (activity) rows.push([snap.id + ":activity", activity, (status = element("div", "", "activity")) => {
-    const label = t(activity);
-    status.setAttribute("role", "status");
-    status.title = label;
-    setText(status, label);
-    return status;
-  }]);
-  if (snap.error && !(snap.status === "failed" && !snap.session_id)) rows.push(["error", snap.error, () => element("div", t(snap.error), "notice")]);
+  const running = snap.status === "running";
+  const activity = running ? snap.activity || "正在回复" : snap.status === "stopped" ? "已停止" : "";
+  if (activity || Number.isFinite(snap.turn_elapsed_ms)) {
+    rows.push(runActivityRow(snap.id + ":activity", activity, snap.turn_elapsed_ms, running));
+  }
+  if (snap.error && !(snap.status === "failed" && !snap.session_id)) {
+    rows.push([snap.id + ":error", snap.error, () => element("div", t(snap.error), "notice attention-error")]);
+  }
   if (snap.approval) {
     const approval = snap.approval;
     const mode = snap.active_permission_mode;
     rows.push([snap.id + ":approval", [approval, mode], () => {
       const box = element("div", "", "approval");
-      box.append(element("strong", t("确认操作 · {title}", {title: t(approval.title)})));
-      if (mode) box.append(element("p", t("当前回复使用{mode}。", {mode: t(mode.label)}), "approval-mode"));
+      const preview = approvalPreview(approval);
+      const title = element("strong", preview.isCommand ? t("运行命令")
+        : t("确认操作 · {title}", {title: t(approval.title)}), "approval-title");
+      const summary = button("", "approval-summary", () => showApprovalDetails(approval, mode));
+      summary.setAttribute("aria-haspopup", "dialog");
+      summary.setAttribute("aria-controls", "approval-details");
+      summary.append(element("span", preview.summary, preview.isCommand ? "approval-command" : ""));
       const actions = element("div", "", "approval-actions");
       const choices = approval.options?.length
         ? approval.options.map(({id, label, kind}) => [label, kind === "allow_once", {option_id: id}])
@@ -4260,7 +5262,7 @@ function liveReplyRows(snap, sent, outgoing) {
           for (const item of buttons) item.disabled = false;
         }));
       }
-      box.append(element("pre", approval.details), actions);
+      box.append(title, summary, actions);
       return box;
     }]);
   }
@@ -4271,15 +5273,19 @@ function renderPendingMessages(snap, pending) {
   const area = $("pending-messages");
   $("message-queue").hidden = !pending.length;
   const running = snap?.status === "running" && !view.stopping;
-  const canSteer = engines[view.provider].steering;
+  const activeEngine = snap?.active_provider || snap?.provider || view.provider;
+  const canSteer = Boolean(engines[activeEngine]?.steering);
   const rows = pending.map(entry => {
     const key = `${snap.id}:${entry.id}`;
-    return [key, [entry, running, canSteer, view.sending, view.withdrawing], () => {
+    const entryEngine = entry.provider || activeEngine;
+    const entryCanSteer = canSteer && entryEngine === activeEngine;
+    return [key, [entry, running, entryCanSteer, view.sending, view.withdrawing], () => {
       const row = element("li", "", "queue-row");
       const content = element("div", "", "queue-content");
       const preview = element("div", entry.prompt.trim().replace(/\s+/g, " "), "queue-preview");
       preview.title = entry.prompt;
-      const status = element("div", t("队列中"), "queue-status");
+      const statusText = [engines[entryEngine]?.label, entry.model, t("队列中")].filter(Boolean).join(" · ");
+      const status = element("div", statusText, "queue-status");
       content.append(preview, status);
       const attachments = runAttachments(snap.id, entry);
       if (attachments?.length) content.append(sentImages(attachments));
@@ -4289,7 +5295,7 @@ function renderPendingMessages(snap, pending) {
         const withdraw = button(t("撤回修改"), "queue-withdraw", () => withdrawQueued(snap.id, entry.id));
         withdraw.disabled = view.sending || Boolean(view.withdrawing);
         actions.append(withdraw);
-        if (canSteer) {
+        if (entryCanSteer) {
           const steer = button(t("引导会话"), "queue-steer", event => steerQueued(snap.id, entry.id, event.currentTarget));
           steer.disabled = view.withdrawing === entry.id;
           actions.append(steer);
@@ -4317,7 +5323,10 @@ async function withdrawQueued(runId, messageId) {
       const file = new File([bytes], image.name, {type: "image/png"});
       return {file, preview: URL.createObjectURL(file), normalized: true};
     });
-    const draft = {prompt: result.prompt, files, withdrawn: true};
+    const draft = {
+      prompt: result.prompt, files, withdrawn: true,
+      provider: result.provider || null, options: result.options || null,
+    };
     const submitted = outgoingFor(target).find(entry => entry.runId === runId && entry.serverId === messageId);
     if (submitted) forgetOutgoing(submitted);
     if (view !== target) {
@@ -4417,9 +5426,14 @@ function forgetOutgoing(entry, release = true) {
 }
 
 function outgoingPrompt(entry) {
+  const actionable = entry.label && entry.label !== "发送中";
   return {
     attachments: entry.draft.files.map(({file, preview}) => ({name: file.name, url: preview})),
-    delivery: {label: entry.label, error: entry.error, editId: entry.label === "发送中" ? null : entry.id},
+    delivery: {
+      label: entry.label, error: entry.error,
+      retryId: actionable ? entry.id : null,
+      editId: actionable ? entry.id : null,
+    },
   };
 }
 
@@ -4433,6 +5447,91 @@ function editOutgoing(id) {
   renderRun();
   renderControls();
   $("prompt").focus();
+}
+
+async function retryOutgoing(id) {
+  const target = view;
+  if (target.sending || target.withdrawing || target.stopping) return;
+  const entry = outgoingFor(target).find(item => item.id === id && item.label && item.label !== "发送中");
+  if (!entry) return;
+  const activeRun = target.run;
+  const targetProvider = entry.targetProvider || activeTargetProvider(target);
+  const activeRunProvider = activeRunProviderOf(target);
+  const mode = activeRun && targetProvider === activeRunProvider && engines[targetProvider]?.steering && !entry.draft.withdrawn
+    ? sendMode : "queue";
+  const catalog = models.get(targetProvider);
+  const options = {...(entry.options || {})};
+  if (targetProvider !== "codex") options.collaboration_mode = null;
+  const directory = (target.data?.cwd || target.cwd).trim();
+  const projectId = !target.sessionId && targetProvider === "codex" && target.location.startsWith("project:")
+    ? target.location.slice(8) : null;
+  const targetSessionId = targetProvider === target.provider
+    ? target.sessionId : (target.data?.bindings?.[targetProvider] ?? null);
+  entry.runId = activeRun;
+  entry.followUp = Boolean(activeRun);
+  entry.mode = mode;
+  entry.label = "发送中";
+  entry.error = null;
+  entry.requestPending = true;
+  entry.accepted = false;
+  entry.serverId = null;
+  entry.previousIds = new Set(target.snapshot?.follow_ups?.map(message => message.id));
+  target.sending = true;
+  if (!activeRun) {
+    ++target.runEpoch;
+    target.busy = true;
+  }
+  renderRun();
+  renderControls();
+  notice(composerNotice, "");
+  let requested = false;
+  try {
+    if (options.permission_mode === undefined) {
+      const defaultPermission = targetProvider === "codex" ? catalog?.default_permission_mode : null;
+      options.permission_mode = selectedPermission(target, catalog) ?? defaultPermission ?? null;
+    }
+    const images = await Promise.all(entry.draft.files.map(upload));
+    if (!paired || !outgoingMessages.has(entry.id)) return;
+    requested = true;
+    const run = activeRun
+      ? await api("/runs/" + activeRun + "/messages", {
+        mode, provider: targetProvider, prompt: entry.prompt, images,
+        client_message_id: entry.id, options: mode === "queue" ? options : undefined,
+      })
+      : await api("/runs", {
+        provider: targetProvider,
+        conversation_provider: target.sessionId ? target.provider : undefined,
+        conversation_session_id: target.sessionId || undefined,
+        session_id: targetSessionId,
+        client_message_id: entry.id,
+        ...options,
+        cwd: directory, project_id: projectId, prompt: entry.prompt, images,
+        ...(entry.turnConfiguration || {}),
+      });
+    entry.accepted = true;
+    if (activeRun) view.checkedDeliveries?.delete(activeRun);
+    if (activeRun && view.snapshot?.id === activeRun) reconcileOutgoing(view, view.snapshot);
+    if (!activeRun && !run?.id) throw new Error();
+    if (!activeRun && paired && outgoingMessages.has(entry.id)) {
+      if (!running.some(task => task.id === run.id)) running.push(run);
+      renderSidebar();
+      followSubmittedRun(entry, run, options.model);
+    }
+  } catch (problem) {
+    if (outgoingMessages.has(entry.id) && !entry.serverId && (!entry.runId || activeRun)) {
+      const uncertain = requested && (!problem.status || problem.status === 502 || problem.status === 504);
+      entry.label = uncertain ? "发送未确认" : "发送失败";
+      entry.error = problem.message;
+      if (!activeRun && !target.run) target.busy = false;
+    }
+  } finally {
+    entry.requestPending = false;
+    target.sending = false;
+    if (view === target || outgoingFor(view).includes(entry)) {
+      renderRun();
+      renderControls();
+    }
+  }
 }
 
 function messageId() {
@@ -4463,6 +5562,7 @@ function reconcileOutgoing(target, snap) {
     if (!entry.followUp) {
       if (snap.client_message_id !== entry.id && entry.runId !== snap.id) continue;
       entry.runId = snap.id;
+      bindInitialSessionSpeed(entry, snap.session_id);
       entry.sessionId ||= snap.session_id;
       if (snap.session_id || snap.status === "complete") forgetOutgoing(entry);
       else if (snap.status === "running") entry.label = "";
@@ -4499,12 +5599,33 @@ function reconcileOutgoing(target, snap) {
 function showDraft(draft) {
   const editor = $("prompt");
   if (editor.value.trim() || view.files.length) {
-    view.otherDrafts.push({prompt: editor.value, files: view.files, withdrawn: view.editingWithdrawn,turnSettings:new Map([...view.turnSettings || []].map(([key,value]) => [key,{...value}]))});
+    view.otherDrafts.push({
+      prompt: editor.value, files: view.files, withdrawn: view.editingWithdrawn,
+      provider: activeTargetProvider(view),
+      options: {model: view.model, reasoning_effort: view.effort, fast_mode: selectedFast(view, view.model), collaboration_mode: view.collaborationMode},
+      turnSettings: new Map([...view.turnSettings || []].map(([key, value]) => [key, {...value}])),
+    });
   }
   editor.value = draft.prompt;
   view.files = draft.files;
   view.editingWithdrawn = draft.withdrawn;
   view.turnSettings = draft.turnSettings || new Map();
+  if (draft.provider && engines[draft.provider]) {
+    view.targetProvider = draft.provider;
+    if (isNewView(view)) {
+      provider = draft.provider;
+      view.provider = draft.provider;
+    }
+    loadModels(draft.provider);
+  }
+  if (draft.options) {
+    view.model = draft.options.model ?? null;
+    view.effort = draft.options.reasoning_effort ?? null;
+    view.fast = typeof draft.options.fast_mode === "boolean" ? draft.options.fast_mode : null;
+    view.fastModel = view.fast === null ? null : view.model;
+    view.collaborationMode = draft.options.collaboration_mode ?? null;
+    view.needsModelReselect = null;
+  }
   renderDraftSettings();
 }
 
@@ -4590,6 +5711,7 @@ function upload(entry) {
   });
 }
 function renderControls() {
+  helperUI.renderCollaboration();
   renderQuestion();
   renderPendingQueue();
   const sending = view.sending || outgoingFor(view).some(entry => entry.requestPending);
@@ -4639,32 +5761,60 @@ async function send() {
   const target = view;
   const action = $("compose-action");
   if (promptComposing || action.disabled || action.type !== "submit") return;
+  const targetProvider = activeTargetProvider(target);
+  if (target.needsModelReselect && !target.model) {
+    notice(composerNotice, "请先在模型设置面板中重新选择可用模型。");
+    const panel = $("model-panel");
+    if (panel.hidden) {
+      panel.hidden = false;
+      $("models").setAttribute("aria-expanded", "true");
+      renderModels();
+    }
+    return;
+  }
   const editor = $("prompt");
   const prompt = editor.value.trim();
   const activeRun = target.run;
-  const mode = engines[target.provider].steering && !target.editingWithdrawn ? sendMode : "queue";
-  const catalog = models.get(target.provider);
-  const defaultPermission = target.provider === "codex" ? catalog?.default_permission_mode : null;
-  const options = {model: selectedModel(target, catalog), reasoning_effort: target.effort, fast_mode: target.fast,
-    collaboration_mode: target.collaborationMode};
+  const activeRunProvider = activeRunProviderOf(target);
+  const mode = activeRun && targetProvider === activeRunProvider && engines[targetProvider].steering && !target.editingWithdrawn
+    ? sendMode : "queue";
+  const catalog = models.get(targetProvider);
+  const defaultPermission = targetProvider === "codex" ? catalog?.default_permission_mode : null;
+  const model = selectedModel(target, catalog);
+  const options = {
+    model, reasoning_effort: target.effort, fast_mode: selectedFast(target, model, catalog),
+    collaboration_mode: targetProvider === "codex" ? target.collaborationMode : null,
+  };
   const directory = (target.data?.cwd || target.cwd).trim();
-  const projectId = !target.sessionId && target.location.startsWith("project:") ? target.location.slice(8) : null;
+  const projectId = !target.sessionId && targetProvider === "codex" && target.location.startsWith("project:")
+    ? target.location.slice(8) : null;
+  const targetSessionId = targetProvider === target.provider
+    ? target.sessionId : (target.data?.bindings?.[targetProvider] ?? null);
   const configuration = draftConfiguration(target);
   const paths = value => value.split("\n").map(s => s.trim()).filter(Boolean);
-  const turnConfiguration = {additional_directories:paths(configuration.directories),context_files:paths(configuration.files),
-    agent:target.provider !== "codex" ? configuration.agent.trim() || null : null,
-    worktree:!target.sessionId && !activeRun && target.provider === "claude" ? configuration.worktree.trim() || null : null};
+  const turnConfiguration = {
+    additional_directories: paths(configuration.directories), context_files: paths(configuration.files),
+    agent: targetProvider !== "codex" ? configuration.agent.trim() || null : null,
+    worktree: !target.sessionId && !activeRun && targetProvider === "claude" ? configuration.worktree.trim() || null : null,
+  };
   const entry = {
-    id: messageId(), draftId: target.draftId, provider: target.provider, sessionId: target.sessionId, runId: activeRun,
+    id: messageId(), draftId: target.draftId, provider: target.provider, targetProvider, options, turnConfiguration,
+    sessionId: target.sessionId, runId: activeRun,
     followUp: Boolean(activeRun), mode, prompt, label: "发送中", error: null, requestPending: true,
     historyLength: target.historyLoaded ? target.messages.length : null,
     previousIds: new Set(target.snapshot?.follow_ups?.map(message => message.id)),
-    draft: {prompt: editor.value, files: target.files, withdrawn: target.editingWithdrawn,
-      turnSettings: new Map([...target.turnSettings].map(([key, value]) => [key, {...value}]))},
+    draft: {
+      prompt: editor.value, files: target.files, withdrawn: target.editingWithdrawn,
+      provider: targetProvider, options: {...options},
+      turnSettings: new Map([...target.turnSettings].map(([key, value]) => [key, {...value}])),
+    },
   };
   outgoingMessages.set(entry.id, entry);
   target.sending = true;
-  if (!activeRun) target.busy = true;
+  if (!activeRun) {
+    ++target.runEpoch;
+    target.busy = true;
+  }
   editor.value = "";
   target.files = [];
   target.editingWithdrawn = false;
@@ -4678,19 +5828,27 @@ async function send() {
     if (target.permissionMode === undefined) await restorePermissionMode(target, true);
     options.permission_mode = selectedPermission(target, catalog) ?? defaultPermission ?? null;
     const images = await Promise.all(entry.draft.files.map(upload));
-    if (!paired) return;
+    if (!paired || !outgoingMessages.has(entry.id)) return;
     requested = true;
     const run = activeRun
-      ? await api("/runs/" + activeRun + "/messages", {mode, prompt, images, client_message_id: entry.id, options: mode === "queue" ? options : undefined})
+      ? await api("/runs/" + activeRun + "/messages", {
+        mode, provider: targetProvider, prompt, images,
+        client_message_id: entry.id, options: mode === "queue" ? options : undefined,
+      })
       : await api("/runs", {
-        provider: target.provider, session_id: entry.sessionId, client_message_id: entry.id, ...options,
+        provider: targetProvider,
+        conversation_provider: target.sessionId ? target.provider : undefined,
+        conversation_session_id: target.sessionId || undefined,
+        session_id: targetSessionId,
+        client_message_id: entry.id, ...options,
         cwd: directory, project_id: projectId, prompt, images,
-        ...turnConfiguration,
+        ...turnConfiguration, collaboration: helperUI.collaborationRequest(target),
       });
     entry.accepted = true;
     if (activeRun) view.checkedDeliveries?.delete(activeRun);
     if (activeRun && view.snapshot?.id === activeRun) reconcileOutgoing(view, view.snapshot);
     if (!activeRun && !run?.id) throw new Error();
+    if (!activeRun && paired && outgoingMessages.has(entry.id)) helperUI.authorizationSent(target, run.id);
     if (!activeRun && !entry.sessionId) {
       localStorage.setItem(folderKey, directory);
       if (projectId) localStorage.setItem(projectKey, projectId);
@@ -4723,41 +5881,71 @@ async function send() {
 
 function followSubmittedRun(entry, run, fallbackModel = null) {
   entry.runId = run.id;
+  bindInitialSessionSpeed(entry, run.session_id);
   entry.sessionId ||= run.session_id;
   if (!outgoingFor(view).includes(entry)) return;
   const target = view;
-  if (target.lastFinished === run.id || target.run || hasDifferentStartup(target, run)) return;
-  target.run = run.id;
-  target.runModel = run.model ?? fallbackModel;
-  target.title = run.title;
-  target.busy = true;
+  if (target.run || hasDifferentStartup(target, run) || !followActiveRun(target, run, fallbackModel)) return;
   renderHeader();
   renderRun();
   renderControls();
+}
+
+function retainEarlierRun(target, snap) {
+  if (snap.status !== "running" && !target.earlierRuns.some(run => run.id === snap.id)) {
+    target.earlierRuns.push(snap);
+  }
+}
+
+function rememberFinishedRun(id) {
+  finishedRuns.add(id);
+  if (finishedRuns.size > 64) finishedRuns.delete(finishedRuns.values().next().value);
+}
+
+function followActiveRun(target, run, fallbackModel = null) {
+  if (target.run === run.id || finishedRuns.has(run.id)) return false;
+  if (target.run) rememberFinishedRun(target.run);
+  if (target.snapshot && target.snapshot.id !== run.id) {
+    retainEarlierRun(target, target.snapshot);
+    target.snapshot = null;
+  }
+  ++target.runEpoch;
+  target.run = run.id;
+  target.runModel = run.model ?? fallbackModel;
+  target.runProvider = run.active_provider ?? null;
+  target.title = run.title;
+  target.busy = true;
+  target.stopping = false;
+  target.restoringRun = false;
+  target.turnClockStartedAt = target.finishedTurnElapsed = null;
   watchRun(target);
+  return true;
 }
 
 function hasDifferentStartup(target, run) {
-  return outgoingFor(target).some(entry => !entry.followUp && entry.requestPending && entry.draftId === target.draftId &&
+  return outgoingFor(target).some(entry => !entry.followUp && entry.requestPending &&
     entry.id !== run.client_message_id && entry.runId !== run.id);
 }
 
-async function recoverFinishedDelivery(target, run, submissions) {
+async function recoverFinishedDelivery(target, run, submissions, latest) {
   if (target.run || target.deliveryRecovery || target.checkedDeliveries?.has(run.id) || hasDifferentStartup(target, run)) return;
   target.deliveryRecovery = run.id;
-  const current = () => view === target && !target.run && !hasDifferentStartup(target, run);
+  const epoch = target.runEpoch;
+  const current = () => view === target && target.runEpoch === epoch && !target.run && !hasDifferentStartup(target, run);
   try {
     const snap = await api("/runs/" + encodeURIComponent(run.id));
-    if (!current() || snap.status === "running") return;
+    if (!current() || snap?.id !== run.id || snap.status === "running") return;
     if (target.sessionId) await openHistory(target, true);
     if (!current()) return;
     const historyStart = Math.min(...submissions.map(entry => entry.historyLength ?? 0));
     const sent = (snap.follow_ups || []).filter(entry => entry.delivery === "sent");
     target.checkedDeliveries ||= new Set();
     target.checkedDeliveries.add(run.id);
-    if (target.lastFinished === run.id || appearsInHistory({...snap, follow_ups: sent}, target.messages.slice(historyStart))) {
-      target.lastFinished = run.id;
-      target.busy = false;
+    if (!latest || target.lastFinished === run.id || appearsInHistory({...snap, follow_ups: sent}, target.messages.slice(historyStart))) {
+      if (latest) {
+        target.lastFinished = run.id;
+        target.busy = false;
+      }
       reconcileOutgoing(target, snap);
       renderRun();
       renderControls();
@@ -4788,11 +5976,12 @@ function watchRun(target) {
   if (!paired || view !== target || !runId || (runWatcher?.target === target && runWatcher.runId === runId)) return;
   stopWatchingRun();
   const path = "/runs/" + encodeURIComponent(runId);
-  let timer, source, redraw, retryStreamAt;
+  let timer, primeTimer, source, redraw, retryStreamAt;
   let received = false;
   let failures = 0;
   const watcher = {target, runId, close() {
     clearTimeout(timer);
+    clearTimeout(primeTimer);
     cancelAnimationFrame(redraw);
     source?.close();
     target.replyReveal = null;
@@ -4830,6 +6019,7 @@ function watchRun(target) {
   }
 
   function receiveSnapshot(snap, animate) {
+    if (snap?.id !== runId) return;
     const reply = snap.replies?.at(-1);
     if (animate && reply && snap.status === "running" && target.snapshot?.id === snap.id) {
       const before = target.snapshot.replies?.find(entry => entry.after === reply.after)?.text ?? "";
@@ -4848,7 +6038,15 @@ function watchRun(target) {
       const snap = await api(path);
       if (current()) receiveSnapshot(snap, true);
     } catch (problem) {
-      if (current()) notice(composerNotice, problem.message);
+      if (current() && problem.status === 404 && target.restoringRun) {
+        stopWatchingRun();
+        target.snapshot = target.run = target.runModel = null;
+        target.runProvider = null;
+        target.busy = target.restoringRun = false;
+        target.turnClockStartedAt = null;
+        renderHistory();
+        if (target.sessionId) void openHistory(target, true);
+      } else if (current()) notice(composerNotice, problem.message);
     }
     if (current()) {
       timer = setTimeout(retryStreamAt && Date.now() >= retryStreamAt ? connect : pollSnapshot, 450);
@@ -4899,6 +6097,16 @@ function watchRun(target) {
     });
   }
   connect();
+  // Read once during a slow stream handshake so a remote send becomes visible promptly.
+  if (typeof EventSource === "function" && target.snapshot?.id !== runId) {
+    primeTimer = setTimeout(async () => {
+      if (!current() || received) return;
+      try {
+        const snap = await api(path, undefined, {quiet: true});
+        if (current() && !received) receiveSnapshot(snap, false);
+      } catch {}
+    }, 250);
+  }
 }
 
 function applyRunDelta(snap, delta) {
@@ -4915,23 +6123,37 @@ function applyRunDelta(snap, delta) {
 }
 
 function applyRunSnapshot(target, snap) {
+  target.restoringRun = false;
+  if (target.snapshot && target.snapshot.id !== snap.id) retainEarlierRun(target, target.snapshot);
   target.snapshot = snap;
   target.contextOverride = null;
   target.title = snap.title;
   target.runModel = snap.model ?? target.runModel;
-  target.sessionId ||= snap.session_id;
+  target.runProvider = snap.active_provider ?? target.runProvider;
+  const acquiredSession = !target.sessionId && snap.session_id;
+  if (acquiredSession) {
+    target.sessionId = snap.session_id;
+    if (target.fastModel) saveSessionSpeed(target);
+  }
   target.busy = snap.status === "running";
+  target.turnClockStartedAt = target.busy && Number.isFinite(snap.turn_elapsed_ms) ? performance.now() - snap.turn_elapsed_ms : null;
+  target.finishedTurnElapsed = null;
   reconcileOutgoing(target, snap);
+  if (acquiredSession && !target.fastModel) restoreSessionSpeed(target);
   if (!target.busy) {
+    ++target.runEpoch;
+    rememberFinishedRun(snap.id);
     stopWatchingRun();
     if (target.data) target.data = {...target.data, title: snap.title};
     target.run = null;
     target.stopping = false;
     target.lastFinished = snap.id;
+    target.readableReply = snap.id;
   }
   renderHeader();
   renderRun();
   renderControls();
+  scheduleAttentionRead();
   if (!target.busy) {
     running = running.filter(run => run.id !== snap.id);
     renderSidebar();
@@ -4942,31 +6164,52 @@ function applyRunSnapshot(target, snap) {
 
 async function syncRunning() {
   if (!paired || syncing) return;
+  // Helper snapshots share the ordinary host polling / reconnect clock.
+  void helperUI.refresh();
   syncing = true;
+  const attentionAtRequest = attentionVersion;
+  const requests = attentionReads;
+  const observed = view;
+  const runEpoch = view.runEpoch;
   try {
     const activity = await api("/activity");
-    if (!paired) return;
+    if (!paired || requests !== attentionReads) return;
     updateRemoteFileAccess(activity.remote_file_access);
     // Preserve the order of existing rows so their spinners stay attached.
     const order = new Map(running.map(({id}, index) => [id, index]));
-    const list = activity.running.sort((a, b) => (order.get(a.id) ?? order.size) - (order.get(b.id) ?? order.size));
-    const changed = JSON.stringify(list) !== JSON.stringify(running);
+    const activeIds = new Set(activity.running.map(run => run.id));
+    for (const task of activity.finished) if (!activeIds.has(task.id)) rememberFinishedRun(task.id);
+    const list = activity.running.filter(run => !finishedRuns.has(run.id))
+      .sort((a, b) => (order.get(a.id) ?? order.size) - (order.get(b.id) ?? order.size));
+    let changed = JSON.stringify(list) !== JSON.stringify(running);
     running = list;
+    if (attentionAtRequest === attentionVersion) {
+      const next = new Map((activity.attention ?? []).map(item => [attentionKey(item.provider, item.session_id, item.run_id), item]));
+      changed ||= next.size !== attention.size || [...next].some(([key, item]) => JSON.stringify(item) !== JSON.stringify(attention.get(key)));
+      attention = next;
+    }
     if (changed) renderSidebar();
     const latest = activity.finished[0]?.id;
     for (const task of list) {
       const entry = outgoingMessages.get(task.client_message_id) || outgoingFor(view).find(entry => !entry.followUp && entry.runId === task.id);
       if (entry && !entry.followUp) followSubmittedRun(entry, task);
     }
+    const sameSession = run => run.provider === view.provider && run.session_id === view.sessionId;
+    const finished = activity.finished.find(sameSession);
+    if (view === observed && view.runEpoch === runEpoch && view.sessionId && !list.some(run => run.id === view.run)) {
+      const task = list.find(sameSession);
+      if (task && !hasDifferentStartup(view, task) && followActiveRun(view, task)) renderHistory();
+    }
     for (const task of activity.finished) {
       const start = outgoingMessages.get(task.client_message_id);
       if (start && !start.followUp) {
         start.runId = task.id;
+        bindInitialSessionSpeed(start, task.session_id);
         start.sessionId ||= task.session_id;
       }
       const submissions = outgoingFor(view).filter(entry => entry.runId === task.id && !entry.settled &&
         (!entry.followUp || entry.accepted || entry.serverId || entry.requestPending || entry.label === "发送未确认"));
-      if (submissions.length) void recoverFinishedDelivery(view, task, submissions);
+      if (submissions.length) void recoverFinishedDelivery(view, task, submissions, !view.sessionId || task.id === finished?.id);
     }
     const titleRevision = activity.title_revision ?? 0;
     if (!historyLoading && ((latest && lastCompleted !== latest) || lastTitleRevision !== titleRevision)) {
@@ -4975,22 +6218,15 @@ async function syncRunning() {
       refreshHistories(false);
     }
     if (!view.run && !view.busy && view.sessionId && !view.deliveryRecovery) {
-      const sameSession = run => run.provider === view.provider && run.session_id === view.sessionId;
-      const task = running.find(run => run.id !== view.lastFinished && sameSession(run));
-      const finished = activity.finished.find(sameSession);
-      if (task) {
-        view.run = task.id;
-        view.runModel = task.model ?? null;
-        view.busy = true;
-        renderControls();
-        watchRun(view);
-      } else if (finished && view.lastFinished !== finished.id) {
+      if (finished && view.lastFinished !== finished.id && view === observed && view.runEpoch === runEpoch) {
         view.lastFinished = finished.id;
         openHistory(view,true);
-      } else if (view.provider === "codex" && view.historyRevision && document.visibilityState === "visible") {
+      } else if ((view.provider === "codex" || view.snapshot || view.earlierRuns.length) && view.historyRevision &&
+        document.visibilityState === "visible") {
         openHistory(view);
       }
     }
+    scheduleAttentionRead();
   } catch {} finally {
     syncing = false;
   }
@@ -4999,10 +6235,16 @@ async function syncRunning() {
 async function decide(snap, decision) {
   try {
     await api("/runs/" + snap.id + "/approval", {approval_id: snap.approval.id, ...decision});
+    updateReadAttention(attentionKey(snap.provider, snap.session_id, snap.id), current => {
+      if (current.pending_approval?.run_id === snap.id && current.pending_approval.approval_id === snap.approval.id) {
+        delete current.pending_approval;
+      }
+    });
     if (view.run === snap.id && view.snapshot?.approval?.id === snap.approval.id) {
       view.snapshot = {...view.snapshot, approval: null};
       renderRun();
     }
+    void syncRunning();
   } catch (problem) {
     notice(composerNotice, problem.message);
   }
@@ -5069,7 +6311,7 @@ function updateQuestionSubmit() {
 }
 
 function openQuestion() {
-  if (!questionForm || questionForm.submitted || questionDialog.open || !quotaPage.hidden) return;
+  if (!questionForm || questionForm.submitted || questionDialog.open || !chatPageVisible()) return;
   closePicker();
   closeComposerSettings();
   questionDialog.showModal();
@@ -5091,7 +6333,7 @@ function renderQuestion() {
     questionForm = {
       run: snap.id, id: request.id, questions: request.questions,
       fields: request.questions.map(questionField), sending: false, submitted: false,
-      deferred: !quotaPage.hidden,
+      deferred: !chatPageVisible(),
     };
     $("question-fields").replaceChildren(...questionForm.fields.map(({field}) => field));
     $("question-fields").scrollTop = 0;
@@ -5173,15 +6415,24 @@ $("back-quota").addEventListener("click", () => {
     syncQuotaPage();
   }
 });
-window.addEventListener("popstate", syncQuotaPage);
+function syncWorkspaceLocation() {
+  if (location.hash === "#settings") {
+    syncSettingsPage();
+    syncQuotaPage();
+  } else {
+    syncQuotaPage();
+    syncSettingsPage();
+  }
+}
+window.addEventListener("popstate", syncWorkspaceLocation);
 window.addEventListener("hashchange", () => {
   const code = takePairingCode();
   if (code && !paired) initialize(code);
-  syncQuotaPage();
+  syncWorkspaceLocation();
 });
 $("refresh-quota").addEventListener("click", () => {
-  if (usageSection === "tokens") loadTokenUsage();
-  else if (usageSection === "quota") loadQuota();
+  if (usageSection === "tokens") loadTokenUsage(true);
+  else if (usageSection === "quota") loadQuota(true);
 });
 $("start-quota-reset").addEventListener("click", () => {
   quotaResetAttempt = {id: crypto.randomUUID()};
@@ -5213,16 +6464,19 @@ function bindSettingsDropdown(trigger, choose) {
 
   function position() {
     list.classList.remove("is-up");
-    const dialogRect = settingsDialog.getBoundingClientRect();
+    const viewport = settingsPage.hidden ? settingsDialog : settingsScroll;
+    const visibleRect = viewport.getBoundingClientRect();
     const triggerRect = trigger.getBoundingClientRect();
-    const spaceBelow = dialogRect.bottom - triggerRect.bottom;
-    const spaceAbove = triggerRect.top - dialogRect.top;
+    const spaceBelow = visibleRect.bottom - triggerRect.bottom;
+    const spaceAbove = triggerRect.top - visibleRect.top;
     if (spaceBelow < list.offsetHeight + 12 && spaceAbove > spaceBelow) {
       list.classList.add("is-up");
     }
   }
 
   function open() {
+    dismissSettingsMenu?.();
+    dismissSettingsMenu = close;
     trigger.focus({preventScroll: true});
     list.hidden = false;
     position();
@@ -5232,6 +6486,7 @@ function bindSettingsDropdown(trigger, choose) {
 
   function close() {
     if (list.hidden) return;
+    dismissSettingsMenu = null;
     list.hidden = true;
     list.classList.remove("is-up");
     trigger.setAttribute("aria-expanded", "false");
@@ -5258,6 +6513,9 @@ function bindSettingsDropdown(trigger, choose) {
         const step = event.key === "ArrowDown" ? 1 : -1;
         highlight(Math.min(options.length - 1, Math.max(0, activeIndex + step)));
       }
+    } else if (!list.hidden && event.key === "Escape" && !settingsPage.hidden) {
+      event.preventDefault();
+      close();
     } else if (!list.hidden && (event.key === "Home" || event.key === "End")) {
       event.preventDefault();
       highlight(event.key === "Home" ? 0 : options.length - 1);
@@ -5270,9 +6528,11 @@ function bindSettingsDropdown(trigger, choose) {
     const option = event.target.closest('[role="option"]');
     if (option) commit(option);
   });
-  settingsDialog.addEventListener("click", event => {
-    if (!trigger.parentElement.contains(event.target) && ![...(trigger.labels ?? [])].some(label => label.contains(event.target))) close();
-  });
+  for (const surface of [settingsDialog, settingsPage]) {
+    surface.addEventListener("click", event => {
+      if (!trigger.parentElement.contains(event.target) && ![...(trigger.labels ?? [])].some(label => label.contains(event.target))) close();
+    });
+  }
   settingsDialog.addEventListener("cancel", event => {
     if (list.hidden) return;
     event.preventDefault();
@@ -5315,15 +6575,89 @@ const renderAppearanceChoice = bindSettingsDropdown($("appearance"), value => {
 window.addEventListener("naro-appearance-change", () => {
   renderAppearanceChoice(window.naroAppearance.preference);
 });
-function openSettings() {
+function resetSettings() {
   renderAccountSettings();
+  $("settings-link-accounts").open = false;
   $("settings-delete-confirm").hidden = true;
   notice($("account-settings-notice"), "");
-  settingsDialog.showModal();
 }
-$("open-settings").addEventListener("click", openSettings);
-$("gate-settings").addEventListener("click", openSettings);
-$("settings-close").addEventListener("click", () => settingsDialog.close());
+
+function syncSettingsPage() {
+  const open = location.hash === "#settings";
+  if (open === !settingsPage.hidden) return;
+  dismissSettingsMenu?.();
+  if (open) {
+    saveChatPage();
+    closePicker();
+    closeComposerSettings();
+    if (settingsDialog.open) settingsDialog.close();
+    else resetSettings();
+    settingsScroll.append(settingsContent);
+  } else {
+    if (privacyDialog.open) privacyDialog.close();
+    settingsDialog.append(settingsContent);
+  }
+  settingsPage.hidden = !open;
+  syncHomeVisibility();
+  syncRunningSpinners();
+  if (open) {
+    settingsScroll.scrollTop = 0;
+    $("settings-page-heading").focus({preventScroll: true});
+  } else {
+    if (chatPageVisible()) {
+      const entry = narrowLayout.matches && $("scrim").hidden ? "open-drawer" : "open-settings";
+      $(entry).focus({preventScroll: true});
+    } else if (!paired) {
+      $("gate-settings").focus({preventScroll: true});
+    }
+    restoreChatPage();
+  }
+}
+
+function openSettingsPage() {
+  history.pushState({settingsEntry: true}, "", "#settings");
+  syncSettingsPage();
+}
+
+function closeSettings() {
+  if (settingsPage.hidden) {
+    settingsDialog.close();
+  } else if (history.state?.settingsEntry) {
+    history.back();
+  } else {
+    history.replaceState(null, "", location.pathname + location.search);
+    syncSettingsPage();
+  }
+}
+
+const settingsEntries = [$("open-settings"), $("gate-settings")];
+function syncSettingsLayout() {
+  for (const entry of settingsEntries) {
+    entry.setAttribute("aria-controls", settingsLayout.matches ? settingsPage.id : settingsDialog.id);
+    if (settingsLayout.matches) entry.removeAttribute("aria-haspopup");
+    else entry.setAttribute("aria-haspopup", "dialog");
+  }
+  if (settingsLayout.matches && settingsDialog.open) openSettingsPage();
+}
+
+for (const entry of settingsEntries) {
+  entry.addEventListener("click", () => {
+    if (settingsLayout.matches) {
+      openSettingsPage();
+    } else {
+      resetSettings();
+      settingsDialog.showModal();
+    }
+  });
+}
+settingsLayout.addEventListener("change", syncSettingsLayout);
+$("settings-close").addEventListener("click", closeSettings);
+$("back-settings").addEventListener("click", closeSettings);
+settingsPage.addEventListener("keydown", event => {
+  if (event.key !== "Escape" || event.defaultPrevented || privacyDialog.open) return;
+  event.preventDefault();
+  closeSettings();
+});
 $("gate-privacy").addEventListener("click", openPrivacyDialog);
 $("settings-privacy").addEventListener("click", openPrivacyDialog);
 $("privacy-close").addEventListener("click", () => privacyDialog.close());
@@ -5332,14 +6666,23 @@ $("pair-verify-cancel").addEventListener("click", cancelRemotePairing);
 $("invite-submit").addEventListener("click", () => {
   void startRemoteInvitePairing(parseV2Invite($("invite-input").value));
 });
-$("settings-logout").addEventListener("click", async () => {
+$("settings-logout").addEventListener("click", async event => {
+  const btn = event.currentTarget;
+  btn.disabled = true;
+  notice($("account-settings-notice"), "");
   try {
-    await fetch("/api/auth/logout", {method: "POST", cache: "no-store", headers: {"Content-Type": "application/json"}, body: "{}"});
-  } catch {}
-  cloudAccount = null;
-  settingsDialog.close();
-  setPaired(false);
-  updateGateMode();
+    const resp = await fetch("/api/auth/logout", {method: "POST", cache: "no-store", headers: {"Content-Type": "application/json"}, body: "{}"});
+    if (!resp.ok && resp.status !== 401) throw new Error();
+    cloudAccount = null;
+    pendingAccountLink = null;
+    closeSettings();
+    setPaired(false);
+    updateGateMode();
+  } catch {
+    notice($("account-settings-notice"), "退出登录失败，请重试。");
+  } finally {
+    btn.disabled = false;
+  }
 });
 $("settings-delete-start").addEventListener("click", () => {
   $("settings-delete-confirm").hidden = false;
@@ -5361,7 +6704,7 @@ $("settings-delete-submit").addEventListener("click", async () => {
     if (!resp.ok) throw new Error(data.error || "删除账号失败");
     cloudAccount = null;
     localStorage.removeItem(clientIdsKey);
-    settingsDialog.close();
+    closeSettings();
     setPaired(false);
     updateGateMode();
     notice(pairNotice, "已删除 Naro 账号及云端数据。本机项目与 CLI 历史不受影响。");
@@ -5486,7 +6829,7 @@ for (const [trigger, panel] of composerSettings) {
     if (!opening) return;
     panel.hidden = false;
     trigger.setAttribute("aria-expanded", "true");
-    if (trigger.id === "models") loadModels(view.provider);
+    if (trigger.id === "models") loadModels(activeTargetProvider(view));
     else renderModels();
     const choice = panel.querySelector('[aria-pressed="true"]') ?? panel.querySelector("button");
     choice?.focus({preventScroll: true});
@@ -5502,10 +6845,13 @@ $("model-speed").addEventListener("click", event => {
   if (toggle.hidden) return;
   view.model = selectedModel(view);
   view.fast = toggle.getAttribute("aria-pressed") !== "true";
+  view.fastModel = view.model;
+  view.needsModelReselect = null;
+  saveSessionSpeed(view);
   rememberModelPreference();
   renderModels();
 });
-$("refresh-models").addEventListener("click", () => loadModels(view.provider, true));
+$("refresh-models").addEventListener("click", () => loadModels(activeTargetProvider(view), true));
 $("session-search").addEventListener("input", renderSidebar);
 $("new-chat").addEventListener("click", startNewFromCurrent);
 $("quick-new").addEventListener("click", startNewFromCurrent);
@@ -5515,8 +6861,10 @@ $("open-drawer").addEventListener("click", () => drawer(true));
 $("close-drawer").addEventListener("click", () => { drawer(false); $("open-drawer").focus(); });
 $("scrim").addEventListener("click", () => { drawer(false); $("open-drawer").focus(); });
 document.addEventListener("keydown", event => {
-  if (event.key !== "Escape" || deviceDialog.open || scanDialog.open || settingsDialog.open || !quotaPage.hidden) return;
-  if (typeof gitState !== "undefined" && gitState.open) {
+  if (event.key !== "Escape" || agentDialog.open || deviceDialog.open || scanDialog.open || settingsDialog.open || !chatPageVisible()) return;
+  if (closeAgentOverview(true)) {
+    event.preventDefault();
+  } else if (typeof gitState !== "undefined" && gitState.open) {
     closeGitDrawer();
     $("git-toggle").focus();
     event.preventDefault();
@@ -5555,8 +6903,9 @@ async function stop() {
 }
 setInterval(syncRunning, 2000);
 conversation.addEventListener("scroll", () => {
-  if (isNewView(view) || !quotaPage.hidden) return;
+  if (isNewView(view) || !chatPageVisible()) return;
   view.followLatest = conversation.scrollHeight - conversation.clientHeight - conversation.scrollTop < 16;
+  if (view.followLatest) scheduleAttentionRead();
 }, {passive: true});
 if ("ResizeObserver" in window) {
   const followResize = new ResizeObserver(scrollToLatest);
@@ -5565,11 +6914,14 @@ if ("ResizeObserver" in window) {
 }
 document.addEventListener("visibilitychange", () => {
   syncRunningSpinners();
+  refreshRunClock();
   if (document.visibilityState === "visible") {
     loadModels(view.provider);
     syncRunning();
+    scheduleAttentionRead();
   } else if (scanDialog.open) closeScanner();
 });
+window.addEventListener("focus", scheduleAttentionRead);
 reducedMotion.addEventListener("change", syncRunningSpinners);
 window.addEventListener("online", () => {
   loadModels(view.provider);
@@ -5632,6 +6984,7 @@ function takeAuthError() {
 }
 
 async function loadAuthProviders() {
+  supportsAccountLinking = false;
   try {
     const resp = await fetch("/api/auth/providers", {cache: "no-store"});
     if (!resp.ok) {
@@ -5639,6 +6992,7 @@ async function loadAuthProviders() {
       return null;
     }
     const data = await resp.json();
+    supportsAccountLinking = data.account_linking === true;
     configuredProviders = new Set(
       (data.providers || []).filter(p => p.configured).map(p => p.id)
     );
@@ -5649,25 +7003,41 @@ async function loadAuthProviders() {
   }
 }
 
-async function loadCloudAccount() {
+async function fetchCloudAccount() {
   try {
     const resp = await fetch("/api/account", {cache: "no-store"});
-    if (!resp.ok) {
-      cloudAccount = null;
-      return null;
-    }
-    cloudAccount = await resp.json();
-    renderAccountDevices(cloudAccount.devices || []);
-    return cloudAccount;
+    return resp.ok ? await resp.json() : null;
   } catch {
-    cloudAccount = null;
     return null;
   }
 }
 
+async function loadCloudAccount() {
+  cloudAccount = await fetchCloudAccount();
+  if (cloudAccount) renderAccountDevices(cloudAccount.devices || []);
+  return cloudAccount;
+}
+
 async function initialize(token = takePairingCode()) {
   const authError = takeAuthError();
-  if (authError) notice(pairNotice, authError);
+  if (location.hash === "#settings" && accountLinkChannel) {
+    const back = new URL(location.href);
+    const manual = back.searchParams.get("account_link");
+    if (manual) {
+      back.searchParams.delete("account_link");
+      history.replaceState(history.state, "", back.pathname + back.search + back.hash);
+      accountLinkChannel.postMessage({id: manual, error: authError});
+    }
+    try {
+      const id = sessionStorage.getItem(accountLinkKey);
+      if (id) {
+        sessionStorage.removeItem(accountLinkKey);
+        accountLinkChannel.postMessage({id, error: authError});
+        window.close();
+      }
+    } catch {}
+  }
+  if (authError) notice(location.hash === "#settings" ? $("account-settings-notice") : pairNotice, authError);
 
   if (token?.type === "local" && isLoopbackOrigin() && !devicePrefix) {
     if (await pair(token.value)) return;
@@ -5685,7 +7055,7 @@ async function initialize(token = takePairingCode()) {
         if (token?.type === "invite" && token.value) {
           // Preserve invite across OAuth redirect via return_to hash
           const ret = encodeURIComponent(`${token.value.scope}#invite=v2.${token.value.invite_id}.${token.value.invite_secret}`);
-          for (const id of ["google", "github", "apple", "x"]) {
+          for (const id of Object.keys(accountProviderNames)) {
             const link = $("login-" + id);
             if (link) link.href = `/api/auth/login/${id}?return_to=${ret}`;
           }
@@ -5693,10 +7063,11 @@ async function initialize(token = takePairingCode()) {
         return;
       }
       if (accessResp.status === 404) {
-        notice(pairNotice, access.error || "找不到这台电脑，请从「我的电脑」中选择。");
+        notice(pairNotice, access.error || "找不到这台电脑，请从设备列表中选择。");
         return;
       }
       if (access.paired) {
+        setConnection(access.online !== false);
         setPaired(true, access.name);
         return;
       }
@@ -6369,6 +7740,28 @@ for (const tabBtn of $("git-tabs").querySelectorAll(".git-tab")) {
   });
 }
 
+const helperUI = createConversationHelpers({
+  api, engines,
+  getConversation: () => view,
+  openConversation: session => openSession(session),
+  privacyDenied() {
+    // A helper history explicitly opened from activity can also exist in the
+    // normal history cache or a preview. Do not leave that route as a backdoor.
+    forgetHistory(); clearChatImages();
+    filePreviewDialog.close(); $("file-preview-content").replaceChildren();
+    closeAgentOverview(); agentDialog.close(); agentSelection = null;
+    $("agent-detail-messages").replaceChildren(); $("agent-detail-progress").replaceChildren();
+    if (helperUI.ownsSession(view.sessionId)) startNew(view.provider);
+  },
+  changed() { renderSidebar(); renderHeader(); renderQuestion(); helperUI.renderCollaboration(); },
+  renderReply: attempt => message("assistant", attempt.output || "", {
+    key: "helper-attempt:" + attempt.id, work: attempt.work,
+    running: attempt.status === "running", relatedAgents: [],
+  }),
+});
+
 applyLanguage(defaultLanguage);
 initializeLanguage();
+syncSettingsLayout();
+syncSettingsPage();
 initialize();

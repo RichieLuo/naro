@@ -6,17 +6,17 @@ mod stream;
 use crate::{
     engine::{
         self, Inventory, Message, Model, ModelCatalog, Provider, QuestionAnswers, Quota, Role,
-        Session, Transcript, TurnRequest, usage::UsageReport, work::Work,
+        Session, Transcript, TurnRequest,
+        usage::UsageReport,
+        work::{Agent, AgentDetail, Work},
     },
     service::{
-        Activity, FollowUpRequest, PermissionTarget, RunSummary, Service, Snapshot,
+        Activity, AttentionRead, FollowUpRequest, PermissionTarget, RunSummary, Service, Snapshot,
         StoppedRunOutcome,
     },
 };
 use auth::Auth;
-pub use auth::{
-    AuthorizedClient, DEFAULT_PAIRING_WINDOW_SECS, PairingWindowStatus, RemoteAccount,
-};
+pub use auth::{AuthorizedClient, DEFAULT_PAIRING_WINDOW_SECS, PairingWindowStatus, RemoteAccount};
 use axum::{
     Extension, Json, Router,
     extract::{DefaultBodyLimit, Path, Query, RawQuery, Request, State},
@@ -35,11 +35,9 @@ use std::{
 };
 
 pub(crate) const REMOTE_FILE_ACCESS_DISABLED_CODE: &str = "remote_file_access_disabled";
-pub(crate) const REMOTE_FILE_ACCESS_DENIED: &str =
-    "远程文件访问已关闭。请在被连接的电脑上打开 Naro，前往「设置 → 登录与隐私 → 允许远程访问文件」。";
+pub(crate) const REMOTE_FILE_ACCESS_DENIED: &str = "远程文件访问已关闭。请在被连接的电脑上打开 Naro，前往「设置 → 登录与隐私 → 允许远程访问文件」。";
 pub(crate) const REMOTE_GIT_ACCESS_DISABLED_CODE: &str = "remote_git_access_disabled";
-pub(crate) const REMOTE_GIT_ACCESS_DENIED: &str =
-    "远程 Git 访问已关闭。请在被连接的电脑上打开 Naro，前往「设置 → 登录与隐私 → 允许远程访问 Git」。";
+pub(crate) const REMOTE_GIT_ACCESS_DENIED: &str = "远程 Git 访问已关闭。请在被连接的电脑上打开 Naro，前往「设置 → 登录与隐私 → 允许远程访问 Git」。";
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct RevocationReport {
@@ -85,6 +83,7 @@ impl Options {
 #[derive(Clone)]
 struct Web {
     service: Service,
+    collaborations: crate::collaboration::Collaborations,
     auth: Arc<Auth>,
     remote: remote::Remote,
     previews: Arc<reply::Previews>,
@@ -131,8 +130,13 @@ impl Gateway {
             auth.relay_device_key(),
             bridge_secret.clone(),
         );
+        let collaborations = crate::collaboration::Collaborations::open(
+            service.clone(),
+            format!("{local}/api/local/collaboration-tools"),
+        )?;
         let web = Web {
             service,
+            collaborations,
             auth,
             remote,
             previews: Arc::new(reply::Previews::new()),
@@ -304,6 +308,24 @@ fn routes(web: Web) -> Router {
             }),
         )
         .route(
+            "/smart-teams.js",
+            get(|| async {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_bytes!("../../web/public/smart-teams.js"),
+                )
+            }),
+        )
+        .route(
+            "/smart-teams.css",
+            get(|| async {
+                asset(
+                    "text/css; charset=utf-8",
+                    include_bytes!("../../web/public/smart-teams.css"),
+                )
+            }),
+        )
+        .route(
             "/theme.js",
             get(|| async {
                 asset(
@@ -411,7 +433,10 @@ fn routes(web: Web) -> Router {
                 .route("/api/local/pairing/deny", post(local_pairing_deny))
                 .route("/api/local/clients", get(local_list_clients))
                 .route("/api/local/clients/{id}/revoke", post(local_revoke_client))
-                .route("/api/local/clients/revoke-all", post(local_revoke_all_clients))
+                .route(
+                    "/api/local/clients/revoke-all",
+                    post(local_revoke_all_clients),
+                )
                 .route("/api/local/remote/bind", post(local_remote_bind))
                 .route("/api/local/remote/unbind", post(local_remote_unbind))
                 .route("/api/local/remote/status", get(local_remote_status))
@@ -424,10 +449,18 @@ fn routes(web: Web) -> Router {
             post(session_action),
         )
         .route(
+            "/api/sessions/{provider}/{id}/attention",
+            post(acknowledge_session_attention),
+        )
+        .route(
             "/api/sessions/{provider}/{id}/occurrences",
             get(search_occurrences),
         )
         .route("/api/sessions/{provider}/{id}", get(transcript))
+        .route(
+            "/api/sessions/{provider}/{id}/agents/{agent_id}",
+            get(agent_detail),
+        )
         .route("/api/previews/{key}", get(preview))
         .route("/api/models/{provider}", get(models))
         .route(
@@ -453,8 +486,35 @@ fn routes(web: Web) -> Router {
                 .route("/api/git/commit-message", post(git_commit_message))
                 .route_layer(middleware::from_fn(require_git_access)),
         )
+        .route(
+            "/api/collaboration-capabilities",
+            get(collaboration_capabilities),
+        )
+        .route("/api/collaborations", get(collaborations))
+        .route(
+            "/api/helper-profiles",
+            get(helper_profiles).post(save_helper_profile),
+        )
+        .route(
+            "/api/helper-profiles/{id}",
+            axum::routing::delete(delete_helper_profile),
+        )
+        .route(
+            "/api/helper-profiles/{id}/delete",
+            post(delete_helper_profile),
+        )
+        .route(
+            "/api/collaborations/{id}/actions",
+            post(collaboration_action),
+        )
+        .route("/api/local/collaboration-tools", post(collaboration_tool))
+        .route(
+            "/api/helper-options-capabilities",
+            get(helper_options_capabilities),
+        )
         .route("/api/runs", get(running).post(start_turn))
         .route("/api/runs/{id}", get(turn))
+        .route("/api/runs/{id}/attention", post(acknowledge_run_attention))
         .route("/api/runs/{id}/events", get(stream::events))
         .route("/api/runs/{id}/messages", post(follow_up))
         .route(
@@ -577,6 +637,15 @@ async fn guard(State(web): State<Web>, mut request: Request, next: Next) -> Resp
         .and_then(|value| value.to_str().ok())
         .unwrap_or("");
     let local = web.local.strip_prefix("http://").unwrap_or_default();
+    // Native tools use a per-turn capability, not browser cookies. This route is
+    // loopback-only and never passes through the public remote bridge.
+    if request.uri().path() == "/api/local/collaboration-tools" {
+        if host != local || request.headers().contains_key(remote::BRIDGE_SECRET_HEADER) {
+            return ApiError::Message(StatusCode::FORBIDDEN, "本机工具通道不允许远程访问".into())
+                .into_response();
+        }
+        return next.run(request).await;
+    }
 
     let remote = web.remote.status().url;
     let is_local_host = host == local;
@@ -642,8 +711,11 @@ async fn guard(State(web): State<Web>, mut request: Request, next: Next) -> Resp
             .into_response();
         };
         if path.starts_with("/api/local/") {
-            return ApiError::Message(StatusCode::FORBIDDEN, "此操作仅允许在目标电脑本机执行".into())
-                .into_response();
+            return ApiError::Message(
+                StatusCode::FORBIDDEN,
+                "此操作仅允许在目标电脑本机执行".into(),
+            )
+            .into_response();
         }
         let client_id = if is_api && !is_remote_unpaired_allowed(&path) {
             match web.auth.authorized_remote(request.headers(), &user_id) {
@@ -665,6 +737,34 @@ async fn guard(State(web): State<Web>, mut request: Request, next: Next) -> Resp
         RequestSource::Remote { user_id, client_id }
     };
 
+    // Helper transcript/run endpoints must not bypass collaboration source privacy.
+    if source.is_remote() {
+        let segments: Vec<_> = path.split('/').collect();
+        let owned = if segments.get(2) == Some(&"runs") {
+            segments
+                .get(3)
+                .is_some_and(|id| web.collaborations.owns_run(id))
+        } else if segments.get(2) == Some(&"sessions") {
+            segments
+                .get(3)
+                .and_then(|provider| serde_json::from_value::<Provider>(json!(provider)).ok())
+                .zip(segments.get(4))
+                .is_some_and(|(provider, id)| web.collaborations.owns_session(provider, id))
+        } else {
+            false
+        };
+        if owned {
+            let safe_control = segments
+                .get(4)
+                .is_some_and(|part| matches!(*part, "stop" | "approval" | "answer"))
+                && method == Method::POST;
+            if !safe_control {
+                if let Err(error) = collaboration_remote_access(&source) {
+                    return error.into_response();
+                }
+            }
+        }
+    }
     let secure = origin.starts_with("https:");
     request.extensions_mut().insert(source);
     let mut response = next.run(request).await;
@@ -740,7 +840,10 @@ async fn pair(
         .pair_local(&pair.code)
         .map_err(|(status, error)| ApiError::Message(status, error.into()))?;
     Ok((
-        [(header::SET_COOKIE, web.auth.local_cookie(is_https(&headers)))],
+        [(
+            header::SET_COOKIE,
+            web.auth.local_cookie(is_https(&headers)),
+        )],
         Json(json!({"paired":true})),
     )
         .into_response())
@@ -968,7 +1071,10 @@ async fn local_remote_status(State(web): State<Web>) -> Json<Value> {
 
 async fn logout(headers: axum::http::HeaderMap) -> Response {
     (
-        [(header::SET_COOKIE, Auth::clear_local_cookie(is_https(&headers)))],
+        [(
+            header::SET_COOKIE,
+            Auth::clear_local_cookie(is_https(&headers)),
+        )],
         StatusCode::NO_CONTENT,
     )
         .into_response()
@@ -1031,6 +1137,30 @@ async fn session_action(
     blocking(move || {
         let session = web.service.session(provider, &id)?;
         web.service.session_action(&session, &action)
+    })
+    .await
+}
+
+async fn acknowledge_session_attention(
+    State(web): State<Web>,
+    Path((provider, id)): Path<(Provider, String)>,
+    Json(read): Json<AttentionRead>,
+) -> Result<Json<Value>, ApiError> {
+    blocking(move || {
+        web.service.acknowledge_attention(provider, &id, &read)?;
+        Ok(json!({}))
+    })
+    .await
+}
+
+async fn acknowledge_run_attention(
+    State(web): State<Web>,
+    Path(id): Path<String>,
+    Json(read): Json<AttentionRead>,
+) -> Result<Json<Value>, ApiError> {
+    blocking(move || {
+        web.service.acknowledge_run_attention(&id, &read)?;
+        Ok(json!({}))
     })
     .await
 }
@@ -1299,6 +1429,8 @@ struct HistoryQuery {
 struct WebTranscript {
     messages: Vec<WebMessage>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    agents: Option<Vec<Agent>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<String>,
     warning: Option<String>,
     revision: Option<String>,
@@ -1321,12 +1453,8 @@ async fn transcript(
 ) -> Result<Json<History>, ApiError> {
     blocking(move || {
         let session = web.service.session(provider, &id)?;
-        let active = web
-            .service
-            .running()
-            .into_iter()
-            .find(|run| run.provider == provider && run.session_id.as_deref() == Some(&id));
-        let transcript = if !query.refresh
+        let history = if session.conversation_id.is_none()
+            && !query.refresh
             && query.since.is_some()
             && query.since == web.previews.revision(session.revision())
         {
@@ -1339,8 +1467,15 @@ async fn transcript(
                     warning: Some(warning),
                     ..Transcript::default()
                 });
+            Some(history).filter(|history| {
+                query.refresh
+                    || query.since.is_none()
+                    || query.since != web.previews.revision(history.revision.clone())
+            })
+        };
+        let transcript = history.map(|history| {
             let renderer = web.previews.for_workspace(&session.cwd);
-            Some(WebTranscript {
+            WebTranscript {
                 messages: history
                     .messages
                     .into_iter()
@@ -1359,16 +1494,31 @@ async fn transcript(
                         }
                     })
                     .collect(),
+                agents: history.agents,
                 model: history.model,
                 warning: history.warning,
                 revision: web.previews.revision(history.revision),
-            })
-        };
+            }
+        });
+        // A native history read and preview rendering can outlive the run that was
+        // active when the request arrived. Resolve against the canonical session last.
+        let active = web.service.active_run(session.provider, &session.id);
         Ok(History {
             session,
             transcript,
             active,
         })
+    })
+    .await
+}
+
+async fn agent_detail(
+    State(web): State<Web>,
+    Path((provider, id, agent_id)): Path<(Provider, String, String)>,
+) -> Result<Json<AgentDetail>, ApiError> {
+    blocking(move || {
+        let session = web.service.session(provider, &id)?;
+        web.service.agent_detail(&session, &agent_id)
     })
     .await
 }
@@ -1380,6 +1530,17 @@ async fn start_turn(
 ) -> Result<Json<RunSummary>, ApiError> {
     if !request.context_files.is_empty() && !source.allows_file_access() {
         return Err(ApiError::RemoteFileAccessDisabled);
+    }
+    if source.is_remote() && request.collaboration.as_ref().is_some_and(|a| a.enabled) {
+        collaboration_remote_access(&source)?;
+    }
+    let mut request = request;
+    if source.is_remote() && collaboration_remote_access(&source).is_err() {
+        // Prevent a saved session grant becoming a privacy backdoor while ordinary chat remains usable.
+        request.collaboration = Some(
+            serde_json::from_value(json!({"enabled":false,"scope":"session","profiles":[]}))
+                .map_err(|e| ApiError::Message(StatusCode::BAD_REQUEST, e.to_string()))?,
+        );
     }
     let client_id = source.client_id().map(str::to_owned);
     blocking(move || web.service.start_for_client(request, client_id)).await
@@ -1395,11 +1556,14 @@ struct ActivityResponse {
 async fn activity(
     State(web): State<Web>,
     Extension(source): Extension<RequestSource>,
-) -> Json<ActivityResponse> {
-    Json(ActivityResponse {
-        activity: web.service.activity(),
-        remote_file_access: source.allows_file_access(),
+) -> Result<Json<ActivityResponse>, ApiError> {
+    blocking(move || {
+        Ok(ActivityResponse {
+            activity: web.service.activity(),
+            remote_file_access: source.allows_file_access(),
+        })
     })
+    .await
 }
 
 async fn running(State(web): State<Web>) -> Json<Vec<RunSummary>> {
@@ -1419,6 +1583,10 @@ struct LiveReply {
     text: String,
     work: Work,
     rendered: reply::Rendered,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider: Option<Provider>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
 }
 
 async fn turn(
@@ -1450,6 +1618,8 @@ fn live_snapshot(web: &Web, cwd: &std::path::Path, snapshot: Snapshot) -> LiveSn
                 text: reply.text.into_owned(),
                 work: reply.work.clone(),
                 rendered,
+                provider: reply.provider,
+                model: reply.model,
             }
         })
         .collect();
@@ -1482,6 +1652,10 @@ async fn steer_queued(
 struct WithdrawnMessage {
     prompt: String,
     images: Vec<WithdrawnImage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provider: Option<Provider>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    options: Option<engine::ModelOptions>,
 }
 
 #[derive(Serialize)]
@@ -1508,6 +1682,8 @@ async fn withdraw_queued(
                 data: STANDARD.encode(image.png_bytes()),
             })
             .collect(),
+        provider: draft.provider,
+        options: draft.options,
     }))
 }
 
@@ -1570,9 +1746,16 @@ struct Decision {
 
 async fn approve(
     State(web): State<Web>,
+    Extension(source): Extension<RequestSource>,
     Path(id): Path<String>,
     Json(decision): Json<Decision>,
 ) -> Result<StatusCode, ApiError> {
+    if source.is_remote()
+        && (web.collaborations.owns_run(&id))
+        && !(decision.allow == Some(false) && decision.option_id.is_none())
+    {
+        collaboration_remote_access(&source)?;
+    }
     let run = web.service.run(&id).map_err(ApiError::missing)?;
     match (decision.allow, decision.option_id) {
         (Some(allow), None) => run.approve(&decision.approval_id, allow),
@@ -1596,9 +1779,13 @@ struct AnswerRequest {
 
 async fn answer(
     State(web): State<Web>,
+    Extension(source): Extension<RequestSource>,
     Path(id): Path<String>,
     Json(request): Json<AnswerRequest>,
 ) -> Result<StatusCode, ApiError> {
+    if source.is_remote() && (web.collaborations.owns_run(&id)) {
+        collaboration_remote_access(&source)?;
+    }
     let run = web.service.run(&id).map_err(ApiError::missing)?;
     run.answer(&request.question_id, request.answers)
         .map_err(|error| ApiError::Message(StatusCode::CONFLICT, error))?;
@@ -1650,4 +1837,125 @@ impl IntoResponse for ApiError {
         };
         (status, [(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
     }
+}
+
+#[derive(Deserialize)]
+struct CollaborationFilter {
+    run_id: Option<String>,
+    provider: Option<Provider>,
+    session_id: Option<String>,
+}
+async fn helper_profiles(
+    State(web): State<Web>,
+    Extension(source): Extension<RequestSource>,
+) -> Result<Json<Vec<crate::collaboration::Profile>>, ApiError> {
+    collaboration_remote_access(&source)?;
+    Ok(Json(web.collaborations.profiles()))
+}
+async fn save_helper_profile(
+    State(web): State<Web>,
+    Extension(source): Extension<RequestSource>,
+    Json(request): Json<crate::collaboration::SaveProfile>,
+) -> Result<Json<crate::collaboration::Profile>, ApiError> {
+    collaboration_remote_access(&source)?;
+    blocking(move || web.collaborations.save_profile(request)).await
+}
+async fn delete_helper_profile(
+    State(web): State<Web>,
+    Extension(source): Extension<RequestSource>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    collaboration_remote_access(&source)?;
+    blocking(move || {
+        web.collaborations.delete_profile(&id)?;
+        Ok(json!({"deleted": id}))
+    })
+    .await
+}
+async fn helper_options_capabilities(State(web): State<Web>) -> Result<Json<Value>, ApiError> {
+    blocking(move || Ok(web.collaborations.options_capabilities())).await
+}
+async fn collaboration_capabilities(State(web): State<Web>) -> Result<Json<Value>, ApiError> {
+    blocking(move || Ok(web.collaborations.capabilities())).await
+}
+async fn collaborations(
+    State(web): State<Web>,
+    Extension(source): Extension<RequestSource>,
+    axum::extract::Query(filter): axum::extract::Query<CollaborationFilter>,
+) -> Result<Json<Vec<crate::collaboration::Collaboration>>, ApiError> {
+    collaboration_remote_access(&source)?;
+    Ok(Json(
+        web.collaborations
+            .list()
+            .into_iter()
+            .filter(|c| {
+                filter
+                    .run_id
+                    .as_ref()
+                    .is_none_or(|id| &c.parent_run_id == id)
+                    && filter.provider.is_none_or(|p| c.parent_provider == p)
+                    && filter
+                        .session_id
+                        .as_ref()
+                        .is_none_or(|s| c.parent_session_id.as_ref() == Some(s))
+            })
+            .collect(),
+    ))
+}
+async fn collaboration_action(
+    State(web): State<Web>,
+    Extension(source): Extension<RequestSource>,
+    Path(id): Path<String>,
+    Json(request): Json<crate::collaboration::Action>,
+) -> Result<Json<crate::collaboration::Collaboration>, ApiError> {
+    let may_read = collaboration_remote_access(&source).is_ok();
+    let safe = matches!(request.action.as_str(), "stop" | "stop_helper")
+        || (request.action == "approve"
+            && request.allow == Some(false)
+            && request.option_id.is_none());
+    if !safe {
+        collaboration_remote_access(&source)?;
+    }
+    let Json(mut c) = blocking(move || web.collaborations.action(&id, request)).await?;
+    if !may_read {
+        c.redacted = true;
+        c.cwd.clear();
+        c.authorization.profiles.clear();
+        c.helpers.clear();
+        c.events.clear();
+        c.error = Some("操作已处理；远程文件或 Git 访问关闭，协作内容已隐藏".into());
+    }
+    Ok(Json(c))
+}
+#[derive(Deserialize)]
+struct ToolCall {
+    name: String,
+    arguments: Value,
+}
+async fn collaboration_tool(
+    State(web): State<Web>,
+    headers: axum::http::HeaderMap,
+    Json(call): Json<ToolCall>,
+) -> Result<Json<Value>, ApiError> {
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .filter(|s| s.len() == 64)
+        .ok_or_else(|| {
+            ApiError::Message(StatusCode::UNAUTHORIZED, "本轮工具授权缺失或失效".into())
+        })?
+        .to_owned();
+    blocking(move || web.collaborations.call(&token, &call.name, call.arguments)).await
+}
+
+fn collaboration_remote_access(source: &RequestSource) -> Result<(), ApiError> {
+    // Helper activity includes source material and diffs: honor both privacy switches.
+    if !source.allows_file_access() {
+        return Err(ApiError::RemoteFileAccessDisabled);
+    }
+    if source.is_remote() && !crate::settings::remote_git_access() {
+        return Err(ApiError::RemoteGitAccessDisabled);
+    }
+    Ok(())
 }

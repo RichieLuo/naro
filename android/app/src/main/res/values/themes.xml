@@ -1,0 +1,7 @@
+<resources>
+    <style name="NaroTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowBackground">@android:color/white</item>
+    </style>
+</resources>

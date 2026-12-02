@@ -19,6 +19,11 @@ use std::{
     path::Path,
 };
 
+mod agents;
+mod collaboration;
+pub(super) use agents::AgentInspection;
+pub(super) use collaboration::HelperForms;
+
 const COLUMN: f32 = 744.;
 const TITLE_BAR_HEIGHT: f32 = 38.;
 const WINDOW_BUTTONS_INSET: i8 = if cfg!(target_os = "macos") { 88 } else { 20 };
@@ -26,6 +31,7 @@ const QR_TARGET_SIZE: f32 = 200.;
 const COMPOSER_MIN_EDITOR_ROWS: usize = 2;
 const COMPOSER_MAX_EDITOR_HEIGHT: f32 = 172.;
 const ACTION_DIALOG_INSET: i8 = 22;
+const APPROVAL_DETAILS: &str = "approval details";
 
 fn action_menu_row(ui: &mut Ui, label: &str) -> bool {
     let label = Language::in_ui(ui).text(label);
@@ -69,40 +75,95 @@ fn action_dialog_primary(ui: &mut Ui, label: &str, enabled: bool) -> bool {
     .clicked()
 }
 
-fn render_approval(
-    ui: &mut Ui,
-    approval: &Approval,
-    mode: Option<&PermissionChoice>,
-    pending: bool,
-) -> Option<RunCommand> {
+fn approval_preview(approval: &Approval) -> (bool, Option<String>) {
+    let details = approval.details.trim();
+    let structured = details.starts_with(['{', '[']);
+    let input: serde_json::Value = if structured {
+        serde_json::from_str(details).unwrap_or_default()
+    } else {
+        serde_json::Value::Null
+    };
+    let raw = &input["rawInput"];
+    let command = [
+        &raw["CommandLine"],
+        &raw["command"],
+        &input["CommandLine"],
+        &input["command"],
+    ]
+    .into_iter()
+    .filter_map(serde_json::Value::as_str)
+    .map(str::trim)
+    .find(|text| !text.is_empty());
+    let is_command = command.is_some()
+        || input["kind"] == "execute"
+        || input["name"] == "run_command"
+        || matches!(approval.title.as_str(), "Bash" | "Codex 请求执行命令");
+    let summary = command
+        .or_else(|| {
+            [
+                &raw["toolSummary"],
+                &raw["description"],
+                &input["description"],
+                &input["file_path"],
+                &input["path"],
+                &input["pattern"],
+                &input["url"],
+                &input["plan"],
+            ]
+            .into_iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(str::trim)
+            .find(|text| !text.is_empty())
+        })
+        .or_else(|| {
+            (!structured).then(|| {
+                let plain = details.strip_prefix("命令\n").unwrap_or(details);
+                plain.split("\n\n").next().unwrap_or_default()
+            })
+        })
+        .filter(|text| !text.is_empty())
+        .map(|text| {
+            let mut line = engine::short(text, 241);
+            if line.chars().count() > 240 {
+                line.pop();
+                line.push('…');
+            }
+            line
+        });
+    (is_command, summary)
+}
+
+fn render_approval(ui: &mut Ui, approval: &Approval, pending: bool) -> Option<RunCommand> {
     let palette = Palette::of(ui);
     let language = Language::in_ui(ui);
-    surface(palette, palette.notice, Margin::same(13))
+    let (is_command, summary) = approval_preview(approval);
+    surface(palette, palette.notice, Margin::same(10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(
-                RichText::new(language.format(
+            let title = if is_command {
+                language.text("运行命令").to_owned()
+            } else {
+                language.format(
                     "确认操作 · {title}",
                     &[("title", language.text(&approval.title))],
-                ))
-                .strong(),
-            );
-            if let Some(mode) = mode {
-                ui.label(
-                    RichText::new(language.format(
-                        "当前回复使用{mode}。",
-                        &[("mode", language.text(&mode.label))],
-                    ))
-                    .color(palette.muted)
-                    .size(12.),
-                );
+                )
+            };
+            ui.add(Label::new(RichText::new(title).strong()).truncate());
+            let details_label = language.text("查看审批详情");
+            let mut text =
+                RichText::new(summary.as_deref().unwrap_or(details_label)).color(palette.accent);
+            if is_command && summary.is_some() {
+                text = text.monospace();
             }
-            egui::ScrollArea::vertical()
-                .id_salt(&approval.id)
-                .max_height(150.)
-                .show(ui, |ui| {
-                    ui.label(RichText::new(&approval.details).monospace());
+            if ui
+                .add(Button::new(text).truncate().frame_when_inactive(false))
+                .on_hover_text(details_label)
+                .clicked()
+            {
+                ui.ctx().data_mut(|data| {
+                    data.insert_temp(egui::Id::new(APPROVAL_DETAILS), approval.id.clone());
                 });
+            }
 
             let mut decision = None;
             ui.horizontal_wrapped(|ui| {
@@ -135,9 +196,78 @@ fn render_approval(
         .inner
 }
 
+fn show_approval_details(
+    ctx: &egui::Context,
+    approval: Option<&Approval>,
+    mode: Option<&PermissionChoice>,
+) {
+    let id = egui::Id::new(APPROVAL_DETAILS);
+    let Some(open) = ctx.data(|data| data.get_temp::<String>(id)) else {
+        return;
+    };
+    let Some(approval) = approval.filter(|approval| approval.id == open) else {
+        ctx.data_mut(|data| data.remove::<String>(id));
+        return;
+    };
+    let palette = Palette::from_context(ctx);
+    let screen = ctx.content_rect();
+    let modal = egui::Modal::new(id.with(&approval.id))
+        .frame(popup(palette, Margin::same(16)).corner_radius(16))
+        .backdrop_color(palette.backdrop)
+        .show(ctx, |ui| {
+            let language = Language::in_ui(ui);
+            ui.set_width((screen.width() - 56.).clamp(1., 640.));
+            let close = ui
+                .horizontal(|ui| {
+                    ui.label(RichText::new(language.text("审批详情")).strong().size(17.));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        Icon::Close
+                            .button(ui, language.text("关闭"), palette.muted)
+                            .clicked()
+                    })
+                    .inner
+                })
+                .inner;
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, true])
+                .max_height((screen.height() - 120.).max(1.))
+                .show(ui, |ui| {
+                    if !approval.title.is_empty() && !approval.details.contains(&approval.title) {
+                        ui.add(
+                            Label::new(RichText::new(language.text(&approval.title)).strong())
+                                .wrap(),
+                        );
+                    }
+                    if let Some(mode) = mode {
+                        ui.label(
+                            RichText::new(language.format(
+                                "当前回复使用{mode}。",
+                                &[("mode", language.text(&mode.label))],
+                            ))
+                            .color(palette.muted)
+                            .size(12.),
+                        );
+                    }
+                    if !approval.details.is_empty() {
+                        ui.add(
+                            Label::new(RichText::new(&approval.details).monospace())
+                                .wrap()
+                                .selectable(true),
+                        );
+                    }
+                });
+            close
+        });
+    if modal.inner || modal.should_close() {
+        ctx.data_mut(|data| data.remove::<String>(id));
+    }
+}
+
 enum ActionDialogChoice {
     Submit(engine::SessionAction),
     Command(String),
+    SaveTurnSettings(StartupDraft),
     Close,
 }
 
@@ -162,6 +292,7 @@ fn action_dialog_header(ui: &mut Ui, dialog: &ActionDialog) -> bool {
         ActionBody::Review { .. } => Icon::Code,
         ActionBody::Rewind { .. } => Icon::Refresh,
         ActionBody::Context => Icon::Usage,
+        ActionBody::TurnSettings(_) => Icon::Sliders,
         ActionBody::Extensions { .. } => Icon::Terminal,
         ActionBody::Confirm { .. } => Icon::Folder,
     };
@@ -252,6 +383,12 @@ fn action_dialog_footer(
                             choice = Some(ActionDialogChoice::Submit(A::Rename {
                                 name: name.trim().into(),
                             }));
+                        }
+                    }
+                    ActionBody::TurnSettings(startup) => {
+                        dismiss = "取消";
+                        if action_dialog_primary(ui, language.text("保存"), !busy) {
+                            choice = Some(ActionDialogChoice::SaveTurnSettings(startup.clone()));
                         }
                     }
                     ActionBody::Goal {
@@ -811,7 +948,9 @@ impl PairingQr {
         // Align the image to whole physical pixels so each module has crisp, even edges.
         let pixels_per_point = ui.pixels_per_point();
         let modules = texture.size()[0] as f32;
-        let module_pixels = (QR_TARGET_SIZE * pixels_per_point / modules).round().max(1.);
+        let module_pixels = (QR_TARGET_SIZE * pixels_per_point / modules)
+            .round()
+            .max(1.);
         let side = modules * module_pixels / pixels_per_point;
         let size = vec2(side, side);
         let (tile, _) = ui.allocate_exact_size(size + vec2(8., 8.), egui::Sense::hover());
@@ -845,6 +984,82 @@ struct SessionGroup {
     rows: Vec<Session>,
 }
 
+#[derive(Clone, Copy, Default)]
+struct SidebarAttention {
+    reply: bool,
+    error: bool,
+    approval: bool,
+}
+
+impl SidebarAttention {
+    fn add(&mut self, entry: &SessionAttention) {
+        self.reply |= entry.unread_reply.is_some();
+        self.error |= entry.unread_error.is_some();
+        self.approval |= entry.pending_approval.is_some();
+    }
+
+    fn marks(self) -> impl Iterator<Item = SidebarMark> {
+        [
+            (self.reply, SidebarMark::Reply),
+            (self.error, SidebarMark::Error),
+            (self.approval, SidebarMark::Approval),
+        ]
+        .into_iter()
+        .filter_map(|(show, mark)| show.then_some(mark))
+    }
+
+    fn description(self, language: Language, label: &str) -> String {
+        let mut text = label.to_owned();
+        for mark in self.marks() {
+            text.push('\n');
+            text.push_str(language.text(mark.label()));
+        }
+        text
+    }
+}
+
+impl From<Option<&SessionAttention>> for SidebarAttention {
+    fn from(entry: Option<&SessionAttention>) -> Self {
+        let mut attention = Self::default();
+        if let Some(entry) = entry {
+            attention.add(entry);
+        }
+        attention
+    }
+}
+
+#[derive(Clone, Copy, Hash)]
+enum SidebarMark {
+    Reply,
+    Error,
+    Approval,
+}
+
+impl SidebarMark {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Reply => "未读回复",
+            Self::Error => "会话出错",
+            Self::Approval => "权限待确认",
+        }
+    }
+
+    fn paint(self, painter: &egui::Painter, at: egui::Pos2, palette: Palette) {
+        match self {
+            Self::Reply => {
+                painter.circle_filled(at, 3.5, palette.accent);
+            }
+            Self::Error => {
+                let stroke = Stroke::new(1.4, palette.danger);
+                painter.circle_stroke(at, 5.5, stroke);
+                painter.line_segment([at - vec2(0., 2.5), at + vec2(0., 0.2)], stroke);
+                painter.circle_filled(at + vec2(0., 2.5), 0.8, palette.danger);
+            }
+            Self::Approval => Icon::Lock.paint(painter, at, palette.approval),
+        }
+    }
+}
+
 pub(super) struct QuestionForm {
     pub(super) id: String,
     open: bool,
@@ -852,7 +1067,7 @@ pub(super) struct QuestionForm {
     pub(super) error: Option<String>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct QuestionDraft {
     selected: BTreeSet<usize>,
     use_custom: bool,
@@ -920,7 +1135,12 @@ impl QuestionDraft {
         let mut answers: Vec<_> = self
             .selected
             .iter()
-            .map(|&index| question.options[index].label.clone())
+            .filter_map(|&index| {
+                question
+                    .options
+                    .get(index)
+                    .map(|option| option.label.clone())
+            })
             .collect();
         if self.use_custom {
             let value = self.custom.trim();
@@ -981,7 +1201,7 @@ impl Desktop {
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
-                    .fill(palette.paper)
+                    .fill(palette.conversation)
                     .inner_margin(Margin::symmetric(20, 16)),
             )
             .show(ctx, |ui| {
@@ -990,16 +1210,41 @@ impl Desktop {
         if (composer.response.rect.bottom() - chat_bounds.bottom()).abs() > 0.5 {
             ctx.request_repaint();
         }
-        egui::CentralPanel::default()
+        if let Some(error) = self
+            .active_attention()
+            .and_then(|entry| entry.unread_error.clone())
+        {
+            self.view.attention_error = Some(error);
+        }
+        if self.view.run.is_none()
+            && self.view.snapshot.is_none()
+            && let Some(entry) = self.active_attention()
+            && entry.session_id.is_none()
+            && let Some(reply) = &entry.unread_reply
+            && self.view.attention_run.as_ref() == Some(reply)
+            && self.view.last_finished.as_ref() == Some(reply)
+        {
+            self.view.unavailable_attention_reply = Some(reply.clone());
+        }
+        let conversation_visible = egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(palette.paper)
+                    .fill(palette.conversation)
                     .inner_margin(Margin::symmetric(20, 0)),
             )
             .show(ctx, |ui| {
+                if self.view.history_loading
+                    && !self.view.history_loaded
+                    && self.view.run.is_none()
+                    && self.view.snapshot.is_none()
+                    && self.view.outgoing.is_empty()
+                {
+                    centered_loading(ui, "正在读取原会话…");
+                    return false;
+                }
                 let empty = self.view.is_new();
                 let menu_press = chat_menu::begin(ui, ui.max_rect());
-                egui::ScrollArea::vertical()
+                let chat = egui::ScrollArea::vertical()
                     .id_salt(("chat", self.epoch))
                     .stick_to_bottom(!empty || !self.view.outgoing.is_empty())
                     .auto_shrink([false, false])
@@ -1028,7 +1273,17 @@ impl Desktop {
                         .map_or_else(|| self.folder.clone(), |session| session.cwd.clone());
                     self.files.open(ctx, path, &cwd);
                 }
-            });
+                !empty
+                    && chat.content_size.y - chat.state.offset.y - chat.inner_rect.height() <= 24.
+            })
+            .inner;
+        let snapshot = self.view.snapshot.as_ref();
+        show_approval_details(
+            ctx,
+            snapshot.and_then(|snapshot| snapshot.approval.as_ref()),
+            snapshot.and_then(|snapshot| snapshot.active_permission_mode.as_ref()),
+        );
+        self.paint_agent_inspection(ctx);
         self.devices(ctx);
         self.privacy_modal(ctx);
         self.pending_pairing_modal(ctx);
@@ -1038,6 +1293,7 @@ impl Desktop {
             self.questions(ctx);
         }
         self.paint_action_dialog(ctx);
+        self.paint_collaboration_modal(ctx);
         if let Some(command) = self.git.show_diff_modal(ctx) {
             self.handle_git_command(ctx, command);
         }
@@ -1058,6 +1314,9 @@ impl Desktop {
                 self.attachment_picker = None;
             }
         }
+        if conversation_visible {
+            self.acknowledge_visible_attention(ctx);
+        }
     }
 
     fn header_drag_area(&self, ui: &Ui) {
@@ -1065,11 +1324,18 @@ impl Desktop {
         window_drag_area(ui, rect);
         #[cfg(target_os = "windows")]
         if let Some(title_bar) = &self.windows_title_bar {
-            title_bar.header_drag.set(rect * ui.ctx().pixels_per_point());
+            title_bar
+                .header_drag
+                .set(rect * ui.ctx().pixels_per_point());
         }
     }
 
-    fn conversation_header(&mut self, ctx: &egui::Context, show_sidebar: bool, header: &WindowHeader) {
+    fn conversation_header(
+        &mut self,
+        ctx: &egui::Context,
+        show_sidebar: bool,
+        header: &WindowHeader,
+    ) {
         let palette = Palette::from_context(ctx);
         let language = self.language;
         let inset = if show_sidebar {
@@ -1202,6 +1468,8 @@ impl Desktop {
             local_files: Vec::new(),
             startup: self.view.startup.clone(),
             withdrawn: false,
+            provider: None,
+            selection: None,
         });
         self.restore_composer_focus = true;
     }
@@ -1213,12 +1481,20 @@ impl Desktop {
             ui.close();
             return;
         }
+        let ready = !self.view.busy() && !self.native_pending();
+        if ui
+            .add_enabled_ui(ready, |ui| action_menu_row(ui, "本轮设置"))
+            .inner
+        {
+            self.open_action(ActionBody::TurnSettings(self.view.startup.clone()));
+            ui.close();
+            return;
+        }
         if self.view.provider == Provider::Antigravity {
             return;
         }
         ui.separator();
         let language = self.language;
-        let ready = !self.view.busy() && !self.native_pending();
         if !ready {
             ui.label(
                 RichText::new(language.text("运行或操作结束后可用"))
@@ -1359,15 +1635,22 @@ impl Desktop {
                 }
             });
 
-        if modal.should_close() || matches!(&modal.inner, Some(ActionDialogChoice::Close)) {
+        if modal.should_close() {
             self.restore_composer_focus = true;
-        } else if let Some(ActionDialogChoice::Command(command)) = modal.inner {
-            self.stage_command(command);
-        } else {
-            self.action_dialog = Some(dialog);
-            if let Some(ActionDialogChoice::Submit(action)) = modal.inner {
+            return;
+        }
+        match modal.inner {
+            Some(ActionDialogChoice::Close) => self.restore_composer_focus = true,
+            Some(ActionDialogChoice::Command(command)) => self.stage_command(command),
+            Some(ActionDialogChoice::SaveTurnSettings(startup)) => {
+                self.view.startup = startup;
+                self.restore_composer_focus = true;
+            }
+            Some(ActionDialogChoice::Submit(action)) => {
+                self.action_dialog = Some(dialog);
                 self.request_native_action(ctx, action);
             }
+            None => self.action_dialog = Some(dialog),
         }
     }
 
@@ -1526,6 +1809,13 @@ impl Desktop {
                             .color(palette.muted),
                     );
                 }
+            }
+            ActionBody::TurnSettings(startup) => {
+                let cwd = self
+                    .remote
+                    .is_none()
+                    .then_some(dialog.session.cwd.as_path());
+                startup_settings(ui, startup, dialog.session.provider, false, cwd);
             }
             ActionBody::Extensions { result, full } => {
                 if let Some(value) = result {
@@ -1788,6 +2078,7 @@ impl Desktop {
                         .clicked()
                         {
                             self.refresh_inventory(ctx, true);
+                            self.collaborations.refresh(ctx);
                         }
                     });
                 });
@@ -1838,7 +2129,7 @@ impl Desktop {
                                 self.quota_dialog = true;
                                 self.showing_account_quota = false;
                                 self.quota_provider = self.view.provider;
-                                self.load_token_usage(ctx);
+                                self.load_token_usage(ctx, false);
                                 ctx.memory_mut(|memory| memory.stop_text_input());
                             }
                             let settings = Button::new((
@@ -1960,6 +2251,11 @@ impl Desktop {
                 .max_height(180.)
                 .show(ui, |ui| {
                     for (index, hit) in self.native_search.hits.iter().enumerate() {
+                        if hit["thread"]["id"].as_str().is_some_and(|id| {
+                            self.collaborations.contains_session(Provider::Codex, id)
+                        }) {
+                            continue;
+                        }
                         ui.push_id(index, |ui| {
                             let row = &hit["thread"];
                             let title = row["name"]
@@ -1994,33 +2290,15 @@ impl Desktop {
                 let query = self.native_search.query.clone();
                 self.park_outgoing();
                 self.begin_navigation();
-                let epoch = self.epoch;
                 self.view = View::new(Provider::Codex);
-                self.view.id = Some(id.clone());
+                self.view.id = Some(id);
+                self.restore_cached_history();
                 self.restore_outgoing(ctx);
                 self.action_dialog = None;
                 self.note = None;
                 self.load_models(ctx, Provider::Codex, false);
                 self.restore_permission_mode(ctx);
-                self.background(ctx, move |workspace| {
-                    let result = workspace.history(Provider::Codex, &id, true).map(
-                        |(session, mut history)| {
-                            // A match is an optional landing aid. Failure to find it must
-                            // not hide a successfully loaded session.
-                            if let Ok(occurrence) = workspace.occurrences(&session, &query)
-                                && let Some(turn) = occurrence["data"][0]["turnId"].as_str()
-                                && let Some(index) = history
-                                    .messages
-                                    .iter()
-                                    .position(|message| message.turn_id.as_deref() == Some(turn))
-                            {
-                                history.messages.drain(..index);
-                            }
-                            (session, history)
-                        },
-                    );
-                    Update::Transcript(epoch, result, false)
-                });
+                self.request_history(ctx, false, Some(query));
             }
         });
     }
@@ -2055,10 +2333,15 @@ impl Desktop {
             .collect();
         let mut sessions: Vec<_> = self
             .inventories
-            .iter()
-            .filter(|(provider, _)| self.filters.is_none_or(|filter| filter == **provider))
-            .filter_map(|(_, list)| list.as_ref().ok())
+            .values()
+            .filter_map(|list| list.as_ref().ok())
             .flat_map(|list| &list.sessions)
+            .filter(|row| {
+                self.filters.is_none_or(|filter| {
+                    row.provider == filter || row.linked_providers.contains(&filter)
+                })
+            })
+            .filter(|row| !self.collaborations.contains_session(row.provider, &row.id))
             .collect();
         sessions.sort_by_key(|row| std::cmp::Reverse(row.updated));
         let mut project_indices = HashMap::new();
@@ -2117,31 +2400,87 @@ impl Desktop {
             .running
             .iter()
             .filter(|row| self.filters.is_none_or(|filter| filter == row.provider))
+            .filter(|row| !self.collaborations.contains_run(row))
             .cloned()
             .collect::<Vec<_>>();
+        let extra_attention = self
+            .attention
+            .iter()
+            .filter(|entry| self.filters.is_none_or(|filter| filter == entry.provider))
+            .filter(|entry| query.is_empty() || entry.title.to_lowercase().contains(&query))
+            .filter(|entry| !running.iter().any(|run| run.id == entry.run_id))
+            .filter(|entry| {
+                entry.session_id.as_ref().is_none_or(|id| {
+                    !self.collaborations.contains_session(entry.provider, id)
+                        && !self
+                            .inventories
+                            .get(&entry.provider)
+                            .is_some_and(|inventory| {
+                                inventory.as_ref().is_ok_and(|inventory| {
+                                    inventory.sessions.iter().any(|row| row.id == *id)
+                                })
+                            })
+                })
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let loading = self
+            .inventory_pending
+            .iter()
+            .any(|provider| self.filters.is_none_or(|filter| filter == *provider));
+        let loading_text = if self.remote.is_some() {
+            "正在读取会话…"
+        } else {
+            "正在读取本机历史…"
+        };
+        if loading && projects.is_empty() && running.is_empty() && extra_attention.is_empty() {
+            centered_loading(ui, loading_text);
+            return;
+        }
         egui::ScrollArea::vertical()
             .id_salt("session rows")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                for run in running {
+                for run in &running {
+                    let attention = self.attention.iter().find(|entry| {
+                        entry.provider == run.provider
+                            && (entry.run_id == run.id
+                                || run
+                                    .session_id
+                                    .as_ref()
+                                    .is_some_and(|id| entry.session_id.as_ref() == Some(id)))
+                    });
                     if sidebar_row(
                         ui,
                         &run.title,
-                        run.provider.label(),
+                        run.active_provider.unwrap_or(run.provider).label(),
                         self.view.run.as_ref() == Some(&run.id),
                         0.,
                         true,
+                        SidebarAttention::from(attention),
                     ) {
-                        self.open_run(ctx, run);
+                        self.open_run(ctx, run.clone());
                     }
                 }
-                if projects.is_empty() {
-                    let text = if !self.inventory_pending.is_empty() {
-                        language.text(if self.remote.is_some() {
-                            "正在读取会话…"
-                        } else {
-                            "正在读取本机历史…"
-                        })
+                for entry in &extra_attention {
+                    let selected = self.active_attention().is_some_and(|active| {
+                        active.provider == entry.provider && active.run_id == entry.run_id
+                    });
+                    if sidebar_row(
+                        ui,
+                        &entry.title,
+                        entry.provider.label(),
+                        selected,
+                        0.,
+                        false,
+                        SidebarAttention::from(Some(entry)),
+                    ) {
+                        self.open_attention(ctx, entry.clone());
+                    }
+                }
+                if projects.is_empty() && running.is_empty() && extra_attention.is_empty() {
+                    let text = if loading {
+                        language.text(loading_text)
                     } else if !query.is_empty() {
                         language.text("没有匹配的会话")
                     } else {
@@ -2186,6 +2525,14 @@ impl Desktop {
                         state.set_open(true);
                     }
                     let openness = state.openness(ctx);
+                    let mut project_attention = SidebarAttention::default();
+                    if !state.is_open() {
+                        for row in &rows {
+                            if let Some(entry) = self.session_attention(row) {
+                                project_attention.add(entry);
+                            }
+                        }
+                    }
                     ui.push_id(key, |ui| {
                         let background = ui.painter().add(egui::Shape::Noop);
                         let row = ui.allocate_ui_with_layout(
@@ -2206,20 +2553,44 @@ impl Desktop {
                                         &[("project", &project_name)],
                                     ),
                                 );
-                                let header = Button::new((
+                                let mut atoms = Atoms::new((
                                     Icon::Right.atom(),
                                     Icon::Folder.atom(),
                                     RichText::new(&project_name).size(13.),
                                     Atom::grow(),
-                                ))
-                                .min_size(vec2(ui.available_width(), 30.))
-                                .truncate()
-                                .frame_when_inactive(false)
-                                .atom_ui(ui);
+                                ));
+                                for mark in project_attention.marks() {
+                                    atoms.push_right(Atom::custom(
+                                        egui::Id::new(mark),
+                                        vec2(16., 16.),
+                                    ));
+                                }
+                                let header = Button::new(atoms)
+                                    .min_size(vec2(ui.available_width(), 30.))
+                                    .truncate()
+                                    .frame_when_inactive(false)
+                                    .atom_ui(ui);
                                 Icon::paint_chevron_in(ui, &header, openness, palette.muted);
                                 Icon::Folder.paint_in(ui, &header, palette.muted);
-                                let header =
-                                    header.response.on_hover_text(path.display().to_string());
+                                for mark in project_attention.marks() {
+                                    if let Some((_, rect)) = header
+                                        .custom_rects()
+                                        .find(|(id, _)| *id == egui::Id::new(mark))
+                                    {
+                                        mark.paint(ui.painter(), rect.center(), palette);
+                                    }
+                                }
+                                header.response.widget_info(|| {
+                                    WidgetInfo::labeled(
+                                        WidgetType::Button,
+                                        header.response.enabled(),
+                                        project_attention.description(language, &project_name),
+                                    )
+                                });
+                                let header = header.response.on_hover_text(
+                                    project_attention
+                                        .description(language, &path.display().to_string()),
+                                );
                                 (header, new_session)
                             },
                         );
@@ -2276,13 +2647,27 @@ impl Desktop {
                         for row in rows {
                             let selected = self.view.provider == row.provider
                                 && self.view.id.as_ref() == Some(&row.id);
+                            let is_running = running.iter().any(|run| {
+                                run.provider == row.provider
+                                    && run.session_id.as_ref() == Some(&row.id)
+                            });
+                            let provider_label = if row.linked_providers.len() > 1 {
+                                row.linked_providers
+                                    .iter()
+                                    .map(|provider| provider.label())
+                                    .collect::<Vec<_>>()
+                                    .join(" · ")
+                            } else {
+                                row.active_provider.unwrap_or(row.provider).label().to_owned()
+                            };
                             if sidebar_row(
                                 ui,
                                 &row.title,
-                                row.provider.label(),
+                                &provider_label,
                                 selected,
                                 17.,
-                                false,
+                                is_running,
+                                SidebarAttention::from(self.session_attention(&row)),
                             ) {
                                 self.open(ctx, row);
                             }
@@ -2293,10 +2678,21 @@ impl Desktop {
             });
     }
 
+    fn session_attention(&self, session: &Session) -> Option<&SessionAttention> {
+        self.attention.iter().find(|entry| {
+            entry.provider == session.provider && entry.session_id.as_ref() == Some(&session.id)
+        })
+    }
+
     fn new_session_form(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         let palette = Palette::of(ui);
         let language = Language::in_ui(ui);
         ui.label(RichText::new(language.text("新建会话")).size(31.));
+        ui.label(
+            RichText::new("直接发送即可开始普通对话；输入区可选允许当前智能体按需使用帮手。")
+                .small()
+                .color(palette.muted),
+        );
         ui.add_space(16.);
         ui.add_enabled_ui(!self.view.pending(), |ui| {
             ui.label(
@@ -2418,12 +2814,8 @@ impl Desktop {
                     );
                     if button.clicked() && !active {
                         self.view.clear_startup_settings();
-                        self.view.provider = provider;
                         self.view.project_id = None;
-                        self.restore_model_preference();
-                        self.restore_permission_mode(ctx);
-                        self.view.collaboration_mode = None;
-                        self.load_models(ctx, provider, false);
+                        self.select_target_provider(ctx, provider);
                     }
                 }
             });
@@ -2452,7 +2844,12 @@ impl Desktop {
             .session
             .as_ref()
             .map_or(self.folder.as_path(), |session| session.cwd.as_path());
-        if let Some(warning) = &self.view.transcript.warning {
+        if let Some(warning) = self
+            .view
+            .history_request_warning
+            .as_ref()
+            .or(self.view.transcript.warning.as_ref())
+        {
             ui.label(
                 RichText::new(language.text(warning))
                     .color(palette.warn)
@@ -2473,6 +2870,8 @@ impl Desktop {
                     .size(12.),
             );
         }
+        let agents = self.view.agents();
+        let mut selected_agent = None;
         for (index, entry) in self.view.transcript.messages.iter().enumerate().skip(shown) {
             ui.push_id(("message", index), |ui| match entry.role {
                 Role::User => {
@@ -2485,6 +2884,11 @@ impl Desktop {
                     render_prompt(ui, &entry.text);
                 }
                 Role::Assistant => {
+                    render_reply_meta(
+                        ui,
+                        entry.provider.or(Some(self.view.provider)),
+                        entry.model.as_deref(),
+                    );
                     let file_links = ReplyFileLinks::new(cwd, self.remote.as_ref(), &entry.work);
                     for step in entry
                         .work
@@ -2501,14 +2905,17 @@ impl Desktop {
                             file_links,
                         );
                     }
-                    render_reply(
+                    if let Some(agent) = render_reply(
                         ui,
                         &mut self.markdown,
                         &mut self.files,
                         &entry.text,
                         &entry.work,
                         file_links,
-                    );
+                        Some(&agents),
+                    ) {
+                        selected_agent = Some(agent);
+                    }
                     if let Some(client) = &self.remote {
                         self.thumbnails.show(
                             ui,
@@ -2520,12 +2927,43 @@ impl Desktop {
             });
             ui.add_space(10.);
         }
+        if let Some(agent) = selected_agent {
+            self.view.agent_inspection = Some(AgentInspection::new(agent));
+        }
         self.render_live(ui);
+        if self.view.unavailable_attention_reply.is_some() {
+            ui.label(
+                RichText::new(language.text("回复已完成，原会话未保存"))
+                    .color(palette.muted)
+                    .size(13.),
+            );
+        }
+        if let Some(error) = &self.view.attention_error
+            && !self
+                .view
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.run.id == error.run_id && snapshot.error.is_some())
+        {
+            ui.label(RichText::new(language.text(&error.message)).color(palette.danger));
+        }
         self.render_outgoing(ui);
+        if self.view.run.is_some() && self.view.snapshot.is_none() {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(14.).color(palette.accent));
+                ui.label(
+                    RichText::new(language.text("正在回复"))
+                        .color(palette.muted)
+                        .size(13.),
+                );
+            });
+        }
+        self.conversation_collaboration(ui);
     }
 
     fn render_outgoing(&mut self, ui: &mut Ui) {
         let mut edit = None;
+        let mut retry = None;
         for message in &self.view.outgoing {
             // Once the host publishes a queued message, its snapshot supplies the bubble.
             if message.failure.is_none()
@@ -2550,21 +2988,26 @@ impl Desktop {
                 self.thumbnails.show(ui, &images, Role::User);
                 render_prompt_files(ui, &message.draft.local_files);
                 let status = match &message.failure {
-                    Some(failure) => PromptDelivery {
+                    Some(failure) => PromptDelivery::Notice {
                         label: failure.label(),
                         detail: Some(&failure.detail),
                         failed: true,
                         editable: !self.view.pending(),
+                        retryable: !self.view.pending() && !self.view.stopping,
                     },
-                    None => PromptDelivery::sending(),
+                    None => PromptDelivery::Sending,
                 };
-                if render_prompt_with_delivery(ui, &message.draft.text, Some(status)) {
-                    edit = Some(message.draft.clone());
+                match render_prompt_with_delivery(ui, &message.draft.text, Some(status)) {
+                    PromptDeliveryAction::Edit => edit = Some(message.draft.clone()),
+                    PromptDeliveryAction::Retry => retry = Some(message.id),
+                    PromptDeliveryAction::None => {}
                 }
             });
             ui.add_space(10.);
         }
-        if let Some(mut draft) = edit {
+        if let Some(id) = retry {
+            self.retry_outgoing(ui.ctx(), id);
+        } else if let Some(mut draft) = edit {
             draft.startup.clone_from(&self.view.startup);
             self.view.show_draft(draft);
             self.restore_composer_focus = true;
@@ -2575,6 +3018,15 @@ impl Desktop {
         let palette = Palette::of(ui);
         let language = Language::in_ui(ui);
         let Some(snapshot) = &self.view.snapshot else {
+            if let Some(elapsed_ms) = self.view.finished_turn_elapsed_ms
+                && !self.view.busy()
+            {
+                ui.label(
+                    RichText::new(language.elapsed(elapsed_ms / 1000, false))
+                        .color(palette.muted)
+                        .size(13.),
+                );
+            }
             return;
         };
         let remote = self
@@ -2612,6 +3064,8 @@ impl Desktop {
             snapshot.local_files.as_slice(),
             0,
         );
+        let agents = self.view.agents();
+        let mut selected_agent = None;
         for (after, prompt, images, files, image_start) in std::iter::once(first).chain(follow_ups)
         {
             ui.push_id((&snapshot.run.id, after), |ui| {
@@ -2633,11 +3087,12 @@ impl Desktop {
                     render_prompt_with_delivery(
                         ui,
                         prompt,
-                        delivery_unconfirmed.then_some(PromptDelivery {
+                        delivery_unconfirmed.then_some(PromptDelivery::Notice {
                             label: "发送未确认",
                             detail: snapshot.error.as_deref(),
                             failed: true,
                             editable: false,
+                            retryable: false,
                         }),
                     );
                 }
@@ -2657,14 +3112,20 @@ impl Desktop {
                     }
                 }
                 if let Some(reply) = replies.iter().find(|reply| reply.after == after) {
-                    render_reply(
+                    if !reply.text.is_empty() || !reply.work.is_empty() {
+                        render_reply_meta(ui, reply.provider, reply.model.as_deref());
+                    }
+                    if let Some(agent) = render_reply(
                         ui,
                         &mut self.markdown,
                         &mut self.files,
                         &reply.text,
                         reply.work,
                         ReplyFileLinks::new(cwd, self.remote.as_ref(), reply.work),
-                    );
+                        Some(&agents),
+                    ) {
+                        selected_agent = Some(agent);
+                    }
                     if let Some((client, _)) = remote {
                         self.thumbnails.show(
                             ui,
@@ -2674,6 +3135,9 @@ impl Desktop {
                     }
                 }
             });
+        }
+        if let Some(agent) = selected_agent {
+            self.view.agent_inspection = Some(AgentInspection::new(agent));
         }
         for entry in snapshot
             .follow_ups
@@ -2703,31 +3167,44 @@ impl Desktop {
                 render_prompt_with_delivery(
                     ui,
                     &entry.prompt,
-                    Some(PromptDelivery {
+                    Some(PromptDelivery::Notice {
                         label,
                         detail: entry.error.as_deref(),
                         failed: entry.delivery == Delivery::Unsent,
                         editable: false,
+                        retryable: false,
                     }),
                 );
             });
             ui.add_space(10.);
         }
-        if snapshot.status == Status::Running {
-            ui.horizontal(|ui| {
-                ui.add(egui::Spinner::new().size(14.).color(palette.accent));
-                ui.label(
-                    RichText::new(language.text(&snapshot.activity))
-                        .color(palette.muted)
-                        .size(13.),
-                );
+        let running = snapshot.status == Status::Running;
+        let activity = match snapshot.status {
+            Status::Running if snapshot.activity.is_empty() => Some("正在回复"),
+            Status::Running => Some(snapshot.activity.as_str()),
+            Status::Stopped => Some("已停止"),
+            _ => None,
+        };
+        if activity.is_some() || snapshot.turn_elapsed_ms.is_some() {
+            ui.horizontal_wrapped(|ui| {
+                if running {
+                    ui.add(egui::Spinner::new().size(14.).color(palette.accent));
+                }
+                if let Some(activity) = activity {
+                    ui.label(
+                        RichText::new(language.text(activity))
+                            .color(palette.muted)
+                            .size(13.),
+                    );
+                }
+                if let Some(elapsed_ms) = snapshot.turn_elapsed_ms {
+                    ui.label(
+                        RichText::new(language.elapsed(elapsed_ms / 1000, running))
+                            .color(palette.muted)
+                            .size(13.),
+                    );
+                }
             });
-        } else if snapshot.status == Status::Stopped {
-            ui.label(
-                RichText::new(language.text("已停止"))
-                    .color(palette.muted)
-                    .size(13.),
-            );
         }
         if !initial_delivery_unconfirmed(snapshot)
             && let Some(error) = &snapshot.error
@@ -2735,12 +3212,7 @@ impl Desktop {
             ui.label(RichText::new(language.text(error)).color(palette.warn));
         }
         if let Some(approval) = &snapshot.approval
-            && let Some(command) = render_approval(
-                ui,
-                approval,
-                snapshot.active_permission_mode.as_ref(),
-                self.run_command_pending,
-            )
+            && let Some(command) = render_approval(ui, approval, self.run_command_pending)
         {
             self.run_command(ui.ctx(), snapshot.run.id.clone(), command);
         }
@@ -2773,7 +3245,8 @@ impl Desktop {
             None
         };
         let running = snapshot.status == Status::Running && !self.view.stopping;
-        let can_steer = snapshot.run.provider.supports_steering();
+        let active_provider = snapshot.run.active_provider.unwrap_or(snapshot.run.provider);
+        let can_steer = active_provider.supports_steering();
         let mut action = None;
         surface(palette, palette.soft, Margin::symmetric(11, 7))
             .corner_radius(12)
@@ -2792,6 +3265,8 @@ impl Desktop {
                         for entry in entries {
                             ui.push_id(&entry.id, |ui| {
                                 ui.separator();
+                                let entry_provider = entry.provider.unwrap_or(active_provider);
+                                let entry_can_steer = can_steer && entry_provider == active_provider;
                                 ui.horizontal(|ui| {
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if running {
@@ -2806,7 +3281,7 @@ impl Desktop {
                                                 action =
                                                     Some((entry.id.as_str(), Action::Withdraw));
                                             }
-                                            if can_steer
+                                            if entry_can_steer
                                                 && ui
                                                     .add_enabled(
                                                         !self.run_command_pending,
@@ -2828,13 +3303,19 @@ impl Desktop {
                                                 .join(" ");
                                             ui.add(Label::new(preview).truncate())
                                                 .on_hover_text(engine::cut(&entry.prompt, 1200));
-                                            let mut details = language.text("队列中").to_owned();
+                                            let mut detail_parts = vec![
+                                                entry_provider.label().to_owned(),
+                                            ];
+                                            if let Some(model) = &entry.model {
+                                                detail_parts.push(model.clone());
+                                            }
+                                            detail_parts.push(language.text("队列中").to_owned());
                                             for name in
                                                 entry.local_files.iter().map(LocalAttachment::name)
                                             {
-                                                details.push_str(" · ");
-                                                details.push_str(name);
+                                                detail_parts.push(name.to_owned());
                                             }
+                                            let details = detail_parts.join(" · ");
                                             ui.add(
                                                 Label::new(
                                                     RichText::new(&details)
@@ -2877,11 +3358,18 @@ impl Desktop {
         let editor_id = ui.make_persistent_id(("prompt", self.epoch));
         self.composer_focus = Some(editor_id);
         self.follow_up_queue(ui);
-        if self.restore_composer_focus && self.action_dialog.is_none() {
+        self.composer_agents(ui);
+        self.composer_collaboration(ui);
+        if self.restore_composer_focus
+            && self.action_dialog.is_none()
+            && !self.view.helper_authorization.open
+        {
             ctx.memory_mut(|memory| memory.request_focus(editor_id));
             self.restore_composer_focus = false;
         }
         let keyboard_enabled = self.action_dialog.is_none()
+            && self.view.agent_inspection.is_none()
+            && !self.view.helper_authorization.open
             && !self.pair_dialog
             && !self.quota_dialog
             && !self.thumbnails.is_preview_open()
@@ -2952,36 +3440,7 @@ impl Desktop {
                         spacing.button_padding.x = 8.;
                         self.composer_attachments(ui, editor_id);
                         self.permission_settings(ui, busy);
-                        if !self.view.is_new() && !running {
-                            let trigger = composer_tool(
-                                ui,
-                                Icon::Sliders,
-                                language.text("更多设置"),
-                                palette.muted,
-                            );
-                            egui::Popup::menu(&trigger)
-                                .align(egui::RectAlign::TOP_START)
-                                .frame(popup(palette, Margin::same(12)))
-                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                                .show(|ui| {
-                                    ui.set_width(300.);
-                                    ui.add_enabled_ui(!self.view.pending(), |ui| {
-                                        let local_cwd = self.remote.is_none().then(|| {
-                                            self.view
-                                                .session
-                                                .as_ref()
-                                                .map_or(self.folder.as_path(), |s| s.cwd.as_path())
-                                        });
-                                        startup_settings(
-                                            ui,
-                                            &mut self.view.startup,
-                                            self.view.provider,
-                                            false,
-                                            local_cwd,
-                                        )
-                                    });
-                                });
-                        }
+                        self.composer_collaboration_button(ui);
                     });
 
                     let has_draft = self.view.has_draft();
@@ -3210,7 +3669,7 @@ impl Desktop {
     fn model_settings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let palette = Palette::of(ui);
         let language = Language::in_ui(ui);
-        let provider = self.view.provider;
+        let provider = self.view.target_provider;
         let catalog = self.models.get(&provider);
         let choices = catalog.map_or(&[][..], |catalog| catalog.models.as_slice());
         let model_id = self.view.selected_model(catalog).map(str::to_owned);
@@ -3224,23 +3683,30 @@ impl Desktop {
             .iter()
             .find(|model| Some(&model.id) == model_id.as_ref());
         let fast_model = selected.filter(|model| model.fast_mode);
+        let needs_reselect_label = self.view.needs_model_reselect.clone().or_else(|| {
+            (catalog.is_some() && !pending && selected.is_none())
+                .then(|| model_id.clone())
+                .flatten()
+        });
         let speed_button_width = 36.;
-        let mut summary = vec![
-            selected
-                .map(|model| model.label.as_str())
-                .or(model_id.as_deref())
-                .unwrap_or(if pending && catalog.is_none() {
-                    language.text("正在读取模型…")
-                } else {
-                    language.text("选择模型")
-                }),
-        ];
+        let mut summary = vec![selected
+            .map(|model| model.label.as_str())
+            .or(model_id.as_deref())
+            .unwrap_or(if pending && catalog.is_none() {
+                language.text("正在读取模型…")
+            } else if self.view.needs_model_reselect.is_some() {
+                language.text("请重新选择模型")
+            } else {
+                language.text("选择模型")
+            })];
         if let Some(effort) = selected.and_then(|model| {
             model.reasoning_choice(self.view.selection.reasoning_effort.as_deref())
         }) {
             summary.push(language.text(&effort.label));
         }
-        if self.view.collaboration_mode == Some(CollaborationMode::Plan) {
+        if provider == Provider::Codex
+            && self.view.collaboration_mode == Some(CollaborationMode::Plan)
+        {
             summary.push(language.text(CollaborationMode::Plan.label()));
         }
         let caption = summary.join(" · ");
@@ -3271,9 +3737,11 @@ impl Desktop {
         let trigger = trigger.on_hover_text(description);
 
         let mut remember_selection = false;
+        let mut updated_speed = None;
+        let mut next_provider = None;
         if let Some(model) = fast_model {
             let fast = model
-                .speed_choice(self.view.selection.fast_mode)
+                .speed_choice(self.selected_fast_mode(catalog))
                 .unwrap_or(false);
             let icon = if fast {
                 Icon::LightningFilled
@@ -3294,7 +3762,9 @@ impl Desktop {
             let fast = if response.clicked() {
                 self.view.selection.model = Some(model.id.clone());
                 self.view.selection.fast_mode = Some(!fast);
+                self.view.needs_model_reselect = None;
                 remember_selection = true;
+                updated_speed = Some((model.id.clone(), !fast));
                 response.mark_changed();
                 !fast
             } else {
@@ -3323,7 +3793,7 @@ impl Desktop {
             .frame(popup(palette, Margin::same(12)))
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
-                ui.set_width(285.);
+                ui.set_width(300.);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(language.text("模型设置")).strong().size(15.));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -3338,18 +3808,64 @@ impl Desktop {
                             })
                             .inner
                             .clicked();
-                        if !pending && let Some(problem) = model_error.as_deref() {
-                            let message = language.text(problem);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(message).color(palette.warn).size(12.),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(message);
-                        }
                     });
                 });
+                ui.label(
+                    RichText::new(language.text("引擎"))
+                        .color(palette.muted)
+                        .size(12.),
+                );
+                ui.horizontal(|ui| {
+                    let width = (ui.available_width() - 2. * ui.spacing().item_spacing.x) / 3.;
+                    for option in Provider::ALL {
+                        let active = option == provider;
+                        let button = ui.add(
+                            Button::new(
+                                RichText::new(option.label())
+                                    .size(12.)
+                                    .color(if active { palette.accent } else { palette.ink }),
+                            )
+                            .min_size(vec2(width, 28.))
+                            .selected(active),
+                        );
+                        if button.clicked() && !active {
+                            next_provider = Some(option);
+                        }
+                    }
+                });
+                if !pending && let Some(problem) = model_error.as_deref() {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(language.text(problem))
+                                .color(palette.warn)
+                                .size(12.),
+                        )
+                        .wrap(),
+                    );
+                }
+                if let Some(missing) = needs_reselect_label.as_deref() {
+                    let message = language.format(
+                        "模型「{model}」当前不可用，请重新选择模型。",
+                        &[("model", missing)],
+                    );
+                    ui.add(
+                        egui::Label::new(RichText::new(message).color(palette.warn).size(12.))
+                            .wrap(),
+                    );
+                } else if catalog.is_some()
+                    && !pending
+                    && !choices.is_empty()
+                    && selected.is_none()
+                {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(language.text("请重新选择模型"))
+                                .color(palette.warn)
+                                .size(12.),
+                        )
+                        .wrap(),
+                    );
+                }
                 ui.label(
                     RichText::new(language.text("模型"))
                         .color(palette.muted)
@@ -3371,6 +3887,7 @@ impl Desktop {
                                     self.view.selection = ModelSelection::default();
                                 }
                                 self.view.selection.model = Some(model.id.clone());
+                                self.view.needs_model_reselect = None;
                                 remember_selection = true;
                             }
                         }
@@ -3410,14 +3927,22 @@ impl Desktop {
                         if let Some(effort) = effort_track(ui, &model.reasoning_efforts, selected) {
                             self.view.selection.reasoning_effort = Some(effort.id.clone());
                             self.view.selection.model = Some(model.id.clone());
+                            self.view.needs_model_reselect = None;
                             remember_selection = true;
                         }
                     }
                 }
             });
+        if let Some(option) = next_provider {
+            self.select_target_provider(ctx, option);
+            return;
+        }
         if remember_selection {
             self.model_preferences
                 .insert(provider, self.view.selection.clone());
+        }
+        if let Some((model, fast)) = updated_speed {
+            self.remember_conversation_speed(model, fast);
         }
         if opening || refresh {
             self.load_models(ctx, provider, refresh);
@@ -3427,7 +3952,7 @@ impl Desktop {
     fn permission_settings(&mut self, ui: &mut Ui, busy: bool) {
         let palette = Palette::of(ui);
         let language = Language::in_ui(ui);
-        let provider = self.view.provider;
+        let provider = self.view.target_provider;
         let Some(catalog) = self
             .models
             .get(&provider)
@@ -3595,7 +4120,7 @@ impl Desktop {
             Layout::left_to_right(Align::Center),
             |ui| {
                 back = ui.button(language.text("返回会话")).clicked();
-                ui.label(RichText::new(language.text("设置")).size(13.));
+                ui.label(RichText::new(language.text("设置")).size(13.5).strong());
                 self.header_drag_area(ui);
             },
         );
@@ -3611,21 +4136,22 @@ impl Desktop {
         let mut do_delete_account = false;
         let has_update = self.updates.has_update();
         egui::SidePanel::left("settings-tabs")
-            .exact_width(196.)
+            .exact_width(176.)
             .resizable(false)
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
                     .fill(palette.sidebar)
-                    .inner_margin(Margin::symmetric(13, 16)),
+                    .inner_margin(Margin::symmetric(10, 12)),
             )
             .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = vec2(6., 2.);
                 let width = ui.available_width();
                 for choice in SettingsTab::ALL {
                     let selected = page.tab == choice;
                     let button = Button::new((
                         RichText::new(language.text(choice.label()))
-                            .size(13.5)
+                            .size(13.)
                             .color(if selected {
                                 palette.accent
                             } else {
@@ -3633,7 +4159,8 @@ impl Desktop {
                             }),
                         egui::Atom::grow(),
                     ))
-                    .min_size(vec2(width, 34.))
+                    .corner_radius(7)
+                    .min_size(vec2(width, 30.))
                     .selected(selected)
                     .frame_when_inactive(selected);
                     let response = ui.add(button);
@@ -3647,11 +4174,10 @@ impl Desktop {
                     if response.clicked() {
                         page.tab = choice;
                     }
-                    ui.add_space(2.);
                 }
                 let rect = ui.max_rect();
                 ui.painter().vline(
-                    rect.right() + 13. - 0.5,
+                    rect.right() + 10. - 0.5,
                     ui.ctx().content_rect().y_range(),
                     Stroke::new(1., palette.line),
                 );
@@ -3663,233 +4189,452 @@ impl Desktop {
                     .id_salt(("settings page", page.tab))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.add_space(24.);
-                        centered(ui, 600., |ui| match page.tab {
-                            SettingsTab::General => {
-                                settings_group(ui, language.text("通用"), |ui| {
-                                    ui.label(language.text("界面语言"));
-                                    egui::ComboBox::from_id_salt("interface language")
-                                        .width(160.)
-                                        .selected_text(self.language.name())
-                                        .show_ui(ui, |ui| {
-                                            for choice in Language::ALL {
-                                                ui.selectable_value(
-                                                    &mut self.language,
-                                                    choice,
-                                                    choice.name(),
+                        egui::Frame::new()
+                            .inner_margin(Margin::symmetric(28, 20))
+                            .show(ui, |ui| {
+                                let content_width = ui.available_width().min(640.).max(1.);
+                                ui.allocate_ui_with_layout(
+                                    vec2(content_width, 0.),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        ui.set_width(content_width);
+                                        ui.spacing_mut().item_spacing = vec2(8., 0.);
+                                        match page.tab {
+                                            SettingsTab::General => {
+                                                settings_section(
+                                                    ui,
+                                                    language.text("通用"),
+                                                    None,
+                                                    |ui| {
+                                                        settings_row(
+                                                            ui,
+                                                            language.text("界面语言"),
+                                                            None,
+                                                            |ui| {
+                                                                egui::ComboBox::from_id_salt(
+                                                                    "interface language",
+                                                                )
+                                                                .width(152.)
+                                                                .selected_text(self.language.name())
+                                                                .show_ui(ui, |ui| {
+                                                                    for choice in Language::ALL {
+                                                                        ui.selectable_value(
+                                                                            &mut self.language,
+                                                                            choice,
+                                                                            choice.name(),
+                                                                        );
+                                                                    }
+                                                                });
+                                                            },
+                                                        );
+                                                        settings_divider(ui);
+                                                        settings_row(
+                                                            ui,
+                                                            language.text("外观"),
+                                                            Some(language.text(
+                                                                "跟随当前设备的系统外观，切换后立即生效。",
+                                                            )),
+                                                            |ui| {
+                                                                egui::ComboBox::from_id_salt(
+                                                                    "appearance",
+                                                                )
+                                                                .width(152.)
+                                                                .selected_text(
+                                                                    language.text(
+                                                                        self.appearance.label(),
+                                                                    ),
+                                                                )
+                                                                .show_ui(ui, |ui| {
+                                                                    for choice in Appearance::ALL {
+                                                                        ui.selectable_value(
+                                                                            &mut self.appearance,
+                                                                            choice,
+                                                                            language
+                                                                                .text(choice.label()),
+                                                                        );
+                                                                    }
+                                                                });
+                                                            },
+                                                        );
+                                                    },
                                                 );
                                             }
-                                        });
-                                    ui.add_space(12.);
-                                    ui.label(language.text("外观"));
-                                    egui::ComboBox::from_id_salt("appearance")
-                                        .width(160.)
-                                        .selected_text(language.text(self.appearance.label()))
-                                        .show_ui(ui, |ui| {
-                                            for choice in Appearance::ALL {
-                                                ui.selectable_value(
-                                                    &mut self.appearance,
-                                                    choice,
-                                                    language.text(choice.label()),
+                                            SettingsTab::Session => {
+                                                settings_section(
+                                                    ui,
+                                                    language.text("会话"),
+                                                    None,
+                                                    |ui| {
+                                                        settings_row(
+                                                            ui,
+                                                            language.text("回复期间的发送方式"),
+                                                            Some(language.text(
+                                                                "加入队列会在当前回复结束后发送。引导会话会把消息送入正在回复的当前轮。",
+                                                            )),
+                                                            |ui| {
+                                                                egui::ComboBox::from_id_salt(
+                                                                    "send-mode",
+                                                                )
+                                                                .width(152.)
+                                                                .selected_text(
+                                                                    language.text(
+                                                                        self.send_mode.label(),
+                                                                    ),
+                                                                )
+                                                                .show_ui(ui, |ui| {
+                                                                    for mode in [
+                                                                        SendMode::Queue,
+                                                                        SendMode::Steer,
+                                                                    ] {
+                                                                        ui.selectable_value(
+                                                                            &mut self.send_mode,
+                                                                            mode,
+                                                                            language
+                                                                                .text(mode.label()),
+                                                                        );
+                                                                    }
+                                                                });
+                                                            },
+                                                        );
+                                                    },
                                                 );
                                             }
-                                        });
-                                    ui.label(RichText::new(language.text(
-                                        "跟随当前设备的系统外观，切换后立即生效。",
-                                    )).color(palette.muted).size(12.));
-                                });
-                            }
-                            SettingsTab::Session => {
-                                settings_group(ui, language.text("会话"), |ui| {
-                                    ui.label(language.text("回复期间的发送方式"));
-                                    let help = language.text(
-                                        "加入队列会在当前回复结束后发送。引导会话会把消息送入正在回复的当前轮。",
-                                    );
-                                    ui.label(RichText::new(help).color(palette.muted));
-                                    ui.add_space(8.);
-                                    egui::ComboBox::from_id_salt("send-mode")
-                                        .width(160.)
-                                        .selected_text(language.text(self.send_mode.label()))
-                                        .show_ui(ui, |ui| {
-                                            for mode in [SendMode::Queue, SendMode::Steer] {
-                                                ui.selectable_value(
-                                                    &mut self.send_mode,
-                                                    mode,
-                                                    language.text(mode.label()),
+                                            SettingsTab::Privacy => {
+                                                let acct = self.gateway.remote_account();
+                                                settings_section(
+                                                    ui,
+                                                    language.text("登录与云端数据"),
+                                                    None,
+                                                    |ui| {
+                                                        if let Some(acct) = &acct {
+                                                            egui::Frame::new()
+                                                                .inner_margin(Margin::symmetric(0, 9))
+                                                                .show(ui, |ui| {
+                                                                    ui.set_width(ui.available_width());
+                                                                    ui.spacing_mut().item_spacing =
+                                                                        vec2(6., 4.);
+                                                                    ui.with_layout(
+                                                                        Layout::right_to_left(
+                                                                            Align::Center,
+                                                                        ),
+                                                                        |ui| {
+                                                                            if let Some(info) =
+                                                                                &self.account_info
+                                                                            {
+                                                                                ui.label(
+                                                                                    RichText::new(
+                                                                                        language.format(
+                                                                                            "名下电脑（{count} 台）",
+                                                                                            &[(
+                                                                                                "count",
+                                                                                                &info
+                                                                                                    .devices
+                                                                                                    .len()
+                                                                                                    .to_string(),
+                                                                                            )],
+                                                                                        ),
+                                                                                    )
+                                                                                    .size(12.)
+                                                                                    .color(
+                                                                                        palette.muted,
+                                                                                    ),
+                                                                                );
+                                                                            }
+                                                                            let left_width = ui
+                                                                                .available_width()
+                                                                                .max(1.);
+                                                                            ui.allocate_ui_with_layout(
+                                                                                vec2(left_width, 20.),
+                                                                                Layout::left_to_right(
+                                                                                    Align::Center,
+                                                                                ),
+                                                                                |ui| {
+                                                                                    ui.label(
+                                                                                        RichText::new(
+                                                                                            language.format(
+                                                                                                "当前登录方式：{provider}",
+                                                                                                &[(
+                                                                                                    "provider",
+                                                                                                    super::account::provider_display_name(
+                                                                                                        &acct.provider,
+                                                                                                    ),
+                                                                                                )],
+                                                                                            ),
+                                                                                        )
+                                                                                        .size(13.5)
+                                                                                        .strong(),
+                                                                                    );
+                                                                                },
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                    ui.label(
+                                                                        RichText::new(
+                                                                            language.format(
+                                                                                "当前中继：{url}",
+                                                                                &[(
+                                                                                    "url",
+                                                                                    &acct.relay_url,
+                                                                                )],
+                                                                            ),
+                                                                        )
+                                                                        .color(palette.muted)
+                                                                        .size(12.),
+                                                                    );
+                                                                    ui.add_space(4.);
+                                                                    ui.horizontal_wrapped(|ui| {
+                                                                        if ui
+                                                                            .button(language.text(
+                                                                                "刷新账号信息",
+                                                                            ))
+                                                                            .clicked()
+                                                                        {
+                                                                            refresh_account = true;
+                                                                        }
+                                                                        if ui
+                                                                            .button(language.text(
+                                                                                "数据与隐私",
+                                                                            ))
+                                                                            .clicked()
+                                                                        {
+                                                                            open_privacy = true;
+                                                                        }
+                                                                        if ui
+                                                                            .button(language.text(
+                                                                                "退出登录",
+                                                                            ))
+                                                                            .clicked()
+                                                                        {
+                                                                            do_logout = true;
+                                                                        }
+                                                                    });
+                                                                    ui.add(
+                                                                        Label::new(
+                                                                            RichText::new(language.text(
+                                                                                "退出登录仅断开云端账号会话，不影响本机工作台；如需撤销某台已授权手机或电脑，请前往「设备连接 → 已授权设备」。",
+                                                                            ))
+                                                                            .color(palette.muted)
+                                                                            .size(12.),
+                                                                        )
+                                                                        .wrap(),
+                                                                    );
+                                                                });
+                                                            settings_divider(ui);
+                                                            egui::Frame::new()
+                                                                .inner_margin(Margin::symmetric(0, 9))
+                                                                .show(ui, |ui| {
+                                                                    ui.set_width(ui.available_width());
+                                                                    ui.spacing_mut().item_spacing =
+                                                                        vec2(6., 4.);
+                                                                    if !self.delete_account_confirm {
+                                                                        if ui
+                                                                            .button(
+                                                                                RichText::new(
+                                                                                    language.text(
+                                                                                        "删除 Naro 账号及云端数据",
+                                                                                    ),
+                                                                                )
+                                                                                .color(palette.warn),
+                                                                            )
+                                                                            .clicked()
+                                                                        {
+                                                                            self.delete_account_confirm =
+                                                                                true;
+                                                                            self.delete_account_error =
+                                                                                None;
+                                                                        }
+                                                                    } else {
+                                                                        ui.label(
+                                                                            RichText::new(
+                                                                                language.text(
+                                                                                    "确认删除 Naro 账号及云端数据？",
+                                                                                ),
+                                                                            )
+                                                                            .size(13.5)
+                                                                            .strong()
+                                                                            .color(palette.warn),
+                                                                        );
+                                                                        ui.add(
+                                                                            Label::new(
+                                                                                RichText::new(
+                                                                                    language.text(
+                                                                                        "将立即删除云端内部用户 ID、第三方登录关联、名下电脑绑定与活跃会话，并立即切断所有远程接入。反代访问日志与备份将按对应中继部署的保留规则自然清除。本机项目文件与 CLI 历史不会被删除。",
+                                                                                    ),
+                                                                                )
+                                                                                .size(12.)
+                                                                                .color(palette.muted),
+                                                                            )
+                                                                            .wrap(),
+                                                                        );
+                                                                        ui.add_space(4.);
+                                                                        ui.horizontal(|ui| {
+                                                                            if ui
+                                                                                .add_enabled(
+                                                                                    !self.delete_account_pending,
+                                                                                    Button::new(
+                                                                                        RichText::new(
+                                                                                            language.text(
+                                                                                                "确认永久删除",
+                                                                                            ),
+                                                                                        )
+                                                                                        .color(
+                                                                                            palette.warn,
+                                                                                        ),
+                                                                                    ),
+                                                                                )
+                                                                                .clicked()
+                                                                            {
+                                                                                do_delete_account =
+                                                                                    true;
+                                                                            }
+                                                                            if ui
+                                                                                .add_enabled(
+                                                                                    !self.delete_account_pending,
+                                                                                    Button::new(
+                                                                                        language
+                                                                                            .text("取消"),
+                                                                                    ),
+                                                                                )
+                                                                                .clicked()
+                                                                            {
+                                                                                self.delete_account_confirm =
+                                                                                    false;
+                                                                                self.delete_account_error =
+                                                                                    None;
+                                                                            }
+                                                                        });
+                                                                    }
+                                                                    if let Some(err) =
+                                                                        &self.delete_account_error
+                                                                    {
+                                                                        ui.label(
+                                                                            RichText::new(
+                                                                                language.text(err),
+                                                                            )
+                                                                            .size(12.)
+                                                                            .color(palette.warn),
+                                                                        );
+                                                                    }
+                                                                });
+                                                        } else {
+                                                            egui::Frame::new()
+                                                                .inner_margin(Margin::symmetric(0, 9))
+                                                                .show(ui, |ui| {
+                                                                    ui.set_width(ui.available_width());
+                                                                    ui.spacing_mut().item_spacing =
+                                                                        vec2(12., 4.);
+                                                                    ui.with_layout(
+                                                                        Layout::right_to_left(
+                                                                            Align::Center,
+                                                                        ),
+                                                                        |ui| {
+                                                                            if ui
+                                                                                .button(
+                                                                                    language.text(
+                                                                                        "数据与隐私",
+                                                                                    ),
+                                                                                )
+                                                                                .clicked()
+                                                                            {
+                                                                                open_privacy = true;
+                                                                            }
+                                                                            let left_width = ui
+                                                                                .available_width()
+                                                                                .max(1.);
+                                                                            ui.allocate_ui_with_layout(
+                                                                                vec2(left_width, 28.),
+                                                                                Layout::left_to_right(
+                                                                                    Align::Center,
+                                                                                ),
+                                                                                |ui| {
+                                                                                    ui.add(
+                                                                                        Label::new(
+                                                                                            RichText::new(
+                                                                                                language.text(
+                                                                                                    "当前未登录云端账号。本机工作台可完全离线使用，无需登录。",
+                                                                                                ),
+                                                                                            )
+                                                                                            .size(12.5)
+                                                                                            .color(
+                                                                                                palette.muted,
+                                                                                            ),
+                                                                                        )
+                                                                                        .wrap(),
+                                                                                    );
+                                                                                },
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                });
+                                                        }
+                                                    },
+                                                );
+                                                ui.add_space(16.);
+                                                settings_section(
+                                                    ui,
+                                                    language.text("远程权限"),
+                                                    None,
+                                                    |ui| {
+                                                        remote_access_setting(
+                                                            ui,
+                                                            language,
+                                                            "允许远程访问文件",
+                                                            "允许其他设备浏览目录、搜索和预览这台电脑上的文件。",
+                                                            &mut page.remote_file_access,
+                                                            &mut page.remote_file_access_error,
+                                                            settings::save_remote_file_access,
+                                                        );
+                                                        settings_divider(ui);
+                                                        remote_access_setting(
+                                                            ui,
+                                                            language,
+                                                            "允许远程访问 Git",
+                                                            "允许其他设备查看 Git 状态和差异，并执行 Git 操作。",
+                                                            &mut page.remote_git_access,
+                                                            &mut page.remote_git_access_error,
+                                                            settings::save_remote_git_access,
+                                                        );
+                                                    },
                                                 );
                                             }
-                                        });
-                                });
-                            }
-                            SettingsTab::Privacy => {
-                                let acct = self.gateway.remote_account();
-                                settings_group(ui, language.text("登录与云端数据"), |ui| {
-                                    if let Some(acct) = &acct {
-                                        ui.label(
-                                            RichText::new(language.format(
-                                                "当前登录方式：{provider}",
-                                                &[("provider", super::account::provider_display_name(&acct.provider))],
-                                            ))
-                                            .strong(),
-                                        );
-                                        ui.label(
-                                            RichText::new(language.format(
-                                                "当前中继：{url}",
-                                                &[("url", &acct.relay_url)],
-                                            ))
-                                            .color(palette.muted)
-                                            .size(12.5),
-                                        );
-                                        if let Some(info) = &self.account_info {
-                                            ui.add_space(6.);
-                                            ui.label(
-                                                RichText::new(language.format(
-                                                    "名下电脑（{count} 台）",
-                                                    &[("count", &info.devices.len().to_string())],
-                                                ))
-                                                .size(13.)
-                                                .strong(),
-                                            );
-                                            for dev in &info.devices {
-                                                let state_label = if dev.online {
-                                                    language.text("在线")
-                                                } else {
-                                                    language.text("离线")
-                                                };
-                                                ui.label(
-                                                    RichText::new(format!("• {} ({})", dev.name, state_label))
-                                                        .size(12.5)
-                                                        .color(palette.muted),
+                                            SettingsTab::Cli => {
+                                                settings_section(
+                                                    ui,
+                                                    language.text("CLI 路径"),
+                                                    Some(language.text(
+                                                        "打开设置时自动补全空白路径；多个结果只选第一个，可手动修改。",
+                                                    )),
+                                                    |ui| {
+                                                        save_paths =
+                                                            cli_path_settings(ui, page, language);
+                                                    },
+                                                );
+                                                ui.add_space(16.);
+                                                settings_section(
+                                                    ui,
+                                                    language.text("CLI 网络代理"),
+                                                    Some(language.text(
+                                                        "用于 Codex、Claude Code 和 Antigravity。留空时沿用启动环境。",
+                                                    )),
+                                                    |ui| {
+                                                        save = proxy_settings(ui, page, language);
+                                                    },
+                                                );
+                                            }
+                                            SettingsTab::Updates => {
+                                                settings_section(
+                                                    ui,
+                                                    language.text("软件更新"),
+                                                    None,
+                                                    |ui| {
+                                                        restart = self.updates.show(ui, language);
+                                                    },
                                                 );
                                             }
                                         }
-                                        ui.add_space(8.);
-                                        ui.horizontal_wrapped(|ui| {
-                                            if ui.button(language.text("刷新账号信息")).clicked() {
-                                                refresh_account = true;
-                                            }
-                                            if ui.button(language.text("数据与隐私")).clicked() {
-                                                open_privacy = true;
-                                            }
-                                            if ui.button(language.text("退出登录")).clicked() {
-                                                do_logout = true;
-                                            }
-                                        });
-                                        ui.label(
-                                            RichText::new(language.text(
-                                                "退出登录仅断开云端账号会话，不影响本机工作台；如需撤销某台已授权手机或电脑，请前往「设备连接 → 已授权设备」。",
-                                            ))
-                                            .color(palette.muted)
-                                            .size(12.),
-                                        );
-                                        ui.add_space(10.);
-                                        ui.separator();
-                                        ui.add_space(6.);
-                                        if !self.delete_account_confirm {
-                                            if ui
-                                                .button(
-                                                    RichText::new(language.text("删除 Naro 账号及云端数据"))
-                                                        .color(palette.warn),
-                                                )
-                                                .clicked()
-                                            {
-                                                self.delete_account_confirm = true;
-                                                self.delete_account_error = None;
-                                            }
-                                        } else {
-                                            ui.label(
-                                                RichText::new(language.text("确认删除 Naro 账号及云端数据？"))
-                                                    .strong()
-                                                    .color(palette.warn),
-                                            );
-                                            ui.label(
-                                                RichText::new(language.text(
-                                                    "将立即删除云端内部用户 ID、第三方登录关联、名下电脑绑定与活跃会话，并立即切断所有远程接入。反代访问日志与备份将按对应中继部署的保留规则自然清除。本机项目文件与 CLI 历史不会被删除。",
-                                                ))
-                                                .size(12.5)
-                                                .color(palette.muted),
-                                            );
-                                            ui.add_space(6.);
-                                            ui.horizontal(|ui| {
-                                                if ui
-                                                    .add_enabled(
-                                                        !self.delete_account_pending,
-                                                        Button::new(
-                                                            RichText::new(language.text("确认永久删除"))
-                                                                .color(palette.warn),
-                                                        ),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    do_delete_account = true;
-                                                }
-                                                if ui
-                                                    .add_enabled(
-                                                        !self.delete_account_pending,
-                                                        Button::new(language.text("取消")),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    self.delete_account_confirm = false;
-                                                    self.delete_account_error = None;
-                                                }
-                                            });
-                                        }
-                                        if let Some(err) = &self.delete_account_error {
-                                            ui.label(RichText::new(language.text(err)).color(palette.warn));
-                                        }
-                                    } else {
-                                        ui.label(
-                                            RichText::new(language.text(
-                                                "当前未登录云端账号。本机工作台可完全离线使用，无需登录。",
-                                            ))
-                                            .color(palette.muted),
-                                        );
-                                        ui.add_space(6.);
-                                        if ui.button(language.text("数据与隐私")).clicked() {
-                                            open_privacy = true;
-                                        }
-                                    }
-                                });
-                                ui.add_space(12.);
-                                settings_group(ui, language.text("远程权限"), |ui| {
-                                    remote_access_setting(
-                                        ui,
-                                        language,
-                                        "允许远程访问文件",
-                                        "允许其他设备浏览目录、搜索和预览这台电脑上的文件。",
-                                        &mut page.remote_file_access,
-                                        &mut page.remote_file_access_error,
-                                        settings::save_remote_file_access,
-                                    );
-                                    ui.add_space(12.);
-                                    remote_access_setting(
-                                        ui,
-                                        language,
-                                        "允许远程访问 Git",
-                                        "允许其他设备查看 Git 状态和差异，并执行 Git 操作。",
-                                        &mut page.remote_git_access,
-                                        &mut page.remote_git_access_error,
-                                        settings::save_remote_git_access,
-                                    );
-                                });
-                            }
-                            SettingsTab::Cli => {
-                                settings_group(ui, language.text("CLI 路径"), |ui| {
-                                    save_paths = cli_path_settings(ui, page, language);
-                                });
-                                ui.add_space(12.);
-                                settings_group(ui, language.text("网络"), |ui| {
-                                    save = proxy_settings(ui, page, language);
-                                });
-                            }
-                            SettingsTab::Updates => {
-                                settings_group(ui, language.text("软件更新"), |ui| {
-                                    restart = self.updates.show(ui, language);
-                                });
-                            }
-                        });
-                        ui.add_space(24.);
+                                    },
+                                );
+                            });
                     });
             });
         if self.language != language {
@@ -4037,13 +4782,13 @@ impl Desktop {
             let language = Language::in_ui(ui);
             let provider = self.quota_provider;
             let (spinning, can_refresh, refresh_label) = if self.showing_account_quota {
-                let pending = self.quota_pending.contains(&provider);
+                let pending = self.quotas.get(&provider).is_some_and(|entry| entry.pending);
                 let resetting = provider == Provider::Codex && self.codex_quota_reset.pending;
                 (pending, !pending && !resetting, "刷新额度")
             } else {
                 (
-                    self.token_usage_pending,
-                    !self.token_usage_pending,
+                    self.token_usage.pending,
+                    !self.token_usage.pending,
                     "刷新用量",
                 )
             };
@@ -4075,20 +4820,28 @@ impl Desktop {
                 },
             );
             ui.add_space(6.);
-            if usage_section_tabs(ui, &mut self.showing_account_quota) {
-                refresh = true;
-            }
+            let mut selected = self.showing_account_quota;
+            let tab_changed = usage_section_tabs(ui, &mut selected);
             ui.add_space(10.);
             if self.showing_account_quota {
                 if refresh {
-                    self.load_quota(ctx, provider);
+                    self.load_quota(ctx, provider, true);
                 }
                 self.quota_content(ui, ctx);
             } else {
                 if refresh {
-                    self.load_token_usage(ctx);
+                    self.load_token_usage(ctx, true);
                 }
                 self.token_usage_content(ui);
+            }
+            if tab_changed {
+                self.showing_account_quota = selected;
+                if selected {
+                    self.load_quota(ctx, provider, false);
+                } else {
+                    self.load_token_usage(ctx, false);
+                }
+                ctx.request_repaint();
             }
             close
         });
@@ -4110,14 +4863,14 @@ impl Desktop {
             self.token_period = period;
         }
         ui.add_space(10.);
-        if let Some(error) = &self.token_usage_error {
+        if let Some(error) = &self.token_usage.error {
             ui.label(RichText::new(language.text(error)).color(palette.warn));
-            if self.token_usage.is_none() {
+            if self.token_usage.value.is_none() {
                 return;
             }
             ui.add_space(6.);
         }
-        let Some(window) = self.token_usage.as_ref().and_then(|report| {
+        let Some(window) = self.token_usage.value.as_ref().and_then(|report| {
             report
                 .windows
                 .iter()
@@ -4139,40 +4892,28 @@ impl Desktop {
     }
 
     fn quota_content(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        let palette = Palette::of(ui);
-        let language = Language::in_ui(ui);
         let provider = self.quota_provider;
         let providers = Provider::ALL.map(|choice| (choice, choice.label()));
         let next_provider = segmented_bar(ui, provider, &providers);
         ui.add_space(10.);
-        let mut reset_credits = None;
-        if self.quota_pending.contains(&provider) {
-            ui.horizontal(|ui| {
-                ui.add(egui::Spinner::new().size(14.).color(palette.accent));
-                ui.label(RichText::new(language.text("正在读取额度…")).color(palette.muted));
-            });
-        } else if let Some(result) = self.quotas.get(&provider) {
-            match result {
-                Ok(quota) => {
-                    render_quota(ui, quota);
-                    reset_credits = quota.reset_credits;
-                }
-                Err(error) => {
-                    ui.label(RichText::new(language.text(error)).color(palette.warn));
-                }
-            }
-        }
+        let (reset_credits, can_reset) = render_quota_data(ui, self.quotas.get(&provider));
         if provider == Provider::Codex {
-            self.quota_reset_controls(ui, ctx, reset_credits);
+            self.quota_reset_controls(ui, ctx, reset_credits, can_reset);
         }
         if let Some(provider) = next_provider {
             self.quota_provider = provider;
-            self.load_quota(ctx, provider);
+            self.load_quota(ctx, provider, false);
             ctx.request_repaint();
         }
     }
 
-    fn quota_reset_controls(&mut self, ui: &mut Ui, ctx: &egui::Context, credits: Option<u64>) {
+    fn quota_reset_controls(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &egui::Context,
+        credits: Option<u64>,
+        can_reset: bool,
+    ) {
         let palette = Palette::of(ui);
         let language = Language::in_ui(ui);
         let reset = &mut self.codex_quota_reset;
@@ -4191,7 +4932,10 @@ impl Desktop {
                     if !confirming {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui
-                                .add_enabled(count > 0, Button::new(language.text("重置额度")))
+                                .add_enabled(
+                                    count > 0 && can_reset,
+                                    Button::new(language.text("重置额度")),
+                                )
                                 .clicked()
                             {
                                 reset.request = Some(uuid::Uuid::new_v4());
@@ -4217,7 +4961,12 @@ impl Desktop {
                     } else {
                         language.text("确认重置")
                     };
-                    submit = ui.add_enabled(!reset.pending, Button::new(label)).clicked();
+                    submit = ui
+                        .add_enabled(
+                            !reset.pending && (can_reset || reset.error.is_some()),
+                            Button::new(label),
+                        )
+                        .clicked();
                     if !reset.pending
                         && reset.error.is_none()
                         && ui.button(language.text("取消")).clicked()
@@ -4765,10 +5514,40 @@ impl Desktop {
         let mut refresh = false;
         let mut clicked_device_url = None;
         let mut reopen = false;
+        let recent = self.recent_device.as_ref().map(|(device, _)| device);
+        let recent_url = recent.and_then(|device| crate::web::device_url(device.address()).ok());
+        let recent_id = recent_url.as_ref().and_then(|url| {
+            url.path()
+                .strip_prefix("/devices/")
+                .and_then(|path| path.strip_suffix('/'))
+        });
+        let my_device_id = self.gateway.device_id();
+        let mut seen = std::collections::HashSet::new();
+        let mut devices = self
+            .account_info
+            .iter()
+            .flat_map(|info| &info.devices)
+            .filter(|device| device.id != my_device_id && seen.insert(device.id.as_str()))
+            .map(|device| {
+                let is_recent = recent_id == Some(device.id.as_str());
+                (
+                    device.name.as_str(),
+                    device.device_url.as_str(),
+                    Some(device.online),
+                    is_recent,
+                )
+            })
+            .collect::<Vec<_>>();
+        if let Some(device) = recent
+            && recent_id != Some(my_device_id.as_str())
+            && !devices.iter().any(|(_, _, _, is_recent)| *is_recent)
+        {
+            devices.push((device.name(), device.address(), None, true));
+        }
         surface(palette, palette.canvas, Margin::same(16)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new(language.text("我的电脑")).size(16.).strong());
+                ui.label(RichText::new(language.text("设备列表")).size(16.).strong());
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     refresh = ui
                         .add_enabled(!self.account_loading, Button::new(language.text("刷新")))
@@ -4781,15 +5560,8 @@ impl Desktop {
                     Label::new(RichText::new(language.text(error)).color(palette.danger)).wrap(),
                 );
             }
-            let my_device_id = self.gateway.device_id();
-            let recent = self.recent_device.as_ref().map(|(device, _)| device);
-            if let Some(info) = &self.account_info {
-                let mut others = info
-                    .devices
-                    .iter()
-                    .filter(|d| d.id != my_device_id)
-                    .peekable();
-                if others.peek().is_none() {
+            if devices.is_empty() {
+                if self.account_info.is_some() {
                     if self.account_error.is_none() {
                         ui.label(
                             RichText::new(
@@ -4801,51 +5573,44 @@ impl Desktop {
                             .color(palette.muted),
                         );
                     }
-                } else {
-                    for device in others {
-                        ui.add_space(3.);
-                        ui.separator();
-                        ui.horizontal(|ui| {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui
-                                    .add_enabled(
-                                        can_switch && device.online,
-                                        Button::new(language.text("连接")).min_size(vec2(64., 32.)),
-                                    )
-                                    .clicked()
-                                {
-                                    clicked_device_url = Some(device.device_url.clone());
+                } else if self.account_loading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new(language.text("正在加载电脑…")).color(palette.muted),
+                        );
+                    });
+                }
+            } else {
+                for (name, url, online, is_recent) in devices {
+                    ui.add_space(3.);
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    can_switch && online.unwrap_or(is_recent),
+                                    Button::new(language.text("连接")).min_size(vec2(64., 32.)),
+                                )
+                                .clicked()
+                            {
+                                if is_recent {
+                                    reopen = true;
+                                } else {
+                                    clicked_device_url = Some(url.to_owned());
                                 }
-                                device_status(ui, device.online, "在线", "离线");
-                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                    let (icon, _) = ui
-                                        .allocate_exact_size(vec2(18., 22.), egui::Sense::hover());
-                                    Icon::Devices.paint(ui.painter(), icon.center(), palette.muted);
-                                    ui.add(
-                                        Label::new(RichText::new(&device.name).strong()).truncate(),
-                                    )
-                                    .on_hover_text(&device.name);
-                                });
+                            }
+                            device_status(ui, online.unwrap_or(false), "在线", "离线");
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                let (icon, _) =
+                                    ui.allocate_exact_size(vec2(18., 22.), egui::Sense::hover());
+                                Icon::Devices.paint(ui.painter(), icon.center(), palette.muted);
+                                ui.add(Label::new(RichText::new(name).strong()).truncate())
+                                    .on_hover_text(name);
                             });
                         });
-                    }
+                    });
                 }
-            } else if self.account_loading {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(RichText::new(language.text("正在加载电脑…")).color(palette.muted));
-                });
-            }
-            if let Some(device) = recent {
-                ui.add_space(4.);
-                reopen = ui
-                    .add_enabled(
-                        can_switch,
-                        Button::new(language.format("重新连接 {name}", &[("name", device.name())]))
-                            .truncate()
-                            .min_size(vec2(0., 30.)),
-                    )
-                    .clicked();
             }
         });
         if refresh {
@@ -5471,6 +6236,27 @@ fn format_share(part: u64, total: u64) -> Option<String> {
     }
 }
 
+fn render_quota_data(ui: &mut Ui, entry: Option<&UsageData<Quota>>) -> (Option<u64>, bool) {
+    let Some(entry) = entry else {
+        return (None, false);
+    };
+    let palette = Palette::of(ui);
+    let language = Language::in_ui(ui);
+    if let Some(quota) = &entry.value {
+        render_quota(ui, quota);
+    } else if entry.pending {
+        ui.horizontal(|ui| {
+            ui.add(egui::Spinner::new().size(14.).color(palette.accent));
+            ui.label(RichText::new(language.text("正在读取额度…")).color(palette.muted));
+        });
+    }
+    if let Some(error) = &entry.error {
+        ui.label(RichText::new(language.text(error)).color(palette.warn));
+    }
+    let credits = entry.value.as_ref().and_then(|quota| quota.reset_credits);
+    (credits, !entry.pending && entry.error.is_none())
+}
+
 fn render_quota(ui: &mut Ui, quota: &Quota) {
     let palette = Palette::of(ui);
     let language = Language::in_ui(ui);
@@ -5924,14 +6710,186 @@ fn render_quota_window(ui: &mut Ui, window: &engine::QuotaWindow, now: i64) {
     }
 }
 
-fn settings_group(ui: &mut Ui, label: &str, content: impl FnOnce(&mut Ui)) {
+const SETTINGS_FIELD_LABEL_WIDTH: f32 = 112.;
+
+fn settings_section(
+    ui: &mut Ui,
+    title: &str,
+    subtitle: Option<&str>,
+    content: impl FnOnce(&mut Ui),
+) {
     let palette = Palette::of(ui);
-    surface(palette, palette.paper, Margin::same(18)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.label(RichText::new(label).size(16.).strong());
-        ui.add_space(5.);
-        content(ui);
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8., 0.);
+        ui.label(RichText::new(title).size(13.5).strong().color(palette.ink));
+        if let Some(subtitle) = subtitle {
+            ui.add_space(2.);
+            ui.add(Label::new(RichText::new(subtitle).size(12.).color(palette.muted)).wrap());
+        }
+        ui.add_space(7.);
+        surface(palette, palette.paper, Margin::symmetric(14, 2))
+            .corner_radius(10)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing = vec2(8., 0.);
+                content(ui);
+            });
     });
+}
+
+pub(super) fn settings_divider(ui: &mut Ui) {
+    let palette = Palette::of(ui);
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 1.), egui::Sense::hover());
+    ui.painter()
+        .hline(rect.x_range(), rect.center().y, Stroke::new(1., palette.line));
+}
+
+pub(super) fn settings_row<R>(
+    ui: &mut Ui,
+    label: &str,
+    description: Option<&str>,
+    control: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let palette = Palette::of(ui);
+    egui::Frame::new()
+        .inner_margin(Margin::symmetric(0, 9))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = vec2(12., 4.);
+            let align = if description.is_some() {
+                Align::Min
+            } else {
+                Align::Center
+            };
+            ui.with_layout(Layout::right_to_left(align), |ui| {
+                let result = ui
+                    .with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing = vec2(6., 4.);
+                        control(ui)
+                    })
+                    .inner;
+                let left_width = ui.available_width().max(1.);
+                if let Some(description) = description {
+                    ui.allocate_ui_with_layout(
+                        vec2(left_width, 0.),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(left_width);
+                            ui.spacing_mut().item_spacing = vec2(6., 2.);
+                            ui.add(
+                                Label::new(RichText::new(label).size(13.5).color(palette.ink))
+                                    .wrap(),
+                            );
+                            ui.add(
+                                Label::new(
+                                    RichText::new(description).size(12.).color(palette.muted),
+                                )
+                                .wrap(),
+                            );
+                        },
+                    );
+                } else {
+                    ui.allocate_ui_with_layout(
+                        vec2(left_width, 28.),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.add(
+                                Label::new(RichText::new(label).size(13.5).color(palette.ink))
+                                    .wrap(),
+                            );
+                        },
+                    );
+                }
+                result
+            })
+            .inner
+        })
+        .inner
+}
+
+pub(super) fn settings_primary_button(ui: &mut Ui, label: &str) -> egui::Response {
+    let palette = Palette::of(ui);
+    solid(ui, palette.accent, palette.accent_hover, |ui| {
+        ui.add(
+            Button::new(
+                RichText::new(label)
+                    .size(12.5)
+                    .color(palette.on_accent)
+                    .strong(),
+            )
+            .corner_radius(7)
+            .min_size(vec2(64., 28.)),
+        )
+    })
+}
+
+fn settings_toggle(ui: &mut Ui, on: &mut bool, label: &str) -> egui::Response {
+    let palette = Palette::of(ui);
+    let desired_size = vec2(36., 20.);
+    let (rect, mut response) = ui.allocate_exact_size(desired_size, egui::Sense::click());
+    if response.clicked() {
+        *on = !*on;
+        response.mark_changed();
+    }
+    response
+        .widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), *on, label));
+    if ui.is_rect_visible(rect) {
+        let how_on = ui.ctx().animate_bool_responsive(response.id, *on);
+        let radius = 0.5 * rect.height();
+        let off_fill = if ui.visuals().dark_mode {
+            Color32::from_gray(64)
+        } else {
+            Color32::from_rgb(203, 213, 225)
+        };
+        let fill = lerp_color(off_fill, palette.accent, how_on);
+        let stroke = if response.hovered() || response.has_focus() {
+            Stroke::new(1., palette.accent)
+        } else {
+            Stroke::NONE
+        };
+        ui.painter()
+            .rect(rect, radius, fill, stroke, StrokeKind::Outside);
+        let knob_radius = radius - 2.5;
+        let knob_x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on);
+        ui.painter()
+            .circle_filled(egui::pos2(knob_x, rect.center().y), knob_radius, Color32::WHITE);
+    }
+    response
+}
+
+fn settings_input(ui: &mut Ui, id: egui::Id, text: &mut String, hint: &str) -> egui::Response {
+    let palette = Palette::of(ui);
+    let focused = ui.ctx().memory(|memory| memory.has_focus(id));
+    let stroke = if focused {
+        Stroke::new(1.2, palette.accent)
+    } else {
+        Stroke::new(1., palette.line)
+    };
+    let width = ui.available_width().max(1.);
+    egui::Frame::new()
+        .fill(palette.canvas)
+        .stroke(stroke)
+        .corner_radius(7)
+        .inner_margin(Margin::symmetric(9, 4))
+        .show(ui, |ui| {
+            ui.set_width((width - 18.).max(1.));
+            ui.set_min_height(20.);
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                input::text_edit(
+                    ui,
+                    TextEdit::singleline(text)
+                        .id(id)
+                        .font(FontId::proportional(13.))
+                        .desired_width(f32::INFINITY)
+                        .frame(false)
+                        .hint_text(hint),
+                    false,
+                )
+            })
+            .inner
+        })
+        .inner
 }
 
 fn remote_access_setting(
@@ -5945,16 +6903,30 @@ fn remote_access_setting(
 ) {
     let palette = Palette::of(ui);
     let mut choice = *enabled;
-    if ui.checkbox(&mut choice, language.text(label)).changed() {
+    let label_text = language.text(label);
+    let changed = settings_row(ui, label_text, Some(language.text(description)), |ui| {
+        ui.vertical(|ui| {
+            ui.add_space(2.);
+            settings_toggle(ui, &mut choice, label_text).changed()
+        })
+        .inner
+    });
+    if changed {
         let result = save(choice);
         if result.is_ok() {
             *enabled = choice;
         }
         *error = result.err();
     }
-    ui.label(RichText::new(language.text(description)).color(palette.muted));
     if let Some(error) = error {
-        ui.label(RichText::new(language.text(error)).color(palette.danger));
+        egui::Frame::new()
+            .inner_margin(Margin {
+                bottom: 8,
+                ..Margin::ZERO
+            })
+            .show(ui, |ui| {
+                ui.label(RichText::new(language.text(error)).size(12.).color(palette.danger));
+            });
     }
 }
 
@@ -5967,126 +6939,176 @@ fn cli_path_settings(ui: &mut Ui, page: &mut SettingsPage, language: Language) -
         .color(palette.muted),
     );
     ui.add_space(6.);
-    for provider in Provider::ALL {
+    for (index, provider) in Provider::ALL.into_iter().enumerate() {
+        if index > 0 {
+            settings_divider(ui);
+        }
         ui.push_id(provider, |ui| {
-            ui.label(provider.label());
             let path = page.cli_paths.entry(provider).or_default();
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let browse = ui.button(language.text("选择文件…"));
-                let input = egui::Frame::new()
-                    .fill(palette.canvas)
-                    .stroke(Stroke::new(1., palette.line))
-                    .corner_radius(6)
-                    .inner_margin(Margin::symmetric(10, 8))
-                    .show(ui, |ui| {
-                        input::text_edit(
-                            ui,
-                            TextEdit::singleline(path)
-                                .desired_width(f32::INFINITY)
-                                .frame(false)
-                                .hint_text(language.text("自动查找")),
-                            false,
-                        )
-                    })
-                    .inner;
-                if input.changed() {
-                    page.cli_path_result = None;
-                }
-                if browse.clicked()
-                    && let Some(file) = rfd::FileDialog::new()
-                        .set_title(language.text("选择 CLI 可执行文件"))
-                        .pick_file()
-                {
-                    if let Some(file) = file.to_str() {
-                        *path = file.to_owned();
-                        page.cli_path_result = None;
-                    } else {
-                        page.cli_path_result = Some(Err(crate::settings::CliPathError {
-                            provider: Some(provider),
-                            message: "无法读取此文件名，请选择其他 CLI 文件。".into(),
-                        }));
-                    }
-                }
-            });
-            ui.add_space(6.);
+            egui::Frame::new()
+                .inner_margin(Margin::symmetric(0, 7))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing = vec2(8., 0.);
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.allocate_ui_with_layout(
+                            vec2(SETTINGS_FIELD_LABEL_WIDTH, 28.),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.label(
+                                    RichText::new(provider.label())
+                                        .size(13.5)
+                                        .color(palette.ink),
+                                );
+                            },
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let browse = ui.add(
+                                Button::new(language.text("选择文件…"))
+                                    .corner_radius(7)
+                                    .min_size(vec2(0., 28.)),
+                            );
+                            let input_id = ui.make_persistent_id(("cli path", provider));
+                            let input =
+                                settings_input(ui, input_id, path, language.text("自动查找"));
+                            if input.changed() {
+                                page.cli_path_result = None;
+                            }
+                            if browse.clicked()
+                                && let Some(file) = rfd::FileDialog::new()
+                                    .set_title(language.text("选择 CLI 可执行文件"))
+                                    .pick_file()
+                            {
+                                if let Some(file) = file.to_str() {
+                                    *path = file.to_owned();
+                                    page.cli_path_result = None;
+                                } else {
+                                    page.cli_path_result = Some(Err(crate::settings::CliPathError {
+                                        provider: Some(provider),
+                                        message: "无法读取此文件名，请选择其他 CLI 文件。".into(),
+                                    }));
+                                }
+                            }
+                        });
+                    });
+                });
         });
     }
-    ui.horizontal_wrapped(|ui| {
-        let save = ui.button(language.text("保存 CLI 路径")).clicked();
-        match &page.cli_path_result {
-            Some(Ok(())) => {
-                ui.colored_label(palette.accent, language.text("已保存 CLI 路径。"));
-            }
-            Some(Err(error)) => {
-                let message = language.text(&error.message);
-                if let Some(provider) = error.provider {
-                    ui.colored_label(palette.warn, format!("{} · {message}", provider.label()));
-                } else {
-                    ui.colored_label(palette.warn, message);
-                }
-            }
-            None => {}
-        }
-        save
-    })
-    .inner
+    settings_divider(ui);
+    egui::Frame::new()
+        .inner_margin(Margin::symmetric(0, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = vec2(10., 0.);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let save = settings_primary_button(ui, language.text("保存 CLI 路径")).clicked();
+                let left_width = ui.available_width().max(1.);
+                ui.allocate_ui_with_layout(
+                    vec2(left_width, 28.),
+                    Layout::left_to_right(Align::Center),
+                    |ui| match &page.cli_path_result {
+                        Some(Ok(())) => {
+                            ui.add(
+                                Label::new(
+                                    RichText::new(language.text("已保存 CLI 路径。"))
+                                        .size(12.)
+                                        .color(palette.accent),
+                                )
+                                .wrap(),
+                            );
+                        }
+                        Some(Err(error)) => {
+                            let message = language.text(&error.message);
+                            let text = if let Some(provider) = error.provider {
+                                format!("{} · {message}", provider.label())
+                            } else {
+                                message.to_owned()
+                            };
+                            ui.add(
+                                Label::new(RichText::new(text).size(12.).color(palette.warn))
+                                    .wrap(),
+                            );
+                        }
+                        None => {}
+                    },
+                );
+                save
+            })
+            .inner
+        })
+        .inner
 }
 
 fn proxy_settings(ui: &mut Ui, page: &mut SettingsPage, language: Language) -> bool {
     let palette = Palette::of(ui);
-    ui.label(language.text("CLI 网络代理"));
-    ui.label(
-        RichText::new(
-            language.text("用于 Codex、Claude Code 和 Antigravity。留空时沿用启动环境。"),
-        )
-        .color(palette.muted),
-    );
-    ui.add_space(8.);
-    ui.label(language.text("代理地址"));
-    let input = egui::Frame::new()
-        .fill(palette.canvas)
-        .stroke(Stroke::new(1., palette.line))
-        .corner_radius(6)
-        .inner_margin(Margin::symmetric(10, 8))
+    let (input, clicked) = egui::Frame::new()
+        .inner_margin(Margin::symmetric(0, 8))
         .show(ui, |ui| {
-            input::text_edit(
-                ui,
-                TextEdit::singleline(&mut page.proxy_address)
-                    .desired_width(f32::INFINITY)
-                    .frame(false)
-                    .hint_text("http://proxy.example.com:8080"),
-                false,
-            )
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = vec2(8., 0.);
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.allocate_ui_with_layout(
+                    vec2(SETTINGS_FIELD_LABEL_WIDTH, 28.),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.label(
+                            RichText::new(language.text("代理地址"))
+                                .size(13.5)
+                                .color(palette.ink),
+                        );
+                    },
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let clicked = settings_primary_button(ui, language.text("保存")).clicked();
+                    let input_id = ui.make_persistent_id("cli proxy address");
+                    let input = settings_input(
+                        ui,
+                        input_id,
+                        &mut page.proxy_address,
+                        "http://proxy.example.com:8080",
+                    );
+                    (input, clicked)
+                })
+                .inner
+            })
+            .inner
         })
         .inner;
     if input.changed() {
         page.proxy_result = None;
     }
-    ui.add_space(4.);
-    let mut save = input.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-    ui.horizontal_wrapped(|ui| {
-        let button = Button::new(
-            RichText::new(language.text("保存"))
-                .color(palette.on_accent)
-                .strong(),
-        )
-        .fill(palette.accent)
-        .stroke(Stroke::NONE)
-        .min_size(vec2(76., 34.));
-        save |= ui.add(button).clicked();
-        match &page.proxy_result {
-            Some(Ok(())) => {
-                ui.label(
-                    RichText::new(language.text("已保存，新的 CLI 连接将使用此设置。"))
-                        .color(palette.accent),
-                );
-            }
-            Some(Err(error)) => {
-                ui.label(RichText::new(language.text(error)).color(palette.warn));
-            }
-            None => {}
-        }
-    });
+    let save =
+        clicked || (input.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)));
+    if let Some(result) = &page.proxy_result {
+        egui::Frame::new()
+            .inner_margin(Margin {
+                left: SETTINGS_FIELD_LABEL_WIDTH as i8 + 8,
+                bottom: 8,
+                ..Margin::ZERO
+            })
+            .show(ui, |ui| match result {
+                Ok(()) => {
+                    ui.add(
+                        Label::new(
+                            RichText::new(language.text("已保存，新的 CLI 连接将使用此设置。"))
+                                .size(12.)
+                                .color(palette.accent),
+                        )
+                        .wrap(),
+                    );
+                }
+                Err(error) => {
+                    ui.add(
+                        Label::new(
+                            RichText::new(language.text(error))
+                                .size(12.)
+                                .color(palette.warn),
+                        )
+                        .wrap(),
+                    );
+                }
+            });
+    }
     save
 }
 
@@ -6098,6 +7120,219 @@ fn centered(ui: &mut Ui, width: f32, render: impl FnOnce(&mut Ui)) {
             render(ui);
         });
     });
+}
+
+fn centered_loading(ui: &mut Ui, message: &str) {
+    let bounds = ui.available_rect_before_wrap();
+    let size = bounds.size().min_elem().min(20.);
+    if size <= 4. {
+        return;
+    }
+    let color = Palette::of(ui).accent;
+    let label = Language::in_ui(ui).text(message);
+    ui.put(bounds, egui::Spinner::new().size(size).color(color))
+        .widget_info(|| WidgetInfo::labeled(WidgetType::ProgressIndicator, true, label));
+}
+
+#[cfg(test)]
+#[test]
+fn settings_layout_is_compact_and_aligned() {
+    let ctx = egui::Context::default();
+    setup(&ctx);
+    let mut page = SettingsPage::default();
+    page.cli_paths
+        .insert(Provider::Codex, "/Users/richie/.local/bin/codex".into());
+    page.cli_paths
+        .insert(Provider::Claude, "/Users/richie/.local/bin/claude".into());
+    page.cli_paths.insert(
+        Provider::Antigravity,
+        "/Users/richie/.local/bin/agy".into(),
+    );
+    page.proxy_address = "http://127.0.0.1:7897/".into();
+
+    let mut cli_section_rect = Rect::NOTHING;
+    let mut proxy_section_rect = Rect::NOTHING;
+    let mut total_height = 0.;
+    let mut toggle_value = false;
+    let mut toggle_rect = Rect::NOTHING;
+
+    let run = |ctx: &egui::Context,
+               input: egui::RawInput,
+               page: &mut SettingsPage,
+               toggle_value: &mut bool,
+               cli_section_rect: &mut Rect,
+               proxy_section_rect: &mut Rect,
+               total_height: &mut f32,
+               toggle_rect: &mut Rect| {
+        ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.allocate_ui_with_layout(vec2(640., 0.), Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(640.);
+                    ui.spacing_mut().item_spacing = vec2(8., 0.);
+                    let start_y = ui.cursor().top();
+                    let cli = ui.scope(|ui| {
+                        settings_section(
+                            ui,
+                            "CLI 路径",
+                            Some("打开设置时自动补全空白路径；多个结果只选第一个，可手动修改。"),
+                            |ui| {
+                                cli_path_settings(ui, page, Language::Chinese);
+                            },
+                        );
+                    });
+                    *cli_section_rect = cli.response.rect;
+                    ui.add_space(16.);
+                    let proxy = ui.scope(|ui| {
+                        settings_section(
+                            ui,
+                            "CLI 网络代理",
+                            Some("用于 Codex、Claude Code 和 Antigravity。留空时沿用启动环境。"),
+                            |ui| {
+                                proxy_settings(ui, page, Language::Chinese);
+                            },
+                        );
+                    });
+                    *proxy_section_rect = proxy.response.rect;
+                    *total_height = proxy.response.rect.bottom() - start_y;
+                    ui.add_space(16.);
+                    settings_section(ui, "远程权限", None, |ui| {
+                        settings_row(
+                            ui,
+                            "允许远程访问文件",
+                            Some("允许其他设备浏览目录、搜索和预览这台电脑上的文件。"),
+                            |ui| {
+                                *toggle_rect =
+                                    settings_toggle(ui, toggle_value, "允许远程访问文件").rect;
+                            },
+                        );
+                    });
+                });
+            });
+        })
+    };
+
+    let screen = Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200., 800.)));
+    run(
+        &ctx,
+        egui::RawInput {
+            screen_rect: screen,
+            ..Default::default()
+        },
+        &mut page,
+        &mut toggle_value,
+        &mut cli_section_rect,
+        &mut proxy_section_rect,
+        &mut total_height,
+        &mut toggle_rect,
+    );
+
+    // Compact vertical footprint for CLI paths + proxy sections combined.
+    assert!(
+        total_height < 360.,
+        "CLI + proxy settings should stay compact, got {total_height:.1}px"
+    );
+    assert!(
+        (cli_section_rect.width() - proxy_section_rect.width()).abs() < 1.,
+        "sections should share identical width: cli={} proxy={}",
+        cli_section_rect.width(),
+        proxy_section_rect.width()
+    );
+    assert!(
+        (cli_section_rect.left() - proxy_section_rect.left()).abs() < 1.,
+        "sections should share identical left edge"
+    );
+
+    // Clicking the pill toggle flips its boolean state.
+    let click_pos = toggle_rect.center();
+    run(
+        &ctx,
+        egui::RawInput {
+            screen_rect: screen,
+            events: vec![
+                egui::Event::PointerMoved(click_pos),
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: click_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        },
+        &mut page,
+        &mut toggle_value,
+        &mut cli_section_rect,
+        &mut proxy_section_rect,
+        &mut total_height,
+        &mut toggle_rect,
+    );
+    assert!(toggle_value, "settings_toggle should flip to true on click");
+}
+
+#[cfg(test)]
+#[test]
+fn loading_spinners_are_centered_in_their_panel_bodies() {
+    let ctx = egui::Context::default();
+    setup(&ctx);
+    let mut sidebar_center = egui::Pos2::ZERO;
+    let mut conversation_center = egui::Pos2::ZERO;
+    let output = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(760., 540.))),
+            time: Some(1.5),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::SidePanel::left("sidebar")
+                .exact_width(258.)
+                .show(ctx, |ui| {
+                    ui.add_space(168.);
+                    egui::TopBottomPanel::bottom("sidebar footer")
+                        .exact_height(40.)
+                        .show_inside(ui, |_| {});
+                    sidebar_center = ui.available_rect_before_wrap().center();
+                    centered_loading(ui, "正在读取会话…");
+                });
+            egui::TopBottomPanel::top("conversation header")
+                .exact_height(48.)
+                .show(ctx, |_| {});
+            egui::TopBottomPanel::bottom("composer")
+                .exact_height(112.)
+                .show(ctx, |_| {});
+            egui::CentralPanel::default().show(ctx, |ui| {
+                conversation_center = ui.available_rect_before_wrap().center();
+                centered_loading(ui, "正在读取原会话…");
+            });
+        },
+    );
+    let spinners: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Path(path) if path.stroke.width == 3. => Some(path),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(spinners.len(), 2);
+    for (spinner, center) in spinners
+        .into_iter()
+        .zip([sidebar_center, conversation_center])
+    {
+        assert!(spinner.points.len() >= 8);
+        assert!(
+            spinner
+                .points
+                .iter()
+                .all(|point| (point.distance(center) - 8.).abs() < 0.1),
+            "spinner arc should be centered at {center:?}"
+        );
+    }
 }
 
 fn composer_input(
@@ -6431,6 +7666,7 @@ fn sidebar_row(
     selected: bool,
     indent: f32,
     running: bool,
+    attention: SidebarAttention,
 ) -> bool {
     let palette = Palette::of(ui);
     let language = Language::in_ui(ui);
@@ -6444,7 +7680,11 @@ fn sidebar_row(
         } else {
             title.to_owned()
         };
-        WidgetInfo::labeled(WidgetType::Button, response.enabled(), label)
+        WidgetInfo::labeled(
+            WidgetType::Button,
+            response.enabled(),
+            attention.description(language, &label),
+        )
     });
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
@@ -6478,6 +7718,10 @@ fn sidebar_row(
         };
         let x = rect.left() + 9.;
         let mut right = rect.right() - 9.;
+        for mark in attention.marks() {
+            mark.paint(painter, egui::pos2(right - 8., rect.center().y), palette);
+            right -= 18.;
+        }
         if running {
             let spinner =
                 Rect::from_center_size(egui::pos2(right - 9., rect.center().y), vec2(18., 18.));
@@ -6505,7 +7749,7 @@ fn sidebar_row(
         );
     }
     response
-        .on_hover_text(format!("{title}\n{detail}"))
+        .on_hover_text(attention.description(language, &format!("{title}\n{detail}")))
         .clicked()
 }
 
@@ -6527,13 +7771,27 @@ mod native_restoration_tests {
                 events,
                 ..Default::default()
             };
-            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().maximized = Some(maximized);
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .maximized = Some(maximized);
             ctx.run(input, |ctx| {
-                window_header(ctx, "caption button test", 20, &header, Layout::right_to_left(Align::Center), |ui| {
-                    assert_eq!(ui.max_rect().right(), width - windows::CAPTION_BUTTONS_WIDTH - 14.);
-                    let action = ui.button("Device connection");
-                    assert!(ui.max_rect().contains_rect(action.rect));
-                });
+                window_header(
+                    ctx,
+                    "caption button test",
+                    20,
+                    &header,
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        assert_eq!(
+                            ui.max_rect().right(),
+                            width - windows::CAPTION_BUTTONS_WIDTH - 14.
+                        );
+                        let action = ui.button("Device connection");
+                        assert!(ui.max_rect().contains_rect(action.rect));
+                    },
+                );
             })
         };
         for (from_right, maximized, command) in [
@@ -6552,7 +7810,11 @@ mod native_restoration_tests {
                 modifiers: egui::Modifiers::NONE,
             }));
             let output = frame(maximized, events);
-            assert!(output.viewport_output[&egui::ViewportId::ROOT].commands.contains(&command));
+            assert!(
+                output.viewport_output[&egui::ViewportId::ROOT]
+                    .commands
+                    .contains(&command)
+            );
         }
     }
 
@@ -6840,6 +8102,7 @@ mod effort_tests {
                         "BeforeAfter",
                         &work,
                         ReplyFileLinks::Local(Path::new("/tmp")),
+                        None,
                     );
                 });
             },
@@ -7099,6 +8362,56 @@ mod device_tests {
 #[cfg(test)]
 mod quota_tests {
     use super::*;
+
+    #[test]
+    fn cached_quota_keeps_the_dialog_at_the_same_height_during_refresh() {
+        let ctx = egui::Context::default();
+        setup(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(760., 548.));
+        let quota = Quota {
+            limits: vec![engine::QuotaLimit {
+                name: "Account quota fixture".into(),
+                windows: vec![engine::QuotaWindow {
+                    label: "7 天".into(),
+                    remaining_percent: Some(63),
+                    remaining_amount: None,
+                    resets_at: None,
+                }],
+            }],
+            ..Default::default()
+        };
+        let mut data = UsageData::default();
+        let render = |data: &UsageData<Quota>| {
+            let mut bounds = Rect::NOTHING;
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    bounds = show_quota_modal(ctx, |ui| {
+                        render_quota_data(ui, Some(data));
+                        false
+                    })
+                    .response
+                    .rect;
+                },
+            );
+            let quota_visible = output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "Account quota fixture")
+            });
+            (bounds, quota_visible)
+        };
+        assert!(data.start(false));
+        render(&data);
+        assert!(!render(&data).1);
+        data.finish(Ok(quota));
+        render(&data);
+        let (loaded, quota_visible) = render(&data);
+        assert!(quota_visible);
+        assert!(data.start(true));
+        assert_eq!(render(&data), (loaded, true));
+    }
 
     #[test]
     fn quota_windows_align_status_to_the_right_edge() {
@@ -7428,10 +8741,16 @@ mod approval_tests {
         setup(&ctx);
         Language::English.apply(&ctx);
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(270., 280.));
+        let command_text = "git status --short";
+        let details = serde_json::to_string_pretty(&serde_json::json!({
+            "name": "run_command",
+            "kind": "execute",
+            "rawInput": {"CommandLine": command_text, "BypassSandbox": true, "toolSummary": "Inspect Git status"},
+        })).unwrap();
         let mut approval = Approval {
             id: "request-1".into(),
             title: "Run shell command".into(),
-            details: "git status --short".into(),
+            details: details.clone(),
             options: [
                 ("a", "Let this command run once", "allow_once"),
                 ("b", "Remember this command", "allow_always"),
@@ -7455,8 +8774,9 @@ mod approval_tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        command = render_approval(ui, approval, None, false);
+                        command = render_approval(ui, approval, false);
                     });
+                    show_approval_details(ctx, Some(approval), None);
                 },
             );
             let labels: BTreeMap<_, _> = output
@@ -7487,8 +8807,9 @@ mod approval_tests {
 
         let (decision, labels) = render(&approval, vec![]);
         assert!(decision.is_none());
-        assert!(labels.contains_key("Confirm action · Run shell command"));
-        assert!(labels.contains_key("git status --short"));
+        assert!(labels.contains_key("Run command"));
+        assert!(labels.contains_key(command_text));
+        assert!(!labels.contains_key(&details));
         assert!(!labels.contains_key("Your answer is needed"));
         for option in &approval.options {
             assert!(screen.contains_rect(labels[&option.label]));
@@ -7496,6 +8817,24 @@ mod approval_tests {
         assert!(
             labels[&approval.options[0].label].top() < labels[&approval.options[3].label].top()
         );
+        let (decision, _) = render(&approval, click(labels[command_text].center()));
+        assert!(decision.is_none());
+        let (decision, expanded) = render(&approval, vec![]);
+        assert!(decision.is_none());
+        assert!(expanded.contains_key("Approval details"));
+        assert!(expanded.contains_key(&details));
+        render(
+            &approval,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let (_, labels) = render(&approval, vec![]);
+        assert!(!labels.contains_key(&details));
         let (decision, _) = render(
             &approval,
             click(labels[&approval.options[1].label].center()),
@@ -7526,12 +8865,25 @@ mod sidebar_tests {
     fn sidebar_rows_keep_text_separated_and_inside_padding() {
         let title = "App内打开文件并支持MD渲染与源码切换";
         let detail = "Claude Code";
+        let unmarked = SidebarAttention::default();
+        let marked = SidebarAttention {
+            reply: true,
+            error: true,
+            approval: true,
+        };
         for scale in [1., 2.] {
-            for (indent, running) in [(0., true), (17., false)] {
+            for (indent, running, attention) in [
+                (0., true, unmarked),
+                (17., true, unmarked),
+                (17., false, unmarked),
+                (17., true, marked),
+                (17., false, marked),
+            ] {
                 let ctx = egui::Context::default();
                 setup(&ctx);
                 let mut input = egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(240., 120.))),
+                    time: Some(0.5),
                     ..Default::default()
                 };
                 input
@@ -7544,7 +8896,7 @@ mod sidebar_tests {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         row = ui
                             .scope(|ui| {
-                                sidebar_row(ui, title, detail, true, indent, running);
+                                sidebar_row(ui, title, detail, true, indent, running, attention);
                             })
                             .response
                             .rect;
@@ -7574,11 +8926,51 @@ mod sidebar_tests {
                 assert!(detail_bounds.top() - title_bounds.bottom() >= 4.);
                 assert!(detail_bounds.bottom() <= row.bottom() - 5.);
                 let left = row.left() + indent + 9.;
-                let right = row.right() - 9. - if running { 25. } else { 0. };
+                let right = row.right()
+                    - 9.
+                    - if running { 25. } else { 0. }
+                    - 18. * attention.marks().count() as f32;
                 for bounds in [title_bounds, detail_bounds] {
                     // Glyph bearings can extend slightly past their layout box.
                     assert!(bounds.left() >= left - 1.);
                     assert!(bounds.right() <= right + 1.);
+                }
+                let spinner = output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Path(path) if path.stroke.width == 3. => {
+                        Some(path.visual_bounding_rect())
+                    }
+                    _ => None,
+                });
+                assert_eq!(spinner.is_some(), running);
+                if let Some(spinner) = spinner {
+                    assert!(row.contains_rect(spinner));
+                    assert!(spinner.left() > title_bounds.right().max(detail_bounds.right()));
+                }
+                let palette = Palette::from_context(&ctx);
+                let markers = output
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::Shape::Circle(circle)
+                            if circle.radius == 3.5 && circle.fill == palette.accent =>
+                        {
+                            Some(circle.visual_bounding_rect())
+                        }
+                        egui::Shape::Circle(circle)
+                            if circle.radius == 5.5 && circle.stroke.color == palette.danger =>
+                        {
+                            Some(circle.visual_bounding_rect())
+                        }
+                        egui::Shape::Rect(rect) if rect.stroke.color == palette.approval => {
+                            Some(rect.visual_bounding_rect())
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(markers.len(), attention.marks().count());
+                for marker in markers {
+                    assert!(row.contains_rect(marker));
+                    assert!(marker.left() > title_bounds.right().max(detail_bounds.right()));
                 }
             }
         }
@@ -7728,112 +9120,214 @@ fn render_prompt_files(ui: &mut Ui, files: &[LocalAttachment]) {
     }
 }
 
+fn render_reply_meta(ui: &mut Ui, provider: Option<Provider>, model: Option<&str>) {
+    let mut parts = Vec::new();
+    if let Some(provider) = provider {
+        parts.push(provider.label());
+    }
+    if let Some(model) = model.filter(|m| !m.trim().is_empty()) {
+        parts.push(model);
+    }
+    if parts.is_empty() {
+        return;
+    }
+    let palette = Palette::of(ui);
+    ui.label(
+        RichText::new(parts.join(" · "))
+            .size(11.5)
+            .color(palette.muted),
+    );
+}
+
 fn render_prompt(ui: &mut Ui, text: &str) {
     render_prompt_with_delivery(ui, text, None);
 }
 
-struct PromptDelivery<'a> {
-    label: &'static str,
-    detail: Option<&'a str>,
-    failed: bool,
-    editable: bool,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PromptDeliveryAction {
+    None,
+    Edit,
+    Retry,
 }
 
-impl PromptDelivery<'_> {
-    fn sending() -> Self {
-        Self {
-            label: "发送中",
-            detail: None,
-            failed: false,
-            editable: false,
-        }
-    }
+enum PromptDelivery<'a> {
+    Sending,
+    Notice {
+        label: &'static str,
+        detail: Option<&'a str>,
+        failed: bool,
+        editable: bool,
+        retryable: bool,
+    },
 }
 
 fn render_prompt_with_delivery(
     ui: &mut Ui,
     text: &str,
     status: Option<PromptDelivery<'_>>,
-) -> bool {
+) -> PromptDeliveryAction {
     let palette = Palette::of(ui);
     let language = Language::in_ui(ui);
     let display = text.trim_end();
     if display.is_empty() && status.is_none() {
-        return false;
+        return PromptDeliveryAction::None;
     }
     let padding = Margin::symmetric(15, 10);
     let max_width = (ui.available_width() * 0.82 - padding.sum().x).clamp(1., 580.);
     let body_font = TextStyle::Body.resolve(ui.style());
-    let status_text = status.as_ref().map(|status| {
-        let label = language.text(status.label);
-        status
-            .detail
-            .filter(|detail| !detail.is_empty())
-            .map_or_else(
+    let sending = matches!(status, Some(PromptDelivery::Sending));
+    let editable = matches!(status, Some(PromptDelivery::Notice { editable: true, .. }));
+    let retryable = matches!(
+        status,
+        Some(PromptDelivery::Notice {
+            retryable: true,
+            ..
+        })
+    );
+    let notice = match status {
+        Some(PromptDelivery::Notice {
+            label,
+            detail,
+            failed,
+            ..
+        }) => {
+            let label = language.text(label);
+            let text = detail.filter(|detail| !detail.is_empty()).map_or_else(
                 || label.to_owned(),
                 |detail| format!("{label} · {}", language.text(detail)),
-            )
-    });
+            );
+            Some((text, if failed { palette.warn } else { palette.muted }))
+        }
+        _ => None,
+    };
     let status_font = FontId::proportional(12.);
-    let width = ui.fonts_mut(|fonts| {
-        let text_width = fonts
-            .layout(display.to_owned(), body_font, palette.ink, max_width)
-            .size()
-            .x;
-        let status_width = status_text.as_ref().map_or(0., |text| {
-            fonts
-                .layout(text.clone(), status_font.clone(), palette.ink, max_width)
+    if !display.is_empty() || notice.is_some() {
+        let width = ui.fonts_mut(|fonts| {
+            let text_width = fonts
+                .layout(display.to_owned(), body_font, palette.ink, max_width)
                 .size()
-                .x
+                .x;
+            let status_width = notice.as_ref().map_or(0., |(text, color)| {
+                fonts
+                    .layout(text.clone(), status_font.clone(), *color, max_width)
+                    .size()
+                    .x
+            });
+            (text_width.max(status_width).ceil() + 1.).min(max_width)
         });
-        (text_width.max(status_width).ceil() + 1.).min(max_width)
-    });
-    let mut edit = false;
-    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-        ui.allocate_ui_with_layout(
-            vec2(width + padding.sum().x, 0.),
-            Layout::top_down(Align::Min),
-            |ui| {
-                egui::Frame::new()
-                    .fill(palette.soft)
-                    .inner_margin(padding)
-                    .corner_radius(13)
-                    .show(ui, |ui| {
-                        ui.set_width(width);
-                        if !display.is_empty() {
-                            ui.add(Label::new(display).wrap().selectable(true));
-                        }
-                        if let (Some(status), Some(text)) = (&status, status_text) {
-                            ui.add(
-                                Label::new(RichText::new(text).font(status_font).color(
-                                    if status.failed {
-                                        palette.warn
-                                    } else {
-                                        palette.muted
-                                    },
-                                ))
-                                .wrap(),
-                            );
-                        }
-                    });
-                let editable = status.is_some_and(|status| status.editable);
-                if !display.is_empty() || editable {
-                    ui.add_space(3.);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if !display.is_empty() {
-                            copy_message(ui, text);
-                        }
-                        if editable {
-                            edit = ui
-                                .add(Button::new(language.text("编辑消息")).small())
-                                .clicked();
-                        }
-                    });
-                }
-            },
-        );
-    });
-    edit
+        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+            ui.allocate_ui_with_layout(
+                vec2(width + padding.sum().x, 0.),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    egui::Frame::new()
+                        .fill(palette.soft)
+                        .inner_margin(padding)
+                        .corner_radius(13)
+                        .show(ui, |ui| {
+                            ui.set_width(width);
+                            if !display.is_empty() {
+                                ui.add(Label::new(display).wrap().selectable(true));
+                            }
+                            if let Some((text, color)) = notice {
+                                ui.add(
+                                    Label::new(RichText::new(text).font(status_font).color(color))
+                                        .wrap(),
+                                );
+                            }
+                        });
+                },
+            );
+        });
+    }
+    if display.is_empty() && !sending && !editable && !retryable {
+        return PromptDeliveryAction::None;
+    }
+    ui.add_space(3.);
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), 0.),
+        Layout::right_to_left(Align::Center),
+        |ui| {
+            let mut action = PromptDeliveryAction::None;
+            if !display.is_empty() {
+                copy_message(ui, text);
+            }
+            if sending {
+                ui.label(
+                    RichText::new(language.text("发送中"))
+                        .size(12.)
+                        .color(palette.muted),
+                );
+            }
+            if editable
+                && ui
+                    .add(Button::new(language.text("编辑消息")).small())
+                    .clicked()
+            {
+                action = PromptDeliveryAction::Edit;
+            }
+            if retryable
+                && ui
+                    .add(Button::new(language.text("重试")).small())
+                    .clicked()
+            {
+                action = PromptDeliveryAction::Retry;
+            }
+            action
+        },
+    )
+    .inner
+}
+
+#[cfg(test)]
+#[test]
+fn sending_label_sits_left_of_copy_outside_the_prompt_bubble() {
+    let ctx = egui::Context::default();
+    Language::English.apply(&ctx);
+    let render = |prompt, sending: bool| {
+        ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_prompt_with_delivery(ui, prompt, sending.then_some(PromptDelivery::Sending));
+            });
+        })
+    };
+    let bubble = |output: &egui::FullOutput| {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Rect(rect) if rect.fill == Palette::from_context(&ctx).soft => {
+                Some(rect.rect)
+            }
+            _ => None,
+        })
+    };
+    let sending = |output: &egui::FullOutput| {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == "Sending" => {
+                Some(text.visual_bounding_rect())
+            }
+            _ => None,
+        })
+    };
+    let pending = render("x", true);
+    let frame = bubble(&pending).unwrap();
+    let label = sending(&pending).unwrap();
+    let copy_icon = pending
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Path(path) => Some(path.visual_bounding_rect()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(label.top() >= frame.bottom());
+    assert!(label.right() < copy_icon.left());
+    assert!(label.y_range().contains(copy_icon.center().y));
+    let delivered = render("x", false);
+    assert_eq!(bubble(&delivered), Some(frame));
+    assert!(sending(&delivered).is_none());
+
+    let attachment_only = render("", true);
+    assert!(sending(&attachment_only).is_some());
+    assert!(bubble(&attachment_only).is_none());
 }
 
 #[cfg(test)]
@@ -7843,15 +9337,16 @@ fn outgoing_status_is_drawn_with_the_message_even_without_prompt_text() {
     let output = ctx.run(egui::RawInput::default(), |ctx| {
         Language::English.apply(ctx);
         egui::CentralPanel::default().show(ctx, |ui| {
-            render_prompt_with_delivery(ui, "Pending prompt", Some(PromptDelivery::sending()));
+            render_prompt_with_delivery(ui, "Pending prompt", Some(PromptDelivery::Sending));
             render_prompt_with_delivery(
                 ui,
                 "",
-                Some(PromptDelivery {
+                Some(PromptDelivery::Notice {
                     label: "发送失败",
                     detail: Some("Run stopped"),
                     failed: true,
                     editable: true,
+                    retryable: true,
                 }),
             );
         });
@@ -7877,7 +9372,8 @@ fn render_reply(
     text: &str,
     work: &Work,
     links: ReplyFileLinks<'_>,
-) {
+    agent_catalog: Option<&[Agent]>,
+) -> Option<Agent> {
     let language = Language::in_ui(ui);
     if !work.plan.is_empty() {
         ui.strong(language.text("当前计划"));
@@ -7891,10 +9387,9 @@ fn render_reply(
             ui.label(format!("{} · {}", language.text(status), step.step));
         }
     }
-    if !work.agents.is_empty() {
-        render_agent_tasks(ui, &work.agents);
-    }
-    for part in work.reply_parts(text) {
+    let mut selected = None;
+    let mut parts = work.reply_parts(text).into_iter().peekable();
+    while let Some(part) = parts.next() {
         match part {
             ReplyPart::Text { offset, text } if !text.trim().is_empty() => {
                 ui.add_space(8.);
@@ -7907,8 +9402,32 @@ fn render_reply(
                     render_work_steps(ui, cache, files, steps, links)
                 });
             }
+            ReplyPart::AgentActivity(activity) => {
+                if let Some(catalog) = agent_catalog {
+                    let mut grouped = vec![activity];
+                    while let Some(ReplyPart::AgentActivity(next)) = parts.next_if(|part| {
+                        matches!(part, ReplyPart::AgentActivity(next)
+                            if next.action == activity.action
+                                && next.text_offset == activity.text_offset
+                                && next.step_index == activity.step_index)
+                    }) {
+                        grouped.push(next);
+                    }
+                    if let Some(agent) =
+                        agents::render_agent_activity(ui, &grouped, &work.agents, catalog)
+                    {
+                        selected = Some(agent);
+                    }
+                }
+            }
             _ => {}
         }
+    }
+    if let Some(catalog) = agent_catalog
+        && work.agent_activity.is_empty()
+        && let Some(agent) = agents::render_agent_activity(ui, &[], &work.agents, catalog)
+    {
+        selected = Some(agent);
     }
     if !work.changes.is_empty() {
         render_changes(ui, &work.changes);
@@ -7916,21 +9435,14 @@ fn render_reply(
     if !text.trim().is_empty() {
         copy_message(ui, text);
     }
+    selected
 }
 
 fn copy_message(ui: &mut Ui, text: &str) {
     let palette = Palette::of(ui);
     let language = Language::in_ui(ui);
-    let copy_id = ui.id().with("copied_at");
-    let now = ui.input(|input| input.time);
-    let copied_at = ui.ctx().data(|data| data.get_temp::<f64>(copy_id));
-    let copied = copied_at.is_some_and(|at| now - at < 1.6);
-    if let Some(at) = copied_at
-        && now - at < 1.6
-    {
-        ui.ctx()
-            .request_repaint_after(Duration::from_secs_f64((1.6 - (now - at)).max(0.05)));
-    }
+    let copy_id = ui.id().with("copy message feedback");
+    let copied = copy_feedback_active(ui, copy_id);
     let copied_t = ui
         .ctx()
         .animate_bool_with_time(copy_id.with("anim"), copied, 0.14);
@@ -7942,73 +9454,59 @@ fn copy_message(ui: &mut Ui, text: &str) {
         language.text("复制")
     };
     if icon.button(ui, label, color).clicked() {
-        ui.ctx().copy_text(text.to_owned());
-        ui.ctx().data_mut(|data| data.insert_temp(copy_id, now));
-        ui.ctx().request_repaint();
+        copy_with_feedback(ui, copy_id, text);
     }
 }
 
-fn render_agent_tasks(ui: &mut Ui, agents: &[Agent]) {
-    let palette = Palette::of(ui);
-    let language = Language::in_ui(ui);
-    ui.add_space(6.);
-    surface(palette, palette.canvas, Margin::symmetric(12, 8)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.label(
-            RichText::new(language.text("子代理"))
-                .color(palette.muted)
-                .size(12.)
-                .strong(),
-        );
-        egui::ScrollArea::vertical()
-            .id_salt("agent tasks")
-            .max_height(220.)
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                for (index, agent) in agents.iter().enumerate() {
-                    if index > 0 {
-                        turn_divider(ui);
-                    }
-                    let (status, color) = match agent.status {
-                        Some(AgentStatus::Running) => ("进行中", palette.accent),
-                        Some(AgentStatus::Started) => ("已启动", palette.accent),
-                        Some(AgentStatus::Complete) => ("已完成", palette.added),
-                        Some(AgentStatus::Failed) => ("未成功", palette.danger),
-                        Some(AgentStatus::Interrupted) => ("已中断", palette.warn),
-                        None => ("状态待确认", palette.muted),
-                    };
-                    let fallback =
-                        language.format("子代理 {count}", &[("count", &(index + 1).to_string())]);
-                    let (name, description) = if !agent.name.is_empty() {
-                        (agent.name.as_str(), agent.description.as_str())
-                    } else if !agent.description.is_empty() {
-                        (agent.description.as_str(), "")
-                    } else {
-                        (fallback.as_str(), "")
-                    };
-                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                        ui.add(
-                            Label::new(
-                                RichText::new(language.text(status)).size(11.5).color(color),
-                            )
-                            .wrap(),
-                        );
-                        ui.vertical(|ui| {
-                            ui.set_width(ui.available_width());
-                            ui.add(Label::new(RichText::new(name).size(13.).strong()).wrap());
-                            if !description.is_empty() {
-                                ui.add(
-                                    Label::new(
-                                        RichText::new(description).size(12.).color(palette.muted),
-                                    )
-                                    .wrap(),
-                                );
-                            }
-                        });
-                    });
-                }
-            });
-    });
+#[cfg(test)]
+#[test]
+fn message_copy_icon_resets_while_the_pointer_stays_on_it() {
+    let ctx = egui::Context::default();
+    let render = |time, events| {
+        ctx.run(
+            egui::RawInput {
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| copy_message(ui, "message"));
+            },
+        )
+    };
+    let icon_points = |frame: &egui::FullOutput| {
+        frame
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Path(path) => Some(path.points.clone()),
+                _ => None,
+            })
+            .expect("painted message action icon")
+    };
+    let copy = icon_points(&render(0.0, Vec::new()));
+    let position = egui::Rect::from_points(&copy).center();
+    let button = |pressed| egui::Event::PointerButton {
+        pos: position,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let clicked = render(
+        1.0,
+        vec![
+            egui::Event::PointerMoved(position),
+            button(true),
+            button(false),
+        ],
+    );
+    assert!(clicked.platform_output.commands.iter().any(|command| {
+        matches!(command, egui::OutputCommand::CopyText(text) if text == "message")
+    }));
+    let check = icon_points(&render(1.05, Vec::new()));
+    assert_ne!(check, copy);
+    assert_eq!(icon_points(&render(3.99, Vec::new())), check);
+    assert_eq!(icon_points(&render(4.0, Vec::new())), copy);
 }
 
 fn render_work_steps(
@@ -8169,6 +9667,7 @@ fn wide_markdown_table_does_not_expand_chat_or_prevent_scrolling() {
                                                 text,
                                                 &work,
                                                 ReplyFileLinks::Local(cwd),
+                                                None,
                                             );
                                         });
                                     }

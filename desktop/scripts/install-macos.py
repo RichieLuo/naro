@@ -2,7 +2,7 @@
 """Install a verified Naro bundle; restart only after all hosted tasks become idle.
 
 Usage: python3 -I desktop/scripts/install-macos.py STAGING_DIRECTORY
-Staging must contain Naro.app, web.sha256, version and open-naro (NSWorkspace launcher).
+Staging must contain Naro.app, web.sha256 and version. Saved account state restores remote access.
 """
 from hashlib import sha256
 import hmac
@@ -13,7 +13,11 @@ import plistlib
 import subprocess
 import sys
 import time
-from urllib.request import Request, urlopen
+from urllib.error import HTTPError
+from urllib.request import ProxyHandler, Request, build_opener
+
+# Pairing and local host checks must never leak through a configured HTTP proxy.
+urlopen = build_opener(ProxyHandler({})).open
 
 STAGE = Path(sys.argv[1]).resolve()
 APP = Path('/Applications/Naro.app')
@@ -53,9 +57,24 @@ def pair():
 def verify_assets(origin):
     for line in (STAGE / 'web.sha256').read_text().splitlines():
         digest, asset = line.split(maxsplit=1)
+        # OAuth callback CSS is served by the relay, not the desktop Gateway.
+        if origin == LOCAL and asset == 'auth-result.css':
+            continue
         route = '' if asset == 'index.html' else asset
         with urlopen(origin + '/' + route, timeout=15) as response:
             assert sha256(response.read()).hexdigest() == digest, 'Asset mismatch: ' + asset
+
+
+def verify_helper_routes(cookie):
+    collaborations, _ = request(LOCAL, '/api/collaborations', cookie)
+    assert isinstance(collaborations, list), 'Current helper activity route missing'
+    for route in ('/api/teams', '/api/team-templates', '/api/team-capabilities'):
+        try:
+            request(LOCAL, route, cookie)
+        except HTTPError as error:
+            assert error.code == 404, 'Unexpected removed-route status: ' + route
+        else:
+            raise AssertionError('Obsolete team compatibility route remains: ' + route)
 
 
 def verify_binary():
@@ -65,12 +84,25 @@ def verify_binary():
 
 def restart():
     key_digest = sha256((STATE / 'pairing.key').read_bytes()).digest()
+    account_file = STATE / 'remote-account.json'
+    account_digest = sha256(account_file.read_bytes()).digest() if account_file.exists() else None
     cookie = pair()
     stable = None
     report('installed_waiting_for_idle')
     while True:
         try:
             running, _ = request(LOCAL, '/api/runs', cookie)
+            # The installed host may already know helpers. Never cut off a
+            # native child just because its parent turn is now idle.
+            try:
+                records, _ = request(LOCAL, '/api/collaborations', cookie)
+            except HTTPError as error:
+                if error.code != 404:
+                    raise
+                records = []
+            terminal = {'completed', 'failed', 'stopped', 'needs_reconcile', 'stop_unconfirmed'}
+            running = running or any(helper.get('status') not in terminal
+                                     for record in records for helper in record.get('helpers', []))
             if running:
                 stable = None
             elif stable is None:
@@ -90,8 +122,9 @@ def restart():
         time.sleep(.25)
     else:
         raise RuntimeError('Naro did not quit normally; no forced termination attempted')
-    token = (Path.home() / '.config/narolink/relay-token').read_text().strip()
-    subprocess.run([STAGE / 'open-naro'], input=token + '\n', text=True, check=True, timeout=30)
+    # Account-based hosts restore the saved account directly; do not inject the
+    # retired shared-token environment from older installation helpers.
+    subprocess.run(['/usr/bin/open', '-a', str(APP)], check=True, timeout=30)
     last = None
     for _ in range(60):
         try:
@@ -99,11 +132,20 @@ def restart():
             verify_assets(LOCAL)
             cookie = pair()
             assert request(LOCAL, '/api/access', cookie)[0]['paired']
+            verify_helper_routes(cookie)
+            if account_digest is not None:
+                assert sha256(account_file.read_bytes()).digest() == account_digest, 'Saved account changed'
             key = (STATE / 'pairing.key').read_bytes()
             assert sha256(key).digest() == key_digest
             device = sha256(hmac.digest(key, b'relay-device-key:v1', 'sha256')).hexdigest()[:32]
-            assert request(PUBLIC, '/devices/' + device + '/api/access')[0]['online']
-            report('restarted_verified', pairing_preserved=True, local_assets_match=True, remote_online=True)
+            remote, _ = request(LOCAL, '/api/local/remote/status', cookie)
+            assert remote.get('connected') is True, 'Desktop relay connection has not recovered'
+            assert remote.get('device_id') == device, 'Relay device identity changed'
+            assert remote.get('url') == PUBLIC, 'Desktop restored a different relay'
+            # Remote /api/access now requires an account session. Verify the local
+            # authenticated WSS status instead of making an anonymous request.
+            report('restarted_verified', pairing_preserved=True, local_assets_match=True,
+                   desktop_reports_relay_connected=True, remote_device_id=device)
             return
         except Exception as error:
             last = str(error)

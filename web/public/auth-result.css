@@ -18,16 +18,16 @@
 @media (prefers-color-scheme: dark) {
   :root {
     color-scheme: dark;
-    --canvas: #141820;
-    --canvas-blue: #1d2d43;
-    --canvas-warm: #30252a;
-    --paper: #171b22;
-    --line: #333f50;
-    --ink: #e6edf5;
-    --muted: #a6b3c5;
+    --canvas: #000000;
+    --canvas-blue: transparent;
+    --canvas-warm: transparent;
+    --paper: #1a1a1a;
+    --line: #383838;
+    --ink: #ebebeb;
+    --muted: #ababab;
     --shadow: #00000045;
     --success-ink: #82b7f5;
-    --success-fill: #223752;
+    --success-fill: #282828;
     --failure-ink: #ff94a1;
     --failure-fill: #3b242d;
   }

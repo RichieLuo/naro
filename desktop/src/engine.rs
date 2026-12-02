@@ -2,12 +2,39 @@ mod antigravity;
 pub mod attachments;
 mod claude;
 mod codex;
+mod materials;
 mod operations;
 mod process;
+pub use materials::{
+    helper_permission_options, materials_only_supported, require_helper_materials,
+};
+pub type HelperPermissionChoice = materials::HelperPermissionChoice;
+pub fn helper_permission_choices(
+    provider: Provider,
+    catalog: &ModelCatalog,
+) -> Vec<HelperPermissionChoice> {
+    materials::helper_permission_choices(provider, catalog)
+}
+pub type HelperCapability = materials::HelperCapability;
+pub fn helper_capability(provider: Provider) -> HelperCapability {
+    materials::helper_capability(provider)
+}
 pub use operations::{SessionAction, occurrences, search, session_action};
 pub use process::{detected_cli_path, recovered_cli_path, validate_cli_path};
+
+pub fn ensure_cli_available(provider: Provider) -> Result<(), String> {
+    process::ensure_cli_available(provider)
+        .map_err(|error| format!("{} 不可用：{error}", provider.label()))
+}
 pub fn codex_session(id: &str) -> Result<Session, String> {
     codex::read_session(id)
+}
+pub fn codex_agent_detail(
+    parent_id: &str,
+    id: &str,
+    known: Option<work::Agent>,
+) -> Result<work::AgentDetail, String> {
+    codex::agent_detail(parent_id, id, known)
 }
 pub mod title;
 pub mod usage;
@@ -26,7 +53,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
     Codex,
@@ -132,6 +159,16 @@ pub struct Session {
     pub preview: Option<String>,
     #[serde(skip)]
     pub rollout: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_provider: Option<Provider>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_providers: Vec<Provider>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bindings: BTreeMap<Provider, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
 }
 
 impl Session {
@@ -272,8 +309,23 @@ pub struct Message {
     pub local_files: Vec<attachments::LocalAttachment>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<Provider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     #[serde(default, skip_serializing_if = "work::Work::is_empty")]
     pub work: work::Work,
+}
+
+pub const HANDOFF_USER_MARKER: &str = "\n\n[用户最新消息]\n";
+
+pub fn strip_handoff_preamble(text: &str) -> &str {
+    if (text.starts_with("[Naro 跨引擎会话交接]") || text.starts_with("[Naro 跨引擎进展同步]"))
+        && let Some((_, rest)) = text.split_once(HANDOFF_USER_MARKER)
+    {
+        return rest;
+    }
+    text
 }
 
 impl Message {
@@ -284,6 +336,8 @@ impl Message {
             attachments: Vec::new(),
             local_files: Vec::new(),
             turn_id: None,
+            provider: None,
+            model: None,
             work: work::Work::default(),
         };
         message.restore_local_files();
@@ -291,11 +345,21 @@ impl Message {
     }
 
     fn restore_local_files(&mut self) {
-        if self.role == Role::User
-            && let Some((prompt, files)) = attachments::split_local_files(&self.text)
-        {
-            self.text = prompt.to_owned();
-            self.local_files = files;
+        if self.role == Role::User {
+            if let Some((prompt, files)) = attachments::split_local_files(&self.text) {
+                self.text = strip_handoff_preamble(prompt).to_owned();
+                self.local_files = files;
+            } else {
+                let stripped = strip_handoff_preamble(&self.text);
+                if stripped.len() != self.text.len() {
+                    if let Some((prompt, files)) = attachments::split_local_files(stripped) {
+                        self.text = prompt.to_owned();
+                        self.local_files = files;
+                    } else {
+                        self.text = stripped.to_owned();
+                    }
+                }
+            }
         }
     }
 }
@@ -303,6 +367,8 @@ impl Message {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Transcript {
     pub messages: Vec<Message>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agents: Option<Vec<work::Agent>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     pub warning: Option<String>,
@@ -312,7 +378,20 @@ pub struct Transcript {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct TurnRequest {
+    /// Trusted host-only mode. HTTP/remote requests cannot enable it.
+    #[serde(skip)]
+    pub materials_only: bool,
+    /// User authorization, scoped to this turn or this native session only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collaboration: Option<crate::collaboration::Authorization>,
+    /// Host-only connector; untrusted HTTP input can never supply a capability token.
+    #[serde(skip)]
+    pub helper_tools: Option<crate::collaboration::ToolConnection>,
     pub provider: Provider,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_provider: Option<Provider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_session_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_message_id: Option<uuid::Uuid>,
     #[serde(default)]
@@ -352,6 +431,8 @@ pub struct FollowUpInput {
     pub prompt: String,
     pub images: Vec<attachments::ImageAttachment>,
     pub local_files: Vec<attachments::LocalAttachment>,
+    pub provider: Option<Provider>,
+    pub options: Option<ModelOptions>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -411,6 +492,11 @@ pub enum Event {
         rollout: Option<PathBuf>,
     },
     Model(String),
+    /// Native protocol provenance, never inferred from the requested model.
+    ReportedModel {
+        model: String,
+        source: String,
+    },
     PermissionMode(PermissionChoice),
     Title(String),
     Text(String),
@@ -418,6 +504,7 @@ pub enum Event {
     Draft(String),
     Step(work::Step),
     Agent(work::Agent),
+    AgentActivity(work::AgentActivity),
     Changes(Vec<work::FileChange>),
     Context(work::ContextUsage),
     Plan(Vec<work::PlanStep>),
@@ -595,7 +682,15 @@ pub fn validate_permissions(provider: Provider, options: &ModelOptions) -> Resul
     Ok(())
 }
 
+pub(crate) fn validate_materials_request(request: &TurnRequest) -> Result<(), String> {
+    materials::validate_request(request)
+}
+
 pub fn run(request: &TurnRequest, turn: &Turn<'_>) -> Result<(), String> {
+    if request.materials_only {
+        materials::validate_request(request)?;
+        require_helper_materials(request.provider)?;
+    }
     match request.provider {
         Provider::Codex => codex::run(request, turn),
         Provider::Claude => claude::run(request, turn),
@@ -681,6 +776,7 @@ struct Rpc {
     process: Process,
     next: u32,
     version: bool,
+    _materials_catalog: Option<tempfile::TempDir>,
 }
 
 impl Rpc {
@@ -691,6 +787,7 @@ impl Rpc {
             process: Process::spawn(&mut command, cwd)?,
             next: 0,
             version,
+            _materials_catalog: None,
         })
     }
 

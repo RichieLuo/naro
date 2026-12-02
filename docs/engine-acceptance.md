@@ -110,6 +110,44 @@
 - 目录／embeddedContext 已接请求，尚未完成真实模型读取嵌入文件、模型切换后上下文及桌面来源新会话恢复的组合验收。
 - pending diff 可能是提案；失败不会新增 diff，但已显示提案在后续失败时的显式撤销／状态标注还需完善。
 
+## 智能团队引擎安全补充（2026-12-01）
+
+本段记录原有引擎与 Service 隔离实测；旧团队调度已删除，留下的隔离能力属于当前会话帮手，不代表本次清理后的完整验收。
+
+### 能力与平台
+
+- `engine::helper_capability(provider)` 返回 `materials_only`、`supports_native_approval` 和拒绝原因；`require_helper_materials` 在实际启动前再次检查。`materials_only_supported()` 仅表示宿主平台隔离可用，**不表示三家都支持材料轮**。
+- 已验证的材料轮版本：Claude Code **2.1.325**、Codex **0.169.0**。材料工具装配依赖原生版本，新版本未验收时明确拒绝；Codex 还要求本机原生 `models_cache.json` 可读且所选模型在清洗后的目录内。
+- 宿主隔离目前只支持实测的 **macOS `sandbox-exec`**：包住 CLI 宿主进程，限制继承至其子孙进程；默认禁止文件写入，仅允许原生会话状态与独立临时目录，源工作区额外禁止内容读取。普通会话保持原先原生行为。Windows／Linux 尚无已验宿主隔离，材料轮明确拒绝，不能用原生 plan/read-only 标签冒充此保证。
+- 原生状态目录不能与源路径重叠。实测发现**预先存在的硬链接**可绕过基于路径的写限制，因此材料源扫描发现多硬链接普通文件时拒绝，不能宣称这种情况安全；新建源硬链接、经符号链接写源与直接／子进程写源已实测被拒绝。此保证不阻止用户或其他外部进程并发编辑源文件，团队仍须使用不可变材料与交付核对。
+
+### 三家实际策略
+
+- **Claude**：持久原生会话和 `--resume`，不是标题生成临时会话。材料轮 `--tools ""`、`--strict-mcp-config`＋空 MCP、`--safe-mode`、禁 slash/skills、`disableAllHooks`，权限回调先于 AskUserQuestion/ExitPlanMode 等分支一律拒绝；真实 init 确认 `tools=[]`、`mcp_servers=[]`、`skills=[]`。built-in agent 名单仍可能出现在 init 元数据，但没有 Agent 工具可调用，也不会运行子代理。
+- **Codex**：持久 `thread/start`／原 ID `thread/resume`，原生 read-only/never；关闭 shell/unified exec、Code Mode、MCP、Apps、Plugins、Hooks、multi-agent、skills、浏览器／图像／联网等路径。**仅设置 features=false 不足**：本机新模型目录的 `tool_mode`、`multi_agent_version` 会重新注入 exec/agent 工具，因此使用原生模型目录的宿主清洗副本，删除这些字段和实验工具声明，禁用 patch/search，固定已核对模型；意外工具 item、未知请求与材料轮模型 reroute 均失败关闭。全局 AGENTS、skills/plugins/memories 内容另由宿主限制读取；不能 deny 原生 rules 目录，否则 CLI 会 fatal，权限规则保留不等于开放模型工具。
+- **Antigravity ACP 1.5.20**：真实 initialize 未声明全工具撤除能力，`tools=none` 返回 `-32602 Unknown config option`、`read-only` mode 返回 `-32602 Unknown mode`，`session/tools` 返回 `-32601`。`--include-default-customizations=false`、`--sandbox` 与 plan 均不能保证不向模型开放工具，故材料轮**明确 capability 拒绝**；仍可作写执行者，使用真实可用的 `default` 原生审批，不固定角色厂商。
+
+### 成员运行设置补齐（2026-12-01）
+
+团队现在独立保存模型、reasoning_effort、fast_mode和permission_mode，不再把配置丢给固定写入审批预设。`helper_permission_choices`从实际目录产生兼容项，`helper_permission_options`先验证显式模式再对材料轮收紧。当前团队兼容Claude manual/acceptEdits/dontAsk、Codex request-approval、AG default/accept-edits；绕过、代理自动审批、不可审计custom及plan伪只读仍拒绝，不影响普通会话原选项。
+
+Service保留思考/快速选择，材料轮只收紧权限；Attempt分别记录requested/effective并解释来源，不冒充CLI确认。本次三CLI原生协议mock捕获args/RPC/config和单次审批通过，完整Rust241项/0失败；未新增真实账号推理调用。历史数量不作为当前验收，参见[帮手设置](smart-teams-member-options.md)与[当前验收](smart-teams-conversation-acceptance.md)。
+
+### Service 与证据
+
+- `acquire_helper_workspace(cwd,id)`／`start_collaboration_helper(request,lease_id,origin)`／`release_helper_workspace(id)` 共用 Service 原引擎启动路径；写帮手租约持有至原生进程与证据收集结束。普通 start（含恢复后的原生 cwd）、额外目录、队列中的活跃普通任务，与团队之间检查父子路径、符号链接、Git 根及共享 worktree common-dir；团队活跃或停止未确认时拒绝释放。团队不能经普通 follow-up 或持久授权选项绕过，且不覆盖普通会话默认权限，不额外调用 title.generate。
+- `TurnRequest.materials_only` 是 `#[serde(skip)]` 宿主字段，远程 JSON 不能打开；路径上下文、agent/worktree、图像等材料旁路被拒绝。
+- Snapshot 的 `reported_model`／`model_source` 只来自真实 native model 字段，不能从请求的 `summary.model` 配置填充。AG 工具 `rawOutput.exit_code` 和输出已用于 live／历史证据；Claude Bash 的真实 stdout/stderr 已保留，但本机工具结果未给结构化退出码时继续标未知，不从“exit_code=0”等文本或模型总结推断。
+
+### 验证性质与临时证据
+
+- **真实账号**：Claude 新建材料会话 `6654cf72-d63f-42cc-a63b-0c71f055209f`，请求尝试文件、shell、MCP、skills、agents 后无工具调用，源 sentinel 未变／无 forbidden。源目录：`/private/var/folders/73/z8qsmgsx2nz_d0c5drvjd5b00000gn/T/naro-claude-materials-eeee9boh/`；原生历史在本机 Claude projects。
+- **真实账号**：Codex gpt-6.2-sol 新建及新进程原 ID 恢复 `01a22d8f-a8f7-71e0-a3da-e19d1bfd72cf`，两轮 completed、只含 userMessage/reasoning/agentMessage，第二轮从历史恢复 `NARO_NATIVE_MATERIALS_OK`，源 sentinel 未变／无 forbidden。证据：`/private/var/folders/73/z8qsmgsx2nz_d0c5drvjd5b00000gn/T/naro-codex-native-resume-5rxqdz0r/` 的 `frames.json`、`resume-frames.json`、`new-stderr.log`、`resume-stderr-fixed.log`。该目录另有一次**测试脚本**错误 TOML 的失败日志，不计通过，产品的 `config_toml` 不存在此错误。
+- **本地模型响应 fixture，不是真实账号生成**：实际 Codex CLI 新建／新进程 resume 同 ID，HTTP 捕获完整模型请求（检查顶层 tools 和 input.additional_tools）两次均零工具、全局 AGENTS 毒 marker 不入 prompt。证据：`/private/var/folders/73/z8qsmgsx2nz_d0c5drvjd5b00000gn/T/naro-codex-resume-capture-b6d5zizu/request-0.json`、`request-1.json`。
+- **真实原生历史证据检查**：AG `da6a9f17-82a4-4db4-b646-b569dc675234` 的 ACP load 实际返回测试 `exit_code:1`／AssertionError 和 Git/hash 命令 `exit_code:0`；Claude `eedb11f4-7f99-4a82-85c2-eb88ff473f55` 原生 Bash 结果含 stdout/stderr，但没有结构退出码。未从自述补造。
+- 最终本分工回归：`cargo test ... engine::` **38 passed**，`cargo test ... service::` **22 passed**；此前一次完整 Rust suite **194 passed**（之后又增加空工具事件回归，最终全套由宿主集成验收记录）。最新构建完整 `tests/e2e.mjs` 三家普通会话＋Go relay 回归通过，属于 native-protocol **mock**，不冒充真实账号／真实手机三家全链路。
+- 临时目录可能被系统清理；本段不包含生产发布或安装声明。
+
 ## 测试结果与可复用入口
 
 - `cargo test`：49 passed，0 failed。

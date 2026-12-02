@@ -7,7 +7,6 @@ struct NaroApp: App {
     @AppStorage("naro.ios.appearance") private var appearance = NaroAppearance.system
     @AppStorage("naro.ios.send-mode") private var pendingBehavior = "queue"
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var directory = DeviceDirectory()
     @State private var liveActivities = ConversationLiveActivities()
     @State private var activityLink: NaroActivityLink?
@@ -15,34 +14,29 @@ struct NaroApp: App {
 
     var body: some Scene {
         WindowGroup {
-            Group {
-                if let client = directory.client, client.paired {
-                    ConnectedHome(
-                        client: client, directory: directory,
-                        pendingBehavior: pendingBehavior, settingsPresented: showSettings,
-                        activityLink: $activityLink, liveActivities: liveActivities,
-                        openSettings: openSettings
-                    )
-                    .id(ObjectIdentifier(client))
-                } else {
-                    NavigationStack {
+            NavigationStack {
+                Group {
+                    if let client = directory.client, client.paired {
+                        ConnectedHome(
+                            client: client, directory: directory,
+                            pendingBehavior: pendingBehavior, settingsPresented: showSettings,
+                            activityLink: $activityLink, liveActivities: liveActivities,
+                            openSettings: openSettings
+                        )
+                        .id(ObjectIdentifier(client))
+                        .id(client.historyCacheScope)
+                    } else {
                         PairingHome(directory: directory, openSettings: openSettings)
                             .id(directory.client?.address)
                     }
                 }
-            }
-            .accessibilityHidden(showSettings)
-            .overlay {
-                if showSettings {
+                .navigationDestination(isPresented: $showSettings) {
                     NaroSettingsView(
                         language: $language, appearance: $appearance, pendingBehavior: $pendingBehavior,
-                        directory: directory,
-                        onDismiss: { showSettings = false }
+                        directory: directory
                     )
-                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
                 }
             }
-            .animation(reduceMotion ? nil : .snappy(duration: 0.24), value: showSettings)
             .tint(Color("AccentColor"))
             .environment(\.naroLanguage, language)
             .environment(\.locale, language.locale)
@@ -66,6 +60,15 @@ struct NaroApp: App {
             .task(id: scenePhase) {
                 if scenePhase == .active, let client = directory.client { await directory.refresh(client) }
             }
+            #if DEBUG && targetEnvironment(simulator)
+            .task {
+                if let fixture = ProcessInfo.processInfo.environment["NARO_UI_TEST_LOOPBACK_PAIRING"],
+                   let link = DevicePairingLink(fixture), link.address.scheme == "http",
+                   link.address.host == "127.0.0.1", !link.isRemoteDevice, let code = link.code {
+                    try? await directory.connect(to: link, code: code)
+                }
+            }
+            #endif
         }
     }
 

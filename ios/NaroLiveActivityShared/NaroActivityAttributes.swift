@@ -18,15 +18,20 @@ struct NaroActivityAttributes: ActivityAttributes {
         let language: String
         let taskTitle: String?
         let operation: String?
+        let hostName: String?
+        let sessionTitle: String?
 
         init(phase: Phase, runID: String?, sessionID: String?, language: String,
-             taskTitle: String? = nil, operation: String? = nil) {
+             taskTitle: String? = nil, operation: String? = nil,
+             hostName: String? = nil, sessionTitle: String? = nil) {
             self.phase = phase
             self.runID = runID
             self.sessionID = sessionID
             self.language = language
             self.taskTitle = taskTitle
             self.operation = operation
+            self.hostName = hostName
+            self.sessionTitle = sessionTitle
         }
     }
 

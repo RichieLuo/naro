@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
 
 const MAX_STEPS: usize = 96;
+const MAX_AGENT_ACTIVITY: usize = 96;
 pub const MAX_AGENTS: usize = 64;
 const MAX_CHANGED_FILES: usize = 128;
 pub const MAX_STEP_TEXT: usize = 4 * 1024;
@@ -120,6 +121,37 @@ impl Agent {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentAction {
+    Spawn,
+    Message,
+    Resume,
+    Wait,
+    Close,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct AgentActivity {
+    pub id: String,
+    pub action: AgentAction,
+    pub agent_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_offset: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_index: Option<usize>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct AgentDetail {
+    pub agent: Agent,
+    pub messages: Vec<super::Message>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_seconds: Option<u64>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Step {
     pub id: String,
@@ -209,6 +241,8 @@ pub struct Work {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agents: Vec<Agent>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_activity: Vec<AgentActivity>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changes: Vec<FileChange>,
     #[serde(skip)]
     pub images: Vec<PathBuf>,
@@ -221,6 +255,7 @@ pub struct Work {
 pub enum ReplyPart<'a> {
     Text { offset: usize, text: &'a str },
     Steps(&'a [Step]),
+    AgentActivity(&'a AgentActivity),
 }
 
 impl Work {
@@ -229,12 +264,28 @@ impl Work {
         let mut remaining = text;
         let mut offset = 0;
         let mut index = 0;
-        while index < self.steps.len() {
-            if self.steps[index].kind == StepKind::Note {
+        let position = |event: &AgentActivity| {
+            let len = self.steps.len();
+            event.step_index.unwrap_or(len).min(len)
+        };
+        let mut activities = self.agent_activity.iter().peekable();
+        while index < self.steps.len() || activities.peek().is_some() {
+            if self
+                .steps
+                .get(index)
+                .is_some_and(|step| step.kind == StepKind::Note)
+                && activities
+                    .peek()
+                    .is_none_or(|event| position(event) > index)
+            {
                 index += 1;
                 continue;
             }
-            let target = self.steps[index].text_offset.unwrap_or(0).max(offset);
+            let activity = activities.next_if(|event| position(event) <= index);
+            let target = activity
+                .map_or_else(|| self.steps[index].text_offset, |event| event.text_offset)
+                .unwrap_or(0)
+                .max(offset);
             let byte = remaining
                 .char_indices()
                 .nth(target - offset)
@@ -247,11 +298,18 @@ impl Work {
                 offset += remaining[..byte].chars().count();
                 remaining = &remaining[byte..];
             }
+            if let Some(event) = activity {
+                parts.push(ReplyPart::AgentActivity(event));
+                continue;
+            }
             let start = index;
             index += 1;
             while index < self.steps.len()
                 && self.steps[index].kind != StepKind::Note
                 && self.steps[index].text_offset.unwrap_or(0) <= target
+                && activities
+                    .peek()
+                    .is_none_or(|event| position(event) > index)
             {
                 index += 1;
             }
@@ -271,6 +329,7 @@ impl Work {
             && self.plan.is_empty()
             && self.steps.is_empty()
             && self.agents.is_empty()
+            && self.agent_activity.is_empty()
             && self.changes.is_empty()
             && self.images.is_empty()
             && self.remote_previews.is_empty()
@@ -291,6 +350,35 @@ impl Work {
         }
     }
 
+    pub fn record_agent_activity(&mut self, mut activity: AgentActivity) {
+        if activity.action == AgentAction::Spawn {
+            activity.agent_ids.retain(|id| {
+                !self.agent_activity.iter().any(|entry| {
+                    entry.action == AgentAction::Spawn
+                        && entry.id != activity.id
+                        && entry.agent_ids.contains(id)
+                })
+            });
+        }
+        if activity.agent_ids.is_empty() {
+            return;
+        }
+        if let Some(previous) = self
+            .agent_activity
+            .iter_mut()
+            .find(|entry| entry.id == activity.id)
+        {
+            for id in activity.agent_ids {
+                if previous.agent_ids.len() < MAX_AGENTS && !previous.agent_ids.contains(&id) {
+                    previous.agent_ids.push(id);
+                }
+            }
+        } else if self.agent_activity.len() < MAX_AGENT_ACTIVITY {
+            activity.step_index = Some(self.steps.len());
+            self.agent_activity.push(activity);
+        }
+    }
+
     pub fn record(&mut self, mut step: Step) {
         if let Some(previous) = self
             .steps
@@ -306,16 +394,24 @@ impl Work {
             *previous = step;
         } else {
             if self.steps.len() == MAX_STEPS {
-                if let Some(index) = self
+                let index = if let Some(index) = self
                     .steps
                     .iter()
                     .position(|step| step.kind != StepKind::Note)
                 {
-                    self.steps.remove(index);
+                    index
                 } else if step.kind == StepKind::Note {
-                    self.steps.remove(0);
+                    0
                 } else {
                     return;
+                };
+                self.steps.remove(index);
+                for activity in &mut self.agent_activity {
+                    if let Some(position) = &mut activity.step_index
+                        && *position > index
+                    {
+                        *position -= 1;
+                    }
                 }
             }
             self.steps.push(step);

@@ -66,6 +66,11 @@ fn store_inventory(store: &str) -> Result<Vec<Session>, String> {
                 preview: preview.map(|label| short(&label, 300)),
                 updated: updated.unwrap_or_default(),
                 rollout: None,
+                conversation_id: None,
+                active_provider: None,
+                linked_providers: Vec::new(),
+                bindings: Default::default(),
+                worktree: None,
             })
         })
         .collect())

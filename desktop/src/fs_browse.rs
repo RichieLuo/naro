@@ -534,7 +534,14 @@ mod tests {
             .collect();
         assert_eq!(
             hidden_names,
-            [".hidden-dir", "Alpha", "zeta", ".env", "big.bin", "small.txt"]
+            [
+                ".hidden-dir",
+                "Alpha",
+                "zeta",
+                ".env",
+                "big.bin",
+                "small.txt"
+            ]
         );
     }
 
@@ -564,12 +571,7 @@ mod tests {
             ["src/ui/sheets.swift", "src/ui/conversation_sheets.swift"]
         );
 
-        let multi = search_files(
-            &[root.to_string_lossy().into_owned()],
-            "src conv",
-            None,
-        )
-        .unwrap();
+        let multi = search_files(&[root.to_string_lossy().into_owned()], "src conv", None).unwrap();
         assert_eq!(multi.items.len(), 1);
         assert_eq!(multi.items[0].relative, "src/ui/conversation_sheets.swift");
     }
@@ -587,16 +589,19 @@ mod tests {
         fs::write(agents_dir.join("simple.md"), "# Plain agent\n").unwrap();
 
         let found = list_agents(Provider::Claude, Some(temp.path()));
-        assert!(found
-            .agents
-            .iter()
-            .any(|a| a.name == "code-reviewer"
-                && a.description == "Reviews pull requests"
-                && a.scope == "project"));
-        assert!(found
-            .agents
-            .iter()
-            .any(|a| a.name == "simple" && a.scope == "project"));
-        assert!(list_agents(Provider::Codex, Some(temp.path())).agents.is_empty());
+        assert!(found.agents.iter().any(|a| a.name == "code-reviewer"
+            && a.description == "Reviews pull requests"
+            && a.scope == "project"));
+        assert!(
+            found
+                .agents
+                .iter()
+                .any(|a| a.name == "simple" && a.scope == "project")
+        );
+        assert!(
+            list_agents(Provider::Codex, Some(temp.path()))
+                .agents
+                .is_empty()
+        );
     }
 }

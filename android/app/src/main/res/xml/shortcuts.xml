@@ -1,0 +1,5 @@
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut android:shortcutId="devices" android:shortcutShortLabel="@string/devices" android:icon="@drawable/naro_brand">
+        <intent android:action="chat.bato.naro.DEVICES" android:targetPackage="chat.bato.naro.android" android:targetClass="chat.bato.naro.MainActivity"/>
+    </shortcut>
+</shortcuts>

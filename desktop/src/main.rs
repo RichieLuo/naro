@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod collaboration;
+mod collaboration_bridge;
 mod desktop;
 mod engine;
 mod file_preview;
@@ -12,6 +14,14 @@ mod update;
 mod web;
 
 fn main() {
+    // Tool transport must never start updates, the UI, or the ordinary HTTP host.
+    if std::env::args().nth(1).as_deref() == Some("--collaboration-mcp") {
+        if let Err(problem) = collaboration_bridge::run_stdio() {
+            eprintln!("Naro helper bridge: {problem}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let startup = match update::startup() {
         Ok(Some(startup)) => startup,
         Ok(None) => return,

@@ -6,7 +6,6 @@ struct PairingHome: View {
     @AppStorage("naro.ios.language") private var storedLanguage = NaroLanguage.chinese
     let directory: DeviceDirectory
     var openSettings: () -> Void
-    @State private var showDevices = false
     @State private var showScanner = false
     @State private var showPrivacy = false
     @State private var issue = ""
@@ -51,97 +50,28 @@ struct PairingHome: View {
 
                 if directory.account == nil {
                     RelayLoginSection(directory: directory, showPrivacy: { showPrivacy = true }, issue: $issue)
-                } else {
-                    if let pending = directory.pendingPairing {
-                        VStack(alignment: .leading, spacing: 10) {
-                            Text(language("等待目标电脑确认…"))
-                                .font(.headline)
-                            Text(pending.verificationCode)
-                                .font(.system(size: 28, weight: .bold, design: .monospaced))
-                                .foregroundStyle(Color.accentColor)
-                            Text(language("请在目标电脑核对上方验证码并点击「允许」。"))
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                            Button(language("取消")) {
-                                directory.cancelPendingPairing()
-                            }
-                            .naroGlassButton()
-                            .buttonBorderShape(.capsule)
+                } else if let pending = directory.pendingPairing {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(language("等待目标电脑确认…"))
+                            .font(.headline)
+                        Text(pending.verificationCode)
+                            .font(.system(size: 28, weight: .bold, design: .monospaced))
+                            .foregroundStyle(Color.accentColor)
+                        Text(language("请在目标电脑核对上方验证码并点击「允许」。"))
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        Button(language("取消")) {
+                            directory.cancelPendingPairing()
                         }
-                        .padding(16)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 20, style: .continuous))
-                    } else {
-                        VStack(alignment: .leading, spacing: 10) {
-                            HStack {
-                                Text(language("我的电脑")).font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
-                                Spacer()
-                                Button {
-                                    Task { await directory.refreshCloudAccount() }
-                                } label: {
-                                    Label(language("刷新"), systemImage: "arrow.clockwise")
-                                        .font(.footnote.weight(.medium))
-                                }
-                                .buttonStyle(.plain)
-                                .foregroundStyle(Color.accentColor)
-                            }
-                            if directory.cloudDevices.isEmpty {
-                                Text(language(
-                                    "暂无已绑定电脑。请在目标电脑打开 Naro，前往「设备连接」使用同一账号登录。",
-                                    "No linked computers yet. Open Naro on your computer and sign in with the same account under Device connection.",
-                                    "紐付けられた PC がありません。接続先 PC で Naro を開き、同じアカウントでログインしてください。"
-                                ))
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                                .padding(16)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 20, style: .continuous))
-                            } else {
-                                VStack(spacing: 0) {
-                                    ForEach(directory.cloudDevices) { dev in
-                                        Button {
-                                            issue = ""
-                                            Task {
-                                                do { try await directory.connectCloudDevice(dev) }
-                                                catch { issue = error.localizedDescription }
-                                            }
-                                        } label: {
-                                            HStack(spacing: 12) {
-                                                Image(systemName: "desktopcomputer").foregroundStyle(dev.online ? Color.accentColor : .secondary)
-                                                VStack(alignment: .leading, spacing: 2) {
-                                                    Text(dev.name).font(.body.weight(.medium))
-                                                    Text(language(dev.online ? "在线" : "离线"))
-                                                        .font(.caption).foregroundStyle(dev.online ? .green : .secondary)
-                                                }
-                                                Spacer()
-                                                if directory.connecting {
-                                                    ProgressView()
-                                                } else {
-                                                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
-                                                }
-                                            }
-                                            .padding(14)
-                                            .contentShape(Rectangle())
-                                        }
-                                        .buttonStyle(.plain)
-                                        .disabled(!dev.online || directory.connecting)
-                                        if dev.id != directory.cloudDevices.last?.id { Divider().padding(.leading, 44) }
-                                    }
-                                }
-                                .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 20, style: .continuous))
-                            }
-                        }
+                        .naroGlassButton()
+                        .buttonBorderShape(.capsule)
                     }
+                    .padding(16)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 20, style: .continuous))
                 }
-
-                if directory.account != nil && !directory.devices.isEmpty {
-                    Button { showDevices = true } label: {
-                        Label(language("设备列表"), systemImage: "desktopcomputer")
-                            .frame(maxWidth: .infinity, minHeight: 34)
-                    }
-                    .naroGlassButton()
-                    .buttonBorderShape(.capsule)
-                    .accessibilityIdentifier("pairing.savedDevices")
+                if directory.pendingPairing == nil {
+                    DeviceRows(directory: directory, issue: $issue)
                 }
                 if !issue.isEmpty {
                     Text(language(issue)).font(.footnote).foregroundStyle(.red)
@@ -189,9 +119,6 @@ struct PairingHome: View {
                 await directory.refreshCloudAccount()
             }
         }
-        .sheet(isPresented: $showDevices) {
-            DeviceList(directory: directory)
-        }
         .sheet(isPresented: $showPrivacy) {
             NaroPrivacySheet(relayURL: directory.relayURLString)
         }
@@ -212,13 +139,6 @@ struct RelayLoginSection: View {
     let directory: DeviceDirectory
     let showPrivacy: () -> Void
     @Binding var issue: String
-
-    private static let allProviders: [(id: String, label: String)] = [
-        ("google", "使用 Google 继续"),
-        ("github", "使用 GitHub 继续"),
-        ("apple", "使用 Apple 继续"),
-        ("x", "使用 X 继续"),
-    ]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -250,13 +170,13 @@ struct RelayLoginSection: View {
                     .buttonBorderShape(.capsule)
                 }
             } else if let configured = directory.configuredProviders {
-                let supported = Self.allProviders.filter { configured.contains($0.id) }
+                let supported = RelayLoginProvider.allCases.filter { configured.contains($0.id) }
                 if supported.isEmpty {
                     Text(language("当前中继服务器未配置任何登录方式。"))
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 } else {
-                    ForEach(supported, id: \.id) { provider in
+                    ForEach(supported) { provider in
                         Button {
                             issue = ""
                             Task {
@@ -264,7 +184,7 @@ struct RelayLoginSection: View {
                                 catch { issue = error.localizedDescription }
                             }
                         } label: {
-                            Text(language(provider.label))
+                            Text(language("使用 \(provider.name) 继续"))
                                 .font(.headline)
                                 .frame(maxWidth: .infinity, minHeight: 40)
                         }
@@ -359,101 +279,9 @@ struct DeviceList: View {
                         .padding(16)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 20, style: .continuous))
-                    } else {
-                        if directory.cloudDevices.isEmpty {
-                            Text(language(
-                                "暂无已绑定电脑。请在目标电脑打开 Naro 并登录同一账号。",
-                                "No linked computers yet. Open Naro on your computer and sign in with the same account.",
-                                "紐付けられた PC がありません。接続先 PC で Naro を開き、同じアカウントでログインしてください。"
-                            ))
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .padding(16)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 20, style: .continuous))
-                        } else {
-                            VStack(alignment: .leading, spacing: 8) {
-                                HStack {
-                                    Text(language("我的电脑")).font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
-                                    Spacer()
-                                    Button {
-                                        Task { await directory.refreshCloudAccount() }
-                                    } label: {
-                                        Label(language("刷新"), systemImage: "arrow.clockwise")
-                                            .font(.footnote.weight(.medium))
-                                    }
-                                    .buttonStyle(.plain)
-                                    .foregroundStyle(Color.accentColor)
-                                }
-                                VStack(spacing: 0) {
-                                    ForEach(directory.cloudDevices) { dev in
-                                        Button {
-                                            issue = ""
-                                            Task {
-                                                do { try await directory.connectCloudDevice(dev); dismiss() }
-                                                catch { issue = error.localizedDescription }
-                                            }
-                                        } label: {
-                                            HStack(spacing: 12) {
-                                                Image(systemName: "desktopcomputer").foregroundStyle(dev.online ? Color.accentColor : .secondary)
-                                                VStack(alignment: .leading, spacing: 2) {
-                                                    Text(dev.name).font(.body.weight(.medium))
-                                                    Text(language(dev.online ? "在线" : "离线"))
-                                                        .font(.caption).foregroundStyle(dev.online ? .green : .secondary)
-                                                }
-                                                Spacer()
-                                                if directory.client?.address == dev.deviceURL {
-                                                    Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.accentColor)
-                                                } else {
-                                                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
-                                                }
-                                            }
-                                            .padding(14)
-                                            .contentShape(Rectangle())
-                                        }
-                                        .buttonStyle(.plain)
-                                        .disabled(!dev.online || directory.connecting)
-                                        if dev.id != directory.cloudDevices.last?.id { Divider().padding(.leading, 44) }
-                                    }
-                                }
-                                .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 20, style: .continuous))
-                            }
-                        }
                     }
-                    if !directory.devices.isEmpty {
-                        VStack(spacing: 0) {
-                            ForEach(directory.devices) { device in
-                                Button {
-                                    directory.select(device)
-                                    dismiss()
-                                } label: {
-                                    HStack(spacing: 12) {
-                                        Image(systemName: "desktopcomputer")
-                                            .font(.title3)
-                                            .foregroundStyle(Color.accentColor)
-                                        VStack(alignment: .leading, spacing: 3) {
-                                            Text(device.title(language)).font(.body.weight(.medium))
-                                            Text(device.address.host ?? "")
-                                                .font(.caption).foregroundStyle(.secondary)
-                                        }
-                                        Spacer()
-                                        if directory.client?.address == device.address {
-                                            Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.accentColor)
-                                        }
-                                    }
-                                    .padding(15)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityIdentifier("devices.saved." + device.address.lastPathComponent)
-                                if device.id != directory.devices.last?.id { Divider().padding(.leading, 48) }
-                            }
-                        }
-                        .background(
-                            Color(uiColor: .secondarySystemGroupedBackground),
-                            in: .rect(cornerRadius: 20, style: .continuous)
-                        )
+                    if directory.pendingPairing == nil {
+                        DeviceRows(directory: directory, issue: $issue, onSelect: { dismiss() })
                     }
                     if let client = directory.client, client.paired {
                         Button(role: .destructive) { confirmDisconnect = true } label: {
@@ -462,6 +290,7 @@ struct DeviceList: View {
                         }
                         .naroGlassButton()
                         .buttonBorderShape(.capsule)
+                        .disabled(directory.connecting || directory.cloudRefreshing)
                     }
                     if !issue.isEmpty {
                         Text(language(issue)).font(.footnote).foregroundStyle(.red)
@@ -506,6 +335,154 @@ struct DeviceList: View {
                         catch { issue = error.localizedDescription }
                     }
                 }
+            }
+        }
+    }
+}
+
+private struct DeviceRows: View {
+    @Environment(\.naroLanguage) private var language
+    let directory: DeviceDirectory
+    @Binding var issue: String
+    var onSelect: () -> Void = {}
+    @State private var retryDevice: RelayCloudDevice?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if directory.account != nil {
+                CloudDeviceListHeader(directory: directory, retryDevice: $retryDevice, issue: $issue)
+            }
+            let rows = listedDevices
+            if !rows.isEmpty {
+                VStack(spacing: 0) {
+                    ForEach(rows) { row in
+                        deviceRow(row)
+                        if row.id != rows.last?.id { Divider().padding(.leading, 44) }
+                    }
+                }
+                .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 20, style: .continuous))
+            } else if directory.account != nil, !directory.cloudRefreshing, !directory.cloudRefreshFailed {
+                Text(language(
+                    "暂无已绑定电脑。请在目标电脑打开 Naro 并登录同一账号。",
+                    "No linked computers yet. Open Naro on your computer and sign in with the same account.",
+                    "紐付けられた PC がありません。接続先 PC で Naro を開き、同じアカウントでログインしてください。"
+                ))
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .padding(16)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 20, style: .continuous))
+            }
+        }
+    }
+
+    private struct ListedDevice: Identifiable {
+        let device: NaroDevice
+        let cloud: RelayCloudDevice?
+
+        var id: String { Self.identity(device.address) }
+
+        static func identity(_ address: URL) -> String {
+            address.path == "/" ? address.absoluteString : address.lastPathComponent
+        }
+    }
+
+    private var listedDevices: [ListedDevice] {
+        var seen = Set<String>()
+        var rows = directory.cloudDevices.compactMap { device -> ListedDevice? in
+            let row = ListedDevice(device: NaroDevice(address: device.deviceURL, name: device.name), cloud: device)
+            return seen.insert(row.id).inserted ? row : nil
+        }
+        let saved = (directory.currentDevice.map { [$0] } ?? []) + directory.devices
+        for device in saved where seen.insert(ListedDevice.identity(device.address)).inserted {
+            rows.append(ListedDevice(device: device, cloud: nil))
+        }
+        return rows
+    }
+
+    private func deviceRow(_ row: ListedDevice) -> some View {
+        let current = directory.client
+        let selected = current.map { ListedDevice.identity($0.address) } == row.id
+        let online = selected ? current?.online == true : row.cloud?.online == true
+        return Button {
+            issue = ""
+            retryDevice = nil
+            if let device = row.cloud {
+                Task {
+                    do { try await directory.connectCloudDevice(device); onSelect() }
+                    catch is CancellationError {}
+                    catch {
+                        issue = error.localizedDescription
+                        retryDevice = device
+                    }
+                }
+            } else {
+                directory.select(row.device)
+                onSelect()
+            }
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "desktopcomputer").foregroundStyle(online ? Color.accentColor : .secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(row.device.title(language)).font(.body.weight(.medium))
+                    Text(language(online ? "在线" : "离线"))
+                        .font(.caption)
+                        .foregroundStyle(online ? .green : .secondary)
+                }
+                Spacer()
+                if selected {
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(Color.accentColor)
+                } else {
+                    Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .padding(14)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(directory.connecting || directory.cloudRefreshing)
+        .accessibilityIdentifier("devices.saved." + row.device.address.lastPathComponent)
+    }
+
+}
+
+private struct CloudDeviceListHeader: View {
+    @Environment(\.naroLanguage) private var language
+    let directory: DeviceDirectory
+    @Binding var retryDevice: RelayCloudDevice?
+    @Binding var issue: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Spacer()
+                if directory.cloudRefreshing { ProgressView().controlSize(.small) }
+                Button {
+                    Task {
+                        let failed = retryDevice
+                        let previousIssue = issue
+                        let refreshed = await directory.refreshCloudAccount(rechecking: failed)
+                        if refreshed, let failed, retryDevice == failed, issue == previousIssue {
+                            retryDevice = nil
+                            issue = ""
+                        }
+                    }
+                } label: {
+                    Label(language("刷新"), systemImage: "arrow.clockwise")
+                        .font(.footnote.weight(.medium))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Color.accentColor)
+                .disabled(directory.cloudRefreshing || directory.connecting)
+            }
+            if directory.cloudRefreshFailed {
+                Text(language(
+                    "无法刷新设备列表，请检查网络后重试。",
+                    "Could not refresh the device list. Check your connection and try again.",
+                    "デバイス一覧を更新できませんでした。ネットワークを確認して再試行してください。"
+                ))
+                .font(.footnote)
+                .foregroundStyle(.red)
             }
         }
     }

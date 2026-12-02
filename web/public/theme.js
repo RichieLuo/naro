@@ -11,7 +11,7 @@
     const theme = preference === "system" ? (system.matches ? "dark" : "light") : preference;
     root.dataset.appearance = preference;
     root.dataset.theme = theme;
-    document.querySelector('meta[name="theme-color"]').content = theme === "dark" ? "#171b22" : "#ffffff";
+    document.querySelector('meta[name="theme-color"]').content = theme === "dark" ? "#000000" : "#ffffff";
     window.dispatchEvent(new Event("naro-appearance-change"));
   }
 

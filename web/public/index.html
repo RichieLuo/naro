@@ -12,9 +12,22 @@
   <link rel="manifest" href="/manifest.webmanifest">
   <script src="/theme.js"></script>
   <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/smart-teams.css">
   <script type="module" src="/app.js"></script>
 </head>
 <body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="agent-symbol" viewBox="0 0 20 20">
+      <g fill="none" stroke="currentColor" stroke-width="1.25">
+        <circle cx="4" cy="6" r="2"/><circle cx="16" cy="6" r="2"/><circle cx="10" cy="15" r="2"/>
+      </g>
+      <g fill="currentColor">
+        <circle cx="7.9" cy="6" r=".7"/><circle cx="10" cy="6" r=".7"/><circle cx="12.1" cy="6" r=".7"/>
+        <circle cx="6" cy="9.7" r=".7"/><circle cx="14" cy="9.7" r=".7"/>
+        <circle cx="7.5" cy="11.4" r=".7"/><circle cx="12.5" cy="11.4" r=".7"/>
+      </g>
+    </symbol>
+  </svg>
   <section class="gate" id="gate">
     <form class="pair-card" id="pair-form">
       <img src="/icons/192.png" width="60" height="60" alt="">
@@ -41,7 +54,6 @@
 
       <div class="remote-pair-section" id="remote-pair-section" hidden>
         <div class="account-devices-wrap" id="account-devices-wrap">
-          <p class="section-sublabel" data-i18n>我的电脑</p>
           <div class="saved-devices" id="account-devices-list"></div>
           <p class="auth-privacy-note" id="account-devices-empty" hidden data-i18n>暂无已绑定电脑。请在目标电脑打开 Naro 并登录同一账号。</p>
         </div>
@@ -107,6 +119,10 @@
         <section id="search-results" aria-label="Codex 全文搜索结果" hidden data-i18n-attrs="aria-label"></section>
         <div id="running-list"></div>
         <p id="inventory-notice" class="rail-notice" role="status" hidden></p>
+        <div id="inventory-loading" class="area-loading" role="status" hidden>
+          <span class="loading-spinner" aria-hidden="true"></span>
+          <span class="visually-hidden" data-i18n>正在读取电脑上的会话…</span>
+        </div>
         <nav id="session-list" aria-label="本机历史" data-i18n-attrs="aria-label"></nav>
       </div>
       <footer class="rail-footer">
@@ -152,6 +168,10 @@
         <button class="icon mobile-only" id="quick-new" type="button" aria-label="新建会话" data-i18n-attrs="aria-label"><span class="plus-mark" aria-hidden="true"></span></button>
       </header>
       <div class="conversation" id="conversation" tabindex="0" aria-label="聊天记录" data-i18n-attrs="aria-label">
+        <div id="history-loading" class="area-loading" role="status" hidden>
+          <span class="loading-spinner" aria-hidden="true"></span>
+          <span class="visually-hidden" data-i18n>正在读取原会话…</span>
+        </div>
         <div class="column">
           <section class="welcome" id="new-view">
             <h1 data-i18n>新建会话</h1>
@@ -183,6 +203,7 @@
           <p class="notice" id="history-notice" role="status" hidden></p>
           <div class="messages" id="messages"></div>
           <div class="live" id="live" hidden></div>
+          <section id="collaboration-activity" class="collaboration-activity" aria-label="会话帮手活动" hidden></section>
         </div>
       </div>
       <div class="composer-wrap">
@@ -190,7 +211,27 @@
           <h2 id="message-queue-title" data-i18n>发送队列</h2>
           <ul id="pending-messages"></ul>
         </section>
+        <div class="agent-overview" id="agent-overview" hidden>
+          <button class="agent-pill" id="agent-toggle" type="button" aria-expanded="false" aria-controls="agent-popover">
+            <span class="agent-pill-surface"><svg class="agent-mark" aria-hidden="true"><use href="#agent-symbol"/></svg><span id="agent-count"></span></span>
+          </button>
+          <section class="agent-popover" id="agent-popover" aria-labelledby="agent-popover-title" hidden>
+            <h2 id="agent-popover-title" data-i18n>智能体</h2>
+            <ul class="agent-list" id="agent-overview-list"></ul>
+          </section>
+        </div>
         <form class="composer" id="composer">
+          <div class="collaboration-controls" id="smart-team-strip" hidden>
+            <div class="smart-team-bar" id="smart-team-bar" data-enabled="true">
+              <button class="collaboration-feature" id="collaboration-manage" type="button" aria-haspopup="dialog" aria-controls="collaboration-dialog" aria-label="管理智能团队">
+                <span class="collaboration-feature-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><circle cx="7" cy="6.5" r="2.5"/><path d="M2.5 15.5v-1a4.5 4.5 0 0 1 9 0v1M13.2 4.2a2.4 2.4 0 0 1 0 4.6M14.7 10.3a4.2 4.2 0 0 1 2.8 4v1.2"/></svg></span>
+                <strong class="collaboration-feature-title">智能团队</strong>
+                <span class="smart-team-chips" id="collaboration-chips"></span>
+                <span class="collaboration-feature-action">管理</span>
+              </button>
+              <button class="smart-team-close" id="collaboration-toggle" type="button" aria-label="关闭智能团队" title="关闭智能团队">×</button>
+            </div>
+          </div>
           <button class="secondary question-reopen" id="question-reopen" type="button" aria-haspopup="dialog" aria-controls="question-dialog" hidden data-i18n>回答问题</button>
           <div class="draft-status" id="draft-status" hidden>
             <span id="withdrawn-draft-label" data-i18n>正在修改已撤回的消息</span>
@@ -212,6 +253,10 @@
               <div class="model-panel-header"><h2 id="permission-heading" data-i18n>权限</h2></div>
               <div id="permission-options" class="model-options"></div>
             </section>
+            <button class="smart-team-trigger" id="collaboration-configure" type="button" aria-haspopup="dialog" aria-controls="collaboration-dialog" aria-pressed="false" aria-label="智能团队" title="智能团队">
+              <svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7" cy="6.5" r="2.5"/><path d="M2.5 15.5v-1a4.5 4.5 0 0 1 9 0v1M13.2 4.2a2.4 2.4 0 0 1 0 4.6M14.7 10.3a4.2 4.2 0 0 1 2.8 4v1.2"/></svg>
+              <span class="smart-team-trigger-count" id="collaboration-count" hidden></span>
+            </button>
             <button class="speed-toggle" id="model-speed" type="button" aria-label="快速模式" aria-pressed="false" hidden data-i18n-attrs="aria-label">
               <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
                 <path d="M9.5 1.5 3.9 9h3.6l-1 5.5 6.1-8H9z"/>
@@ -241,8 +286,8 @@
       </div>
     </main>
     <main class="quota-page" id="quota-page" aria-labelledby="quota-heading" hidden>
-      <header class="topbar quota-topbar">
-        <button class="quota-back" id="back-quota" type="button"><span class="chevron" aria-hidden="true"></span><span data-i18n>返回会话</span></button>
+      <header class="topbar page-topbar">
+        <button class="page-back" id="back-quota" type="button"><span class="chevron" aria-hidden="true"></span><span data-i18n>返回会话</span></button>
         <h1 id="quota-heading" tabindex="-1" data-i18n>用量</h1>
         <button class="icon refresh-button" id="refresh-quota" type="button" aria-label="刷新用量" title="刷新用量">
           <svg class="refresh-mark" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -329,82 +374,93 @@
     </aside>
   </div>
 
+  <main class="settings-page" id="settings-page" aria-labelledby="settings-page-heading" hidden>
+    <header class="topbar page-topbar">
+      <button class="page-back" id="back-settings" type="button"><span class="chevron" aria-hidden="true"></span><span data-i18n>返回</span></button>
+      <h1 id="settings-page-heading" tabindex="-1" data-i18n>设置</h1>
+    </header>
+    <div class="settings-scroll" id="settings-scroll"></div>
+  </main>
   <dialog class="app-dialog" id="settings-dialog" aria-labelledby="settings-heading">
     <header class="picker-header">
       <h2 id="settings-heading" data-i18n>设置</h2>
       <button class="icon" id="settings-close" type="button" aria-label="关闭" data-i18n-attrs="aria-label"><span class="close-mark" aria-hidden="true"></span></button>
     </header>
-    <section class="settings-group" aria-labelledby="general-settings-heading">
-      <h3 id="general-settings-heading" data-i18n>通用</h3>
-      <div class="settings-field">
-        <label id="interface-language-label" for="interface-language" data-i18n>界面语言</label>
-        <div class="settings-dropdown">
-          <button class="picker-trigger" id="interface-language" type="button" role="combobox" aria-expanded="false"
-            aria-controls="interface-language-options" aria-labelledby="interface-language-label" disabled>
-            <span id="interface-language-value" lang="zh-CN">简体中文</span><span class="chevron" aria-hidden="true"></span>
-          </button>
-          <div class="settings-options" id="interface-language-options" role="listbox" aria-labelledby="interface-language-label" hidden>
-            <div class="picker-option" id="interface-language-zh" role="option" data-value="zh-CN" lang="zh-CN" aria-selected="true">简体中文</div>
-            <div class="picker-option" id="interface-language-en" role="option" data-value="en" lang="en" aria-selected="false">English</div>
-            <div class="picker-option" id="interface-language-ja" role="option" data-value="ja" lang="ja" aria-selected="false">日本語</div>
-          </div>
-        </div>
-      </div>
-      <div class="settings-field">
-        <label id="appearance-label" for="appearance" data-i18n>外观</label>
-        <div class="settings-dropdown">
-          <button class="picker-trigger" id="appearance" type="button" role="combobox" aria-expanded="false"
-            aria-controls="appearance-options" aria-labelledby="appearance-label" aria-describedby="appearance-help">
-            <span id="appearance-value" data-i18n>跟随系统</span><span class="chevron" aria-hidden="true"></span>
-          </button>
-          <div class="settings-options" id="appearance-options" role="listbox" aria-labelledby="appearance-label" hidden>
-            <div class="picker-option" id="appearance-system" role="option" data-value="system" aria-selected="true" data-i18n>跟随系统</div>
-            <div class="picker-option" id="appearance-light" role="option" data-value="light" aria-selected="false" data-i18n>浅色</div>
-            <div class="picker-option" id="appearance-dark" role="option" data-value="dark" aria-selected="false" data-i18n>深色</div>
-          </div>
-        </div>
-        <p id="appearance-help" data-i18n>跟随当前设备的系统外观，切换后立即生效。</p>
-      </div>
-    </section>
-    <section class="settings-group" aria-labelledby="conversation-settings-heading">
-      <h3 id="conversation-settings-heading" data-i18n>会话</h3>
-      <div class="settings-field">
-        <label id="send-mode-label" for="send-mode" data-i18n>回复期间的发送方式</label>
-        <div class="settings-dropdown">
-          <button class="picker-trigger" id="send-mode" type="button" role="combobox" aria-expanded="false"
-            aria-controls="send-mode-options" aria-labelledby="send-mode-label" aria-describedby="send-mode-help">
-            <span id="send-mode-value">加入队列</span><span class="chevron" aria-hidden="true"></span>
-          </button>
-          <div class="settings-options" id="send-mode-options" role="listbox" aria-labelledby="send-mode-label" hidden>
-            <div class="picker-option" id="send-mode-queue" role="option" data-value="queue" aria-selected="true" data-i18n>加入队列</div>
-            <div class="picker-option" id="send-mode-steer" role="option" data-value="steer" aria-selected="false" data-i18n>引导会话</div>
-          </div>
-        </div>
-        <p id="send-mode-help" data-i18n>加入队列会在当前回复结束后发送。引导会话会把消息送入正在回复的当前轮。</p>
-      </div>
-    </section>
-    <section class="settings-group" id="account-settings-group" aria-labelledby="privacy-settings-heading">
-      <h3 id="privacy-settings-heading" data-i18n>登录与隐私</h3>
-      <div class="settings-field">
-        <p id="account-settings-summary" data-i18n>未登录云端账号。</p>
-        <div class="account-settings-devices" id="account-settings-devices" hidden></div>
-        <div class="settings-account-actions">
-          <button class="secondary" id="settings-privacy" type="button" aria-haspopup="dialog" aria-controls="privacy-dialog" data-i18n>数据与隐私</button>
-          <button class="secondary" id="settings-logout" type="button" hidden data-i18n>退出登录</button>
-        </div>
-        <div id="settings-delete-wrap" hidden>
-          <button class="secondary danger-btn" id="settings-delete-start" type="button" data-i18n>删除 Naro 账号及云端数据</button>
-          <div class="delete-confirm-box" id="settings-delete-confirm" hidden>
-            <p data-i18n>将立即删除云端内部用户 ID、第三方登录关联、名下电脑绑定与活跃会话，并立即切断所有远程接入。反代访问日志与备份将按对应中继部署的保留规则自然清除。本机项目文件与 CLI 历史不会被删除。</p>
-            <div class="settings-account-actions">
-              <button class="secondary" id="settings-delete-cancel" type="button" data-i18n>取消</button>
-              <button class="secondary danger-btn" id="settings-delete-submit" type="button" data-i18n>确认永久删除</button>
+    <div class="settings-content" id="settings-content">
+      <section class="settings-group" aria-labelledby="general-settings-heading">
+        <h3 id="general-settings-heading" data-i18n>通用</h3>
+        <div class="settings-field">
+          <label id="interface-language-label" for="interface-language" data-i18n>界面语言</label>
+          <div class="settings-dropdown">
+            <button class="picker-trigger" id="interface-language" type="button" role="combobox" aria-expanded="false"
+              aria-controls="interface-language-options" aria-labelledby="interface-language-label" disabled>
+              <span id="interface-language-value" lang="zh-CN">简体中文</span><span class="chevron" aria-hidden="true"></span>
+            </button>
+            <div class="settings-options" id="interface-language-options" role="listbox" aria-labelledby="interface-language-label" hidden>
+              <div class="picker-option" id="interface-language-zh" role="option" data-value="zh-CN" lang="zh-CN" aria-selected="true">简体中文</div>
+              <div class="picker-option" id="interface-language-en" role="option" data-value="en" lang="en" aria-selected="false">English</div>
+              <div class="picker-option" id="interface-language-ja" role="option" data-value="ja" lang="ja" aria-selected="false">日本語</div>
             </div>
           </div>
         </div>
-        <p class="notice" id="account-settings-notice" role="status" hidden></p>
-      </div>
-    </section>
+        <div class="settings-field">
+          <label id="appearance-label" for="appearance" data-i18n>外观</label>
+          <div class="settings-dropdown">
+            <button class="picker-trigger" id="appearance" type="button" role="combobox" aria-expanded="false"
+              aria-controls="appearance-options" aria-labelledby="appearance-label" aria-describedby="appearance-help">
+              <span id="appearance-value" data-i18n>跟随系统</span><span class="chevron" aria-hidden="true"></span>
+            </button>
+            <div class="settings-options" id="appearance-options" role="listbox" aria-labelledby="appearance-label" hidden>
+              <div class="picker-option" id="appearance-system" role="option" data-value="system" aria-selected="true" data-i18n>跟随系统</div>
+              <div class="picker-option" id="appearance-light" role="option" data-value="light" aria-selected="false" data-i18n>浅色</div>
+              <div class="picker-option" id="appearance-dark" role="option" data-value="dark" aria-selected="false" data-i18n>深色</div>
+            </div>
+          </div>
+          <p id="appearance-help" data-i18n>跟随当前设备的系统外观，切换后立即生效。</p>
+        </div>
+      </section>
+      <section class="settings-group" aria-labelledby="conversation-settings-heading">
+        <h3 id="conversation-settings-heading" data-i18n>会话</h3>
+        <div class="settings-field">
+          <label id="send-mode-label" for="send-mode" data-i18n>回复期间的发送方式</label>
+          <div class="settings-dropdown">
+            <button class="picker-trigger" id="send-mode" type="button" role="combobox" aria-expanded="false"
+              aria-controls="send-mode-options" aria-labelledby="send-mode-label" aria-describedby="send-mode-help">
+              <span id="send-mode-value">加入队列</span><span class="chevron" aria-hidden="true"></span>
+            </button>
+            <div class="settings-options" id="send-mode-options" role="listbox" aria-labelledby="send-mode-label" hidden>
+              <div class="picker-option" id="send-mode-queue" role="option" data-value="queue" aria-selected="true" data-i18n>加入队列</div>
+              <div class="picker-option" id="send-mode-steer" role="option" data-value="steer" aria-selected="false" data-i18n>引导会话</div>
+            </div>
+          </div>
+          <p id="send-mode-help" data-i18n>加入队列会在当前回复结束后发送。引导会话会把消息送入正在回复的当前轮。</p>
+        </div>
+      </section>
+      <section class="settings-group" id="account-settings-group" aria-labelledby="privacy-settings-heading">
+        <h3 id="privacy-settings-heading" data-i18n>登录与隐私</h3>
+        <div class="settings-field">
+          <p id="account-settings-summary" data-i18n>未登录云端账号。</p>
+          <p id="settings-linked-providers" hidden></p>
+          <details class="account-link-options" id="settings-link-accounts" hidden>
+            <summary data-i18n>绑定其他账号</summary>
+            <div class="account-link-providers" id="settings-link-providers"></div>
+          </details>
+          <button class="secondary account-action" id="settings-privacy" type="button" aria-haspopup="dialog" aria-controls="privacy-dialog" data-i18n>数据与隐私</button>
+          <div id="settings-delete-wrap" hidden>
+            <button class="secondary account-action danger-btn" id="settings-delete-start" type="button" data-i18n>删除 Naro 账号及云端数据</button>
+            <div class="delete-confirm-box" id="settings-delete-confirm" hidden>
+              <p data-i18n>将立即删除云端内部用户 ID、第三方登录关联、名下电脑绑定与活跃会话，并立即切断所有远程接入。反代访问日志与备份将按对应中继部署的保留规则自然清除。本机项目文件与 CLI 历史不会被删除。</p>
+              <div class="settings-account-actions">
+                <button class="secondary" id="settings-delete-cancel" type="button" data-i18n>取消</button>
+                <button class="secondary danger-btn" id="settings-delete-submit" type="button" data-i18n>确认永久删除</button>
+              </div>
+            </div>
+          </div>
+          <button class="secondary danger-btn" id="settings-logout" type="button" hidden data-i18n>退出登录</button>
+          <p class="notice" id="account-settings-notice" role="status" hidden></p>
+        </div>
+      </section>
+    </div>
   </dialog>
   <dialog class="app-dialog" id="privacy-dialog" aria-labelledby="privacy-heading">
     <header class="picker-header">
@@ -430,7 +486,7 @@
       <button class="icon" id="device-close" type="button" aria-label="关闭" data-i18n-attrs="aria-label"><span class="close-mark" aria-hidden="true"></span></button>
     </header>
     <button class="primary" id="device-scan" type="button" aria-haspopup="dialog" aria-controls="scan-dialog" data-i18n>扫码连接</button>
-    <nav class="saved-devices" id="saved-devices" aria-label="已配对设备" data-i18n-attrs="aria-label"></nav>
+    <nav class="saved-devices" id="saved-devices" aria-label="设备列表" data-i18n-attrs="aria-label"></nav>
     <form id="device-form">
       <label for="device-address" data-i18n>连接另一台设备</label>
       <input id="device-address" placeholder="粘贴目标电脑的设备地址" inputmode="url" autocomplete="off" spellcheck="false" required data-i18n-attrs="placeholder">
@@ -497,6 +553,32 @@
       <p class="notice session-error" id="session-error" role="alert" hidden></p>
       <footer class="session-form-footer" id="session-form-footer"></footer>
     </form>
+  </dialog>
+  <dialog class="app-dialog agent-detail" id="agent-detail" aria-labelledby="agent-detail-title">
+    <header class="agent-detail-header">
+      <svg class="agent-mark" aria-hidden="true"><use href="#agent-symbol"/></svg>
+      <div class="agent-detail-heading">
+        <h2 id="agent-detail-title" tabindex="-1"></h2>
+        <p id="agent-detail-context"></p>
+      </div>
+      <button class="icon" id="agent-detail-close" type="button" aria-label="关闭" data-i18n-attrs="aria-label"><span class="close-mark" aria-hidden="true"></span></button>
+    </header>
+    <div class="agent-detail-body" id="agent-detail-body">
+      <div class="agent-detail-progress" id="agent-detail-progress"></div>
+      <div class="agent-detail-messages" id="agent-detail-messages"></div>
+      <p class="agent-detail-state" id="agent-detail-state" role="status" hidden></p>
+    </div>
+  </dialog>
+  <dialog class="app-dialog approval-details" id="approval-details" aria-labelledby="approval-details-heading">
+    <form method="dialog" class="approval-details-header">
+      <h2 id="approval-details-heading" data-i18n>审批详情</h2>
+      <button class="icon" type="submit" aria-label="关闭" data-i18n-attrs="aria-label" autofocus>×</button>
+    </form>
+    <div class="approval-details-body" id="approval-details-body" tabindex="0">
+      <strong id="approval-details-action"></strong>
+      <p class="approval-mode" id="approval-details-mode"></p>
+      <pre id="approval-details-content"></pre>
+    </div>
   </dialog>
   <dialog class="question-dialog" id="question-dialog" aria-labelledby="question-title">
     <form class="question-form" id="question-form">

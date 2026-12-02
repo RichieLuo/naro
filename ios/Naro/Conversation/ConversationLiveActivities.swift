@@ -5,9 +5,11 @@ import OSLog
 import UIKit
 
 enum ConversationLiveActivityEvent {
-    case submitted(messageID: String, provider: String, sessionID: String?, activeRunID: String?, taskTitle: String?)
+    case submitted(messageID: String, provider: String, sessionID: String?, activeRunID: String?,
+                   taskTitle: String?, sessionTitle: String?)
     case accepted(messageID: String, run: JSON)
     case rejected(messageID: String)
+    case sessionNamed(runID: String, sessionID: String, title: String)
     case finished(snapshot: JSON)
 }
 
@@ -42,17 +44,18 @@ final class ConversationLiveActivities {
         SHA256.hash(data: Data(address.absoluteString.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
-    func handle(_ event: ConversationLiveActivityEvent, client: NaroClient) {
+    func handle(_ event: ConversationLiveActivityEvent, client: NaroClient, hostName: String?) {
         let deviceID = Self.deviceID(for: client.address)
         switch event {
-        case let .submitted(messageID, provider, sessionID, activeRunID, taskTitle):
+        case let .submitted(messageID, provider, sessionID, activeRunID, taskTitle, sessionTitle):
             start(messageID: messageID, provider: provider, sessionID: sessionID,
-                  activeRunID: activeRunID, taskTitle: taskTitle, deviceID: deviceID, client: client)
+                  activeRunID: activeRunID, taskTitle: taskTitle, sessionTitle: sessionTitle,
+                  deviceID: deviceID, client: client, hostName: hostName)
         case let .accepted(messageID, run):
             guard let activity = submittingActivity(messageID: messageID, deviceID: deviceID),
                   let reference = RunReference(run) else { return }
             acceptedRuns[activity.id] = reference
-            monitor(activity, client: client)
+            monitor(activity, client: client, hostName: hostName)
         case let .rejected(messageID):
             guard let activity = submittingActivity(messageID: messageID, deviceID: deviceID) else { return }
             monitors[activity.id]?.cancel()
@@ -60,16 +63,25 @@ final class ConversationLiveActivities {
                 await activity.end(nil, dismissalPolicy: .immediate)
                 removeMonitor(activity.id)
             }
+        case let .sessionNamed(runID, sessionID, title):
+            guard let activity = activity(for: runID, on: deviceID),
+                  let title = Self.titlePreview(title) else { return }
+            acceptedRuns[activity.id] = RunReference(id: runID, sessionID: sessionID, title: title)
         case let .finished(snapshot):
             guard let id = snapshot["id"].optionalString,
-                  let activity = LiveActivity.activities.first(where: {
-                      $0.attributes.deviceID == deviceID && runReference(for: $0)?.id == id
-                  }), finishing.insert(activity.id).inserted else { return }
+                  let activity = activity(for: id, on: deviceID),
+                  finishing.insert(activity.id).inserted else { return }
             monitors[activity.id]?.cancel()
             Task {
-                _ = await apply(snapshot, to: activity, finishClaimed: true)
+                _ = await apply(snapshot, to: activity, hostName: hostName, finishClaimed: true)
                 removeMonitor(activity.id)
             }
+        }
+    }
+
+    private func activity(for runID: String, on deviceID: String) -> LiveActivity? {
+        LiveActivity.activities.first {
+            $0.attributes.deviceID == deviceID && runReference(for: $0)?.id == runID
         }
     }
 
@@ -81,7 +93,7 @@ final class ConversationLiveActivities {
     }
 
     private func start(messageID: String, provider: String, sessionID: String?, activeRunID: String?, taskTitle: String?,
-                       deviceID: String, client: NaroClient) {
+                       sessionTitle: String?, deviceID: String, client: NaroClient, hostName: String?) {
         guard UIApplication.shared.applicationState == .active, client.paired,
               ActivityAuthorizationInfo().areActivitiesEnabled else { return }
         guard !LiveActivity.activities.contains(where: { activity in
@@ -97,12 +109,13 @@ final class ConversationLiveActivities {
         let state = NaroActivityAttributes.ContentState(
             phase: activeRunID == nil ? .submitting : .running,
             runID: activeRunID, sessionID: sessionID, language: language.rawValue,
-            taskTitle: Self.titlePreview(taskTitle)
+            taskTitle: Self.titlePreview(taskTitle), hostName: Self.titlePreview(hostName, limit: 48),
+            sessionTitle: Self.titlePreview(sessionTitle)
         )
         do {
             let activity = try LiveActivity.request(attributes: attributes, content: content(state), pushType: nil)
             Self.log.info("Started Live Activity")
-            monitor(activity, client: client)
+            monitor(activity, client: client, hostName: hostName)
         } catch {
             Self.log.debug("Live Activity request failed: \(error.localizedDescription, privacy: .private)")
         }
@@ -128,7 +141,7 @@ final class ConversationLiveActivities {
                 let client = clients[deviceID] ?? NaroClient(address: address)
                 if client.paired {
                     clients[deviceID] = client
-                    monitor(activity, client: client)
+                    monitor(activity, client: client, hostName: devices.first { $0.address == address }?.name)
                     continue
                 }
             }
@@ -164,7 +177,7 @@ final class ConversationLiveActivities {
         }).flatMap(RunReference.init)
     }
 
-    private func monitor(_ activity: LiveActivity, client: NaroClient) {
+    private func monitor(_ activity: LiveActivity, client: NaroClient, hostName: String?) {
         requestBackgroundTime()
         monitors[activity.id]?.cancel()
         monitors[activity.id] = Task { [weak self] in
@@ -178,7 +191,10 @@ final class ConversationLiveActivities {
                             let state = NaroActivityAttributes.ContentState(
                                 phase: .running, runID: run.id,
                                 sessionID: run.sessionID ?? previous.sessionID, language: language.rawValue,
-                                taskTitle: previous.taskTitle ?? Self.titlePreview(run.title)
+                                taskTitle: previous.taskTitle ?? Self.titlePreview(run.title),
+                                hostName: previous.hostName,
+                                sessionTitle: previous.sessionTitle
+                                    ?? (run.sessionID == nil ? nil : Self.titlePreview(run.title))
                             )
                             await activity.update(content(state))
                             try Task.checkCancellation()
@@ -191,7 +207,8 @@ final class ConversationLiveActivities {
                             snapshot = try await client.request(endpoint, quiet: true)
                         }
                         try Task.checkCancellation()
-                        if snapshot["id"].string == run.id, await apply(snapshot, to: activity) { break }
+                        if snapshot["id"].string == run.id,
+                           await apply(snapshot, to: activity, hostName: hostName) { break }
                     }
                 } catch let error as NaroProblem where error.status == 401 || error.status == 404 {
                     guard !Task.isCancelled else { break }
@@ -211,7 +228,8 @@ final class ConversationLiveActivities {
         }
     }
 
-    private func apply(_ snapshot: JSON, to activity: LiveActivity, finishClaimed: Bool = false) async -> Bool {
+    private func apply(_ snapshot: JSON, to activity: LiveActivity, hostName: String?,
+                       finishClaimed: Bool = false) async -> Bool {
         let phase: NaroActivityAttributes.Phase
         switch snapshot["status"].string {
         case "running":
@@ -227,13 +245,18 @@ final class ConversationLiveActivities {
         let followUpPrompt = snapshot["follow_ups"].array.last {
             $0["delivery"].string == "sent"
         }?["prompt"].optionalString
+        let sessionID = snapshot["session_id"].optionalString ?? old.state.sessionID
+        let namedSession = acceptedRuns[activity.id].flatMap { $0.sessionID == nil ? nil : $0.title }
         let state = NaroActivityAttributes.ContentState(
             phase: phase, runID: snapshot["id"].optionalString ?? old.state.runID,
-            sessionID: snapshot["session_id"].optionalString ?? old.state.sessionID,
+            sessionID: sessionID,
             language: language.rawValue,
             taskTitle: Self.titlePreview(snapshot["task_title"].optionalString ?? followUpPrompt)
                 ?? old.state.taskTitle ?? Self.titlePreview(snapshot["title"].optionalString),
-            operation: Self.operation(in: snapshot)
+            operation: Self.operation(in: snapshot),
+            hostName: Self.titlePreview(hostName, limit: 48) ?? old.state.hostName,
+            sessionTitle: (sessionID == nil ? nil : Self.titlePreview(snapshot["title"].optionalString))
+                ?? namedSession ?? old.state.sessionTitle
         )
         switch phase {
         case .submitting, .running, .waitingForApproval:
@@ -252,13 +275,13 @@ final class ConversationLiveActivities {
         }
     }
 
-    private static func titlePreview(_ text: String?) -> String? {
+    private static func titlePreview(_ text: String?, limit: Int = 80) -> String? {
         guard let line = text?.split(whereSeparator: \.isNewline).first(where: {
             !$0.trimmingCharacters(in: .whitespaces).isEmpty
         }) else { return nil }
         let clean = line.unicodeScalars.lazy
             .filter { !CharacterSet.controlCharacters.contains($0) }
-            .prefix(80)
+            .prefix(limit)
         let title = String(String.UnicodeScalarView(Array(clean))).trimmingCharacters(in: .whitespaces)
         return title.isEmpty ? nil : title
     }

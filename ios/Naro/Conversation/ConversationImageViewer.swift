@@ -1,6 +1,12 @@
 import SwiftUI
 import UIKit
 
+struct ConversationGallery: Identifiable {
+    let id = UUID()
+    let images: [ConversationImageReference]
+    let selected: Int
+}
+
 struct ConversationImageViewer: View {
     @Environment(\.naroLanguage) private var language
     @Environment(\.dismiss) private var dismiss

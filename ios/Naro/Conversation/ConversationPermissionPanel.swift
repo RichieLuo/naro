@@ -5,10 +5,10 @@ struct ConversationPermissionPresentation {
     let model: ConversationModel
     let language: NaroLanguage
 
-    var title: String { language(model.destination.provider == "antigravity" ? "CLI 执行模式" : "权限") }
+    var title: String { language(model.targetProvider == "antigravity" ? "CLI 执行模式" : "权限") }
 
     var followsSession: Bool {
-        model.catalog?["default_permission_mode"].isNull != false && model.destination.provider != "codex"
+        model.catalog?["default_permission_mode"].isNull != false && model.targetProvider != "codex"
     }
 
     var selectedMode: JSON? {
@@ -16,7 +16,8 @@ struct ConversationPermissionPresentation {
     }
 
     private var activeMode: JSON? {
-        guard model.snapshot?["status"].string == "running" else { return nil }
+        guard model.snapshot?["status"].string == "running",
+              model.activeRunProvider == model.targetProvider else { return nil }
         return model.snapshot?["active_permission_mode"]
     }
 

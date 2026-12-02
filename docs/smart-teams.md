@@ -1,49 +1,29 @@
-# Naro 智能团队设计草案
+# Naro 智能团队
 
-用户在项目中发一次需求，由统筹模型拆解任务、按成员特长指派工作，执行成员交付改动，审查成员独立核对。用户始终在同一条团队会话里补充要求、查看进度和接收结果。以下是建议的首版设计。
+在普通会话中开启「智能团队」，让当前 AI 担任主控，在需要时自动并行或串行调用其他已配置的本机 CLI 成员（Claude Code、Codex、Antigravity），在同一轮对话内直接完成编码、调研、审查并交付结果。
 
-## 如何组队
+## 核心体验
 
-在桌面、网页和 iOS 的「新建会话」中增加「智能团队」。第一次选择「开发与审查」模板，给角色选好模型，可以保存这套阵容并在同一台目标电脑上重复使用。
+- **常驻团队阵容，一键开关**：在输入框上方简洁的「智能团队」栏中，配置一次成员后自动保存在本机；后续只需拨动右侧开关即可一键开启/关闭，默认作用于当前会话。
+- **三家引擎全面参与**：Claude Code、Codex、Antigravity 均可作为主控或团队成员，支持按成员自由指定模型、思考强度、快速模式与原生权限模式（如自动接受编辑、自动审批、跳过权限检查等）。
+- **真工具、同轮交付、支持并行**：
+  - 成员直接在当前项目工作区使用原生工具干活，不再禁用工具或封锁源码读取。
+  - 开启「仅分析 / 审查」时，采用对应 CLI 的原生只读/计划模式，成员仍可直接读文件、搜代码、看 diff。
+  - 写入与只读任务均在同一轮内立即启动并最多支持 4 个成员并发执行，主 AI 可直接等待结果、跟进返修并最终汇总回复用户。
+- **清爽透明的动态与审批**：会话内只在实际派发任务时展示简洁的成员卡片（成员名、模型、状态、Markdown 回复、文件改动 diff），需要审批或提问时直接在卡片内处理，成员子会话自动从侧栏去重。
 
-| 角色 | 一种组队方式 | 职责和交付 |
-| --- | --- | --- |
-| 统筹 | Claude Code 中选定的 Claude | 读需求，写明验收条件，按成员专长、可用权限和任务依赖派工。根据审查及验证结果向用户交付。 |
-| 执行 | Antigravity 中选定的 Gemini | 领取具体任务，修改文件、执行验证，交回改动和验证记录。收到审查意见后在自己的会话里返修。 |
-| 审查 | Codex 中选定的 GPT | 对照原始要求和验收条件，检查本次实际改动。给出通过、需要返修或证据不足的结论，并指明对应文件或验证项。 |
+## 架构与接口
 
-成员可以设置名称、擅长的任务、引擎和具体模型。模板提供角色职责，模型从目标电脑对应 CLI 的目录里选。允许不同角色使用同一模型并拥有独立会话，也允许配置多名专长不同的执行者。模型选择单独保存在团队配置里。运行时记录 CLI 回报的实际模型，缺少回报时只显示用户的选择。引擎失去登录状态、额度耗尽或选定模型不可用时，停在对应成员，用户可重试或换人继续。更换成员会记入团队历史。
-
-## 一次任务怎样交付
-
-例如用户提出「给 Naro 的代码块增加自动换行开关，桌面、网页和 iPhone 都要能用」。
-
-1. **拆任务。** 统筹列出三个界面的改动，再写下共同的验收条件，例如长行切换后能读全、复制的原文一致。每项任务写明负责人、选择理由、依赖和预期交付物。有 SwiftUI 专长的成员时，iPhone 任务可以单独指派给它。只有一名执行者时，它依次完成三项。
-2. **执行与交接。** Naro 在目标电脑为被指派成员启动或续上对应 CLI 会话，传入用户原始需求、本项任务、相关材料和验收条件。成员交付时，Naro 关联本次文件差异、执行过的检查、输出和未验证项。下一位成员可以按需查看相关文件或快照，无需用户在会话间复制文字。
-3. **独立审查。** 审查者拿到同一版差异和原始需求。例如桌面和网页通过，iPhone 在窄屏仍有横向溢出，它应把具体页面、复现条件和预期效果交回原执行者。修复后产生新版差异，仅受影响的任务重新进入审查。
-4. **收尾。** 统筹给用户一条最终答复，列出已完成的内容、验证依据和仍需确认的事项。假如只做了模拟器验证，设备验证一栏就显示「仅模拟器」。建议每项任务默认最多自动返修两次，超限后展示剩余分歧，让用户决定是否继续。
-
-用户只要求调查或规划时，统筹可以直接分配只读任务并交付结论。普通开发任务拆分后自动派工。原生 CLI 需要用户审批、成员遇到阻塞、用户主动停止时，Naro 都能指出具体成员和受影响的任务。
-
-## 三端如何呈现
-
-项目侧栏为每个团队会话保留一个入口。主会话显示统筹的回复和一张任务清单，每行展示任务、负责人、具体模型和状态。点开一行可以查看指派理由、成员公开回复、工具活动、文件差异和验证结果。原生 CLI 自己创建的子代理归在该成员名下。手机默认收起细节，把当前负责人和待用户处理的操作放到首屏。
-
-用户在主输入框补充要求后，由统筹更新待执行任务，并把影响在途工作的变更送到相关成员。审批弹窗标明成员、目录和请求的操作。点「停止团队」后停止派发，取消在途成员并保留已产生的改动和记录。手机断开连接后，目标电脑继续执行。重新连上或换一台设备，可以接回同一条团队会话。
-
-## 如何接入现有代码
-
-| 现成能力 | 团队功能要补的部分 |
-| --- | --- |
-| 目标电脑的 Rust 任务服务按引擎、模型、目录和原生会话执行，已处理审批、停止、排队和状态更新。[任务服务](../desktop/src/service.rs) · [CLI 适配入口](../desktop/src/engine.rs) | 在服务上增加团队调度。统筹提交结构化任务单，宿主校验成员、依赖和可执行权限，按依赖关系启动成员，处理交接与返修。只有明确交付的步骤才能触发下一步。 |
-| 普通运行的状态放在进程内，原生会话历史分属各 CLI。会话中的工作记录已经能表达计划、步骤、子代理和文件变化。[工作记录](../desktop/src/engine/work.rs) | 在目标电脑持久化团队配置、任务与尝试、原生会话对应关系、交付版本、待处理操作和最终结论。每次派发、审批和交接有唯一标识，重复请求可取回已有结果。宿主重启后先核对中断成员的会话与文件，再决定从哪里继续。 |
-| Git 面板能读取已暂存、未暂存、未跟踪文件及差异。现有新建 worktree 参数只适用于 Claude Code。[Git 实现](../desktop/src/git.rs) · [引擎验收记录](engine-acceptance.md) | 首版限定同一目标电脑，同一工作区的团队写任务串行。写入前记录实际工作副本基线，交付时保留可复核版本。保留用户已有改动，并在发现无法归属的编辑时标记给审查者。统筹和审查通过引擎只读限制或宿主隔离读取材料，模型提示词只负责描述职责。 |
-| 桌面、网页和 iOS 已各自渲染会话，远程请求经中继转发到目标电脑。[桌面](../desktop/src/desktop/ui.rs) · [网页](../web/public/app.js) · [iOS](../ios/Naro/Conversation/ConversationMessage.swift) | 三端读取同一份团队记录，所有派工与审批均由目标电脑执行。团队历史沿用目标电脑的存储边界。 |
-
-## 开发顺序与验收
-
-1. **先验证真的能跨模型交接。** 在一个临时 Git 项目用三个真实 CLI 跑通拆解、实施、退回、返修、复审和汇总。每个角色的实际会话可追溯，审查者能定位预置问题，返修后看到新版差异。校验相同任务不能重复派发，用户旧改动和新增文件的归属可辨认。
-2. **再完成用户能用的首版。** 交付三端入口、可保存的团队模板、成员配置、进度、审批、中止、替换失败成员与历史恢复。验收用桌面发起、iPhone 审批、网页读最终结果这条完整路径。覆盖手机断连、宿主重启、额度不足和两台设备同时点审批。
-3. **随后扩展并行写入。** 由宿主统一为成员创建独立 Git worktree，保存基线并在合入时处理冲突，合入后的结果再审查。用相同的代表性任务比较单模型与团队的验收通过率、用时、返工和可取得的用量数据，再决定哪些团队模板值得作为默认选项。
-
-统筹动态拆解与独立评审分别对应已有的两种协作模式，Naro 将两者接到本机 CLI、项目文件和三端会话上。[Anthropic 的工作流示例](https://www.anthropic.com/research/building-effective-agents)
+- **宿主与工具桥接**：
+  - [collaboration.rs](file:///Volumes/0/WorkSpace/naro-link/desktop/src/collaboration.rs)、[collaboration/model.rs](file:///Volumes/0/WorkSpace/naro-link/desktop/src/collaboration/model.rs)、[collaboration/runtime.rs](file:///Volumes/0/WorkSpace/naro-link/desktop/src/collaboration/runtime.rs)
+  - [collaboration_bridge.rs](file:///Volumes/0/WorkSpace/naro-link/desktop/src/collaboration_bridge.rs)（按次注入临时 MCP stdio 服务，覆盖 Claude Code、Codex 与 Antigravity ACP）
+  - 5 个精简工具：`naro_helper_status`、`naro_start_helper`（仅必填 `profile_id` 与 `goal`）、`naro_wait_helper`、`naro_message_helper`、`naro_stop_helper`
+- **HTTP 接口**：
+  - `POST /api/runs`（可选附带 `collaboration` 字段）
+  - `GET /api/helper-profiles`、`POST /api/helper-profiles`、`DELETE /api/helper-profiles/{id}`（及 `POST /api/helper-profiles/{id}/delete`）
+  - `GET /api/collaboration-capabilities`、`GET /api/helper-options-capabilities`
+  - `GET /api/collaborations`、`POST /api/collaborations/{id}/actions`
+- **三端界面**：
+  - 桌面端：[desktop/src/desktop/collaboration.rs](file:///Volumes/0/WorkSpace/naro-link/desktop/src/desktop/collaboration.rs)、[desktop/src/desktop/ui/collaboration.rs](file:///Volumes/0/WorkSpace/naro-link/desktop/src/desktop/ui/collaboration.rs)
+  - Web 端：[web/public/smart-teams.js](file:///Volumes/0/WorkSpace/naro-link/web/public/smart-teams.js)、[web/public/smart-teams.css](file:///Volumes/0/WorkSpace/naro-link/web/public/smart-teams.css)
+  - iOS 端：[ConversationHelperAuthorizationView.swift](file:///Volumes/0/WorkSpace/naro-link/ios/Naro/Conversation/ConversationHelperAuthorizationView.swift)、[ConversationCollaborationView.swift](file:///Volumes/0/WorkSpace/naro-link/ios/Naro/Conversation/ConversationCollaborationView.swift)、[ConversationView.swift](file:///Volumes/0/WorkSpace/naro-link/ios/Naro/Conversation/ConversationView.swift)

@@ -13,6 +13,31 @@ pub const OP_PONG: u8 = 0xA;
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(20);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy)]
+pub(super) enum CloseReason {
+    HeartbeatTimeout,
+    ReadIdleTimeout,
+    ReaderClosed,
+    LocalStop,
+    WriteError,
+}
+
+impl CloseReason {
+    fn payload(self) -> Vec<u8> {
+        let reason = match self {
+            Self::HeartbeatTimeout => "heartbeat_timeout",
+            Self::ReadIdleTimeout => "read_idle_timeout",
+            Self::ReaderClosed => "reader_closed",
+            Self::LocalStop => "local_stop",
+            Self::WriteError => "write_error",
+        };
+        let mut payload = 1000u16.to_be_bytes().to_vec();
+        payload.extend_from_slice(reason.as_bytes());
+        payload
+    }
+}
 
 pub enum ConnectOutcome {
     Connected(WsReader, WsWriter),
@@ -36,6 +61,7 @@ pub struct WsReader {
 
 pub struct WsWriter {
     inner: WriteHalf<Upgraded>,
+    partial_frame_written: bool,
 }
 
 pub async fn connect(
@@ -89,7 +115,10 @@ pub async fn connect(
                     let (reader, writer) = tokio::io::split(upgraded);
                     ConnectOutcome::Connected(
                         WsReader { inner: reader },
-                        WsWriter { inner: writer },
+                        WsWriter {
+                            inner: writer,
+                            partial_frame_written: false,
+                        },
                     )
                 }
                 Ok(Err(_)) | Err(_) => {
@@ -251,17 +280,23 @@ impl WsWriter {
         for (i, byte) in frame[start..].iter_mut().enumerate() {
             *byte ^= mask[i & 3];
         }
-        tokio::time::timeout(WRITE_TIMEOUT, async {
-            self.inner.write_all(&frame).await?;
+        let mut remaining = frame.as_slice();
+        let result = tokio::time::timeout(WRITE_TIMEOUT, async {
+            self.inner.write_all_buf(&mut remaining).await?;
             self.inner.flush().await
         })
-        .await
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "ws write timeout"))?
+        .await;
+        self.partial_frame_written = !remaining.is_empty() && remaining.len() < frame.len();
+        result.map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "ws write timeout"))?
     }
 
-    pub async fn close(&mut self) {
-        let _ = self.write_frame(OP_CLOSE, &[0x03, 0xe8]).await;
-        let _ = tokio::time::timeout(Duration::from_secs(1), self.inner.shutdown()).await;
+    pub(super) async fn close(&mut self, reason: CloseReason) {
+        // A close frame cannot interrupt another frame that was only partially written.
+        if !self.partial_frame_written {
+            let payload = reason.payload();
+            let _ = tokio::time::timeout(CLOSE_TIMEOUT, self.write_frame(OP_CLOSE, &payload)).await;
+        }
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, self.inner.shutdown()).await;
     }
 }
 
@@ -359,5 +394,21 @@ mod tests {
             ws_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
             "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
         );
+    }
+
+    #[test]
+    fn close_reasons_encode_as_normal_websocket_close_payloads() {
+        for (reason, expected) in [
+            (CloseReason::HeartbeatTimeout, "heartbeat_timeout"),
+            (CloseReason::ReadIdleTimeout, "read_idle_timeout"),
+            (CloseReason::ReaderClosed, "reader_closed"),
+            (CloseReason::LocalStop, "local_stop"),
+            (CloseReason::WriteError, "write_error"),
+        ] {
+            let payload = reason.payload();
+            assert_eq!(&payload[..2], &1000u16.to_be_bytes());
+            assert_eq!(&payload[2..], expected.as_bytes());
+            assert!(payload.len() <= 125);
+        }
     }
 }

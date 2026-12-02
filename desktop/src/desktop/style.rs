@@ -53,6 +53,7 @@ impl Appearance {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Palette {
     pub canvas: Color32,
+    pub conversation: Color32,
     pub sidebar: Color32,
     pub paper: Color32,
     pub ink: Color32,
@@ -68,6 +69,7 @@ pub(super) struct Palette {
     pub danger: Color32,
     pub danger_surface: Color32,
     pub danger_hover: Color32,
+    pub approval: Color32,
     pub warn: Color32,
     pub notice: Color32,
     pub added: Color32,
@@ -87,6 +89,7 @@ pub(super) struct Palette {
 impl Palette {
     pub(super) const LIGHT: Self = Self {
         canvas: Color32::from_rgb(245, 248, 252),
+        conversation: Color32::WHITE,
         sidebar: Color32::from_rgb(243, 246, 251),
         paper: Color32::WHITE,
         ink: Color32::from_rgb(17, 22, 29),
@@ -102,6 +105,7 @@ impl Palette {
         danger: Color32::from_rgb(186, 62, 76),
         danger_surface: Color32::from_rgb(251, 239, 241),
         danger_hover: Color32::from_rgb(245, 223, 227),
+        approval: Color32::from_rgb(153, 94, 20),
         warn: Color32::from_rgb(54, 94, 138),
         notice: Color32::from_rgb(242, 247, 253),
         added: Color32::from_rgb(50, 143, 108),
@@ -119,34 +123,36 @@ impl Palette {
     };
 
     pub(super) const DARK: Self = Self {
-        canvas: Color32::from_rgb(17, 21, 27),
-        sidebar: Color32::from_rgb(20, 24, 32),
-        paper: Color32::from_rgb(23, 27, 34),
-        ink: Color32::from_rgb(230, 237, 245),
-        muted: Color32::from_rgb(166, 179, 197),
-        line: Color32::from_rgb(51, 63, 80),
-        soft: Color32::from_rgb(34, 42, 53),
+        canvas: Color32::BLACK,
+        conversation: Color32::BLACK,
+        sidebar: Color32::from_gray(16),
+        paper: Color32::from_gray(21),
+        ink: Color32::from_gray(237),
+        muted: Color32::from_gray(175),
+        line: Color32::from_gray(55),
+        soft: Color32::from_gray(34),
         accent: Color32::from_rgb(130, 183, 245),
         accent_hover: Color32::from_rgb(163, 203, 250),
-        on_accent: Color32::from_rgb(17, 24, 32),
-        tint: Color32::from_rgb(34, 55, 82),
-        tint_line: Color32::from_rgb(69, 101, 138),
-        accent_soft: Color32::from_rgb(39, 63, 92),
+        on_accent: Color32::from_gray(17),
+        tint: Color32::from_gray(44),
+        tint_line: Color32::from_gray(82),
+        accent_soft: Color32::from_gray(37),
         danger: Color32::from_rgb(255, 148, 161),
         danger_surface: Color32::from_rgb(59, 36, 45),
         danger_hover: Color32::from_rgb(76, 43, 53),
+        approval: Color32::from_rgb(245, 185, 94),
         warn: Color32::from_rgb(164, 201, 240),
-        notice: Color32::from_rgb(30, 46, 65),
+        notice: Color32::from_gray(25),
         added: Color32::from_rgb(122, 215, 172),
         online: Color32::from_rgb(123, 216, 189),
         online_bg: Color32::from_rgb(28, 52, 50),
-        composer_text: Color32::from_rgb(230, 237, 245),
-        composer_border: Color32::from_rgb(51, 63, 80),
-        placeholder: Color32::from_rgb(166, 179, 197),
-        selection: Color32::from_rgb(51, 76, 107),
-        send_disabled: Color32::from_rgb(34, 42, 53),
-        send_disabled_text: Color32::from_rgb(166, 179, 197),
-        send_hover: Color32::from_rgb(203, 215, 230),
+        composer_text: Color32::from_gray(237),
+        composer_border: Color32::from_gray(55),
+        placeholder: Color32::from_gray(175),
+        selection: Color32::from_gray(65),
+        send_disabled: Color32::from_gray(34),
+        send_disabled_text: Color32::from_gray(175),
+        send_hover: Color32::from_gray(214),
         backdrop: Color32::from_black_alpha(140),
         shadow: Color32::from_black_alpha(80),
     };
@@ -328,6 +334,29 @@ pub(super) fn popup(palette: Palette, padding: Margin) -> egui::Frame {
     })
 }
 
+pub(super) fn copy_feedback_active(ui: &Ui, id: Id) -> bool {
+    let Some(until) = ui.data(|data| data.get_temp::<f64>(id)) else {
+        return false;
+    };
+    let remaining = until - ui.input(|input| input.time);
+    if remaining > 0.0 {
+        // An earlier repaint can consume a scheduled wake-up, so renew it while visible.
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+        true
+    } else {
+        ui.data_mut(|data| data.remove::<f64>(id));
+        false
+    }
+}
+
+pub(super) fn copy_with_feedback(ui: &Ui, id: Id, text: &str) {
+    let until = ui.input(|input| input.time) + 3.0;
+    ui.ctx().copy_text(text.to_owned());
+    ui.data_mut(|data| data.insert_temp(id, until));
+    ui.ctx().request_repaint();
+}
+
 #[derive(Clone, Copy, Hash)]
 pub(super) enum Icon {
     Plus,
@@ -335,6 +364,8 @@ pub(super) enum Icon {
     Search,
     Folder,
     Devices,
+    Agent,
+    AgentSmall,
     Usage,
     Refresh,
     Image,
@@ -373,7 +404,12 @@ impl Icon {
     }
 
     pub(super) fn atom(self) -> Atom<'static> {
-        Atom::custom(Id::new(self), vec2(16., 16.))
+        let size = if matches!(self, Self::AgentSmall) {
+            12.
+        } else {
+            16.
+        };
+        Atom::custom(Id::new(self), vec2(size, size))
     }
 
     pub(super) fn label(self, label: RichText) -> Button<'static> {
@@ -494,8 +530,13 @@ impl Icon {
     }
 
     pub(super) fn paint(self, painter: &Painter, c: Pos2, color: Color32) {
-        let stroke = Stroke::new(1.45, color);
-        let point = |x, y| c + vec2(x, y);
+        let scale = if matches!(self, Self::AgentSmall) {
+            0.8
+        } else {
+            1.
+        };
+        let stroke = Stroke::new(1.45 * scale, color);
+        let point = |x, y| c + vec2(x, y) * scale;
         let line = |a: (f32, f32), b: (f32, f32)| {
             painter.line_segment([point(a.0, a.1), point(b.0, b.1)], stroke);
         };
@@ -557,6 +598,23 @@ impl Icon {
                 line((-5., 5.), (0., 5.));
                 line((-2.5, 2.), (-2.5, 5.));
                 rect(4.2, -1., 8., 6., 1.);
+            }
+            Self::Agent | Self::AgentSmall => {
+                let ring = Stroke::new(1.25 * scale, color);
+                for (horizontal, vertical) in [(-6., -4.), (6., -4.), (0., 5.)] {
+                    painter.circle_stroke(point(horizontal, vertical), 2. * scale, ring);
+                }
+                for (horizontal, vertical) in [
+                    (-2.1, -4.),
+                    (0., -4.),
+                    (2.1, -4.),
+                    (-4., -0.3),
+                    (4., -0.3),
+                    (-2.5, 1.4),
+                    (2.5, 1.4),
+                ] {
+                    painter.circle_filled(point(horizontal, vertical), 0.7 * scale, color);
+                }
             }
             Self::Usage => {
                 line((-4.75, 5.), (-4.75, 0.75));
@@ -732,6 +790,20 @@ mod tests {
                         assert_eq!(ui.visuals().text_color(), palette.ink);
                         assert_eq!(ui.visuals().panel_fill, palette.canvas);
                         assert_eq!(ui.visuals().hyperlink_color, palette.accent);
+                        if expected == egui::Theme::Dark {
+                            assert_eq!(ui.visuals().panel_fill, Color32::BLACK);
+                            assert_eq!(palette.conversation, Color32::BLACK);
+                            for color in [
+                                palette.sidebar,
+                                palette.paper,
+                                palette.soft,
+                                palette.tint,
+                                palette.notice,
+                                palette.composer_border,
+                            ] {
+                                assert_eq!(color, Color32::from_gray(color.r()));
+                            }
+                        }
                         assert_eq!(
                             surface(palette, palette.paper, Margin::ZERO).stroke.color,
                             palette.line

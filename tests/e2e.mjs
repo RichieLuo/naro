@@ -7,6 +7,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import {fileURLToPath, pathToFileURL} from "node:url";
+import {deflateSync} from "node:zlib";
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const project = path.resolve(testDir, "..");
@@ -302,6 +303,37 @@ async function pairingDetails(directory) {
   return {scope:"/devices/"+id,code};
 }
 
+function noisePNG(width, height) {
+  const chunk = (type, data) => {
+    const result = Buffer.alloc(12 + data.length);
+    result.writeUInt32BE(data.length);
+    result.write(type, 4, "ascii");
+    data.copy(result, 8);
+    let checksum = 0xffffffff;
+    for (const byte of result.subarray(4, -4)) {
+      checksum ^= byte;
+      for (let bit = 0; bit < 8; bit++) {
+        const polynomial = checksum & 1 ? 0xedb88320 : 0;
+        checksum = (checksum >>> 1) ^ polynomial;
+      }
+    }
+    result.writeUInt32BE((~checksum) >>> 0, result.length - 4);
+    return result;
+  };
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width);
+  header.writeUInt32BE(height, 4);
+  header[8] = 8;
+  header[9] = 6;
+  const stride = 1 + 4 * width;
+  const scanlines = randomBytes(stride * height);
+  for (let row = 0; row < height; row++) scanlines[row * stride] = 0;
+  return Buffer.concat([
+    fixture.subarray(0, 8), chunk("IHDR", header),
+    chunk("IDAT", deflateSync(scanlines)), chunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
 try {
   // Sign in via mock GitHub OAuth on the relay
   await waitFor(() => fetch(phoneOrigin + "/api/privacy"), r => r.ok, "Go relay ready");
@@ -342,6 +374,7 @@ try {
   await desktop.pair(code);
   await otherDesktop.pair(second.code);
 
+  const bindings = new Map();
   for (const [localAdmin, devName] of [[desktop, "第一台电脑"], [otherDesktop, "第二台电脑"]]) {
     const st = await json(localAdmin.get("/api/local/remote/status"));
     const reg = await json(fetch(phoneOrigin + "/api/account/devices/register", {
@@ -349,10 +382,12 @@ try {
       headers:{Origin:phoneOrigin,"Content-Type":"application/json",Cookie:sessionCookie},
       body:JSON.stringify({device_id:st.device_id, name:devName}),
     }));
-    await ok(await localAdmin.post("/api/local/remote/bind", {
+    const binding = {
       relay_url:phoneOrigin, user_id:account.user_id, provider:account.provider,
       session_token:"", device_id:reg.device_id, device_url:reg.device_url, relay_token:reg.relay_token,
-    }));
+    };
+    await ok(await localAdmin.post("/api/local/remote/bind", binding));
+    bindings.set(localAdmin, binding);
   }
 
   await Promise.all([phone,other].map(target =>
@@ -511,6 +546,25 @@ try {
       claude:[["Explore","Find affected files","failed"]],
       antigravity:[["reviewer","Review the changes","started"]],
     }[provider]);
+    if (provider === "codex") {
+      const detailPath = endpoint + "/agents/agent-search";
+      const actions = native.transcript.messages[1].work.agent_activity;
+      assert.deepEqual(actions.map(({action, agent_ids}) => [action, agent_ids]),[
+        ["spawn",["agent-search"]],["spawn",["agent-legacy"]],
+        ["wait",["agent-legacy"]],["message",["agent-search"]],
+      ]);
+      assert.ok(actions.every(action => Number.isInteger(action.step_index)));
+      assert.equal((await anonymous.get(detailPath)).status,401);
+      const detail = await json(phone.get(detailPath));
+      assert.equal(detail.agent.name,"search");
+      assert.equal(detail.agent.status,"complete");
+      assert.equal(detail.elapsed_seconds,6);
+      assert.deepEqual(detail.messages.map(({role,text}) => [role,text]),[
+        ["user","Review the search results."],["assistant","The child found the relevant files."],
+      ]);
+      assert.equal(detail.messages[1].work.steps[0].text,"I’ll check the repository.");
+      assert.equal((await phone.get("/api/sessions/codex/"+sharedSessionId+"/agents/agent-search")).status,400);
+    }
     if (provider !== "codex") {
       const prompt = native.transcript.messages[0];
       assert.equal(prompt.text,provider === "claude" ? "Original Claude prompt" : "Original Antigravity prompt");
@@ -637,7 +691,8 @@ try {
       assert.ok(native.transcript.revision);
       assert.equal((await json(phone.get(watch))).transcript,null);
       await writeFile(rollout,"original history\nexternal update\n");
-      const changed = (await json(phone.get(watch))).transcript.messages;
+      const updated = (await json(phone.get(watch))).transcript;
+      const changed = updated.messages;
       const external = changed.at(-1);
       assert.match(changed.at(-2).text,/^# Files mentioned by the user:[\s\S]*External prompt$/);
       assert.equal(external.turn_id,"external-turn");
@@ -645,6 +700,19 @@ try {
       assert.deepEqual(external.work.steps.map(step => [step.kind,step.text]),[
         ["note","External progress update"],["command","git status --short"],
       ]);
+      assert.deepEqual(updated.agents.map(agent => agent.id),["agent-search","agent-legacy","agent-tests"]);
+      assert.equal(external.work.agents,undefined);
+      const completion = JSON.stringify({type:"event_msg",payload:{
+        type:"task_complete",turn_id:"external-turn",last_agent_message:"External final answer.",
+      }});
+      await writeFile(rollout,"original history\nexternal update\n" + completion + "\n");
+      const saved = (await json(phone.get(endpoint + "?since=" + encodeURIComponent(updated.revision)))).transcript;
+      assert.equal(saved.messages.at(-1).text,"External final answer.");
+      assert.equal(saved.messages.at(-1).turn_id,"external-turn");
+      assert.equal(saved.messages.at(-1).work.steps[0].text,"External progress update");
+      await writeFile(rollout,"original history\nexternal update\nexternal final answer\n" + completion + "\n");
+      const caughtUp = (await json(phone.get(endpoint + "?since=" + encodeURIComponent(saved.revision)))).transcript;
+      assert.equal(caughtUp.messages.filter(message => message.text === "External final answer.").length,1);
       await writeFile(rollout,"original history\nsame-turn follow-up\n");
       const steeredHistory = (await json(phone.get(endpoint + "?refresh=true"))).transcript.messages;
       assert.deepEqual(steeredHistory.map(entry => entry.role),["user","assistant","user","assistant"]);
@@ -707,6 +775,7 @@ try {
         : snapshot.output.includes("model-two") && Boolean(snapshot.approval || snapshot.question)), provider+" streaming resume");
     assert.equal(inflight.client_message_id,clientMessageId);
     assert.equal(inflight.model,"model-two");
+    assert.ok(Number.isSafeInteger(inflight.turn_elapsed_ms) && inflight.turn_elapsed_ms >= 0);
     assert.deepEqual(inflight.images,["Screenshot.png"]);
     const image = await ok(await phone.get(runRoute+"/images/0"));
     assert.equal(image.headers.get("content-type"),"image/png");
@@ -740,7 +809,8 @@ try {
       }));
       const reconnectController = new AbortController();
       const reconnected = await replyEvents(phone,runRoute,AbortSignal.any([signal,reconnectController.signal]));
-      await reconnected("snapshot", snapshot => snapshot.replies[0]?.text === "Model model-two · 第二段🙂");
+      const resumed = await reconnected("snapshot", snapshot => snapshot.replies[0]?.text === "Model model-two · 第二段🙂");
+      assert.ok(resumed.turn_elapsed_ms >= inflight.turn_elapsed_ms);
       reconnectController.abort();
       const queuedIds = [randomUUID(),randomUUID()];
       for (const [index, target] of [phone, desktop].entries()) {
@@ -759,6 +829,8 @@ try {
       controller.abort();
       console.log("reply stream: UTF-8 deltas, reconnect, pairing and concurrent control requests verified");
       const stopped = await waitFor(() => json(desktop.get(runRoute)),snapshot => snapshot.status==="stopped","Codex cancellation");
+      assert.ok(stopped.turn_elapsed_ms >= resumed.turn_elapsed_ms);
+      assert.ok(snapshots.every(snapshot => snapshot.turn_elapsed_ms === stopped.turn_elapsed_ms));
       assert.equal(stopped.follow_ups[0].delivery,"unsent");
       assert.equal(stopped.replies[0].work.steps.at(-1).status,"interrupted");
       assert.equal(stopped.replies[0].work.agents[0].status,"interrupted");
@@ -767,6 +839,14 @@ try {
       assert.ok(inflight.approval);
       assert.equal(inflight.question,undefined);
       const approval = inflight.approval;
+      const attentionPath = `/api/sessions/${provider}/${id}/attention`;
+      const findAttention = activity => activity.attention.find(item =>
+        item.provider === provider && item.session_id === id);
+      assert.deepEqual(findAttention(await json(phone.get("/api/activity"))).pending_approval,
+        {run_id:task.id, approval_id:approval.id});
+      await ok(await phone.post(attentionPath, {unread_reply:task.id, unread_error:task.id}));
+      assert.equal(findAttention(await json(desktop.get("/api/activity"))).pending_approval.approval_id,
+        approval.id);
       if (provider === "claude") {
         assert.deepEqual(inflight.replies[0].work.steps.map(step => [step.kind,step.status,step.text]),[
           ["thinking","complete","Choosing a command"],["command","complete","git status --short"],
@@ -796,6 +876,14 @@ try {
       }
       const completed = await waitFor(() => json(phone.get(runRoute)),snapshot => snapshot.status==="complete",provider+" completion");
       assert.equal(completed.approval,null);
+      const read = findAttention(await json(desktop.get("/api/activity")));
+      assert.equal(read.pending_approval,undefined);
+      assert.equal(read.unread_reply,task.id);
+      assert.equal((await phone.post(attentionPath,{unread_reply:task.id},"https://foreign.invalid")).status,403);
+      await ok(await phone.post(attentionPath,{unread_reply:randomUUID()}));
+      assert.equal(findAttention(await json(desktop.get("/api/activity"))).unread_reply,task.id);
+      await ok(await phone.post(attentionPath,{unread_reply:task.id}));
+      assert.equal(findAttention(await json(desktop.get("/api/activity"))),undefined);
       assert.match(completed.output,provider==="claude" ? /Model model-two\n\ndeclined/ : /Model model-two approved/);
       if (provider === "claude") {
         assert.deepEqual(completed.replies[0].work.steps.map(step => step.status),["complete","complete","failed"]);
@@ -824,13 +912,47 @@ try {
     outcome => outcome === "cancelled","Antigravity receives the cancelled permission outcome");
   console.log("antigravity: stopping cancels the pending ACP permission without selecting an option");
 
-  const fileRun = await json(phone.post("/api/runs",{
-    provider:"codex",session_id:id,cwd:workspace,model:"model-two",reasoning_effort:"high",
-    fast_mode:true,prompt:"open the readme",images,
+  const failedRun = await json(phone.post("/api/runs",{
+    provider:"codex", session_id:id, cwd:workspace, model:"model-two", reasoning_effort:"high",
+    fast_mode:true, prompt:"fail this conversation", images,
   }));
+  const failedSnapshot = await waitFor(() => json(desktop.get(`/api/runs/${failedRun.id}`)),
+    run => run.status === "failed", "failed conversation reply");
+  assert.match(failedSnapshot.error,/Fixture conversation failed/);
+  const findCodexAttention = activity => activity.attention.find(item => item.provider === "codex" && item.session_id === id);
+  const failure = findCodexAttention(await json(desktop.get("/api/activity")));
+  assert.deepEqual(failure.unread_error,{run_id:failedRun.id,message:failedSnapshot.error});
+  assert.equal(failure.unread_reply,undefined);
+  await ok(await phone.post(`/api/sessions/codex/${id}/attention`,{unread_error:failedRun.id}));
+  assert.equal(findCodexAttention(await json(desktop.get("/api/activity"))),undefined);
+  console.log("conversation attention: cross-device unread replies, failures and approval lifecycle verified");
+
+  const largeImage = noisePNG(768, 512);
+  assert.ok(largeImage.length > 1024 * 1024, "image must span multiple 64 KiB relay frames");
+  await mkdir(path.join(otherRoot,"claude","projects","workspace"),{recursive:true});
+  const fileRunRequest = {
+    provider:"codex",session_id:id,cwd:workspace,model:"model-two",reasoning_effort:"high",
+    fast_mode:true,prompt:"open the readme",images:[{name:"large.png",data:largeImage.toString("base64")}],
+  };
+  const smallRunRequest = {provider:"claude",cwd:otherWorkspace,model:"model-two",prompt:"Small concurrent run"};
+  const [fileRun, smallRun] = await Promise.all([
+    json(phone.post("/api/runs",fileRunRequest)), json(other.post("/api/runs",smallRunRequest)),
+  ]);
   const fileRunRoute = "/api/runs/"+fileRun.id;
+  const smallRunRoute = "/api/runs/"+smallRun.id;
   const liveFileEvents = await replyEvents(phone,fileRunRoute,AbortSignal.timeout(10000));
-  const fileTurn = await liveFileEvents("snapshot", snap => snap.status === "complete");
+  const [fileTurn, smallTurn] = await Promise.all([
+    liveFileEvents("snapshot", snap => snap.status === "complete"),
+    waitFor(() => json(other.get(smallRunRoute)), snap => snap.status !== "running", "second computer's small run"),
+  ]);
+  assert.equal(smallTurn.status,"complete",smallTurn.error);
+  assert.equal(smallTurn.output,"Claude reply");
+  assert.equal((await phone.get(smallRunRoute)).status,404);
+  assert.equal((await other.get(fileRunRoute)).status,404);
+  assert.deepEqual(fileTurn.images,["large.png"]);
+  const downloadedImage = Buffer.from(await (await ok(await phone.get(fileRunRoute+"/images/0"))).arrayBuffer());
+  assert.deepEqual(downloadedImage.subarray(0, 24),largeImage.subarray(0, 24));
+  console.log("relay: concurrent multi-frame image and small requests on independent hosts verified");
   const liveReply = fileTurn.replies[0].rendered;
   const liveReadmeLink = fileLink(liveReply.html,"README");
   assert.deepEqual(liveReply.file_links,{"README.md":liveReadmeLink.split("/").at(-1)});
@@ -840,6 +962,17 @@ try {
   assert.equal(fileFromReply.text,readme+"\nUpdated file\n");
   await writeFile(remoteFileAccess,"false");
   console.log("file preview: history and live replies, local and paired access, Markdown links, and reload verified");
+
+  await ok(await otherDesktop.post("/api/local/remote/unbind",{}));
+  await waitFor(() => json(other.get("/api/access")), access => !access.online, "second computer disconnects");
+  const offline = await other.get(smallRunRoute);
+  assert.equal(offline.status,503);
+  assert.equal((await offline.json()).online,false);
+  assert.equal((await json(phone.get(fileRunRoute))).status,"complete");
+  await ok(await otherDesktop.post("/api/local/remote/bind",bindings.get(otherDesktop)));
+  await waitFor(() => json(other.get("/api/access")), access => access.online && access.paired, "second computer reconnects");
+  assert.equal((await json(other.get(smallRunRoute))).status,"complete");
+  console.log("relay: one host disconnects and recovers its paired route while the other stays reachable");
 
   for (const [provider, settings, answers] of [
     ["codex",{collaboration_mode:"plan",fast_mode:true},{color:["Orange"],notes:["Sample note"]}],
@@ -943,6 +1076,9 @@ try {
   const delegating = await waitFor(() => json(phone.get(followUpRoute)),
     run => run.replies[0]?.work.agents?.length === 2,"two running Codex agents");
   assert.deepEqual(delegating.replies[0].work.agents.map(agent => agent.status),["running","running"]);
+  assert.deepEqual(delegating.replies[0].work.agent_activity.map(event => event.action),["spawn","spawn"]);
+  const liveChild = await json(phone.get("/api/sessions/codex/"+id+"/agents/agent-search"));
+  assert.equal(liveChild.agent.status,"running");
   await ok(await phone.post(followUpRoute+"/messages",{
     mode:"queue",prompt:"queued first",images,
     options:{model:"model-next",reasoning_effort:"medium",fast_mode:false,permission_mode:"read-only"},
@@ -999,6 +1135,9 @@ try {
   assert.equal(followed.replies[0].after,null);
   assert.equal(followed.replies[1].text,"Steered · steer while queued");
   assert.equal(followed.replies[1].after,followed.follow_ups[0].id);
+  assert.deepEqual(followed.replies[1].work.agent_activity.map(({action,agent_ids}) => [action,agent_ids]),[
+    ["message",["agent-search"]],
+  ]);
   assert.equal(followed.replies[2].text,"Steered · change direction");
   assert.equal(followed.replies[2].after,followed.follow_ups[1].id);
   assert.equal((await phone.post(followUpRoute+"/messages/"+pending.follow_ups[0].id+"/steer",{})).status,409);

@@ -56,6 +56,7 @@ func (p oauthProviderConfig) configured() bool {
 }
 
 type oauthTx struct {
+	LinkSessionHash     string
 	State               string
 	Provider            string
 	PKCEVerifier        string
@@ -70,15 +71,28 @@ type oauthTx struct {
 }
 
 type nativeExchange struct {
-	PollID        string
-	Code          string
-	CodeChallenge string
-	Status        string // "pending" | "completed" | "error"
-	UserID        string
-	Provider      string
-	ErrorMsg      string
-	ExpiresAt     time.Time
+	LinkSessionHash string
+	LinkSubject     string
+	PollID          string
+	Code            string
+	CodeChallenge   string
+	Status          string // "pending" | "completed" | "error"
+	UserID          string
+	Provider        string
+	ErrorMsg        string
+	ExpiresAt       time.Time
 }
+
+type verifiedWebLink struct {
+	SessionHash string
+	Provider    string
+	Subject     string
+	ReturnTo    string
+	ExpiresAt   time.Time
+}
+
+const webLinkFinishPath = "/api/account/link/web/finish"
+const webLinkCookie = "naro_link_finish"
 
 type oauthManager struct {
 	origin     string
@@ -88,6 +102,7 @@ type oauthManager struct {
 	jwks       *jwksCache
 
 	mu        sync.Mutex
+	webLinks  map[string]verifiedWebLink
 	txs       map[string]oauthTx
 	exchanges map[string]*nativeExchange // keyed by PollID
 	codeIndex map[string]string          // Code -> PollID
@@ -154,6 +169,7 @@ func newOAuthManager(origin string, secure bool) *oauthManager {
 		},
 		jwks:      newJWKSCache(),
 		txs:       make(map[string]oauthTx),
+		webLinks:  make(map[string]verifiedWebLink),
 		exchanges: make(map[string]*nativeExchange),
 		codeIndex: make(map[string]string),
 	}
@@ -207,6 +223,11 @@ func (m *oauthManager) providerMetaList() []map[string]any {
 }
 
 func (m *oauthManager) cleanupLocked(now time.Time) {
+	for key, link := range m.webLinks {
+		if now.After(link.ExpiresAt) {
+			delete(m.webLinks, key)
+		}
+	}
 	for k, tx := range m.txs {
 		if now.After(tx.ExpiresAt) {
 			delete(m.txs, k)
@@ -283,6 +304,7 @@ func (r *relay) handleAuthProviders(w http.ResponseWriter, req *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"relay_url":        r.origin,
 		"providers":        r.oauth.providerMetaList(),
+		"account_linking":  true,
 		"privacy_notice":   "Naro 会保存你的登录方式和平台提供的用户标识，用于识别你。连接电脑后，还会保存这台电脑与你的关联。",
 		"retention_notice": r.retentionNotice,
 	})
@@ -307,8 +329,8 @@ func (r *relay) handlePrivacyInfo(w http.ResponseWriter, req *http.Request) {
 	})
 }
 
-func (r *relay) handleWebAuthLogin(w http.ResponseWriter, req *http.Request, provider string) {
-	if req.Method != http.MethodGet {
+func (r *relay) startWebAuth(w http.ResponseWriter, req *http.Request, provider, linkSessionHash string) {
+	if linkSessionHash == "" && req.Method != http.MethodGet {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
@@ -351,6 +373,7 @@ func (r *relay) handleWebAuthLogin(w http.ResponseWriter, req *http.Request, pro
 		PKCEVerifier:       verifier,
 		Nonce:              nonce,
 		Mode:               "web",
+		LinkSessionHash:    linkSessionHash,
 		ReturnTo:           sanitizeReturnTo(req.URL.Query().Get("return_to")),
 		BrowserBindingHash: sha256Hex(binding),
 		ExpiresAt:          time.Now().Add(oauthTxTTL),
@@ -363,7 +386,7 @@ func (r *relay) handleWebAuthLogin(w http.ResponseWriter, req *http.Request, pro
 
 	r.oauth.mu.Lock()
 	r.oauth.cleanupLocked(time.Now())
-	if len(r.oauth.txs) >= maxPendingOAuthTx {
+	if len(r.oauth.txs)+len(r.oauth.webLinks) >= maxPendingOAuthTx {
 		r.oauth.mu.Unlock()
 		fail(w, http.StatusServiceUnavailable, "登录请求较多，请稍后重试")
 		return
@@ -385,10 +408,14 @@ func (r *relay) handleWebAuthLogin(w http.ResponseWriter, req *http.Request, pro
 		Secure:   r.secure,
 		SameSite: sameSite,
 	})
+	if linkSessionHash != "" {
+		writeJSON(w, http.StatusOK, map[string]string{"auth_url": authURL})
+		return
+	}
 	http.Redirect(w, req, authURL, http.StatusFound)
 }
 
-func (r *relay) handleNativeAuthStart(w http.ResponseWriter, req *http.Request) {
+func (r *relay) handleNativeAuthStart(w http.ResponseWriter, req *http.Request, linkSessionHash string) {
 	if req.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
@@ -421,7 +448,7 @@ func (r *relay) handleNativeAuthStart(w http.ResponseWriter, req *http.Request) 
 		fail(w, http.StatusBadRequest, "缺少有效的 PKCE 校验参数")
 		return
 	}
-	if !validNativeCallbackURL(payload.CallbackURL) {
+	if !validNativeCallbackURL(payload.CallbackURL) || (linkSessionHash != "" && payload.CallbackURL == "") {
 		fail(w, http.StatusBadRequest, "回调地址无效")
 		return
 	}
@@ -451,6 +478,7 @@ func (r *relay) handleNativeAuthStart(w http.ResponseWriter, req *http.Request) 
 		PKCEVerifier:        verifier,
 		Nonce:               nonce,
 		Mode:                "native",
+		LinkSessionHash:     linkSessionHash,
 		NativePollID:        pollID,
 		NativeCodeChallenge: payload.CodeChallenge,
 		NativeCallbackURL:   payload.CallbackURL,
@@ -463,18 +491,19 @@ func (r *relay) handleNativeAuthStart(w http.ResponseWriter, req *http.Request) 
 	}
 	r.oauth.mu.Lock()
 	r.oauth.cleanupLocked(time.Now())
-	if len(r.oauth.txs) >= maxPendingOAuthTx {
+	if len(r.oauth.txs)+len(r.oauth.webLinks) >= maxPendingOAuthTx {
 		r.oauth.mu.Unlock()
 		fail(w, http.StatusServiceUnavailable, "登录请求较多，请稍后重试")
 		return
 	}
 	r.oauth.txs[state] = tx
 	r.oauth.exchanges[pollID] = &nativeExchange{
-		PollID:        pollID,
-		CodeChallenge: payload.CodeChallenge,
-		Status:        "pending",
-		Provider:      payload.Provider,
-		ExpiresAt:     time.Now().Add(oauthTxTTL),
+		LinkSessionHash: linkSessionHash,
+		PollID:          pollID,
+		CodeChallenge:   payload.CodeChallenge,
+		Status:          "pending",
+		Provider:        payload.Provider,
+		ExpiresAt:       time.Now().Add(oauthTxTTL),
 	}
 	r.oauth.mu.Unlock()
 
@@ -529,6 +558,19 @@ func (r *relay) handleNativeAuthExchange(w http.ResponseWriter, req *http.Reques
 		fail(w, http.StatusUnauthorized, "PKCE 校验失败")
 		return
 	}
+	if ex.LinkSessionHash != "" {
+		token := requestSessionToken(req)
+		if token == "" || sha256Hex(token) != ex.LinkSessionHash || !r.verifyWriteOrigin(req) {
+			r.oauth.mu.Unlock()
+			fail(w, http.StatusForbidden, "请使用发起绑定的登录会话")
+			return
+		}
+		if payload.Code == "" {
+			r.oauth.mu.Unlock()
+			fail(w, http.StatusBadRequest, "缺少绑定回调凭证")
+			return
+		}
+	}
 	if ex.Status == "pending" {
 		r.oauth.mu.Unlock()
 		writeJSON(w, http.StatusAccepted, map[string]any{"status": "pending"})
@@ -552,12 +594,23 @@ func (r *relay) handleNativeAuthExchange(w http.ResponseWriter, req *http.Reques
 	// Consume single-use exchange record immediately.
 	userID := ex.UserID
 	provider := ex.Provider
+	linkHash, linkSubject := ex.LinkSessionHash, ex.LinkSubject
 	if ex.Code != "" {
 		delete(r.oauth.codeIndex, ex.Code)
 	}
 	delete(r.oauth.exchanges, pollID)
 	r.oauth.mu.Unlock()
 
+	if linkHash != "" {
+		id, err := r.store.LinkIdentity(linkHash, provider, linkSubject)
+		if err != nil {
+			status, msg := linkError(err)
+			fail(w, status, msg)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "linked", "user_id": id, "provider": provider})
+		return
+	}
 	rawToken, sess, err := r.store.CreateSession(userID, provider)
 	if err != nil {
 		fail(w, http.StatusInternalServerError, "无法创建登录会话")
@@ -660,9 +713,15 @@ func (r *relay) handleAuthCallback(w http.ResponseWriter, req *http.Request, pro
 		return
 	}
 
-	userID, _, err := r.store.FindOrCreateUserByIdentity(provider, subject)
-	if err != nil {
-		r.finishAuthFailure(w, req, tx, "无法保存登录状态，请稍后重试")
+	var userID string
+	if tx.LinkSessionHash == "" {
+		userID, _, err = r.store.FindOrCreateUserByIdentity(provider, subject)
+		if err != nil {
+			r.finishAuthFailure(w, req, tx, "无法保存登录状态，请稍后重试")
+			return
+		}
+	} else if tx.Mode == "web" {
+		r.redirectToWebLinkFinish(w, req, tx, subject)
 		return
 	}
 
@@ -676,6 +735,9 @@ func (r *relay) handleAuthCallback(w http.ResponseWriter, req *http.Request, pro
 		if ex, ok := r.oauth.exchanges[tx.NativePollID]; ok {
 			ex.Status = "completed"
 			ex.Code = exCode
+			if tx.LinkSessionHash != "" {
+				ex.LinkSubject = subject
+			}
 			ex.UserID = userID
 			ex.Provider = provider
 			ex.ExpiresAt = time.Now().Add(nativeExchangeTTL)
@@ -715,6 +777,71 @@ func (r *relay) handleAuthCallback(w http.ResponseWriter, req *http.Request, pro
 	http.Redirect(w, req, tx.ReturnTo, http.StatusFound)
 }
 
+func linkError(err error) (int, string) {
+	switch {
+	case errors.Is(err, errIdentityInUse), errors.Is(err, errProviderInUse):
+		return http.StatusConflict, err.Error()
+	case errors.Is(err, errLinkSession):
+		return http.StatusUnauthorized, err.Error()
+	default:
+		return http.StatusInternalServerError, "无法绑定登录方式，请稍后重试"
+	}
+}
+
+// A top-level GET can recheck the original Lax session cookie even when Apple
+// submitted a cross-site POST. Only the browser holding this short-lived cookie can finish.
+func (r *relay) redirectToWebLinkFinish(w http.ResponseWriter, req *http.Request, tx oauthTx, subject string) {
+	proof, err := randomURLSafe(32)
+	if err != nil {
+		r.finishAuthFailure(w, req, tx, "无法完成账号绑定")
+		return
+	}
+	r.oauth.mu.Lock()
+	r.oauth.webLinks[sha256Hex(proof)] = verifiedWebLink{
+		SessionHash: tx.LinkSessionHash, Provider: tx.Provider, Subject: subject,
+		ReturnTo: tx.ReturnTo, ExpiresAt: time.Now().Add(nativeExchangeTTL),
+	}
+	r.oauth.mu.Unlock()
+	http.SetCookie(w, &http.Cookie{Name: webLinkCookie, Value: proof, Path: webLinkFinishPath,
+		HttpOnly: true, Secure: r.secure, SameSite: http.SameSiteLaxMode, MaxAge: int(nativeExchangeTTL.Seconds())})
+	http.Redirect(w, req, webLinkFinishPath, http.StatusSeeOther)
+}
+
+func (r *relay) finishWebLink(w http.ResponseWriter, req *http.Request) {
+	if req.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	cookie, err := req.Cookie(webLinkCookie)
+	if err != nil {
+		fail(w, http.StatusBadRequest, "绑定请求已失效")
+		return
+	}
+	http.SetCookie(w, &http.Cookie{Name: webLinkCookie, Path: webLinkFinishPath, MaxAge: -1,
+		HttpOnly: true, Secure: r.secure, SameSite: http.SameSiteLaxMode})
+	key := sha256Hex(cookie.Value)
+	r.oauth.mu.Lock()
+	r.oauth.cleanupLocked(time.Now())
+	link, ok := r.oauth.webLinks[key]
+	delete(r.oauth.webLinks, key)
+	r.oauth.mu.Unlock()
+	if !ok {
+		fail(w, http.StatusBadRequest, "绑定请求已失效")
+		return
+	}
+	sess, err := req.Cookie(sessionCookieName)
+	if err != nil || sha256Hex(sess.Value) != link.SessionHash {
+		r.finishAuthFailure(w, req, oauthTx{ReturnTo: link.ReturnTo}, "请使用发起绑定的登录会话")
+		return
+	}
+	if _, err := r.store.LinkIdentity(link.SessionHash, link.Provider, link.Subject); err != nil {
+		_, msg := linkError(err)
+		r.finishAuthFailure(w, req, oauthTx{ReturnTo: link.ReturnTo}, msg)
+		return
+	}
+	http.Redirect(w, req, link.ReturnTo, http.StatusSeeOther)
+}
+
 func (r *relay) finishAuthFailure(w http.ResponseWriter, req *http.Request, tx oauthTx, message string) {
 	if tx.Mode == "native" {
 		r.oauth.mu.Lock()
@@ -737,12 +864,14 @@ func (r *relay) finishAuthFailure(w http.ResponseWriter, req *http.Request, tx o
 		renderNativeAuthResult(w, false, message)
 		return
 	}
-	target := sanitizeReturnTo(tx.ReturnTo)
-	sep := "?"
-	if strings.Contains(target, "?") {
-		sep = "&"
+	target, err := url.Parse(sanitizeReturnTo(tx.ReturnTo))
+	if err != nil {
+		target = &url.URL{Path: "/"}
 	}
-	http.Redirect(w, req, target+sep+"auth_error="+url.QueryEscape(message), http.StatusFound)
+	q := target.Query()
+	q.Set("auth_error", message)
+	target.RawQuery = q.Encode()
+	http.Redirect(w, req, target.String(), http.StatusFound)
 }
 
 func renderNativeAuthResult(w http.ResponseWriter, ok bool, message string) {
@@ -764,7 +893,7 @@ func renderNativeAuthResult(w http.ResponseWriter, ok bool, message string) {
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#f3f6fb" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#141820" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
   <title>Naro %s</title>
   <link rel="icon" href="/icons/192.png">
   <link rel="stylesheet" href="/auth-result.css">
@@ -978,17 +1107,21 @@ func (m *oauthManager) exchangeX(cfg oauthProviderConfig, code string, tx oauthT
 	return strings.TrimSpace(xUser.Data.ID), nil
 }
 
-func (r *relay) authenticateUser(req *http.Request) (UserSessionRecord, string, bool) {
-	// Native clients use Authorization: Bearer <session_token>; browser uses HttpOnly cookie.
+func requestSessionToken(req *http.Request) string {
 	if bearer, ok := strings.CutPrefix(req.Header.Get("Authorization"), "Bearer "); ok && bearer != "" {
-		if sess, valid := r.store.LookupSession(strings.TrimSpace(bearer)); valid {
-			return sess, strings.TrimSpace(bearer), true
-		}
-		return UserSessionRecord{}, "", false
+		return strings.TrimSpace(bearer)
 	}
-	if cookie, err := req.Cookie(sessionCookieName); err == nil && cookie.Value != "" {
-		if sess, valid := r.store.LookupSession(cookie.Value); valid {
-			return sess, cookie.Value, true
+	if cookie, err := req.Cookie(sessionCookieName); err == nil {
+		return cookie.Value
+	}
+	return ""
+}
+
+func (r *relay) authenticateUser(req *http.Request) (UserSessionRecord, string, bool) {
+	token := requestSessionToken(req)
+	if token != "" {
+		if sess, ok := r.store.LookupSession(token); ok {
+			return sess, token, true
 		}
 	}
 	return UserSessionRecord{}, "", false
@@ -1051,6 +1184,23 @@ func (r *relay) handleAccount(w http.ResponseWriter, req *http.Request) {
 			"relay_url":  r.origin,
 			"devices":    r.userDeviceSnapshots(sess.UserID),
 		})
+	case (rest == "/link/web/start" || rest == "/link/native/start") && req.Method == http.MethodPost:
+		if !r.verifyWriteOrigin(req) {
+			fail(w, http.StatusForbidden, "请求来源不匹配")
+			return
+		}
+		if rest == "/link/native/start" {
+			r.handleNativeAuthStart(w, req, sess.TokenHash)
+			return
+		}
+		var payload struct {
+			Provider string `json:"provider"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, req.Body, 4096)).Decode(&payload); err != nil {
+			fail(w, http.StatusBadRequest, "绑定请求参数无效")
+			return
+		}
+		r.startWebAuth(w, req, payload.Provider, sess.TokenHash)
 	case rest == "/devices" && req.Method == http.MethodGet:
 		writeJSON(w, http.StatusOK, map[string]any{
 			"devices": r.userDeviceSnapshots(sess.UserID),
@@ -1184,6 +1334,6 @@ func (r *relay) disconnectDevice(deviceID string) {
 	}
 	if ws := dev.currentWS(); ws != nil {
 		dev.detachWS(ws)
-		ws.close()
+		ws.close("revoked")
 	}
 }

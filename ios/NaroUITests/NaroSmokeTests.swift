@@ -18,6 +18,174 @@ final class NaroSmokeTests: XCTestCase {
 
     override func setUp() { continueAfterFailure = false }
 
+    func testLinkAnotherLoginAndLogout() throws {
+        guard let origin = ProcessInfo.processInfo.environment["NARO_ACCOUNT_FIXTURE"],
+              URL(string: origin)?.host == "127.0.0.1" else {
+            throw XCTSkip("Run the isolated account fixture with ios/tests/run-account-link.mjs")
+        }
+        let app = XCUIApplication()
+        app.launchArguments = ["-naro.ios.language", "zh-CN", "-naro.ios.selected-device", "unpaired",
+                               "-naro.ios.relay-url", origin]
+        app.launch()
+        let login = app.buttons["使用 GitHub 继续"]
+        XCTAssertTrue(login.waitForExistence(timeout: 10))
+        login.tap()
+        continueWebAuthentication(in: app)
+        let settings = app.buttons["pairing.settings"]
+        XCTAssertTrue(settings.waitForExistence(timeout: 15))
+        settings.tap()
+        let link = app.buttons["settings.link"]
+        XCTAssertTrue(link.waitForExistence(timeout: 10))
+        if !link.isHittable { app.swipeUp() }
+        link.tap()
+        app.buttons["settings.link.google"].tap()
+        continueWebAuthentication(in: app)
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label BEGINSWITH %@ AND label CONTAINS %@", "已绑定", "Google")).firstMatch.waitForExistence(timeout: 15))
+        let privacy = app.buttons["settings.privacy"]
+        let logout = app.buttons["settings.logout"]
+        let deletion = app.buttons["settings.delete"]
+        if !logout.isHittable || logout.frame.maxY > app.frame.maxY - 34 { app.swipeUp() }
+        XCTAssertGreaterThanOrEqual(deletion.frame.minY, privacy.frame.maxY)
+        XCTAssertGreaterThan(logout.frame.minY, deletion.frame.maxY)
+        XCTAssertEqual(logout.frame.minX, privacy.frame.minX, accuracy: 1)
+        XCTAssertEqual(logout.frame.maxX, privacy.frame.maxX, accuracy: 1)
+        XCTAssertGreaterThanOrEqual(logout.frame.height, 44)
+        capture("settings-linked-account", app)
+        logout.coordinate(withNormalizedOffset: CGVector(dx: 0.96, dy: 0.5)).tap()
+        XCTAssertTrue(logout.waitForNonExistence(timeout: 10))
+    }
+
+    private func continueWebAuthentication(in app: XCUIApplication) {
+        let labels = NSPredicate(format: "label IN %@", ["Continue", "继续"])
+        for host in [XCUIApplication(bundleIdentifier: "com.apple.springboard"), app] {
+            let proceed = host.buttons.matching(labels).firstMatch
+            if proceed.waitForExistence(timeout: 5) {
+                proceed.tap()
+                return
+            }
+        }
+    }
+
+    func testUsageReportsStayVisibleWhenReopenedAndRefreshed() async throws {
+        let device: PairingProxy
+        do {
+            device = try await control("history/fixture")
+        } catch {
+            throw XCTSkip("Start the local fixture with ios/tests/run-smoke.mjs")
+        }
+        guard URL(string: device.address)?.path == "/" else {
+            throw XCTSkip("Run the loopback fixture with NARO_IOS_SMOKE_LOCAL=1")
+        }
+        let app = XCUIApplication()
+        app.launchArguments = ["-naro.ios.language", "zh-CN", "-naro.ios.selected-device", "unpaired"]
+        app.launchEnvironment["NARO_UI_TEST_LOOPBACK_PAIRING"] = device.address + "#pair=" + device.code
+        app.launch()
+        XCTAssertTrue(app.buttons["home.sessions"].waitForExistence(timeout: 10))
+        openSidebarItem("sessions.usage", in: app)
+        let tokens = app.descendants(matching: .any)["usage.total"].firstMatch
+        let loading = app.descendants(matching: .any)["usage.loading"].firstMatch
+        let quota = app.staticTexts["Other model"].firstMatch
+        XCTAssertTrue(tokens.waitForExistence(timeout: 10))
+        app.buttons["usage.page.quota"].tap()
+        XCTAssertTrue(quota.waitForExistence(timeout: 8))
+        app.buttons["关闭"].tap()
+
+        let _: Empty = try await control("usage/hold", method: "POST")
+        addTeardownBlock {
+            var request = URLRequest(url: URL(string: "http://127.0.0.1:19743/usage/release")!)
+            request.httpMethod = "POST"
+            request.timeoutInterval = 2
+            _ = try await URLSession.shared.data(for: request)
+        }
+        openSidebarItem("sessions.usage", in: app)
+        XCTAssertTrue(tokens.waitForExistence(timeout: 4))
+        XCTAssertFalse(loading.exists)
+        app.buttons["刷新用量"].tap()
+        XCTAssertTrue(tokens.exists)
+        XCTAssertFalse(loading.exists)
+        app.buttons["usage.page.quota"].tap()
+        XCTAssertTrue(quota.waitForExistence(timeout: 4))
+        XCTAssertFalse(loading.exists)
+        app.buttons["刷新额度"].tap()
+        XCTAssertTrue(quota.exists)
+        XCTAssertFalse(loading.exists)
+
+        var held: [String] = []
+        for _ in 0..<30 {
+            held = try await control("usage/held")
+            if held.count >= 2 { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        XCTAssertEqual(held.sorted(), ["quotas/codex", "usage"])
+        let _: Empty = try await control("usage/release", method: "POST")
+        XCTAssertTrue(app.buttons["刷新额度"].waitForExistence(timeout: 8))
+        XCTAssertTrue(quota.exists)
+    }
+
+    func testSettingsPageReturnsToTheSameConversationAndDraft() async throws {
+        let device: PairingProxy
+        do {
+            device = try await control("history/fixture")
+        } catch {
+            throw XCTSkip("Start the local fixture with ios/tests/run-smoke.mjs")
+        }
+        guard URL(string: device.address)?.path == "/" else {
+            throw XCTSkip("Run the loopback fixture with NARO_IOS_SMOKE_LOCAL=1")
+        }
+        let app = XCUIApplication()
+        app.launchArguments = ["-naro.ios.language", "zh-CN", "-naro.ios.selected-device", "unpaired"]
+        app.launchEnvironment["NARO_UI_TEST_LOOPBACK_PAIRING"] = device.address + "#pair=" + device.code
+        app.launch()
+
+        let sessions = app.buttons["home.sessions"]
+        XCTAssertTrue(sessions.waitForExistence(timeout: 10))
+        sessions.tap()
+        app.buttons["sessions.filter.codex"].tap()
+        let row = app.buttons["sessions.row.codex:d637f227-050d-484d-bfa7-d43678be869a"]
+        XCTAssertTrue(row.waitForExistence(timeout: 8))
+        row.tap()
+        let composer = app.descendants(matching: .any)["conversation.composer"].firstMatch
+        XCTAssertTrue(composer.waitForExistence(timeout: 8))
+        let title = app.staticTexts["home.title"].label
+        composer.tap()
+        composer.typeText("Keep this draft")
+
+        openSidebarItem("sessions.settings", in: app)
+        let settingsBar = app.navigationBars["设置"]
+        XCTAssertTrue(settingsBar.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["sessions.settings"].isHittable)
+        XCTAssertFalse(sessions.isHittable)
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 5))
+        let appearance = app.buttons["settings.appearance"]
+        appearance.tap()
+        let light = app.buttons["settings.appearance.light"]
+        XCTAssertTrue(light.waitForExistence(timeout: 5))
+        light.tap()
+        XCTAssertEqual(appearance.value as? String, "浅色")
+        capture("settings-page-light", app)
+        appearance.tap()
+        app.buttons["settings.appearance.dark"].tap()
+        XCTAssertEqual(appearance.value as? String, "深色")
+        capture("settings-page-dark", app)
+        appearance.tap()
+        app.buttons["settings.appearance.system"].tap()
+
+        settingsBar.buttons.firstMatch.tap()
+        XCTAssertTrue(settingsBar.waitForNonExistence(timeout: 5))
+        app.buttons["sessions.close"].tap()
+        XCTAssertEqual(app.staticTexts["home.title"].label, title)
+        XCTAssertEqual(composer.value as? String, "Keep this draft")
+
+        openSidebarItem("sessions.settings", in: app)
+        XCTAssertTrue(settingsBar.waitForExistence(timeout: 5))
+        let leftEdge = app.coordinate(withNormalizedOffset: CGVector(dx: 0.005, dy: 0.6))
+        let rightSide = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.6))
+        leftEdge.press(forDuration: 0.05, thenDragTo: rightSide)
+        XCTAssertTrue(settingsBar.waitForNonExistence(timeout: 5))
+        app.buttons["sessions.close"].tap()
+        XCTAssertEqual(composer.value as? String, "Keep this draft")
+    }
+
     func testRemoteFileAndGitAccessShowSeparateHostSettings() async throws {
         let devices: [Fixture]
         do {
@@ -199,7 +367,8 @@ final class NaroSmokeTests: XCTestCase {
         let _: Empty = try await control("ios-short-reply-first", method: "POST")
         let writing = activityStatus("正在生成回复", in: springboard)
         XCTAssertTrue(writing.waitForExistence(timeout: 8), "The activity must show that a reply is being written")
-        XCTAssertTrue(activityStatus(prompt, in: springboard).exists, "The activity must keep the current task title")
+        XCTAssertTrue(activityStatus(["A short conversation", prompt], in: springboard).exists,
+                      "The activity must identify the conversation while its title syncs")
         capture("live-activity-task-and-operation", springboard)
 
         let _: Empty = try await control("ios-short-reply-finish", method: "POST")
@@ -363,23 +532,7 @@ final class NaroSmokeTests: XCTestCase {
         XCTAssertTrue(quotaLoading.waitForNonExistence(timeout: 3))
         app.buttons["关闭"].tap()
 
-        openSidebarItem("sessions.settings", in: app)
-        let appearance = app.buttons["settings.appearance"]
-        XCTAssertTrue(appearance.waitForExistence(timeout: 5))
-        appearance.tap()
-        let light = app.buttons["settings.appearance.light"]
-        XCTAssertTrue(light.waitForExistence(timeout: 5))
-        light.tap()
-        XCTAssertEqual(appearance.value as? String, "浅色")
-        capture("06-settings", app)
-        appearance.tap()
-        app.buttons["settings.appearance.system"].tap()
-        let settingsClose = app.buttons["settings.done"]
-        settingsClose.tap()
-        XCTAssertTrue(settingsClose.waitForNonExistence(timeout: 5))
-        let devicesButton = app.buttons["sessions.devices"]
-        XCTAssertTrue(devicesButton.waitForExistence(timeout: 5))
-        devicesButton.tap()
+        openSidebarItem("sessions.devices", in: app)
         pair(devices[1], in: app)
         XCTAssertTrue(app.buttons["home.sessions"].waitForExistence(timeout: 8))
         openSidebarItem("sessions.devices", in: app)

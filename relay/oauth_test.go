@@ -545,6 +545,9 @@ func TestNativePKCEExchangeFlow(t *testing.T) {
 		!strings.Contains(string(callbackHTML), `<link rel="stylesheet" href="/auth-result.css">`) {
 		t.Fatal("native callback must be uncached and link its same-origin stylesheet")
 	}
+	if !strings.Contains(string(callbackHTML), `<meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">`) {
+		t.Fatal("native callback must use black browser chrome in dark mode")
+	}
 	styleResp, err := client.Get(srv.URL + "/auth-result.css")
 	if err != nil {
 		t.Fatal(err)
@@ -648,7 +651,10 @@ func TestTwoUsersStrictIsolationAndAccountDeletion(t *testing.T) {
 	// B's session is immediately invalid
 	checkB, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/account", nil)
 	checkB.AddCookie(cookieB)
-	checkBResp, _ := http.DefaultClient.Do(checkB)
+	checkBResp, err := http.DefaultClient.Do(checkB)
+	if err != nil {
+		t.Fatal(err)
+	}
 	checkBResp.Body.Close()
 	if checkBResp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401 after account deletion, got %d", checkBResp.StatusCode)
@@ -658,7 +664,10 @@ func TestTwoUsersStrictIsolationAndAccountDeletion(t *testing.T) {
 	wsRetry, _ := http.NewRequest(http.MethodGet, srv.URL+"/relay/devices/"+devB+"/ws", nil)
 	wsRetry.Header.Set("Authorization", "Bearer "+tokB)
 	wsRetry.Header.Set("X-Naro-Device-Key", hex.EncodeToString(keyB[:]))
-	wsRetryResp, _ := http.DefaultClient.Do(wsRetry)
+	wsRetryResp, err := http.DefaultClient.Do(wsRetry)
+	if err != nil {
+		t.Fatal(err)
+	}
 	wsRetryResp.Body.Close()
 	if wsRetryResp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401 for deleted user's desktop relay token, got %d", wsRetryResp.StatusCode)
@@ -667,7 +676,10 @@ func TestTwoUsersStrictIsolationAndAccountDeletion(t *testing.T) {
 	// User A is completely unaffected
 	checkA, _ := http.NewRequest(http.MethodGet, srv.URL+"/devices/"+devA+"/api/access", nil)
 	checkA.AddCookie(cookieA)
-	checkAResp, _ := http.DefaultClient.Do(checkA)
+	checkAResp, err := http.DefaultClient.Do(checkA)
+	if err != nil {
+		t.Fatal(err)
+	}
 	defer checkAResp.Body.Close()
 	if checkAResp.StatusCode != 200 {
 		t.Fatalf("expected User A still working after B deleted account, got %d", checkAResp.StatusCode)

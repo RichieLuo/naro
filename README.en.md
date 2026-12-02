@@ -2,13 +2,13 @@
 
 [简体中文](README.md) · **English** · [日本語](README.ja.md)
 
-Pick up your Codex, Claude Code, and Antigravity sessions from a computer, phone, or tablet. Naro runs the CLI on the host computer. Connect from another computer with the Naro desktop app, from an iPhone or iPad with the native Naro app, or from a browser.
+Pick up your Codex, Claude Code, and Antigravity sessions from a computer, phone, or tablet. Naro runs the CLI on the host computer. Connect from another computer with the Naro desktop app, from iOS or Android with the native Naro app, or from a browser.
 
 [Source layout](#source-layout) · [System architecture](#system-architecture) · [Get started](#get-started) · [Deploy the Go relay](#deploy-the-go-relay) · [Build and test from source](#build-and-test-from-source)
 
 ## Source layout
 
-The desktop app, relay, browser workspace, iOS app, and product site each have their own directory.
+The desktop app, relay, browser workspace, iOS app, Android app, and product site each have their own directory.
 
 ```text
 naro-link/
@@ -43,6 +43,7 @@ naro-link/
 │   ├── go.mod          # Go module for embedding browser assets
 │   └── tests/          # Browser UI regression tests
 ├── ios/                # SwiftUI iPhone and iPad app and simulator tests
+├── android/            # Kotlin / Jetpack Compose Android app and device tests
 ├── site/               # Product and download site
 ├── tests/              # Desktop and relay integration tests, mock CLI
 └── docs/               # Architecture images and acceptance records
@@ -126,6 +127,7 @@ Open an existing session from the sidebar, or choose an engine and a working dir
 - Send follow-ups during a reply on desktop or web. **Queue** sends messages in order after the current turn. **Steer** sends a new or queued message into the current turn using its existing model (supported for Codex, Claude Code, and Antigravity). Change the send mode in **Settings → Sessions**. Each client remembers its selection and defaults to Queue. Clear the draft during a run to reveal **Stop**. Stopping marks the remaining queued messages as unsent.
 - Select **Withdraw to edit** in the queue above the composer to bring a message and its images back into the editor. Use **Switch draft** to return to a message you were already writing. Resending puts the edited message at the end of the queue. The copy icon works on your messages and assistant replies.
 - Click a file link in an assistant reply to open a read-only preview with copy and reload actions. It opens on the right on computers and fills the screen in phone browsers. The web app previews files within the session's working directory. Markdown renders by default, with **Preview / Source** controls. Other UTF-8 text files show source. Files are limited to 2 MiB, and Markdown larger than 256 KiB shows source only. The desktop app also supports **Show in folder** and hides the session list while previewing in a small window.
+- `sandbox:/…` links in replies use the same preview flow. Files must exist in the session's working directory on the host computer; images in Codex's `generated_images` directory also work. Remote clients still need the host's file access permission.
 - Press **Enter** to send or **Shift+Enter** for a new line. Paste text, screenshots, or images with **⌘V** (macOS), **Ctrl+V**, or the right-click menu.
 - Attach up to four PNG, JPEG, GIF, or WebP images per message, with a combined source size of 12 MiB. The image picker is also available on desktop and web. The host validates and normalizes the images before passing them to the CLI. The browser can preview images from recent runs.
 
@@ -144,6 +146,8 @@ Naro separates data handled by remote access into three clear categories:
 3. **Reverse proxy access logs.** Official and self-hosted HTTPS reverse proxies (such as Nginx) keep standard access logs (such as source IP and request path) under their own deployment retention rules. Neither the app nor proxy logs authorization codes, tokens, cookies, invite secrets, prompts, or attachments.
 
 Open **Settings → Sign-in & privacy** anytime to view your sign-in provider and linked computers, **Sign out**, or **Delete Naro account & cloud data** (immediately cascading-deleting cloud identity/device/session records from PostgreSQL and cutting off remote access while keeping local projects and CLI history intact).
+
+On iOS, Android, or the web, sign in and select **Link another account**. Choose another provider enabled on your relay and authorize it. You can then use any linked sign-in method to access the same Naro account and computers.
 
 ## Deploy the Go relay
 
@@ -241,7 +245,7 @@ naro.example.com {
 
 1. **Enable remote access & link the host.** On the host computer, open **Device connection → Pair this computer**, review the relay server URL and plaintext forwarding notice, and sign in with **Google, GitHub, Apple, or X**. Once signed in, the host registers an independent, revocable per-device relay credential and opens a single outbound WSS connection. A pre-login **Data & privacy** link is shown next to the sign-in buttons.
 2. **Open a short-lived pairing window.** Pairing is closed by default. Click **Add device** on the host to create a single 2-minute high-entropy one-time invite (invalidated immediately when closed, cancelled, expired, or restarted), usable via QR code or copyable full invite link.
-3. **Approve the new client locally.** On your phone browser, iOS app, or another computer's Naro desktop app, sign in with the same account and scan or paste the invite. Match the 6-digit verification code on the host and click **Allow** to bind the client's public key. Subsequent reconnects work seamlessly without re-approving. Account sign-in alone cannot control an already-linked computer.
+3. **Approve the new client locally.** On your phone browser, iOS or Android app, or another computer's Naro desktop app, sign in with the same account and scan or paste the invite. Match the 6-digit verification code on the host and click **Allow** to bind the client's public key. Subsequent reconnects work seamlessly without re-approving. Account sign-in alone cannot control an already-linked computer.
 4. **Manage authorized devices & live revocation.** Under **Device connection → Pair this computer → Authorized devices**, inspect each client's name, authorization time, last-used time, and status, and **Revoke** one device or **Revoke all**. Revocation immediately blocks new requests, renewals, and reconnects, closes active SSE streams and in-flight requests, cancels pending queued messages and approvals, and requests stop on running tasks (already-written local files or completed Git actions cannot be rolled back). **Sign out** and **Revoke** are separate actions: signing out never affects the local workbench, and revoking a lost phone leaves other authorized devices working.
 
 > **Migrating from older versions:** Remote access no longer accepts shared `NARO_RELAY_TOKEN`, legacy 8-digit remote pairing codes, or legacy remote cookies. If `NAROLINK_RELAY_TOKEN` is still present in the environment, Naro disables remote access safely and prompts you to sign in and re-pair; local projects and session history remain intact. `NAROLINK_DEVICE_NAME` still overrides the displayed computer name.
@@ -258,6 +262,23 @@ Run the iOS UI test with the project’s Go relay, Rust desktop service, and moc
 cargo build --manifest-path desktop/Cargo.toml --locked
 (cd relay && go build -o dist/naro-relay .)
 node ios/tests/run-smoke.mjs desktop/target/debug/narolink relay/dist/naro-relay 'platform=iOS Simulator,id=YOUR_SIMULATOR_ID'
+```
+
+### Android
+
+Naro for Android uses Kotlin and Jetpack Compose and supports Android 8.0 or later. Open `android/` in Android Studio and run the app on a phone or emulator. For a command-line build, use JDK 17 or 21 and Android SDK 35.
+
+```sh
+(cd android && ./gradlew :app:assembleDebug)
+```
+
+Install `android/app/build/outputs/apk/debug/app-debug.apk`, sign in to the same relay and account as the host, and approve the pairing request on that computer. Long-press the Naro launcher icon and choose **Devices** to scan or paste an invite.
+
+Run the pairing, sidebar gesture, appearance and message round-trip checks on a dedicated emulator.
+
+```sh
+cargo build --manifest-path desktop/Cargo.toml --locked
+node android/tests/run-desktop.mjs emulator-5554
 ```
 
 ## CLI settings

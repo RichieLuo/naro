@@ -47,12 +47,24 @@ final class NaroClient {
     private(set) var paired = false
     var conversationOutbox: [ConversationOutboxKey: [ConversationOutgoing]] = [:]
     var unsentFollowUps: [ConversationOutboxKey: [ConversationUnsentFollowUp]] = [:]
-    @ObservationIgnored private(set) var historyCacheScope: String?
+    private(set) var historyCacheScope: String?
     @ObservationIgnored private var credential: PairingCredential?
     @ObservationIgnored private var authenticationRevision = 0
     @ObservationIgnored private let session: URLSession
+    @ObservationIgnored private let attachmentSession: URLSession
     private(set) var modelCatalogs: ModelCatalogCache
+    private(set) var usageReports: [String: JSON] = [:]
+    @ObservationIgnored private var usageUpdated: [String: ContinuousClock.Instant] = [:]
+    @ObservationIgnored private var usageRequests: [String: Task<Void, Error>] = [:]
     @ObservationIgnored private(set) var conversationImages: ConversationImages
+    @ObservationIgnored private var collaborationStorage: ConversationCollaborationStore?
+    private(set) var collaborationRemoteAccessAllowed: Bool?
+    var collaborations: ConversationCollaborationStore {
+        if let collaborationStorage { return collaborationStorage }
+        let store = ConversationCollaborationStore(client: self)
+        collaborationStorage = store
+        return store
+    }
 
     init(address: URL) {
         self.address = address
@@ -71,22 +83,44 @@ final class NaroClient {
         config.timeoutIntervalForRequest = 42
         config.timeoutIntervalForResource = 120
         session = URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
+        config.timeoutIntervalForRequest = 260
+        config.timeoutIntervalForResource = 260
+        attachmentSession = URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
     }
 
-    deinit { session.invalidateAndCancel() }
+    deinit {
+        session.invalidateAndCancel()
+        attachmentSession.invalidateAndCancel()
+    }
 
     static func segment(_ value: String) -> String {
         let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
         return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? ""
     }
 
-    func request(_ path: String, body: [String: JSON]? = nil, query: [String: String] = [:], quiet: Bool = false) async throws -> JSON {
+    func request(
+        _ path: String,
+        body: [String: JSON]? = nil,
+        query: [String: String] = [:],
+        quiet: Bool = false,
+        preservePairing: Bool = false
+    ) async throws -> JSON {
         let revision = authenticationRevision
-        let (data, _) = try await response(path, body: body, query: query, quiet: quiet)
+        let (data, _) = try await response(path, body: body, query: query, quiet: quiet, preservePairing: preservePairing)
         let result: JSON = data.isEmpty ? .null : try JSONDecoder().decode(JSON.self, from: data)
         if revision == authenticationRevision, path == "/activity",
            let allowed = result["remote_file_access"].optionalBool {
             conversationImages.setFileAccess(allowed)
+        }
+        if revision == authenticationRevision, path == "/activity" {
+            if result["remote_file_access"].optionalBool == false || result["remote_git_access"].optionalBool == false {
+                if collaborationRemoteAccessAllowed != false {
+                    collaborationStorage?.invalidate("远程文件或 Git 访问已关闭，帮手内容已清除。")
+                }
+                collaborationRemoteAccessAllowed = false
+            } else if result["remote_file_access"].optionalBool == true && result["remote_git_access"].optionalBool != false {
+                collaborationRemoteAccessAllowed = true
+            }
         }
         return result
     }
@@ -110,6 +144,38 @@ final class NaroClient {
                     _ = try? await loadModelCatalog(provider)
                 }
             }
+        }
+    }
+
+    func hasFreshUsageReport(_ path: String) -> Bool {
+        guard let updated = usageUpdated[path] else { return false }
+        return updated.duration(to: .now) < .seconds(30)
+    }
+
+    func loadUsageReport(_ path: String) async throws {
+        if let pending = usageRequests[path] {
+            return try await pending.value
+        }
+        let scope = historyCacheScope
+        let task = Task {
+            defer { if !Task.isCancelled { usageRequests[path] = nil } }
+            let report = try await request(path)
+            try Task.checkCancellation()
+            guard scope == historyCacheScope else { throw CancellationError() }
+            usageReports[path] = report
+            usageUpdated[path] = .now
+        }
+        usageRequests[path] = task
+        try await task.value
+    }
+
+    func invalidateCodexQuota() {
+        let path = "/quotas/codex"
+        usageRequests.removeValue(forKey: path)?.cancel()
+        usageUpdated[path] = nil
+        if var quota = usageReports[path]?.object {
+            quota.removeValue(forKey: "reset_credits")
+            usageReports[path] = .record(quota)
         }
     }
 
@@ -140,9 +206,20 @@ final class NaroClient {
         }
     }
 
-    private func response(_ path: String, body: [String: JSON]?, query: [String: String], quiet: Bool = false) async throws -> (Data, HTTPURLResponse) {
-        let urlRequest = try makeRequest(path, body: body, query: query)
+    private func response(
+        _ path: String,
+        body: [String: JSON]?,
+        query: [String: String],
+        quiet: Bool = false,
+        preservePairing: Bool = false
+    ) async throws -> (Data, HTTPURLResponse) {
+        let revision = authenticationRevision
+        var urlRequest = try makeRequest(path, body: body, query: query)
         let endpoint = path.hasPrefix("/api/") ? String(path.dropFirst(4)) : path
+        let sendsMessage = endpoint == "/runs" || (endpoint.hasPrefix("/runs/") && endpoint.hasSuffix("/messages"))
+        let sendsAttachments = sendsMessage && body?["images"]?.array.isEmpty == false
+        let requestSession = sendsAttachments ? attachmentSession : session
+        if sendsAttachments { urlRequest.timeoutInterval = 260 }
         // HTTP 503 with online=false from the relay is returned strictly before the request is
         // dispatched to the desktop WebSocket, so a brief retry safely rides out WS reconnects.
         let retryDelays: [Duration] = endpoint == "/access" || endpoint == "/logout"
@@ -150,10 +227,9 @@ final class NaroClient {
             : [.milliseconds(700), .milliseconds(1200)]
         var attempt = 0
         while true {
-            let revision = authenticationRevision
             let (data, response): (Data, URLResponse)
             do {
-                (data, response) = try await session.data(for: urlRequest)
+                (data, response) = try await requestSession.data(for: urlRequest)
             } catch {
                 if Task.isCancelled || (error as? URLError)?.code == .cancelled { throw CancellationError() }
                 if body == nil, (error as? URLError)?.code == .networkConnectionLost, attempt == 0 {
@@ -174,7 +250,9 @@ final class NaroClient {
                 try await Task.sleep(for: delay)
                 continue
             }
-            let http = try checked(response, data: data, path: path, revision: revision, quiet: quiet)
+            let http = try checked(
+                response, data: data, path: path, revision: revision, quiet: quiet, preservePairing: preservePairing
+            )
             return (data, http)
         }
     }
@@ -219,7 +297,14 @@ final class NaroClient {
         return request
     }
 
-    private func checked(_ response: URLResponse, data: Data, path: String, revision: Int, quiet: Bool = false) throws -> HTTPURLResponse {
+    private func checked(
+        _ response: URLResponse,
+        data: Data,
+        path: String,
+        revision: Int,
+        quiet: Bool = false,
+        preservePairing: Bool = false
+    ) throws -> HTTPURLResponse {
         guard let http = response as? HTTPURLResponse else { throw NaroProblem("电脑端响应无效") }
         let endpoint = path.hasPrefix("/api/") ? String(path.dropFirst(4)) : path
         let succeeded = (200..<300).contains(http.statusCode)
@@ -231,10 +316,26 @@ final class NaroClient {
             ? (try? JSONDecoder().decode(JSON.self, from: data)) ?? .null
             : .null
         if revision == authenticationRevision {
-            let available = result["online"].optionalBool ?? true
-            if !quiet, online != available { online = available }
+            if !quiet {
+                if let available = result["online"].optionalBool {
+                    online = available
+                } else if succeeded && (endpoint != "/access" || address.path == "/") {
+                    online = true
+                } else if http.statusCode == 502 || http.statusCode == 504 {
+                    online = false
+                }
+            }
             let isAuthPath = endpoint == "/pair" || endpoint.hasPrefix("/pair/") || endpoint.hasPrefix("/auth/")
-            if http.statusCode == 401 && !isAuthPath { clearCredential() }
+            let code = result["code"].optionalString
+            let pairingRejected = address.path == "/"
+                || ["pairing_required", "reauth_required", "device_revoked", "owner_mismatch"].contains(code ?? "")
+            if http.statusCode == 401 && !isAuthPath && !preservePairing && pairingRejected {
+                clearCredential()
+            }
+            if http.statusCode == 401 && !isAuthPath || ["remote_file_access_disabled", "remote_git_access_disabled"].contains(code ?? "") {
+                collaborationRemoteAccessAllowed = false
+                collaborationStorage?.invalidate(result["error"].optionalString ?? "帮手访问已撤销")
+            }
             if result["code"].optionalString == "remote_file_access_disabled" {
                 conversationImages.setFileAccess(false)
             }
@@ -282,6 +383,7 @@ final class NaroClient {
                         conversationImages = ConversationImages(scope: scope)
                     }
                     historyCacheScope = scope
+                    collaborationRemoteAccessAllowed = nil
                     credential = newCredential
                     authenticationRevision += 1
                     paired = true
@@ -291,7 +393,8 @@ final class NaroClient {
             } else if endpoint == "/access", let confirmed = result["paired"].optionalBool {
                 if confirmed {
                     paired = true
-                } else if online || credential == nil || (credential?.expires ?? .distantPast) < .now {
+                } else if !preservePairing && (result["online"].optionalBool == true || address.path == "/"
+                           || credential == nil || (credential?.expires ?? .distantPast) < .now) {
                     clearCredential()
                 }
             }
@@ -300,6 +403,7 @@ final class NaroClient {
     }
 
     func clearCredential() {
+        collaborationStorage?.invalidate("配对授权已撤销，帮手内容已清除。")
         authenticationRevision += 1
         PairingCredential.clear(for: address)
         removeCachedHistory()
@@ -314,6 +418,10 @@ final class NaroClient {
     }
 
     private func removeCachedHistory() {
+        for task in usageRequests.values { task.cancel() }
+        usageRequests.removeAll()
+        usageUpdated.removeAll()
+        usageReports.removeAll()
         guard let scope = historyCacheScope else { return }
         historyCacheScope = nil
         Task { await ConversationHistoryCache.shared.remove(scope: scope) }

@@ -20,37 +20,39 @@ struct NaroGlassContainer<Content: View>: View {
     }
 }
 
-/// Subtle ambient light wash behind content so Liquid Glass controls catch natural depth
-/// in both Light and Dark appearances without hurting text legibility.
+/// A black canvas in Dark appearance, with an ambient light wash in Light appearance.
 struct NaroAmbientBackdrop: View {
     @Environment(\.colorScheme) private var colorScheme
-    var baseColor: Color? = nil
+    var lightBaseColor: Color? = nil
     var intensity: Double = 1.0
 
     var body: some View {
         let palette = NaroWorkspacePalette(colorScheme)
-        let dark = colorScheme == .dark
         ZStack {
-            baseColor ?? palette.canvas
-            RadialGradient(
-                colors: [
-                    palette.accent.opacity((dark ? 0.16 : 0.11) * intensity),
-                    palette.accent.opacity((dark ? 0.04 : 0.02) * intensity),
-                    .clear,
-                ],
-                center: .init(x: 0.18, y: 0.02),
-                startRadius: 12,
-                endRadius: 380
-            )
-            RadialGradient(
-                colors: [
-                    Color(red: 0.42, green: 0.62, blue: 0.96).opacity((dark ? 0.10 : 0.07) * intensity),
-                    .clear,
-                ],
-                center: .init(x: 0.88, y: 0.92),
-                startRadius: 8,
-                endRadius: 320
-            )
+            if colorScheme == .dark {
+                palette.canvas
+            } else {
+                lightBaseColor ?? palette.canvas
+                RadialGradient(
+                    colors: [
+                        palette.accent.opacity(0.11 * intensity),
+                        palette.accent.opacity(0.02 * intensity),
+                        .clear,
+                    ],
+                    center: .init(x: 0.18, y: 0.02),
+                    startRadius: 12,
+                    endRadius: 380
+                )
+                RadialGradient(
+                    colors: [
+                        Color(red: 0.42, green: 0.62, blue: 0.96).opacity(0.07 * intensity),
+                        .clear,
+                    ],
+                    center: .init(x: 0.88, y: 0.92),
+                    startRadius: 8,
+                    endRadius: 320
+                )
+            }
         }
         .ignoresSafeArea()
         .allowsHitTesting(false)

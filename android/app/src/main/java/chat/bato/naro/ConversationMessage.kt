@@ -1,0 +1,491 @@
+package chat.bato.naro
+
+import android.net.Uri
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.text.*
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import org.json.JSONObject
+
+@Composable
+internal fun ChatMessage(
+    s: ChatState,
+    turn: ChatTurn,
+    term: String,
+    onImage: (ChatImage) -> Unit,
+    onFile: (String) -> Unit,
+    onRetry: (ChatOutgoing) -> Unit,
+    onEdit: (ChatOutgoing) -> Unit,
+) {
+    val p = NaroTheme.colors
+    val jobs = rememberCoroutineScope()
+    val user = turn.role == "user"
+    val entry = turn.entry
+    val work = entry.optJSONObject("work")
+    val meta =
+        listOf(chatEngine(entry.s("provider").ifBlank { s.baseProvider }), entry.s("model"))
+            .filter { it.isNotBlank() }
+            .joinToString(" · ")
+    val text = turn.text
+    Column(
+        Modifier.fillMaxWidth().padding(start = if (user) 26.dp else 0.dp),
+        horizontalAlignment = if (user) Alignment.End else Alignment.Start,
+        verticalArrangement = Arrangement.spacedBy(if (user) 5.dp else 9.dp),
+    ) {
+        if (user) {
+            val files = entry.rows("local_files")
+            if (files.isNotEmpty())
+                ChatLabel(files.joinToString(" · ") { it.s("name") }, 13, color = p.muted)
+            if (turn.images.isNotEmpty()) ChatImageStrip(s, turn.images, onImage)
+            if (
+                text.isNotBlank() ||
+                    turn.outgoing != null ||
+                    entry.s("delivery") in listOf("pending", "unsent")
+            ) {
+                Column(
+                    Modifier.clip(
+                            RoundedCornerShape(
+                                topStart = 17.dp,
+                                topEnd = 17.dp,
+                                bottomStart = 17.dp,
+                                bottomEnd = 5.dp,
+                            )
+                        )
+                        .background(p.soft)
+                        .padding(horizontal = 15.dp, vertical = 11.dp),
+                    horizontalAlignment = Alignment.End,
+                ) {
+                    if (text.isNotBlank())
+                        SelectionContainer {
+                            Text(
+                                chatHighlight(text.trimEnd(), term, p),
+                                fontSize = 16.sp,
+                                lineHeight = 23.sp,
+                                color = p.ink,
+                            )
+                        }
+                    turn.outgoing?.let { msg ->
+                        if (msg.error != null) {
+                            ChatLabel(
+                                tr(if (msg.unconfirmed) "发送未确认" else "发送失败"),
+                                12,
+                                true,
+                                p.danger,
+                            )
+                            ChatLabel(tr(msg.error), 12, color = p.muted)
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                ChatChip(tr("重试"), enabled = !s.sending) { onRetry(msg) }
+                                ChatChip(tr("编辑消息"), enabled = !s.sending) { onEdit(msg) }
+                            }
+                        }
+                    }
+                    when (entry.s("delivery")) {
+                        "pending" -> ChatLabel(tr("正在引导"), 12, color = p.muted)
+                        "unsent" -> {
+                            ChatLabel(
+                                tr(if (entry.s("mode") == "steer") "引导未确认" else "未发送"),
+                                12,
+                                true,
+                                p.danger,
+                            )
+                            if (entry.s("error").isNotBlank())
+                                ChatLabel(tr(entry.s("error")), 12, color = p.muted)
+                            ChatChip(tr("编辑消息"), enabled = !s.acting && !s.sending) {
+                                jobs.launch { s.editUnsent(turn) }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            ChatLabel(meta, 12, true, p.muted)
+            work.rows("plan").forEach { step ->
+                ChatLabel(
+                    (if (step.s("status") == "completed") "✓  " else "○  ") + step.s("step"),
+                    14,
+                    color = p.muted,
+                )
+            }
+            val links = entry.optJSONObject("rendered")?.optJSONObject("file_links")
+            val steps = work.rows("steps")
+            val agents = work.rows("agents")
+            // The host reports offsets in Unicode scalars; preserve command and reasoning placement
+            // in the text.
+            val ordered =
+                remember(text, work) {
+                    val length = text.codePointCount(0, text.length)
+                    val offsets =
+                        steps.groupBy {
+                            text.offsetByCodePoints(0, it.optInt("text_offset").coerceIn(0, length))
+                        }
+                    offsets.toSortedMap()
+                }
+            var cursor = 0
+            ordered.forEach { (offset, group) ->
+                if (offset > cursor)
+                    ChatMarkdown(text.substring(cursor, offset), links, term, onFile)
+                cursor = offset
+                group.forEach { step ->
+                    val kind = step.s("kind")
+                    if (kind == "note") ChatMarkdown(step.s("text"), links, term, onFile)
+                    else
+                        ChatDisclosure(
+                            tr(
+                                when (kind) {
+                                    "reasoning",
+                                    "thinking" -> "思考"
+                                    "command" -> "命令"
+                                    "tool" -> "工具"
+                                    else -> "进度"
+                                }
+                            ) + " · " + tr(step.s("status")),
+                            step.s("text"),
+                            kind == "command",
+                        )
+                }
+            }
+            if (cursor < text.length) ChatMarkdown(text.substring(cursor), links, term, onFile)
+            agents.forEach { a ->
+                ChatDisclosure(
+                    a.s("name").ifBlank { tr("智能体") } + " · " + tr(a.s("status")),
+                    listOf(a.s("description"), a.s("last_message"))
+                        .filter { it.isNotBlank() }
+                        .joinToString("\n"),
+                )
+            }
+            val changes = work.rows("changes")
+            if (changes.isNotEmpty()) {
+                var expanded by remember { mutableStateOf(true) }
+                Column(
+                    Modifier.fillMaxWidth()
+                        .border(1.dp, p.line, RoundedCornerShape(12.dp))
+                        .padding(10.dp)
+                ) {
+                    ChatChoice(tr("文件变更") + " · ${changes.size}") { expanded = !expanded }
+                    if (expanded)
+                        changes.forEach { item ->
+                            ChatDisclosure(
+                                item.s("path") +
+                                    "   +${item.optInt("added")}  −${item.optInt("removed")}",
+                                item.s("diff"),
+                                true,
+                            )
+                        }
+                }
+            }
+            if (turn.images.isNotEmpty()) ChatImageStrip(s, turn.images, onImage)
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (turn.outgoing?.error == null && turn.outgoing != null) {
+                CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 1.5.dp)
+                Spacer(Modifier.width(4.dp))
+                ChatLabel(tr("发送中"), 12, color = p.muted)
+            }
+            if (text.isNotBlank()) ChatCopy(text)
+        }
+    }
+}
+
+@Composable
+private fun ChatDisclosure(title: String, body: String, code: Boolean = false) {
+    var open by remember(title) { mutableStateOf(false) }
+    val p = NaroTheme.colors
+    Column(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(p.soft.copy(alpha = .7f))
+    ) {
+        ChatChoice(title) { open = !open }
+        if (open && body.isNotBlank())
+            SelectionContainer {
+                Text(
+                    body,
+                    Modifier.padding(start = 11.dp, end = 11.dp, bottom = 9.dp),
+                    fontFamily = if (code) FontFamily.Monospace else FontFamily.Default,
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp,
+                    color = p.ink,
+                )
+            }
+    }
+}
+
+@Composable
+private fun ChatCopy(text: String) {
+    val p = NaroTheme.colors
+    val clipboard = LocalClipboardManager.current
+    var copied by remember(text) { mutableStateOf(false) }
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1200)
+            copied = false
+        }
+    }
+    ChatGlyph(
+        if (copied) "check" else "copy",
+        tr("复制"),
+        Modifier.size(width = 34.dp, height = 28.dp),
+        color = p.muted,
+    ) {
+        clipboard.setText(AnnotatedString(text))
+        copied = true
+    }
+}
+
+private fun AnnotatedString.Builder.highlight(term: String, p: WorkspaceColors) {
+    if (term.isEmpty()) return
+    val original = toString()
+    var offset = 0
+    while (offset < original.length) {
+        val i = original.indexOf(term, offset, true)
+        if (i < 0) break
+        addStyle(SpanStyle(background = p.tint, color = p.accent), i, i + term.length)
+        offset = i + term.length
+    }
+}
+
+private fun chatHighlight(text: String, term: String, p: WorkspaceColors) = buildAnnotatedString {
+    append(text)
+    highlight(term, p)
+}
+
+private sealed interface ChatBlock {
+    data class P(val line: String, val level: Int = 0) : ChatBlock
+
+    data class Code(val lang: String, val text: String) : ChatBlock
+
+    data class Table(val rows: List<List<String>>) : ChatBlock
+
+    data object Rule : ChatBlock
+}
+
+private val mdRule = Regex("^\\s*(?:-{3,}|\\*{3,}|_{3,})\\s*$")
+private val dividerCell = Regex("^:?-{2,}:?$")
+
+private fun cells(line: String) = line.trim().trim('|').split('|').map { it.trim() }
+
+private fun chatBlocks(source: String): List<ChatBlock> {
+    val lines = source.lines()
+    val blocks = mutableListOf<ChatBlock>()
+    var i = 0
+    while (i < lines.size) {
+        val line = lines[i]
+        when {
+            line.startsWith("```") || line.startsWith("~~~") -> {
+                val fence = line.take(3)
+                val start = ++i
+                while (i < lines.size && !lines[i].startsWith(fence)) i++
+                blocks +=
+                    ChatBlock.Code(line.drop(3).trim(), lines.subList(start, i).joinToString("\n"))
+                if (i < lines.size) i++
+            }
+            line.contains('|') &&
+                i + 1 < lines.size &&
+                lines[i + 1].contains('|') &&
+                cells(lines[i + 1]).all { it.matches(dividerCell) } -> {
+                val result = mutableListOf(cells(line))
+                i += 2
+                while (i < lines.size && lines[i].contains('|')) result += cells(lines[i++])
+                blocks += ChatBlock.Table(result)
+            }
+            line.isBlank() -> i++
+            line.matches(mdRule) -> {
+                blocks += ChatBlock.Rule
+                i++
+            }
+            else -> {
+                val hashes = line.takeWhile { it == '#' }.length
+                val heading = hashes in 1..6 && line.getOrNull(hashes) == ' '
+                val value =
+                    if (heading) line.drop(hashes + 1)
+                    else line.replace(Regex("^(\\s*)[-*+]\\s+"), "$1•  ")
+                blocks += ChatBlock.P(value, if (heading) hashes else 0)
+                i++
+            }
+        }
+    }
+    return blocks
+}
+
+private val inlineTokens =
+    Regex("(`[^`]+`|\\*\\*.+?\\*\\*|__.+?__|\\*[^*]+\\*|\\[[^]]+]\\([^)]+\\))")
+
+@Composable
+private fun ChatInline(
+    text: String,
+    links: JSONObject?,
+    term: String,
+    onFile: (String) -> Unit,
+    size: Int,
+    weight: FontWeight = FontWeight.Normal,
+) {
+    val p = NaroTheme.colors
+    val handler = LocalUriHandler.current
+    val annotated =
+        remember(text, links, term, p) {
+            buildAnnotatedString {
+                var i = 0
+                inlineTokens.findAll(text).forEach { m ->
+                    append(text.substring(i, m.range.first))
+                    val token = m.value
+                    when {
+                        token.startsWith('`') ->
+                            withStyle(
+                                SpanStyle(fontFamily = FontFamily.Monospace, background = p.soft)
+                            ) {
+                                append(token.drop(1).dropLast(1))
+                            }
+                        token.startsWith("**") || token.startsWith("__") ->
+                            withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
+                                append(token.drop(2).dropLast(2))
+                            }
+                        token.startsWith('*') ->
+                            withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
+                                append(token.drop(1).dropLast(1))
+                            }
+                        else -> {
+                            val at = token.indexOf("](")
+                            val label = token.substring(1, at)
+                            val href = token.substring(at + 2, token.length - 1)
+                            val key = links.s(Uri.decode(href)).ifBlank { links.s(href) }
+                            val uri = Uri.parse(href)
+                            val local =
+                                key.length == 64 && key.all { it in "0123456789abcdefABCDEF" }
+                            val external =
+                                uri.scheme in listOf("https", "http") &&
+                                    uri.host != null &&
+                                    uri.userInfo == null
+                            if (local || external)
+                                withLink(
+                                    LinkAnnotation.Clickable(
+                                        href,
+                                        TextLinkStyles(
+                                            style =
+                                                SpanStyle(
+                                                    color = p.accent,
+                                                    textDecoration = TextDecoration.Underline,
+                                                )
+                                        ),
+                                    ) {
+                                        if (local) onFile("/api/file-previews/$key")
+                                        else runCatching { handler.openUri(href) }
+                                    }
+                                ) {
+                                    append(label)
+                                }
+                            else append(label)
+                        }
+                    }
+                    i = m.range.last + 1
+                }
+                append(text.substring(i))
+                highlight(term, p)
+            }
+        }
+    Text(
+        annotated,
+        fontSize = size.sp,
+        lineHeight = (size * 1.5).sp,
+        fontWeight = weight,
+        color = p.ink,
+    )
+}
+
+@Composable
+private fun ChatMarkdown(
+    source: String,
+    links: JSONObject?,
+    term: String,
+    onFile: (String) -> Unit,
+) {
+    val p = NaroTheme.colors
+    val blocks = remember(source) { chatBlocks(source) }
+    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        blocks.forEach { block ->
+            when (block) {
+                is ChatBlock.P ->
+                    SelectionContainer {
+                        ChatInline(
+                            block.line,
+                            links,
+                            term,
+                            onFile,
+                            when (block.level) {
+                                1 -> 23
+                                2 -> 20
+                                3 -> 18
+                                else -> 16
+                            },
+                            if (block.level > 0) FontWeight.SemiBold else FontWeight.Normal,
+                        )
+                    }
+                is ChatBlock.Code ->
+                    Column(
+                        Modifier.fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(p.soft)
+                            .padding(10.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            ChatLabel(block.lang, 12, true, p.muted, Modifier.weight(1f))
+                            ChatCopy(block.text)
+                        }
+                        SelectionContainer {
+                            Text(
+                                chatHighlight(block.text, term, p),
+                                Modifier.horizontalScroll(rememberScrollState()),
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 13.sp,
+                                lineHeight = 19.sp,
+                                color = p.ink,
+                            )
+                        }
+                    }
+                is ChatBlock.Table ->
+                    Column(
+                        Modifier.horizontalScroll(rememberScrollState())
+                            .border(1.dp, p.line, RoundedCornerShape(6.dp))
+                    ) {
+                        block.rows.forEachIndexed { index, row ->
+                            Row(
+                                Modifier.background(if (index == 0) p.soft else Color.Transparent)
+                            ) {
+                                row.forEach { cell ->
+                                    Box(Modifier.width(132.dp).padding(7.dp)) {
+                                        SelectionContainer {
+                                            ChatInline(
+                                                cell,
+                                                links,
+                                                term,
+                                                onFile,
+                                                14,
+                                                if (index == 0) FontWeight.SemiBold
+                                                else FontWeight.Normal,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            HorizontalDivider(color = p.line)
+                        }
+                    }
+                ChatBlock.Rule -> HorizontalDivider(color = p.line)
+            }
+        }
+    }
+}
