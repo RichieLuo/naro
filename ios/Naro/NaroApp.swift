@@ -58,7 +58,11 @@ struct NaroApp: App {
                 if let client = directory.client, client.paired { await client.warmModelCatalogs() }
             }
             .task(id: scenePhase) {
-                if scenePhase == .active, let client = directory.client { await directory.refresh(client) }
+                guard scenePhase == .active else { return }
+                while !Task.isCancelled {
+                    await directory.refreshConnections()
+                    try? await Task.sleep(for: .seconds(10))
+                }
             }
             #if DEBUG && targetEnvironment(simulator)
             .task {

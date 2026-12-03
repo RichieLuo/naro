@@ -27,7 +27,7 @@ const server = createServer(async (req,res) => {
     else if (p === "/api/fs/list") {
       const directory = url.searchParams.get("path") || "/private";
       data = {path:directory,parent:directory === "/private" ? "/" : "/private",home:"/private",truncated:false,
-        entries:directory === "/private" ? [{name:"extra-project",path:"/private/extra-project",dir:true}] : []};
+        entries:directory === "/workspace/naro" ? [{name:"extra-project",path:"/workspace/naro/extra-project",dir:true}] : []};
     }
     else if (p === "/api/fs/search") data = {items:[],truncated:false};
     else if (/^\/api\/sessions\/[^/]+$/.test(p)) data = {sessions:sessions.filter(s=>s.provider===provider).map(s=>({...s,title:names.get(s.id)||s.title}))};
@@ -64,6 +64,7 @@ const origin="http://127.0.0.1:"+server.address().port;
 const browsers=[["chromium",chromium,{channel:"chrome"}]];
 if(process.env.WEBKIT_EXECUTABLE)browsers.push(["webkit",webkit,{executablePath:process.env.WEBKIT_EXECUTABLE}]);
 const devicesOnly = process.argv.includes("--devices-only");
+const swipeOnly = process.argv.includes("--swipe-only");
 async function checkDeviceList(browser) {
   const accountId = "a".repeat(32), offlineId = "b".repeat(32), savedId = "c".repeat(32);
   const devicePath = id => `/devices/${id}/`;
@@ -88,6 +89,148 @@ async function checkDeviceList(browser) {
     assert.equal(await rows.last().getAttribute("aria-current"), "page");
   } finally { await page.close(); }
 }
+async function checkDeviceWorkspaces(browser) {
+  names.clear();
+  const devices = ["a", "b"].map(letter => ({id: letter.repeat(32), name: "Computer " + letter.toUpperCase(), online: true}));
+  const scopes = devices.map(device => "/devices/" + device.id + "/");
+  const [first, second] = scopes;
+  const page = await browser.newPage({serviceWorkers: "block", viewport: {width: 402, height: 874}});
+  const tasks = new Map();
+  const sent = [];
+  let acceptFirst;
+  const firstSubmission = new Promise(resolve => { acceptFirst = resolve; });
+  try {
+    await page.route("**/api/account", route => route.fulfill({json: {user_id: "owner", provider: "github", devices}}));
+    await page.route("**/devices/**", async route => {
+      const path = new URL(route.request().url()).pathname;
+      const scope = scopes.find(prefix => path.startsWith(prefix));
+      if (!scope) return route.abort();
+      const api = "/" + path.slice(scope.length);
+      const task = tasks.get(scope);
+      if (api === "/api/access") return route.fulfill({json: {remote: true, paired: true, online: true, name: devices[scopes.indexOf(scope)].name}});
+      if (api === "/api/activity") return route.fulfill({json: {running: task ? [task] : [], finished: []}});
+      if (api === "/api/runs" && route.request().method() === "POST") {
+        const body = route.request().postDataJSON();
+        sent.push([scope, body.prompt]);
+        if (scope === first) await firstSubmission;
+        const run = {id: "run-" + scope[9], provider: body.provider, session_id: body.session_id, title: body.prompt,
+          prompt: body.prompt, status: "running", client_message_id: body.client_message_id, replies: [], follow_ups: [],
+          images: [], started: Date.now() / 1000};
+        tasks.set(scope, run);
+        return route.fulfill({json: run});
+      }
+      if (api.includes("/events")) return route.fulfill({status: 204});
+      if (task && api === "/api/runs/" + task.id) return route.fulfill({json: task});
+      const upstream = await route.fetch({url: origin + api});
+      return route.fulfill({response: upstream});
+    });
+    await page.goto(origin + first);
+    const open = page.locator("#open-drawer");
+    const tab = scope => page.locator('.device-tab[data-device="' + scope + '"]');
+    await open.click();
+    assert.equal(await page.locator("#filters").isVisible(), false);
+    assert.equal(await page.locator("#switch-device").isVisible(), false);
+    assert.equal(await tab(first).getAttribute("aria-pressed"), "true");
+    const rows = page.locator(".project-sessions .session");
+    for (const title of sessions.map(session => session.title)) await rows.filter({hasText: title}).waitFor();
+    assert.ok(!(await rows.locator("small").allTextContents()).some(value => /Codex|Claude|Antigravity/.test(value)));
+    if (screenshots) {
+      await page.waitForFunction(() => document.querySelector("#rail").getBoundingClientRect().left === 0);
+      await page.screenshot({path: path.join(screenshots, browser.browserType().name() + "-phone-device-switcher.png")});
+    }
+    await rows.filter({hasText: sessions[0].title}).click();
+    await page.locator("#prompt").fill("Run on A");
+    const firstRequest = page.waitForRequest(req => req.method() === "POST" && req.url() === origin + first + "api/runs");
+    await page.locator("#compose-action").click();
+    await firstRequest;
+    await open.click();
+    await tab(second).click();
+    assert.equal(new URL(page.url()).pathname, first);
+    acceptFirst();
+    await page.waitForURL(url => url.pathname === second);
+    await rows.filter({hasText: sessions[1].title}).click();
+    await page.locator("#prompt").fill("Run on B");
+    await page.locator("#compose-action").click();
+    await page.waitForFunction(() => document.querySelector("#compose-action").classList.contains("compose-stop"));
+    assert.equal(tasks.size, 2);
+    await page.locator("#prompt").fill("Draft on B");
+    await page.locator("#image-files").setInputFiles({
+      name: "b-device.png", mimeType: "image/png", buffer: await readFile(path.join(root, "icons/180.png")),
+    });
+    await open.click();
+    await tab(first).click();
+    await page.waitForURL(url => url.pathname === first);
+    await page.locator("#close-drawer").click();
+    await page.waitForFunction(() => document.querySelector("#compose-action").classList.contains("compose-stop"));
+    assert.equal(await page.locator("#prompt").inputValue(), "");
+    assert.equal(await page.locator("#chat-title").textContent(), "Run on A");
+    await open.click();
+    await tab(second).click();
+    await page.waitForURL(url => url.pathname === second);
+    await page.locator("#close-drawer").click();
+    assert.equal(await page.locator("#prompt").inputValue(), "Draft on B");
+    await page.locator("#draft-files").getByText("b-device.png", {exact: true}).waitFor();
+    assert.deepEqual(sent, [[first, "Run on A"], [second, "Run on B"]]);
+  } finally { acceptFirst(); await page.close(); }
+}
+async function checkMobilePageSwipe(page) {
+  const chat = page.locator("#chat-page");
+  const rail = page.locator("#rail");
+  const width = page.viewportSize().width;
+  async function touch(target, type, x, y) {
+    await target.evaluate((node, {type, x, y}) => {
+      const event = new Event(type, {bubbles: true, cancelable: true});
+      const point = {identifier: 1, clientX: x, clientY: y};
+      Object.assign(event, {touches: type === "touchstart" || type === "touchmove" ? [point] : [], changedTouches: [point]});
+      node.dispatchEvent(event);
+    }, {type, x, y});
+  }
+  const content = page.locator("#conversation");
+  const close = page.locator("#close-drawer");
+  await page.locator("#prompt").fill("保留输入草稿");
+  await touch(content, "touchstart", 50, 200);
+  await touch(content, "touchmove", 170, 205);
+  assert.equal((await chat.boundingBox()).x, 0);
+  const partial = await rail.boundingBox();
+  assert.equal(partial.x + partial.width, 120);
+  await touch(content, "touchend", 170, 205);
+  await page.waitForFunction(() => document.querySelector("#rail").getBoundingClientRect().left === 0);
+  assert.equal((await rail.boundingBox()).width, width);
+  assert.equal((await chat.boundingBox()).x, 0);
+  assert.equal(await chat.evaluate(node => node.inert), true);
+  assert.ok(await rail.evaluate(node => node.contains(document.elementFromPoint(innerWidth / 2, innerHeight / 2))));
+  await touch(close, "touchstart", 280, 260);
+  await touch(close, "touchmove", 260, 263);
+  await touch(close, "touchcancel", 260, 263);
+  await page.waitForFunction(() => document.querySelector("#rail").getBoundingClientRect().left === 0);
+  await touch(close, "touchstart", 280, 260);
+  await touch(close, "touchmove", 130, 263);
+  assert.equal((await rail.boundingBox()).x, -150);
+  assert.equal((await chat.boundingBox()).x, 0);
+  await touch(close, "touchend", 130, 263);
+  await settled(page);
+  assert.equal((await chat.boundingBox()).x, 0);
+  assert.equal(await rail.evaluate(node => node.inert), true);
+  assert.equal(await page.locator("#prompt").inputValue(), "保留输入草稿");
+  await touch(content, "touchstart", 50, 200);
+  await touch(content, "touchmove", 55, 245);
+  await touch(content, "touchend", 180, 250);
+  assert.equal(await chat.evaluate(node => node.inert), false);
+  for (const y of [100, 300]) {
+    await touch(content, "touchstart", 50, 200);
+    await touch(content, "touchmove", 75, 201);
+    await touch(content, "touchmove", 125, y);
+    assert.equal(await page.locator("#workspace").evaluate(node => node.classList.contains("is-paging")), false);
+    await touch(content, "touchend", 125, y);
+    assert.equal(await chat.evaluate(node => node.inert), false);
+  }
+  await touch(content, "touchstart", 50, 200);
+  await touch(content, "touchmove", 75, 201);
+  await touch(content, "touchend", 125, 300);
+  assert.equal(await chat.evaluate(node => node.inert), false);
+  await page.locator("#prompt").fill("");
+}
+
 async function settled(page) {
   await page.waitForFunction(() => !document.querySelector("#rail").classList.contains("open") && getComputedStyle(document.querySelector("#rail")).visibility === "hidden" || innerWidth > 740);
   await page.evaluate(async () => { await document.fonts.ready; await Promise.all(document.getAnimations().filter(a => a.effect?.getTiming().iterations !== Infinity).map(a => a.finished.catch(()=>{}))); });
@@ -114,7 +257,16 @@ try {
   for(const [engineName,engine,options] of browsers) {
     const browser=await engine.launch({headless:true,...options});
     try {
+      if (swipeOnly) {
+        const page = await browser.newPage({viewport: {width: 402, height: 874}, serviceWorkers: "block"});
+        await page.goto(origin);
+        await page.locator("#workspace").waitFor({state: "visible"});
+        await checkMobilePageSwipe(page);
+        console.log(`${engineName}: mobile sidebar swipe passed`);
+        continue;
+      }
       await checkDeviceList(browser);
+      await checkDeviceWorkspaces(browser);
       console.log(`${engineName}: device deduplication, availability and navigation passed`);
       if (devicesOnly) continue;
       for(const width of [402,1280]) {
@@ -125,23 +277,11 @@ try {
         assert.equal(await page.locator("#session-more").isVisible(),false,"new chat has no session manager");
         assert.ok((await page.locator("#chat-page > .topbar").boundingBox()).height<80,"header stays one compact row");
         await geometry(page);await capture(page,`${engineName}-${width}-new`);
+        if (width < 740) await checkMobilePageSwipe(page);
         const composerHeight=(await page.locator(".composer-wrap").boundingBox()).height;
-        const welcomeTitle=page.locator("#new-view h1");
-        const titleTop=(await welcomeTitle.boundingBox()).y;
-        await page.locator("#draft-settings summary").click();
-        await settled(page);
-        assert.equal((await welcomeTitle.boundingBox()).y,titleTop,"expanding options keeps the new chat heading in place");
-        assert.equal(await page.locator("#draft-settings-fields input").count(),0,"Codex has no agent or worktree field");
-        await page.locator("#draft-settings-fields").getByRole("button",{name:"选择电脑上的目录",exact:true}).click();
-        const directoryPicker = page.locator(".remote-path-dialog");
-        await directoryPicker.getByRole("button",{name:"浏览电脑文件夹",exact:true}).click();
-        await directoryPicker.getByRole("button",{name:"extra-project"}).click();
-        await directoryPicker.getByRole("button",{name:"添加当前目录",exact:true}).click();
-        await directoryPicker.getByRole("button",{name:"完成",exact:true}).click();
-        await page.locator("#draft-settings-fields .setup-path-chip").getByText("/private/extra-project",{exact:true}).waitFor();
+        assert.equal(await page.locator("#new-view").getByText("更多设置",{exact:true}).count(),0);
         await page.getByRole("button",{name:"Claude Code",exact:true}).click();
-        assert.equal(await page.locator("#draft-settings-fields .setup-path-chip").count(),0,"engine options do not leak");
-        await page.locator("#draft-settings summary").click();await capture(page,`${engineName}-${width}-setup`);
+        assert.equal(await page.locator("#new-view").getByText("更多设置",{exact:true}).count(),0);
         if(width<740)await page.locator("#open-drawer").click();
         await page.locator(".project-sessions .session").filter({hasText:"改进会话加载体验"}).click();
         await page.locator("#messages").getByText("Changes ready",{exact:true}).waitFor();
@@ -151,6 +291,16 @@ try {
         await plan.locator("summary").click();await plan.getByText("已完成 · Inspect files",{exact:true}).waitFor();
         await plan.locator("summary").click();
         await capture(page,`${engineName}-${width}-chat`);
+        await page.locator("#session-more").click();
+        await page.locator("#session-menu-list").getByRole("button",{name:"本轮设置",exact:true}).click();
+        await page.locator("#session-form-body").getByRole("button",{name:"选择电脑上的目录",exact:true}).click();
+        const directoryPicker = page.locator(".remote-path-dialog");
+        await directoryPicker.getByRole("button",{name:"浏览电脑文件夹",exact:true}).click();
+        await directoryPicker.getByRole("button",{name:"extra-project"}).click();
+        await directoryPicker.getByRole("button",{name:"添加当前目录",exact:true}).click();
+        await directoryPicker.getByRole("button",{name:"完成",exact:true}).click();
+        await page.locator("#session-form-body .setup-path-chip").getByText("/workspace/naro/extra-project",{exact:true}).waitFor();
+        await page.locator("#session-form-footer").getByRole("button",{name:"保存",exact:true}).click();
         await page.locator("#session-more").click();await geometry(page);await capture(page,`${engineName}-${width}-menu`);
         await page.locator("#session-menu-list").getByRole("button",{name:"重命名",exact:true}).click();
         await geometry(page);assert.equal(await page.locator("#session-dialog").isVisible(),true);await capture(page,`${engineName}-${width}-rename`);
@@ -180,6 +330,13 @@ try {
         assert.equal(await page.locator("#session-more").evaluate(node=>node===document.activeElement),true);
         // The sidebar owns full-text search; results open the originating engine session.
         if(width<740)await page.locator("#open-drawer").click();
+        if(width<740) {
+          assert.equal(await page.locator("#session-search").isVisible(), false);
+          await page.locator("#open-session-search").click();
+          assert.ok(await page.locator("#session-search").evaluate(node => document.activeElement === node));
+          await page.locator("#cancel-session-search").click();
+          await page.locator("#open-session-search").click();
+        }
         await page.locator("#session-search").fill("Changes");await page.locator("#search-native").click();
         await page.locator("#search-results .search-hit").first().waitFor();await page.locator("#search-results .search-hit").first().click();
         await page.locator("#messages").getByText("Changes ready",{exact:true}).waitFor();await settled(page);
@@ -189,7 +346,7 @@ try {
         await page.locator("#session-error").waitFor({state:"visible"});assert.equal(await page.getByLabel("会话名称",{exact:true}).inputValue(),"fail");
         await page.locator("#session-dialog-close").click();assert.equal(await page.locator("#chat-title").textContent(),"改进手机会话体验");
         // Unsupported Antigravity management controls do not appear as dead buttons.
-        if(width<740)await page.locator("#open-drawer").click();await page.locator("#session-search").fill("");await page.locator(".project-sessions .session").filter({hasText:"检查项目配置"}).click();
+        if(width<740)await page.locator("#open-drawer").click();else await page.locator("#session-search").fill("");await page.locator(".project-sessions .session").filter({hasText:"检查项目配置"}).click();
         await page.locator("#messages").getByText("Changes ready",{exact:true}).waitFor();await page.locator("#session-more").click();
         assert.equal(await page.locator("#session-menu-list").getByRole("button",{name:"重命名",exact:true}).count(),0);
         await page.locator("#session-menu-list").getByRole("button",{name:"上下文用量",exact:true}).click();
@@ -207,7 +364,7 @@ try {
         // Reset only this deterministic fixture's name for the next viewport.
         names.set(ids.codex,"改进手机会话体验");
         assert.deepEqual(errors,[]);await page.close();
-        console.log(`${engineName} ${width}px: new chat, menu, forms, scoped draft, context and checkpoint preview passed`);
+        console.log(`${engineName} ${width}px: new chat, menu, forms, turn settings, context and checkpoint preview passed`);
       }
       // Visual matrix: long translations, dark surfaces, narrow and keyboard-height bounds.
       for(const locale of ["en","ja"]) for(const theme of ["light","dark"]) {
@@ -229,7 +386,7 @@ try {
       }
     }finally{await browser.close();}
   }
-  if (!devicesOnly) {
+  if (!devicesOnly && !swipeOnly) {
     assert.ok(calls.some(c=>c.action==="rename"));assert.ok(calls.some(c=>c.action==="checkpoint_preview"));
   }
 }finally{await new Promise(resolve=>server.close(resolve));}

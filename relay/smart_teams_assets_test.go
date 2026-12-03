@@ -3,13 +3,26 @@ package main
 import (
 	"bytes"
 	"io"
+	"io/fs"
 	"net/http"
 	"testing"
 )
 
-func TestSmartTeamAssetsAreServedByProductionRelay(t *testing.T) {
+func TestWorkspaceAssetsAreServedByProductionRelay(t *testing.T) {
 	r, srv := liveRelayForTest(t)
-	for _, asset := range []struct{ name, contentType string }{{"smart-teams.js", "text/javascript; charset=utf-8"}, {"smart-teams.css", "text/css; charset=utf-8"}} {
+	type assetSpec struct{ name, contentType string }
+	assets := []assetSpec{
+		{"smart-teams.js", "text/javascript; charset=utf-8"},
+		{"smart-teams.css", "text/css; charset=utf-8"},
+	}
+	modules, err := fs.Glob(r.assets, "app/*.js")
+	if err != nil || len(modules) == 0 {
+		t.Fatalf("workspace modules missing: %v", err)
+	}
+	for _, module := range modules {
+		assets = append(assets, assetSpec{module, "text/javascript; charset=utf-8"})
+	}
+	for _, asset := range assets {
 		t.Run(asset.name, func(t *testing.T) {
 			response, err := http.Get(srv.URL + "/" + asset.name)
 			if err != nil {

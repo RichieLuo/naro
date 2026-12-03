@@ -1,13 +1,5 @@
 use super::*;
 
-pub(super) struct SessionGroup {
-    pub(super) key: egui::Id,
-    pub(super) project_id: Option<String>,
-    pub(super) path: PathBuf,
-    pub(super) name: String,
-    pub(super) rows: Vec<Session>,
-}
-
 #[derive(Clone, Copy, Default)]
 pub(super) struct SidebarAttention {
     pub(super) reply: bool,
@@ -84,8 +76,14 @@ impl SidebarMark {
     }
 }
 
-
-pub(super) fn paint_line(ui: &Ui, origin: egui::Pos2, text: &str, size: f32, color: Color32, width: f32) {
+pub(super) fn paint_line(
+    ui: &Ui,
+    origin: egui::Pos2,
+    text: &str,
+    size: f32,
+    color: Color32,
+    width: f32,
+) {
     let mut job = egui::text::LayoutJob::simple_singleline(
         text.lines()
             .next()
@@ -102,7 +100,7 @@ pub(super) fn paint_line(ui: &Ui, origin: egui::Pos2, text: &str, size: f32, col
     ui.painter().galley(origin, galley, color);
 }
 
-pub(super) fn sidebar_row(
+pub(super) fn sidebar_row_response(
     ui: &mut Ui,
     title: &str,
     detail: &str,
@@ -110,7 +108,7 @@ pub(super) fn sidebar_row(
     indent: f32,
     running: bool,
     attention: SidebarAttention,
-) -> bool {
+) -> egui::Response {
     let palette = Palette::of(ui);
     let language = Language::in_ui(ui);
     let (outer, _) = ui.allocate_exact_size(vec2(ui.available_width(), 50.), egui::Sense::hover());
@@ -191,18 +189,50 @@ pub(super) fn sidebar_row(
             w,
         );
     }
-    response
-        .on_hover_text(attention.description(language, &format!("{title}\n{detail}")))
-        .clicked()
+    response.on_hover_text(attention.description(language, &format!("{title}\n{detail}")))
 }
 
+pub(super) const SIDEBAR_DEFAULT_WIDTH: f32 = 258.;
+pub(super) const SIDEBAR_MIN_WIDTH: f32 = 240.;
+
+pub(super) fn sidebar_max_width(ctx: &egui::Context) -> f32 {
+    (ctx.available_rect().width() - 480.).clamp(SIDEBAR_MIN_WIDTH, 420.)
+}
+
+fn sidebar_pin_heading(
+    ui: &mut Ui,
+    index: usize,
+    pinned_count: usize,
+    headings: [&str; 2],
+    indent: f32,
+) {
+    let heading = match index {
+        _ if pinned_count == 0 => return,
+        0 => headings[0],
+        index if index == pinned_count => {
+            ui.add_space(6.);
+            headings[1]
+        }
+        _ => return,
+    };
+    let language = Language::in_ui(ui);
+    let palette = Palette::of(ui);
+    ui.horizontal(|ui| {
+        ui.add_space(indent);
+        ui.label(
+            RichText::new(language.text(heading))
+                .size(11.5)
+                .color(palette.muted),
+        );
+    });
+}
 
 impl Desktop {
     pub(super) fn sidebar(&mut self, ctx: &egui::Context, header: &WindowHeader) {
         let palette = Palette::from_context(ctx);
         let language = self.language;
-        let min_width = 240.;
-        let max_width = (ctx.available_rect().width() - 480.).clamp(min_width, 420.);
+        let min_width = SIDEBAR_MIN_WIDTH;
+        let max_width = sidebar_max_width(ctx);
         let integrated_brand = header.caption_width() > 0.;
         let margin = Margin {
             top: if integrated_brand { 0 } else { 13 },
@@ -211,7 +241,7 @@ impl Desktop {
         show_side_panel(
             ctx,
             egui::SidePanel::left("sidebar")
-                .default_width(258.)
+                .default_width(SIDEBAR_DEFAULT_WIDTH)
                 .width_range(min_width..=max_width)
                 .show_separator_line(false)
                 .frame(
@@ -245,7 +275,6 @@ impl Desktop {
                         .with_max_y(ui.cursor().top() + TITLE_BAR_HEIGHT);
                     #[cfg(target_os = "windows")]
                     if let Some(title_bar) = &self.windows_title_bar {
-                        // Leave the panel's resize handle available at the right edge.
                         let drag = bounds
                             .with_min_x(bounds.left() - 13.)
                             .with_max_x(bounds.right() + 9.);
@@ -305,7 +334,7 @@ impl Desktop {
                                 search_id,
                                 TextEdit::singleline(&mut self.search)
                                     .font(FontId::proportional(12.5))
-                                    .hint_text(language.text("搜索会话或目录"))
+                                    .hint_text(language.text("搜索会话或项目"))
                                     .frame(false)
                                     .desired_width(ui.available_width()),
                                 false,
@@ -313,35 +342,7 @@ impl Desktop {
                             );
                         });
                     });
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.;
-                    ui.spacing_mut().button_padding.x = 6.;
-                    for (provider, label) in [
-                        (None, language.text("全部")),
-                        (Some(Provider::Codex), "Codex"),
-                        (Some(Provider::Claude), "Claude"),
-                        (Some(Provider::Antigravity), "Antigravity"),
-                    ] {
-                        let active = self.filters == provider;
-                        if ui
-                            .add(
-                                Button::new(RichText::new(label).size(11.5).color(if active {
-                                    palette.ink
-                                } else {
-                                    palette.muted
-                                }))
-                                .min_size(vec2(0., 25.))
-                                .small()
-                                .selected(active)
-                                .frame_when_inactive(active),
-                            )
-                            .clicked()
-                        {
-                            self.filters = provider;
-                        }
-                    }
-                });
-                self.sidebar_native_search(ui, ctx);
+                self.sidebar_fulltext_search(ui, ctx);
                 ui.add_space(9.);
                 ui.horizontal(|ui| {
                     ui.add_space(6.);
@@ -351,17 +352,25 @@ impl Desktop {
                             .color(palette.muted),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let spinning = !self.inventory_pending.is_empty();
                         if Icon::refresh_button(
                             ui,
-                            language.text("刷新历史"),
+                            language.text("刷新列表"),
                             palette.muted,
-                            spinning,
+                            self.workspace_loading,
                         )
                         .clicked()
                         {
                             self.refresh_inventory(ctx, true);
-                            self.collaborations.refresh(ctx);
+                        }
+                        if self.remote.is_none()
+                            && Icon::Plus
+                                .button(ui, language.text("添加项目"), palette.muted)
+                                .clicked()
+                            && let Some(path) = rfd::FileDialog::new()
+                                .set_title(language.text("选择项目目录"))
+                                .pick_folder()
+                        {
+                            self.add_project(ctx, path);
                         }
                     });
                 });
@@ -411,7 +420,7 @@ impl Desktop {
                             if usage.response.clicked() {
                                 self.quota_dialog = true;
                                 self.showing_account_quota = false;
-                                self.quota_provider = self.view.provider;
+                                self.quota_provider = self.view.target_provider;
                                 self.load_token_usage(ctx, false);
                                 ctx.memory_mut(|memory| memory.stop_text_input());
                             }
@@ -450,372 +459,324 @@ impl Desktop {
                             }
                         });
                     });
-                self.session_list(ui, ctx);
+                ui.add_space(3.);
+                self.session_rows(ui, ctx);
             },
         );
     }
 
-    pub(super) fn sidebar_native_search(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        let language = self.language;
+    pub(super) fn sidebar_fulltext_search(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         let palette = Palette::of(ui);
-        if self.search.trim().is_empty()
-            || self
-                .filters
-                .is_some_and(|provider| provider != Provider::Codex)
-        {
-            if self.native_search.pending || !self.native_search.hits.is_empty() {
-                self.native_search.serial += 1;
-                self.native_search.pending = false;
-                self.native_search.hits.clear();
+        let language = self.language;
+        let query = self.search.trim().to_owned();
+        if query.is_empty() {
+            if self.conversation_search.pending || !self.conversation_search.hits.is_empty() {
+                self.conversation_search.serial += 1;
+                self.conversation_search.pending = false;
+                self.conversation_search.hits.clear();
+                self.conversation_search.error = None;
+                self.conversation_search.query.clear();
             }
             return;
         }
-        ui.label(
-            RichText::new(language.text(if self.remote.is_some() {
-                "按标题和路径筛选"
-            } else {
-                "本地标题与路径筛选"
-            }))
-            .size(11.)
-            .color(palette.muted),
-        );
-        ui.collapsing(language.text("Codex 原生全文搜索"), |ui| {
+        ui.add_space(4.);
+        let mut run_search = false;
+        ui.horizontal(|ui| {
             let changed = ui
                 .checkbox(
-                    &mut self.native_search.archived,
-                    language.text("包含已归档会话"),
+                    &mut self.conversation_search.archived,
+                    RichText::new(language.text("含已归档"))
+                        .small()
+                        .color(palette.muted),
                 )
                 .changed();
-            if changed || self.native_search.query != self.search {
-                self.native_search.serial += 1;
-                self.native_search.pending = false;
-                self.native_search.hits.clear();
-                self.native_search.error = None;
-                self.native_search.query = self.search.clone();
+            if changed || self.conversation_search.query != query {
+                run_search = true;
             }
-            if ui
-                .add_enabled(
-                    !self.native_search.pending,
-                    Button::new(language.text("全文搜索")),
-                )
-                .clicked()
-            {
-                self.native_search.serial += 1;
-                let serial = self.native_search.serial;
-                let query = self.search.clone();
-                let archived = self.native_search.archived;
-                self.native_search.query = query.clone();
-                self.native_search.pending = true;
-                self.native_search.error = None;
-                self.background(ctx, move |workspace| {
-                    Update::NativeSearch(
-                        serial,
-                        workspace.search(Provider::Codex, &query, archived),
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add_enabled(
+                        !self.conversation_search.pending,
+                        Button::new(RichText::new(language.text("全文搜索")).small()),
                     )
-                });
-            }
-            if self.native_search.pending {
+                    .clicked()
+                {
+                    run_search = true;
+                }
+            });
+        });
+        if run_search {
+            self.conversation_search.serial += 1;
+            let serial = self.conversation_search.serial;
+            let archived = self.conversation_search.archived;
+            self.conversation_search.query = query.clone();
+            self.conversation_search.pending = true;
+            self.conversation_search.error = None;
+            self.background(ctx, move |workspace| {
+                Update::SearchResults(serial, workspace.search_conversations(&query, archived))
+            });
+        }
+        if self.conversation_search.pending {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(12.).color(palette.accent));
                 ui.label(
-                    RichText::new(language.text("正在搜索…"))
+                    RichText::new(language.text("正在搜索对话内容…"))
                         .small()
                         .color(palette.muted),
                 );
-            }
-            if let Some(error) = &self.native_search.error {
-                ui.label(
-                    RichText::new(language.text(error))
-                        .small()
-                        .color(palette.warn),
-                );
-            }
-            let mut open = None;
+            });
+        }
+        if let Some(error) = &self.conversation_search.error {
+            ui.label(RichText::new(error).small().color(palette.danger));
+        }
+        if !self.conversation_search.hits.is_empty() {
+            let mut open_hit: Option<NaroConversation> = None;
             egui::ScrollArea::vertical()
-                .id_salt("native search hits")
-                .max_height(180.)
+                .id_salt("fulltext search hits")
+                .max_height(210.)
                 .show(ui, |ui| {
-                    for (index, hit) in self.native_search.hits.iter().enumerate() {
-                        if hit["thread"]["id"].as_str().is_some_and(|id| {
-                            self.collaborations.contains_session(Provider::Codex, id)
-                        }) {
-                            continue;
+                    for hit in &self.conversation_search.hits {
+                        let detail = format!(
+                            "{} · {}",
+                            hit.project_name,
+                            engine::short(&hit.snippet, 64)
+                        );
+                        let resp = sidebar_row_response(
+                            ui,
+                            &hit.conversation.title,
+                            &detail,
+                            self.view.id.as_deref() == Some(hit.conversation.id.as_str()),
+                            0.,
+                            false,
+                            SidebarAttention::default(),
+                        );
+                        if resp.clicked() {
+                            open_hit = Some(hit.conversation.clone());
                         }
-                        ui.push_id(index, |ui| {
-                            let row = &hit["thread"];
-                            let title = row["name"]
-                                .as_str()
-                                .or(hit["snippet"].as_str())
-                                .unwrap_or(language.text("未命名会话"));
-                            if ui
-                                .add(
-                                    Button::new(title)
-                                        .wrap()
-                                        .min_size(vec2(ui.available_width(), 28.)),
-                                )
-                                .clicked()
-                                && let Some(id) = row["id"].as_str()
-                            {
-                                open = Some(id.to_owned());
-                            }
-                            if let Some(snippet) =
-                                hit["snippet"].as_str().filter(|snippet| *snippet != title)
-                            {
-                                ui.add(
-                                    Label::new(RichText::new(snippet).small().color(palette.muted))
-                                        .truncate(),
-                                );
-                            }
-                        });
                     }
                 });
-            if let Some(id) = open
-                && self.can_navigate_in_workspace()
-            {
-                let query = self.native_search.query.clone();
-                self.park_outgoing();
-                self.begin_navigation();
-                self.view = View::new(Provider::Codex);
-                self.view.id = Some(id);
-                self.restore_cached_history();
-                self.restore_outgoing(ctx);
+            if let Some(conv) = open_hit {
+                let query = self.conversation_search.query.clone();
+                self.open(ctx, conv);
+                self.request_history(ctx, true, Some(query));
                 self.action_dialog = None;
-                self.note = None;
-                self.load_models(ctx, Provider::Codex, false);
-                self.restore_permission_mode(ctx);
-                self.request_history(ctx, false, Some(query));
             }
-        });
+            ui.separator();
+        }
     }
 
-    pub(super) fn session_list(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    pub(super) fn session_rows(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         let palette = Palette::of(ui);
-        let language = Language::in_ui(ui);
-        if let Some(warning) = Provider::ALL
-            .into_iter()
-            .filter(|provider| self.filters.is_none_or(|filter| filter == *provider))
-            .find_map(|provider| {
-                self.inventories
-                    .get(&provider)
-                    .and_then(|result| match result {
-                        Ok(inventory) => inventory
-                            .warning
-                            .as_deref()
-                            .map(|warning| language.text(warning).to_owned()),
-                        Err(error) => {
-                            Some(format!("{} · {}", provider.label(), language.text(error)))
-                        }
-                    })
-            })
-        {
-            ui.add(egui::Label::new(RichText::new(warning).color(palette.muted).size(12.)).wrap());
-        }
+        let language = self.language;
         let query = self.search.trim().to_lowercase();
-        let catalog = self.codex_projects();
-        let native: HashMap<_, _> = catalog
-            .iter()
-            .map(|project| (project.id.as_str(), project))
-            .collect();
-        let mut sessions: Vec<_> = self
-            .inventories
-            .values()
-            .filter_map(|list| list.as_ref().ok())
-            .flat_map(|list| &list.sessions)
-            .filter(|row| {
-                self.filters.is_none_or(|filter| {
-                    row.provider == filter || row.linked_providers.contains(&filter)
-                })
-            })
-            .filter(|row| !self.collaborations.contains_session(row.provider, &row.id))
-            .collect();
-        sessions.sort_by_key(|row| std::cmp::Reverse(row.updated));
-        let mut project_indices = HashMap::new();
-        let mut projects = Vec::new();
-        let mut project_names = HashMap::new();
-        for row in sessions {
-            let project = if row.provider == Provider::Codex {
-                row.project_id
-                    .as_deref()
-                    .and_then(|id| native.get(id).copied())
-            } else if self.filters.is_none() {
-                let mut matches = catalog
-                    .iter()
-                    .filter(|project| project.roots.contains(&row.cwd));
-                matches.next().filter(|_| matches.next().is_none())
-            } else {
-                None
-            };
-            if !query.is_empty()
-                && !row.title.to_lowercase().contains(&query)
-                && !row.cwd.to_string_lossy().to_lowercase().contains(&query)
-                && !project.is_some_and(|project| project.name.to_lowercase().contains(&query))
-            {
-                continue;
-            }
-            let group_id = match project {
-                Some(project) => ui.make_persistent_id(("codex project", &project.id)),
-                None => ui.make_persistent_id(("project", &row.cwd)),
-            };
-            let index = *project_indices.entry(group_id).or_insert_with(|| {
-                let path = project
-                    .and_then(|project| project.roots.first())
-                    .unwrap_or(&row.cwd);
-                let name = project.map_or_else(
-                    || {
-                        path.file_name()
-                            .unwrap_or(path.as_os_str())
-                            .to_string_lossy()
-                            .into_owned()
-                    },
-                    |project| project.name.clone(),
-                );
-                *project_names.entry(name.clone()).or_insert(0) += 1;
-                projects.push(SessionGroup {
-                    key: group_id,
-                    project_id: project.map(|project| project.id.clone()),
-                    path: path.clone(),
-                    name,
-                    rows: Vec::new(),
-                });
-                projects.len() - 1
-            });
-            projects[index].rows.push(row.clone());
+        let running = self.running.clone();
+
+        if let Some(error) = &self.workspace_error {
+            ui.label(RichText::new(error).small().color(palette.danger));
         }
-        let running = self
-            .running
+
+        // Map conversations by project_id, filtered by sidebar query.
+        let mut convs_by_project: HashMap<String, Vec<NaroConversation>> = HashMap::new();
+        for conv in &self.conversations {
+            let project_name = self
+                .project_by_id(&conv.project_id)
+                .map(|p| p.name.as_str())
+                .unwrap_or_default();
+            let matches_query = query.is_empty()
+                || conv.title.to_lowercase().contains(&query)
+                || project_name.to_lowercase().contains(&query)
+                || conv
+                    .cwd
+                    .to_string_lossy()
+                    .to_lowercase()
+                    .contains(&query)
+                || conv
+                    .preview
+                    .as_deref()
+                    .is_some_and(|p| p.to_lowercase().contains(&query));
+            if matches_query {
+                convs_by_project
+                    .entry(conv.project_id.clone())
+                    .or_default()
+                    .push(conv.clone());
+            }
+        }
+
+        let visible_projects: Vec<NaroProject> = self
+            .projects
             .iter()
-            .filter(|row| self.filters.is_none_or(|filter| filter == row.provider))
-            .filter(|row| !self.collaborations.contains_run(row))
+            .filter(|project| {
+                query.is_empty()
+                    || project.name.to_lowercase().contains(&query)
+                    || project
+                        .root_path
+                        .to_string_lossy()
+                        .to_lowercase()
+                        .contains(&query)
+                    || convs_by_project.contains_key(&project.id)
+            })
             .cloned()
-            .collect::<Vec<_>>();
-        let extra_attention = self
+            .collect();
+
+        let listed_conv_ids: HashSet<String> = self
+            .conversations
+            .iter()
+            .map(|conv| conv.id.clone())
+            .collect();
+
+        let standalone_running: Vec<&RunSummary> = running
+            .iter()
+            .filter(|run| !listed_conv_ids.contains(&run.conversation_id))
+            .collect();
+
+        let extra_attention: Vec<SessionAttention> = self
             .attention
             .iter()
-            .filter(|entry| self.filters.is_none_or(|filter| filter == entry.provider))
-            .filter(|entry| query.is_empty() || entry.title.to_lowercase().contains(&query))
-            .filter(|entry| !running.iter().any(|run| run.id == entry.run_id))
             .filter(|entry| {
-                entry.session_id.as_ref().is_none_or(|id| {
-                    !self.collaborations.contains_session(entry.provider, id)
-                        && !self
-                            .inventories
-                            .get(&entry.provider)
-                            .is_some_and(|inventory| {
-                                inventory.as_ref().is_ok_and(|inventory| {
-                                    inventory.sessions.iter().any(|row| row.id == *id)
-                                })
-                            })
-                })
+                !listed_conv_ids.contains(&entry.conversation_id)
+                    && !standalone_running
+                        .iter()
+                        .any(|run| run.conversation_id == entry.conversation_id)
             })
             .cloned()
-            .collect::<Vec<_>>();
-        let loading = self
-            .inventory_pending
-            .iter()
-            .any(|provider| self.filters.is_none_or(|filter| filter == *provider));
+            .collect();
+
         let loading_text = if self.remote.is_some() {
-            "正在读取会话…"
+            "正在连接电脑上的项目与会话…"
         } else {
-            "正在读取本机历史…"
+            "正在读取项目与会话…"
         };
-        if loading && projects.is_empty() && running.is_empty() && extra_attention.is_empty() {
+        if self.workspace_loading
+            && visible_projects.is_empty()
+            && standalone_running.is_empty()
+            && extra_attention.is_empty()
+        {
             centered_loading(ui, loading_text);
             return;
         }
+
+        let mut name_counts: HashMap<String, usize> = HashMap::new();
+        for project in &visible_projects {
+            *name_counts.entry(project.name.clone()).or_default() += 1;
+        }
+
+        let mut open_conv: Option<NaroConversation> = None;
+        let mut new_in_project: Option<(PathBuf, String)> = None;
+        let mut conv_patch: Option<(String, ConversationPatch)> = None;
+        let mut project_patch: Option<(String, ProjectPatch)> = None;
+        let mut open_dialog: Option<ActionBody> = None;
+
         egui::ScrollArea::vertical()
             .id_salt("session rows")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                for run in &running {
-                    let attention = self.attention.iter().find(|entry| {
-                        entry.provider == run.provider
-                            && (entry.run_id == run.id
-                                || run
-                                    .session_id
-                                    .as_ref()
-                                    .is_some_and(|id| entry.session_id.as_ref() == Some(id)))
-                    });
-                    if sidebar_row(
-                        ui,
-                        &run.title,
-                        run.active_provider.unwrap_or(run.provider).label(),
-                        self.view.run.as_ref() == Some(&run.id),
-                        0.,
-                        true,
-                        SidebarAttention::from(attention),
-                    ) {
-                        self.open_run(ctx, run.clone());
-                    }
-                }
-                for entry in &extra_attention {
-                    let selected = self.active_attention().is_some_and(|active| {
-                        active.provider == entry.provider && active.run_id == entry.run_id
-                    });
-                    if sidebar_row(
-                        ui,
-                        &entry.title,
-                        entry.provider.label(),
-                        selected,
-                        0.,
-                        false,
-                        SidebarAttention::from(Some(entry)),
-                    ) {
-                        self.open_attention(ctx, entry.clone());
-                    }
-                }
-                if projects.is_empty() && running.is_empty() && extra_attention.is_empty() {
-                    let text = if loading {
-                        language.text(loading_text)
-                    } else if !query.is_empty() {
-                        language.text("没有匹配的会话")
-                    } else {
-                        language.text(if self.remote.is_some() {
-                            "暂无会话"
-                        } else {
-                            "暂无本机会话"
-                        })
-                    };
-                    ui.label(RichText::new(text).color(palette.muted).size(13.));
-                }
-                for (
-                    index,
-                    SessionGroup {
-                        key,
-                        project_id,
-                        path,
-                        name,
-                        rows,
-                    },
-                ) in projects.into_iter().enumerate()
-                {
-                    let project_name = if project_names[&name] > 1 {
-                        if project_id.is_some() {
-                            format!("{name} · {}", path.display())
-                        } else {
-                            path.display().to_string()
+                if !standalone_running.is_empty() {
+                    ui.label(
+                        RichText::new(language.text("运行中"))
+                            .size(11.5)
+                            .color(palette.muted),
+                    );
+                    for &run in &standalone_running {
+                        let attention = self
+                            .attention
+                            .iter()
+                            .find(|entry| entry.conversation_id == run.conversation_id);
+                        let resp = sidebar_row_response(
+                            ui,
+                            &run.title,
+                            run.provider.label(),
+                            self.view.run.as_deref() == Some(run.id.as_str()),
+                            0.,
+                            true,
+                            SidebarAttention::from(attention),
+                        );
+                        if resp.clicked() {
+                            self.open_run(ctx, run.clone());
                         }
+                    }
+                    ui.add_space(4.);
+                }
+                if !extra_attention.is_empty() {
+                    ui.label(
+                        RichText::new(language.text("待查看"))
+                            .size(11.5)
+                            .color(palette.muted),
+                    );
+                    for entry in &extra_attention {
+                        let selected = self
+                            .active_attention()
+                            .is_some_and(|active| active.conversation_id == entry.conversation_id);
+                        let resp = sidebar_row_response(
+                            ui,
+                            &entry.title,
+                            entry.provider.label(),
+                            selected,
+                            0.,
+                            false,
+                            SidebarAttention::from(Some(entry)),
+                        );
+                        if resp.clicked() {
+                            self.open_attention(ctx, entry.clone());
+                        }
+                    }
+                    ui.add_space(4.);
+                }
+                if visible_projects.is_empty()
+                    && standalone_running.is_empty()
+                    && extra_attention.is_empty()
+                {
+                    let text = if !query.is_empty() {
+                        language.text("没有匹配的项目或会话")
+                    } else if self.remote.is_some() {
+                        language.text("暂无项目或会话")
                     } else {
-                        name
+                        language.text("暂无项目，点击上方 + 添加项目，或从本机 CLI 导入会话")
                     };
-                    let active = rows.iter().any(|row| {
-                        self.view.provider == row.provider && self.view.id.as_ref() == Some(&row.id)
-                    });
+                    ui.add_space(8.);
+                    ui.label(RichText::new(text).color(palette.muted).size(12.5));
+                }
+
+                let (pinned_projects, other_projects): (Vec<_>, Vec<_>) =
+                    visible_projects.into_iter().partition(|project| project.pinned);
+                let pinned_count = pinned_projects.len();
+                for (index, project) in pinned_projects.into_iter().chain(other_projects).enumerate()
+                {
+                    sidebar_pin_heading(ui, index, pinned_count, ["已置顶项目", "其他项目"], 6.);
+                    let rows = convs_by_project.remove(&project.id).unwrap_or_default();
+                    let key = egui::Id::new(("naro project", &project.id));
+                    let project_label = if name_counts.get(&project.name).copied().unwrap_or(0) > 1
+                    {
+                        format!("{} · {}", project.name, project.root_path.display())
+                    } else {
+                        project.name.clone()
+                    };
+                    let active = rows
+                        .iter()
+                        .any(|row| self.view.id.as_deref() == Some(row.id.as_str()))
+                        || self.view.project_id.as_deref() == Some(project.id.as_str());
                     let mut state =
                         egui::collapsing_header::CollapsingState::load_with_default_open(
                             ctx,
                             key,
-                            index == 0 || active,
+                            index == 0 || active || project.pinned,
                         );
                     if !query.is_empty() {
                         state.set_open(true);
                     }
                     let openness = state.openness(ctx);
+                    let project_running = !state.is_open()
+                        && rows.iter().any(|row| {
+                            running.iter().any(|run| run.conversation_id == row.id)
+                        });
                     let mut project_attention = SidebarAttention::default();
                     if !state.is_open() {
                         for row in &rows {
-                            if let Some(entry) = self.session_attention(row) {
+                            if let Some(entry) = self.conversation_attention(&row.id) {
                                 project_attention.add(entry);
                             }
                         }
                     }
+                    let row_count = rows.len();
                     ui.push_id(key, |ui| {
                         let background = ui.painter().add(egui::Shape::Noop);
                         let row = ui.allocate_ui_with_layout(
@@ -833,15 +794,19 @@ impl Desktop {
                                     ui,
                                     &language.format(
                                         "在 {project} 新建会话",
-                                        &[("project", &project_name)],
+                                        &[("project", &project_label)],
                                     ),
                                 );
                                 let mut atoms = Atoms::new((
                                     Icon::Right.atom(),
                                     Icon::Folder.atom(),
-                                    RichText::new(&project_name).size(13.),
+                                    RichText::new(&project_label).size(13.),
                                     Atom::grow(),
                                 ));
+                                let running_id = egui::Id::new("project task spinner");
+                                if project_running {
+                                    atoms.push_right(Atom::custom(running_id, vec2(16., 16.)));
+                                }
                                 for mark in project_attention.marks() {
                                     atoms.push_right(Atom::custom(
                                         egui::Id::new(mark),
@@ -855,6 +820,12 @@ impl Desktop {
                                     .atom_ui(ui);
                                 Icon::paint_chevron_in(ui, &header, openness, palette.muted);
                                 Icon::Folder.paint_in(ui, &header, palette.muted);
+                                if project_running
+                                    && let Some((_, rect)) =
+                                        header.custom_rects().find(|(id, _)| *id == running_id)
+                                {
+                                    egui::Spinner::new().color(palette.accent).paint_at(ui, rect);
+                                }
                                 for mark in project_attention.marks() {
                                     if let Some((_, rect)) = header
                                         .custom_rects()
@@ -863,16 +834,11 @@ impl Desktop {
                                         mark.paint(ui.painter(), rect.center(), palette);
                                     }
                                 }
-                                header.response.widget_info(|| {
-                                    WidgetInfo::labeled(
-                                        WidgetType::Button,
-                                        header.response.enabled(),
-                                        project_attention.description(language, &project_name),
-                                    )
-                                });
                                 let header = header.response.on_hover_text(
-                                    project_attention
-                                        .description(language, &path.display().to_string()),
+                                    project_attention.description(
+                                        language,
+                                        &project.root_path.display().to_string(),
+                                    ),
                                 );
                                 (header, new_session)
                             },
@@ -909,31 +875,87 @@ impl Desktop {
                                 ),
                             );
                         }
-                        if let Some(button) = focused {
-                            ui.painter().rect_stroke(
-                                button.rect.shrink(2.),
-                                6,
-                                Stroke::new(1., palette.accent),
-                                StrokeKind::Inside,
-                            );
-                        }
                         if header.clicked() {
                             state.toggle(ui);
                         }
+                        header.context_menu(|ui| {
+                            context_menu_layout(ui);
+                            if ui.button(language.text("新建会话")).clicked() {
+                                new_in_project =
+                                    Some((project.root_path.clone(), project.id.clone()));
+                                ui.close();
+                            }
+                            if ui.button(language.text("重命名项目")).clicked() {
+                                open_dialog = Some(ActionBody::RenameProject {
+                                    project_id: project.id.clone(),
+                                    name: project.name.clone(),
+                                });
+                                ui.close();
+                            }
+                            let pin_label = if project.pinned {
+                                "取消置顶"
+                            } else {
+                                "置顶项目"
+                            };
+                            if ui.button(language.text(pin_label)).clicked() {
+                                project_patch = Some((
+                                    project.id.clone(),
+                                    ProjectPatch {
+                                        pinned: Some(!project.pinned),
+                                        ..Default::default()
+                                    },
+                                ));
+                                ui.close();
+                            }
+                            ui.separator();
+                            if ui
+                                .button(
+                                    RichText::new(language.text("移除项目"))
+                                        .color(palette.danger),
+                                )
+                                .clicked()
+                            {
+                                open_dialog = Some(ActionBody::DeleteProject {
+                                    project_id: project.id.clone(),
+                                    name: project.name.clone(),
+                                    conversation_count: row_count,
+                                });
+                                ui.close();
+                            }
+                        });
                         if new_session.clicked() {
                             state.set_open(true);
-                            self.new_view(ctx, Some(path.clone()), project_id);
+                            new_in_project =
+                                Some((project.root_path.clone(), project.id.clone()));
                         }
                     });
                     state.show_body_unindented(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 4.;
-                        for row in rows {
-                            let selected = self.view.provider == row.provider
-                                && self.view.id.as_ref() == Some(&row.id);
-                            let is_running = running.iter().any(|run| {
-                                run.provider == row.provider
-                                    && run.session_id.as_ref() == Some(&row.id)
+                        if rows.is_empty() {
+                            ui.horizontal(|ui| {
+                                ui.add_space(24.);
+                                ui.label(
+                                    RichText::new(language.text("暂无会话"))
+                                        .small()
+                                        .color(palette.muted),
+                                );
                             });
+                        }
+                        let (pinned_rows, other_rows): (Vec<_>, Vec<_>) =
+                            rows.into_iter().partition(|row| row.pinned);
+                        let pinned_count = pinned_rows.len();
+                        for (index, row) in pinned_rows.into_iter().chain(other_rows).enumerate() {
+                            sidebar_pin_heading(
+                                ui,
+                                index,
+                                pinned_count,
+                                ["已置顶会话", "其他会话"],
+                                26.,
+                            );
+                            let selected = self.view.id.as_deref() == Some(row.id.as_str());
+                            let is_running = running
+                                .iter()
+                                .any(|run| run.conversation_id == row.id);
                             let provider_label = if row.linked_providers.len() > 1 {
                                 row.linked_providers
                                     .iter()
@@ -941,30 +963,100 @@ impl Desktop {
                                     .collect::<Vec<_>>()
                                     .join(" · ")
                             } else {
-                                row.active_provider.unwrap_or(row.provider).label().to_owned()
+                                row.last_provider.label().to_owned()
                             };
-                            if sidebar_row(
-                                ui,
-                                &row.title,
-                                &provider_label,
-                                selected,
-                                17.,
-                                is_running,
-                                SidebarAttention::from(self.session_attention(&row)),
-                            ) {
-                                self.open(ctx, row);
+                            let resp = ui
+                                .push_id(&row.id, |ui| {
+                                    sidebar_row_response(
+                                        ui,
+                                        &row.title,
+                                        &provider_label,
+                                        selected,
+                                        17.,
+                                        is_running,
+                                        SidebarAttention::from(self.conversation_attention(&row.id)),
+                                    )
+                                })
+                                .inner;
+                            if resp.clicked() {
+                                open_conv = Some(row.clone());
                             }
+                            resp.context_menu(|ui| {
+                                context_menu_layout(ui);
+                                if ui.button(language.text("重命名")).clicked() {
+                                    open_dialog = Some(ActionBody::RenameConversation {
+                                        conversation_id: row.id.clone(),
+                                        name: row.title.clone(),
+                                    });
+                                    ui.close();
+                                }
+                                let pin_label = if row.pinned { "取消置顶" } else { "置顶会话" };
+                                if ui.button(language.text(pin_label)).clicked() {
+                                    conv_patch = Some((
+                                        row.id.clone(),
+                                        ConversationPatch {
+                                            pinned: Some(!row.pinned),
+                                            ..Default::default()
+                                        },
+                                    ));
+                                    ui.close();
+                                }
+                                let arch_label = if row.archived {
+                                    "恢复归档"
+                                } else {
+                                    "归档"
+                                };
+                                if ui.button(language.text(arch_label)).clicked() {
+                                    conv_patch = Some((
+                                        row.id.clone(),
+                                        ConversationPatch {
+                                            archived: Some(!row.archived),
+                                            ..Default::default()
+                                        },
+                                    ));
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui
+                                    .button(
+                                        RichText::new(language.text("删除会话"))
+                                            .color(palette.danger),
+                                    )
+                                    .clicked()
+                                {
+                                    open_dialog = Some(ActionBody::DeleteConversation {
+                                        conversation_id: row.id.clone(),
+                                        title: row.title.clone(),
+                                    });
+                                    ui.close();
+                                }
+                            });
                         }
                         ui.add_space(3.);
                     });
                 }
             });
+
+        if let Some(conv) = open_conv {
+            self.open(ctx, conv);
+        }
+        if let Some((path, project_id)) = new_in_project {
+            self.new_view(ctx, Some(path), Some(project_id));
+        }
+        if let Some((id, patch)) = conv_patch {
+            self.submit_conversation_patch(ctx, id, patch);
+        }
+        if let Some((id, patch)) = project_patch {
+            self.submit_project_patch(ctx, id, patch);
+        }
+        if let Some(body) = open_dialog {
+            self.open_action(body);
+        }
     }
 
-    pub(super) fn session_attention(&self, session: &Session) -> Option<&SessionAttention> {
-        self.attention.iter().find(|entry| {
-            entry.provider == session.provider && entry.session_id.as_ref() == Some(&session.id)
-        })
+    pub(super) fn conversation_attention(&self, conversation_id: &str) -> Option<&SessionAttention> {
+        self.attention
+            .iter()
+            .find(|entry| entry.conversation_id == conversation_id)
     }
-
 }

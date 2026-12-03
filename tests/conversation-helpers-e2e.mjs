@@ -338,6 +338,57 @@ try {
       }
     });
   }
+  await check('saving member permissions reaches the active team and the resumed native member', async () => {
+    const selected = profile('claude', false, false);
+    const parent = await run('claude', 'edit_permissions', {
+      authorization: authorization([selected], {scope: 'session', max_attempts: 2}),
+    });
+    await frame(parent, row => row.kind === 'gate_wait' && row.gate === 'save-team');
+    const team = await collaboration(parent);
+    const updated = {...selected, permission_mode: 'bypassPermissions'};
+    await action(team, {action: 'update_profiles', profiles: [updated]});
+    await control(parent, 'save-team');
+    const first = await finished(parent);
+    const initial = await collaboration(parent);
+    const member = initial.helpers[0];
+    const launches = () => records().then(rows => rows.filter(row => row.kind === 'native_user' &&
+      row.role === 'helper' && row.session_id === member.session_id));
+    assert.equal((await launches())[0].options.permission, 'bypassPermissions');
+    await action(initial, {action: 'update_profiles', profiles: [{...updated, permission_mode: 'acceptEdits'}]});
+    const continuation = await run('claude', 'resume_permissions', {cwd: parent.cwd, session_id: first.session_id});
+    await finished(continuation);
+    assert.deepEqual((await launches()).map(row => row.options.permission), ['bypassPermissions', 'acceptEdits']);
+  });
+  await check('team members belong to their parent and stay out of the session list', async () => {
+    const parent = await run('claude', 'start_wait', {
+      authorization: authorization([profile('claude', false, false)]), scenario: {behavior: 'hold_for_listing'},
+    });
+    await frame(parent, row => row.kind === 'gate_wait' && row.role === 'helper');
+    const live = await collaboration(parent, team => team.helpers[0]?.session_id);
+    const member = live.helpers[0];
+    const running = await api('/runs');
+    assert.ok(running.some(run => run.id === parent.summary.id));
+    assert.ok(!running.some(run => run.id === member.run_id));
+    assert.ok(!(await api('/activity')).running.some(run => run.id === member.run_id));
+    assert.ok(!(await api('/sessions/claude?refresh=true')).sessions.some(row => row.id === member.session_id));
+    await control(parent, 'release-helper');
+    const done = await finished(parent);
+    const record = await collaboration(parent, value => value.helpers[0]?.status === 'completed');
+    const helper = record.helpers[0];
+    assert.ok(helper.session_id && helper.session_id !== done.session_id);
+    const inventory = await api('/sessions/claude?refresh=true');
+    assert.ok(inventory.sessions.some(session => session.id === done.session_id));
+    assert.ok(!inventory.sessions.some(session => session.id === helper.session_id));
+    const activity = await api('/activity');
+    assert.ok(![...activity.running, ...activity.finished].some(run => run.id === helper.run_id));
+    assert.equal((await api('/runs/' + helper.run_id)).session_id, helper.session_id);
+    await stopHost(); startHost(); await ready(); await pair();
+    const restored = await api('/sessions/claude?refresh=true');
+    assert.ok(restored.sessions.some(session => session.id === done.session_id));
+    assert.ok(!restored.sessions.some(session => session.id === helper.session_id));
+    assert.equal((await collaboration(parent)).helpers[0].session_id, helper.session_id);
+    assert.equal((await api('/sessions/claude/' + helper.session_id)).session.id, helper.session_id);
+  });
   await check('read-only start + wait returns independent native helper output through actual Rust MCP to this parent turn', async () => {
     const selected = profile('claude');
     const parent = await run('claude', 'start_wait', {authorization: authorization([selected])});

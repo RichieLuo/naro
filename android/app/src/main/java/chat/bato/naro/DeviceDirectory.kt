@@ -398,13 +398,13 @@ class DeviceDirectory(context: Context) {
                 val info = active.get("/access")
                 if (client !== active) return@launch
                 val online = info.optBoolean("online", true)
-                val name = info.optString("name")
-                saved =
-                    saved.map {
-                        if (it.address == active.address)
-                            it.copy(name = name.ifBlank { it.name }, online = online)
-                        else it
-                    }
+                val name = deviceName(active, info)
+                if (client !== active) return@launch
+                val renamed = name.isNotBlank() && saved.any { it.address == active.address && it.name != name }
+                saved = saved.map {
+                    if (it.address == active.address) it.copy(name = name.ifBlank { it.name }, online = online) else it
+                }
+                if (renamed) persist()
                 if (online && info.has("paired") && !info.optBoolean("paired")) {
                     active.forget()
                     client = null
@@ -422,6 +422,19 @@ class DeviceDirectory(context: Context) {
         }
     }
 
+    private suspend fun deviceName(api: NaroApi, access: JSONObject): String {
+        val name = access.optString("name")
+        if (name.isNotBlank() || !api.paired || !access.optBoolean("paired", true) ||
+            PairingLink.parse(api.address)?.deviceId != "") return name
+        return try {
+            api.get("/local/remote/status").optString("device_name")
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
     private fun choose(api: NaroApi, name: String, id: String? = null) {
         require(api.paired) { "电脑没有完成配对" }
         val address = api.address
@@ -429,7 +442,10 @@ class DeviceDirectory(context: Context) {
             name.ifBlank {
                 devices.find { it.address == address }?.name ?: Uri.parse(address).host.orEmpty()
             }
-        saved = listOf(DeviceRow(address, label, true)) + saved.filter { it.address != address }
+        val selected = DeviceRow(address, label, true)
+        saved = if (saved.any { it.address == address }) {
+            saved.map { if (it.address == address) selected else it }
+        } else saved + selected
         persist()
         val editor = prefs.edit().putString("selected", address)
         if (id != null) editor.putString("client:$address", id)
@@ -470,7 +486,7 @@ class DeviceDirectory(context: Context) {
                 if (link.code != null) api.post("/pair", json("code" to link.code))
                 else api.get("/access")
             require(api.paired && response.optBoolean("paired", true)) { "请输入电脑端显示的 8 位配对码。" }
-            choose(api, response.optString("name"))
+            choose(api, deviceName(api, response))
             return
         }
         val session = account

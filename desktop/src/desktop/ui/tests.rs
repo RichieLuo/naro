@@ -78,7 +78,7 @@ fn settings_layout_is_compact_and_aligned() {
     };
 
     let screen = Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200., 800.)));
-    run(
+    let output = run(
         &ctx,
         egui::RawInput {
             screen_rect: screen,
@@ -90,6 +90,27 @@ fn settings_layout_is_compact_and_aligned() {
         &mut proxy_section_rect,
         &mut total_height,
         &mut toggle_rect,
+    );
+
+    let text_x = |needle: &str| {
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == needle => Some(text.pos.x),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected rendered text {needle:?}"))
+    };
+    let codex_x = text_x("/Users/richie/.local/bin/codex");
+    let claude_x = text_x("/Users/richie/.local/bin/claude");
+    let agy_x = text_x("/Users/richie/.local/bin/agy");
+    let proxy_x = text_x("http://127.0.0.1:7897/");
+    assert!(
+        (codex_x - claude_x).abs() <= 1.
+            && (codex_x - agy_x).abs() <= 1.
+            && (codex_x - proxy_x).abs() <= 1.,
+        "CLI and proxy input fields should align vertically: codex={codex_x:.1} claude={claude_x:.1} agy={agy_x:.1} proxy={proxy_x:.1}"
     );
 
     // Compact vertical footprint for CLI paths + proxy sections combined.
@@ -287,6 +308,112 @@ fn settings_rows_keep_labels_horizontal_and_controls_right_aligned() {
         appearance,
         Appearance::Dark,
         "clicking the right segment should select Dark appearance"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn settings_panel_centers_content_with_wider_sidebar() {
+    let ctx = egui::Context::default();
+    setup(&ctx);
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1440., 900.));
+    let mut sidebar_rect = Rect::NOTHING;
+    let mut panel_rect = Rect::NOTHING;
+    let mut card_rect = Rect::NOTHING;
+
+    for _ in 0..2 {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                let palette = Palette::from_context(ctx);
+                egui::SidePanel::left("settings-tabs")
+                    .exact_width(settings_sidebar_width(ctx))
+                    .resizable(false)
+                    .show_separator_line(false)
+                    .frame(
+                        egui::Frame::new()
+                            .fill(palette.sidebar)
+                            .inner_margin(Margin::symmetric(12, 14)),
+                    )
+                    .show(ctx, |ui| {
+                        sidebar_rect = ui.max_rect().expand2(vec2(12., 14.));
+                    });
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().fill(palette.canvas))
+                    .show(ctx, |ui| {
+                        panel_rect = ui.max_rect();
+                        egui::ScrollArea::vertical()
+                            .id_salt(("settings page", SettingsTab::General))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                egui::Frame::new()
+                                    .inner_margin(Margin::symmetric(36, 26))
+                                    .show(ui, |ui| {
+                                        centered(ui, COLUMN, |ui| {
+                                            ui.spacing_mut().item_spacing = vec2(8., 0.);
+                                            settings_page_header(ui, "通用");
+                                            card_rect = ui
+                                                .scope(|ui| {
+                                                    settings_card(ui, |ui| {
+                                                        settings_row(ui, "界面语言", None, |ui| {
+                                                            ui.label("简体中文");
+                                                        });
+                                                    });
+                                                })
+                                                .response
+                                                .rect;
+                                        });
+                                    });
+                            });
+                    });
+            },
+        );
+    }
+
+    assert!(
+        (sidebar_rect.width() - SIDEBAR_DEFAULT_WIDTH).abs() <= 1.,
+        "settings sidebar should match SIDEBAR_DEFAULT_WIDTH ({SIDEBAR_DEFAULT_WIDTH}px), got {:.1}px",
+        sidebar_rect.width()
+    );
+    assert!(
+        (card_rect.width() - COLUMN).abs() <= 1.,
+        "settings card should match COLUMN ({COLUMN}px) on wide screens, got {:.1}px",
+        card_rect.width()
+    );
+    assert!(
+        (card_rect.center().x - panel_rect.center().x).abs() <= 1.,
+        "settings card should be horizontally centered in the right panel: card={:?} panel={:?}",
+        card_rect,
+        panel_rect
+    );
+
+    // When the session sidebar has been resized, settings sidebar follows its width.
+    let _ = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::SidePanel::left("sidebar")
+                .exact_width(312.)
+                .show(ctx, |_| {});
+        },
+    );
+    let _ = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ctx| {
+            assert!(
+                (settings_sidebar_width(ctx) - 312.).abs() <= 1.,
+                "settings sidebar should follow resized session sidebar width, got {:.1}px",
+                settings_sidebar_width(ctx)
+            );
+        },
     );
 }
 
@@ -494,7 +621,7 @@ mod native_restoration_tests {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         ui.allocate_ui_with_layout(vec2(300., 0.), Layout::top_down(Align::Min), |ui| {
                             ui.set_width(300.);
-                            startup_settings(ui, &mut draft, provider, true, Some(Path::new("/tmp")));
+                            startup_settings(ui, &mut draft, provider, Some(Path::new("/tmp")));
                             render_context_details(ui, None);
                             render_rewind_preview(ui, &serde_json::json!({"filesChanged":["/workspace/src/main.rs"],"insertions":2,"deletions":1}));
                             assert!(ui.min_rect().width() <= 301., "{} {}: {:?}", language.code(), provider.label(), ui.min_rect());
@@ -961,6 +1088,70 @@ mod device_tests {
 mod quota_tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn usage_timestamps_follow_the_system_timezone() {
+        const PROBE: &str = "NARO_TEST_USAGE_LOCAL_TIME";
+        if let Ok(expected) = std::env::var(PROBE) {
+            let date = std::env::var("NARO_TEST_USAGE_TIMESTAMP")
+                .unwrap()
+                .parse::<chrono::DateTime<chrono::Utc>>()
+                .unwrap();
+            assert_eq!(format_usage_time(date), expected);
+
+            let ctx = egui::Context::default();
+            setup(&ctx);
+            Language::Chinese.apply(&ctx);
+            let mut data = UsageData::default();
+            data.finish(Ok(Quota::default()));
+            data.updated = Some(date.timestamp());
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_quota_data(ui, Some(&data));
+                });
+            });
+            let label = format!("最近更新 {expected}");
+            assert!(output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == label)
+            }));
+            return;
+        }
+
+        // Run each zone in a fresh process: changing TZ in a parallel test
+        // would affect other threads and chrono caches the local timezone.
+        for (zone, timestamp, expected) in [
+            ("Asia/Hong_Kong", "2026-12-02T17:30:00Z", "2026-12-03 01:30"),
+            (
+                "America/Los_Angeles",
+                "2026-12-02T01:30:00Z",
+                "2026-12-01 17:30",
+            ),
+            ("America/New_York", "2026-03-08T06:59:00Z", "2026-03-08 01:59"),
+            ("America/New_York", "2026-03-08T07:00:00Z", "2026-03-08 03:00"),
+            ("America/New_York", "2026-11-01T05:59:00Z", "2026-11-01 01:59"),
+            ("America/New_York", "2026-11-01T06:00:00Z", "2026-11-01 01:00"),
+            ("UTC", "2026-12-02T17:30:00Z", "2026-12-02 17:30"),
+        ] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "desktop::ui::tests::quota_tests::usage_timestamps_follow_the_system_timezone",
+                    "--nocapture",
+                ])
+                .env("TZ", zone)
+                .env(PROBE, expected)
+                .env("NARO_TEST_USAGE_TIMESTAMP", timestamp)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{zone}: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
     #[test]
     fn cached_quota_keeps_the_dialog_at_the_same_height_during_refresh() {
         let ctx = egui::Context::default();
@@ -1000,14 +1191,14 @@ mod quota_tests {
             });
             (bounds, quota_visible)
         };
-        assert!(data.start(false));
+        assert!(data.start(false).is_some());
         render(&data);
         assert!(!render(&data).1);
         data.finish(Ok(quota));
         render(&data);
         let (loaded, quota_visible) = render(&data);
         assert!(quota_visible);
-        assert!(data.start(true));
+        assert!(data.start(true).is_some());
         assert_eq!(render(&data), (loaded, true));
     }
 
@@ -1494,7 +1685,7 @@ mod sidebar_tests {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         row = ui
                             .scope(|ui| {
-                                sidebar_row(ui, title, detail, true, indent, running, attention);
+                                sidebar_row_response(ui, title, detail, true, indent, running, attention);
                             })
                             .response
                             .rect;
@@ -1863,5 +2054,136 @@ fn expanded_work_panel_renders_thinking_markdown() {
     assert!(labels.clone().any(|text| text == "思考"));
     assert!(labels.clone().any(|text| text == "Checking files"));
     assert!(!labels.clone().any(|text| text.contains("**")));
+}
+
+#[cfg(test)]
+#[test]
+fn model_dropdown_inside_popup_menu_selects_option_and_collapses() {
+    let ctx = egui::Context::default();
+    setup(&ctx);
+    let screen = Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800., 600.)));
+    let models = vec![
+        crate::engine::Model {
+            id: "gpt-5.4".into(),
+            label: "GPT-5.4".into(),
+            reasoning_efforts: vec![],
+            default_reasoning_effort: None,
+            fast_mode: false,
+            default_fast_mode: None,
+        },
+        crate::engine::Model {
+            id: "gpt-5.4-mini".into(),
+            label: "GPT-5.4 Mini".into(),
+            reasoning_efforts: vec![],
+            default_reasoning_effort: None,
+            fast_mode: false,
+            default_fast_mode: None,
+        },
+    ];
+    let mut selected = "gpt-5.4".to_string();
+    let mut dropdown_open = false;
+    let mut trigger_rect = Rect::NOTHING;
+    let mut dropdown_trigger_rect = Rect::NOTHING;
+    let mut panel_height = 0.0_f32;
+    let mut panel_still_open = false;
+
+    let run = |ctx: &egui::Context,
+               events: Vec<egui::Event>,
+               selected: &mut String,
+               dropdown_open: &mut bool,
+               trigger_rect: &mut Rect,
+               dropdown_trigger_rect: &mut Rect,
+               panel_height: &mut f32,
+               panel_still_open: &mut bool| {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: screen,
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let trigger = ui.button("模型设置");
+                    *trigger_rect = trigger.rect;
+                    let dropdown_id = ui.make_persistent_id("test-composer-model-dropdown");
+                    let close_behavior = if *dropdown_open {
+                        egui::PopupCloseBehavior::IgnoreClicks
+                    } else {
+                        egui::PopupCloseBehavior::CloseOnClickOutside
+                    };
+                    let popup = egui::Popup::menu(&trigger);
+                    *panel_still_open = popup.is_open();
+                    if let Some(inner) = popup.close_behavior(close_behavior).show(|ui| {
+                        ui.set_width(300.);
+                        let label = models
+                            .iter()
+                            .find(|m| m.id == *selected)
+                            .map(|m| m.label.as_str())
+                            .unwrap_or(selected.as_str());
+                        let before = ui.cursor().min;
+                        if let Some(chosen) = model_dropdown(
+                            ui,
+                            dropdown_id,
+                            dropdown_open,
+                            label,
+                            Some(selected.as_str()),
+                            false,
+                            &models,
+                        ) {
+                            *selected = chosen;
+                        }
+                        *dropdown_trigger_rect = Rect::from_min_size(before, vec2(300., 32.));
+                    }) {
+                        *panel_height = inner.response.rect.height();
+                    }
+                });
+            },
+        );
+    };
+
+    let click = |pos: egui::Pos2| {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    };
+
+    // Open model settings popup
+    run(&ctx, vec![], &mut selected, &mut dropdown_open, &mut trigger_rect, &mut dropdown_trigger_rect, &mut panel_height, &mut panel_still_open);
+    run(&ctx, click(trigger_rect.center()), &mut selected, &mut dropdown_open, &mut trigger_rect, &mut dropdown_trigger_rect, &mut panel_height, &mut panel_still_open);
+    run(&ctx, vec![], &mut selected, &mut dropdown_open, &mut trigger_rect, &mut dropdown_trigger_rect, &mut panel_height, &mut panel_still_open);
+    assert!(panel_still_open);
+    assert!(!dropdown_open);
+    let closed_panel_height = panel_height;
+
+    // Click dropdown trigger to open floating menu without growing the parent panel
+    run(&ctx, click(dropdown_trigger_rect.center()), &mut selected, &mut dropdown_open, &mut trigger_rect, &mut dropdown_trigger_rect, &mut panel_height, &mut panel_still_open);
+    run(&ctx, vec![], &mut selected, &mut dropdown_open, &mut trigger_rect, &mut dropdown_trigger_rect, &mut panel_height, &mut panel_still_open);
+    assert!(dropdown_open);
+    assert_eq!(
+        panel_height, closed_panel_height,
+        "opening the model dropdown must not expand the parent model settings panel"
+    );
+
+    // Click the second model row inside the floating menu
+    let second_row = egui::pos2(
+        dropdown_trigger_rect.center().x,
+        dropdown_trigger_rect.bottom() + 48.,
+    );
+    run(&ctx, click(second_row), &mut selected, &mut dropdown_open, &mut trigger_rect, &mut dropdown_trigger_rect, &mut panel_height, &mut panel_still_open);
+    assert_eq!(selected, "gpt-5.4-mini");
+    assert!(!dropdown_open);
+    assert!(panel_still_open);
 }
 

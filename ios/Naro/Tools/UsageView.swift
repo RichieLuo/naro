@@ -4,11 +4,13 @@ struct UsageView: View {
     let client: NaroClient
 
     @Environment(\.naroLanguage) private var language
+    @Environment(\.scenePhase) private var scenePhase
     @State private var page = Page.tokens
     @State private var period = Period.day
     @State private var provider: String
     @State private var requestID: UUID?
     @State private var loading = false
+    @State private var manualRefresh = false
     @State private var error: String?
     @State private var confirmation = false
     @State private var resetID: String?
@@ -46,10 +48,10 @@ struct UsageView: View {
     }
 
     private var tokenWindow: JSON? {
-        client.usageReports["/usage"]?["windows"].array.first { $0["period"].string == period.rawValue }
+        client.usageReport("/usage")?["windows"].array.first { $0["period"].string == period.rawValue }
     }
 
-    private var selectedQuota: JSON? { client.usageReports["/quotas/\(provider)"] }
+    private var selectedQuota: JSON? { client.usageReport("/quotas/\(provider)") }
 
     private var hasSelectedReport: Bool {
         page == .tokens ? tokenWindow != nil : selectedQuota != nil
@@ -91,6 +93,13 @@ struct UsageView: View {
                     .accessibilityIdentifier("usage.provider")
                 }
             }
+            if let updated = client.usageUpdatedAt(selectedRequest) {
+                let time = updated.formatted(.dateTime.year().month().day().hour().minute().locale(language.locale))
+                Text(language("最近更新 {time}", ["time": time]))
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("usage.updated")
+            }
             if let error {
                 Label(language(error), systemImage: "exclamationmark.circle").foregroundStyle(.red)
             }
@@ -104,7 +113,7 @@ struct UsageView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                if loading && hasSelectedReport {
+                if loading && manualRefresh && hasSelectedReport {
                     ProgressView()
                 } else {
                     Button {
@@ -113,11 +122,13 @@ struct UsageView: View {
                         Image(systemName: "arrow.clockwise")
                             .accessibilityLabel(language(page == .tokens ? "刷新用量" : "刷新额度"))
                     }
-                    .disabled(loading || (page == .quota && provider == "codex" && resetting))
+                    .disabled((loading && !hasSelectedReport) || (page == .quota && provider == "codex" && resetting))
                 }
             }
         }
-        .task(id: selectedRequest) { await load() }
+        .task(id: scenePhase == .active ? selectedRequest : nil) {
+            if scenePhase == .active { await load() }
+        }
         .task(id: client.address) {
             resetID = UserDefaults.standard.string(forKey: resetKey)
             if resetID != nil { resetNotice = "上一次重置结果尚未确认。" }
@@ -386,19 +397,18 @@ struct UsageView: View {
     }
 
     private func load(force: Bool = false) async {
+        guard !Task.isCancelled else { return }
         let endpoint = selectedRequest
+        if !force && resetting && endpoint == "/quotas/codex" { return }
         let request = UUID()
         requestID = request
-        if !force, client.hasFreshUsageReport(endpoint) {
-            loading = false
-            error = nil
-            return
-        }
+        // Keep the last successful snapshot visible while lifecycle loads revalidate it.
         loading = true
+        manualRefresh = force
         error = nil
         defer { if requestID == request { loading = false } }
         do {
-            try await client.loadUsageReport(endpoint)
+            try await client.loadUsageReport(endpoint, quiet: !force && hasSelectedReport)
         } catch {
             guard requestID == request, selectedRequest == endpoint, !Task.isCancelled else { return }
             if endpoint == "/usage", (error as? NaroProblem)?.status == 404 {

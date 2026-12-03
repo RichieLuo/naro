@@ -1,5 +1,5 @@
 use super::*;
-use crate::engine::work::Step;
+use crate::engine::work::{Step, StepKind};
 use std::sync::mpsc;
 
 fn model_catalog(id: &str) -> ModelCatalog {
@@ -311,9 +311,9 @@ fn snapshot() -> Snapshot {
         run: RunSummary {
             id: "run".into(),
             client_message_id: None,
+            conversation_id: String::new(),
+            project_id: String::new(),
             provider: Provider::Claude,
-            active_provider: None,
-            session_id: None,
             title: "Test".into(),
             model: None,
         },
@@ -335,7 +335,35 @@ fn snapshot() -> Snapshot {
         approval: None,
         question: None,
         follow_ups: vec![],
+        saved_turn_seqs: Vec::new(),
     }
+}
+
+#[test]
+fn saved_turn_handoff_uses_turn_identity_even_when_history_already_loaded() {
+    let mut run = snapshot();
+    run.status = Status::Complete;
+    run.saved_turn_seqs = vec![2];
+    let mut history = Transcript {
+        messages: serde_json::from_value(serde_json::json!([
+            {"role": "user", "text": run.prompt, "turn_id": "turn-1"},
+            {"role": "assistant", "text": "Earlier reply", "turn_id": "turn-1"}
+        ]))
+        .unwrap(),
+        ..Transcript::default()
+    };
+    assert!(!run.appears_in(&history, 0));
+    assert!(!run.renders_saved_message(&history.messages[1]));
+
+    let mut user = history.messages[0].clone();
+    user.turn_id = Some("turn-2".into());
+    let mut assistant = history.messages[1].clone();
+    assistant.turn_id = user.turn_id.clone();
+    assistant.text.clone_from(&run.output);
+    history.messages.extend([user, assistant]);
+    assert!(run.appears_in(&history, history.messages.len()));
+    assert!(run.renders_saved_message(&history.messages[2]));
+    assert!(run.renders_saved_message(&history.messages[3]));
 }
 
 fn follow_up(id: &str, mode: SendMode) -> FollowUp {
@@ -363,8 +391,8 @@ fn test_run(cwd: PathBuf) -> Run {
         workspace: workspace::Workspace::default(),
         helper_lease_id: None,
         helper_run: false,
-        collaboration_id: None,
-        collaborations: Default::default(),
+        orchestration_token: None,
+        orchestrator: Default::default(),
         cwd,
         origin_client_id: None,
         view: Mutex::new(State {
@@ -421,19 +449,35 @@ fn elapsed_time_tracks_native_turns_and_freezes_at_completion() {
 #[test]
 fn conversation_attention_survives_restart_and_only_clears_observed_results() {
     let directory = tempfile::tempdir().unwrap();
-    let database = directory.path().join("attention.sqlite3");
+    let database = directory.path().join("naro.sqlite3");
     let open = || {
         let service = Service::default();
         let connection = rusqlite::Connection::open(&database).unwrap();
-        attention::init(&connection).unwrap();
-        *service.0.attention.lock().unwrap() = Some(connection);
+        store::init_schema(&connection).unwrap();
+        *service.0.store.lock().unwrap() = Some(connection);
         service
     };
-    let mut result = snapshot();
-    let session = "session-a";
-    result.run.session_id = Some(session.into());
-    result.status = Status::Complete;
     let service = open();
+    let project = service.ensure_project(directory.path(), Some("Demo")).unwrap();
+    let conv = service
+        .create_conversation(
+            &project.id,
+            directory.path(),
+            None,
+            "Test",
+            true,
+            Provider::Claude,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .conversation;
+    let mut result = snapshot();
+    result.run.conversation_id = conv.id.clone();
+    result.run.project_id = project.id.clone();
+    result.status = Status::Complete;
     service.record_attention(&result).unwrap();
     let first_reply = result.run.id.clone();
     result.run.id = "failure".into();
@@ -449,29 +493,25 @@ fn conversation_attention_survives_restart_and_only_clears_observed_results() {
     let activity = service.activity();
     assert!(activity.finished.is_empty());
     let [item] = activity.attention.as_slice() else {
-        panic!("expected one session with unread results");
+        panic!("expected one conversation with unread results");
     };
-    assert_eq!(item.session_id.as_deref(), Some(session));
+    assert_eq!(item.conversation_id.as_str(), conv.id.as_str());
     assert_eq!(item.unread_reply.as_deref(), Some("new-reply"));
     assert_eq!(item.unread_error.as_ref().unwrap().message, "CLI timed out");
     let read = AttentionRead {
         unread_reply: Some(first_reply),
         unread_error: Some("failure".into()),
     };
-    service
-        .acknowledge_attention(Provider::Codex, session, &read)
-        .unwrap();
-    assert!(service.activity().attention[0].unread_error.is_some());
-    service
-        .acknowledge_attention(Provider::Claude, session, &read)
-        .unwrap();
+    service.acknowledge_attention(&conv.id, &read).unwrap();
     let activity = service.activity();
-    assert_eq!(activity.attention[0].unread_reply.as_deref(), Some("new-reply"));
+    assert_eq!(
+        activity.attention[0].unread_reply.as_deref(),
+        Some("new-reply")
+    );
     assert!(activity.attention[0].unread_error.is_none());
     service
         .acknowledge_attention(
-            Provider::Claude,
-            session,
+            &conv.id,
             &AttentionRead {
                 unread_reply: Some("new-reply".into()),
                 ..Default::default()
@@ -485,8 +525,8 @@ fn conversation_attention_survives_restart_and_only_clears_observed_results() {
 fn conversation_attention_for_unbound_run_tracks_approval_and_failure_independently() {
     let service = Service::default();
     let connection = rusqlite::Connection::open_in_memory().unwrap();
-    attention::init(&connection).unwrap();
-    *service.0.attention.lock().unwrap() = Some(connection);
+    store::init_schema(&connection).unwrap();
+    *service.0.store.lock().unwrap() = Some(connection);
     let run = Arc::new(test_run(PathBuf::from("/tmp")));
     let id = uuid::Uuid::new_v4().to_string();
     let (send, receive) = mpsc::sync_channel(1);
@@ -505,7 +545,7 @@ fn conversation_attention_for_unbound_run_tracks_approval_and_failure_independen
     }
     service.0.runs.lock().unwrap().insert(id.clone(), run.clone());
     let attention = service.activity().attention.pop().unwrap();
-    assert!(attention.session_id.is_none());
+    assert!(attention.conversation_id.is_empty());
     assert_eq!(attention.run_id, id);
     assert_eq!(attention.pending_approval.unwrap().approval_id, "approval");
     let read = AttentionRead {
@@ -527,7 +567,10 @@ fn conversation_attention_for_unbound_run_tracks_approval_and_failure_independen
     }
     service.0.runs.lock().unwrap().clear();
     let activity = service.activity();
-    assert_eq!(activity.attention[0].unread_error.as_ref().unwrap().run_id, id);
+    assert_eq!(
+        activity.attention[0].unread_error.as_ref().unwrap().run_id,
+        id
+    );
     service.acknowledge_run_attention(&id, &read).unwrap();
     assert!(service.activity().attention.is_empty());
 }
@@ -540,7 +583,7 @@ fn run_activity_status_tracks_pending_input_without_exposing_contents() {
         activity(),
         serde_json::json!({
             "id": "run",
-            "session_id": null,
+            "conversation_id": "",
             "status": "running",
             "waiting_for_input": false,
             "task_title": "Original prompt",
@@ -568,13 +611,13 @@ fn run_activity_status_tracks_pending_input_without_exposing_contents() {
             },
             reply: Box::new(|_| Ok(())),
         });
-        state.info.run.session_id = Some("session".into());
+        state.info.run.conversation_id = "conv-1".into();
     }
     assert_eq!(
         activity(),
         serde_json::json!({
             "id": "run",
-            "session_id": "session",
+            "conversation_id": "conv-1",
             "status": "running",
             "waiting_for_input": true,
             "task_title": "Original prompt",
@@ -658,6 +701,30 @@ fn update_restart_waits_for_hosted_work_and_then_closes_admission() {
     );
     service.release_update_restart();
     assert!(service.reserve_update_restart());
+}
+
+#[test]
+fn shutdown_waits_for_interrupted_worker_to_finish() {
+    let service = Service::default();
+    let run = Arc::new(test_run(PathBuf::new()));
+    service.0.runs.lock().unwrap().insert("run".into(), run.clone());
+    let worker = run.clone();
+    let thread = std::thread::spawn(move || {
+        let mut revision = worker.subscribe();
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                while !worker.is_cancelled() {
+                    revision.changed().await.unwrap();
+                }
+            });
+        worker.edit(false).finish(Ok(()), true);
+    });
+
+    service.shutdown();
+    assert_eq!(run.snapshot().status, Status::Stopped);
+    thread.join().unwrap();
 }
 
 #[test]
@@ -817,29 +884,17 @@ fn helper_request(cwd: &Path, provider: Provider) -> TurnRequest {
 }
 
 #[test]
-fn helper_service_rejects_unknown_permissions_before_launch() {
-    let directory = tempfile::tempdir().unwrap();
-    let service = Service::default();
-    for provider in [Provider::Claude, Provider::Codex] {
-        let mut request = helper_request(directory.path(), provider);
-        request.options.permission_mode = Some("totally-unknown-mode".into());
-        let error = service
-            .start_collaboration_helper(request, Some("not-acquired"), None)
-            .unwrap_err();
-        assert!(!error.contains("not-acquired"), "must fail before lease/CLI: {error}");
-        assert!(service.0.runs.lock().unwrap().is_empty());
-    }
-}
-
-#[test]
-fn live_snapshot_serializes_active_provider_once() {
+fn live_snapshot_serializes_conversation_and_provider_once() {
     let mut snapshot = snapshot();
-    snapshot.run.active_provider = Some(Provider::Antigravity);
+    snapshot.run.conversation_id = "conv-1".into();
+    snapshot.run.project_id = "proj-1".into();
+    snapshot.run.provider = Provider::Antigravity;
     let wire = serde_json::to_string(&snapshot).unwrap();
-    assert_eq!(wire.matches("\"active_provider\"").count(), 1);
+    assert_eq!(wire.matches("\"provider\"").count(), 1);
+    assert_eq!(wire.matches("\"conversation_id\"").count(), 1);
     let decoded: Snapshot = serde_json::from_str(&wire).unwrap();
-    assert_eq!(decoded.run.provider, Provider::Claude);
-    assert_eq!(decoded.run.active_provider, Some(Provider::Antigravity));
+    assert_eq!(decoded.run.provider, Provider::Antigravity);
+    assert_eq!(decoded.run.conversation_id, "conv-1");
 }
 
 #[test]
@@ -910,16 +965,6 @@ fn leases_block_active_queue_and_survive_member_completion_and_stop_request() {
             .unwrap_err()
             .contains("leased")
     );
-    assert!(
-        service
-            .start_collaboration_helper(
-                helper_request(directory.path(), Provider::Codex),
-                Some("missing"),
-                None
-            )
-            .unwrap_err()
-            .contains("missing")
-    );
     let mut member = test_run(directory.path().to_owned());
     member.workspace = workspace::Workspace::resolve(directory.path(), &[]).unwrap();
     member.helper_lease_id = Some("helper".into());
@@ -989,348 +1034,6 @@ fn helper_run_cannot_use_ordinary_followups_or_persistent_approval_options() {
     assert_eq!(selected.lock().unwrap().as_deref(), Some("session"));
 }
 
-/// Run the real Service/native adapters against a local protocol fixture in a
-/// child test process. No global env mutation, account access or model requests.
-#[cfg(unix)]
-#[test]
-fn helper_member_options_reach_native_protocols_without_changing_ordinary_defaults() {
-    const PROBE: &str = "NAROLINK_TEST_MEMBER_OPTIONS";
-    if let Some(root) = std::env::var_os(PROBE).map(PathBuf::from) {
-        check_helper_member_protocols(&root);
-        return;
-    }
-    let directory = tempfile::tempdir().unwrap();
-    let root = directory.path().canonicalize().unwrap();
-    let native = root.join("native");
-    std::fs::create_dir(&native).unwrap();
-    std::fs::create_dir(root.join("source")).unwrap();
-    std::fs::write(
-        native.join("models_cache.json"),
-        r#"{"models":[{"slug":"fixture-model","tool_mode":"code","multi_agent_version":"v2"}]}"#,
-    )
-    .unwrap();
-    for name in ["claude.mjs", "codex.mjs", "antigravity.mjs"] {
-        std::fs::write(root.join(name), MEMBER_OPTIONS_CLI).unwrap();
-    }
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "service::tests::helper_member_options_reach_native_protocols_without_changing_ordinary_defaults",
-            "--nocapture",
-        ])
-        .env(PROBE, &root)
-        .env("HOME", &root)
-        .env("NAROLINK_STATE_DIR", root.join("state"))
-        .env("CLAUDE_CONFIG_DIR", &native)
-        .env("CODEX_HOME", &native)
-        .env("NAROLINK_CLAUDE_CLI", root.join("claude.mjs"))
-        .env("NAROLINK_CODEX_CLI", root.join("codex.mjs"))
-        .env("NAROLINK_AGY_CLI", root.join("antigravity.mjs"))
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-#[cfg(unix)]
-const MEMBER_OPTIONS_CLI: &str = r#"
-import {createInterface} from 'node:readline';
-import {appendFileSync} from 'node:fs';
-import {randomUUID} from 'node:crypto';
-const args = process.argv.slice(2);
-const provider = args.includes('app-server') ? 'codex' : args.includes('acp') ? 'antigravity' : 'claude';
-const log = value => appendFileSync(process.env.CODEX_HOME + '/protocol.jsonl', JSON.stringify({provider,...value}) + '\n');
-const send = value => process.stdout.write(JSON.stringify(value) + '\n');
-const rpc = (frame, result) => send({id:frame.id,result});
-const notify = (method, params) => send({method,params});
-const arg = name => args[args.indexOf(name) + 1];
-log({args, cwd: process.cwd()});
-if (args.includes('--version')) {
-  console.log(process.argv[1].endsWith('/codex.mjs') ? 'codex-cli 0.169.0 (MOCK)' : '2.1.325 (MOCK)');
-  process.exit(0);
-}
-if (args.includes('agents')) { console.log('[]'); process.exit(0); }
-let sid = args.includes('--resume') ? arg('--resume') : randomUUID();
-let opened;
-const finish = () => {
-  if (provider === 'claude') send({type:'result',subtype:'success',result:'fixture complete',session_id:sid});
-  else {
-    notify('item/completed',{threadId:sid,item:{id:'answer',type:'agentMessage',text:'fixture complete'}});
-    notify('turn/completed',{threadId:sid,turn:{id:'fixture-turn',status:'completed'}});
-  }
-};
-const configOptions = [
-  {id:'model',category:'model',currentValue:'fixture-model',options:[{value:'fixture-model',name:'Fixture'}]},
-  {id:'effort',category:'thought_level',currentValue:'low',options:[{value:'high',name:'High'}]},
-  {id:'speed',category:'speed',currentValue:'standard',options:[{value:'fast',name:'Fast'},{value:'standard',name:'Standard'}]},
-  {id:'mode',category:'mode',currentValue:'default',options:[{value:'default',name:'Default'},{value:'accept-edits',name:'Accept edits'}]},
-];
-for await (const line of createInterface({input:process.stdin})) {
-  const frame = JSON.parse(line), p = frame.params || {};
-  log({frame});
-  if (provider === 'claude') {
-    if (frame.type === 'control_request') send({type:'control_response',response:{subtype:'success',request_id:frame.request_id,response:{}}});
-    if (frame.type === 'user') {
-      send({type:'system',subtype:'init',session_id:sid,model:'fixture-reported-model',tools:[],permissionMode:arg('--permission-mode')});
-      if (frame.message.content[0].text.includes('request approval')) {
-        send({type:'control_request',request_id:'fixture-approval',request:{subtype:'can_use_tool',tool_name:'Edit',input:{file_path:'fixture.txt'}}});
-      } else finish();
-    }
-    if (frame.type === 'control_response') finish();
-    continue;
-  }
-  if (!frame.method && frame.id === 'fixture-approval') { finish(); continue; }
-  switch (frame.method) {
-    case 'initialize': rpc(frame,{protocolVersion:1}); break;
-    case 'config/read': rpc(frame,{config:{}}); break;
-    case 'project/list': rpc(frame,{data:[]}); break;
-    case 'thread/start': case 'thread/resume':
-      sid = p.threadId || sid;
-      opened = {thread:{id:sid,model:'fixture-model'},model:'fixture-model',approvalPolicy:p.approvalPolicy,
-        sandbox:{type:p.sandbox === 'read-only' ? 'readOnly' : 'workspaceWrite'}};
-      rpc(frame,opened); break;
-    case 'turn/start':
-      rpc(frame,{turn:{id:'fixture-turn'}});
-      if (p.input.some(x => x.text?.includes('request approval'))) {
-        send({id:'fixture-approval',method:'item/commandExecution/requestApproval',params:{threadId:sid,
-          turnId:'fixture-turn',command:'fixture command',availableDecisions:['acceptForSession','accept','decline']}});
-      } else finish();
-      break;
-    case 'session/new': case 'session/resume':
-      sid = p.sessionId || sid;
-      rpc(frame,{sessionId:sid,configOptions}); break;
-    case 'session/set_config_option':
-      configOptions.find(x => x.id === p.configId).currentValue = p.value;
-      rpc(frame,{configOptions}); break;
-    case 'session/prompt': rpc(frame,{stopReason:'end_turn'}); break;
-    default: if (frame.id !== undefined) rpc(frame,{});
-  }
-}
-"#;
-
-#[cfg(unix)]
-fn check_helper_member_protocols(root: &Path) {
-    let cwd = root.join("source");
-    let log_path = root.join("native/protocol.jsonl");
-    let read_log = || -> Vec<Value> {
-        std::fs::read_to_string(&log_path)
-            .unwrap_or_default()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect()
-    };
-    let service = Service::default();
-    service.acquire_helper_workspace(&cwd, "helper").unwrap();
-    // Materials tests exercise the existing inherited sandbox, never replace it.
-    let materials_available = engine::materials_only_supported();
-    for provider in Provider::ALL {
-        let modes: &[Option<&str>] = match provider {
-            Provider::Claude => &[None, Some("manual"), Some("acceptEdits"), Some("dontAsk")],
-            Provider::Codex => &[None, Some("request-approval")],
-            Provider::Antigravity => &[None, Some("default"), Some("accept-edits")],
-        };
-        for materials in [false, true] {
-            if materials && (provider == Provider::Antigravity || !materials_available) {
-                continue;
-            }
-            for &selected in modes {
-                let mut request = helper_request(&cwd, provider);
-                request.materials_only = materials;
-                request.options.model = Some("fixture-model".into());
-                request.options.reasoning_effort = Some("high".into());
-                request.options.fast_mode = Some(true);
-                request.options.permission_mode = selected.map(str::to_owned);
-                // Even conflicting supplied approval policy must not expand the
-                // helper's host-owned native approval boundary.
-                request.options.approval_policy =
-                    (provider == Provider::Codex).then(|| "never".into());
-                let asks =
-                    !materials && matches!(selected, Some("acceptEdits" | "request-approval"));
-                if asks {
-                    request.prompt = "request approval".into();
-                }
-                let start = read_log().len();
-                let summary = service
-                    .start_collaboration_helper(request, Some("helper"), None)
-                    .unwrap();
-                let run = service.run(&summary.id).unwrap();
-                wait_for_fixture_turn(&run, asks);
-                let log = read_log();
-                let entries = &log[start..];
-                match provider {
-                    Provider::Claude => {
-                        let args = entries
-                            .iter()
-                            .filter_map(|row| row["args"].as_array())
-                            .find(|args| args.iter().any(|v| v == "--permission-mode"))
-                            .unwrap();
-                        let arg =
-                            |name: &str| &args[args.iter().position(|v| v == name).unwrap() + 1];
-                        assert_eq!(
-                            arg("--permission-mode"),
-                            if materials {
-                                "dontAsk"
-                            } else {
-                                selected.unwrap_or("manual")
-                            }
-                        );
-                        assert_eq!(arg("--model"), "fixture-model");
-                        assert_eq!(arg("--effort"), "high");
-                        let settings: Value =
-                            serde_json::from_str(arg("--settings").as_str().unwrap()).unwrap();
-                        assert_eq!(settings["fastMode"], true);
-                        if materials {
-                            assert_eq!(arg("--tools"), "");
-                        }
-                        if asks {
-                            let reply = entries
-                                .iter()
-                                .find(|v| v["frame"]["type"] == "control_response")
-                                .unwrap();
-                            assert_eq!(reply["frame"]["response"]["response"]["behavior"], "allow");
-                            assert!(
-                                reply["frame"]["response"]["response"]
-                                    .get("updatedPermissions")
-                                    .is_none()
-                            );
-                        }
-                    }
-                    Provider::Codex => {
-                        for method in ["thread/start", "turn/start"] {
-                            let p = entries
-                                .iter()
-                                .find(|v| v["frame"]["method"] == method)
-                                .unwrap()["frame"]["params"]
-                                .clone();
-                            assert_eq!(p["model"], "fixture-model");
-                            if selected == Some("request-approval") && !materials {
-                                assert_eq!(p["approvalPolicy"], "on-request");
-                            } else if materials {
-                                assert_eq!(p["approvalPolicy"], "never");
-                            }
-                            if method == "thread/start" {
-                                assert_eq!(
-                                    p["sandbox"],
-                                    if materials {
-                                        "read-only"
-                                    } else {
-                                        "workspace-write"
-                                    }
-                                );
-                            } else {
-                                assert_eq!(p["effort"], "high");
-                                assert_eq!(p["serviceTier"], "priority");
-                                assert_eq!(
-                                    p["sandboxPolicy"]["type"],
-                                    if materials {
-                                        "readOnly"
-                                    } else {
-                                        "workspaceWrite"
-                                    }
-                                );
-                            }
-                            if !materials && selected == Some("request-approval") {
-                                assert_eq!(p["approvalsReviewer"], "user");
-                            }
-                        }
-                        if asks {
-                            let reply = entries
-                                .iter()
-                                .find(|v| v["frame"]["id"] == "fixture-approval")
-                                .unwrap();
-                            assert_eq!(reply["frame"]["result"]["decision"], "accept");
-                        }
-                    }
-                    Provider::Antigravity => {
-                        for (id, value) in [("effort", "high"), ("speed", "fast")] {
-                            assert!(
-                                entries
-                                    .iter()
-                                    .any(|v| v["frame"]["method"] == "session/set_config_option"
-                                        && v["frame"]["params"]["configId"] == id
-                                        && v["frame"]["params"]["value"] == value)
-                            );
-                        }
-                        let expected = selected.unwrap_or("default");
-                        let mode = entries.iter().find(|v| {
-                            v["frame"]["method"] == "session/set_config_option"
-                                && v["frame"]["params"]["configId"] == "mode"
-                        });
-                        if expected != "default" {
-                            assert_eq!(mode.unwrap()["frame"]["params"]["value"], expected);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    service.release_helper_workspace("helper").unwrap();
-    // Plain sessions keep None/default options; helper starts resolve their own native approval ceiling.
-    for provider in Provider::ALL {
-        let start = read_log().len();
-        let session_id = uuid::Uuid::new_v4().to_string();
-        service.0.recent_sessions.lock().unwrap().insert(
-            (provider, session_id.clone()),
-            Session {
-                provider,
-                id: session_id.clone(),
-                title: "existing fixture session".into(),
-                named: true,
-                cwd: cwd.clone(),
-                project_id: None,
-                model: None,
-                updated: 0,
-                preview: None,
-                rollout: Some(root.join("native/rollout.jsonl")),
-                conversation_id: None,
-                active_provider: None,
-                linked_providers: Vec::new(),
-                bindings: Default::default(),
-                worktree: None,
-            },
-        );
-        let mut request = helper_request(&cwd, provider);
-        request.session_id = Some(session_id);
-        let summary = service.start(request).unwrap();
-        let run = service.run(&summary.id).unwrap();
-        wait_for_fixture_turn(&run, false);
-        let log = read_log();
-        let entries = &log[start..];
-        assert!(run.view.lock().unwrap().composer_permission.is_none());
-        match provider {
-            Provider::Claude => {
-                let args = entries
-                    .iter()
-                    .filter_map(|v| v["args"].as_array())
-                    .find(|args| args.iter().any(|v| v == "--permission-mode"))
-                    .unwrap();
-                let pos = args.iter().position(|v| v == "--permission-mode").unwrap();
-                assert_eq!(args[pos + 1], "manual");
-                assert!(!args.iter().any(|v| v == "--effort" || v == "--model"));
-            }
-            Provider::Codex => {
-                let p = &entries
-                    .iter()
-                    .find(|v| v["frame"]["method"] == "turn/start")
-                    .unwrap()["frame"]["params"];
-                assert_eq!(p["approvalPolicy"], "never");
-                assert!(p.get("approvalsReviewer").is_none());
-                assert!(p.get("effort").is_none());
-                assert!(p.get("serviceTier").is_none());
-            }
-            Provider::Antigravity => assert!(
-                !entries
-                    .iter()
-                    .any(|v| v["frame"]["method"] == "session/set_config_option")
-            ),
-        }
-    }
-}
-
 #[cfg(unix)]
 fn wait_for_fixture_turn(run: &Arc<Run>, expect_approval: bool) {
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -1358,54 +1061,6 @@ fn wait_for_fixture_turn(run: &Arc<Run>, expect_approval: bool) {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-}
-
-#[test]
-fn native_session_cwd_and_additional_roots_cannot_bypass_helper_lease() {
-    let root = tempfile::tempdir().unwrap();
-    let leased = root.path().join("leased");
-    let elsewhere = root.path().join("elsewhere");
-    std::fs::create_dir(&leased).unwrap();
-    std::fs::create_dir(&elsewhere).unwrap();
-    let service = Service::default();
-    service.acquire_helper_workspace(&leased, "helper").unwrap();
-    let session = Session {
-        provider: Provider::Antigravity,
-        id: "native-member".into(),
-        title: "member".into(),
-        named: false,
-        cwd: leased.clone(),
-        project_id: None,
-        model: None,
-        updated: 0,
-        preview: None,
-        rollout: None,
-        conversation_id: None,
-        active_provider: None,
-        linked_providers: Vec::new(),
-        bindings: Default::default(),
-        worktree: None,
-    };
-    service
-        .0
-        .recent_sessions
-        .lock()
-        .unwrap()
-        .insert((session.provider, session.id.clone()), session.clone());
-    let mut request = helper_request(&elsewhere, session.provider);
-    request.session_id = Some(session.id.clone());
-    assert!(service.start(request).unwrap_err().contains("leased"));
-    let mut request = helper_request(&elsewhere, Provider::Codex);
-    request.additional_directories.push(leased.clone());
-    assert!(service.start(request).unwrap_err().contains("leased"));
-    let mut request = helper_request(&elsewhere, session.provider);
-    request.session_id = Some(session.id);
-    assert!(
-        service
-            .start_collaboration_helper(request, Some("helper"), None)
-            .unwrap_err()
-            .contains("different workspace")
-    );
 }
 
 #[cfg(unix)]
@@ -1459,7 +1114,7 @@ fn multi_engine_switch_queue_permissions_retry_dedup_and_restart_recovery() {
 #[cfg(unix)]
 const MULTI_ENGINE_TEST_CLI: &str = r#"#!/usr/bin/env node
 import {createInterface} from 'node:readline';
-import {appendFileSync, mkdirSync, writeFileSync} from 'node:fs';
+import {appendFileSync, mkdirSync, readFileSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
 const args = process.argv.slice(2);
 const provider = args.includes('app-server') ? 'codex' : args.includes('acp') ? 'antigravity' : 'claude';
@@ -1478,6 +1133,13 @@ if (args.includes('--version')) {
 }
 if (args.includes('agents')) { console.log('[]'); process.exit(0); }
 let sid = arg('--resume') || (provider === 'codex' ? 'codex-' + randomUUID() : provider === 'antigravity' ? 'agy-' + randomUUID() : randomUUID());
+const historyFile = id => process.env.CODEX_HOME + '/' + id + '-history.jsonl';
+const history = id => {
+  try { return readFileSync(historyFile(id), 'utf8').trim().split('\n').map(line => JSON.parse(line)); }
+  catch (error) { if (error.code === 'ENOENT') return []; throw error; }
+};
+const saveTurn = (id, entry) => appendFileSync(historyFile(id), JSON.stringify(entry) + '\n');
+const textContent = text => ({type:'text',text});
 const finishClaude = (prompt) => {
   const projDir = process.env.CLAUDE_CONFIG_DIR + '/projects/test';
   mkdirSync(projDir, {recursive: true});
@@ -1494,6 +1156,10 @@ const finishCodex = (prompt) => {
   notify('item/completed',{threadId:sid,item:{id:'cmd-1',type:'commandExecution',command:'cargo test',status:'completed',exitCode:0}});
   notify('item/completed',{threadId:sid,item:{id:'diff-1',type:'fileChange',changes:[{path:'src/lib.rs',diff:'@@ -1 +1 @@\n-a\n+b\n'}]}});
   notify('item/completed',{threadId:sid,item:{id:'answer',type:'agentMessage',text:'codex reply: ' + prompt.slice(-40)}});
+  saveTurn(sid, {id:randomUUID(),items:[
+    {type:'userMessage',id:randomUUID(),content:[textContent(prompt)]},
+    {type:'agentMessage',id:randomUUID(),text:'codex reply: ' + prompt.slice(-40)},
+  ]});
   notify('turn/completed',{threadId:sid,turn:{id:'turn-1',status:'completed'}});
 };
 let pendingPrompt = '';
@@ -1508,7 +1174,18 @@ for await (const line of createInterface({input:process.stdin})) {
     if (frame.type === 'control_request') send({type:'control_response',response:{subtype:'success',request_id:frame.request_id,response:{}}});
     if (frame.type === 'user') {
       const text = frame.message.content.find(c => c.type === 'text')?.text || '';
+      if (text.endsWith('NARO_TEST_REVIEW_EARLY_FAIL')) {
+        process.stdout.write('', () => process.exit(17));
+        continue;
+      }
       send({type:'system',subtype:'init',session_id:sid,model:arg('--model') || 'claude-sonnet-4-6',tools:[],permissionMode:arg('--permission-mode')});
+      if (text.endsWith('NARO_TEST_REVIEW_STOP') || text.endsWith('NARO_TEST_REVIEW_FAIL')) {
+        const content = [{type:'tool_use',id:'review-skill',name:'Skill',input:{skill:'code-review'}}];
+        if (text.endsWith('NARO_TEST_REVIEW_FAIL')) content.unshift({type:'text',text:'Review started, not completed.'});
+        send({type:'assistant',message:{role:'assistant',model:arg('--model') || 'claude-sonnet-4-6',content}});
+        if (text.endsWith('NARO_TEST_REVIEW_FAIL')) process.stdout.write('', () => process.exit(17));
+        continue;
+      }
       finishClaude(text);
     }
     continue;
@@ -1519,6 +1196,25 @@ for await (const line of createInterface({input:process.stdin})) {
     case 'config/read': rpc(frame,{config:{}}); break;
     case 'project/list': rpc(frame,{data:[]}); break;
     case 'thread/list': rpc(frame,{data:[]}); break;
+    case 'thread/search': {
+      const hit = id => ({thread:{id,name:'Native Codex title'},snippet:'matching text'});
+      rpc(frame,{data:[hit(p.searchTerm),hit(p.searchTerm),hit('unbound-codex')],nextCursor:'next'});
+      break;
+    }
+    case 'thread/items/list': {
+      if (p.threadId === 'codex-no-history') {
+        send({id:frame.id,error:{code:-32000,message:'history unavailable'}});
+        break;
+      }
+      const turns = history(p.threadId);
+      rpc(frame,{data:turns.reverse().flatMap(turn =>
+        turn.items.reverse().map(item => ({turnId:turn.id,item}))
+      )});
+      break;
+    }
+    case 'thread/read':
+      send({id:frame.id,error:{code:-32000,message:'history unavailable'}});
+      break;
     case 'session/list': rpc(frame,{sessions:[]}); break;
     case 'thread/start':
       sid = 'codex-' + randomUUID();
@@ -1546,13 +1242,22 @@ for await (const line of createInterface({input:process.stdin})) {
       sid = p.sessionId;
       rpc(frame,{sessionId:sid,configOptions});
       break;
+    case 'session/load':
+      for (const turn of history(p.sessionId)) {
+        notify('session/update',{sessionId:p.sessionId,update:{sessionUpdate:'user_message_chunk',content:textContent(turn.prompt)}});
+        notify('session/update',{sessionId:p.sessionId,update:{sessionUpdate:'agent_message_chunk',content:textContent(turn.reply)}});
+      }
+      rpc(frame,{configOptions});
+      break;
     case 'session/set_config_option':
       configOptions.find(x => x.id === p.configId).currentValue = p.value;
       rpc(frame,{configOptions});
       break;
     case 'session/prompt': {
       const text = (p.prompt || []).map(x => x.text || '').join('\n');
-      notify('session/update',{sessionId:sid,update:{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'agy reply: ' + text.slice(-40)}}});
+      const reply = 'agy reply: ' + text.slice(-40);
+      saveTurn(sid, {prompt:text,reply});
+      notify('session/update',{sessionId:sid,update:{sessionUpdate:'agent_message_chunk',content:textContent(reply)}});
       rpc(frame,{stopReason:'end_turn'});
       break;
     }
@@ -1579,7 +1284,7 @@ fn run_multi_engine_acceptance(root: &Path) {
         .save_permission_mode(
             Provider::Codex,
             &PermissionTarget {
-                session_id: None,
+                conversation_id: None,
                 run_id: None,
             },
             Some("request-approval"),
@@ -1589,7 +1294,7 @@ fn run_multi_engine_acceptance(root: &Path) {
         .save_permission_mode(
             Provider::Claude,
             &PermissionTarget {
-                session_id: None,
+                conversation_id: None,
                 run_id: None,
             },
             Some("acceptEdits"),
@@ -1599,86 +1304,66 @@ fn run_multi_engine_acceptance(root: &Path) {
         .save_permission_mode(
             Provider::Antigravity,
             &PermissionTarget {
-                session_id: None,
+                conversation_id: None,
                 run_id: None,
             },
             Some("accept-edits"),
         )
         .unwrap();
 
-    // Seed an existing Codex historical session (with changes & verification evidence).
+    // Seed an existing Codex native session and import it into Naro via CliImportCandidate.
     let codex_sid = "codex-existing-1".to_owned();
-    let existing = Session {
+    let seed_codex_history = |sid: &str| {
+        let prior_turn = serde_json::json!({
+            "id": "turn-initial",
+            "items": [
+                {"id":"initial-user","type":"userMessage","content":[
+                    {"type":"text","text":"Fix token refresh bug and keep backward compat"}
+                ]},
+                {"id":"cmd-initial","type":"commandExecution","command":"cargo test auth","status":"completed","exitCode":0},
+                {"id":"diff-initial","type":"fileChange","status":"completed","changes":[
+                    {"path":"src/auth.rs","diff":"@@ -1 +1 @@\n-a\n+b\n"}
+                ]},
+                {"id":"initial-reply","type":"agentMessage","text":"Updated src/auth.rs. Add edge-case tests next."}
+            ]
+        });
+        std::fs::write(
+            root.join("native").join(format!("{sid}-history.jsonl")),
+            format!("{prior_turn}\n"),
+        )
+        .unwrap();
+    };
+    seed_codex_history(&codex_sid);
+    let make_codex_candidate = |sid: &str| CliImportCandidate {
         provider: Provider::Codex,
-        id: codex_sid.clone(),
+        native_session_id: sid.to_owned(),
         title: "Refactor auth middleware".into(),
         named: true,
         cwd: cwd.clone(),
-        project_id: Some("proj-auth".into()),
         model: Some("gpt-5.4".into()),
-        updated: 1_700_000_000,
         preview: Some("Fix token refresh bug".into()),
-        rollout: None,
-        conversation_id: None,
-        active_provider: None,
-        linked_providers: Vec::new(),
-        bindings: Default::default(),
         worktree: None,
+        updated_at: 1_700_000_000,
+        already_imported: false,
+        imported_conversation_id: None,
+        rollout: None,
+        native_project_id: None,
     };
-    service
-        .0
-        .recent_sessions
-        .lock()
-        .unwrap()
-        .insert((Provider::Codex, codex_sid.clone()), existing.clone());
-    let mut turn1_work = Work::default();
-    turn1_work.changes.push(crate::engine::work::FileChange {
-        path: "src/auth.rs".into(),
-        added: 12,
-        removed: 3,
-        diff: String::new(),
-        truncated: false,
-    });
-    turn1_work.steps.push(crate::engine::work::Step {
-        id: "cmd-initial".into(),
-        kind: StepKind::Command,
-        status: StepStatus::Complete,
-        after: None,
-        text_offset: None,
-        text: "cargo test auth".into(),
-        exit_code: Some(0),
-        operation: None,
-    });
-    turn1_work.plan.push(crate::engine::work::PlanStep {
-        step: "Add edge-case tests".into(),
-        status: "pending".into(),
-    });
-    let mut msg1_user = crate::engine::Message::new(Role::User, "Fix token refresh bug and keep backward compat".into());
-    msg1_user.provider = Some(Provider::Codex);
-    let mut msg1_asst = crate::engine::Message::new(Role::Assistant, "Updated src/auth.rs and ran cargo test auth.".into());
-    msg1_asst.provider = Some(Provider::Codex);
-    msg1_asst.model = Some("gpt-5.4".into());
-    msg1_asst.work = turn1_work;
-    service.0.transcripts.lock().unwrap().insert(
-        (Provider::Codex, codex_sid.clone()),
-        (
-            Instant::now(),
-            Transcript {
-                messages: vec![msg1_user, msg1_asst],
-                agents: None,
-                model: Some("gpt-5.4".into()),
-                warning: None,
-                revision: None,
-            },
-        ),
-    );
+    let imported_conv = service
+        .import_cli_session(&make_codex_candidate(&codex_sid))
+        .unwrap();
+    let conv_id = imported_conv.id.clone();
+    // Importing the same native session again deduplicates and returns the same Naro conversation.
+    let imported_again = service
+        .import_cli_session(&make_codex_candidate(&codex_sid))
+        .unwrap();
+    assert_eq!(imported_again.id, conv_id);
 
-    // 1. Switch existing Codex session -> Claude Code (first switch).
+    // 1. Switch imported Naro conversation -> Claude Code (first switch).
     let claude_msg_id = uuid::Uuid::new_v4();
     let req_claude: TurnRequest = serde_json::from_value(serde_json::json!({
         "provider": "claude",
-        "conversation_provider": "codex",
-        "conversation_session_id": codex_sid,
+        "conversation_id": conv_id,
         "client_message_id": claude_msg_id,
         "cwd": cwd,
         "model": "claude-sonnet-4-6",
@@ -1686,10 +1371,10 @@ fn run_multi_engine_acceptance(root: &Path) {
         "images": []
     }))
     .unwrap();
+
     let summary_claude = service.start(req_claude.clone()).unwrap();
-    assert_eq!(summary_claude.provider, Provider::Codex);
-    assert_eq!(summary_claude.active_provider, Some(Provider::Claude));
-    assert_eq!(summary_claude.session_id.as_deref(), Some(codex_sid.as_str()));
+    assert_eq!(summary_claude.provider, Provider::Claude);
+    assert_eq!(summary_claude.conversation_id, conv_id);
     let run_claude = service.run(&summary_claude.id).unwrap();
     wait_for_fixture_turn(&run_claude, false);
 
@@ -1725,23 +1410,22 @@ fn run_multi_engine_acceptance(root: &Path) {
         .unwrap();
     assert_eq!(claude_args[perm_pos + 1], "acceptEdits");
 
-    // Verify conversation bindings & single sidebar record (secondary Claude session hidden!).
-    let conv_session = service.session(Provider::Codex, &codex_sid).unwrap();
-    assert_eq!(conv_session.active_provider, Some(Provider::Claude));
-    assert_eq!(conv_session.project_id.as_deref(), Some("proj-auth"));
-    let claude_native_sid = conv_session.bindings.get(&Provider::Claude).unwrap().clone();
-    let claude_inv = service.inventory(Provider::Claude, true).unwrap();
-    assert!(
-        !claude_inv.sessions.iter().any(|s| s.id == claude_native_sid),
-        "secondary bound Claude session must not duplicate sidebar"
-    );
+    // Verify Naro conversation metadata & internal bindings.
+    let conv_record = service.conversation_record(&conv_id).unwrap().unwrap();
+    assert_eq!(conv_record.conversation.last_provider, Provider::Claude);
+    assert_eq!(conv_record.conversation.project_id, imported_conv.project_id);
+    let claude_native_sid = conv_record
+        .bindings
+        .get(&Provider::Claude)
+        .unwrap()
+        .session_id
+        .clone();
 
     // 2. Switch back to Codex (WAIT_APPROVAL) and while running queue Antigravity + Claude Code!
     let log_before_codex = read_log().len();
     let req_codex: TurnRequest = serde_json::from_value(serde_json::json!({
         "provider": "codex",
-        "conversation_provider": "codex",
-        "conversation_session_id": codex_sid,
+        "conversation_id": conv_id,
         "client_message_id": uuid::Uuid::new_v4(),
         "cwd": cwd,
         "model": "gpt-5.4",
@@ -1871,19 +1555,23 @@ fn run_multi_engine_acceptance(root: &Path) {
     // 3. Restart recovery: drop Service and create a brand-new Service pointing at same state dir!
     drop(service);
     let restarted = Service::default();
-    let restored_session = restarted.session(Provider::Codex, &codex_sid).unwrap();
-    assert_eq!(restored_session.bindings.len(), 3);
+    let restored_record = restarted.conversation_record(&conv_id).unwrap().unwrap();
+    assert_eq!(restored_record.bindings.len(), 3);
     assert_eq!(
-        restored_session.bindings.get(&Provider::Claude).map(String::as_str),
+        restored_record
+            .bindings
+            .get(&Provider::Claude)
+            .map(|b| b.session_id.as_str()),
         Some(claude_native_sid.as_str())
     );
-    let agy_native_sid = restored_session
+    let agy_native_sid = restored_record
         .bindings
         .get(&Provider::Antigravity)
         .unwrap()
+        .session_id
         .clone();
-    let transcript = restarted.transcript(&restored_session, true).unwrap();
-    let cached = restarted.cached_transcript(Provider::Codex, &codex_sid).unwrap();
+    let transcript = restarted.transcript(&conv_id, true).unwrap();
+    let cached = restarted.cached_transcript(&conv_id).unwrap();
     assert_eq!(cached.revision, transcript.revision);
     assert_eq!(cached.messages.len(), transcript.messages.len());
     let assistant_providers: Vec<Option<Provider>> = transcript
@@ -1911,12 +1599,22 @@ fn run_multi_engine_acceptance(root: &Path) {
             .all(|m| !m.text.contains("[Naro 跨引擎"))
     );
 
+    // Unified cross-engine full-text search finds turns across Codex / Claude / Antigravity!
+    let search_hits = restarted
+        .search_conversations("Polish docs with Claude", false, 20)
+        .unwrap();
+    assert_eq!(search_hits.hits.len(), 1);
+    assert_eq!(search_hits.hits[0].conversation.id, conv_id);
+    let occ = restarted
+        .conversation_occurrences(&conv_id, "Polish docs with Claude")
+        .unwrap();
+    assert!(!occ.occurrences.is_empty());
+
     // Continuing on Antigravity after restart resumes the persisted agy_native_sid!
     let log_before_restart_agy = read_log().len();
     let req_agy_resume: TurnRequest = serde_json::from_value(serde_json::json!({
         "provider": "antigravity",
-        "conversation_provider": "codex",
-        "conversation_session_id": codex_sid,
+        "conversation_id": conv_id,
         "client_message_id": uuid::Uuid::new_v4(),
         "cwd": cwd,
         "model": "agy-pro",
@@ -1927,7 +1625,7 @@ fn run_multi_engine_acceptance(root: &Path) {
     let summary_agy = restarted.start(req_agy_resume).unwrap();
     let run_agy = restarted.run(&summary_agy.id).unwrap();
     wait_for_fixture_turn(&run_agy, false);
-    let updated = restarted.transcript(&restored_session, false).unwrap();
+    let updated = restarted.transcript(&conv_id, false).unwrap();
     assert_ne!(updated.revision, cached.revision);
     assert_eq!(updated.messages.len(), cached.messages.len() + 2);
     let log_restart = &read_log()[log_before_restart_agy..];
@@ -1937,56 +1635,49 @@ fn run_multi_engine_acceptance(root: &Path) {
             && row["frame"]["params"]["sessionId"] == agy_native_sid
     }));
 
-    // 4. Worktree continuity: existing Claude Code worktree session -> switch to Codex runs in same worktree cwd & preserves worktree after restart.
+    // 4. Worktree continuity: imported Claude Code worktree session -> switch to Codex runs in same worktree cwd & preserves worktree after restart.
     let wt_cwd = root.join("worktrees/feat-auth");
     std::fs::create_dir_all(&wt_cwd).unwrap();
-    let claude_wt_sid = "claude-wt-existing-1".to_owned();
-    let wt_session = Session {
-        provider: Provider::Claude,
-        id: claude_wt_sid.clone(),
-        title: "Worktree refactor".into(),
-        named: true,
-        cwd: wt_cwd.clone(),
-        project_id: Some("proj-auth".into()),
-        model: Some("claude-sonnet-4-6".into()),
-        updated: 1_700_000_100,
-        preview: Some("Initial worktree change".into()),
-        rollout: None,
-        conversation_id: None,
-        active_provider: None,
-        linked_providers: Vec::new(),
-        bindings: Default::default(),
-        worktree: Some("feat-auth".into()),
-    };
-    restarted
-        .0
-        .recent_sessions
-        .lock()
-        .unwrap()
-        .insert((Provider::Claude, claude_wt_sid.clone()), wt_session);
-    let mut wt_u = crate::engine::Message::new(Role::User, "Work inside feat-auth worktree".into());
-    wt_u.provider = Some(Provider::Claude);
-    let mut wt_a = crate::engine::Message::new(Role::Assistant, "Updated worktree files.".into());
-    wt_a.provider = Some(Provider::Claude);
-    wt_a.model = Some("claude-sonnet-4-6".into());
-    restarted.0.transcripts.lock().unwrap().insert(
-        (Provider::Claude, claude_wt_sid.clone()),
-        (
-            Instant::now(),
-            Transcript {
-                messages: vec![wt_u, wt_a],
-                agents: None,
-                model: Some("claude-sonnet-4-6".into()),
-                warning: None,
-                revision: None,
-            },
-        ),
-    );
+    let claude_wt_sid = uuid::Uuid::new_v4().to_string();
+    let project_dir = root.join("native/projects/test");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    let wt_history = [
+        serde_json::json!({
+            "uuid": "worktree-user", "type": "user", "cwd": wt_cwd,
+            "message": {"role": "user", "content": "Work inside feat-auth worktree"}
+        }),
+        serde_json::json!({
+            "uuid": "worktree-reply", "parentUuid": "worktree-user", "type": "assistant",
+            "cwd": wt_cwd, "message": {"role": "assistant", "model": "claude-sonnet-4-6",
+            "content": [{"type":"text","text":"Updated worktree files."}]}
+        }),
+    ];
+    std::fs::write(
+        project_dir.join(format!("{claude_wt_sid}.jsonl")),
+        format!("{}\n{}\n", wt_history[0], wt_history[1]),
+    )
+    .unwrap();
+    let wt_conv = restarted
+        .import_cli_session(&CliImportCandidate {
+            provider: Provider::Claude,
+            native_session_id: claude_wt_sid.clone(),
+            title: "Worktree refactor".into(),
+            named: true,
+            cwd: wt_cwd.clone(),
+            model: Some("claude-sonnet-4-6".into()),
+            preview: Some("Initial worktree change".into()),
+            worktree: Some("feat-auth".into()),
+            updated_at: 1_700_000_100,
+            already_imported: false,
+            imported_conversation_id: None,
+            rollout: None,
+            native_project_id: None,
+        })
+        .unwrap();
     let log_before_wt = read_log().len();
     let req_wt_codex: TurnRequest = serde_json::from_value(serde_json::json!({
         "provider": "codex",
-        "conversation_provider": "claude",
-        "conversation_session_id": claude_wt_sid,
+        "conversation_id": wt_conv.id,
         "client_message_id": uuid::Uuid::new_v4(),
         "cwd": wt_cwd,
         "model": "gpt-5.4",
@@ -2007,7 +1698,7 @@ fn run_multi_engine_acceptance(root: &Path) {
                 .is_some_and(|p| p == wt_canon)
     }));
     let restarted2 = Service::default();
-    let restored_wt = restarted2.session(Provider::Claude, &claude_wt_sid).unwrap();
+    let restored_wt = restarted2.conversation(&wt_conv.id).unwrap().unwrap();
     assert_eq!(restored_wt.worktree.as_deref(), Some("feat-auth"));
     assert_eq!(restored_wt.cwd, wt_cwd);
     assert_eq!(restored_wt.title, "Worktree refactor");
@@ -2025,7 +1716,7 @@ fn run_multi_engine_acceptance(root: &Path) {
     let sum_agy0 = restarted2.start(agy_start_req).unwrap();
     let run_agy0 = restarted2.run(&sum_agy0.id).unwrap();
     wait_for_fixture_turn(&run_agy0, false);
-    let agy_root_sid = run_agy0.snapshot().run.session_id.expect("antigravity session id");
+    let agy_conv_id = sum_agy0.conversation_id.clone();
 
     // Temporarily move claude.mjs away so Claude Code is unavailable.
     let claude_bin = root.join("claude.mjs");
@@ -2039,16 +1730,12 @@ fn run_multi_engine_acceptance(root: &Path) {
         0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
         0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
     ];
-    let image = crate::engine::attachments::ImageAttachment::from_bytes(
-        "diagram.png",
-        &png_bytes,
-    )
-    .unwrap();
+    let image =
+        crate::engine::attachments::ImageAttachment::from_bytes("diagram.png", &png_bytes).unwrap();
     let retry_cmid = uuid::Uuid::new_v4();
     let req_fail_then_retry: TurnRequest = serde_json::from_value(serde_json::json!({
         "provider": "claude",
-        "conversation_provider": "antigravity",
-        "conversation_session_id": agy_root_sid,
+        "conversation_id": agy_conv_id,
         "client_message_id": retry_cmid,
         "cwd": cwd,
         "model": "claude-sonnet-4-6",
@@ -2079,8 +1766,7 @@ fn run_multi_engine_acceptance(root: &Path) {
     assert_eq!(dedup_retry.id, sum_retry.id);
 
     // Unified transcript includes the stored image on the retried Claude turn!
-    let agy_session = restarted2.session(Provider::Antigravity, &agy_root_sid).unwrap();
-    let agy_transcript = restarted2.transcript(&agy_session, true).unwrap();
+    let agy_transcript = restarted2.transcript(&agy_conv_id, true).unwrap();
     assert!(
         agy_transcript
             .messages
@@ -2088,4 +1774,417 @@ fn run_multi_engine_acceptance(root: &Path) {
             .any(|m| m.role == Role::User && m.text.contains("Inspect this screenshot") && !m.attachments.is_empty()),
         "retried turn should preserve attached image in unified transcript"
     );
+
+    // 6. Interrupted reviews must remain durable before a later successful message,
+    // including tool-only replies, early CLI EOF, and a queued engine switch.
+    for (index, marker, expected_status, stored_status, queued) in [
+        (0, "NARO_TEST_REVIEW_STOP", Status::Stopped, "stopped", false),
+        (1, "NARO_TEST_REVIEW_FAIL", Status::Failed, "failed", false),
+        (2, "NARO_TEST_REVIEW_EARLY_FAIL", Status::Failed, "failed", false),
+        (3, "NARO_TEST_REVIEW_STOP", Status::Stopped, "stopped", true),
+    ] {
+        let sid = format!("codex-interrupted-review-{index}");
+        seed_codex_history(&sid);
+        let review_conv = restarted2
+            .import_cli_session(&make_codex_candidate(&sid))
+            .unwrap();
+        let review = format!("你来审查一下这一轮的代码 {marker}");
+        let review_id = uuid::Uuid::new_v4();
+        let request: TurnRequest = serde_json::from_value(serde_json::json!({
+            "provider": if queued { "codex" } else { "claude" },
+            "conversation_id": review_conv.id,
+            "client_message_id": if queued { uuid::Uuid::new_v4() } else { review_id },
+            "cwd": cwd,
+            "permission_mode": if queued { "request-approval" } else { "acceptEdits" },
+            "prompt": if queued { "WAIT_APPROVAL before queued review" } else { &review },
+        }))
+        .unwrap();
+        let summary = restarted2.start(request).unwrap();
+        let run = restarted2.run(&summary.id).unwrap();
+        if queued {
+            run.follow_up(FollowUpRequest {
+                mode: SendMode::Queue,
+                provider: Some(Provider::Claude),
+                client_message_id: Some(review_id),
+                prompt: review.clone(),
+                options: None,
+                images: Vec::new(),
+            })
+            .unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let snapshot = run.snapshot();
+            if let Some(approval) = snapshot.approval {
+                assert!(queued);
+                run.approve_option(&approval.id, "accept").unwrap();
+            }
+            if expected_status == Status::Stopped
+                && snapshot
+                    .work
+                    .steps
+                    .iter()
+                    .chain(snapshot.follow_ups.iter().flat_map(|entry| &entry.work.steps))
+                    .any(|step| step.id == "review-skill")
+            {
+                run.stop();
+            }
+            if snapshot.status != Status::Running {
+                assert_eq!(snapshot.status, expected_status, "{:?}", snapshot.error);
+                break;
+            }
+            if Instant::now() >= deadline {
+                run.stop();
+                panic!("interrupted review fixture timed out: {marker}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let reopened = Service::default();
+        let linked = reopened
+            .conversation_record(&review_conv.id)
+            .unwrap()
+            .unwrap();
+        let review_native = linked
+            .bindings
+            .get(&Provider::Claude)
+            .map(|binding| binding.session_id.clone());
+        let transcript = reopened.transcript(&review_conv.id, true).unwrap();
+        assert!(
+            transcript
+                .messages
+                .iter()
+                .any(|message| message.role == Role::User && message.text == review),
+            "{marker}: interrupted user prompt vanished"
+        );
+        if marker != "NARO_TEST_REVIEW_EARLY_FAIL" {
+            assert!(
+                transcript.messages.iter().any(|message| {
+                    message.work.steps.iter().any(|step| {
+                        step.id == "review-skill"
+                            && step.status == engine::work::StepStatus::Interrupted
+                    })
+                }),
+                "{marker}: partial tool work vanished"
+            );
+        }
+        let (status, error): (String, Option<String>) = {
+            let db = reopened.db().unwrap();
+            db.as_ref()
+                .unwrap()
+                .query_row(
+                    "SELECT status, error FROM conversation_turns WHERE conversation_id = ?1 AND client_message_id = ?2",
+                    rusqlite::params![&review_conv.id, review_id.to_string()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap()
+        };
+        assert_eq!(status, stored_status);
+        assert_eq!(error.is_some(), expected_status == Status::Failed);
+        let next: TurnRequest = serde_json::from_value(serde_json::json!({
+            "provider": "claude",
+            "conversation_id": review_conv.id,
+            "client_message_id": uuid::Uuid::new_v4(),
+            "cwd": cwd,
+            "prompt": "显示UTC时间做什么？",
+        }))
+        .unwrap();
+        let next_summary = reopened.start(next).unwrap();
+        wait_for_fixture_turn(&reopened.run(&next_summary.id).unwrap(), false);
+        let fresh = Service::default();
+        let rec = fresh.conversation_record(&review_conv.id).unwrap().unwrap();
+        if let Some(native_sid) = review_native {
+            assert_eq!(
+                rec.bindings
+                    .get(&Provider::Claude)
+                    .map(|b| b.session_id.as_str()),
+                Some(native_sid.as_str())
+            );
+        }
+        let history = fresh.transcript(&review_conv.id, true).unwrap();
+        let prompts: Vec<_> = history
+            .messages
+            .iter()
+            .filter(|message| message.role == Role::User)
+            .map(|message| message.text.as_str())
+            .collect();
+        assert_eq!(
+            prompts[prompts.len() - 2..],
+            [review.as_str(), "显示UTC时间做什么？"]
+        );
+        assert_eq!(
+            prompts.iter().filter(|prompt| **prompt == review).count(),
+            1
+        );
+        assert_eq!(
+            fresh.transcript(&review_conv.id, false).unwrap().messages.len(),
+            history.messages.len()
+        );
+    }
+
+    // 7. First cross-engine message queued on an imported conversation with no UI history cached.
+    let queue_sid = "codex-queue-first-switch";
+    seed_codex_history(queue_sid);
+    let queue_conv = restarted2
+        .import_cli_session(&make_codex_candidate(queue_sid))
+        .unwrap();
+    assert!(restarted2.cached_transcript(&queue_conv.id).is_none());
+    let origin_message_id = uuid::Uuid::new_v4();
+    let queue_source: TurnRequest = serde_json::from_value(serde_json::json!({
+        "provider": "codex",
+        "conversation_id": queue_conv.id,
+        "client_message_id": origin_message_id,
+        "cwd": cwd,
+        "model": "gpt-5.4",
+        "permission_mode": "request-approval",
+        "prompt": "WAIT_APPROVAL latest source requirement"
+    }))
+    .unwrap();
+    let queue_summary = restarted2.start(queue_source).unwrap();
+    let queue_run = restarted2.run(&queue_summary.id).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let approval = loop {
+        let snapshot = queue_run.snapshot();
+        if let Some(approval) = snapshot.approval {
+            break approval;
+        }
+        assert_eq!(snapshot.status, Status::Running, "{:?}", snapshot.error);
+        assert!(
+            Instant::now() < deadline,
+            "waiting for first-switch queued fixture"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let queued_log_start = read_log().len();
+    queue_run
+        .follow_up(FollowUpRequest {
+            mode: SendMode::Queue,
+            provider: Some(Provider::Claude),
+            client_message_id: Some(uuid::Uuid::new_v4()),
+            prompt: "Continue the previous work".into(),
+            options: None,
+            images: Vec::new(),
+        })
+        .unwrap();
+    queue_run.approve_option(&approval.id, "accept").unwrap();
+    wait_for_fixture_turn(&queue_run, false);
+    assert_eq!(queue_run.snapshot().run.conversation_id, queue_conv.id);
+    let queued_log = read_log();
+    let queued_prompt = queued_log[queued_log_start..]
+        .iter()
+        .find(|row| row["provider"] == "claude" && row["frame"]["type"] == "user")
+        .unwrap()["frame"]["message"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(queued_prompt.contains("Fix token refresh bug and keep backward compat"));
+    assert!(queued_prompt.contains("latest source requirement"));
+    let persisted = Service::default();
+    assert!(
+        persisted
+            .completed_client_message_seq(&queue_conv.id, origin_message_id)
+            .unwrap()
+            .is_some()
+    );
+    let messages = persisted.transcript(&queue_conv.id, false).unwrap().messages;
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|message| message.role == Role::User)
+            .count(),
+        3
+    );
+}
+
+#[test]
+fn naro_store_resolves_git_worktree_to_main_project_root_and_supports_crud() {
+    let dir = tempfile::tempdir().unwrap();
+    let main_repo = dir.path().join("my-repo");
+    let git_dir = main_repo.join(".git");
+    let wt_git_dir = git_dir.join("worktrees").join("feat-x");
+    let wt_dir = dir.path().join("my-repo-feat-x");
+    std::fs::create_dir_all(&wt_git_dir).unwrap();
+    std::fs::create_dir_all(&wt_dir).unwrap();
+    std::fs::write(wt_git_dir.join("commondir"), "../..\n").unwrap();
+    std::fs::write(
+        wt_dir.join(".git"),
+        format!("gitdir: {}\n", wt_git_dir.display()),
+    )
+    .unwrap();
+
+    let resolved_main = store::resolve_project_root(&main_repo);
+    let resolved_wt = store::resolve_project_root(&wt_dir);
+    assert_eq!(resolved_main, resolved_wt);
+
+    let service = Service::default();
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    store::init_schema(&conn).unwrap();
+    *service.0.store.lock().unwrap() = Some(conn);
+
+    let p1 = service.ensure_project(&main_repo, None).unwrap();
+    let p2 = service.ensure_project(&wt_dir, None).unwrap();
+    assert_eq!(p1.id, p2.id, "worktree must group into main repo project");
+    assert_eq!(p1.name, "my-repo");
+
+    let renamed = service
+        .update_project(
+            &p1.id,
+            &ProjectPatch {
+                name: Some("Renamed Repo".into()),
+                pinned: Some(true),
+                archived: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(renamed.name, "Renamed Repo");
+    assert!(renamed.pinned);
+
+    let conv = service
+        .create_conversation(
+            &p1.id,
+            &wt_dir,
+            Some("feat-x"),
+            "Feature work",
+            true,
+            Provider::Codex,
+            Some("gpt-5.4"),
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .conversation;
+    let patched = service
+        .update_conversation(
+            &conv.id,
+            &ConversationPatch {
+                title: Some("Renamed feature".into()),
+                pinned: Some(true),
+                archived: None,
+                cwd: None,
+                worktree: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(patched.title, "Renamed feature");
+    assert!(patched.pinned);
+
+    // Deleting a project cascades to its conversations without touching disk files!
+    service.delete_project(&p1.id).unwrap();
+    assert!(service.projects(true).unwrap().is_empty());
+    assert!(service.conversation(&conv.id).unwrap().is_none());
+    assert!(main_repo.exists());
+    assert!(wt_dir.exists());
+}
+
+#[test]
+fn naro_store_supports_chinese_english_full_text_search_occurrences_and_cascade_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = Service::default();
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    store::init_schema(&conn).unwrap();
+    *service.0.store.lock().unwrap() = Some(conn);
+
+    let project = service.ensure_project(dir.path(), Some("搜索测试")).unwrap();
+    let conv = service
+        .create_conversation(
+            &project.id,
+            dir.path(),
+            None,
+            "多引擎联调",
+            true,
+            Provider::Codex,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .conversation;
+    service
+        .record_conversation_turn(
+            &conv.id,
+            store::NewTurnRecord {
+                provider: Provider::Codex,
+                native_session_id: "native-codex-1",
+                model: Some("gpt-5.4"),
+                reasoning_effort: None,
+                fast_mode: None,
+                client_message_id: Some(uuid::Uuid::new_v4()),
+                user_text: "请帮我排查登录态刷新失败的原因",
+                local_files: &[],
+                images: &[],
+                assistant_text: "已定位到 token 过期窗口计算错误，并修复了 refreshAuthMiddleware。",
+                assistant_work: &Work::default(),
+                status: "complete",
+                error: None,
+            },
+        )
+        .unwrap();
+    service
+        .save_permission_mode(
+            Provider::Codex,
+            &PermissionTarget {
+                conversation_id: Some(conv.id.clone()),
+                run_id: None,
+            },
+            Some("full-access"),
+        )
+        .unwrap();
+
+    let zh_hits = service.search_conversations("登录态刷新", false, 10).unwrap();
+    assert_eq!(zh_hits.hits.len(), 1);
+    assert_eq!(zh_hits.hits[0].conversation.id, conv.id);
+    assert_eq!(zh_hits.hits[0].project_name, "搜索测试");
+
+    let en_hits = service
+        .search_conversations("refreshauthmiddleware", false, 10)
+        .unwrap();
+    assert_eq!(en_hits.hits.len(), 1);
+
+    let occ = service
+        .conversation_occurrences(&conv.id, "refreshAuthMiddleware")
+        .unwrap();
+    assert_eq!(occ.occurrences.len(), 1);
+    assert_eq!(occ.occurrences[0].turn_seq, 1);
+
+    // Archive hides from active search, shows in archived search.
+    service
+        .update_conversation(
+            &conv.id,
+            &ConversationPatch {
+                archived: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        service
+            .search_conversations("登录态刷新", false, 10)
+            .unwrap()
+            .hits
+            .is_empty()
+    );
+    assert_eq!(
+        service
+            .search_conversations("登录态刷新", true, 10)
+            .unwrap()
+            .hits
+            .len(),
+        1
+    );
+
+    // Cascade delete removes conversation, turns, and per-conversation permissions.
+    service.delete_conversation(&conv.id).unwrap();
+    assert!(service.conversation(&conv.id).unwrap().is_none());
+    let perm_rows: i64 = service
+        .db()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM conversation_permissions WHERE scope = ?1",
+            [&conv.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(perm_rows, 0);
 }

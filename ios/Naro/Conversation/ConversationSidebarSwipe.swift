@@ -100,6 +100,7 @@ private final class SidebarSwipeRecognizer: UIGestureRecognizer {
     private var origin: CGPoint = .zero
     private var dragging = false
     private var samples: [Sample] = []
+    private let horizontalRatio: CGFloat = 1.5
 
     private struct Sample {
         let x: CGFloat
@@ -157,16 +158,16 @@ private final class SidebarSwipeRecognizer: UIGestureRecognizer {
         let dx = direction.distance(point.x - origin.x)
         let dy = abs(point.y - origin.y)
         let opening = direction == .right
-        let verticalSlop: CGFloat = opening ? 18 : 12
-        let movementAllowed = opening && dragging || (dx > -12 && (dy < verticalSlop || dy < dx))
-        guard !hasOtherActiveTouches(in: event, besides: tracking), movementAllowed else {
+        let isHorizontal = dx >= horizontalRatio * dy
+        // Keep checking an opening drag so a turn into vertical scrolling cancels it.
+        guard !hasOtherActiveTouches(in: event, besides: tracking), dx > -12,
+              dy < 12 || (opening ? isHorizontal : dy < dx) else {
             failDrag()
             return
         }
         recordPosition(point.x, at: tracking.timestamp)
-        let minimumDistance: CGFloat = opening ? 10 : 12
-        let horizontalRatio: CGFloat = opening ? 1.25 : 1.5
-        guard dragging || (dx >= minimumDistance && dx >= horizontalRatio * dy) else { return }
+        let minimumDistance: CGFloat = opening ? 16 : 12
+        guard dragging || (dx >= minimumDistance && isHorizontal) else { return }
         if opening, !dragging, textSelectionOwns(tracking) ||
             view?.window.map({ hasSelectionHandle(near: origin, in: $0) }) == true {
             failDrag()
@@ -187,7 +188,7 @@ private final class SidebarSwipeRecognizer: UIGestureRecognizer {
         let dx = direction.distance(point.x - origin.x)
         let dy = abs(point.y - origin.y)
         guard dragging, !hasOtherActiveTouches(in: event, besides: tracking), dx > 0,
-              direction == .right || dx >= 1.5 * dy else {
+              dx >= horizontalRatio * dy else {
             failDrag()
             return
         }

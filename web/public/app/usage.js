@@ -11,6 +11,7 @@ export function createUsageModule({
   drawer,
   element,
   engines,
+  getUsageIdentity,
   narrowLayout,
   notice,
   providers,
@@ -31,8 +32,11 @@ export function createUsageModule({
   let tokenRequest = 0;
   const usageReports = new Map();
   const usageRequests = new Map();
-  const usageRefreshInterval = 30_000;
+  const usagePaths = ["/usage", ...providers.map(id => "/quotas/" + id)];
+  let usageStorageKey;
+  let usagePairing;
   let quotaDate;
+  let usageDate;
   let quotaAmount;
   let quotaProvider = "codex";
   let quotaRequest = 0;
@@ -43,7 +47,7 @@ export function createUsageModule({
   const quotaResetKey = "narolink.quota-reset" + devicePrefix;
 
   function syncQuotaPage() {
-    const section = paired ? {"#usage": "tokens", "#quota": "quota"}[location.hash] ?? null : null;
+    const section = getPaired() ? {"#usage": "tokens", "#quota": "quota"}[location.hash] ?? null : null;
     if (section === usageSection) return;
     const open = section !== null;
     const entering = open && !usageSection;
@@ -86,6 +90,18 @@ export function createUsageModule({
     }
   }
 
+  function refreshVisibleUsage() {
+    if (!getPaired() || document.visibilityState !== "visible") return;
+    if (usageSection === "tokens") loadTokenUsage();
+    else if (usageSection === "quota") loadQuota();
+  }
+
+  document.addEventListener("visibilitychange", refreshVisibleUsage);
+  window.addEventListener("online", refreshVisibleUsage);
+  window.addEventListener("pageshow", event => {
+    if (event.persisted) refreshVisibleUsage();
+  });
+
   function labelUsageRefresh() {
     const label = t(usageSection === "tokens" ? "刷新用量" : "刷新额度");
     const refresh = $("refresh-quota");
@@ -93,21 +109,67 @@ export function createUsageModule({
     refresh.title = label;
   }
 
+  function usageKey(account) {
+    return "narolink.usage-reports.v1:" + JSON.stringify([devicePrefix, account]);
+  }
+
+  function validReport(path, value) {
+    return Array.isArray(path === "/usage" ? value?.windows : value?.limits);
+  }
+
+  function restoreUsageReports() {
+    const {account, pairing} = getUsageIdentity();
+    const key = usageKey(account);
+    if (key === usageStorageKey && pairing === usagePairing) return;
+    usageReports.clear();
+    usageRequests.clear();
+    usageStorageKey = key;
+    usagePairing = pairing;
+    for (const path of usagePaths) {
+      const storageKey = key + ":" + path;
+      try {
+        const entry = JSON.parse(localStorage.getItem(storageKey));
+        if (!entry) continue;
+        if (entry.pairing !== pairing) localStorage.removeItem(storageKey);
+        else if (Number.isFinite(entry.updated) && validReport(path, entry.value)) {
+          usageReports.set(path, {value: entry.value, updated: entry.updated});
+        }
+      } catch {}
+    }
+  }
+
+  function persistUsageReport(path) {
+    if (!usageStorageKey) return;
+    try {
+      localStorage.setItem(usageStorageKey + ":" + path, JSON.stringify({
+        pairing: usagePairing, ...usageReports.get(path),
+      }));
+    } catch {}
+  }
+
   function refreshUsageReport(path, force) {
     const pending = usageRequests.get(path);
     if (pending) return pending;
     const cached = usageReports.get(path);
-    if (!force && cached && performance.now() - cached.updated < usageRefreshInterval) return null;
-    const request = api(path).then(value => {
+    const request = api(path, undefined, {quiet: Boolean(cached && !force)}).then(value => {
       if (usageRequests.get(path) !== request) return null;
+      if (!validReport(path, value)) throw new Error(t("电脑端返回的数据无效，请更新目标电脑上的 Naro。"));
       const report = cached && JSON.stringify(cached.value) === JSON.stringify(value) ? cached.value : value;
-      usageReports.set(path, {value: report, updated: performance.now()});
+      usageReports.set(path, {value: report, updated: Date.now()});
+      persistUsageReport(path);
       return report;
     }).finally(() => {
       if (usageRequests.get(path) === request) usageRequests.delete(path);
     });
     usageRequests.set(path, request);
     return request;
+  }
+
+  function renderUsageUpdated(id, path) {
+    const label = $(id);
+    const updated = usageReports.get(path)?.updated;
+    label.hidden = !(updated > 0);
+    label.textContent = label.hidden ? "" : t("最近更新 {time}", {time: usageDate.format(updated)});
   }
 
   function setUsageRefreshing(refreshing) {
@@ -122,13 +184,15 @@ export function createUsageModule({
     const cached = usageReports.get("/usage")?.value;
     const pending = refreshUsageReport("/usage", force);
     if (cached) renderTokenUsage();
-    setUsageRefreshing(pending);
+    renderUsageUpdated("token-updated", "/usage");
+    setUsageRefreshing(pending && (!cached || force));
     notice(status, !cached && pending ? "正在读取 Token 用量…" : "");
     if (!pending) return;
     try {
       const report = await pending;
       if (request === tokenRequest && report) {
         if (report !== cached) renderTokenUsage();
+        renderUsageUpdated("token-updated", "/usage");
         notice(status, "");
       }
     } catch (problem) {
@@ -275,12 +339,13 @@ export function createUsageModule({
     const cached = usageReports.get(path)?.value;
     const resetting = selected === "codex" && quotaResetAttempt?.pending;
     const pending = resetting ? null : refreshUsageReport(path, force);
-    setUsageRefreshing(pending);
+    setUsageRefreshing(pending && (!cached || force));
     for (const choice of $("quota-engines").children) {
       choice.setAttribute("aria-pressed", String(choice.value === selected));
     }
     quotaLoadFailed = false;
     renderAccountQuota(cached);
+    renderUsageUpdated("quota-updated", path);
     const initialStatus = cached
       ? (cached.limits?.length ? "" : "暂未返回用量窗口。")
       : (pending ? "正在读取额度…" : "");
@@ -291,6 +356,7 @@ export function createUsageModule({
       const quota = await pending;
       if (request !== quotaRequest || !quota) return;
       if (quota !== cached) renderAccountQuota(quota, !cached);
+      renderUsageUpdated("quota-updated", path);
       notice(status, quota.limits?.length ? "" : "暂未返回用量窗口。");
     } catch (problem) {
       if (request === quotaRequest) {
@@ -367,17 +433,18 @@ export function createUsageModule({
 
   function renderQuotaReset() {
     const attempt = quotaResetAttempt;
+    const refreshing = usageRequests.has("/quotas/codex");
     $("quota-reset").hidden = quotaProvider !== "codex" ||
       (quotaResetCount === null && !attempt && !quotaResetNotice);
     notice($("quota-reset-count"), quotaResetCount === null ? "" : t("可用重置次数 {count}", {count: quotaResetCount}));
     const start = $("start-quota-reset");
-    start.disabled = !(quotaResetCount > 0) || quotaLoadFailed || attempt?.pending || $("refresh-quota").disabled;
+    start.disabled = !(quotaResetCount > 0) || quotaLoadFailed || attempt?.pending || refreshing;
     start.hidden = Boolean(attempt) || quotaResetCount === null;
     start.setAttribute("aria-expanded", String(Boolean(attempt)));
     $("quota-reset-confirm").hidden = !attempt;
     $("cancel-quota-reset").hidden = Boolean(attempt?.pending || attempt?.error);
     const confirm = $("confirm-quota-reset");
-    confirm.disabled = Boolean(attempt?.pending);
+    confirm.disabled = Boolean(attempt?.pending || refreshing);
     setText(confirm, t(attempt?.pending ? "正在重置…" : attempt?.error ? "重试重置" : "确认重置"));
     notice($("quota-reset-status"), attempt?.error || quotaResetNotice);
   }
@@ -396,7 +463,7 @@ export function createUsageModule({
 
   async function submitQuotaReset() {
     const attempt = quotaResetAttempt;
-    if (!attempt || attempt.pending || quotaProvider === "codex" && $("refresh-quota").disabled) return;
+    if (!attempt || attempt.pending || usageRequests.has("/quotas/codex")) return;
     rememberQuotaReset(attempt.id);
     attempt.pending = true;
     attempt.error = "";
@@ -411,7 +478,10 @@ export function createUsageModule({
       const path = "/quotas/codex";
       const cached = usageReports.get(path);
       usageRequests.delete(path);
-      if (cached) usageReports.set(path, {value: {...cached.value, reset_credits: null}, updated: -Infinity});
+      if (cached) {
+        usageReports.set(path, {...cached, value: {...cached.value, reset_credits: null}});
+        persistUsageReport(path);
+      }
       if (usageSection === "quota" && quotaProvider === "codex") loadQuota(true);
     } catch (problem) {
       attempt.error = problem.message;
@@ -472,6 +542,7 @@ export function createUsageModule({
     if (usageSection === "tokens") loadTokenUsage(true);
     else if (usageSection === "quota") loadQuota(true);
   });
+
   $("start-quota-reset").addEventListener("click", () => {
     quotaResetAttempt = {id: crypto.randomUUID()};
     quotaResetNotice = "";
@@ -489,10 +560,14 @@ export function createUsageModule({
     quotaDate = new Intl.DateTimeFormat(language, {
       month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false,
     });
+    usageDate = new Intl.DateTimeFormat(language, {dateStyle: "medium", timeStyle: "short"});
     quotaAmount = new Intl.NumberFormat(language, {maximumFractionDigits: 2});
     if (usageSection) labelUsageRefresh();
-    if (usageSection === "tokens") renderTokenUsage();
-    else if (usageSection === "quota") {
+    if (usageSection === "tokens") {
+      renderTokenUsage();
+      renderUsageUpdated("token-updated", "/usage");
+    } else if (usageSection === "quota") {
+      renderUsageUpdated("quota-updated", "/quotas/" + quotaProvider);
       const cached = usageReports.get("/quotas/" + quotaProvider);
       if (cached) renderAccountQuota(cached.value);
       renderQuotaReset();
@@ -501,11 +576,18 @@ export function createUsageModule({
 
   function onPairedChanged(paired) {
     if (paired) {
+      restoreUsageReports();
       const retryId = savedQuotaReset();
       if (retryId) quotaResetAttempt = {id: retryId, error: "上一次重置结果尚未确认。"};
       syncQuotaPage();
     } else {
       syncQuotaPage();
+      const key = usageStorageKey ?? usageKey(getUsageIdentity().account);
+      for (const path of usagePaths) {
+        try { localStorage.removeItem(key + ":" + path); } catch {}
+      }
+      usageStorageKey = undefined;
+      usagePairing = undefined;
       usageReports.clear();
       usageRequests.clear();
       renderTokenUsage();
@@ -517,6 +599,7 @@ export function createUsageModule({
   return {
     quotaPage,
     syncQuotaPage,
+    rememberQuotaReset,
     onLanguageChanged,
     onPairedChanged,
   };

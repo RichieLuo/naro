@@ -5,14 +5,16 @@ mod stream;
 
 use crate::{
     engine::{
-        self, Inventory, Message, Model, ModelCatalog, Provider, QuestionAnswers, Quota, Role,
-        Session, Transcript, TurnRequest,
+        self, Message, Model, ModelCatalog, Provider, QuestionAnswers, Quota, Role, Transcript,
+        TurnRequest,
         usage::UsageReport,
         work::{Agent, AgentDetail, Work},
     },
     service::{
-        Activity, AttentionRead, FollowUpRequest, PermissionTarget, RunSummary, Service, Snapshot,
-        StoppedRunOutcome,
+        Activity, AttentionRead, ConversationOccurrencesResponse, ConversationPatch,
+        ConversationSearchResponse, FollowUpRequest, NaroConversation, NaroProject,
+        PermissionTarget, ProjectPatch, RunSummary, Service, Snapshot, StoppedRunOutcome,
+        WorkspaceSnapshot,
     },
 };
 use auth::Auth;
@@ -83,7 +85,7 @@ impl Options {
 #[derive(Clone)]
 struct Web {
     service: Service,
-    collaborations: crate::collaboration::Collaborations,
+    orchestrator: crate::orchestration::Orchestrator,
     auth: Arc<Auth>,
     remote: remote::Remote,
     previews: Arc<reply::Previews>,
@@ -130,13 +132,14 @@ impl Gateway {
             auth.relay_device_key(),
             bridge_secret.clone(),
         );
-        let collaborations = crate::collaboration::Collaborations::open(
+        let orchestrator = crate::orchestration::Orchestrator::open(
             service.clone(),
-            format!("{local}/api/local/collaboration-tools"),
+            format!("{local}/api/local/orchestration-tools"),
         )?;
+        service.set_orchestrator(orchestrator.downgrade());
         let web = Web {
             service,
-            collaborations,
+            orchestrator,
             auth,
             remote,
             previews: Arc::new(reply::Previews::new()),
@@ -532,23 +535,30 @@ fn routes(web: Web) -> Router {
                 .route("/api/local/remote/status", get(local_remote_status))
                 .route_layer(middleware::from_fn(require_local_only)),
         )
-        .route("/api/sessions/{provider}", get(sessions))
-        .route("/api/search/{provider}", get(search_sessions))
+        .route("/api/workspace", get(workspace_snapshot))
+        .route("/api/projects", get(list_projects).post(create_project))
         .route(
-            "/api/sessions/{provider}/{id}/actions",
-            post(session_action),
+            "/api/projects/{id}",
+            axum::routing::patch(update_project).delete(delete_project),
+        )
+        .route("/api/conversations", get(list_conversations))
+        .route("/api/conversations/search", get(search_conversations))
+        .route(
+            "/api/conversations/{id}",
+            get(conversation_transcript)
+                .patch(update_conversation)
+                .delete(delete_conversation),
         )
         .route(
-            "/api/sessions/{provider}/{id}/attention",
-            post(acknowledge_session_attention),
+            "/api/conversations/{id}/attention",
+            post(acknowledge_conversation_attention),
         )
         .route(
-            "/api/sessions/{provider}/{id}/occurrences",
-            get(search_occurrences),
+            "/api/conversations/{id}/occurrences",
+            get(conversation_occurrences),
         )
-        .route("/api/sessions/{provider}/{id}", get(transcript))
         .route(
-            "/api/sessions/{provider}/{id}/agents/{agent_id}",
+            "/api/conversations/{id}/agents/{agent_id}",
             get(agent_detail),
         )
         .route("/api/previews/{key}", get(preview))
@@ -576,32 +586,10 @@ fn routes(web: Web) -> Router {
                 .route("/api/git/commit-message", post(git_commit_message))
                 .route_layer(middleware::from_fn(require_git_access)),
         )
-        .route(
-            "/api/collaboration-capabilities",
-            get(collaboration_capabilities),
-        )
-        .route("/api/collaborations", get(collaborations))
-        .route(
-            "/api/helper-profiles",
-            get(helper_profiles).post(save_helper_profile),
-        )
-        .route(
-            "/api/helper-profiles/{id}",
-            axum::routing::delete(delete_helper_profile),
-        )
-        .route(
-            "/api/helper-profiles/{id}/delete",
-            post(delete_helper_profile),
-        )
-        .route(
-            "/api/collaborations/{id}/actions",
-            post(collaboration_action),
-        )
-        .route("/api/local/collaboration-tools", post(collaboration_tool))
-        .route(
-            "/api/helper-options-capabilities",
-            get(helper_options_capabilities),
-        )
+        .route("/api/orchestration/runs", get(orchestration_runs))
+        .route("/api/orchestration/settings", get(orchestration_settings))
+        .route("/api/orchestration/actions", post(orchestration_action))
+        .route("/api/local/orchestration-tools", post(orchestration_tool))
         .route("/api/runs", get(running).post(start_turn))
         .route("/api/runs/{id}", get(turn))
         .route("/api/runs/{id}/attention", post(acknowledge_run_attention))
@@ -729,7 +717,7 @@ async fn guard(State(web): State<Web>, mut request: Request, next: Next) -> Resp
     let local = web.local.strip_prefix("http://").unwrap_or_default();
     // Native tools use a per-turn capability, not browser cookies. This route is
     // loopback-only and never passes through the public remote bridge.
-    if request.uri().path() == "/api/local/collaboration-tools" {
+    if request.uri().path() == "/api/local/orchestration-tools" {
         if host != local || request.headers().contains_key(remote::BRIDGE_SECRET_HEADER) {
             return ApiError::Message(StatusCode::FORBIDDEN, "本机工具通道不允许远程访问".into())
                 .into_response();
@@ -827,19 +815,19 @@ async fn guard(State(web): State<Web>, mut request: Request, next: Next) -> Resp
         RequestSource::Remote { user_id, client_id }
     };
 
-    // Helper transcript/run endpoints must not bypass collaboration source privacy.
+    // Worker transcript/run endpoints must respect remote file/git privacy switches.
     if source.is_remote() {
         let segments: Vec<_> = path.split('/').collect();
         let owned = if segments.get(2) == Some(&"runs") {
             segments
                 .get(3)
-                .is_some_and(|id| web.collaborations.owns_run(id))
+                .is_some_and(|id| web.orchestrator.owns_run(id))
         } else if segments.get(2) == Some(&"sessions") {
             segments
                 .get(3)
                 .and_then(|provider| serde_json::from_value::<Provider>(json!(provider)).ok())
                 .zip(segments.get(4))
-                .is_some_and(|(provider, id)| web.collaborations.owns_session(provider, id))
+                .is_some_and(|(provider, id)| web.orchestrator.owns_session(provider, id))
         } else {
             false
         };
@@ -849,7 +837,7 @@ async fn guard(State(web): State<Web>, mut request: Request, next: Next) -> Resp
                 .is_some_and(|part| matches!(*part, "stop" | "approval" | "answer"))
                 && method == Method::POST;
             if !safe_control {
-                if let Err(error) = collaboration_remote_access(&source) {
+                if let Err(error) = orchestration_remote_access(&source) {
                     return error.into_response();
                 }
             }
@@ -1178,17 +1166,68 @@ fn is_https(headers: &axum::http::HeaderMap) -> bool {
 }
 
 #[derive(Default, Deserialize)]
-struct Refresh {
+struct WorkspaceQuery {
     #[serde(default)]
-    refresh: bool,
+    archived: bool,
+    project_id: Option<String>,
 }
 
-async fn sessions(
+async fn workspace_snapshot(
     State(web): State<Web>,
-    Path(provider): Path<Provider>,
-    Query(query): Query<Refresh>,
-) -> Result<Json<Inventory>, ApiError> {
-    blocking(move || web.service.inventory(provider, query.refresh)).await
+    Query(query): Query<WorkspaceQuery>,
+) -> Result<Json<WorkspaceSnapshot>, ApiError> {
+    blocking(move || web.service.workspace_snapshot(query.archived)).await
+}
+
+async fn list_projects(
+    State(web): State<Web>,
+    Query(query): Query<WorkspaceQuery>,
+) -> Result<Json<Vec<NaroProject>>, ApiError> {
+    blocking(move || web.service.projects(query.archived)).await
+}
+
+#[derive(Deserialize)]
+struct CreateProjectRequest {
+    path: String,
+    name: Option<String>,
+}
+
+async fn create_project(
+    State(web): State<Web>,
+    Json(req): Json<CreateProjectRequest>,
+) -> Result<Json<NaroProject>, ApiError> {
+    blocking(move || {
+        web.service
+            .ensure_project(std::path::Path::new(&req.path), req.name.as_deref())
+    })
+    .await
+}
+
+async fn update_project(
+    State(web): State<Web>,
+    Path(id): Path<String>,
+    Json(patch): Json<ProjectPatch>,
+) -> Result<Json<NaroProject>, ApiError> {
+    blocking(move || web.service.update_project(&id, &patch)).await
+}
+
+async fn delete_project(
+    State(web): State<Web>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let _ = blocking(move || web.service.delete_project(&id)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_conversations(
+    State(web): State<Web>,
+    Query(query): Query<WorkspaceQuery>,
+) -> Result<Json<Vec<NaroConversation>>, ApiError> {
+    blocking(move || {
+        web.service
+            .conversations(query.project_id.as_deref(), query.archived)
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -1196,48 +1235,51 @@ struct SearchQuery {
     q: String,
     #[serde(default)]
     archived: bool,
-    cursor: Option<String>,
+    limit: Option<usize>,
 }
 
-async fn search_sessions(
-    Path(provider): Path<Provider>,
-    Query(query): Query<SearchQuery>,
-) -> Result<Json<Value>, ApiError> {
-    blocking(move || engine::search(provider, &query.q, query.archived, query.cursor.as_deref()))
-        .await
-}
-
-async fn search_occurrences(
+async fn search_conversations(
     State(web): State<Web>,
-    Path((provider, id)): Path<(Provider, String)>,
     Query(query): Query<SearchQuery>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Json<ConversationSearchResponse>, ApiError> {
     blocking(move || {
-        let session = web.service.session(provider, &id)?;
-        engine::occurrences(&session, &query.q, query.cursor.as_deref())
+        web.service
+            .search_conversations(&query.q, query.archived, query.limit.unwrap_or(50))
     })
     .await
 }
 
-async fn session_action(
+async fn conversation_occurrences(
     State(web): State<Web>,
-    Path((provider, id)): Path<(Provider, String)>,
-    Json(action): Json<engine::SessionAction>,
-) -> Result<Json<Value>, ApiError> {
-    blocking(move || {
-        let session = web.service.session(provider, &id)?;
-        web.service.session_action(&session, &action)
-    })
-    .await
+    Path(id): Path<String>,
+    Query(query): Query<SearchQuery>,
+) -> Result<Json<ConversationOccurrencesResponse>, ApiError> {
+    blocking(move || web.service.conversation_occurrences(&id, &query.q)).await
 }
 
-async fn acknowledge_session_attention(
+async fn update_conversation(
     State(web): State<Web>,
-    Path((provider, id)): Path<(Provider, String)>,
+    Path(id): Path<String>,
+    Json(patch): Json<ConversationPatch>,
+) -> Result<Json<NaroConversation>, ApiError> {
+    blocking(move || web.service.update_conversation(&id, &patch)).await
+}
+
+async fn delete_conversation(
+    State(web): State<Web>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let _ = blocking(move || web.service.delete_conversation(&id)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn acknowledge_conversation_attention(
+    State(web): State<Web>,
+    Path(id): Path<String>,
     Json(read): Json<AttentionRead>,
 ) -> Result<Json<Value>, ApiError> {
     blocking(move || {
-        web.service.acknowledge_attention(provider, &id, &read)?;
+        web.service.acknowledge_attention(&id, &read)?;
         Ok(json!({}))
     })
     .await
@@ -1503,7 +1545,7 @@ async fn save_permission_mode(
 
 #[derive(Serialize)]
 struct History {
-    session: Session,
+    conversation: NaroConversation,
     transcript: Option<WebTranscript>,
     active: Option<RunSummary>,
 }
@@ -1522,6 +1564,8 @@ struct WebTranscript {
     agents: Option<Vec<Agent>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<String>,
     warning: Option<String>,
     revision: Option<String>,
 }
@@ -1536,35 +1580,30 @@ struct WebMessage {
     attachments: Vec<reply::AttachmentPreview>,
 }
 
-async fn transcript(
+async fn conversation_transcript(
     State(web): State<Web>,
-    Path((provider, id)): Path<(Provider, String)>,
+    Path(id): Path<String>,
     Query(query): Query<HistoryQuery>,
 ) -> Result<Json<History>, ApiError> {
     blocking(move || {
-        let session = web.service.session(provider, &id)?;
-        let history = if session.conversation_id.is_none()
-            && !query.refresh
-            && query.since.is_some()
-            && query.since == web.previews.revision(session.revision())
-        {
-            None
-        } else {
-            let history = web
-                .service
-                .transcript(&session, query.refresh)
-                .unwrap_or_else(|warning| Transcript {
-                    warning: Some(warning),
-                    ..Transcript::default()
-                });
-            Some(history).filter(|history| {
-                query.refresh
-                    || query.since.is_none()
-                    || query.since != web.previews.revision(history.revision.clone())
-            })
-        };
+        let conversation = web
+            .service
+            .conversation(&id)?
+            .ok_or_else(|| "找不到该会话".to_owned())?;
+        let history = web
+            .service
+            .transcript(&id, query.refresh)
+            .unwrap_or_else(|warning| Transcript {
+                warning: Some(warning),
+                ..Transcript::default()
+            });
+        let history = Some(history).filter(|history| {
+            query.refresh
+                || query.since.is_none()
+                || query.since != web.previews.revision(history.revision.clone())
+        });
         let transcript = history.map(|history| {
-            let renderer = web.previews.for_workspace(&session.cwd);
+            let renderer = web.previews.for_workspace(&conversation.cwd);
             WebTranscript {
                 messages: history
                     .messages
@@ -1586,15 +1625,14 @@ async fn transcript(
                     .collect(),
                 agents: history.agents,
                 model: history.model,
+                reasoning_effort: history.reasoning_effort,
                 warning: history.warning,
                 revision: web.previews.revision(history.revision),
             }
         });
-        // A native history read and preview rendering can outlive the run that was
-        // active when the request arrived. Resolve against the canonical session last.
-        let active = web.service.active_run(session.provider, &session.id);
+        let active = web.service.active_run(&conversation.id);
         Ok(History {
-            session,
+            conversation,
             transcript,
             active,
         })
@@ -1604,13 +1642,9 @@ async fn transcript(
 
 async fn agent_detail(
     State(web): State<Web>,
-    Path((provider, id, agent_id)): Path<(Provider, String, String)>,
+    Path((id, agent_id)): Path<(String, String)>,
 ) -> Result<Json<AgentDetail>, ApiError> {
-    blocking(move || {
-        let session = web.service.session(provider, &id)?;
-        web.service.agent_detail(&session, &agent_id)
-    })
-    .await
+    blocking(move || web.service.agent_detail(&id, &agent_id)).await
 }
 
 async fn start_turn(
@@ -1621,16 +1655,9 @@ async fn start_turn(
     if !request.context_files.is_empty() && !source.allows_file_access() {
         return Err(ApiError::RemoteFileAccessDisabled);
     }
-    if source.is_remote() && request.collaboration.as_ref().is_some_and(|a| a.enabled) {
-        collaboration_remote_access(&source)?;
-    }
     let mut request = request;
-    if source.is_remote() && collaboration_remote_access(&source).is_err() {
-        // Prevent a saved session grant becoming a privacy backdoor while ordinary chat remains usable.
-        request.collaboration = Some(
-            serde_json::from_value(json!({"enabled":false,"scope":"session","profiles":[]}))
-                .map_err(|e| ApiError::Message(StatusCode::BAD_REQUEST, e.to_string()))?,
-        );
+    if source.is_remote() && orchestration_remote_access(&source).is_err() {
+        request.orchestration = Some(crate::orchestration::TurnOrchestration { enabled: false });
     }
     let client_id = source.client_id().map(str::to_owned);
     blocking(move || web.service.start_for_client(request, client_id)).await
@@ -1841,10 +1868,10 @@ async fn approve(
     Json(decision): Json<Decision>,
 ) -> Result<StatusCode, ApiError> {
     if source.is_remote()
-        && (web.collaborations.owns_run(&id))
+        && (web.orchestrator.owns_run(&id))
         && !(decision.allow == Some(false) && decision.option_id.is_none())
     {
-        collaboration_remote_access(&source)?;
+        orchestration_remote_access(&source)?;
     }
     let run = web.service.run(&id).map_err(ApiError::missing)?;
     match (decision.allow, decision.option_id) {
@@ -1873,8 +1900,8 @@ async fn answer(
     Path(id): Path<String>,
     Json(request): Json<AnswerRequest>,
 ) -> Result<StatusCode, ApiError> {
-    if source.is_remote() && (web.collaborations.owns_run(&id)) {
-        collaboration_remote_access(&source)?;
+    if source.is_remote() && (web.orchestrator.owns_run(&id)) {
+        orchestration_remote_access(&source)?;
     }
     let run = web.service.run(&id).map_err(ApiError::missing)?;
     run.answer(&request.question_id, request.answers)
@@ -1930,99 +1957,76 @@ impl IntoResponse for ApiError {
 }
 
 #[derive(Deserialize)]
-struct CollaborationFilter {
-    run_id: Option<String>,
+struct OrchestrationFilter {
     provider: Option<Provider>,
     session_id: Option<String>,
 }
-async fn helper_profiles(
+
+async fn orchestration_runs(
     State(web): State<Web>,
     Extension(source): Extension<RequestSource>,
-) -> Result<Json<Vec<crate::collaboration::Profile>>, ApiError> {
-    collaboration_remote_access(&source)?;
-    Ok(Json(web.collaborations.profiles()))
-}
-async fn save_helper_profile(
-    State(web): State<Web>,
-    Extension(source): Extension<RequestSource>,
-    Json(request): Json<crate::collaboration::SaveProfile>,
-) -> Result<Json<crate::collaboration::Profile>, ApiError> {
-    collaboration_remote_access(&source)?;
-    blocking(move || web.collaborations.save_profile(request)).await
-}
-async fn delete_helper_profile(
-    State(web): State<Web>,
-    Extension(source): Extension<RequestSource>,
-    Path(id): Path<String>,
-) -> Result<Json<Value>, ApiError> {
-    collaboration_remote_access(&source)?;
+    axum::extract::Query(filter): axum::extract::Query<OrchestrationFilter>,
+) -> Result<Json<Vec<crate::orchestration::RunSnapshot>>, ApiError> {
+    orchestration_remote_access(&source)?;
     blocking(move || {
-        web.collaborations.delete_profile(&id)?;
-        Ok(json!({"deleted": id}))
-    })
-    .await
-}
-async fn helper_options_capabilities(State(web): State<Web>) -> Result<Json<Value>, ApiError> {
-    blocking(move || Ok(web.collaborations.options_capabilities())).await
-}
-async fn collaboration_capabilities(State(web): State<Web>) -> Result<Json<Value>, ApiError> {
-    blocking(move || Ok(web.collaborations.capabilities())).await
-}
-async fn collaborations(
-    State(web): State<Web>,
-    Extension(source): Extension<RequestSource>,
-    axum::extract::Query(filter): axum::extract::Query<CollaborationFilter>,
-) -> Result<Json<Vec<crate::collaboration::Collaboration>>, ApiError> {
-    collaboration_remote_access(&source)?;
-    Ok(Json(
-        web.collaborations
-            .list()
+        let all = web.orchestrator.list_snapshots()?;
+        Ok(all
             .into_iter()
-            .filter(|c| {
+            .filter(|s| {
                 filter
-                    .run_id
-                    .as_ref()
-                    .is_none_or(|id| &c.parent_run_id == id)
-                    && filter.provider.is_none_or(|p| c.parent_provider == p)
+                    .provider
+                    .is_none_or(|p| s.run.coordinator_provider == p)
                     && filter
                         .session_id
                         .as_ref()
-                        .is_none_or(|s| c.parent_session_id.as_ref() == Some(s))
+                        .is_none_or(|sid| s.run.coordinator_session_id.as_ref() == Some(sid))
             })
-            .collect(),
-    ))
+            .collect())
+    })
+    .await
 }
-async fn collaboration_action(
+
+async fn orchestration_settings(
+    State(web): State<Web>,
+) -> Result<Json<Value>, ApiError> {
+    blocking(move || {
+        let settings = web.orchestrator.settings();
+        let engines: Vec<Value> = web
+            .orchestrator
+            .available_providers()
+            .into_iter()
+            .map(|p| json!({"id": p, "label": p.label()}))
+            .collect();
+        Ok(json!({
+            "settings": settings,
+            "engines": engines,
+        }))
+    })
+    .await
+}
+
+async fn orchestration_action(
     State(web): State<Web>,
     Extension(source): Extension<RequestSource>,
-    Path(id): Path<String>,
-    Json(request): Json<crate::collaboration::Action>,
-) -> Result<Json<crate::collaboration::Collaboration>, ApiError> {
-    let may_read = collaboration_remote_access(&source).is_ok();
-    let safe = matches!(request.action.as_str(), "stop" | "stop_helper")
-        || (request.action == "approve"
-            && request.allow == Some(false)
-            && request.option_id.is_none());
+    Json(action): Json<crate::orchestration::UiAction>,
+) -> Result<Json<Value>, ApiError> {
+    let safe = matches!(action.action.as_str(), "stop_worker" | "stop_run")
+        || (action.action == "approve"
+            && action.allow == Some(false)
+            && action.option_id.is_none());
     if !safe {
-        collaboration_remote_access(&source)?;
+        orchestration_remote_access(&source)?;
     }
-    let Json(mut c) = blocking(move || web.collaborations.action(&id, request)).await?;
-    if !may_read {
-        c.redacted = true;
-        c.cwd.clear();
-        c.authorization.profiles.clear();
-        c.helpers.clear();
-        c.events.clear();
-        c.error = Some("操作已处理；远程文件或 Git 访问关闭，协作内容已隐藏".into());
-    }
-    Ok(Json(c))
+    blocking(move || web.orchestrator.ui_action(action)).await
 }
+
 #[derive(Deserialize)]
 struct ToolCall {
     name: String,
     arguments: Value,
 }
-async fn collaboration_tool(
+
+async fn orchestration_tool(
     State(web): State<Web>,
     headers: axum::http::HeaderMap,
     Json(call): Json<ToolCall>,
@@ -2033,14 +2037,13 @@ async fn collaboration_tool(
         .and_then(|s| s.strip_prefix("Bearer "))
         .filter(|s| s.len() == 64)
         .ok_or_else(|| {
-            ApiError::Message(StatusCode::UNAUTHORIZED, "本轮工具授权缺失或失效".into())
+            ApiError::Message(StatusCode::UNAUTHORIZED, "本轮编排授权缺失或失效".into())
         })?
         .to_owned();
-    blocking(move || web.collaborations.call(&token, &call.name, call.arguments)).await
+    blocking(move || web.orchestrator.call_tool(&token, &call.name, call.arguments)).await
 }
 
-fn collaboration_remote_access(source: &RequestSource) -> Result<(), ApiError> {
-    // Helper activity includes source material and diffs: honor both privacy switches.
+fn orchestration_remote_access(source: &RequestSource) -> Result<(), ApiError> {
     if !source.allows_file_access() {
         return Err(ApiError::RemoteFileAccessDisabled);
     }

@@ -10,8 +10,10 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener
@@ -66,9 +68,11 @@ def verify_assets(origin):
 
 
 def verify_helper_routes(cookie):
-    collaborations, _ = request(LOCAL, '/api/collaborations', cookie)
-    assert isinstance(collaborations, list), 'Current helper activity route missing'
-    for route in ('/api/teams', '/api/team-templates', '/api/team-capabilities'):
+    runs, _ = request(LOCAL, '/api/orchestration/runs', cookie)
+    assert isinstance(runs, list), 'Orchestration runs route missing'
+    settings, _ = request(LOCAL, '/api/orchestration/settings', cookie)
+    assert isinstance(settings, dict) and 'settings' in settings, 'Orchestration settings route missing'
+    for route in ('/api/collaborations', '/api/teams', '/api/team-templates', '/api/team-capabilities'):
         try:
             request(LOCAL, route, cookie)
         except HTTPError as error:
@@ -92,17 +96,17 @@ def restart():
     while True:
         try:
             running, _ = request(LOCAL, '/api/runs', cookie)
-            # The installed host may already know helpers. Never cut off a
-            # native child just because its parent turn is now idle.
-            try:
-                records, _ = request(LOCAL, '/api/collaborations', cookie)
-            except HTTPError as error:
-                if error.code != 404:
-                    raise
-                records = []
-            terminal = {'completed', 'failed', 'stopped', 'needs_reconcile', 'stop_unconfirmed'}
-            running = running or any(helper.get('status') not in terminal
-                                     for record in records for helper in record.get('helpers', []))
+            # The installed host may have active workers under either the old or new route.
+            terminal = {'completed', 'failed', 'stopped', 'circuit_broken', 'needs_reconcile', 'stop_unconfirmed'}
+            for route, key in (('/api/orchestration/runs', 'dispatches'), ('/api/collaborations', 'helpers')):
+                try:
+                    records, _ = request(LOCAL, route, cookie)
+                except HTTPError as error:
+                    if error.code != 404:
+                        raise
+                    records = []
+                running = running or any(item.get('status') not in terminal
+                                         for record in records for item in record.get(key, []))
             if running:
                 stable = None
             elif stable is None:
@@ -156,23 +160,19 @@ def restart():
 def install():
     assert APP.is_dir() and SOURCE.is_dir()
     assert all(c.isalnum() or c in '._-' for c in VERSION)
-    verify_assets(PUBLIC)
+    if os.environ.get('NARO_SKIP_PUBLIC_ASSETS') != '1':
+        verify_assets(PUBLIC)
     subprocess.run(['/usr/bin/codesign', '--verify', '--deep', '--strict', SOURCE], check=True)
-    backup = STATE / 'backups' / ('Naro-before-' + VERSION + '.app')
-    staged = APP.parent / ('.Naro.app.' + VERSION)
-    assert not backup.exists() and not staged.exists()
-    backup.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(['/usr/bin/ditto', SOURCE, staged], check=True)
-    os.rename(APP, backup)
+    staging = Path(tempfile.mkdtemp(prefix='.naro-install-', dir=APP.parent))
+    staged = staging / APP.name
     try:
+        subprocess.run(['/usr/bin/ditto', SOURCE, staged], check=True)
+        shutil.rmtree(APP)
         os.rename(staged, APP)
         verify_binary()
-        report('installed_on_disk', backup=str(backup))
-    except Exception:
-        if APP.exists():
-            os.rename(APP, staged)
-        os.rename(backup, APP)
-        raise
+        report('installed_on_disk')
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
     # launchd cannot read a removable-volume workspace under macOS privacy rules.
     # Stage the already-inspected updater outside that volume before scheduling.
     updater = STAGE / 'install-macos.py'
@@ -182,7 +182,7 @@ def install():
     plist = STAGE / 'restart-once.plist'
     plist.write_bytes(plistlib.dumps({'Label': label, 'ProgramArguments': ['/usr/bin/python3', '-I', str(updater), str(STAGE), 'restart'], 'RunAtLoad': True, 'KeepAlive': False, 'StandardOutPath': str(STAGE / 'restart.log'), 'StandardErrorPath': str(STAGE / 'restart-error.log')}))
     subprocess.run(['/bin/launchctl', 'bootstrap', 'gui/' + str(os.getuid()), plist], check=True)
-    report('installed_restart_scheduled', backup=str(backup))
+    report('installed_restart_scheduled')
 
 
 try:

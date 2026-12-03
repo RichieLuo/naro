@@ -107,8 +107,8 @@ pub(super) fn text_edit_with_menu(
     }
 
     response.context_menu(|ui| {
+        super::style::context_menu_layout(ui);
         let language = super::Language::in_ui(ui);
-        ui.set_width(156.);
         let is_mac = ui.ctx().os().is_mac();
         let modifiers = if is_mac {
             egui::ModifierNames::SYMBOLS

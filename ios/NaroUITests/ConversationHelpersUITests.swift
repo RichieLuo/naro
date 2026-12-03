@@ -120,6 +120,101 @@ final class ConversationHelpersUITests: XCTestCase {
         XCTAssertTrue(record.helperActions.contains { $0.payload.action == "stop" })
     }
 
+    func testActivityCentersApprovalAndDisplaysCatalogModels() async throws {
+        let app = try await launch()
+        let _: Empty = try await control("fixture/helpers/model", method: "POST", body: [
+            "reported_model": "claude-opus-5-5", "model": "cli-claude-one"
+        ])
+        try await openOrdinary(app)
+        openActivity(app)
+
+        let badge = app.staticTexts["collaboration.model.helper-one"]
+        await expectLabel("Opus 5.5", on: badge)
+        XCTAssertTrue(app.staticTexts["Claude Code"].exists)
+        XCTAssertFalse(app.staticTexts["Unrelated session result must not appear"].exists)
+        let approval = app.buttons["collaboration.approval.helper-one"]
+        XCTAssertTrue(approval.waitForExistence(timeout: 8))
+        XCTAssertTrue(approval.isHittable)
+        XCTAssertEqual(approval.label, "处理审批请求")
+        let goal = app.staticTexts["Inspect the native conversation contract"]
+        let reply = app.staticTexts["Authoritative helper result for the selected native session"]
+        XCTAssertTrue(goal.exists && reply.exists)
+        XCTAssertGreaterThan(approval.frame.minY, goal.frame.maxY)
+        XCTAssertLessThan(approval.frame.maxY, reply.frame.minY)
+        XCTAssertGreaterThan(approval.frame.width, app.frame.width * 0.7)
+        XCTAssertEqual(approval.frame.midX, app.frame.midX, accuracy: 2)
+        capture("activity-centered-approval-opus-5-5", app)
+
+        let _: Empty = try await control("fixture/helpers/model", method: "POST", body: ["model": "company/claude-opus-5-5"])
+        await expectLabel("Company Opus QA", on: badge)
+        capture("activity-custom-catalog-label", app)
+        let _: Empty = try await control("fixture/helpers/model", method: "POST", body: ["reported_model": "company/claude-opus-5-5-private"])
+        await expectLabel("company/claude-opus-5-5-private", on: badge)
+        let _: Empty = try await control("fixture/helpers/model", method: "POST", body: ["reported_model": "  ", "model": "cli-claude-one"])
+        await expectLabel("Catalog One", on: badge)
+
+        approval.tap()
+        assertApprovalRequest(app)
+        capture("activity-approval-title-details-actions", app)
+        app.buttons["collaboration.approval.option.allow-helper-once"].tap()
+        XCTAssertTrue(approval.waitForNonExistence(timeout: 8))
+        let record: Record = try await control("fixture/record")
+        XCTAssertEqual(record.helperActions.count, 1)
+        let action = try XCTUnwrap(record.helperActions.first?.payload)
+        XCTAssertEqual(action.action, "approve")
+        XCTAssertEqual(action.helper_id, "helper-one")
+        XCTAssertEqual(action.approval_id, "helper-approval")
+        XCTAssertEqual(action.option_id, "allow-helper-once")
+        XCTAssertNotNil(UUID(uuidString: action.operation_id))
+        capture("activity-after-allow-once", app)
+    }
+
+    func testActivityModelFallbackWithoutCatalogAndRejectApproval() async throws {
+        let app = try await launch(modelsUnavailable: true)
+        let _: Empty = try await control("fixture/helpers/model", method: "POST", body: ["reported_model": "claude-opus-5-5"])
+        try await openOrdinary(app)
+        openActivity(app)
+        let badge = app.staticTexts["collaboration.model.helper-one"]
+        await expectLabel("Opus 5.5", on: badge)
+        capture("activity-opus-without-catalog", app)
+        let _: Empty = try await control("fixture/helpers/model", method: "POST", body: ["model": "claude-sonnet-4-6"])
+        await expectLabel("Sonnet 4.6", on: badge)
+        let _: Empty = try await control("fixture/helpers/model", method: "POST", body: ["reported_model": "company/claude-opus-5-5"])
+        await expectLabel("company/claude-opus-5-5", on: badge)
+        capture("activity-custom-id-without-catalog", app)
+        let _: Empty = try await control("fixture/helpers/model", method: "POST")
+        await expectLabel("Claude Code", on: badge)
+
+        let approval = app.buttons["collaboration.approval.helper-one"]
+        XCTAssertTrue(approval.isHittable)
+        approval.tap()
+        assertApprovalRequest(app)
+        capture("activity-reject-approval-actions", app)
+        app.buttons["collaboration.approval.option.reject-helper-once"].tap()
+        XCTAssertTrue(approval.waitForNonExistence(timeout: 8))
+        let record: Record = try await control("fixture/record")
+        XCTAssertEqual(record.helperActions.count, 1)
+        XCTAssertEqual(record.helperActions.first?.payload.option_id, "reject-helper-once")
+        XCTAssertTrue(record.requests.contains { $0.endpoint == "/api/models/claude" })
+    }
+
+    private func expectLabel(_ label: String, on element: XCUIElement) async {
+        await fulfillment(of: [XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "exists == true AND label == %@", label), object: element
+        )], timeout: 12)
+    }
+
+    private func assertApprovalRequest(_ app: XCUIApplication) {
+        XCTAssertTrue(app.navigationBars["审批请求"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Approve isolated native check"].exists)
+        XCTAssertTrue(app.staticTexts["swiftc -typecheck"].exists)
+        for (id, label) in [("allow-helper-once", "Allow once"), ("allow-helper-always", "Always allow"), ("reject-helper-once", "Reject once")] {
+            let option = app.buttons["collaboration.approval.option." + id]
+            XCTAssertTrue(option.exists && option.isHittable)
+            XCTAssertEqual(option.label, label)
+        }
+    }
+
     func testSelectedAuthoritativeResultsOneTimeApprovalQuestionAndStop() async throws {
         let app = try await launch()
         app.buttons["home.sessions"].tap()
@@ -127,7 +222,7 @@ final class ConversationHelpersUITests: XCTestCase {
         XCTAssertTrue(ordinary.waitForExistence(timeout: 10))
         XCTAssertFalse(app.buttons["sessions.row.claude:conversation-helper-session"].exists)
         XCTAssertFalse(app.buttons["sessions.row.claude:conversation-child"].exists)
-        XCTAssertFalse(app.buttons["sessions.running.conversation-helper-run"].exists)
+        XCTAssertFalse(app.buttons["sessions.row.conv:conversation-helper-session"].exists)
         XCTAssertFalse(app.buttons["sessions.teams"].exists)
         ordinary.tap()
         openActivity(app)
@@ -212,8 +307,11 @@ final class ConversationHelpersUITests: XCTestCase {
         XCTAssertFalse(record.requests.contains { $0.endpoint.hasPrefix("/api/teams") || $0.endpoint.hasPrefix("/api/team-") }, "No removed API may be requested")
     }
 
-    private func launch() async throws -> XCUIApplication {
+    private func launch(modelsUnavailable: Bool = false) async throws -> XCUIApplication {
         let _: Empty = try await control("fixture/reset", method: "POST")
+        if modelsUnavailable {
+            let _: Empty = try await control("fixture/models/unavailable", method: "POST")
+        }
         let fixture: Fixture = try await control("fixture")
         let app = XCUIApplication()
         app.launchArguments = ["-naro.ios.language", "zh-CN", "-naro.ios.selected-device", "unpaired"]
@@ -252,7 +350,11 @@ final class ConversationHelpersUITests: XCTestCase {
         XCTAssertTrue(bar.waitForExistence(timeout: 8)); bar.tap()
     }
     private func openActivity(_ app: XCUIApplication) {
-        app.buttons["conversation.attach"].tap(); app.buttons["conversation.helperActivity"].tap()
+        let activity = app.buttons["collaboration.activity"]
+        XCTAssertTrue(activity.waitForExistence(timeout: 10))
+        XCTAssertTrue(activity.isHittable)
+        activity.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        XCTAssertTrue(app.navigationBars["智能团队动态"].waitForExistence(timeout: 5))
     }
     private func send(_ text: String, _ app: XCUIApplication, count: Int) async throws {
         let composer = app.descendants(matching: .any).matching(NSPredicate(format: "identifier == %@ AND (elementType == %d OR elementType == %d)", "conversation.composer", XCUIElement.ElementType.textField.rawValue, XCUIElement.ElementType.textView.rawValue)).firstMatch
@@ -282,9 +384,13 @@ final class ConversationHelpersUITests: XCTestCase {
         expectation(for: NSPredicate(format: "exists == true AND enabled == true"), evaluatedWith: element)
         waitForExpectations(timeout: 12)
     }
-    private func control<T: Decodable>(_ path: String, method: String = "GET") async throws -> T {
+    private func control<T: Decodable>(_ path: String, method: String = "GET", body: [String: String]? = nil) async throws -> T {
         var request = URLRequest(url: URL(string: "http://127.0.0.1:19745/" + path)!)
         request.httpMethod = method
+        if let body {
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
         let (data, response) = try await URLSession.shared.data(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
         return try JSONDecoder().decode(T.self, from: data)

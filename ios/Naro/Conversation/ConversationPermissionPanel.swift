@@ -16,7 +16,7 @@ struct ConversationPermissionPresentation {
     }
 
     private var activeMode: JSON? {
-        guard model.snapshot?["status"].string == "running",
+        guard model.runID != nil, model.snapshot?["status"].string == "running",
               model.activeRunProvider == model.targetProvider else { return nil }
         return model.snapshot?["active_permission_mode"]
     }

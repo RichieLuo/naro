@@ -141,6 +141,51 @@ async function assertWarm(page) {
   assert.doesNotMatch(await page.locator("#model-summary").textContent(), /正在读取/);
 }
 
+test("same-engine model switches retain supported effort in the next turn", async t => {
+  const conversation = {id: "effort-session", title: "Effort session", last_provider: "codex",
+    last_model: "model-a", project_id: "effort-project", cwd: "/work"};
+  const savedEffort = "narolink.session-effort:" + JSON.stringify(["codex", conversation.id, "codex", "model-b"]);
+  const f = await fixture(t, {seed: {[savedEffort]: "low"}});
+  const high = {id: "high", label: "High"};
+  const low = {id: "low", label: "Low"};
+  f.catalogs.set(cacheKey("codex"), {default_model: "model-a", models: [
+    {id: "model-a", label: "Model A", reasoning_efforts: [low, high], default_reasoning_effort: high.id},
+    {id: "model-b", label: "Model B", reasoning_efforts: [low, high], default_reasoning_effort: low.id},
+    {id: "model-c", label: "Model C", reasoning_efforts: [low], default_reasoning_effort: low.id},
+  ]});
+  await f.page.route("**/api/workspace", route => route.fulfill({json: {
+    projects: [{id: conversation.project_id, name: "Effort project", roots: [conversation.cwd]}],
+    conversations: [conversation],
+  }}));
+  await f.page.route("**/api/conversations/effort-session*", route => route.fulfill({json: {
+    conversation, transcript: {model: conversation.last_model, messages: [{role: "assistant", text: "Ready"}], revision: "1"},
+  }}));
+  await f.page.route("**/api/runs", route => route.fulfill({status: 400, json: {error: "Fixture stops after submission"}}));
+
+  await f.open();
+  const project = f.page.locator(".project-heading").filter({hasText: "Effort project"});
+  await project.waitFor();
+  if (await project.getAttribute("aria-expanded") === "false") await project.click();
+  await f.page.locator(".session").filter({hasText: conversation.title}).click();
+  await f.page.locator("#messages").getByText("Ready", {exact: true}).waitFor();
+
+  const select = f.page.locator("#model-options .model-select");
+  await openModels(f.page);
+  await f.page.locator('[data-effort="high"][aria-pressed="true"]').waitFor();
+  for (const [model, selected, submitted] of [["model-b", "high", "high"], ["model-c", "low", null]]) {
+    await openModels(f.page);
+    await select.selectOption(model);
+    await f.page.locator(`[data-effort="${selected}"][aria-pressed="true"]`).waitFor();
+    await f.page.locator("#prompt").fill(`Continue with ${model}`);
+    const request = f.page.waitForRequest(req => req.method() === "POST" && req.url().endsWith("/api/runs"));
+    await f.page.locator("#compose-action").click();
+    const body = (await request).postDataJSON();
+    assert.equal(body.model, model);
+    assert.equal(body.reasoning_effort, submitted);
+    await f.page.getByText("Fixture stops after submission", {exact: true}).last().waitFor();
+  }
+});
+
 test("one startup read per provider; panel, session and engine switches never reread", async t => {
   const f = await fixture(t, {hold: true});
   await f.open();
@@ -179,6 +224,29 @@ test("one startup read per provider; panel, session and engine switches never re
   await openModels(f.page);
   assert.deepEqual(providers.map(id => f.count(id)), [1, 1, 1], "no TTL rereads within a page run");
   assert.ok(f.calls.every(call => call.refresh === "true"), "startup comparison bypasses the service cache");
+});
+
+test("history updates switch notices when each provider's catalog arrives", async t => {
+  const f = await fixture(t, {hold: true});
+  await f.page.route("**/api/sessions/codex/codex-session", route => route.fulfill({json: {
+    session: {id: "codex-session", provider: "codex", title: "codex history", cwd: "/work"},
+    transcript: {messages: [
+      {role: "assistant", text: "First", provider: "codex", model: "archived"},
+      {role: "assistant", text: "Second", provider: "claude", model: "model-two"},
+      {role: "assistant", text: "Third", provider: "codex", model: "model-one"},
+    ], revision: "1"},
+  }}));
+  await f.open();
+  await f.page.locator(".session").filter({hasText: "codex history"}).click();
+  const notices = f.page.locator("#messages .model-change");
+  await notices.getByText("模型已从 archived 切换为 model-two", {exact: true}).waitFor();
+  await f.release("codex");
+  await notices.getByText("模型已从 model-two 切换为 Model One", {exact: true}).waitFor();
+  await f.release("claude", {data: {models: [{id: "model-two", label: "Claude display name"}]}});
+  assert.deepEqual(await notices.allTextContents(), [
+    "模型已从 archived 切换为 Claude display name",
+    "模型已从 Claude display name 切换为 Model One",
+  ]);
 });
 
 test("persistent cache survives reload and a new browser context, with silent startup comparison", async t => {

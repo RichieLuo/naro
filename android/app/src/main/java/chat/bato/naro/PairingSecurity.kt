@@ -94,6 +94,7 @@ internal fun deviceScope(address: String, cookie: String) =
  */
 internal class PairingVault(private val context: Context) {
     private val prefs = context.getSharedPreferences("naro.pairing", Context.MODE_PRIVATE)
+    private val usagePrefs = context.getSharedPreferences("naro.usage-reports.v1", Context.MODE_PRIVATE)
     private val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
     private val cachedCookies = mutableMapOf<String, JSONObject?>()
 
@@ -113,6 +114,47 @@ internal class PairingVault(private val context: Context) {
         if (cookie(address) !== expected) return false
         write("cookie:$address", replacement)
         return true
+    }
+
+    private fun currentScope(address: String): String? =
+        cookie(address)?.optString("cookie")?.let { deviceScope(address, it) }
+
+    private fun savedUsage(scope: String): JSONObject =
+        runCatching { JSONObject(usagePrefs.getString(scope, "{}") ?: "{}") }
+            .getOrDefault(JSONObject())
+
+    @Synchronized
+    fun usageReports(address: String, scope: String): Map<String, UsageSnapshot> {
+        if (currentScope(address) != scope) return emptyMap()
+        val saved = savedUsage(scope)
+        return UsageSnapshot.endpoints.mapNotNull { path ->
+            val entry = saved.optJSONObject(path) ?: return@mapNotNull null
+            val report = entry.optJSONObject("report") ?: return@mapNotNull null
+            if (!UsageSnapshot.valid(path, report)) return@mapNotNull null
+            path to UsageSnapshot(report, entry.optLong("updated"))
+        }.toMap()
+    }
+
+    @Synchronized
+    fun rememberUsageReport(address: String, scope: String, path: String, snapshot: UsageSnapshot): Boolean {
+        if (currentScope(address) != scope) return false
+        val saved = savedUsage(scope).put(path, json("report" to snapshot.report, "updated" to snapshot.updated))
+        usagePrefs.edit().putString(scope, saved.toString()).apply()
+        return true
+    }
+
+    @Synchronized
+    fun invalidateCodexQuota(address: String, scope: String): UsageSnapshot? {
+        val path = "/api/quotas/codex"
+        val entry = usageReports(address, scope)[path] ?: return null
+        val outdated = UsageSnapshot(entry.report.apply { remove("reset_credits") }, updated = entry.updated)
+        rememberUsageReport(address, scope, path, outdated)
+        return outdated
+    }
+
+    @Synchronized
+    fun forgetUsageReports(scope: String) {
+        usagePrefs.edit().remove(scope).apply()
     }
 
     private fun aes(): SecretKey {
@@ -166,6 +208,7 @@ internal class PairingVault(private val context: Context) {
             val previous = old?.optString("cookie").orEmpty()
             if (previous.isNotEmpty() && previous != value?.optString("cookie")) {
                 val scope = deviceScope(address, previous)
+                forgetUsageReports(scope)
                 val cache = java.io.File(context.cacheDir, "naro-device/$scope")
                 if (cache.exists()) cache.deleteRecursively()
                 val chat = context.getSharedPreferences("naro-chat", Context.MODE_PRIVATE)

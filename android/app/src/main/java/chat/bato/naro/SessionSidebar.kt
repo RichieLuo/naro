@@ -4,6 +4,8 @@ import android.net.Uri
 import android.text.format.DateFormat
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -18,9 +20,13 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.*
@@ -37,7 +43,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
-@OptIn(ExperimentalMaterial3Api::class)
+private data class SidebarPinAction(val path: String, val label: String, val pinned: Boolean)
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun SessionSidebar(
     api: NaroApi,
@@ -45,50 +53,62 @@ fun SessionSidebar(
     onSelect: (ConversationTarget?) -> Unit,
     onClose: () -> Unit,
     onSettings: () -> Unit,
-    onDevices: () -> Unit,
+    onAddDevice: () -> Unit,
     onOpenTools: (String) -> Unit,
+    directory: DeviceDirectory,
+    open: Boolean = true,
 ) {
     val p = NaroTheme.colors
     val inventory =
         LocalSessionInventory.current ?: remember(api.cacheScope) { SidebarInventory(api) }
+    val pinScope = rememberCoroutineScope()
+    var pinAction by remember(api.cacheScope) { mutableStateOf<SidebarPinAction?>(null) }
+    var pinPending by remember(api.cacheScope) { mutableStateOf(false) }
+    var pinIssue by remember(api.cacheScope) { mutableStateOf<String?>(null) }
+    val pinErrorLabel = tr("置顶操作失败")
     val foreground = LocalAppActive.current
-    var provider by rememberSaveable(api.cacheScope) { mutableStateOf("all") }
+    LaunchedEffect(directory, foreground, open) { if (foreground && open) directory.refresh() }
     var query by rememberSaveable(api.cacheScope) { mutableStateOf("") }
+    val phone = LocalConfiguration.current.smallestScreenWidthDp < 600
+    var searchExpanded by rememberSaveable(api.cacheScope) { mutableStateOf(false) }
+    val requester = remember { FocusRequester() }
+    LaunchedEffect(open, phone) {
+        if (!open && phone) { searchExpanded = false; query = "" }
+    }
     val term = query.trim()
     var searching by remember { mutableStateOf(false) }
     val focus = LocalFocusManager.current
     val expanded = remember(api.cacheScope) { mutableStateMapOf<String, Boolean>() }
     var refresh by remember { mutableIntStateOf(0) }
-    var searchRequest by remember(term, provider) { mutableIntStateOf(0) }
-    var archived by remember(term, provider) { mutableStateOf(false) }
-    var cursor by remember(term, provider, archived) { mutableStateOf("") }
-    var nextCursor by remember(term, provider, archived) { mutableStateOf("") }
-    var hits by remember(term, provider, archived) { mutableStateOf(emptyList<JSONObject>()) }
-    var searchBusy by remember(term, provider) { mutableStateOf(false) }
-    var searchError by remember(term, provider) { mutableStateOf("") }
+    var searchRequest by remember(term) { mutableIntStateOf(0) }
+    var archived by remember(term) { mutableStateOf(false) }
+    var cursor by remember(term, archived) { mutableStateOf("") }
+    var nextCursor by remember(term, archived) { mutableStateOf("") }
+    var hits by remember(term, archived) { mutableStateOf(emptyList<JSONObject>()) }
+    var searchBusy by remember(term) { mutableStateOf(false) }
+    var searchError by remember(term) { mutableStateOf("") }
     LaunchedEffect(inventory, refresh, foreground) { if (foreground) inventory.load(refresh > 0) }
     LaunchedEffect(inventory, foreground) {
         if (!foreground) return@LaunchedEffect
         var revision: String? = null
         while (true) {
+            val previousRuns = inventory.activity.toolObjects("running").mapTo(mutableSetOf()) { it.toolString("id") }
             inventory.poll()
+            val hasNewConversation = inventory.activity.toolObjects("running").any { run ->
+                val id = run.toolString("conversation_id").ifBlank { run.toolString("session_id") }
+                run.toolString("id") !in previousRuns && id.isNotEmpty() &&
+                    inventory.session(run.toolString("provider"), id) == null
+            }
             val changed =
                 inventory.activity.optInt("title_revision").toString() +
                     inventory.activity.toolObjects("finished").firstOrNull().toolString("id")
-            if (revision != null && changed != revision) refresh++
+            if (hasNewConversation && !inventory.loading || revision != null && changed != revision) refresh++
             revision = changed
             delay(2200)
         }
     }
-    LaunchedEffect(inventory, foreground) {
-        if (!foreground) return@LaunchedEffect
-        while (true) {
-            inventory.loadMembers()
-            delay(2500)
-        }
-    }
-    LaunchedEffect(api, term, provider, searchRequest, archived, cursor) {
-        if (searchRequest == 0 || term.isBlank() || provider !in listOf("all", "codex"))
+    LaunchedEffect(api, term, searchRequest, archived) {
+        if (searchRequest == 0 || term.isBlank())
             return@LaunchedEffect
         searchBusy = true
         searchError = ""
@@ -96,16 +116,14 @@ fun SessionSidebar(
             val reply =
                 api.get(
                     toolUrl(
-                        "/api/search/codex",
+                        "/api/conversations/search",
                         "q" to term,
                         "archived" to archived.toString(),
-                        "cursor" to cursor,
+                        "limit" to "50",
                     )
                 )
-            hits =
-                ((if (cursor.isBlank()) emptyList() else hits) + reply.toolObjects("data"))
-                    .distinctBy { it.optJSONObject("thread").toolString("id") }
-            nextCursor = reply.toolString("nextCursor")
+            hits = reply.toolObjects("hits")
+            nextCursor = ""
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -119,18 +137,29 @@ fun SessionSidebar(
         cursor = ""
         searchRequest++
     }
-    val groups by
-        remember(inventory, provider, term) { derivedStateOf { inventory.groups(provider, term) } }
+    val runBySession by remember(inventory) {
+        derivedStateOf {
+            inventory.activity.toolObjects("running")
+                .map { inventory.activityRow(it, true) }
+                .filterNot { inventory.memberIds.contains(it) }
+                .distinctBy { it.key }
+                .associateBy { it.key }
+        }
+    }
+    val groups by remember(inventory, term) {
+        derivedStateOf { inventory.groups("all", term, runBySession.values) }
+    }
     val byName = remember(groups) { groups.groupBy { it.title } }
-    val runs =
-        inventory.activity
-            .toolObjects("running")
-            .map { inventory.activityRow(it, true) }
-            .filter {
-                !inventory.memberIds.contains(it) &&
-                    (provider == "all" || it.target.provider == provider)
-            }
-    val runBySession = runs.associateBy { it.key }
+    val pinnedProjects = groups.count { it.pinned }
+    val openGroups =
+        groups.mapIndexedNotNull { index, group ->
+            val open =
+                expanded[group.key]
+                    ?: (index == 0 || group.pinned || term.isNotEmpty() || group.rows.any {
+                        it.target.id.isNotEmpty() && it.target.id == selected?.id
+                    })
+            group.key.takeIf { open }
+        }.toSet()
     val attention =
         inventory.activity.toolObjects("attention").associateBy {
             inventory.activityRow(it, false).key
@@ -143,15 +172,17 @@ fun SessionSidebar(
             .map { inventory.activityRow(it, false) }
             .filter {
                 !inventory.memberIds.contains(it) &&
-                    (provider == "all" || provider == it.target.provider) &&
                     (term.isBlank() ||
                         it.target.title.contains(term, true) ||
                         it.target.provider.contains(term, true))
             }
     val choose: (SideSession) -> Unit = { row ->
         val run = runBySession[row.key]
-        onSelect(if (run == null) row.target else row.target.copy(liveId = run.target.liveId))
+        onSelect(run?.target ?: row.target)
     }
+    val searchResults =
+        hits.distinctBy { it.optJSONObject("conversation").toolString("id") }
+            .filter { it.optJSONObject("conversation").toolString("id").isNotEmpty() }
     Column(
         Modifier.fillMaxSize()
             .background(p.paper)
@@ -159,7 +190,7 @@ fun SessionSidebar(
             .padding(top = 7.dp, bottom = 6.dp),
         verticalArrangement = Arrangement.spacedBy(7.dp),
     ) {
-        Row(
+        if (!phone || !searchExpanded) Row(
             Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -180,84 +211,128 @@ fun SessionSidebar(
                 "plus",
                 tr("新建会话", "New chat", "新しい会話"),
                 {
-                    val engine = if (provider == "all") selected?.provider ?: "codex" else provider
+                    val engine = selected?.activeProvider?.ifBlank { selected.provider } ?: "codex"
                     onSelect(
                         ConversationTarget(
                             engine,
                             "",
                             selected?.directory.orEmpty(),
-                            projectId = if (engine == "codex") selected?.projectId.orEmpty() else "",
+                            projectId = selected?.projectId.orEmpty(),
                         )
                     )
                 },
                 tinted = true,
             )
-            ToolButton("close", tr("收起会话列表", "Close sidebar", "サイドバーを閉じる"), onClose, filled = true)
+            ToolButton("arrow-left", tr("返回会话", "Back to chat", "チャットに戻る"), onClose, filled = true)
+            if (phone) ToolButton("search", tr("搜索会话", "Search chats", "会話を検索"), { searchExpanded = true }, filled = true)
         }
         val hint = tr("搜索会话或目录", "Search chats or folders", "会話やフォルダーを検索")
-        Row(
-            Modifier.fillMaxWidth()
-                .heightIn(min = 44.dp)
-                .background(p.ink.copy(alpha = .06f), CircleShape)
-                .padding(horizontal = 14.dp),
-            horizontalArrangement = Arrangement.spacedBy(9.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            ToolIcon("search", p.muted, 17.dp)
-            BasicTextField(
-                query,
-                { query = it },
+        if (!phone || searchExpanded) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
                 Modifier.weight(1f)
-                    .onFocusChanged { searching = it.isFocused }
-                    .semantics { contentDescription = hint },
-                singleLine = true,
-                textStyle = TextStyle(color = p.ink, fontSize = 15.sp),
-                cursorBrush = SolidColor(p.green),
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                keyboardActions =
-                    KeyboardActions(
-                        onSearch = {
-                            if (term.isNotBlank() && (provider == "all" || provider == "codex"))
-                                startSearch()
-                            else focus.clearFocus()
+                    .heightIn(min = 44.dp)
+                    .background(p.ink.copy(alpha = .06f), CircleShape)
+                    .padding(horizontal = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                ToolIcon("search", p.muted, 17.dp)
+                BasicTextField(
+                    query,
+                    { query = it },
+                    Modifier.weight(1f)
+                        .focusRequester(requester)
+                        .onFocusChanged { searching = it.isFocused }
+                        .semantics { contentDescription = hint },
+                    singleLine = true,
+                    textStyle = TextStyle(color = p.ink, fontSize = 15.sp),
+                    cursorBrush = SolidColor(p.green),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions =
+                        KeyboardActions(
+                            onSearch = {
+                                if (term.isNotBlank())
+                                    startSearch()
+                                else focus.clearFocus()
+                            }
+                        ),
+                    decorationBox = { field ->
+                        Box {
+                            if (query.isEmpty()) Text(hint, color = p.muted, fontSize = 15.sp)
+                            field()
                         }
-                    ),
-                decorationBox = { field ->
-                    Box {
-                        if (query.isEmpty()) Text(hint, color = p.muted, fontSize = 15.sp)
-                        field()
-                    }
-                },
-            )
-            if (query.isNotEmpty())
-                ToolButton("close", tr("清空搜索", "Clear search", "検索を消去"), { query = "" })
+                    },
+                )
+                if (query.isNotEmpty())
+                    ToolButton("close", tr("清空搜索", "Clear search", "検索を消去"), { query = "" })
+            }
+            if (phone) {
+                LaunchedEffect(Unit) { requester.requestFocus() }
+                ToolButton("close", tr("取消搜索", "Cancel search", "検索を終了"), {
+                    focus.clearFocus()
+                    query = ""
+                    searchExpanded = false
+                }, filled = true)
+            }
         }
-        Row(
-            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
-        ) {
-            for (engine in listOf("all") + sidebarProviders) {
-                val active = provider == engine
-                Box(
-                    Modifier.height(44.dp)
-                        .wrapContentHeight()
-                        .clip(CircleShape)
-                        .background(if (active) p.softGreen else p.ink.copy(alpha = .05f))
-                        .clickable(role = Role.Tab) { provider = engine }
-                        .semantics { this.selected = active }
-                        .heightIn(min = 34.dp)
-                        .padding(horizontal = 12.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        if (engine == "all") tr("全部", "All", "すべて")
-                        else sidebarEngineName(engine, true),
-                        fontSize = 13.sp,
-                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                        color = if (active) p.ink else p.muted,
-                    )
+        val devices = directory.devices
+        val deviceRowState = rememberLazyListState()
+        val activeIndex = devices.indexOfFirst { it.address == api.address }
+        LaunchedEffect(activeIndex, open) {
+            if (open && activeIndex >= 0 &&
+                deviceRowState.layoutInfo.visibleItemsInfo.none { it.index == activeIndex }) {
+                deviceRowState.scrollToItem(activeIndex)
+            }
+        }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            LazyRow(
+                modifier = Modifier.weight(1f).testTag("devices.tabs"),
+                state = deviceRowState,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                items(devices, key = { it.address }) { device ->
+                    val active = device.address == api.address
+                    val online = if (active) inventory.online else device.online
+                    val status = if (online) tr("在线", "Online", "オンライン") else tr("离线", "Offline", "オフライン")
+                    Row(
+                        Modifier.heightIn(min = 44.dp)
+                            .wrapContentHeight()
+                            .clip(CircleShape)
+                            .background(if (active) p.softGreen else p.ink.copy(alpha = .05f))
+                            .clickable(enabled = !directory.connecting, role = Role.Tab) {
+                                if (!active) {
+                                    focus.clearFocus()
+                                    directory.connect(device.address)
+                                }
+                            }
+                            .testTag("device." + device.address)
+                            .semantics { this.selected = active; stateDescription = status }
+                            .heightIn(min = 34.dp)
+                            .padding(horizontal = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Spacer(Modifier.size(7.dp).background(if (online) p.online else p.muted, CircleShape))
+                        val label = if (devices.count { it.name == device.name } > 1) {
+                            val link = PairingLink.parse(device.address)
+                            val detail = link?.deviceId?.takeIf { it.isNotEmpty() }?.take(8)
+                                ?: android.net.Uri.parse(device.address).authority.orEmpty()
+                            if (device.name == android.net.Uri.parse(device.address).host || device.name.isBlank()) detail
+                            else "${device.name} · $detail"
+                        } else device.name.ifBlank { device.address }
+                        Text(label, maxLines = 1, fontSize = 13.sp, color = if (active) p.ink else p.muted)
+                    }
                 }
             }
+            ToolButton("plus", tr("添加设备", "Add device", "デバイスを追加"), onAddDevice)
+        }
+        if (directory.connecting) {
+            if (directory.verificationCode != null) {
+                Text(tr("请在目标电脑核对验证码", "Confirm the code on the computer", "コンピュータでコードを確認") + " · " + directory.verificationCode)
+                ToolAction(tr("取消"), onClick = directory::cancelPairing)
+            } else LinearProgressIndicator(Modifier.fillMaxWidth())
+        } else if (directory.issue.isNotEmpty()) {
+            Text(pairingMessage(directory.issue), color = p.danger, fontSize = 13.sp)
         }
         PullToRefreshBox(
             inventory.loading && refresh > 0,
@@ -265,10 +340,10 @@ fun SessionSidebar(
             Modifier.weight(1f),
         ) {
             LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                if (term.isNotEmpty() && provider in listOf("all", "codex")) {
+                if (term.isNotEmpty()) {
                     item {
                         ToolAction(
-                            tr("在 Codex 消息中搜索", "Search Codex messages", "Codex のメッセージ内を検索"),
+                            tr("全文搜索对话", "Search all messages", "すべてのメッセージを検索"),
                             !searchBusy,
                         ) {
                             startSearch()
@@ -288,16 +363,15 @@ fun SessionSidebar(
                             }
                         }
                         if (searchError.isNotBlank()) item { ToolLabel(searchError) }
-                        items(
-                            hits.filter {
-                                "codex:" + it.optJSONObject("thread").toolString("id") !in
-                                    inventory.memberIds.sessions
-                            }
-                        ) { hit ->
-                            val thread = hit.optJSONObject("thread")
-                            val id = thread.toolString("id")
+                        items(searchResults) { hit ->
+                            val conv = hit.optJSONObject("conversation")
+                            val id = conv.toolString("id")
+                            val provider = conv.toolString("last_provider").ifBlank { "codex" }
                             val title =
-                                thread.toolString("name").ifBlank { thread.toolString("preview") }
+                                conv.toolString("title")
+                                    .ifBlank { conv.toolString("preview") }
+                                    .ifBlank { tr("未命名会话", "Untitled chat", "無題の会話") }
+                            val projectName = hit.toolString("project_name")
                             val searchScope = rememberCoroutineScope()
                             Column(
                                 Modifier.fillMaxWidth()
@@ -308,7 +382,7 @@ fun SessionSidebar(
                                                 try {
                                                     api.get(
                                                         toolUrl(
-                                                            "/api/sessions/codex/${Uri.encode(id)}/occurrences",
+                                                            "/api/conversations/${Uri.encode(id)}/occurrences",
                                                             "q" to term,
                                                         )
                                                     )
@@ -317,20 +391,24 @@ fun SessionSidebar(
                                                 } catch (_: Exception) {
                                                     null
                                                 }
+                                            val turnSeq =
+                                                result
+                                                    .toolObjects("occurrences")
+                                                    .firstOrNull()
+                                                    ?.optLong("turn_seq", 0L)
+                                                    ?: 0L
+                                            val turnId = if (turnSeq > 0L) "turn-$turnSeq" else ""
                                             onSelect(
                                                 ConversationTarget(
-                                                    "codex",
+                                                    provider,
                                                     id,
-                                                    thread.toolString("cwd"),
+                                                    conv.toolString("cwd"),
                                                     title,
-                                                    projectId = thread.toolString("projectId"),
-                                                    turnId =
-                                                        result
-                                                            .toolObjects("data")
-                                                            .firstOrNull()
-                                                            .toolString("turnId"),
+                                                    projectId = conv.toolString("project_id"),
+                                                    activeProvider = provider,
+                                                    turnId = turnId,
                                                     searchTerm = term,
-                                                    archived = archived,
+                                                    archived = conv?.optBoolean("archived", archived) == true,
                                                 )
                                             )
                                         }
@@ -338,6 +416,9 @@ fun SessionSidebar(
                                     .padding(8.dp)
                             ) {
                                 Text(title, fontSize = 15.sp, color = p.ink, maxLines = 2)
+                                if (projectName.isNotBlank()) {
+                                    Text(projectName, fontSize = 11.sp, color = p.muted, maxLines = 1)
+                                }
                                 Text(
                                     hit.toolString("snippet"),
                                     fontSize = 12.sp,
@@ -354,22 +435,10 @@ fun SessionSidebar(
                                     strokeWidth = 2.dp,
                                 )
                             }
-                        else if (hits.isEmpty() && searchError.isEmpty())
+                        else if (searchResults.isEmpty() && searchError.isEmpty())
                             item {
                                 ToolLabel(tr("没有匹配的消息", "No matching messages", "一致するメッセージはありません"))
                             }
-                        else if (nextCursor.isNotBlank())
-                            item {
-                                ToolAction(tr("加载更多", "Load more", "さらに読み込む")) {
-                                    cursor = nextCursor
-                                }
-                            }
-                    }
-                }
-                if (runs.isNotEmpty()) {
-                    item { ToolLabel(tr("运行中", "Running", "実行中")) }
-                    items(runs, key = { "running:" + it.target.liveId }) { row ->
-                        SideRow(row, selected, true, attention[row.key]) { choose(row) }
                     }
                 }
                 if (unlisted.isNotEmpty()) {
@@ -379,10 +448,9 @@ fun SessionSidebar(
                     }
                 }
                 val warning =
-                    (if (provider == "all") sidebarProviders else listOf(provider))
-                        .firstNotNullOfOrNull { inventory.warnings[it]?.takeIf(String::isNotBlank) }
+                    inventory.warnings.values.firstOrNull { it.isNotBlank() }
                 if (warning != null) item { ToolLabel(warning) }
-                if (groups.isEmpty() && runs.isEmpty() && unlisted.isEmpty() && warning == null)
+                if (groups.isEmpty() && unlisted.isEmpty() && warning == null)
                     item {
                         if (inventory.loading)
                             Box(
@@ -408,15 +476,18 @@ fun SessionSidebar(
                             )
                     }
                 for ((index, group) in groups.withIndex()) {
-                    val open =
-                        expanded[group.key]
-                            ?: (index == 0 ||
-                                term.isNotEmpty() ||
-                                group.rows.any {
-                                    it.target.id == selected?.id &&
-                                        it.target.provider == selected.provider
-                                })
+                    if (pinnedProjects > 0 && (index == 0 || index == pinnedProjects))
+                        item(key = "project-section:$index") {
+                            ToolLabel(tr(if (index == 0) "已置顶项目" else "其他项目"))
+                        }
+                    val open = group.key in openGroups
                     item(key = "heading:" + group.key) {
+                        val label = tr(if (group.pinned) "取消置顶" else "置顶项目")
+                        val projectPin: (() -> Unit)? =
+                            if (group.projectId.isEmpty() || pinPending) null
+                            else ({
+                                pinAction = SidebarPinAction("/api/projects/${Uri.encode(group.projectId)}", label, !group.pinned)
+                            })
                         Row(
                             Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
@@ -424,7 +495,11 @@ fun SessionSidebar(
                             Row(
                                 Modifier.weight(1f)
                                     .clip(RoundedCornerShape(9.dp))
-                                    .clickable { expanded[group.key] = !open }
+                                    .combinedClickable(
+                                        onClick = { expanded[group.key] = !open },
+                                        onLongClickLabel = label,
+                                        onLongClick = projectPin,
+                                    )
                                     .heightIn(min = 44.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(7.dp),
@@ -446,7 +521,7 @@ fun SessionSidebar(
                                             if (namesakes.count { it.path == group.path } > 1) {
                                                 tr(
                                                     if (group.projectId.isEmpty()) "目录会话"
-                                                    else "Codex 项目"
+                                                    else "项目"
                                                 ) + " · " + group.path
                                             } else group.path,
                                             fontSize = 11.sp,
@@ -455,8 +530,10 @@ fun SessionSidebar(
                                             overflow = TextOverflow.Ellipsis,
                                         )
                                 }
-                                if (!open)
+                                if (!open) {
                                     AttentionBadges(group.rows.mapNotNull { attention[it.key] })
+                                    if (group.rows.any { it.key in runBySession }) SidebarRunningIndicator()
+                                }
                                 Text(group.rows.size.toString(), fontSize = 12.sp, color = p.muted)
                             }
                             if (group.path.isNotEmpty())
@@ -465,10 +542,7 @@ fun SessionSidebar(
                                     tr("新建会话", "New chat", "新しい会話") + " · " + group.title,
                                     {
                                         val engine =
-                                            if (group.projectId.isNotEmpty()) "codex"
-                                            else if (provider == "all")
-                                                selected?.provider ?: "codex"
-                                            else provider
+                                            selected?.activeProvider?.ifBlank { selected.provider } ?: "codex"
                                         onSelect(
                                             ConversationTarget(
                                                 engine,
@@ -481,76 +555,146 @@ fun SessionSidebar(
                                 )
                         }
                     }
-                    if (open)
-                        items(group.rows, key = { "row:" + it.key }) { row ->
-                            Row(
-                                Modifier.fillMaxWidth()
-                                    .padding(start = 10.dp)
-                                    .height(IntrinsicSize.Min)
-                            ) {
-                                Spacer(Modifier.width(1.dp).fillMaxHeight().background(p.line))
-                                Spacer(Modifier.width(5.dp))
-                                SideRow(
-                                    row,
-                                    selected,
-                                    row.key in runBySession,
-                                    attention[row.key],
+                    if (open) {
+                        val (pinnedRows, otherRows) = group.rows.partition { it.pinned }
+                        for ((rowIndex, row) in (pinnedRows + otherRows).withIndex()) {
+                            if (pinnedRows.isNotEmpty() && (rowIndex == 0 || rowIndex == pinnedRows.size))
+                                item(key = "session-section:${group.key}:$rowIndex") {
+                                    Box(Modifier.padding(start = 16.dp)) {
+                                        ToolLabel(tr(if (rowIndex == 0) "已置顶会话" else "其他会话"))
+                                    }
+                                }
+                            item(key = "row:" + row.key) {
+                                val label = tr(if (row.pinned) "取消置顶" else "置顶会话")
+                                val sessionPin: (() -> Unit)? =
+                                    if (row.target.id.isEmpty() || pinPending) null
+                                    else ({
+                                        pinAction = SidebarPinAction("/api/conversations/${Uri.encode(row.target.id)}", label, !row.pinned)
+                                    })
+                                Row(
+                                    Modifier.fillMaxWidth()
+                                        .padding(start = 10.dp)
+                                        .height(IntrinsicSize.Min)
                                 ) {
-                                    choose(row)
+                                    Spacer(Modifier.width(1.dp).fillMaxHeight().background(p.line))
+                                    Spacer(Modifier.width(5.dp))
+                                    SideRow(
+                                        row,
+                                        selected,
+                                        row.key in runBySession,
+                                        attention[row.key],
+                                        longClickLabel = label,
+                                        onLongClick = sessionPin,
+                                    ) {
+                                        choose(row)
+                                    }
                                 }
                             }
                         }
+                    }
                 }
             }
         }
         if (!searching) {
             HorizontalDivider(color = p.line, thickness = .5.dp)
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                ToolButton(
+            Row(
+                Modifier.fillMaxWidth().padding(top = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                SidebarFooterButton(
                     "usage",
                     tr("用量", "Usage", "使用量"),
                     { onOpenTools("usage") },
-                    filled = true,
-                )
-                ToolButton("settings", tr("设置", "Settings", "設定"), onSettings, filled = true)
-                Spacer(Modifier.width(7.dp))
-                Spacer(
-                    Modifier.size(7.dp)
-                        .background(if (inventory.online) p.online else p.muted, CircleShape)
-                )
-                Spacer(Modifier.width(5.dp))
-                Text(
-                    if (inventory.online) tr("已连接电脑", "Connected", "接続済み")
-                    else tr("电脑未连接", "Disconnected", "未接続"),
                     Modifier.weight(1f),
-                    fontSize = 13.sp,
-                    color = p.ink,
-                    maxLines = 1,
                 )
-                ToolAction(tr("切换设备", "Devices", "デバイス切替"), onClick = onDevices)
+                SidebarFooterButton(
+                    "settings",
+                    tr("设置", "Settings", "設定"),
+                    onSettings,
+                    Modifier.weight(1f),
+                )
             }
         }
     }
+    pinAction?.let { action ->
+        AlertDialog(
+            onDismissRequest = { pinAction = null },
+            title = { Text(action.label) },
+            dismissButton = { TextButton(onClick = { pinAction = null }) { Text(tr("取消")) } },
+            confirmButton = {
+                TextButton(onClick = {
+                    pinAction = null
+                    pinPending = true
+                    pinScope.launch {
+                        try {
+                            api.patch(action.path, JSONObject().put("pinned", action.pinned))
+                            inventory.load(true)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            pinIssue = e.localizedMessage ?: pinErrorLabel
+                        } finally {
+                            pinPending = false
+                        }
+                    }
+                }) { Text(tr("确认")) }
+            },
+        )
+    }
+    pinIssue?.let { issue ->
+        AlertDialog(
+            onDismissRequest = { pinIssue = null },
+            title = { Text(pinErrorLabel) },
+            text = { Text(issue) },
+            confirmButton = { TextButton(onClick = { pinIssue = null }) { Text(tr("关闭")) } },
+        )
+    }
 }
 
+@Composable
+private fun SidebarFooterButton(
+    icon: String,
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val p = NaroTheme.colors
+    Row(
+        modifier
+            .heightIn(min = 44.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = label }
+            .padding(horizontal = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        ToolIcon(icon, p.muted, 16.dp)
+        Text(label, fontSize = 13.sp, color = p.ink, maxLines = 1)
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SideRow(
     row: SideSession,
     selected: ConversationTarget?,
     running: Boolean,
     attention: JSONObject?,
+    longClickLabel: String? = null,
+    onLongClick: (() -> Unit)? = null,
     onClick: () -> Unit,
 ) {
     val p = NaroTheme.colors
     val active =
-        selected?.provider == row.target.provider &&
-            (selected.id.isNotEmpty() && selected.id == row.target.id ||
-                selected.liveId.isNotEmpty() && selected.liveId == row.target.liveId)
+        (selected?.id?.isNotEmpty() == true && selected.id == row.target.id) ||
+            (selected?.liveId?.isNotEmpty() == true && selected.liveId == row.target.liveId)
     Row(
         Modifier.fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
             .background(if (active) p.softGreen else Color.Transparent)
-            .clickable(onClick = onClick)
+            .combinedClickable(onClick = onClick, onLongClickLabel = longClickLabel, onLongClick = onLongClick)
             .semantics { this.selected = active }
             .heightIn(min = 44.dp)
             .padding(horizontal = 8.dp, vertical = 4.dp),
@@ -572,26 +716,29 @@ private fun SideRow(
                     if (row.updated > 0) {
                         val locale = Locale.forLanguageTag(language)
                         val pattern = DateFormat.getBestDateTimePattern(locale, "MMMd")
-                        " · " + SimpleDateFormat(pattern, locale).format(Date(row.updated * 1000L))
+                        SimpleDateFormat(pattern, locale).format(Date(row.updated * 1000L))
                     } else ""
                 }
-            Text(
-                row.engines.joinToString(" · ") { sidebarEngineName(it) } + date,
+            if (date.isNotEmpty()) Text(
+                date,
                 color = p.muted,
                 fontSize = 12.sp,
                 maxLines = 1,
             )
         }
         AttentionBadges(listOfNotNull(attention))
-        if (running) {
-            val desc = tr("正在运行", "Running", "実行中")
-            CircularProgressIndicator(
-                Modifier.size(15.dp).semantics { contentDescription = desc },
-                strokeWidth = 1.8.dp,
-                color = p.green,
-            )
-        }
+        if (running) SidebarRunningIndicator()
     }
+}
+
+@Composable
+private fun SidebarRunningIndicator() {
+    val desc = tr("正在运行", "Running", "実行中")
+    CircularProgressIndicator(
+        Modifier.size(15.dp).semantics { contentDescription = desc },
+        strokeWidth = 1.8.dp,
+        color = NaroTheme.colors.green,
+    )
 }
 
 @Composable

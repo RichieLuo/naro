@@ -258,6 +258,11 @@ pub(super) fn setup(ctx: &egui::Context) {
     });
 }
 
+pub(super) fn context_menu_layout(ui: &mut Ui) {
+    ui.set_width(156.);
+    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+}
+
 /// Theme the resize edge without changing the widgets inside the panel.
 pub(super) fn show_side_panel<R>(
     ctx: &egui::Context,
@@ -681,19 +686,33 @@ impl Icon {
                 painter.add(egui::Shape::closed_line(points, stroke));
             }
             Self::Lock | Self::Unlock => {
-                rect(-5.25, -0.5, 5.25, 5.5, 1.4);
-                path(&[
-                    (-3.1, -3.15),
-                    (-2.7, -4.4),
-                    (-1.5, -5.35),
-                    (0., -5.7),
-                    (1.5, -5.35),
-                    (2.7, -4.4),
-                    (3.1, -3.15),
-                    (3.1, -0.5),
-                ]);
+                // Mobile lock glyphs use a taller, narrower body than the original desktop path.
+                rect(-4.5, -0.8, 4.5, 6.2, 1.4);
                 if matches!(self, Self::Lock) {
+                    path(&[
+                        (-3.1, -3.15),
+                        (-2.7, -4.4),
+                        (-1.5, -5.35),
+                        (0., -5.7),
+                        (1.5, -5.35),
+                        (2.7, -4.4),
+                        (3.1, -3.15),
+                        (3.1, -0.5),
+                    ]);
                     line((-3.1, -3.15), (-3.1, -0.5));
+                } else {
+                    // Match mobile's open-lock glyph: keep the shackle anchored inside the body
+                    // and move its free end past the right edge.
+                    path(&[
+                        (1.1, -3.15),
+                        (1.5, -4.4),
+                        (2.5, -5.35),
+                        (4., -5.7),
+                        (5.5, -5.35),
+                        (6.7, -4.4),
+                        (7.1, -3.15),
+                    ]);
+                    line((1.1, -3.15), (1.1, -0.5));
                 }
             }
             Self::ShieldCheck => {
@@ -774,6 +793,41 @@ impl Icon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn context_menu_width_stays_fixed_with_localized_labels() {
+        use super::super::Language;
+
+        let ctx = egui::Context::default();
+        setup(&ctx);
+        for language in Language::ALL {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let frame_width = egui::Frame::popup(ui.style()).total_margin().sum().x;
+                    for labels in [
+                        &["复制"][..],
+                        &["重命名", "置顶会话", "归档", "删除会话"],
+                        &["复制旧版本行", "复制新版本行"],
+                    ] {
+                        let trigger = ui.button(labels[0]);
+                        let width = egui::Popup::menu(&trigger)
+                            .open(true)
+                            .show(|ui| {
+                                context_menu_layout(ui);
+                                for label in labels {
+                                    let _ = ui.button(language.text(label));
+                                }
+                            })
+                            .unwrap()
+                            .response
+                            .rect
+                            .width();
+                        assert_eq!(width, 156. + frame_width, "{} {labels:?}", language.code());
+                    }
+                });
+            });
+        }
+    }
 
     #[test]
     fn appearance_codes_round_trip_and_default_to_system() {

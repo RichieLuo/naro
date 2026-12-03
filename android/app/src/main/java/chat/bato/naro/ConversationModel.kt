@@ -9,10 +9,17 @@ import java.security.MessageDigest
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.flow.timeout
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -80,14 +87,39 @@ internal data class ChatTurn(
     val entry: JSONObject,
     val images: List<ChatImage> = emptyList(),
     val outgoing: ChatOutgoing? = null,
+    val turnModel: ChatTurnModel? = null,
 )
+
+internal class ChatTurnModel(val provider: String, model: String, fallback: String = "") {
+    val model = concreteModel(model).ifBlank { concreteModel(fallback) }
+
+    fun changeFrom(previous: ChatTurnModel?, catalogs: Map<String, JSONObject>): ChatModelChange? {
+        if (previous == null) return null
+        if (model.isBlank() || previous.model.isBlank() || model == previous.model) return null
+        return ChatModelChange("模型已从 {from} 切换为 {to}", previous.label(catalogs), label(catalogs))
+    }
+
+    private fun label(catalogs: Map<String, JSONObject>): String {
+        return catalogs[provider].rows("models").firstOrNull { it.s("id") == model }
+            .s("label").ifBlank { model }
+    }
+
+    private fun concreteModel(value: String) = value.trim().takeUnless {
+        it.equals("default", ignoreCase = true)
+    }.orEmpty()
+}
+
+internal data class ChatModelChange(val pattern: String, val from: String, val to: String)
 
 internal class ChatState(val api: NaroApi, val context: Context, target: ConversationTarget?) {
     private val prefs = context.getSharedPreferences("naro-chat", Context.MODE_PRIVATE)
     val scope = api.cacheScope
     var baseProvider by mutableStateOf(target?.provider ?: "codex")
-    var provider by mutableStateOf(target?.activeProvider?.ifBlank { null } ?: baseProvider)
+    private val openingProvider = target?.activeProvider.orEmpty()
+    var provider by mutableStateOf(openingProvider.ifBlank { baseProvider })
     private var chosenProvider = false
+    var previewModelChange by mutableStateOf(false)
+        private set
     var id by mutableStateOf(target?.id.orEmpty())
     var run by mutableStateOf(target?.liveId.orEmpty())
     var title by mutableStateOf(target?.title.orEmpty())
@@ -97,6 +129,7 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
     var draft by mutableStateOf("")
     var images = mutableStateListOf<ChatImage>()
     var withdrawn by mutableStateOf(false)
+    private var unboundDraft: ChatDraft? = null
     val parked = mutableStateListOf<ChatDraft>()
     val outgoing = mutableStateListOf<ChatOutgoing>()
     var setupDirectories by mutableStateOf(emptyList<String>())
@@ -113,7 +146,7 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
     val question: JSONObject?
         get() =
             activeSnapshot?.optJSONObject("question")?.takeUnless {
-                it.s("id") == submittedQuestion
+                run != activeSnapshot.s("id") || it.s("id") == submittedQuestion
             }
 
     private var activeSnapshot by mutableStateOf<JSONObject?>(null)
@@ -142,11 +175,12 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
         }
     }
 
-    var catalog by mutableStateOf<JSONObject?>(null)
+    val catalogs = mutableStateMapOf<String, JSONObject>()
+    val catalog get() = catalogs[provider]
     var permission by mutableStateOf("")
     var permissionReady by mutableStateOf(false)
     var model by mutableStateOf("")
-    var effort by mutableStateOf("")
+    private val pendingEfforts = mutableStateMapOf<Pair<String, String>, String>()
     var fast by mutableStateOf<Boolean?>(null)
     var collaboration by mutableStateOf("")
     var sending by mutableStateOf(false)
@@ -158,8 +192,11 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
     var finishedCount by mutableIntStateOf(0)
     private val retiredRuns = mutableSetOf<String>()
     private var historyBaseline: Int? = null
+    private val historyReads = Mutex()
     val fresh
-        get() = id.isEmpty() && run.isEmpty() && snapshot == null
+        get() =
+            id.isEmpty() && run.isEmpty() && snapshot == null &&
+                !sending && outgoing.none { it.unconfirmed }
 
     val models
         get() =
@@ -170,15 +207,22 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
     val selectedModel: String
         get() {
             if (model.isNotEmpty()) return model
-            val nativeProvider =
-                snapshot.s("active_provider").ifBlank {
-                    session.s("active_provider").ifBlank { baseProvider }
+            val liveEngine = snapshot.s("provider").ifBlank { snapshot.s("active_provider") }
+            val recordedEngine =
+                session.s("last_provider").ifBlank {
+                    session.s("active_provider").ifBlank { openingProvider.ifBlank { baseProvider } }
                 }
+            val activeEngine =
+                if (run.isNotBlank()) liveEngine.ifBlank { recordedEngine } else recordedEngine
             val choices =
-                if (provider == nativeProvider && !fresh)
-                    listOf(snapshot.s("model"), history.s("model"), session.s("model"))
+                if (provider == activeEngine && !fresh)
+                    listOf(
+                        snapshot.s("model").takeIf { provider == liveEngine },
+                        history.s("model").takeIf { provider == recordedEngine },
+                        session.s("last_model").ifBlank { session.s("model") }.takeIf { provider == recordedEngine },
+                    )
                 else listOf(catalog.s("default_model"))
-            return choices.firstOrNull { it.isNotBlank() && !it.equals("default", true) }.orEmpty()
+            return choices.firstOrNull { !it.isNullOrBlank() && !it.equals("default", true) }.orEmpty()
         }
 
     val choice
@@ -189,6 +233,54 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
 
     val effectiveFast
         get() = fast ?: (choice?.optBoolean("default_fast_mode") == true)
+
+    private fun effortStoreKey(): String? = when {
+        id.isNotEmpty() -> "$scope.effort.session.$baseProvider.${segmentChat(id)}"
+        run.isNotEmpty() -> "$scope.effort.run.${segmentChat(run)}"
+        else -> null
+    }
+
+    private fun readEfforts(key: String?) =
+        key?.let { prefs.getString(it, null) }?.let(::JSONObject) ?: JSONObject()
+
+    private fun writeEffort(engine: String, modelID: String, value: String) {
+        val key = effortStoreKey() ?: return
+        if (modelID.isBlank() || value.isBlank()) return
+        val values = readEfforts(key).put("$engine/$modelID", value)
+        prefs.edit().putString(key, values.toString()).apply()
+    }
+
+    private fun moveEfforts(previous: String?) {
+        val key = effortStoreKey() ?: return
+        if (previous == null || key == previous || !prefs.contains(previous)) return
+        val destination = readEfforts(key)
+        val source = readEfforts(previous)
+        source.keys().forEach { destination.put(it, source.get(it)) }
+        prefs.edit().putString(key, destination.toString()).remove(previous).apply()
+    }
+
+    val effort: String
+        get() {
+            val selected = selectedModel
+            if (selected.isBlank()) return ""
+            val recordedEngine =
+                session.s("last_provider").ifBlank {
+                    session.s("active_provider").ifBlank { openingProvider.ifBlank { baseProvider } }
+                }
+            val recorded = history.s("reasoning_effort").takeIf {
+                provider == "codex" && provider == recordedEngine && history.s("model") == selected
+            }
+            val candidate = pendingEfforts[provider to selected]
+                ?: readEfforts(effortStoreKey()).s("$provider/$selected").ifBlank { recorded.orEmpty() }
+            val row = choice ?: return candidate
+            return candidate.takeIf { value -> row.rows("reasoning_efforts").any { it.s("id") == value } }.orEmpty()
+        }
+
+    fun chooseEffort(value: String) {
+        pendingEfforts[provider to selectedModel] = value
+        writeEffort(provider, selectedModel, value)
+        saveModel(saveEffort = true)
+    }
 
     val effectiveEffort
         get() = effort.ifBlank { choice.s("default_reasoning_effort") }
@@ -228,14 +320,36 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
     fun chooseProvider(value: String) {
         if (value == provider) return
         chosenProvider = true
+        previewModelChange = true
+        applyProvider(value)
+    }
+
+    fun chooseModel(value: String) {
+        val changed = value != selectedModel
+        val previousEffort = if (changed) effectiveEffort else ""
+        model = value
+        if (changed) {
+            previewModelChange = true
+            fast = null
+        }
+        if (previousEffort.isNotBlank() && choice.rows("reasoning_efforts").any { it.s("id") == previousEffort }) {
+            chooseEffort(previousEffort)
+        } else {
+            saveModel()
+        }
+    }
+
+    private fun followActiveProvider(value: String) {
+        if (!chosenProvider && value in chatEngines && value != provider) applyProvider(value)
+    }
+
+    private fun applyProvider(value: String) {
         provider = value
         helpers = null
         if (fresh) baseProvider = value
-        catalog = null
         permissionReady = false
         permission = ""
         model = ""
-        effort = ""
         fast = null
         collaboration = ""
     }
@@ -244,13 +358,17 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
         val key = provider
         try {
             val value = api.get("/api/models/$key?settings=true&refresh=true")
+            catalogs[key] = value
             if (provider != key) return
-            catalog = value
-            if (restore && (fresh || key != baseProvider)) {
+            if (restore && model.isBlank() && (fresh || chosenProvider)) {
                 val saved = prefs.getString("$scope.$key.model", null)
                 if (models.any { it.s("id") == saved }) {
                     model = saved.orEmpty()
-                    effort = prefs.getString("$scope.$key.effort", "").orEmpty()
+                    if (fresh) {
+                        prefs.getString("$scope.$key.effort", null)?.takeIf { it.isNotBlank() }?.let {
+                            pendingEfforts.putIfAbsent(key to model, it)
+                        }
+                    }
                     fast =
                         if (prefs.contains("$scope.$key.fast"))
                             prefs.getBoolean("$scope.$key.fast", false)
@@ -262,12 +380,15 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
         }
     }
 
-    fun saveModel() {
+    fun saveModel(saveEffort: Boolean = false) {
+        val selected = selectedModel
+        val modelKey = "$scope.$provider.model"
+        val changedModel = prefs.getString(modelKey, null) != selected
         prefs
             .edit()
             .apply {
-                putString("$scope.$provider.model", selectedModel)
-                putString("$scope.$provider.effort", effort)
+                putString(modelKey, selected)
+                if (saveEffort || changedModel) putString("$scope.$provider.effort", effort)
                 if (fast == null) remove("$scope.$provider.fast")
                 else putBoolean("$scope.$provider.fast", fast == true)
             }
@@ -275,11 +396,8 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
     }
 
     fun permissionKey(): Pair<String, String>? {
-        val bound = session?.optJSONObject("bindings").s(provider)
         return when {
-            bound.isNotBlank() -> "session_id" to bound
-            provider != baseProvider -> null
-            id.isNotBlank() -> "session_id" to id
+            id.isNotBlank() -> "conversation_id" to id
             run.isNotBlank() -> "run_id" to run
             else -> null
         }
@@ -326,8 +444,14 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
     }
 
     suspend fun loadHistory(refresh: Boolean = false) {
-        if (id.isBlank() || loading) return
+        if (id.isBlank() || (!refresh && loading)) return
+        // A terminal refresh must still read the disk-backed transcript if another read is in flight.
+        historyReads.withLock { readHistory(refresh) }
+    }
+
+    private suspend fun readHistory(refresh: Boolean) {
         val forId = id
+        val forProvider = baseProvider
         val file = cacheFile()
         loading = true
         try {
@@ -346,14 +470,23 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
             val rev = history.s("revision")
             val query =
                 when {
-                    refresh -> "?refresh=true"
+                    refresh || hasExpiredSnapshot -> "?refresh=true"
                     rev.isNotBlank() -> "?since=${segmentChat(rev)}"
                     else -> ""
                 }
-            val result = api.get("/api/sessions/$baseProvider/${segmentChat(forId)}$query")
+            val result = api.get("/api/conversations/${segmentChat(forId)}$query")
             if (id != forId) return
             readError = ""
-            session = result.optJSONObject("session")
+            val previousPermissionKey = permissionKey()
+            session = result.optJSONObject("conversation") ?: result.optJSONObject("session")
+            val owner = session.s("last_provider").ifBlank { session.s("provider") }
+            val ownerId = session.s("id")
+            if (owner in chatEngines && ownerId.isNotBlank()) {
+                val previous = effortStoreKey()
+                baseProvider = owner
+                id = ownerId
+                moveEfforts(previous)
+            }
             session.s("title").takeIf { it.isNotBlank() }?.let { title = it }
             session.s("cwd").takeIf { it.isNotBlank() }?.let { cwd = it }
             val active = result.optJSONObject("active")
@@ -362,15 +495,15 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
                 run = activeId
                 historyBaseline = null
             }
-            if (!chosenProvider) {
-                val engine = active.s("active_provider").ifBlank { session.s("active_provider") }
-                if (engine in chatEngines && engine != provider) {
-                    provider = engine
-                    catalog = null
-                    model = ""
-                    effort = ""
-                    fast = null
+            if (run.isBlank() || run == activeId) {
+                val engine = active.s("provider").ifBlank {
+                    session.s("last_provider").ifBlank { baseProvider }
                 }
+                followActiveProvider(engine)
+            }
+            if (permissionKey() != previousPermissionKey) {
+                permission = ""
+                permissionReady = false
             }
             result.optJSONObject("transcript")?.let { report ->
                 readError = report.s("warning")
@@ -380,6 +513,7 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
                         (active == null && readError.isEmpty())
                 ) {
                     history = report
+                    reconcileExpiredReply(report)
                     if (file != null && scope == api.cacheScope)
                         withContext(Dispatchers.IO) {
                             runCatching {
@@ -419,7 +553,7 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
     }
 
     fun turns(): List<ChatTurn> {
-        fun asTurn(entry: JSONObject): ChatTurn {
+        fun asTurn(entry: JSONObject, turnModel: ChatTurnModel? = null): ChatTurn {
             val user = entry.s("role") == "user"
             val refs =
                 if (user) entry.rows("attachments")
@@ -429,12 +563,24 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
                 entry.s("text"),
                 entry,
                 refs.map { ChatImage(it.s("name"), it.s("url")) },
+                turnModel = turnModel,
             )
         }
-        val old = history.rows("messages").map(::asTurn)
+        val messages = history.rows("messages")
+        val old = messages.mapIndexed { index, entry ->
+            val user = entry.s("role") == "user"
+            val pairedReply = !user && messages.getOrNull(index - 1).s("role") == "user"
+            val reply = messages.getOrNull(index + 1).takeIf { user && it.s("role") == "assistant" }
+            val identity = if (pairedReply) null else ChatTurnModel(
+                reply.s("provider").ifBlank { entry.s("provider").ifBlank { baseProvider } },
+                reply.s("model"),
+                entry.s("model"),
+            )
+            asTurn(entry, identity)
+        }
         val live = snapshot
         val result = mutableListOf<ChatTurn>()
-        fun promptTurn(entry: JSONObject, runId: String): ChatTurn {
+        fun promptTurn(entry: JSONObject, runId: String, turnModel: ChatTurnModel? = null): ChatTurn {
             val images =
                 entry.strings("images").mapIndexed { i, name ->
                     ChatImage(
@@ -442,11 +588,11 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
                         "/api/runs/${segmentChat(runId)}/images/${entry.optInt("image_start")+i}",
                     )
                 }
-            return ChatTurn("user", entry.s("prompt"), entry, images)
+            return ChatTurn("user", entry.s("prompt"), entry, images, turnModel = turnModel)
         }
         if (live == null) result += old
         else {
-            val first = live.s("prompt")
+            val first = historyPrompt(live)
             val replies = live.rows("replies")
             val follows = live.rows("follow_ups").filter { it.s("delivery") == "sent" }
             val beginning = (historyBaseline ?: 0).coerceAtMost(old.size)
@@ -456,7 +602,7 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
                 }
             val recorded =
                 match != null &&
-                    run.isBlank() &&
+                    run.isBlank() && !hasExpiredSnapshot &&
                     replies.all { reply ->
                         reply.s("text").isNotBlank() &&
                             old.drop(match + 1).any {
@@ -467,8 +613,22 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
             else {
                 result += old.take(match ?: old.size)
                 fun append(entry: JSONObject, after: String) {
-                    result += promptTurn(entry, live.s("id"))
                     val reply = replies.firstOrNull { it.s("after") == after }
+                    val initial = after.isBlank()
+                    val engine = if (initial) live.s("initial_provider").ifBlank {
+                        live.s("active_provider").takeIf { follows.isEmpty() }.orEmpty()
+                    } else entry.s("provider")
+                    val model = if (initial) live.s("initial_model").ifBlank {
+                        if (follows.isEmpty()) live.s("reported_model").ifBlank { live.s("model") } else ""
+                    } else entry.s("model")
+                    val failedStart = initial && live.s("status") == "failed" &&
+                        reply == null && follows.isEmpty() && live.s("output").isEmpty() && live.s("draft").isEmpty()
+                    val identity = if (failedStart) null else ChatTurnModel(
+                        reply.s("provider").ifBlank { engine.ifBlank { live.s("provider").ifBlank { baseProvider } } },
+                        reply.s("model"),
+                        model,
+                    )
+                    result += promptTurn(entry, live.s("id"), identity)
                     if (reply != null) result += asTurn(reply)
                     else if (after.isBlank() && live.s("output").isNotBlank())
                         result += ChatTurn("assistant", live.s("output"), live)
@@ -492,11 +652,12 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
         return result
     }
 
-    private fun accept(value: JSONObject) {
+    fun accept(value: JSONObject) {
         if (value.s("id") != run || run.isBlank()) return
         val previous = snapshot
         snapshot = value
-        if (id.isBlank()) id = value.s("session_id")
+        adoptFirstSession(value)
+        followActiveProvider(value.s("provider").ifBlank { value.s("active_provider") })
         value.s("title").takeIf { it.isNotBlank() }?.let { title = it }
         val acknowledged =
             (value.rows("follow_ups").map { it.s("client_message_id") } +
@@ -531,35 +692,106 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
         snapshot = next
     }
 
+    private fun historyPrompt(entry: JSONObject): String =
+        entry.s("prompt").trim().ifEmpty {
+            if (entry.strings("images").isNotEmpty()) "请查看所附图片。" else ""
+        }
+
+    private val hasExpiredSnapshot
+        get() = snapshot.s("status") == "running" && snapshot.s("id") in retiredRuns
+
+    private fun reconcileExpiredReply(report: JSONObject) {
+        val live = snapshot ?: return
+        if (!hasExpiredSnapshot || report.s("warning").isNotEmpty()) return
+        val messages = report.rows("messages")
+        val prompts = listOf(live) + live.rows("follow_ups").filter { it.s("delivery") == "sent" }
+        // The last accepted prompt must have its own persisted reply. An earlier turn can
+        // already be on disk while the host is still publishing the final one.
+        var before = messages.size
+        var lastPrompt = -1
+        for (prompt in prompts.asReversed()) {
+            val text = historyPrompt(prompt)
+            val match = ((historyBaseline ?: 0) until before).lastOrNull { index ->
+                messages[index].s("role") == "user" && messages[index].s("text").trim() == text
+            } ?: return
+            if (lastPrompt < 0) lastPrompt = match
+            before = match
+        }
+        val hasReply = messages.drop(lastPrompt + 1).takeWhile { it.s("role") != "user" }.any {
+            it.s("role") == "assistant" && (it.s("text").isNotBlank() || it.has("work"))
+        }
+        if (hasReply) snapshot = null
+    }
+
+    fun expireRun(runId: String, error: NaroHttpError) {
+        if (run != runId) return
+        retiredRuns += runId
+        run = ""
+        if (id.isNotBlank()) {
+            if (notice == error.localizedMessage) notice = ""
+            historyRevision++
+        } else {
+            unboundDraft?.let {
+                if (draft.isEmpty() && images.isEmpty()) restoreDraft(it) else parked += it
+            }
+            notice = error.localizedMessage.orEmpty()
+        }
+        unboundDraft = null
+    }
+
+    @OptIn(FlowPreview::class)
     suspend fun watch(runId: String) {
         if (runId.isBlank()) return
         val path = "/api/runs/${segmentChat(runId)}"
         while (currentCoroutineContext().isActive && run == runId) {
+            var readingSnapshot = true
             try {
                 accept(api.get(path))
                 if (run != runId) break
-                api.events("$path/events").first { packet ->
-                    packet.optJSONObject("data")?.let { data ->
-                        when (packet.s("event")) {
-                            "snapshot" -> accept(data)
-                            "delta" -> delta(data)
+                readingSnapshot = false
+                // Keep-alive comments can continue after delivery of real events stalls.
+                api.events("$path/events").timeout(20.seconds)
+                    .catch { if (it !is TimeoutCancellationException) throw it }
+                    .firstOrNull { packet ->
+                        if (run != runId) return@firstOrNull true
+                        packet.optJSONObject("data")?.let { data ->
+                            when (packet.s("event")) {
+                                "snapshot" -> accept(data)
+                                "delta" -> delta(data)
+                            }
                         }
+                        run != runId
                     }
-                    run != runId
-                }
             } catch (e: Exception) {
                 chatFailure(e)
-                if (e is NaroHttpError && e.status in listOf(401, 403, 404, 410)) {
-                    if (run == runId) {
+                if (e is NaroHttpError && run == runId) {
+                    if (readingSnapshot && e.status in listOf(404, 410)) {
+                        expireRun(runId, e)
+                        break
+                    }
+                    if (e.status in listOf(401, 403)) {
                         retiredRuns += runId
                         run = ""
                         notice = e.localizedMessage.orEmpty()
                         historyRevision++
+                        break
                     }
-                    break
                 }
             }
             if (run == runId) delay(850)
+        }
+    }
+
+    suspend fun stop() {
+        val runId = run.takeIf { it.isNotBlank() } ?: return
+        action {
+            try {
+                api.post("/api/runs/${segmentChat(runId)}/stop")
+            } catch (e: NaroHttpError) {
+                if (e.status !in listOf(404, 410)) throw e
+                expireRun(runId, e)
+                if (id.isBlank() && run.isBlank()) throw e
+            }
         }
     }
 
@@ -593,8 +825,7 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
                 "reasoning_effort" to effort.ifBlank { null },
                 "fast_mode" to fast.takeIf { supportsFast },
                 "permission_mode" to effectiveSendPermission(),
-                "collaboration_mode" to
-                    collaboration.takeIf { provider == "codex" && it.isNotBlank() },
+                "collaboration_mode" to null,
             )
         val setup =
             chatJson(
@@ -637,7 +868,7 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
                 "provider" to msg.engine,
             )
         if (msg.runId.isNotEmpty()) {
-            val active = snapshot.s("active_provider").ifBlank { baseProvider }
+            val active = snapshot.s("provider").ifBlank { snapshot.s("active_provider").ifBlank { baseProvider } }
             val mode =
                 if (behavior == "steer" && msg.engine == active && !msg.draft.withdrawn) "steer"
                 else "queue"
@@ -648,16 +879,9 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
                 body.put(key, values.get(key))
             }
             if (id.isNotBlank()) {
-                body.put("conversation_provider", baseProvider)
-                body.put("conversation_session_id", id)
-                body.put(
-                    "session_id",
-                    (if (msg.engine == baseProvider) id
-                        else session?.optJSONObject("bindings").s(msg.engine))
-                        .ifBlank { null } ?: JSONObject.NULL,
-                )
+                body.put("conversation_id", id)
                 body.remove("worktree")
-            } else if (msg.engine == "codex" && project.isNotBlank())
+            } else if (project.isNotBlank())
                 body.put("project_id", project)
         }
         return body
@@ -673,10 +897,29 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
                 put("images", JSONArray(msg.draft.images.map { it.name }))
                 put("status", "running")
             }
-        if (id.isBlank()) id = result.s("session_id")
+        val firstSend = id.isBlank()
+        adoptFirstSession(result)
+        if (firstSend) {
+            writeEffort(msg.engine, msg.options.s("model"), msg.options.s("reasoning_effort"))
+            for ((selection, value) in pendingEfforts) {
+                writeEffort(selection.first, selection.second, value)
+            }
+        }
+        unboundDraft = msg.draft.takeIf { id.isEmpty() }
         result.s("title").takeIf { it.isNotBlank() }?.let { title = it }
         outgoing.removeAll { it.id == msg.id }
         RunNotifications.track(context, api, result, baseProvider)
+    }
+
+    private fun adoptFirstSession(value: JSONObject) {
+        if (id.isNotBlank()) return
+        val previous = effortStoreKey()
+        value.s("provider").takeIf { it in chatEngines }?.let { baseProvider = it }
+        id = value.s("conversation_id").ifBlank { value.s("session_id") }
+        if (id.isNotBlank()) {
+            unboundDraft = null
+            moveEfforts(previous)
+        }
     }
 
     private fun matchesFollow(msg: ChatOutgoing, entry: JSONObject): Boolean {
@@ -721,8 +964,8 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
 
     suspend fun send(behavior: String, retry: ChatOutgoing? = null) {
         if (sending || (retry == null && !canSend)) return
-        sending = true
         var msg = retry ?: createOutgoing()
+        sending = true
         try {
             if (retry != null && (retry.unconfirmed || retry.runId.isNotBlank()) && recover(retry))
                 return
@@ -736,18 +979,16 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
                 )
             outgoing.removeAll { it.id == msg.id }
             outgoing += msg
-            if (retry == null) restoreDraft(ChatDraft("", emptyList()), false)
+            if (retry == null) {
+                previewModelChange = false
+                restoreDraft(ChatDraft("", emptyList()), false)
+            }
             if (!permissionReady && provider == msg.engine) {
                 loadPermission()
                 if (!permissionReady) throw java.io.IOException(notice)
                 msg.options.put("permission_mode", effectiveSendPermission() ?: JSONObject.NULL)
             }
             val body = payload(msg, behavior)
-            if (msg.runId.isEmpty() && retry == null)
-                helpers?.let {
-                    body.put("collaboration", it)
-                    if (it.s("scope") == "turn") helpers = null
-                }
             val endpoint =
                 if (msg.runId.isEmpty()) "/api/runs"
                 else "/api/runs/${segmentChat(msg.runId)}/messages"
@@ -804,7 +1045,7 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
         res.s("provider").takeIf { it in chatEngines && it != provider }?.let(::chooseProvider)
         res.optJSONObject("options")?.let {
             model = it.s("model")
-            effort = it.s("reasoning_effort")
+            pendingEfforts[provider to selectedModel] = it.s("reasoning_effort")
             fast = if (it.isNull("fast_mode")) null else it.optBoolean("fast_mode")
             collaboration = it.s("collaboration_mode")
         }

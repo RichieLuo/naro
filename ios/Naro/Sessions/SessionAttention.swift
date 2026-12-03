@@ -32,7 +32,7 @@ struct SessionAttention: Identifiable, Equatable {
     var unreadError: Failure?
     let pendingApprovalRunID: String?
 
-    var id: String { sessionID.map { "\(provider):\($0)" } ?? "run:\(runID)" }
+    var id: String { sessionID.map { "conv:\($0)" } ?? "run:\(runID)" }
 
     var statuses: Set<SessionAttentionStatus> {
         var result: Set<SessionAttentionStatus> = []
@@ -47,7 +47,7 @@ struct SessionAttention: Identifiable, Equatable {
               let runID = data["run_id"].optionalString, !runID.isEmpty else { return nil }
         self.provider = provider
         self.runID = runID
-        sessionID = data["session_id"].optionalString
+        sessionID = data["conversation_id"].optionalString ?? data["session_id"].optionalString
         title = data["title"].string
         unreadReply = data["unread_reply"].optionalString
         let error = data["unread_error"]
@@ -64,7 +64,7 @@ struct SessionAttention: Identifiable, Equatable {
 
     @MainActor var receipt: Receipt? {
         guard unreadReply != nil || unreadError != nil else { return nil }
-        let endpoint = sessionID.map { "/sessions/\(provider)/\(NaroClient.segment($0))/attention" }
+        let endpoint = sessionID.map { "/conversations/\(NaroClient.segment($0))/attention" }
             ?? "/runs/\(NaroClient.segment(runID))/attention"
         return Receipt(id: id, endpoint: endpoint, reply: unreadReply, failure: unreadError)
     }

@@ -1,6 +1,6 @@
 //! Right-click menu for the conversation panel: copy selected text and file link actions.
 
-use super::{Language, markdown};
+use super::{Language, markdown, style::context_menu_layout};
 use eframe::egui::{
     self, Align, Button, Id, KeyboardShortcut, Layout, Modifiers, PointerButton, Popup,
     PopupAnchor, PopupKind, Rect, SetOpenCommand, Ui, ViewportCommand,
@@ -90,8 +90,8 @@ pub(super) fn show(ui: &Ui, press: Option<LabelSelectionState>) -> Option<PathBu
         .gap(0.)
         .open_memory(open)
         .show(|ui| {
+            context_menu_layout(ui);
             let language = Language::in_ui(ui);
-            ui.set_min_width(156.);
             let is_mac = ui.ctx().os().is_mac();
             let modifiers = if is_mac {
                 egui::ModifierNames::SYMBOLS

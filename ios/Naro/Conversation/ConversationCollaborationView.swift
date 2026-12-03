@@ -34,6 +34,7 @@ struct ConversationCollaborationActivity: View {
                         .foregroundStyle(.tertiary)
                 }
                 .padding(12)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -122,7 +123,11 @@ struct ConversationCollaborationView: View {
     private func helperRow(_ helper: JSON, record: ConversationCollaboration) -> some View {
         let provider = helper["profile"]["provider"].string
         let name = helper["profile"]["name"].optionalString.flatMap { $0.isEmpty ? nil : $0 } ?? SessionInventory.providerName(provider)
-        let modelName = helper["reported_model"].optionalString ?? helper["profile"]["model"].optionalString ?? SessionInventory.providerName(provider)
+        let modelID = [helper["reported_model"], helper["profile"]["model"]]
+            .compactMap(\.optionalString)
+            .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let modelName = modelID.map { store.client.modelCatalogs.displayLabel(for: $0, provider: provider) }
+            ?? SessionInventory.providerName(provider)
         let status = helper["status"].string
         let changes = helper["attempts"].array.last?["changes"].array ?? []
 
@@ -138,6 +143,7 @@ struct ConversationCollaborationView: View {
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(.quaternary, in: Capsule())
+                    .accessibilityIdentifier("collaboration.model.\(helper["id"].string)")
                 Spacer()
                 Text(ConversationHelperLabels.status(status, language))
                     .font(.caption.weight(.semibold))
@@ -158,8 +164,10 @@ struct ConversationCollaborationView: View {
                 Button {
                     pending = .init(record: record.id, helper: helper["id"].string, question: false)
                 } label: {
-                    Label(language("处理审批请求", "Review approval", "承認を確認"), systemImage: "checkmark.shield")
+                    Text(language("处理审批请求", "Review approval", "承認を確認"))
                         .font(.subheadline.weight(.semibold))
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity, alignment: .center)
                 }
                 .buttonStyle(.borderedProminent)
                 .accessibilityIdentifier("collaboration.approval.\(helper["id"].string)")
@@ -267,6 +275,7 @@ private struct ConversationHelperPendingView: View {
                                     ) {
                                         approve(["option_id": option["id"]])
                                     }
+                                    .accessibilityIdentifier("collaboration.approval.option.\(option["id"].string)")
                                 }
                             }
                             if let error { Text(error).font(.footnote).foregroundStyle(.red) }

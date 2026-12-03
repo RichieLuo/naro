@@ -12,6 +12,14 @@ const errorSession = {provider: "codex", id: "failed-thread", title: "发布记�
 const approvalRun = {provider: "codex", id: "approval-run", session_id: null, title: "核对变更"};
 const detachedRun = {provider: "codex", id: "detached-run", session_id: null, title: "独立会话"};
 const expiredReplyRun = {provider: "codex", id: "expired-success", session_id: null, title: "未保存的会话"};
+const delayedRun = {provider: "codex", id: "delayed-end", session_id: replySession.id, title: replySession.title,
+  prompt: "请核对最终结果", status: "running", replies: [{after: null, text: "正在核对结果"}], follow_ups: []};
+const finalText = "核对完成，最终结果已保存。";
+const previousTurn = [
+  {role: "user", text: delayedRun.prompt, turn_id: "old-turn"},
+  {role: "assistant", text: "上一轮保存的回复", turn_id: "old-turn"},
+];
+let delayedState, delayedHistory;
 const command = "git status --short -- " + "Sources/a-long-directory-name/ ".repeat(12) + "last-fixture-argument";
 const approval = {id: "approval-a", title: command, details: JSON.stringify({
   kind: "execute", name: "run_command", rawInput: {CommandLine: command, BypassSandbox: true, toolSummary: "Inspect the Git status"},
@@ -27,6 +35,8 @@ const attention = (run, session_id, flags) => ({provider: run.provider, run_id: 
 let markers, reads, rejectApproval, historyReply;
 
 function reset() {
+  delayedState = null;
+  delayedHistory = "old";
   markers = new Map([
     [replySession.id, attention(runSnapshot, replySession.id, {unread_reply: runSnapshot.id})],
     [errorSession.id, attention({...errorSession, id: "old-run"}, errorSession.id,
@@ -45,10 +55,36 @@ const server = createServer(async (req, res) => {
   if (pathname.startsWith("/api/")) {
     let data;
     if (pathname === "/api/access") data = {paired: true, online: true, name: "测试电脑"};
-    else if (pathname === "/api/activity") data = {running: [approvalRun], finished: [], attention: [...markers.values()]};
-    else if (pathname === "/api/sessions/codex") data = {sessions};
+    else if (pathname === "/api/activity") data = {
+      running: delayedState === "running" ? [approvalRun, delayedRun] : [approvalRun],
+      finished: delayedState === "complete" ? [delayedRun] : [], attention: [...markers.values()]};
+    else if (pathname === `/api/runs/${delayedRun.id}/events`) {
+      // Keep the SSE connection open without delivering the terminal notification.
+      res.writeHead(200, {"Content-Type": "text/event-stream", "Cache-Control": "no-cache"});
+      res.write(`event: snapshot\ndata: ${JSON.stringify(delayedRun)}\n\n`);
+      return;
+    } else if (pathname === `/api/runs/${delayedRun.id}`) {
+      if (delayedState === "expired") {
+        res.statusCode = 404;
+        data = {error: "任务已经结束或不存在"};
+      } else if (delayedState === "complete") {
+        data = {...delayedRun, status: "complete", replies: [{after: null, text: finalText}]};
+      } else data = delayedRun;
+    } else if (pathname === "/api/sessions/codex") data = {sessions};
     else if (sessions.some(session => pathname === "/api/sessions/codex/" + session.id)) {
-      data = {session: sessions.find(session => pathname.endsWith(session.id)), active: null,
+      if (pathname.endsWith(replySession.id) && delayedState) {
+        if (delayedHistory === "error") {
+          res.statusCode = 503;
+          data = {error: "会话历史暂时不可用"};
+        } else {
+          const messages = delayedHistory === "final" ? [...previousTurn,
+            {role: "user", text: delayedRun.prompt, turn_id: "new-turn"},
+            {role: "assistant", text: finalText, turn_id: "new-turn"},
+          ] : previousTurn;
+          data = {session: replySession, active: delayedState === "running" ? delayedRun : null,
+            transcript: {revision: delayedHistory, messages}};
+        }
+      } else data = {session: sessions.find(session => pathname.endsWith(session.id)), active: null,
         transcript: {revision: "old", messages: [{role: "assistant", text: `${historyReply}\n\n${"历史记录。\n\n".repeat(80)}`}]}};
     } else if (pathname === `/api/runs/${approvalRun.id}/events`) {
       res.writeHead(200, {"Content-Type": "text/event-stream", "Cache-Control": "no-cache"});
@@ -193,9 +229,42 @@ try {
         await page.locator("#live").getByText("回复已完成，原会话未保存", {exact: true}).waitFor();
         await row(expiredReplyRun.title).waitFor({state: "detached"});
         assert.deepEqual(reads.at(-1), [expiredReplyRun.id, {unread_reply: expiredReplyRun.id}]);
+        delayedState = "before";
+        await drawer();
+        await replyRow.click();
+        await page.locator("#messages").getByText(previousTurn[1].text, {exact: true}).waitFor();
+        delayedState = "running";
+        const partial = page.locator("#live").getByText(delayedRun.replies[0].text, {exact: true});
+        await partial.waitFor();
+        // A retained run can return a terminal snapshot. An evicted run requires the transcript.
+        markers.set(replySession.id, attention(delayedRun, replySession.id, {unread_reply: delayedRun.id}));
+        delayedState = width < 740 ? "complete" : "expired";
+        if (delayedState === "expired") {
+          delayedHistory = "error";
+          const historyResponse = () => page.waitForResponse(response =>
+            new URL(response.url()).pathname === `/api/sessions/codex/${replySession.id}`);
+          await historyResponse();
+          await page.locator("#compose-action.compose-stop").waitFor({state: "detached"});
+          assert.equal(await partial.isVisible(), true);
+          assert.equal(await page.locator("#live .activity-label:not([hidden])").count(), 0);
+          delayedHistory = "old";
+          await historyResponse();
+          // Observe a full extra activity cycle while only the identically prompted previous turn is saved.
+          await historyResponse();
+          assert.equal(await partial.isVisible(), true);
+          assert.equal(reads.some(([, observed]) => observed.unread_reply === delayedRun.id), false);
+        }
+        delayedHistory = "final";
+        await page.locator("#conversation").getByText(finalText, {exact: true}).waitFor();
+        await partial.waitFor({state: "detached"});
+        await replyRow.locator(mark("unread_reply")).waitFor({state: "detached"});
+        await page.locator("#compose-action.compose-stop").waitFor({state: "detached"});
+        assert.equal(await page.locator("#conversation").getByText(finalText, {exact: true}).count(), 1);
+        if (delayedState === "expired") assert.deepEqual(reads.at(-1), [replySession.id, {unread_reply: delayedRun.id}]);
+        assert.equal(await page.locator("#composer-notice").isVisible(), false);
         assert.deepEqual(errors, []);
         await page.close();
-        console.log(`${name} ${width}px: reply, expired error, and approval indicators passed`);
+        console.log(`${name} ${width}px: reply, expired error, approval indicators, and missed terminal events passed`);
       }
     } finally { await browser.close(); }
   }

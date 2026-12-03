@@ -281,6 +281,7 @@ struct DeviceList: View {
                         .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 20, style: .continuous))
                     }
                     if directory.pendingPairing == nil {
+                        DeviceConnectForm(directory: directory, initialAddress: nil, scan: { showScanner = true }, onConnect: { dismiss() })
                         DeviceRows(directory: directory, issue: $issue, onSelect: { dismiss() })
                     }
                     if let client = directory.client, client.paired {
@@ -352,7 +353,7 @@ private struct DeviceRows: View {
             if directory.account != nil {
                 CloudDeviceListHeader(directory: directory, retryDevice: $retryDevice, issue: $issue)
             }
-            let rows = listedDevices
+            let rows = directory.listedDevices
             if !rows.isEmpty {
                 VStack(spacing: 0) {
                     ForEach(rows) { row in
@@ -376,33 +377,9 @@ private struct DeviceRows: View {
         }
     }
 
-    private struct ListedDevice: Identifiable {
-        let device: NaroDevice
-        let cloud: RelayCloudDevice?
-
-        var id: String { Self.identity(device.address) }
-
-        static func identity(_ address: URL) -> String {
-            address.path == "/" ? address.absoluteString : address.lastPathComponent
-        }
-    }
-
-    private var listedDevices: [ListedDevice] {
-        var seen = Set<String>()
-        var rows = directory.cloudDevices.compactMap { device -> ListedDevice? in
-            let row = ListedDevice(device: NaroDevice(address: device.deviceURL, name: device.name), cloud: device)
-            return seen.insert(row.id).inserted ? row : nil
-        }
-        let saved = (directory.currentDevice.map { [$0] } ?? []) + directory.devices
-        for device in saved where seen.insert(ListedDevice.identity(device.address)).inserted {
-            rows.append(ListedDevice(device: device, cloud: nil))
-        }
-        return rows
-    }
-
-    private func deviceRow(_ row: ListedDevice) -> some View {
+    private func deviceRow(_ row: DeviceDirectory.ListedDevice) -> some View {
         let current = directory.client
-        let selected = current.map { ListedDevice.identity($0.address) } == row.id
+        let selected = current.map { DeviceDirectory.ListedDevice.identity($0.address) } == row.id
         let online = selected ? current?.online == true : row.cloud?.online == true
         return Button {
             issue = ""

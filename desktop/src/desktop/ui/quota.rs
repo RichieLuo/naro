@@ -6,16 +6,14 @@ impl Desktop {
         let modal = show_quota_modal(ctx, |ui| {
             let language = Language::in_ui(ui);
             let provider = self.quota_provider;
+            let usage = self.usage_cache.current();
             let (spinning, can_refresh, refresh_label) = if self.showing_account_quota {
-                let pending = self.quotas.get(&provider).is_some_and(|entry| entry.pending);
+                let spinning = usage.quotas.get(&provider).is_some_and(UsageData::spinning);
                 let resetting = provider == Provider::Codex && self.codex_quota_reset.pending;
-                (pending, !pending && !resetting, "刷新额度")
+                (spinning, !spinning && !resetting, "刷新额度")
             } else {
-                (
-                    self.token_usage.pending,
-                    !self.token_usage.pending,
-                    "刷新用量",
-                )
+                let spinning = usage.tokens.spinning();
+                (spinning, !spinning, "刷新用量")
             };
             let mut close = false;
             let mut refresh = false;
@@ -88,14 +86,15 @@ impl Desktop {
             self.token_period = period;
         }
         ui.add_space(10.);
-        if let Some(error) = &self.token_usage.error {
+        let tokens = &self.usage_cache.current().tokens;
+        if let Some(error) = &tokens.error {
             ui.label(RichText::new(language.text(error)).color(palette.warn));
-            if self.token_usage.value.is_none() {
+            if tokens.value.is_none() {
                 return;
             }
             ui.add_space(6.);
         }
-        let Some(window) = self.token_usage.value.as_ref().and_then(|report| {
+        let Some(window) = tokens.value.as_ref().and_then(|report| {
             report
                 .windows
                 .iter()
@@ -107,6 +106,7 @@ impl Desktop {
             });
             return;
         };
+        render_usage_updated(ui, tokens.updated);
         render_token_usage_window(ui, window);
         ui.add_space(8.);
         ui.label(
@@ -121,7 +121,8 @@ impl Desktop {
         let providers = Provider::ALL.map(|choice| (choice, choice.label()));
         let next_provider = segmented_bar(ui, provider, &providers);
         ui.add_space(10.);
-        let (reset_credits, can_reset) = render_quota_data(ui, self.quotas.get(&provider));
+        let (reset_credits, can_reset) =
+            render_quota_data(ui, self.usage_cache.current().quotas.get(&provider));
         if provider == Provider::Codex {
             self.quota_reset_controls(ui, ctx, reset_credits, can_reset);
         }
@@ -410,6 +411,20 @@ pub(super) fn format_share(part: u64, total: u64) -> Option<String> {
     }
 }
 
+pub(super) fn format_usage_time(date: chrono::DateTime<chrono::Utc>) -> String {
+    date.with_timezone(&chrono::Local)
+        .format("%Y-%m-%d %H:%M")
+        .to_string()
+}
+
+fn render_usage_updated(ui: &mut Ui, updated: Option<i64>) {
+    if let Some(date) = updated.and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0)) {
+        let time = format_usage_time(date);
+        let text = Language::in_ui(ui).format("最近更新 {time}", &[("time", &time)]);
+        ui.label(RichText::new(text).size(11.5).color(Palette::of(ui).muted));
+    }
+}
+
 pub(super) fn render_quota_data(ui: &mut Ui, entry: Option<&UsageData<Quota>>) -> (Option<u64>, bool) {
     let Some(entry) = entry else {
         return (None, false);
@@ -417,8 +432,9 @@ pub(super) fn render_quota_data(ui: &mut Ui, entry: Option<&UsageData<Quota>>) -
     let palette = Palette::of(ui);
     let language = Language::in_ui(ui);
     if let Some(quota) = &entry.value {
+        render_usage_updated(ui, entry.updated);
         render_quota(ui, quota);
-    } else if entry.pending {
+    } else if entry.pending() {
         ui.horizontal(|ui| {
             ui.add(egui::Spinner::new().size(14.).color(palette.accent));
             ui.label(RichText::new(language.text("正在读取额度…")).color(palette.muted));
@@ -428,7 +444,7 @@ pub(super) fn render_quota_data(ui: &mut Ui, entry: Option<&UsageData<Quota>>) -
         ui.label(RichText::new(language.text(error)).color(palette.warn));
     }
     let credits = entry.value.as_ref().and_then(|quota| quota.reset_credits);
-    (credits, !entry.pending && entry.error.is_none())
+    (credits, !entry.pending() && entry.error.is_none())
 }
 
 pub(super) fn render_quota(ui: &mut Ui, quota: &Quota) {
@@ -857,7 +873,7 @@ pub(super) fn render_quota_window(ui: &mut Ui, window: &engine::QuotaWindow, now
                         ),
                     };
                     ui.label(RichText::new(text).color(palette.muted).size(12.))
-                        .on_hover_text(reset.format("%Y-%m-%d %H:%M UTC").to_string());
+                        .on_hover_text(format_usage_time(reset));
                     if ui.is_visible() {
                         ui.ctx().request_repaint_after(Duration::from_secs(60));
                     }

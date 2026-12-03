@@ -1,11 +1,22 @@
 package chat.bato.naro
 
 import android.content.ClipboardManager
+import android.content.Context
+import android.content.ContextWrapper
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -13,6 +24,9 @@ import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
@@ -26,16 +40,50 @@ class SidebarToolsTest {
     @get:Rule val app = createAndroidComposeRule<MainActivity>()
 
     @Test
+    fun conversationScrollWithRightwardDriftKeepsSidebarClosed() {
+        val scroll = ScrollState(0)
+        app.activityRule.scenario.onActivity { activity ->
+            activity.setContent {
+                NaroAppearance(Preferences(activity)) {
+                    var open by remember { mutableStateOf(false) }
+                    PhoneSidebar(open, true, { open = it }, panel = { Text("Sessions") }) {
+                        Column(Modifier.fillMaxSize().sidebarTranscript(!open).verticalScroll(scroll)) {
+                            Text("Transcript")
+                            Spacer(Modifier.height(2000.dp))
+                        }
+                    }
+                }
+            }
+        }
+        for (direction in listOf(-1f, 1f)) {
+            app.onRoot().performTouchInput {
+                val start = Offset(width * .22f, height * .56f)
+                down(start)
+                moveTo(start + Offset(width * .07f, 0f))
+                moveTo(start + Offset(width * .16f, height * .20f * direction))
+                up()
+            }
+            app.onNodeWithText("Sessions").assertDoesNotExist()
+        }
+        app.onRoot().performTouchInput {
+            swipe(Offset(width * .25f, height * .75f), Offset(width * .32f, height * .30f), 180)
+        }
+        app.runOnIdle { assertTrue(scroll.value > 0) }
+        app.onNodeWithText("Sessions").assertDoesNotExist()
+        app.onRoot().performTouchInput { swipeRight() }
+        app.onNodeWithText("Sessions").assertIsDisplayed()
+        app.onRoot().performTouchInput { swipeLeft() }
+        app.onNodeWithText("Sessions").assertDoesNotExist()
+    }
+
+    @Test
     fun linkedSessionsSearchAttentionAndUsage() {
         SidebarServer().use { server ->
             val context = app.activity
-            val api =
-                NaroApi(
-                    requireNotNull(PairingLink.parse(server.origin)),
-                    PairingVault(context),
-                    { null },
-                    false,
-                )
+            val link = requireNotNull(PairingLink.parse(server.origin))
+            val vault = PairingVault(context)
+            vault.write("cookie:" + link.address, json("cookie" to "naro_session=fixture"))
+            val api = NaroApi(link, vault, { null })
             val inventory = SidebarInventory(api)
             runBlocking {
                 inventory.load(false)
@@ -54,7 +102,8 @@ class SidebarToolsTest {
                     NaroAppearance(Preferences(activity)) {
                         var page by remember { mutableStateOf("") }
                         if (page == "")
-                            SessionSidebar(api, null, { opened = it }, {}, {}, {}, { page = it })
+                            SessionSidebar(api, null, { opened = it }, {}, {}, {}, { page = it },
+                                (activity.application as NaroApplication).directory)
                         else ToolScreen(page, api, null) { page = "" }
                     }
                 }
@@ -63,6 +112,7 @@ class SidebarToolsTest {
             app.onNodeWithText("Seed chat").performClick()
             assertEquals("linked", opened?.id)
             app.onNodeWithContentDescription("未读回复", useUnmergedTree = true).assertExists()
+            if (app.onAllNodesWithContentDescription("搜索会话").fetchSemanticsNodes().isNotEmpty()) app.onNodeWithContentDescription("搜索会话").performClick()
             app.onNodeWithContentDescription("搜索会话或目录").performTextReplacement("needle")
             app.onNodeWithText("在 Codex 消息中搜索").performClick()
             awaitText("Found chat")
@@ -75,6 +125,157 @@ class SidebarToolsTest {
             awaitText("12,000")
             app.onNodeWithText("账号额度").performClick()
             awaitText("测试额度")
+            api.forget()
+        }
+    }
+
+    @Test
+    fun runningChatStaysInItsProjectWhenCollapsed() {
+        SidebarServer().use { server ->
+            server.activeChats = true
+            val host = app.activity
+            val api = NaroApi(requireNotNull(PairingLink.parse(server.origin)), PairingVault(host), { null }, false)
+            val inventory = SidebarInventory(api)
+            runBlocking {
+                inventory.load(false)
+                inventory.poll()
+            }
+            assertEquals(emptyMap<String, String>(), inventory.warnings)
+            assertEquals(2, inventory.activity.toolObjects("running").size)
+            var opened: ConversationTarget? = null
+            app.activityRule.scenario.onActivity { activity ->
+                activity.setContent {
+                    NaroAppearance(Preferences(activity)) {
+                        CompositionLocalProvider(LocalSessionInventory provides inventory) {
+                            SessionSidebar(api, null, { opened = it }, {}, {}, {}, {},
+                                (activity.application as NaroApplication).directory)
+                        }
+                    }
+                }
+            }
+            val project = app.onNodeWithText("Mock Project")
+            val running = app.onAllNodesWithContentDescription("正在运行", useUnmergedTree = true)
+            awaitText("New running chat")
+            running.assertCountEquals(2)
+            project.performClick()
+            app.onNodeWithText("Seed chat").assertDoesNotExist()
+            app.onNodeWithText("New running chat").assertDoesNotExist()
+            running.assertCountEquals(1)
+            app.onNodeWithText("运行中").assertDoesNotExist()
+            project.performClick()
+            app.onNodeWithText("New running chat").performClick()
+            app.runOnIdle { assertEquals("new-run", opened?.liveId) }
+            server.activeChats = false
+            app.waitUntil(7000) { running.fetchSemanticsNodes().isEmpty() }
+            app.onNodeWithText("Seed chat").assertIsDisplayed()
+        }
+    }
+
+    @Test
+    fun cachedUsageRevalidatesOnReentryAndResumeWithoutHidingValues() {
+        SidebarServer().use { server ->
+            val host = app.activity
+            val prefix = "usage-test-${UUID.randomUUID()}."
+            val context = object : ContextWrapper(host) {
+                override fun getSharedPreferences(name: String, mode: Int) =
+                    host.getSharedPreferences(prefix + name, mode)
+            }
+            val vault = PairingVault(context)
+            val link = requireNotNull(PairingLink.parse(server.origin))
+            val seed = NaroApi(link, vault, { null }, false)
+            val key = seed.cacheScope
+            val paths = listOf("/api/usage", "/api/quotas/codex")
+            runBlocking { paths.forEach { seed.loadUsageReport(it, key) } }
+            // No TTL: even an arbitrarily old successful report remains visible.
+            val cached = seed.cachedUsageReports(key).mapValues { (_, value) ->
+                value.copy(updated = 1_000L)
+            }
+            cached.forEach { (path, value) ->
+                assertTrue(vault.rememberUsageReport(seed.address, key, path, value))
+            }
+            val api = NaroApi(link, PairingVault(context), { null }, false)
+            server.requests.clear()
+            server.usageGate = CountDownLatch(1)
+            val visible = mutableStateOf(true)
+            val foreground = mutableStateOf(true)
+            try {
+                app.activityRule.scenario.onActivity { activity ->
+                    activity.setContent {
+                        NaroAppearance(Preferences(context)) {
+                            CompositionLocalProvider(LocalAppActive provides foreground.value) {
+                                if (visible.value) UsageScreen(api, "codex") { visible.value = false }
+                            }
+                        }
+                    }
+                }
+                fun count(path: String) = server.requests.count { it == "GET $path" }
+                fun updatedLabel(): String = app.onNodeWithText("最近更新", substring = true)
+                    .fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.Text]
+                    .joinToString { it.text }
+                awaitText("9,000")
+                app.waitUntil(5000) { count(paths[0]) == 1 }
+                val tokenDate = updatedLabel()
+                app.onNodeWithContentDescription("刷新").performClick()
+                app.onNodeWithText("9,000").assertIsDisplayed()
+                app.runOnIdle { visible.value = false }
+                app.runOnIdle { visible.value = true }
+                awaitText("9,000")
+                app.runOnIdle { foreground.value = false }
+                app.runOnIdle { foreground.value = true }
+                app.waitForIdle()
+                // Manual refresh, reentry, and resume all join the held request.
+                assertEquals(1, count(paths[0]))
+                assertEquals(tokenDate, updatedLabel())
+                server.usageGate!!.countDown()
+                app.waitUntil(5000) { api.cachedUsageReports(key)[paths[0]]!!.updated > 1_000L }
+                app.waitUntil(5000) {
+                    app.onAllNodesWithContentDescription("刷新").fetchSemanticsNodes().isNotEmpty()
+                }
+
+                server.usageGate = CountDownLatch(1)
+                app.onNodeWithText("账号额度").performClick()
+                awaitText("测试额度")
+                app.waitUntil(5000) { count(paths[1]) == 1 }
+                val quotaDate = updatedLabel()
+                app.onNodeWithText("剩余 60%").assertIsDisplayed()
+                server.usageFailure = true
+                server.usageGate!!.countDown()
+                awaitText("Usage temporarily unavailable")
+                app.onNodeWithText("测试额度").assertIsDisplayed()
+                assertEquals(quotaDate, updatedLabel())
+                assertEquals(1_000L, api.cachedUsageReports(key)[paths[1]]!!.updated)
+
+                // Failed automatic requests keep both reports and retry on the next lifecycle event.
+                app.runOnIdle { foreground.value = false }
+                app.runOnIdle { foreground.value = true }
+                app.waitUntil(5000) { count(paths[1]) == 2 }
+                awaitText("Usage temporarily unavailable")
+                assertEquals(quotaDate, updatedLabel())
+                app.onNodeWithText("Token 用量").performClick()
+                app.waitUntil(5000) { count(paths[0]) == 2 }
+                awaitText("Usage temporarily unavailable")
+                val successful = api.cachedUsageReports(key)[paths[0]]!!
+                val successfulDate = updatedLabel()
+                app.runOnIdle { visible.value = false }
+                app.runOnIdle { visible.value = true }
+                awaitText("9,000")
+                app.waitUntil(5000) { count(paths[0]) == 3 }
+                awaitText("Usage temporarily unavailable")
+                assertEquals(successful.updated, api.cachedUsageReports(key)[paths[0]]!!.updated)
+                assertEquals(successfulDate, updatedLabel())
+
+                server.usageFailure = false
+                app.onNodeWithContentDescription("刷新").performClick()
+                app.waitUntil(5000) { count(paths[0]) == 4 }
+                app.waitUntil(5000) {
+                    api.cachedUsageReports(key)[paths[0]]!!.updated > successful.updated
+                }
+                app.onNodeWithText("9,000").assertIsDisplayed()
+            } finally {
+                server.usageGate?.countDown()
+                vault.forgetUsageReports(key)
+                app.runOnIdle { visible.value = false }
+            }
         }
     }
 
@@ -288,9 +489,12 @@ private class SidebarServer : Closeable {
     private val socket = ServerSocket(0, 10, InetAddress.getByName("127.0.0.1"))
     val origin = "http://127.0.0.1:" + socket.localPort
     @Volatile var denyTeams = false
+    @Volatile var usageGate: CountDownLatch? = null
+    @Volatile var usageFailure = false
     val bodies = java.util.concurrent.ConcurrentHashMap<String, String>()
     val requests = java.util.concurrent.CopyOnWriteArrayList<String>()
     @Volatile var runSession = "other-session"
+    @Volatile var activeChats = false
     private val worker =
         thread(isDaemon = true, name = "Naro sidebar fixture") {
             while (!socket.isClosed) {
@@ -317,15 +521,20 @@ private class SidebarServer : Closeable {
                         }
                         bodies[path] = String(body, 0, count)
                     }
+                    val usage = path == "/api/usage" || path.startsWith("/api/quotas/")
+                    if (usage) usageGate?.await(15, TimeUnit.SECONDS)
+                    val failedUsage = usage && usageFailure
                     val status =
-                        if (
+                        if (failedUsage) "503 Service Unavailable"
+                        else if (
                             path in listOf("/api/git/action", "/api/fs/list") ||
                                 path == "/api/collaborations" && denyTeams
                         )
                             "403 Forbidden"
                         else "200 OK"
                     val bytes =
-                        if (path == "/api/previews/abc")
+                        if (failedUsage) """{"error":"Usage temporarily unavailable"}""".toByteArray()
+                        else if (path == "/api/previews/abc")
                             ByteArrayOutputStream().use { data ->
                                 Bitmap.createBitmap(3, 2, Bitmap.Config.ARGB_8888)
                                     .compress(Bitmap.CompressFormat.PNG, 100, data)
@@ -346,12 +555,18 @@ private class SidebarServer : Closeable {
 
     private fun response(path: String): String =
         when (path) {
+            "/api/workspace" ->
+                """{"conversations":[{"last_provider":"claude","id":"linked","title":"Seed chat","cwd":"/fixture/code","project_id":"proj","linked_providers":["codex","claude"],"updated":100}],"projects":[{"id":"proj","name":"Mock Project","roots":["/fixture/code"]}]}"""
             "/api/sessions/codex" ->
                 """{"sessions":[{"provider":"codex","id":"linked","title":"Seed chat","cwd":"/fixture/code","project_id":"proj","active_provider":"claude","linked_providers":["codex","claude"],"updated":100},{"provider":"codex","id":"helper","title":"Private helper","cwd":"/fixture/code"}],"projects":[{"id":"proj","name":"Mock Project","roots":["/fixture/code"]}]}"""
             "/api/collaborations" ->
                 """[{"id":"team","helpers":[{"profile":{"provider":"codex"},"session_id":"helper"}]}]"""
-            "/api/activity" ->
-                """{"attention":[{"provider":"codex","session_id":"linked","run_id":"old","unread_reply":"old"}],"running":[]}"""
+            "/api/activity" -> {
+                val running = if (activeChats) {
+                    """[{"provider":"claude","conversation_id":"linked","project_id":"proj","id":"known-run","title":"Seed chat"},{"provider":"codex","conversation_id":"new-chat","project_id":"proj","id":"new-run","title":"New running chat"}]"""
+                } else "[]"
+                """{"attention":[{"provider":"codex","session_id":"linked","run_id":"old","unread_reply":"old"}],"running":$running}"""
+            }
             "/api/runs/old" ->
                 """{"id":"old","provider":"codex","session_id":"$runSession","status":"complete","output":"Matching reply"}"""
             "/api/search/codex" ->

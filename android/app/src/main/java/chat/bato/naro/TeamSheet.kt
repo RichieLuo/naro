@@ -1,5 +1,6 @@
 package chat.bato.naro
 
+import android.view.HapticFeedbackConstants
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -14,6 +15,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -35,15 +37,49 @@ private suspend fun teamRecords(
         when {
             session.isNotBlank() ->
                 "provider=${segmentChat(provider)}&session_id=${segmentChat(session)}"
-            run.isNotBlank() -> "run_id=${segmentChat(run)}"
-            else -> return emptyList()
+            else -> ""
         }
-    return matchingTeams(
-        api.get("/api/collaborations?$filter").rows("value"),
-        provider,
-        session,
-        run,
-    )
+    val url = if (filter.isNotBlank()) "/api/orchestration/runs?$filter" else "/api/orchestration/runs"
+    val snapshots = api.get(url).rows("value")
+    val mapped =
+        snapshots.mapNotNull { snap ->
+            val r = snap.optJSONObject("run") ?: return@mapNotNull null
+            val helpers = JSONArray()
+            for (d in snap.rows("dispatches")) {
+                if (d.optBoolean("cleared", false)) continue
+                helpers.put(
+                    JSONObject()
+                        .put("id", d.optString("id"))
+                        .put("status", d.optString("status"))
+                        .put("goal", d.optString("title").ifBlank { d.optString("spec") })
+                        .put("output", d.optString("summary").ifBlank { d.optString("output") })
+                        .put("error", d.opt("error"))
+                        .put("session_id", d.opt("worker_session_id"))
+                        .put("run_id", d.opt("worker_run_id"))
+                        .put("reported_model", d.opt("reported_model"))
+                        .put("approval", d.opt("approval"))
+                        .put("question", d.opt("question"))
+                        .put(
+                            "profile",
+                            JSONObject()
+                                .put("id", d.optString("id"))
+                                .put("name", d.optString("title"))
+                                .put("provider", d.optString("provider"))
+                                .put("model", d.opt("model")),
+                        ),
+                )
+            }
+            JSONObject()
+                .put("id", r.optString("id"))
+                .put("parent_provider", r.optString("coordinator_provider"))
+                .put("parent_session_id", r.optString("coordinator_session_id"))
+                .put("parent_run_id", r.optString("coordinator_run_id"))
+                .put("cwd", r.optString("cwd"))
+                .put("scope", "session")
+                .put("status", r.optString("status"))
+                .put("helpers", helpers)
+        }
+    return matchingTeams(mapped, provider, session, run)
 }
 
 private fun matchingTeams(
@@ -251,6 +287,15 @@ private fun TeamProfiles(
                         api.post("/api/helper-profiles/${segmentChat(id)}/delete")
                     }
                     result.put("profiles", JSONArray(updated))
+                    val team = teamRecords(api, provider, sessionId, runId).firstOrNull {
+                        it.s("status") in listOf("active", "parent_finished") &&
+                            it.optJSONObject("authorization")?.optBoolean("enabled") == true
+                    }
+                    if (team != null) {
+                        api.post("/api/collaborations/${segmentChat(team.s("id"))}/actions",
+                            chatJson("action" to "update_profiles", "profiles" to JSONArray(updated),
+                                "operation_id" to UUID.randomUUID().toString()))
+                    }
                     if (!result.has("max_helpers")) result.put("max_helpers", 6)
                     if (!result.has("max_attempts")) result.put("max_attempts", 24)
                     if (!result.has("timeout_seconds")) result.put("timeout_seconds", 1200)
@@ -443,14 +488,20 @@ private fun TeamMember(
                 it.s("id") == profile.s("model").ifBlank { catalog.s("default_model") }
             }
         val efforts = model.rows("reasoning_efforts")
-        if (efforts.isNotEmpty())
+        if (efforts.isNotEmpty()) {
+            val view = LocalView.current
+            val currentEffort =
+                profile.s("reasoning_effort").ifBlank { model.s("default_reasoning_effort") }
             TeamChoice(
                 tr("思考强度"),
-                profile.s("reasoning_effort").ifBlank { model.s("default_reasoning_effort") },
+                currentEffort,
                 efforts.map { it.s("id") to tr(it.s("label")) },
-            ) {
-                change("reasoning_effort", it)
+            ) { next ->
+                if (next != currentEffort)
+                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                change("reasoning_effort", next)
             }
+        }
         if (model?.optBoolean("fast_mode") == true) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(tr("快速模式"), Modifier.weight(1f), fontSize = 14.sp)
@@ -550,15 +601,24 @@ private fun TeamActivity(
     fun action(record: String, name: String, fields: JSONObject = JSONObject()) {
         if (busy) return
         busy = true
-        val payload = JSONObject(fields.toString()).put("action", name)
-        val key = record + payload.toString()
-        payload.put("operation_id", operations.getOrPut(key) { UUID.randomUUID().toString() })
+        val mapped =
+            when (name) {
+                "stop" -> "stop_run"
+                "stop_helper" -> "stop_worker"
+                "answer" -> "answer_question"
+                else -> name
+            }
+        val payload = JSONObject().put("action", mapped).put("run_id", record)
+        if (fields.has("helper_id")) payload.put("dispatch_id", fields.opt("helper_id"))
+        if (fields.has("approval_id")) payload.put("approval_id", fields.opt("approval_id"))
+        if (fields.has("allow")) payload.put("allow", fields.opt("allow"))
+        if (fields.has("option_id")) payload.put("option_id", fields.opt("option_id"))
+        if (fields.has("question_id")) payload.put("question_id", fields.opt("question_id"))
+        if (fields.has("answers")) payload.put("answers", fields.opt("answers"))
         jobs.launch {
             try {
-                val reply = api.post("/api/collaborations/${segmentChat(record)}/actions", payload)
-                operations.remove(key)
+                api.post("/api/orchestration/actions", payload)
                 pending = null
-                if (reply.optBoolean("redacted")) records = emptyList()
                 error = ""
                 refresh++
             } catch (e: Exception) {

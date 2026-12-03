@@ -727,6 +727,7 @@ try {
     }
     const [model] = await json(phone.get("/api/models/"+provider));
     assert.equal(model.id, "model-two");
+    assert.equal(model.label, "Model Two");
     assert.deepEqual(model.reasoning_efforts.find(effort => effort.id === "high"),
       {id: "high", label: provider === "antigravity" ? "High" : "high"});
     assert.equal(model.fast_mode, provider !== "antigravity");

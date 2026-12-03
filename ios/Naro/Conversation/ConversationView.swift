@@ -42,7 +42,6 @@ struct ConversationView: View {
     @State private var positionedSearch = false
     @State private var viewportHeight: CGFloat = 600
     @State private var contentHeight: CGFloat = 0
-    @State private var selectedProvider: String
     @State private var reviewedFailure: SessionAttention.Failure?
     @State private var shownFailureRunID: String?
     @State private var completionWithoutHistory: String?
@@ -91,15 +90,14 @@ struct ConversationView: View {
         self.onChooseProvider = onChooseProvider
         self.onSession = onSession
         self.onContext = onContext
-        _selectedProvider = State(initialValue: target.provider)
     }
 
     var body: some View {
         transcript
+            .environment(client.modelCatalogs)
             .naroSafeAreaBar(edge: .bottom, spacing: 0) {
                 VStack(spacing: 0) {
                     agentPill
-                    smartTeamsFeatureBar
                     composer
                 }
             }
@@ -139,7 +137,6 @@ struct ConversationView: View {
             model.acceptRunning(running, requestedAt: inventory?.activityRequestedAt)
             consumeStaging()
             await model.load()
-            await model.helperStore.refresh()
         }
         .task(id: model.runID) {
             if let id = model.runID { await model.watch(id) }
@@ -155,7 +152,6 @@ struct ConversationView: View {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(3))
                 if !Task.isCancelled, model.runID == nil, !model.submitting { await model.loadHistory() }
-                if !Task.isCancelled { await model.helperStore.refresh() }
             }
         }
         .onChange(of: target) { _, value in
@@ -165,7 +161,6 @@ struct ConversationView: View {
             case .agent, .approval: activeSheet = nil
             default: break
             }
-            if selectedProvider != value.provider { selectedProvider = value.provider }
             model.setDestination(value)
         }
         .onChange(of: inventory?.activityRequestedAt) { _, requestedAt in
@@ -252,6 +247,7 @@ struct ConversationView: View {
               followLatest || latestVisible,
               activeSheet == nil, imagePreview == nil, !choosePhotos, !chooseFiles else { return nil }
         var current = target
+        current.provider = model.destination.provider
         current.sessionID = model.sessionID
         return inventory?.attention(for: current, runID: model.runID ?? model.snapshot?["id"].optionalString)?.receipt
     }
@@ -308,6 +304,15 @@ struct ConversationView: View {
     private var transcript: some View {
         let history = model.historyForDisplay
         let snapshot = model.snapshot
+        let provider = model.destination.provider
+        var lastModel: ConversationTurnModel?
+        let historyChanges = historyModelChanges(history, provider: provider, lastModel: &lastModel)
+        let turns = snapshot.map(ConversationRunTurns.init)
+        let liveChanges = turns?.modelChanges(provider: provider, lastModel: &lastModel) ?? [:]
+        let recordedModel = lastModel
+        let preview = model.previewModelChange
+            ? ConversationTurnModel(model.targetProvider, model.selectedModel).change(from: recordedModel)
+            : nil
         let outgoingMessages = model.outgoingMessages
         let earlierUnsent = model.earlierUnsent
         let transcriptIsEmpty = history.isEmpty && snapshot == nil && outgoingMessages.isEmpty && earlierUnsent.isEmpty
@@ -327,7 +332,7 @@ struct ConversationView: View {
                         // eager tail then moves underneath the current viewport,
                         // trapping the reader around the lazy/eager boundary. Keep
                         // rows in the same parent as history grows, with real heights.
-                        historyMessages(history, at: history.indices)
+                        historyMessages(history, modelChanges: historyChanges)
                         if !model.historyWarning.isEmpty {
                             Text(language(model.historyWarning))
                                 .font(.footnote)
@@ -337,8 +342,8 @@ struct ConversationView: View {
                         ForEach(earlierUnsent) { failed in
                             unsettledMessage(failed.entry, runID: failed.runID)
                         }
-                        if let snapshot {
-                            liveTranscript(snapshot)
+                        if let snapshot, let turns {
+                            liveTranscript(snapshot, turns: turns, modelChanges: liveChanges)
                         } else if model.runID == nil, let elapsed = model.finishedTurnElapsed {
                             elapsedText(elapsed / 1000, running: false)
                         }
@@ -360,12 +365,14 @@ struct ConversationView: View {
                                 .task(id: completionWithoutHistory) { shownCompletionRunID = completionWithoutHistory }
                         }
                         ForEach(outgoingMessages) { outgoing in
+                            if outgoing.delivery == .sending,
+                               let change = ConversationTurnModel(outgoing.targetProvider, outgoing.options["model"]?.optionalString)
+                                .change(from: recordedModel) {
+                                change
+                            }
                             outgoingMessage(outgoing)
                         }
-                        ConversationCollaborationActivity(store: model.helperStore, selection: model.helperSelection) {
-                            composing = false
-                            activeSheet = .helperActivity
-                        }
+                        if let preview { preview }
                         if let question = model.question {
                             Button {
                                 activeSheet = .question(question["id"].string, question)
@@ -532,33 +539,6 @@ struct ConversationView: View {
                 welcomeLabel(language("引擎"))
                 engineChoices
             }
-            Button {
-                composing = false
-                activeSheet = .setup
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "slider.horizontal.3")
-                        .font(.caption.weight(.semibold))
-                    Text(language("更多设置"))
-                        .font(.footnote.weight(.medium))
-                    Image(systemName: "chevron.right")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(palette.muted)
-                }
-                .foregroundStyle(palette.ink)
-                .padding(.horizontal, 14)
-                .frame(minHeight: 40)
-                .naroGlass(
-                    in: Capsule(),
-                    interactive: true,
-                    fallbackFill: palette.soft,
-                    fallbackStroke: palette.line
-                )
-                .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .padding(.top, 2)
-            .accessibilityIdentifier("conversation.setup")
         }
         .disabled(model.submitting)
     }
@@ -606,7 +586,7 @@ struct ConversationView: View {
     }
 
     private var engineChoices: some View {
-        Picker(language("引擎"), selection: $selectedProvider) {
+        Picker(language("引擎"), selection: Binding(get: { model.destination.provider }, set: onChooseProvider)) {
             ForEach(SessionInventory.providers, id: \.self) { provider in
                 Text(SessionInventory.providerName(provider))
                     .tag(provider)
@@ -615,11 +595,6 @@ struct ConversationView: View {
         }
         .pickerStyle(.segmented)
         .controlSize(.large)
-        .onChange(of: selectedProvider) { _, next in
-            if next != model.destination.provider {
-                onChooseProvider(next)
-            }
-        }
     }
 
     @ViewBuilder
@@ -774,7 +749,6 @@ struct ConversationView: View {
                 HStack(spacing: 6) {
                     attachButton
                     if !model.permissions.isEmpty { permissionButton }
-                    smartTeamsToolbarButton
                 }
                 .fixedSize()
                 Spacer(minLength: 4)
@@ -941,12 +915,6 @@ struct ConversationView: View {
             } label: {
                 Label(language("会话配置", "Session setup", "セッション設定"), systemImage: "slider.horizontal.3")
             }
-            Button {
-                composing = false
-                activeSheet = .helperActivity
-            } label: {
-                Label(language("帮手活动与结果", "Helper activity and results", "ヘルパーの活動と結果"), systemImage: "bubble.left.and.text.bubble.right")
-            }.accessibilityIdentifier("conversation.helperActivity")
         } label: {
             Image(systemName: "plus")
                 .font(.system(size: 16, weight: .semibold))
@@ -968,8 +936,7 @@ struct ConversationView: View {
         let effort = model.currentModel?["reasoning_efforts"].array.first {
             $0["id"].string == model.effectiveEffort
         }?["label"].optionalString
-        let mode = model.targetProvider == "codex" && model.collaboration == "plan" ? language("计划模式") : nil
-        let summary = [title, effort.map { language($0) }, mode].compactMap { $0 }.joined(separator: " · ")
+        let summary = [title, effort.map { language($0) }].compactMap { $0 }.joined(separator: " · ")
         let expanded = composerPanel == .models
         return Button {
             togglePanel(.models)
@@ -1088,20 +1055,24 @@ struct ConversationView: View {
         .scrollIndicators(.hidden)
     }
 
-    private func liveTranscript(_ snapshot: JSON) -> some View {
-        let turns = ConversationRunTurns(snapshot)
-        let running = snapshot["status"].string == "running"
+    private func liveTranscript(
+        _ snapshot: JSON, turns: ConversationRunTurns, modelChanges: [String: ConversationModelChange]
+    ) -> some View {
+        let running = model.runID == turns.runID && snapshot["status"].string == "running"
         let stopped = snapshot["status"].string == "stopped"
         let elapsed = snapshot["turn_elapsed_ms"].optionalInt
-        let startupFailed = snapshot["status"].string == "failed" && snapshot["session_id"].isNull
+        let startupFailed = snapshot["status"].string == "failed"
+            && snapshot["conversation_id"].isNull && snapshot["session_id"].isNull
         return VStack(alignment: .leading, spacing: 17) {
             liveTurn(snapshot, runID: turns.runID, reply: turns.reply(), running: running && turns.sent.isEmpty,
+                     modelChange: modelChanges[""],
                      delivery: startupFailed ? ConversationDeliveryNotice(
                         label: "发送未确认", error: snapshot["error"].optionalString
                      ) : nil)
             ForEach(turns.sent, id: \.chatID) { entry in
                 liveTurn(entry, runID: turns.runID, reply: turns.reply(after: entry["id"].optionalString),
-                         running: running && entry.chatID == turns.sent.last?.chatID)
+                         running: running && entry.chatID == turns.sent.last?.chatID,
+                         modelChange: modelChanges[entry.chatID])
             }
             ForEach(turns.unsettled, id: \.chatID) { entry in
                 unsettledMessage(entry, runID: turns.runID)
@@ -1181,12 +1152,14 @@ struct ConversationView: View {
 
     private func liveTurn(
         _ entry: JSON, runID: String, reply: JSON?, running: Bool,
+        modelChange: ConversationModelChange? = nil,
         delivery: ConversationDeliveryNotice? = nil
     ) -> some View {
         VStack(alignment: .leading, spacing: 16) {
             let attachments: [JSON] = runImages(runID, entry: entry).map { image in
                 ["name": .text(image.name), "url": image.path.map(JSON.text) ?? .null]
             }
+            if let modelChange { modelChange }
             message([
                 "role": "user",
                 "text": entry["prompt"],
@@ -1231,7 +1204,7 @@ struct ConversationView: View {
     ) -> some View {
         ConversationMessage(
             client: client, entry: entry, searchTerm: searchTerm, isRunning: running,
-            localImages: localImages, delivery: delivery, defaultProvider: model.destination.provider,
+            localImages: localImages, delivery: delivery,
             onEdit: onEdit, onRetry: onRetry,
             findAgent: { ConversationAgent.find($0, in: model) },
             onAgentActivity: { agents in
@@ -1416,12 +1389,30 @@ struct ConversationView: View {
 
     private func historyID(_ index: Int) -> String { "history-\(index)" }
 
-    private func historyMessages(_ history: [JSON], at indices: Range<Int>) -> some View {
-        ForEach(indices, id: \.self) { index in
+    private func historyMessages(_ history: [JSON], modelChanges: [Int: ConversationModelChange]) -> some View {
+        ForEach(history.indices, id: \.self) { index in
             let entry = history[index]
+            if let change = modelChanges[index] { change }
             message(entry, searchTerm: highlight(for: entry))
                 .id(historyID(index))
         }
+    }
+
+    private func historyModelChanges(
+        _ history: [JSON], provider: String, lastModel: inout ConversationTurnModel?
+    ) -> [Int: ConversationModelChange] {
+        var changes: [Int: ConversationModelChange] = [:]
+        for (index, entry) in history.enumerated() {
+            let role = entry["role"].string
+            if role == "assistant", index > 0, history[index - 1]["role"].string == "user" { continue }
+            let next = index + 1
+            let reply: JSON? = role == "user" && next < history.count && history[next]["role"].string == "assistant"
+                ? history[next] : nil
+            let engine = reply?["provider"].optionalString ?? entry["provider"].optionalString ?? provider
+            let identity = ConversationTurnModel(engine, reply?["model"].optionalString, fallback: entry["model"].optionalString)
+            changes[index] = identity.record(after: &lastModel)
+        }
+        return changes
     }
 
     private func highlight(for entry: JSON) -> String? {
@@ -1548,9 +1539,11 @@ private struct ConversationRunTurns {
     let sent: [JSON]
     let unsettled: [JSON]
     let queued: [JSON]
+    private let snapshot: JSON
     private let replies: [JSON]
 
     init(_ snapshot: JSON) {
+        self.snapshot = snapshot
         runID = snapshot["id"].string
         let followUps = snapshot["follow_ups"].array
         sent = followUps.filter { $0["delivery"].string == "sent" }
@@ -1562,6 +1555,30 @@ private struct ConversationRunTurns {
 
     func reply(after id: String? = nil) -> JSON? {
         replies.first { $0["after"].optionalString == id }
+    }
+
+    func modelChanges(provider: String, lastModel: inout ConversationTurnModel?) -> [String: ConversationModelChange] {
+        var changes: [String: ConversationModelChange] = [:]
+        let firstReply = reply()
+        if snapshot["status"].string != "failed" || firstReply != nil || !sent.isEmpty
+            || !snapshot["output"].string.isEmpty || !snapshot["draft"].string.isEmpty {
+            let initialProvider = snapshot["initial_provider"].optionalString
+                ?? (sent.isEmpty ? snapshot["active_provider"].optionalString : nil)
+                ?? snapshot["provider"].optionalString ?? provider
+            let initialModel = snapshot["initial_model"].optionalString
+                ?? (sent.isEmpty ? snapshot["reported_model"].optionalString ?? snapshot["model"].optionalString : nil)
+            let engine = firstReply?["provider"].optionalString ?? initialProvider
+            let identity = ConversationTurnModel(engine, firstReply?["model"].optionalString, fallback: initialModel)
+            changes[""] = identity.record(after: &lastModel)
+        }
+        for entry in sent {
+            let reply = reply(after: entry["id"].optionalString)
+            let engine = reply?["provider"].optionalString ?? entry["provider"].optionalString
+                ?? snapshot["provider"].optionalString ?? provider
+            let identity = ConversationTurnModel(engine, reply?["model"].optionalString, fallback: entry["model"].optionalString)
+            changes[entry.chatID] = identity.record(after: &lastModel)
+        }
+        return changes
     }
 }
 

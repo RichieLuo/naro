@@ -232,7 +232,10 @@ pub(super) fn show_approval_details(
 }
 
 pub(super) enum ActionDialogChoice {
-    Submit(engine::SessionAction),
+    RenameConversation { id: String, name: String },
+    DeleteConversation { id: String },
+    RenameProject { id: String, name: String },
+    DeleteProject { id: String },
     Command(String),
     SaveTurnSettings(StartupDraft),
     Close,
@@ -241,27 +244,13 @@ pub(super) enum ActionDialogChoice {
 pub(super) fn action_dialog_header(ui: &mut Ui, dialog: &ActionDialog) -> bool {
     let language = Language::in_ui(ui);
     let palette = Palette::of(ui);
-    let is_rename = matches!(&dialog.body, ActionBody::Rename { .. });
-    let title_size = 21.;
-    let subtitle_size = 12.;
-    let spacing = 3.;
-    let text_height = ui.fonts_mut(|fonts| {
-        let title = fonts.row_height(&FontId::proportional(title_size));
-        if is_rename {
-            title
-        } else {
-            title + spacing + fonts.row_height(&FontId::proportional(subtitle_size))
-        }
-    });
+    let title_size = 20.;
+    let text_height = ui.fonts_mut(|fonts| fonts.row_height(&FontId::proportional(title_size)));
     let icon = match &dialog.body {
-        ActionBody::Rename { .. } => Icon::Pencil,
-        ActionBody::Goal { .. } => Icon::Check,
-        ActionBody::Review { .. } => Icon::Code,
-        ActionBody::Rewind { .. } => Icon::Refresh,
+        ActionBody::RenameConversation { .. } | ActionBody::RenameProject { .. } => Icon::Pencil,
+        ActionBody::DeleteConversation { .. } | ActionBody::DeleteProject { .. } => Icon::Close,
         ActionBody::Context => Icon::Usage,
         ActionBody::TurnSettings(_) => Icon::Sliders,
-        ActionBody::Extensions { .. } => Icon::Terminal,
-        ActionBody::Confirm { .. } => Icon::Folder,
     };
     egui::Frame::new()
         .inner_margin(Margin {
@@ -284,32 +273,13 @@ pub(super) fn action_dialog_header(ui: &mut Ui, dialog: &ActionDialog) -> bool {
                             ui.allocate_exact_size(vec2(36., 36.), egui::Sense::hover());
                         ui.painter().rect_filled(rect, 11, palette.tint);
                         icon.paint(ui.painter(), rect.center(), palette.accent);
-                        let title_width = ui.available_width();
-                        ui.allocate_ui_with_layout(
-                            vec2(title_width, text_height),
-                            Layout::top_down(Align::Min),
-                            |ui| {
-                                ui.set_width(title_width);
-                                ui.spacing_mut().item_spacing.y = spacing;
-                                ui.add(
-                                    Label::new(
-                                        RichText::new(language.text(dialog.body.title()))
-                                            .size(title_size)
-                                            .strong(),
-                                    )
-                                    .truncate(),
-                                );
-                                if !is_rename {
-                                    ui.add(
-                                        Label::new(
-                                            RichText::new(&dialog.session.title)
-                                                .size(subtitle_size)
-                                                .color(palette.muted),
-                                        )
-                                        .truncate(),
-                                    );
-                                }
-                            },
+                        ui.add(
+                            Label::new(
+                                RichText::new(language.text(dialog.body.title()))
+                                    .size(title_size)
+                                    .strong(),
+                            )
+                            .truncate(),
                         );
                     });
                     close
@@ -325,7 +295,6 @@ pub(super) fn action_dialog_footer(
     dialog: &ActionDialog,
     busy: bool,
 ) -> Option<ActionDialogChoice> {
-    use engine::SessionAction as A;
     let language = Language::in_ui(ui);
     let palette = Palette::of(ui);
     egui::Frame::new()
@@ -341,15 +310,49 @@ pub(super) fn action_dialog_footer(
                 let mut choice = None;
                 let mut dismiss = "关闭";
                 match &dialog.body {
-                    ActionBody::Rename { name } => {
+                    ActionBody::RenameConversation {
+                        conversation_id,
+                        name,
+                    } => {
                         dismiss = "取消";
                         let valid = !name.trim().is_empty()
                             && name.len() <= 512
                             && !name.chars().any(char::is_control);
                         if action_dialog_primary(ui, language.text("保存"), !busy && valid) {
-                            choice = Some(ActionDialogChoice::Submit(A::Rename {
+                            choice = Some(ActionDialogChoice::RenameConversation {
+                                id: conversation_id.clone(),
                                 name: name.trim().into(),
-                            }));
+                            });
+                        }
+                    }
+                    ActionBody::DeleteConversation {
+                        conversation_id, ..
+                    } => {
+                        dismiss = "取消";
+                        if action_dialog_primary(ui, language.text("确认删除"), !busy) {
+                            choice = Some(ActionDialogChoice::DeleteConversation {
+                                id: conversation_id.clone(),
+                            });
+                        }
+                    }
+                    ActionBody::RenameProject { project_id, name } => {
+                        dismiss = "取消";
+                        let valid = !name.trim().is_empty()
+                            && name.len() <= 256
+                            && !name.chars().any(char::is_control);
+                        if action_dialog_primary(ui, language.text("保存"), !busy && valid) {
+                            choice = Some(ActionDialogChoice::RenameProject {
+                                id: project_id.clone(),
+                                name: name.trim().into(),
+                            });
+                        }
+                    }
+                    ActionBody::DeleteProject { project_id, .. } => {
+                        dismiss = "取消";
+                        if action_dialog_primary(ui, language.text("确认移除"), !busy) {
+                            choice = Some(ActionDialogChoice::DeleteProject {
+                                id: project_id.clone(),
+                            });
                         }
                     }
                     ActionBody::TurnSettings(startup) => {
@@ -358,47 +361,7 @@ pub(super) fn action_dialog_footer(
                             choice = Some(ActionDialogChoice::SaveTurnSettings(startup.clone()));
                         }
                     }
-                    ActionBody::Goal {
-                        objective,
-                        budget,
-                        loaded: true,
-                    } => {
-                        dismiss = "取消";
-                        let token_budget = budget.trim().parse::<u64>().ok();
-                        let valid = (budget.trim().is_empty()
-                            || token_budget.is_some_and(|n| n > 0))
-                            && !objective.trim().is_empty();
-                        if action_dialog_primary(ui, language.text("保存"), !busy && valid) {
-                            choice = Some(ActionDialogChoice::Submit(A::GoalSet {
-                                objective: objective.trim().into(),
-                                token_budget,
-                            }));
-                        }
-                    }
-                    ActionBody::Review {
-                        branch_mode,
-                        branch,
-                    } => {
-                        dismiss = "取消";
-                        let valid = !*branch_mode
-                            || (!branch.trim().is_empty() && !branch.chars().any(char::is_control));
-                        if action_dialog_primary(ui, language.text("填入输入框"), !busy && valid)
-                        {
-                            let command = if *branch_mode {
-                                format!("/review {}", branch.trim())
-                            } else {
-                                "/review".into()
-                            };
-                            choice = Some(ActionDialogChoice::Command(command));
-                        }
-                    }
-                    ActionBody::Confirm { label, action } if dialog.status.is_none() => {
-                        dismiss = "取消";
-                        if action_dialog_primary(ui, language.text(label), !busy) {
-                            choice = Some(ActionDialogChoice::Submit(action.clone()));
-                        }
-                    }
-                    _ => {}
+                    ActionBody::Context => {}
                 }
                 let dismiss = if dialog.pending { "关闭" } else { dismiss };
                 let dismiss_button = ui.add(
@@ -410,19 +373,9 @@ pub(super) fn action_dialog_footer(
                     return Some(ActionDialogChoice::Close);
                 }
                 if dialog.pending {
-                    dismiss_button.on_hover_text(language.text("关闭不会取消已提交操作。"));
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.add(egui::Spinner::new().size(14.).color(palette.accent));
                         ui.label(RichText::new(language.text("正在处理…")).color(palette.muted));
-                    });
-                } else if matches!(&dialog.body, ActionBody::Goal { loaded: true, .. }) {
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        let clear = Button::new(language.text("清除目标"))
-                            .frame_when_inactive(false)
-                            .min_size(vec2(0., 36.));
-                        if ui.add_enabled(!busy, clear).clicked() {
-                            choice = Some(ActionDialogChoice::Submit(A::GoalClear));
-                        }
                     });
                 }
                 choice
@@ -543,7 +496,6 @@ pub(super) fn startup_settings(
     ui: &mut Ui,
     draft: &mut StartupDraft,
     provider: Provider,
-    new: bool,
     local_cwd: Option<&Path>,
 ) {
     let language = Language::in_ui(ui);
@@ -576,10 +528,6 @@ pub(super) fn startup_settings(
     if provider != Provider::Codex {
         ui.label(language.text("Agent 名称"));
         ui.add(TextEdit::singleline(&mut draft.agent).desired_width(f32::INFINITY));
-    }
-    if new && provider == Provider::Claude {
-        ui.label(language.text("独立 Worktree"));
-        ui.add(TextEdit::singleline(&mut draft.worktree).desired_width(f32::INFINITY));
     }
 }
 
@@ -795,7 +743,9 @@ impl Desktop {
     }
 
     pub(super) fn session_action_menu(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        use engine::SessionAction as A;
+        let Some(conv) = self.view.session.clone() else {
+            return;
+        };
         if action_menu_row(ui, "上下文用量") {
             self.open_action(ActionBody::Context);
             ui.close();
@@ -810,120 +760,59 @@ impl Desktop {
             ui.close();
             return;
         }
-        if self.view.provider == Provider::Antigravity {
-            return;
-        }
         ui.separator();
-        let language = self.language;
-        if !ready {
-            ui.label(
-                RichText::new(language.text("运行或操作结束后可用"))
-                    .small()
-                    .color(Palette::of(ui).muted),
-            );
-        }
-        let mut body = None;
-        let mut load = None;
         ui.add_enabled_ui(ready, |ui| {
             if action_menu_row(ui, "重命名") {
-                body = Some(ActionBody::Rename {
-                    name: self.view.title.clone().unwrap_or_default(),
+                self.open_action(ActionBody::RenameConversation {
+                    conversation_id: conv.id.clone(),
+                    name: conv.title.clone(),
                 });
+                ui.close();
             }
-            if action_menu_row(ui, "创建分支") {
-                body = Some(ActionBody::Confirm {
-                    label: "创建分支",
-                    action: A::Fork,
-                });
+            let pin_label = if conv.pinned { "取消置顶" } else { "置顶会话" };
+            if action_menu_row(ui, pin_label) {
+                self.submit_conversation_patch(
+                    ctx,
+                    conv.id.clone(),
+                    ConversationPatch {
+                        pinned: Some(!conv.pinned),
+                        ..Default::default()
+                    },
+                );
+                ui.close();
             }
-            match self.view.provider {
-                Provider::Codex => {
-                    if action_menu_row(ui, "目标") {
-                        body = Some(ActionBody::Goal {
-                            objective: String::new(),
-                            budget: String::new(),
-                            loaded: false,
-                        });
-                        load = Some(A::GoalGet);
-                    }
-                    if action_menu_row(ui, "Review") {
-                        body = Some(ActionBody::Review {
-                            branch_mode: false,
-                            branch: String::new(),
-                        });
-                    }
-                    if action_menu_row(ui, "归档") {
-                        body = Some(ActionBody::Confirm {
-                            label: "归档",
-                            action: A::Archive,
-                        });
-                    }
-                    // Session metadata does not identify archived rows, so restoration
-                    // remains an explicit operation instead of guessing archive state.
-                    if action_menu_row(ui, "恢复归档") {
-                        body = Some(ActionBody::Confirm {
-                            label: "恢复归档",
-                            action: A::Unarchive,
-                        });
-                    }
-                }
-                Provider::Claude => {
-                    if action_menu_row(ui, "文件回退") {
-                        body = Some(ActionBody::Rewind {
-                            selected: None,
-                            preview: None,
-                        });
-                    }
-                }
-                Provider::Antigravity => {}
+            let arch_label = if conv.archived { "恢复归档" } else { "归档" };
+            if action_menu_row(ui, arch_label) {
+                self.submit_conversation_patch(
+                    ctx,
+                    conv.id.clone(),
+                    ConversationPatch {
+                        archived: Some(!conv.archived),
+                        ..Default::default()
+                    },
+                );
+                ui.close();
             }
             ui.separator();
-            ui.collapsing(language.text("高级操作"), |ui| {
-                if action_menu_row(ui, "MCP 状态") {
-                    body = Some(ActionBody::Extensions {
-                        result: None,
-                        full: false,
-                    });
-                    load = Some(A::McpStatus);
-                }
-                if self.view.provider == Provider::Codex && action_menu_row(ui, "扩展状态") {
-                    body = Some(ActionBody::Extensions {
-                        result: None,
-                        full: true,
-                    });
-                    load = Some(A::Extensions);
-                }
-            });
-        });
-        if let Some(body) = body {
-            self.open_action(body);
-            if let Some(action) = load {
-                self.request_native_action(ctx, action);
+            if action_menu_row(ui, "删除会话") {
+                self.open_action(ActionBody::DeleteConversation {
+                    conversation_id: conv.id.clone(),
+                    title: conv.title.clone(),
+                });
+                ui.close();
             }
-            ui.close();
-        }
+        });
     }
 
     pub(super) fn paint_action_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut dialog) = self.action_dialog.take() else {
             return;
         };
-        if dialog.epoch != self.epoch
-            || self.view.id.as_deref() != Some(&dialog.session.id)
-            || self.view.provider != dialog.session.provider
-        {
-            self.restore_composer_focus = true;
-            return;
-        }
         let palette = Palette::from_context(ctx);
-        let busy = self.view.busy() || self.native_pending();
+        let busy = dialog.pending || self.action_pending;
         let screen = ctx.content_rect();
-        let width: f32 = if matches!(&dialog.body, ActionBody::Rename { .. }) {
-            416.
-        } else {
-            464.
-        };
-        let id = egui::Id::new(("session action", dialog.id));
+        let width: f32 = 436.;
+        let id = egui::Id::new(("naro action", dialog.id));
         let modal = egui::Modal::new(id)
             .frame(popup(palette, Margin::same(0)).corner_radius(18))
             .backdrop_color(palette.backdrop)
@@ -966,9 +855,35 @@ impl Desktop {
                 self.view.startup = startup;
                 self.restore_composer_focus = true;
             }
-            Some(ActionDialogChoice::Submit(action)) => {
+            Some(ActionDialogChoice::RenameConversation { id, name }) => {
                 self.action_dialog = Some(dialog);
-                self.request_native_action(ctx, action);
+                self.submit_conversation_patch(
+                    ctx,
+                    id,
+                    ConversationPatch {
+                        title: Some(name),
+                        ..Default::default()
+                    },
+                );
+            }
+            Some(ActionDialogChoice::DeleteConversation { id }) => {
+                self.action_dialog = Some(dialog);
+                self.submit_delete_conversation(ctx, id);
+            }
+            Some(ActionDialogChoice::RenameProject { id, name }) => {
+                self.action_dialog = Some(dialog);
+                self.submit_project_patch(
+                    ctx,
+                    id,
+                    ProjectPatch {
+                        name: Some(name),
+                        ..Default::default()
+                    },
+                );
+            }
+            Some(ActionDialogChoice::DeleteProject { id }) => {
+                self.action_dialog = Some(dialog);
+                self.submit_delete_project(ctx, id);
             }
             None => self.action_dialog = Some(dialog),
         }
@@ -980,7 +895,6 @@ impl Desktop {
         dialog: &mut ActionDialog,
         busy: bool,
     ) -> Option<ActionDialogChoice> {
-        use engine::SessionAction as A;
         let language = self.language;
         let palette = Palette::of(ui);
         let is_context = matches!(&dialog.body, ActionBody::Context);
@@ -988,141 +902,58 @@ impl Desktop {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 8.;
         ui.add_enabled_ui(!busy || is_context, |ui| match &mut dialog.body {
-            ActionBody::Rename { name } => {
+            ActionBody::RenameConversation { name, .. } => {
                 let edit =
                     action_dialog_field(ui, language.text("会话名称"), TextEdit::singleline(name));
                 if !ui.memory(|memory| memory.areas().visible_last_frame(&ui.layer_id())) && !busy {
                     edit.request_focus();
                 }
             }
-            ActionBody::Goal {
-                objective,
-                budget,
-                loaded,
-            } => {
-                if !*loaded {
-                    if ui.button(language.text("重新加载目标")).clicked() {
-                        choice = Some(ActionDialogChoice::Submit(A::GoalGet));
-                    }
-                } else {
-                    action_dialog_field(
-                        ui,
-                        language.text("目标"),
-                        TextEdit::multiline(objective).desired_rows(3),
-                    );
-                    ui.add_space(3.);
-                    action_dialog_field(
-                        ui,
-                        language.text("Token 预算"),
-                        TextEdit::singleline(budget).hint_text(language.text("可选，留空不设预算")),
-                    );
-                    let valid_budget = budget.trim().is_empty()
-                        || budget.trim().parse::<u64>().is_ok_and(|n| n > 0);
-                    if !valid_budget {
-                        ui.colored_label(palette.warn, language.text("请输入大于零的 Token 预算"));
-                    }
-                }
-            }
-            ActionBody::Review {
-                branch_mode,
-                branch,
-            } => {
-                ui.radio_value(branch_mode, false, language.text("未提交改动"));
-                ui.radio_value(branch_mode, true, language.text("指定分支"));
-                if *branch_mode {
-                    action_dialog_field(
-                        ui,
-                        language.text("分支名称"),
-                        TextEdit::singleline(branch),
-                    );
-                }
+            ActionBody::DeleteConversation { title, .. } => {
                 ui.label(
-                    RichText::new(language.text("返回输入框确认发送"))
-                        .small()
-                        .color(palette.muted),
+                    RichText::new(format!("确定删除会话「{title}」？"))
+                        .strong()
+                        .color(palette.ink),
+                );
+                ui.label(
+                    RichText::new(language.text(
+                        "仅删除 Naro 中保存的会话记录与附件，不会影响本机代码或原生 CLI 文件。",
+                    ))
+                    .small()
+                    .color(palette.muted),
                 );
             }
-            ActionBody::Rewind { selected, preview } => {
-                ui.label(language.text("仅回退文件，不回退对话"));
-                ui.add_space(6.);
-                let mut choices = 0;
-                for (index, message) in self
-                    .view
-                    .transcript
-                    .messages
-                    .iter()
-                    .filter(|message| message.role == Role::User)
-                    .enumerate()
-                {
-                    let Some(id) = message
-                        .turn_id
-                        .as_ref()
-                        .filter(|id| uuid::Uuid::parse_str(id).is_ok())
-                    else {
-                        continue;
-                    };
-                    choices += 1;
-                    let summary = format!(
-                        "{}. {}",
-                        index + 1,
-                        engine::short(
-                            &message
-                                .text
-                                .split_whitespace()
-                                .collect::<Vec<_>>()
-                                .join(" "),
-                            90
-                        )
-                    );
-                    if ui
-                        .add(
-                            Button::new(summary)
-                                .selected(selected.as_ref() == Some(id))
-                                .wrap(),
-                        )
-                        .clicked()
-                    {
-                        if selected.as_ref() != Some(id) {
-                            *selected = Some(id.clone());
-                            *preview = None;
-                        }
-                    }
+            ActionBody::RenameProject { name, .. } => {
+                let edit =
+                    action_dialog_field(ui, language.text("项目名称"), TextEdit::singleline(name));
+                if !ui.memory(|memory| memory.areas().visible_last_frame(&ui.layer_id())) && !busy {
+                    edit.request_focus();
                 }
-                if choices == 0 {
-                    ui.label(language.text("暂无可回退的用户消息"));
-                }
-                if let Some(id) = selected {
-                    if ui.button(language.text("预览文件回退")).clicked() {
-                        *preview = None;
-                        choice = Some(ActionDialogChoice::Submit(A::CheckpointPreview {
-                            message_id: id.clone(),
-                        }));
-                    }
-                    if let Some((target, value)) =
-                        preview.as_ref().filter(|(target, _)| target == id)
-                    {
-                        render_rewind_preview(ui, value);
-                        if ui.button(language.text("确认文件回退")).clicked() {
-                            choice = Some(ActionDialogChoice::Submit(A::CheckpointRewind {
-                                message_id: target.clone(),
-                            }));
-                        }
-                    }
-                }
+            }
+            ActionBody::DeleteProject {
+                name,
+                conversation_count,
+                ..
+            } => {
+                ui.label(
+                    RichText::new(format!("确定从 Naro 移除项目「{name}」？"))
+                        .strong()
+                        .color(palette.ink),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "这会一并移除该项目在 Naro 中的 {conversation_count} 条会话记录，不会删除磁盘上的任何代码文件。"
+                    ))
+                    .small()
+                    .color(palette.muted),
+                );
             }
             ActionBody::Context => {
                 render_context_details(ui, self.view.latest_context());
-                if !busy && dialog.session.provider != Provider::Antigravity {
-                    ui.horizontal_wrapped(|ui| {
-                        if dialog.session.provider == Provider::Claude
-                            && ui.button(language.text("刷新上下文")).clicked()
-                        {
-                            choice = Some(ActionDialogChoice::Submit(A::Context));
-                        }
-                        if ui.button(language.text("压缩上下文")).clicked() {
-                            choice = Some(ActionDialogChoice::Command("/compact".into()));
-                        }
-                    });
+                if !self.view.busy() {
+                    if ui.button(language.text("压缩上下文")).clicked() {
+                        choice = Some(ActionDialogChoice::Command("/compact".into()));
+                    }
                     ui.label(
                         RichText::new(language.text("返回输入框确认发送"))
                             .small()
@@ -1134,46 +965,16 @@ impl Desktop {
                 let cwd = self
                     .remote
                     .is_none()
-                    .then_some(dialog.session.cwd.as_path());
-                startup_settings(ui, startup, dialog.session.provider, false, cwd);
-            }
-            ActionBody::Extensions { result, full } => {
-                if let Some(value) = result {
-                    render_extensions(ui, value, *full);
-                }
-                if ui.button(language.text("刷新")).clicked() {
-                    choice = Some(ActionDialogChoice::Submit(if *full {
-                        A::Extensions
-                    } else {
-                        A::McpStatus
-                    }));
-                }
-                if dialog.session.provider == Provider::Codex
-                    && ui.button(language.text("重新加载 MCP")).clicked()
-                {
-                    choice = Some(ActionDialogChoice::Submit(A::McpReconnect));
-                }
-            }
-            ActionBody::Confirm {
-                action: confirmed, ..
-            } => {
-                ui.label(language.text(match confirmed {
-                    A::Archive => "归档后会话仍可通过原生搜索恢复。",
-                    A::Fork => "创建独立的原生会话分支，原会话保持不变。",
-                    _ => "恢复后会话将重新出现在历史列表。",
-                }));
+                    .then(|| {
+                        self.view
+                            .session
+                            .as_ref()
+                            .map(|s| s.cwd.as_path())
+                            .unwrap_or(self.folder.as_path())
+                    });
+                startup_settings(ui, startup, self.view.target_provider, cwd);
             }
         });
-        if busy
-            && !dialog.pending
-            && (!is_context || dialog.session.provider != Provider::Antigravity)
-        {
-            ui.label(
-                RichText::new(language.text("运行或操作结束后可用"))
-                    .small()
-                    .color(palette.muted),
-            );
-        }
         if let Some(status) = dialog.status {
             ui.label(RichText::new(language.text(status)).color(palette.muted));
         }
@@ -1194,4 +995,279 @@ impl Desktop {
         choice
     }
 
+    pub(super) fn paint_cli_import_dialog(&mut self, ctx: &egui::Context) {
+        if self.cli_import.is_none() || self.remote.is_some() {
+            return;
+        }
+        let palette = Palette::from_context(ctx);
+        let language = self.language;
+        let screen = ctx.content_rect();
+        let mut close = false;
+        let mut switch_provider: Option<Provider> = None;
+        let mut rescan_provider: Option<Provider> = None;
+        let mut do_import = false;
+
+        let modal = egui::Modal::new(egui::Id::new("cli import dialog"))
+            .frame(popup(palette, Margin::same(18)).corner_radius(18))
+            .backdrop_color(palette.backdrop)
+            .show(ctx, |ui| {
+                ui.set_width((screen.width() - 64.).clamp(360., 680.));
+                let Some(state) = &mut self.cli_import else {
+                    return;
+                };
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(language.text("从本机 CLI 导入会话"))
+                            .size(18.)
+                            .strong(),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if Icon::Close
+                            .button(ui, language.text("关闭"), palette.muted)
+                            .clicked()
+                        {
+                            close = true;
+                        }
+                    });
+                });
+                ui.label(
+                    RichText::new(language.text(
+                        "按需扫描本机 CLI 的历史会话并导入 Naro。导入后由 Naro 独立维护，后续继续聊天会自动衔接原上下文。",
+                    ))
+                    .small()
+                    .color(palette.muted),
+                );
+                ui.add_space(10.);
+
+                ui.horizontal(|ui| {
+                    for provider in Provider::ALL {
+                        let active = state.provider == provider;
+                        if ui
+                            .add_enabled(
+                                !state.importing,
+                                Button::new(provider.label()).selected(active),
+                            )
+                            .clicked()
+                            && !active
+                        {
+                            switch_provider = Some(provider);
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add_enabled(
+                                !state.scanning && !state.importing,
+                                Button::new(language.text("重新扫描")),
+                            )
+                            .clicked()
+                        {
+                            rescan_provider = Some(state.provider);
+                        }
+                    });
+                });
+
+                ui.add_space(8.);
+                ui.horizontal(|ui| {
+                    ui.add(
+                        TextEdit::singleline(&mut state.filter)
+                            .hint_text(language.text("按标题或目录筛选"))
+                            .desired_width((ui.available_width() - 160.).max(140.)),
+                    );
+                    let importable_ids: Vec<String> = state
+                        .candidates
+                        .iter()
+                        .filter(|c| !c.already_imported)
+                        .map(|c| c.native_session_id.clone())
+                        .collect();
+                    if ui
+                        .add_enabled(
+                            !state.scanning && !state.importing && !importable_ids.is_empty(),
+                            Button::new(language.text("全选未导入")),
+                        )
+                        .clicked()
+                    {
+                        for id in importable_ids {
+                            state.selected.insert(id);
+                        }
+                    }
+                    if ui
+                        .add_enabled(
+                            !state.importing && !state.selected.is_empty(),
+                            Button::new(language.text("清空")),
+                        )
+                        .clicked()
+                    {
+                        state.selected.clear();
+                    }
+                });
+
+                ui.add_space(8.);
+                if let Some(warning) = &state.warning {
+                    ui.label(RichText::new(warning).small().color(palette.warn));
+                }
+                if let Some(error) = &state.error {
+                    ui.label(RichText::new(error).small().color(palette.danger));
+                }
+                if let Some(report) = &state.report {
+                    let msg = if report.errors.is_empty() {
+                        format!(
+                            "已导入 {} 条会话（跳过 {} 条已存在）",
+                            report.imported.len(),
+                            report.skipped
+                        )
+                    } else {
+                        format!(
+                            "已导入 {} 条，失败 {} 条：{}",
+                            report.imported.len(),
+                            report.errors.len(),
+                            report.errors.join("；")
+                        )
+                    };
+                    ui.label(RichText::new(msg).small().color(palette.accent));
+                }
+
+                ui.separator();
+                let filter = state.filter.trim().to_lowercase();
+                egui::ScrollArea::vertical()
+                    .id_salt("cli import list")
+                    .max_height((screen.height() - 310.).clamp(160., 420.))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        if state.scanning {
+                            ui.horizontal(|ui| {
+                                ui.add(egui::Spinner::new().size(15.).color(palette.accent));
+                                ui.label(
+                                    RichText::new(format!(
+                                        "正在扫描 {} 本机会话…",
+                                        state.provider.label()
+                                    ))
+                                    .color(palette.muted),
+                                );
+                            });
+                            return;
+                        }
+                        let mut shown = 0usize;
+                        for cand in &state.candidates {
+                            if !filter.is_empty()
+                                && !cand.title.to_lowercase().contains(&filter)
+                                && !cand
+                                    .cwd
+                                    .to_string_lossy()
+                                    .to_lowercase()
+                                    .contains(&filter)
+                            {
+                                continue;
+                            }
+                            shown += 1;
+                            let mut checked = state.selected.contains(&cand.native_session_id);
+                            egui::Frame::new()
+                                .fill(if checked {
+                                    palette.tint
+                                } else {
+                                    palette.canvas
+                                })
+                                .corner_radius(8)
+                                .inner_margin(Margin::symmetric(10, 7))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        if cand.already_imported {
+                                            ui.label(
+                                                RichText::new(language.text("已导入"))
+                                                    .small()
+                                                    .color(palette.muted),
+                                            );
+                                        } else if ui
+                                            .add_enabled(
+                                                !state.importing,
+                                                egui::Checkbox::new(&mut checked, ""),
+                                            )
+                                            .changed()
+                                        {
+                                            if checked {
+                                                state
+                                                    .selected
+                                                    .insert(cand.native_session_id.clone());
+                                            } else {
+                                                state.selected.remove(&cand.native_session_id);
+                                            }
+                                        }
+                                        ui.vertical(|ui| {
+                                            ui.add(
+                                                Label::new(
+                                                    RichText::new(&cand.title)
+                                                        .size(13.)
+                                                        .strong()
+                                                        .color(if cand.already_imported {
+                                                            palette.muted
+                                                        } else {
+                                                            palette.ink
+                                                        }),
+                                                )
+                                                .truncate(),
+                                            );
+                                            let path_str = cand.cwd.display().to_string();
+                                            ui.add(
+                                                Label::new(
+                                                    RichText::new(&path_str)
+                                                        .small()
+                                                        .color(palette.muted),
+                                                )
+                                                .truncate(),
+                                            );
+                                        });
+                                    });
+                                });
+                            ui.add_space(4.);
+                        }
+                        if shown == 0 {
+                            ui.label(
+                                RichText::new(language.text("没有找到可导入的本机 CLI 会话"))
+                                    .color(palette.muted),
+                            );
+                        }
+                    });
+
+                ui.add_space(10.);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let count = state.selected.len();
+                    let label = if state.importing {
+                        "正在导入…".to_owned()
+                    } else if count > 0 {
+                        format!("导入已选 ({count})")
+                    } else {
+                        "导入已选".to_owned()
+                    };
+                    if action_dialog_primary(
+                        ui,
+                        &label,
+                        count > 0 && !state.importing && !state.scanning,
+                    ) {
+                        do_import = true;
+                    }
+                    if ui
+                        .add(
+                            Button::new(language.text("关闭"))
+                                .min_size(vec2(72., 36.))
+                                .corner_radius(10),
+                        )
+                        .clicked()
+                    {
+                        close = true;
+                    }
+                });
+            });
+
+        if close || modal.should_close() {
+            self.cli_import = None;
+            return;
+        }
+        if let Some(provider) = switch_provider {
+            self.scan_cli_import(ctx, provider);
+        } else if let Some(provider) = rescan_provider {
+            self.scan_cli_import(ctx, provider);
+        } else if do_import {
+            self.run_cli_import(ctx);
+        }
+    }
 }

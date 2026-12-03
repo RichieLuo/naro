@@ -11,7 +11,9 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.util.UUID
 import kotlin.concurrent.thread
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -27,6 +29,234 @@ import org.junit.runner.RunWith
 class ConversationContractTest {
     private val context: Context
         get() = InstrumentationRegistry.getInstrumentation().targetContext
+
+    @Test
+    fun modelChangeNoticesOnlyShowModelNames() {
+        val previous = ChatTurnModel("codex", " model-one ")
+        val catalogs = mapOf(
+            "codex" to chatJson("models" to JSONArray(listOf(
+                chatJson("id" to "model-one", "label" to "Model One"),
+                chatJson("id" to "model-two", "label" to "Model Two"),
+            ))),
+            "claude" to chatJson("models" to JSONArray(listOf(
+                chatJson("id" to "model-two", "label" to "Claude Two"),
+            ))),
+        )
+        val pattern = "模型已从 {from} 切换为 {to}"
+        assertEquals(ChatModelChange(pattern, "Model One", "Model Two"),
+            ChatTurnModel("codex", "model-two").changeFrom(previous, catalogs))
+        assertEquals(ChatModelChange(pattern, "Model One", "Claude Two"),
+            ChatTurnModel("claude", "model-two").changeFrom(previous, catalogs))
+        assertEquals(ChatModelChange(pattern, "Model One", "model-two"),
+            ChatTurnModel("antigravity", "default", "model-two").changeFrom(previous, catalogs))
+        assertNull(ChatTurnModel("claude", "model-one").changeFrom(previous, catalogs))
+        assertNull(ChatTurnModel("claude", "default").changeFrom(previous, catalogs))
+        assertNull(ChatTurnModel("claude", "model-two").changeFrom(ChatTurnModel("codex", ""), catalogs))
+        assertNull(previous.changeFrom(null, catalogs))
+    }
+
+    @Test
+    fun usageReportsRestoreAcrossClientsAndClearWhenPairingIsRejected(): Unit = runBlocking {
+        val endpoints = UsageSnapshot.endpoints
+        val responses = mapOf(
+            "/api/usage" to chatJson("windows" to JSONArray(listOf(chatJson("period" to "24h")))),
+            "/api/quotas/codex" to chatJson("limits" to JSONArray(), "reset_credits" to 2),
+            "/api/quotas/claude" to chatJson("limits" to JSONArray()),
+            "/api/quotas/antigravity" to chatJson("limits" to JSONArray()),
+        )
+        val status = java.util.concurrent.atomic.AtomicInteger(200)
+        ChatFixture { path, _ ->
+            when (status.get()) {
+                200 -> responses[path]?.let { Reply(data = it) } ?: Reply(404)
+                401 -> Reply(401, chatJson("code" to "device_revoked"))
+                else -> Reply(503)
+            }
+        }.use { host ->
+            val link = PairingLink.parse(host.address)!!
+            val vault = PairingVault(context)
+            val key = "cookie:${host.address}"
+            try {
+                vault.write(
+                    key,
+                    chatJson(
+                        "cookie" to "narolink=usage-test",
+                        "expires" to System.currentTimeMillis() + 60_000,
+                    ),
+                )
+                val api = NaroApi(link, vault, { null })
+                val scope = api.cacheScope
+                for (path in endpoints) api.loadUsageReport(path, scope)
+                val reopened = NaroApi(link, PairingVault(context), { null })
+                val restored = reopened.cachedUsageReports(scope)
+                assertEquals(endpoints.toSet(), restored.keys)
+                assertTrue(restored.values.all { it.updated > 0 })
+                assertEquals(2, restored["/api/quotas/codex"]!!.report.optInt("reset_credits"))
+
+                val outdated = reopened.invalidateCodexQuota(scope)!!
+                assertEquals(restored["/api/quotas/codex"]!!.updated, outdated.updated)
+                assertTrue(outdated.report.isNull("reset_credits"))
+                status.set(503)
+                assertEquals(503, (runCatching {
+                    reopened.loadUsageReport("/api/usage", scope)
+                }.exceptionOrNull() as NaroHttpError).status)
+                assertTrue(reopened.cachedUsageReports(scope).containsKey("/api/usage"))
+
+                status.set(401)
+                assertEquals(401, (runCatching {
+                    reopened.loadUsageReport("/api/usage", scope)
+                }.exceptionOrNull() as NaroHttpError).status)
+                assertFalse(reopened.paired)
+                assertTrue(reopened.cachedUsageReports(scope).isEmpty())
+            } finally {
+                vault.write(key, null)
+            }
+        }
+    }
+
+    @Test
+    fun sidebarProjectsLinkedHistoryAndActivityIntoTheOriginalSession(): Unit = runBlocking {
+        val original = chatJson(
+            "provider" to "codex", "id" to "original", "title" to "Original task",
+            "cwd" to "/work", "conversation_id" to "group",
+            "linked_providers" to JSONArray(listOf("codex", "claude")),
+            "bindings" to chatJson("codex" to "original", "claude" to "native-claude"),
+        )
+        val secondary = chatJson("provider" to "claude", "id" to "native-claude", "cwd" to "/work")
+        val ordinary = chatJson("provider" to "claude", "id" to "independent", "cwd" to "/work")
+        val active = chatJson("id" to "run", "provider" to "claude", "session_id" to "native-claude")
+        ChatFixture { path, _ ->
+            when (path) {
+                "/api/sessions/codex" -> Reply(data = chatJson("sessions" to JSONArray(listOf(original))))
+                "/api/sessions/claude" -> Reply(data = chatJson("sessions" to JSONArray(listOf(secondary, ordinary))))
+                "/api/sessions/antigravity" -> Reply(data = chatJson("sessions" to JSONArray()))
+                "/api/activity" -> Reply(data = chatJson("running" to JSONArray(listOf(active))))
+                else -> Reply(404)
+            }
+        }.use { host ->
+            withContext(Dispatchers.Main) {
+                val inventory = SidebarInventory(host.chat(context, null).api)
+                inventory.load(force = false)
+                inventory.poll()
+                val keys = setOf("codex:original", "claude:independent")
+                assertEquals(keys, inventory.sessions.map { it.key }.toSet())
+                assertEquals(keys, inventory.groups("claude", "").flatMap { it.rows }.map { it.key }.toSet())
+                val run = inventory.activityRow(active, running = true)
+                assertEquals("codex:original", run.key)
+                assertEquals("Original task", run.target.title)
+                assertEquals("claude", run.target.activeProvider)
+                assertEquals("run", run.target.liveId)
+            }
+        }
+    }
+
+    @Test
+    fun effortSurvivesFirstSendRunBindingAndReopen(): Unit = runBlocking {
+        val efforts = JSONArray(listOf(chatJson("id" to "medium"), chatJson("id" to "ultra")))
+        val catalog = chatJson(
+            "default_model" to "model-a",
+            "models" to JSONArray(listOf("model-a", "model-b", "model-c").map {
+                val supported = if (it == "model-c") JSONArray(listOf(chatJson("id" to "medium"))) else efforts
+                chatJson("id" to it, "reasoning_efforts" to supported, "default_reasoning_effort" to "medium", "fast_mode" to true)
+            }),
+        )
+        var sent: JSONObject? = null
+        ChatFixture { path, body ->
+            when {
+                path.startsWith("/api/models/codex") -> Reply(data = catalog)
+                path.startsWith("/api/permissions/codex") -> Reply(data = JSONObject.NULL)
+                path == "/api/runs" -> {
+                    sent = body
+                    Reply(data = chatJson("id" to "r", "provider" to "codex", "model" to "model-a"))
+                }
+                else -> Reply(404)
+            }
+        }.use { host ->
+            withContext(Dispatchers.Main) {
+                val fresh = host.chat(context, ConversationTarget("codex", "", "/work"))
+                fresh.loadCatalog(true)
+                fresh.chooseEffort("ultra")
+                fresh.draft = "Start"
+                fresh.send("queue")
+                assertEquals("ultra", sent?.s("reasoning_effort"))
+
+                fun reopen(target: ConversationTarget) = ChatState(fresh.api, fresh.context, target)
+                val running = reopen(ConversationTarget("codex", "", "/work", liveId = "r"))
+                val live = chatJson("id" to "r", "provider" to "codex", "model" to "model-a", "status" to "running")
+                running.accept(live)
+                running.loadCatalog(true)
+                assertEquals("ultra", running.effort)
+                running.accept(JSONObject(live.toString()).put("session_id", "s"))
+
+                val reopened = reopen(ConversationTarget("codex", "s", "/work"))
+                reopened.loadCatalog(true)
+                reopened.history = chatJson("model" to "model-a", "reasoning_effort" to "medium")
+                reopened.chooseModel("model-a")
+                assertEquals("ultra", reopened.effort)
+                reopened.chooseModel("model-b")
+                assertEquals("ultra", reopened.effectiveEffort)
+                reopened.draft = "Continue"
+                reopened.send("queue")
+                assertEquals("model-b", sent?.s("model"))
+                assertEquals("ultra", sent?.s("reasoning_effort"))
+
+                val other = reopen(ConversationTarget("codex", "other", "/work"))
+                other.loadCatalog(true)
+                other.history = chatJson("model" to "model-b")
+                assertEquals("", other.effort)
+                other.fast = true
+                other.saveModel()
+                val next = reopen(ConversationTarget("codex", "", "/work"))
+                next.loadCatalog(true)
+                assertEquals("ultra", next.effort)
+                other.history = chatJson("model" to "model-b", "reasoning_effort" to "ultra")
+                assertEquals("ultra", other.effort)
+                other.history = chatJson("model" to "model-b", "reasoning_effort" to "unsupported")
+                assertEquals("medium", other.effectiveEffort)
+
+                val switched = reopen(ConversationTarget("codex", "s", "/work"))
+                switched.loadCatalog(true)
+                switched.history = chatJson("model" to "model-b")
+                assertEquals("ultra", switched.effort)
+                switched.chooseModel("model-c")
+                assertEquals("medium", switched.effectiveEffort)
+                switched.draft = "Use the narrower model"
+                switched.send("queue")
+                assertEquals("model-c", sent?.s("model"))
+                assertEquals("", sent?.s("reasoning_effort"))
+            }
+        }
+    }
+
+    @Test
+    fun switchingWhileFirstSendWaitsKeepsOriginalOwner(): Unit = runBlocking {
+        var first: JSONObject? = null
+        ChatFixture { path, body ->
+                when (path) {
+                    "/api/permissions/codex" -> Reply(data = JSONObject.NULL)
+                    "/api/runs" -> {
+                        first = body
+                        Reply(data = chatJson("id" to "run", "session_id" to "original", "provider" to "codex"))
+                    }
+                    else -> Reply(404)
+                }
+            }
+            .use { host ->
+                withContext(Dispatchers.Main) {
+                    val s = host.chat(context, ConversationTarget("codex", "", "/work"))
+                    s.loadPermission()
+                    s.draft = "Start here"
+                    val send = async(start = CoroutineStart.UNDISPATCHED) { s.send("queue") }
+                    assertTrue(s.sending)
+                    s.chooseProvider("claude")
+                    assertEquals("codex", s.toTarget().provider)
+                    send.await()
+                    assertEquals("codex", first?.s("provider"))
+                    assertEquals("codex", s.toTarget().provider)
+                    assertEquals("original", s.id)
+                    assertEquals("claude", s.provider)
+                }
+            }
+    }
 
     @Test
     fun switchEnginePreservesSessionOwnerAndTargetBinding(): Unit = runBlocking {
@@ -97,6 +327,76 @@ class ConversationContractTest {
                     assertEquals("claude-sonnet", sent?.s("model"))
                     assertTrue(sent!!.getBoolean("fast_mode"))
                     assertTrue(s.outgoing.isEmpty())
+                }
+            }
+    }
+
+    @Test
+    fun reopenedEngineBindingUsesCanonicalConversationAndRecordedModel(): Unit = runBlocking {
+        var sent: JSONObject? = null
+        ChatFixture { path, body ->
+                when {
+                    path.startsWith("/api/sessions/claude/native-claude") ->
+                        Reply(
+                            data =
+                                chatJson(
+                                    "session" to
+                                        chatJson(
+                                            "id" to "original",
+                                            "provider" to "codex",
+                                            "active_provider" to "claude",
+                                            "model" to "claude-conversation",
+                                            "bindings" to chatJson("claude" to "native-claude"),
+                                        ),
+                                    "transcript" to
+                                        chatJson(
+                                            "model" to "claude-conversation",
+                                            "messages" to JSONArray(
+                                                listOf(chatJson("role" to "user", "text" to "Original context"))
+                                            ),
+                                        ),
+                                )
+                        )
+                    path.startsWith("/api/models/claude") ->
+                        Reply(
+                            data =
+                                chatJson(
+                                    "default_model" to "claude-other",
+                                    "models" to JSONArray(
+                                        listOf(
+                                            chatJson("id" to "claude-other"),
+                                            chatJson("id" to "claude-conversation"),
+                                        )
+                                    ),
+                                )
+                        )
+                    path == "/api/permissions/claude?session_id=native-claude" ->
+                        Reply(data = "acceptEdits")
+                    path == "/api/runs" -> {
+                        sent = body
+                        Reply(data = chatJson("id" to "run", "session_id" to "original"))
+                    }
+                    else -> Reply(404)
+                }
+            }
+            .use { host ->
+                withContext(Dispatchers.Main) {
+                    val s = host.chat(context, ConversationTarget("claude", "native-claude", "/work"))
+                    s.model = "claude-other"
+                    s.saveModel()
+                    s.model = ""
+                    s.loadHistory()
+                    s.loadCatalog(true)
+                    assertEquals("codex", s.toTarget().provider)
+                    assertEquals("original", s.id)
+                    assertEquals("claude-conversation", s.selectedModel)
+                    assertEquals("Original context", s.turns().single().text)
+                    s.draft = "Continue"
+                    s.send("queue")
+                    assertEquals("codex", sent?.s("conversation_provider"))
+                    assertEquals("original", sent?.s("conversation_session_id"))
+                    assertEquals("native-claude", sent?.s("session_id"))
+                    assertEquals("claude-conversation", sent?.s("model"))
                 }
             }
     }
@@ -314,6 +614,106 @@ class ConversationContractTest {
     }
 
     @Test
+    fun expiredRunShowsPersistedReplyWithoutSendingAnotherMessage(): Unit = runBlocking {
+        val transcript = chatJson("messages" to JSONArray(listOf(
+            chatJson("role" to "user", "text" to "Prompt"),
+            chatJson("role" to "assistant", "text" to "Partial and final"),
+        )))
+        var historyReads = 0
+        ChatFixture { path, _ ->
+            when (path) {
+                "/api/runs/expired", "/api/runs/expired/stop" ->
+                    Reply(404, chatJson("error" to "任务已经结束或不存在"))
+                "/api/sessions/codex/session?refresh=true" -> when (++historyReads) {
+                    1 -> Reply(503)
+                    2 -> Reply(data = chatJson("transcript" to chatJson("messages" to JSONArray(listOf(
+                        chatJson("role" to "user", "text" to "Older"),
+                        chatJson("role" to "assistant", "text" to "Previous answer"),
+                    )))))
+                    else -> Reply(data = chatJson("transcript" to transcript))
+                }
+                else -> Reply(400)
+            }
+        }.use { host ->
+            withContext(Dispatchers.Main) {
+                val state = host.chat(context, ConversationTarget("codex", "session", "/work", liveId = "expired"))
+                state.snapshot = chatJson("id" to "expired", "status" to "running", "prompt" to "Prompt",
+                    "replies" to JSONArray(listOf(chatJson("text" to "Partial"))))
+                state.draft = "Still typing"
+                state.watch(state.run)
+                assertEquals("", state.run)
+                assertEquals("", state.notice)
+                assertEquals(1, state.historyRevision)
+                repeat(2) {
+                    state.loadHistory(refresh = true)
+                    assertEquals("Partial", state.turns().last().text)
+                }
+                state.loadHistory(refresh = true)
+                assertNull(state.snapshot)
+                assertEquals(listOf("Prompt", "Partial and final"), state.turns().map { it.text })
+                assertEquals("Still typing", state.draft)
+
+                val stopped = host.chat(context, ConversationTarget("codex", "session", "/work", liveId = "expired"))
+                stopped.stop()
+                assertEquals("", stopped.run)
+                assertEquals("", stopped.notice)
+                assertEquals(1, stopped.historyRevision)
+            }
+        }
+    }
+
+    @Test
+    fun expiredUnboundRunKeepsOriginalImageAndNewDraft(): Unit = runBlocking {
+        ChatFixture { path, _ ->
+            when (path) {
+                "/api/runs" -> Reply(data = chatJson("id" to "unbound"))
+                "/api/runs/unbound" -> Reply(404, chatJson("error" to "任务已经结束或不存在"))
+                else -> Reply()
+            }
+        }.use { host ->
+            withContext(Dispatchers.Main) {
+                val state = host.chat(context, ConversationTarget("codex", "", "/work"))
+                state.draft = "First prompt"
+                state.images += ChatImage("photo.png", data = byteArrayOf(8))
+                state.send("queue")
+                state.draft = "New draft"
+                state.watch(state.run)
+                assertEquals("New draft", state.draft)
+                assertEquals("", state.run)
+                assertEquals("任务已经结束或不存在", state.notice)
+                assertEquals("First prompt", state.parked.single().text)
+                assertArrayEquals(byteArrayOf(8), state.parked.single().images.single().data)
+            }
+        }
+    }
+
+    @Test
+    fun unavailableEventsAndTemporarySnapshotFailureStillRecoverTerminalReply(): Unit = runBlocking {
+        var reads = 0
+        ChatFixture { path, _ ->
+            when (path) {
+                "/api/runs/r" -> {
+                    reads++
+                    if (reads == 2) Reply(503) else Reply(data = chatJson("id" to "r",
+                        "status" to if (reads == 1) "running" else "complete", "output" to "Final",
+                        "prompt" to "Prompt"))
+                }
+                "/api/runs/r/events" -> Reply(404)
+                else -> Reply(400)
+            }
+        }.use { host ->
+            withContext(Dispatchers.Main) {
+                val state = host.chat(context, ConversationTarget("codex", "session", "/work", liveId = "r"))
+                kotlinx.coroutines.withTimeout(10_000) { state.watch(state.run) }
+                assertEquals("", state.run)
+                assertEquals("", state.notice)
+                assertEquals("Final", state.turns().last().text)
+                assertEquals(1, state.finishedCount)
+            }
+        }
+    }
+
+    @Test
     fun manualReturnReenablesStreamingFollowOnlyAtBottom() {
         val scroll = ChatScrollPolicy()
         scroll.layout(true)
@@ -449,6 +849,7 @@ private data class Reply(val status: Int = 200, val data: Any = JSONObject())
 
 private class ChatFixture(private val dispatch: (String, JSONObject) -> Reply) : Closeable {
     private val socket = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+    val address: String get() = "http://127.0.0.1:${socket.localPort}/"
     private val worker =
         thread(isDaemon = true, name = "Naro conversation test host") {
             while (!socket.isClosed) {
@@ -512,7 +913,7 @@ private class ChatFixture(private val dispatch: (String, JSONObject) -> Reply) :
             }
         val api =
             NaroApi(
-                PairingLink.parse("http://127.0.0.1:${socket.localPort}/")!!,
+                PairingLink.parse(address)!!,
                 PairingVault(context),
                 { null },
                 false,

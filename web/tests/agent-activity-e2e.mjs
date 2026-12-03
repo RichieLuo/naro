@@ -19,6 +19,7 @@ const agents = [
   {id: "relay", name: "Relay", description: "分析中继连接。", status: "started"},
 ];
 const transcript = (messages, revision) => ({messages, revision, model: "test-model"});
+const longOutput = Array.from({length: 120}, (_, index) => `Line ${index + 1}`).join("\n\n");
 const reply = {role: "assistant", turn_id: "turn", text: "先检查。随后汇总。", work: {
   agents,
   agent_activity: [{id: "spawn", action: "spawn", agent_ids: ["ios", "web", "relay"], text_offset: 4}],
@@ -30,18 +31,20 @@ const run = {id: "test-run", session_id: session.id, provider: "codex", title: s
 const quietRun = {...run, id: "quiet-run", session_id: teamSession.id, title: teamSession.title, prompt: "安装后重新核对"};
 const quietSnapshot = {...quietRun, replies: [{after: null, text: "正在核对安装结果。"}], follow_ups: []};
 const followUp = {after: "next", text: "接着核对。", work: {
-  steps: [{id: "command", kind: "command", text: "pwd", status: "complete", text_offset: 0}],
-  agent_activity: [{id: "message", action: "message", agent_ids: ["ios"], text_offset: 0, step_index: 1}],
+  steps: [{id: "tool", kind: "tool", text: "读取目录", status: "complete", text_offset: 0},
+    {id: "command", kind: "command", text: longOutput, status: "running", text_offset: 0}],
+  agent_activity: [{id: "message", action: "message", agent_ids: ["ios"], text_offset: 0, step_index: 2}],
 }};
 const snapshot = {...run, turn_elapsed_ms: 24000, replies: [{...reply, after: null}, followUp],
   follow_ups: [{id: "next", prompt: "再检查一次", delivery: "sent", mode: "steer"}]};
+const finishedFollowUp = {...followUp, work: {...followUp.work, steps: followUp.work.steps.map(step => ({...step, status: "complete"}))}};
 const completed = {...snapshot, turn_elapsed_ms: 31000, replies: [{...reply, after: null, work: {...reply.work, agents: [
   {...agents[0], status: "complete"}, ...agents.slice(1),
-]}}, followUp]};
+]}}, finishedFollowUp]};
 const finishedParent = {...completed, status: "complete", turn_elapsed_ms: 65000};
 const recordedParent = transcript([
   {role: "user", text: snapshot.prompt}, completed.replies[0],
-  {role: "user", text: snapshot.follow_ups[0].prompt}, {...followUp, role: "assistant"},
+  {role: "user", text: snapshot.follow_ups[0].prompt}, {...finishedFollowUp, role: "assistant"},
 ], "4");
 
 const server = createServer(async (req, res) => {
@@ -63,7 +66,8 @@ const server = createServer(async (req, res) => {
       transcript: parentFinished ? recordedParent : transcript([], "1")};
     else if (pathname === "/api/sessions/codex/legacy") body = {session: legacy, active: null,
       transcript: transcript([
-        {role: "assistant", turn_id: "legacy-first", text: "已检查手机端。", work: {agents: [agents[0]]}},
+        {role: "assistant", turn_id: "legacy-first", text: "已检查手机端。", work: {agents: [agents[0]],
+          steps: [{id: "reasoning", kind: "reasoning", text: longOutput, status: "complete"}]}},
         {role: "assistant", turn_id: "legacy-last", text: "已委派整理工作。", work: {agents: [{...agents[1], id: "legacy-web"}]}},
       ], "2")};
     else if (pathname === "/api/sessions/codex/team") body = {session: teamSession, active: quietRun, transcript: {
@@ -102,6 +106,28 @@ async function capture(page, name) {
   if (screenshots) await page.screenshot({path: path.join(screenshots, `${name}.png`), animations: "disabled"});
 }
 
+async function checkLongWorkPanel(page, panel, name) {
+  const summary = panel.locator("summary");
+  assert.equal(await summary.evaluate(node => getComputedStyle(node).borderTopWidth), "0px");
+  assert.equal(await panel.evaluate(node => node.open), false);
+  await summary.click();
+  const list = panel.locator(".turn-steps");
+  await list.hover();
+  const headerTop = await summary.evaluate(node => node.getBoundingClientRect().top);
+  const height = await list.evaluate(node => node.clientHeight);
+  const contentHeight = await list.evaluate(node => node.scrollHeight);
+  assert.ok(height > 0 && height <= 200 && contentHeight > height * 2);
+  await page.mouse.wheel(0, contentHeight);
+  await page.waitForFunction(() => {
+    const list = document.querySelector(".turn-work[open] .turn-steps");
+    return list && list.scrollHeight - list.scrollTop - list.clientHeight <= 1;
+  });
+  assert.equal(await summary.evaluate(node => node.getBoundingClientRect().top), headerTop);
+  await capture(page, name);
+  await summary.click();
+  assert.equal(await list.isVisible(), false);
+}
+
 const browsers = [["chrome", chromium, {channel: "chrome"}]];
 if (process.env.WEBKIT_EXECUTABLE) browsers.push(["webkit", webkit, {executablePath: process.env.WEBKIT_EXECUTABLE}]);
 try {
@@ -138,6 +164,10 @@ try {
           ["先检查。", "随后汇总。"], "agent activity follows the matching reply text only once");
         assert.ok(await messageAgent.evaluate(el => el.previousElementSibling.classList.contains("turn-work")),
           "same-offset collaboration and tools retain their execution order");
+        const liveWork = page.locator("#live .turn-work");
+        await liveWork.locator("summary").getByText("正在运行命令", {exact: true}).waitFor();
+        await liveWork.locator("summary").getByText("2 项", {exact: true}).waitFor();
+        await checkLongWorkPanel(page, liveWork, `${name}-${width}-long-work`);
         assert.equal(await page.locator("#agent-count").textContent(), "3 个智能体", "agents with the same id in follow-ups count once");
         const toggle = page.locator("#agent-toggle");
         const capsule = await toggle.evaluate(async button => {
@@ -199,12 +229,17 @@ try {
         parentFinished = true;
         for (const stream of streams) stream.write(`event: snapshot\ndata: ${JSON.stringify(finishedParent)}\n\n`);
         await page.locator("#messages").getByText(followUp.text, {exact: true}).waitFor();
+        await page.locator("#messages .turn-work summary").getByText("工作过程", {exact: true}).waitFor();
         await page.locator("#live").getByText("用时 1 分钟 5 秒", {exact: true}).waitFor();
         assert.equal(await timer.count(), 0, "history replacement preserves the final time without a live timer");
 
         if (width < 740) await page.locator("#open-drawer").click();
         await page.locator(".project-sessions .session").filter({hasText: legacy.title}).click();
         await page.locator("#messages").getByText("1 个智能体活动", {exact: true}).last().waitFor();
+        const historyWork = page.locator("#messages .turn-work");
+        await historyWork.locator("summary").getByText("思考", {exact: true}).waitFor();
+        assert.equal(await historyWork.locator(".work-count").isVisible(), false);
+        await checkLongWorkPanel(page, historyWork, `${name}-${width}-long-thinking`);
         await page.getByRole("button", {name: "2 个智能体", exact: true}).waitFor();
         await toggle.click();
         await list.getByRole("button", {name: /Web/}).click();

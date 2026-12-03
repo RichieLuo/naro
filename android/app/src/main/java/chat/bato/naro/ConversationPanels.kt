@@ -1,5 +1,6 @@
 package chat.bato.naro
 
+import android.view.HapticFeedbackConstants
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -10,6 +11,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
@@ -92,10 +94,7 @@ internal fun ChatModels(s: ChatState) {
                             )
                         },
                         onClick = {
-                            s.model = row.s("id")
-                            s.effort = ""
-                            s.fast = null
-                            s.saveModel()
+                            s.chooseModel(row.s("id"))
                             choose = false
                         },
                     )
@@ -103,22 +102,9 @@ internal fun ChatModels(s: ChatState) {
             }
         }
     }
-    val modes = s.catalog.strings("collaboration_modes")
-    if (modes.isNotEmpty()) {
-        ChatLabel(tr("协作模式"), 13, true, p.muted)
-        Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-            modes.forEach { value ->
-                ChatChip(
-                    tr(if (value == "plan") "计划模式" else "执行"),
-                    value == s.collaboration.ifBlank { "default" },
-                ) {
-                    s.collaboration = value
-                }
-            }
-        }
-    }
     val efforts = s.choice.rows("reasoning_efforts")
     if (efforts.isNotEmpty()) {
+        val view = LocalView.current
         HorizontalDivider(color = p.line)
         Row {
             ChatLabel(tr("思考强度"), 13, true, p.muted, Modifier.weight(1f))
@@ -130,8 +116,10 @@ internal fun ChatModels(s: ChatState) {
             )
         }
         fun chooseEffort(i: Int) {
-            s.effort = efforts[i].s("id")
-            s.saveModel()
+            val next = efforts[i].s("id")
+            if (next != s.effectiveEffort)
+                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            s.chooseEffort(next)
         }
         if (efforts.size > 1)
             Slider(
@@ -228,23 +216,14 @@ internal fun ChatDestination(s: ChatState, dismiss: () -> Unit) {
     var project by remember { mutableStateOf(s.project) }
     var browse by remember { mutableStateOf(false) }
     var term by remember { mutableStateOf("") }
-    var records by remember { mutableStateOf(emptyList<Pair<String, JSONObject>>()) }
+    var workspace by remember { mutableStateOf(JSONObject()) }
     var error by remember { mutableStateOf("") }
     var loading by remember { mutableStateOf(true) }
     LaunchedEffect(s.api) {
-        records = coroutineScope {
-            chatEngines
-                .map { key ->
-                    async {
-                        try {
-                            key to s.api.get("/api/sessions/$key")
-                        } catch (e: Exception) {
-                            error = chatFailure(e)
-                            key to JSONObject()
-                        }
-                    }
-                }
-                .awaitAll()
+        try {
+            workspace = s.api.get("/api/workspace")
+        } catch (e: Exception) {
+            error = chatFailure(e)
         }
         loading = false
     }
@@ -276,7 +255,6 @@ internal fun ChatDestination(s: ChatState, dismiss: () -> Unit) {
         ChatLabel(tr("引擎"), 13, true, p.muted)
         ChatEnginePicker(engine) {
             engine = it
-            if (it != "codex") project = ""
         }
         ChatLabel(tr("项目或文件夹"), 13, true, p.muted)
         OutlinedTextField(
@@ -300,31 +278,32 @@ internal fun ChatDestination(s: ChatState, dismiss: () -> Unit) {
         if (loading) CircularProgressIndicator(Modifier.size(20.dp))
         if (error.isNotBlank()) ChatLabel(tr(error), 13, color = p.danger)
         val roots = mutableSetOf<String>()
-        if (engine == "codex")
-            records
-                .firstOrNull { it.first == "codex" }
-                ?.second
-                .rows("projects")
-                .forEach { item ->
-                    item.strings("roots").forEach { root ->
-                        roots += root
-                        if (
-                            term.isBlank() ||
-                                root.contains(term, true) ||
-                                item.s("name").contains(term, true)
-                        )
-                            ChatChoice(
-                                item.s("name"),
-                                project == item.s("id") && path == root,
-                                root,
-                            ) {
-                                path = root
-                                project = item.s("id")
-                            }
-                    }
+        workspace
+            .rows("projects")
+            .forEach { item ->
+                val primary = item.s("root_path")
+                val allRoots =
+                    (listOfNotNull(primary.takeIf { it.isNotBlank() }) + item.strings("roots"))
+                        .distinct()
+                allRoots.forEach { root ->
+                    roots += root
+                    if (
+                        term.isBlank() ||
+                            root.contains(term, true) ||
+                            item.s("name").contains(term, true)
+                    )
+                        ChatChoice(
+                            item.s("name"),
+                            project == item.s("id") && path == root,
+                            root,
+                        ) {
+                            path = root
+                            project = item.s("id")
+                        }
                 }
-        records
-            .flatMap { it.second.rows("sessions") }
+            }
+        workspace
+            .rows("conversations")
             .map { it.s("cwd") }
             .distinct()
             .filter { it.isNotBlank() && it !in roots && it.contains(term, true) }
@@ -486,6 +465,7 @@ internal fun ChatAgents(s: ChatState, agents: List<JSONObject>) {
 @Composable
 internal fun ChatRunStatus(s: ChatState, sendMode: String, show: (String) -> Unit) {
     val snapshot = s.snapshot ?: return
+    if (s.run != snapshot.s("id") && snapshot.s("status") == "running") return
     val p = NaroTheme.colors
     val scope = rememberCoroutineScope()
     val active = s.run.isNotBlank() && snapshot.s("status") == "running"
@@ -575,7 +555,9 @@ internal fun ChatRunStatus(s: ChatState, sendMode: String, show: (String) -> Uni
                         ChatChip(tr("撤回"), enabled = !s.acting) { scope.launch { s.withdraw(msg) } }
                         if (
                             msg.s("provider").ifBlank { s.baseProvider } ==
-                                snapshot.s("active_provider").ifBlank { s.baseProvider }
+                                snapshot.s("provider").ifBlank {
+                                    snapshot.s("active_provider").ifBlank { s.baseProvider }
+                                }
                         )
                             ChatChip(tr("引导会话"), enabled = !s.acting) {
                                 scope.launch {

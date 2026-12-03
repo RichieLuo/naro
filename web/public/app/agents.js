@@ -217,13 +217,13 @@ export function createAgentsModule({
 
   async function loadAgentDetail(state) {
     const {target, agent} = state;
-    if (target.provider !== "codex" || !target.sessionId || state.loading || state.unavailable) return;
-    const path = [target.provider, target.sessionId, "agents", agent.id].map(encodeURIComponent).join("/");
+    if (!target.sessionId || state.loading || state.unavailable) return;
+    const path = [target.sessionId, "agents", agent.id].map(encodeURIComponent).join("/");
     clearTimeout(state.timer);
     state.requested = state.loading = true;
     renderAgentDetail(state);
     try {
-      const detail = await api(`/sessions/${path}`, undefined, {quiet: true});
+      const detail = await api(`/conversations/${path}`, undefined, {quiet: true});
       if (agentSelection !== state || getView() !== target || !agentDialog.open) return;
       if (Array.isArray(detail?.messages)) state.detail = detail;
       else state.unavailable = true;
@@ -303,6 +303,7 @@ export function createAgentsModule({
 
   return {
     agentActivity,
+    agentActivities,
     agentCatalog,
     agentsIn,
     closeAgentOverview,

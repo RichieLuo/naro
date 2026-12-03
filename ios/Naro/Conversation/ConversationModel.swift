@@ -177,9 +177,11 @@ final class ConversationModel {
     var needsModelReselect: String?
     var targetModelError = ""
     private var userSwitchedProvider = false
+    private(set) var previewModelChange = false
     var model: String?
     var effort: String?
     private var fast: Bool?
+    private var savedEfforts: [String: [String: String]] = [:]
     private var savedSessionSpeed: SavedSessionSpeed?
     var collaboration: String?
     private var helperAuthorization: ConversationHelperAuthorization?
@@ -222,14 +224,18 @@ final class ConversationModel {
     var submittedQuestion: String?
     var transcriptRevision: String?
     private var historyModel: String?
+    private var historyEffort: String?
     private var transcriptWarning = ""
     private var historyRequestWarning = ""
     @ObservationIgnored private var cachedHistoryReport: JSON?
     private var permissionLoaded = false
     private var permissionPersistent = true
+    private var permissionRevision = 0
     private var retiredRunIDs: Set<String> = []
     private var runSelectedAt: ContinuousClock.Instant?
     private var completedReplyRunID: String?
+    private var unavailableRunID: String?
+    @ObservationIgnored private var checkingRunID: String?
     private var locallyStartedRun: String?
     private var localHistoryCount = 0
     private var historyEpoch = 0
@@ -254,7 +260,8 @@ final class ConversationModel {
         self.onChange = onChange
         self.onLiveActivity = onLiveActivity
         self.onReplyCompleted = onReplyCompleted
-        if target.sessionID == nil {
+        restoreSessionEfforts()
+        if target.sessionID == nil && target.initialRunID == nil {
             restoreModel()
         } else {
             restoreSessionSpeed()
@@ -289,18 +296,25 @@ final class ConversationModel {
     }
 
     var activeRunProvider: String {
-        snapshot?["active_provider"].optionalString ?? destination.provider
+        let live = snapshot?["provider"].optionalString ?? snapshot?["active_provider"].optionalString
+        if runID != nil, let live { return live }
+        return session?["last_provider"].optionalString
+            ?? session?["active_provider"].optionalString
+            ?? live
+            ?? destination.activeProvider
+            ?? destination.provider
     }
 
     var selectedModel: String? {
         if needsModelReselect != nil { return nil }
         if let model, !model.isEmpty, model.lowercased() != "default" { return model }
-        let activeEngine = snapshot?["active_provider"].optionalString
-            ?? session?["active_provider"].optionalString
-            ?? destination.provider
-        let matchesActive = targetProvider == activeEngine
+        let matchesActive = targetProvider == activeRunProvider
+        let liveEngine = snapshot?["provider"].optionalString ?? snapshot?["active_provider"].optionalString
+        let recordedEngine = session?["last_provider"].optionalString ?? session?["active_provider"].optionalString ?? destination.activeProvider ?? destination.provider
         let candidates: [String?] = matchesActive
-            ? [runModel, historyModel, session?["model"].optionalString,
+            ? [liveEngine == nil || liveEngine == targetProvider ? runModel : nil,
+               recordedEngine == targetProvider ? historyModel : nil,
+               recordedEngine == targetProvider ? (session?["last_model"].optionalString ?? session?["model"].optionalString) : nil,
                sessionID == nil && runID == nil ? catalog?["default_model"].optionalString : nil]
             : [catalog?["default_model"].optionalString]
         return candidates
@@ -309,7 +323,18 @@ final class ConversationModel {
     }
 
     var currentModel: JSON? { availableModels.first { $0["id"].string == selectedModel } }
-    var effectiveEffort: String? { effort ?? currentModel?["default_reasoning_effort"].optionalString }
+    private var configuredEffort: String? {
+        guard let selected = selectedModel else { return nil }
+        let recorded = targetProvider == "codex" && activeRunProvider == targetProvider && selected == historyModel
+            ? historyEffort : nil
+        let restored = savedEfforts[targetProvider]?[selected] ?? recorded
+        guard let choice = effort ?? (draft.withdrawn ? nil : restored) else { return nil }
+        if let catalog, !catalog["models"].array.contains(where: {
+            $0["id"].string == selected && $0["reasoning_efforts"].array.contains { $0["id"].string == choice }
+        }) { return nil }
+        return choice
+    }
+    var effectiveEffort: String? { configuredEffort ?? currentModel?["default_reasoning_effort"].optionalString }
     var supportsFast: Bool { currentModel?["fast_mode"].bool == true }
     private var configuredFast: Bool? {
         if let fast { return fast }
@@ -319,10 +344,20 @@ final class ConversationModel {
     var effectiveFast: Bool { configuredFast ?? currentModel?["default_fast_mode"].bool ?? false }
     var permissions: [JSON] { catalog?["permission_modes"].array ?? [] }
     var effectivePermission: String? { permission ?? catalog?["default_permission_mode"].optionalString }
-    var newConversation: Bool { runID == nil && sessionID == nil && snapshot == nil }
+    var newConversation: Bool {
+        !submitting && runID == nil && sessionID == nil && snapshot == nil
+            && outgoingMessages.allSatisfy {
+                if case .failed = $0.delivery { return true }
+                return false
+            }
+    }
 
     private var outboxKey: ConversationOutboxKey {
-        ConversationOutboxKey(provider: destination.provider, sessionID: sessionID, draftID: sessionID == nil ? destination.id : nil)
+        ConversationOutboxKey(
+            provider: sessionID == nil ? destination.provider : "naro",
+            sessionID: sessionID,
+            draftID: sessionID == nil ? destination.id : nil
+        )
     }
 
     var outgoingMessages: [ConversationOutgoing] { client.conversationOutbox[outboxKey] ?? [] }
@@ -343,7 +378,7 @@ final class ConversationModel {
     }
 
     var approval: JSON? {
-        guard let value = snapshot?["approval"], !value.isNull, value["id"].string != dismissedApproval else { return nil }
+        guard runID != nil, let value = snapshot?["approval"], !value.isNull, value["id"].string != dismissedApproval else { return nil }
         return value
     }
 
@@ -354,7 +389,12 @@ final class ConversationModel {
         return value
     }
 
-    func setDestination(_ value: ConversationTarget) {
+    func setDestination(_ target: ConversationTarget) {
+        var value = target
+        if !newConversation {
+            value.sessionID = sessionID
+            value.provider = destination.provider
+        }
         let providerChanged = destination.provider != value.provider
         if providerChanged || (sessionID == nil && value.cwd != destination.cwd) {
             clearHelperAuthorization()
@@ -363,16 +403,19 @@ final class ConversationModel {
             setupsByLocation[destination.cwd] = draft.setup
             draft.setup = setupsByLocation[value.cwd] ?? ConversationSetup()
         }
+        let previousKey = outboxKey
         destination = value
+        moveOutgoing(from: previousKey)
         guard providerChanged else { return }
-        applyTargetProviderSwitch(value.provider, validateLoaded: false)
+        applyTargetProviderSwitch(value.provider, preferSavedModel: true)
     }
 
-    private func applyTargetProviderSwitch(_ provider: String, validateLoaded: Bool) {
+    private func applyTargetProviderSwitch(_ provider: String, preferSavedModel: Bool, validateLoaded: Bool = false) {
         targetProvider = provider
         if newConversation {
+            let previousKey = outboxKey
             destination.provider = provider
-            if provider != "codex" { destination.projectID = nil }
+            moveOutgoing(from: previousKey)
         }
         optionsRevision += 1
         model = nil
@@ -381,37 +424,59 @@ final class ConversationModel {
         needsModelReselect = nil
         targetModelError = ""
         if provider != "codex" { collaboration = nil }
-        permission = nil
-        permissionLoading = false
-        permissionWriting = false
-        permissionLoaded = false
-        permissionPersistent = true
+        resetPermission()
         modelsLoading = false
         modelsRequestRevision = nil
         notice = ""
-        restoreModel(validateLoaded: validateLoaded)
+        if preferSavedModel { restoreModel(validateLoaded: validateLoaded) }
         restoreSessionSpeed()
     }
 
     func selectTargetProvider(_ provider: String) async {
         guard provider != targetProvider else { return }
         userSwitchedProvider = true
-        applyTargetProviderSwitch(provider, validateLoaded: true)
+        previewModelChange = true
+        applyTargetProviderSwitch(provider, preferSavedModel: true, validateLoaded: true)
         async let models: Void = loadModels(refresh: false)
         async let permissions: Bool = loadPermission()
         _ = await (models, permissions)
     }
 
+    private func followActiveProvider(_ provider: String?) {
+        guard !userSwitchedProvider, let provider, SessionInventory.providers.contains(provider),
+              provider != targetProvider else { return }
+        applyTargetProviderSwitch(provider, preferSavedModel: false)
+        Task {
+            async let models: Void = loadModels()
+            async let permissions: Bool = loadPermission()
+            _ = await (models, permissions)
+        }
+    }
+
     func acceptRunning(_ running: [JSON], requestedAt: ContinuousClock.Instant?) {
         guard let requestedAt, requestedAt >= (runSelectedAt ?? requestedAt), !submitting else { return }
         if runID == nil, attachMatchingOutgoingRun(running) { return }
-        guard let sessionID else { return }
-        if let run = running.first(where: {
-            $0["provider"].string == destination.provider && $0["session_id"].string == sessionID
+        if let sessionID, let run = running.first(where: {
+            ($0["conversation_id"].optionalString ?? $0["session_id"].optionalString) == sessionID
                 && !retiredRunIDs.contains($0["id"].string)
-        }) {
-            if adoptActiveRun(run, requestedAt: requestedAt) {
-                Task { await loadHistory() }
+        }), adoptActiveRun(run, requestedAt: requestedAt) {
+            Task { await loadHistory() }
+        }
+        // A stream can keep delivering heartbeats after its last useful event.
+        // Confirm a missing run against its own endpoint before changing the UI.
+        guard let id = runID, !running.contains(where: { $0["id"].string == id }),
+              checkingRunID != id else { return }
+        checkingRunID = id
+        let scope = client.historyCacheScope
+        Task {
+            defer { if checkingRunID == id { checkingRunID = nil } }
+            do {
+                let value = try await client.request(runPath(id), quiet: true)
+                guard runID == id, client.historyCacheScope == scope, value["id"].string == id,
+                      ["complete", "stopped", "failed"].contains(value["status"].string) else { return }
+                applySnapshot(value)
+            } catch {
+                if client.historyCacheScope == scope, Self.status(error) == 404 { retireUnavailableRun(id, error: error) }
             }
         }
     }
@@ -509,6 +574,7 @@ final class ConversationModel {
             if let cached {
                 cachedHistoryReport = cached
                 historyModel = cached["model"].optionalString
+                historyEffort = cached["reasoning_effort"].optionalString
                 transcriptWarning = cached["warning"].string
                 recordedAgents = cached["agents"].isNull ? nil : cached["agents"].array
                 reconcile(cached["messages"].array, revision: cached["revision"].optionalString)
@@ -519,30 +585,36 @@ final class ConversationModel {
         else { cacheRequest = nil }
         var update = ConversationHistoryCache.Update.unchanged
         var loadedReply = false
+        var loadedSessionID = id
         var query: [String: String] = [:]
-        if refresh { query["refresh"] = "true" }
+        // The host can reuse a cached revision while the final turn is still being written.
+        let awaitingSavedReply = unavailableRunID != nil && snapshot?["id"].optionalString == unavailableRunID
+        if refresh || awaitingSavedReply { query["refresh"] = "true" }
         else if let transcriptRevision { query["since"] = transcriptRevision }
         do {
             try Task.checkCancellation()
             if epoch != historyEpoch || client.historyCacheScope != scope { throw CancellationError() }
             let requestedAt = ContinuousClock.now
-            let value = try await client.request("/sessions/\(provider)/\(NaroClient.segment(id))", query: query)
+            let value = try await client.request("/conversations/\(NaroClient.segment(id))", query: query)
             try Task.checkCancellation()
             if epoch != historyEpoch || sessionID != id || client.historyCacheScope != scope { throw CancellationError() }
             clearOfflineNotice()
-            session = value["session"]
+            let previousPermissionQuery = permissionQuery()
+            let conversation = value["conversation"].isNull ? value["session"] : value["conversation"]
+            session = conversation
+            if let owner = conversation["last_provider"].optionalString ?? conversation["provider"].optionalString,
+               let convID = conversation["id"].optionalString,
+               SessionInventory.providers.contains(owner), !convID.isEmpty {
+                adoptSessionIdentity(convID, provider: owner)
+                loadedSessionID = convID
+            }
             let report = value["transcript"]
             let active = value["active"]
             adoptActiveRun(active, requestedAt: requestedAt)
-            if !userSwitchedProvider,
-               runID == nil || active["id"].optionalString == runID,
-               let provider = active["active_provider"].optionalString ?? value["session"]["active_provider"].optionalString,
-               !provider.isEmpty, provider != targetProvider {
-                targetProvider = provider
-                fast = nil
-                restoreSessionSpeed()
-                Task { await loadModels(refresh: false) }
+            if runID == nil || active["id"].optionalString == runID {
+                followActiveProvider(active["provider"].optionalString ?? conversation["last_provider"].optionalString ?? destination.provider)
             }
+            refreshPermission(ifChangedFrom: previousPermissionQuery)
             historyRequestWarning = ""
             if !report.isNull {
                 let messages = report["messages"].array
@@ -555,9 +627,10 @@ final class ConversationModel {
                     update = .remove
                 } else if !messages.isEmpty || revision != nil || (warning.isEmpty && active.isNull) {
                     historyModel = report["model"].optionalString
+                    historyEffort = report["reasoning_effort"].optionalString
                     transcriptWarning = warning
                     recordedAgents = report["agents"].isNull ? nil : report["agents"].array
-                    reconcile(messages, revision: revision)
+                    reconcile(messages, revision: revision, authoritative: warning.isEmpty && active.isNull)
                     loadedReply = warning.isEmpty && active.isNull && history.contains { $0["role"].string == "assistant" }
                     if report != cachedHistoryReport {
                         cachedHistoryReport = report
@@ -580,25 +653,34 @@ final class ConversationModel {
             }
         }
         if let key, let cacheRequest { await cache.finish(key, request: cacheRequest, update: update) }
-        return loadedReply && epoch == historyEpoch && id == sessionID && client.historyCacheScope == scope
+        return loadedReply && epoch == historyEpoch && loadedSessionID == sessionID && client.historyCacheScope == scope
     }
 
     enum CompletedReplyDisplay { case displayed, expiredUnbound, unavailable }
 
     func displayCompletedReply(_ id: String) async -> CompletedReplyDisplay {
         if completedReplyRunID == id { return .displayed }
-        guard !submitting, !retiredRunIDs.contains(id), runID == nil || runID == id else { return .unavailable }
+        guard !submitting, runID == nil || runID == id else { return .unavailable }
+        if unavailableRunID == id {
+            return sessionID == nil ? .expiredUnbound : .unavailable
+        }
+        guard !retiredRunIDs.contains(id) else { return .unavailable }
         let selectedAt = runSelectedAt
         do {
             let value = try await client.request(runPath(id), quiet: true)
             guard !Task.isCancelled, !submitting, runID == nil || runID == id,
                   runSelectedAt == selectedAt, !retiredRunIDs.contains(id),
-                  value["id"].string == id, value["provider"].string == destination.provider,
-                  value["session_id"].optionalString == sessionID, value["status"].string == "complete" else { return .unavailable }
+                  value["id"].string == id,
+                  (value["conversation_id"].optionalString ?? value["session_id"].optionalString) == sessionID,
+                  value["status"].string == "complete" else { return .unavailable }
             applySnapshot(value)
             return .displayed
         } catch {
             guard !Task.isCancelled, runSelectedAt == selectedAt, Self.status(error) == 404 else { return .unavailable }
+            if runID == id {
+                retireUnavailableRun(id, error: error)
+                return sessionID == nil ? .expiredUnbound : .unavailable
+            }
             guard sessionID != nil else { return .expiredUnbound }
             guard !historyLoading else { return .unavailable }
             guard await loadHistory(refresh: true), runSelectedAt == selectedAt else { return .unavailable }
@@ -613,11 +695,12 @@ final class ConversationModel {
         finishedTurnElapsed = nil
         recordedAgents = nil
         historyModel = nil
+        historyEffort = nil
         transcriptWarning = ""
         transcriptRevision = nil
     }
 
-    private func reconcile(_ messages: [JSON], revision: String?) {
+    private func reconcile(_ messages: [JSON], revision: String?, authoritative: Bool = false) {
         guard let snapshot else {
             if transcriptRevision != revision || history.count != messages.count {
                 finishedTurnElapsed = nil
@@ -630,18 +713,30 @@ final class ConversationModel {
         let sent = followUps.filter { $0["delivery"].string == "sent" }
         let prompts = [snapshot["prompt"].string] + sent.map { $0["prompt"].string }
         let firstCandidate = snapshot["id"].optionalString == locallyStartedRun ? min(localHistoryCount, messages.count) : 0
+        let unavailable = unavailableRunID != nil && snapshot["id"].optionalString == unavailableRunID
         guard let index = messages.indices.dropFirst(firstCandidate).first(where: {
             matchesPrompt(messages[$0], prompts[0])
                 && matchesPrompts(prompts, in: messages[$0...], allowPartial: runID != nil)
         }) else {
-            if runID != nil {
+            if runID != nil || unavailable {
                 history = messages
                 transcriptRevision = revision
             }
             return
         }
         let suffix = Array(messages[index...])
-        if runID == nil,
+        if unavailable, authoritative, let lastPrompt = suffix.lastIndex(where: { $0["role"].string == "user" }),
+           suffix.dropFirst(lastPrompt + 1).contains(where: { $0["role"].string == "assistant" && !$0["text"].string.isEmpty }) {
+            // The ordered prompts identify this turn even when the last partial
+            // snapshot's tool and agent states differ from the saved answer.
+            self.snapshot = nil
+            runModel = nil
+            completedReplyRunID = unavailableRunID
+            history = messages
+            transcriptRevision = revision
+            return
+        }
+        if runID == nil, !unavailable,
            followUps.allSatisfy({ $0["delivery"].string == "sent" }),
            containsReplies(snapshot["replies"].array, in: suffix, stopped: snapshot["status"].string == "stopped") {
             finishedTurnElapsed = snapshot["turn_elapsed_ms"].optionalInt
@@ -651,7 +746,7 @@ final class ConversationModel {
             transcriptRevision = revision
         } else {
             history = Array(messages[..<index])
-            if runID != nil { transcriptRevision = revision }
+            if runID != nil || unavailable { transcriptRevision = revision }
         }
     }
 
@@ -693,32 +788,43 @@ final class ConversationModel {
     }
 
     private func permissionQuery() -> [String: String] {
-        if let bound = session?["bindings"][targetProvider].optionalString, !bound.isEmpty {
-            return ["session_id": bound]
-        }
-        if targetProvider != destination.provider { return [:] }
-        if let sessionID { return ["session_id": sessionID] }
+        if let sessionID { return ["conversation_id": sessionID] }
         if let runID { return ["run_id": runID] }
         return [:]
+    }
+
+    private func resetPermission() {
+        permissionRevision += 1
+        permission = nil
+        permissionLoading = false
+        permissionWriting = false
+        permissionLoaded = false
+        permissionPersistent = true
+    }
+
+    private func refreshPermission(ifChangedFrom previous: [String: String]) {
+        guard permissionQuery() != previous else { return }
+        resetPermission()
+        Task { await loadPermission() }
     }
 
     @discardableResult
     func loadPermission() async -> Bool {
         guard !permissionLoading, !permissionWriting else { return permissionLoaded }
-        let revision = optionsRevision
+        let revision = permissionRevision
         let provider = targetProvider
         permissionLoading = true
-        defer { if revision == optionsRevision { permissionLoading = false } }
+        defer { if revision == permissionRevision { permissionLoading = false } }
         let query = permissionQuery()
         do {
             let value = try await client.request("/permissions/\(provider)", query: query)
             try Task.checkCancellation()
-            guard revision == optionsRevision, query == permissionQuery() else { return permissionLoaded }
+            guard revision == permissionRevision, query == permissionQuery() else { return false }
             permission = value.optionalString
             permissionLoaded = true
             return true
         } catch {
-            guard revision == optionsRevision else { return false }
+            guard revision == permissionRevision, query == permissionQuery() else { return false }
             if Self.status(error) == 404 {
                 permissionPersistent = false
                 permissionLoaded = true
@@ -735,36 +841,46 @@ final class ConversationModel {
             permission = id
             return
         }
-        let revision = optionsRevision
+        let revision = permissionRevision
         let provider = targetProvider
         permissionWriting = true
-        defer { if revision == optionsRevision { permissionWriting = false } }
-        var payload = permissionQuery().mapValues(JSON.text)
+        defer { if revision == permissionRevision { permissionWriting = false } }
+        let query = permissionQuery()
+        var payload = query.mapValues(JSON.text)
         payload["permission_mode"] = id.map(JSON.text) ?? .null
         do {
             _ = try await client.request("/permissions/\(provider)", body: payload)
-            guard revision == optionsRevision else { return }
+            guard revision == permissionRevision, query == permissionQuery() else { return }
             permission = id
             permissionLoaded = true
         } catch {
-            if revision == optionsRevision { report(error) }
+            if revision == permissionRevision, query == permissionQuery() { report(error) }
         }
     }
 
     func chooseModel(_ id: String) {
-        if id != selectedModel {
+        let changed = id != selectedModel
+        let previousEffort = changed ? effectiveEffort : nil
+        model = id
+        needsModelReselect = nil
+        if changed {
+            previewModelChange = true
             effort = nil
+            if let previousEffort,
+               currentModel?["reasoning_efforts"].array.contains(where: { $0["id"].string == previousEffort }) == true {
+                effort = previousEffort
+                saveSessionEffort(previousEffort, model: id, provider: targetProvider)
+            }
             fast = nil
             saveSessionSpeed(nil, for: targetProvider)
         }
-        model = id
-        needsModelReselect = nil
         saveModel()
     }
 
     func chooseEffort(_ id: String) {
         model = selectedModel
         effort = id
+        if let model { saveSessionEffort(id, model: model, provider: targetProvider) }
         needsModelReselect = nil
         saveModel()
     }
@@ -775,7 +891,7 @@ final class ConversationModel {
         fast = value
         needsModelReselect = nil
         if let model { saveSessionSpeed(.init(model: model, fast: value), for: targetProvider) }
-        saveModel()
+        saveModel(preserveEffort: true)
     }
 
     func toggleFast() {
@@ -786,6 +902,23 @@ final class ConversationModel {
         var id: String?
         var effort: String?
         var fast: Bool?
+    }
+
+    private var sessionEffortsKey: String? {
+        guard let scope = client.historyCacheScope else { return nil }
+        let identity = sessionID.map { "session.\($0)" } ?? runID.map { "run.\($0)" }
+        return identity.map { "naro.ios.session-efforts.\(scope).\(destination.provider).\($0)" }
+    }
+
+    private func restoreSessionEfforts() {
+        savedEfforts = sessionEffortsKey.flatMap {
+            UserDefaults.standard.dictionary(forKey: $0) as? [String: [String: String]]
+        } ?? [:]
+    }
+
+    private func saveSessionEffort(_ choice: String, model: String, provider: String) {
+        savedEfforts[provider, default: [:]][model] = choice
+        if let key = sessionEffortsKey { UserDefaults.standard.set(savedEfforts, forKey: key) }
     }
 
     private struct SavedSessionSpeed: Codable {
@@ -821,7 +954,7 @@ final class ConversationModel {
         if let data = UserDefaults.standard.data(forKey: modelKey),
            let preference = try? JSONDecoder().decode(SavedModel.self, from: data) {
             model = preference.id
-            effort = preference.effort
+            effort = configuredEffort ?? preference.effort
             if sessionID == nil { fast = preference.fast }
         }
         if validateLoaded, catalog != nil {
@@ -839,8 +972,13 @@ final class ConversationModel {
         }
     }
 
-    private func saveModel() {
-        if let data = try? JSONEncoder().encode(SavedModel(id: model, effort: effort, fast: configuredFast)) {
+    private func saveModel(preserveEffort: Bool = false) {
+        var preference = SavedModel(id: model, effort: configuredEffort, fast: configuredFast)
+        if preserveEffort, let data = UserDefaults.standard.data(forKey: modelKey),
+           let previous = try? JSONDecoder().decode(SavedModel.self, from: data), previous.id == model {
+            preference.effort = previous.effort
+        }
+        if let data = try? JSONEncoder().encode(preference) {
             UserDefaults.standard.set(data, forKey: modelKey)
         }
     }
@@ -861,7 +999,7 @@ final class ConversationModel {
         if let value = input.fast {
             fast = value
             if let model = selectedModel { saveSessionSpeed(.init(model: model, fast: value), for: targetProvider) }
-            saveModel()
+            saveModel(preserveEffort: true)
         }
         if let value = input.permission { await setPermission(value) }
     }
@@ -870,8 +1008,8 @@ final class ConversationModel {
         if draft.hasContent || draft.withdrawn {
             var current = draft
             current.targetProvider = targetProvider
-            current.modelID = model ?? (configuredFast != nil ? selectedModel : nil)
-            current.effort = effort
+            current.modelID = model ?? (configuredFast != nil || configuredEffort != nil ? selectedModel : nil)
+            current.effort = configuredEffort
             current.fast = configuredFast
             current.collaboration = collaboration
             parkedDrafts.append(current)
@@ -910,18 +1048,18 @@ final class ConversationModel {
         let speed = supportsFast ? configuredFast : nil
         var outgoing = draft
         outgoing.targetProvider = targetEngine
-        outgoing.modelID = model ?? (speed != nil ? selected : nil)
-        outgoing.effort = effort
+        outgoing.modelID = model ?? (speed != nil || configuredEffort != nil ? selected : nil)
+        outgoing.effort = configuredEffort
         outgoing.fast = speed
         outgoing.collaboration = collaboration
         let activeRun = runID
         let key = outboxKey
         let initialOptions: [String: JSON] = [
             "model": selected.map(JSON.text) ?? .null,
-            "reasoning_effort": effort.map(JSON.text) ?? .null,
+            "reasoning_effort": outgoing.effort.map(JSON.text) ?? .null,
             "fast_mode": speed.map(JSON.flag) ?? .null,
             "permission_mode": (permission ?? (targetEngine == "codex" ? effectivePermission : nil)).map(JSON.text) ?? .null,
-            "collaboration_mode": (targetEngine == "codex" ? collaboration : nil).map(JSON.text) ?? .null
+            "collaboration_mode": .null
         ]
         let attempt = ConversationOutgoing(
             targetProvider: targetEngine, options: initialOptions,
@@ -930,6 +1068,7 @@ final class ConversationModel {
         )
         let scope = client.historyCacheScope
         client.conversationOutbox[key, default: []].append(attempt)
+        previewModelChange = false
         submitting = true
         draft.clearContent()
         onLiveActivity(.submitted(
@@ -1001,31 +1140,16 @@ final class ConversationModel {
                 for (key, value) in outgoing.setup.parameters { payload[key] = value }
                 payload["provider"] = .text(targetEngine)
                 if let sessionID {
-                    payload["conversation_provider"] = .text(destination.provider)
-                    payload["conversation_session_id"] = .text(sessionID)
-                    let nativeSession = targetEngine == destination.provider
-                        ? sessionID
-                        : session?["bindings"][targetEngine].optionalString
-                    payload["session_id"] = nativeSession.map(JSON.text) ?? .null
-                } else {
-                    payload["session_id"] = .null
-                    if targetEngine == "codex" {
-                        payload["project_id"] = destination.projectID.map(JSON.text) ?? .null
-                    }
+                    payload["conversation_id"] = .text(sessionID)
+                } else if let projectID = destination.projectID {
+                    payload["project_id"] = .text(projectID)
                 }
                 payload["cwd"] = .text(cwd)
-                // Only an explicit confirmation is appended. Omission lets the host reuse
-                // a still-confirmed session scope; it never inherits ordinary bypass.
-                let helperOptions = isRetry ? nil : pendingHelperAuthorization
-                if let helperOptions { payload["collaboration"] = helperOptions.json }
                 if targetEngine != "codex", !outgoing.setup.agent.isEmpty { payload["agent"] = .text(outgoing.setup.agent) }
                 if targetEngine == "claude", sessionID == nil, !outgoing.setup.worktree.isEmpty {
                     payload["worktree"] = .text(outgoing.setup.worktree)
                 }
                 let historyCount = max(history.count, cachedHistoryReport?["messages"].array.count ?? 0)
-                // A turn grant is spent even if transport acknowledgement is lost.
-                // Retrying a failed draft must never silently authorize another turn.
-                if helperOptions?.enabled == true, helperOptions?.scope == "turn" { helperAuthorization = nil }
                 let run = try await client.request("/runs", body: payload)
                 guard let id = run["id"].optionalString else { throw NaroProblem("电脑端响应无效") }
                 if sessionID == nil { startupDraft = outgoing }
@@ -1033,8 +1157,13 @@ final class ConversationModel {
                 locallyStartedRun = id
                 updateOutgoing(attempt.id, scope: scope) { $0.startedRunID = id }
                 attach(run)
-                if !isRetry, helperAuthorization == helperOptions { helperAuthorization = nil }
-                Task { await helperStore.refresh() }
+                if sessionID == nil, let key = sessionEffortsKey {
+                    if let selected = outgoing.modelID, let choice = outgoing.effort,
+                       savedEfforts[targetEngine]?[selected] == nil {
+                        savedEfforts[targetEngine, default: [:]][selected] = choice
+                    }
+                    if !savedEfforts.isEmpty { UserDefaults.standard.set(savedEfforts, forKey: key) }
+                }
                 onLiveActivity(.accepted(messageID: attempt.id, run: run))
                 Task { await onChange() }
             }
@@ -1171,6 +1300,36 @@ final class ConversationModel {
         }
     }
 
+    private func adoptSessionIdentity(_ id: String, provider: String) {
+        guard id != sessionID || provider != destination.provider else { return }
+        let previous = outboxKey
+        let previousEffortsKey = sessionEffortsKey
+        let previousEfforts = savedEfforts
+        sessionID = id
+        destination.provider = provider
+        destination.sessionID = id
+        restoreSessionEfforts()
+        if let key = sessionEffortsKey, let previousEffortsKey, previousEffortsKey != key, !previousEfforts.isEmpty {
+            for (engine, choices) in previousEfforts {
+                savedEfforts[engine, default: [:]].merge(choices) { _, previous in previous }
+            }
+            UserDefaults.standard.set(savedEfforts, forKey: key)
+            UserDefaults.standard.removeObject(forKey: previousEffortsKey)
+        }
+        restoreSessionSpeed()
+        moveOutgoing(from: previous)
+    }
+
+    private func moveOutgoing(from previous: ConversationOutboxKey) {
+        guard previous != outboxKey else { return }
+        if let messages = client.conversationOutbox.removeValue(forKey: previous) {
+            client.conversationOutbox[outboxKey, default: []].append(contentsOf: messages)
+        }
+        if let messages = client.unsentFollowUps.removeValue(forKey: previous) {
+            client.unsentFollowUps[outboxKey, default: []].append(contentsOf: messages)
+        }
+    }
+
     private func attach(_ run: JSON, selectedAt: ContinuousClock.Instant = .now) {
         guard let id = run["id"].optionalString else { return }
         if snapshot?["id"].optionalString != id {
@@ -1187,6 +1346,7 @@ final class ConversationModel {
             submittedQuestion = nil
             stopping = false
         }
+        unavailableRunID = nil
         runID = id
         runSelectedAt = selectedAt
         runModel = run["model"].optionalString
@@ -1241,23 +1401,31 @@ final class ConversationModel {
                     try Task.checkCancellation()
                     if runID == id, response["id"].string == id { applySnapshot(response) }
                 } catch {
-                    if Self.status(error) == 404, runID == id {
-                        retiredRunIDs.insert(id)
-                        runID = nil
-                        stopping = false
-                        markRunUnavailable(id, error: error)
-                        if let original = startupDraft {
-                            startupDraft = nil
-                            if sessionID == nil, !outgoingMessages.contains(where: { $0.startedRunID == id }) {
-                                insertDraft(original)
-                            }
-                        }
-                        Task { await onChange() }
-                    }
-                    report(error)
+                    guard !Task.isCancelled, runID == id else { break }
+                    if Self.status(error) == 404 { retireUnavailableRun(id, error: error) }
+                    else { report(error) }
                 }
                 if runID == id { try? await Task.sleep(for: .seconds(0.75)) }
             }
+        }
+    }
+
+    private func retireUnavailableRun(_ id: String, error: Error) {
+        guard runID == id else { return }
+        retiredRunIDs.insert(id)
+        unavailableRunID = id
+        runID = nil
+        stopping = false
+        turnClockStartedAt = nil
+        markRunUnavailable(id, error: error)
+        if let original = startupDraft {
+            startupDraft = nil
+            if sessionID == nil, !outgoingMessages.contains(where: { $0.startedRunID == id }) { insertDraft(original) }
+        }
+        if sessionID == nil { report(error) }
+        Task {
+            await loadHistory(refresh: true)
+            await onChange()
         }
     }
 
@@ -1266,6 +1434,7 @@ final class ConversationModel {
         let id = value["id"].optionalString
         let status = value["status"].string
         let hadSession = sessionID != nil
+        let previousPermissionQuery = permissionQuery()
         turnClockStartedAt = status == "running" ? value["turn_elapsed_ms"].optionalInt.map {
             ContinuousClock.now - .milliseconds($0)
         } : nil
@@ -1273,10 +1442,9 @@ final class ConversationModel {
         snapshot = value
         reconcileOutgoing(value)
         runModel = value["model"].optionalString ?? runModel
-        if sessionID == nil, let id = value["session_id"].optionalString {
-            let draftKey = outboxKey
-            sessionID = id
-            restoreSessionSpeed()
+        let resolvedConvID = value["conversation_id"].optionalString ?? value["session_id"].optionalString
+        if sessionID == nil, let convID = resolvedConvID {
+            adoptSessionIdentity(convID, provider: value["provider"].optionalString ?? destination.provider)
             if let original = startupDraft, let provider = original.targetProvider {
                 if provider == targetProvider, let model = selectedModel, let speed = fast, supportsFast {
                     saveSessionSpeed(.init(model: model, fast: speed), for: provider)
@@ -1284,20 +1452,19 @@ final class ConversationModel {
                     saveSessionSpeed(.init(model: model, fast: speed), for: provider)
                 }
             }
-            if let messages = client.conversationOutbox.removeValue(forKey: draftKey) {
-                client.conversationOutbox[outboxKey, default: []].append(contentsOf: messages)
-            }
-            if let messages = client.unsentFollowUps.removeValue(forKey: draftKey) {
-                client.unsentFollowUps[outboxKey, default: []].append(contentsOf: messages)
-            }
             var metadata = session?.object ?? [:]
-            metadata["id"] = .text(id)
+            metadata["id"] = .text(convID)
+            metadata["last_provider"] = .text(destination.provider)
             metadata["provider"] = .text(destination.provider)
             metadata["cwd"] = .text(cwd)
             metadata["title"] = value["title"]
-            if let projectID = destination.projectID { metadata["project_id"] = .text(projectID) }
+            if let projectID = value["project_id"].optionalString ?? destination.projectID {
+                metadata["project_id"] = .text(projectID)
+            }
             session = .record(metadata)
         }
+        followActiveProvider(value["provider"].optionalString ?? value["active_provider"].optionalString)
+        refreshPermission(ifChangedFrom: previousPermissionQuery)
         if hadSession, var metadata = session?.object, !value["title"].string.isEmpty, metadata["title"] != value["title"] {
             metadata["title"] = value["title"]
             session = .record(metadata)
@@ -1312,10 +1479,11 @@ final class ConversationModel {
         if !hadSession, sessionID != nil {
             Task { await onChange() }
         }
-        if status == "running", let id, let sessionID = value["session_id"].optionalString,
+        let previousConvID = previous?["conversation_id"].optionalString ?? previous?["session_id"].optionalString
+        if status == "running", let id, let convID = resolvedConvID,
            let title = value["title"].optionalString,
-           previous?["session_id"].optionalString != sessionID || previous?["title"].optionalString != title {
-            onLiveActivity(.sessionNamed(runID: id, sessionID: sessionID, title: title))
+           previousConvID != convID || previous?["title"].optionalString != title {
+            onLiveActivity(.sessionNamed(runID: id, sessionID: convID, title: title))
         }
         if let id {
             rememberUnsent(value, runID: id)
@@ -1357,8 +1525,10 @@ final class ConversationModel {
         do {
             _ = try await client.request(runPath(runID) + "/stop", body: [:])
         } catch {
+            guard self.runID == runID else { return }
             stopping = false
-            report(error)
+            if Self.status(error) == 404 { retireUnavailableRun(runID, error: error) }
+            else { report(error) }
         }
     }
 

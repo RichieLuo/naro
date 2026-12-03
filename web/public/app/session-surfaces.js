@@ -1,4 +1,4 @@
-// Session action menu, native session forms/tasks, startup setup & native search.
+// Session action menu, native session forms/tasks, turn settings & native search.
 export function createSessionSurfaces({
   $,
   api,
@@ -14,7 +14,7 @@ export function createSessionSurfaces({
   element,
   feedback,
   folderName,
-  isNewView,
+  getBoundSessionOwners,
   listedSessions,
   narrowLayout,
   notice,
@@ -41,10 +41,9 @@ export function createSessionSurfaces({
   const sessionPending = new Set();
   const sessionMenu = $("session-menu");
   const sessionDialog = $("session-dialog");
-  const sessionKey = target => `${target.provider}:${target.sessionId}`;
+  const sessionKey = target => String(target.sessionId || "");
   const sameSession = target => target === getView() && target.sessionId === getView().sessionId;
-  const sessionUnavailable = target => target.busy || target.sending || sessionPending.has(sessionKey(target)) ||
-    getHistories().get(target.provider)?.native_sessions?.some(row => row.sessionId === target.sessionId && row.status === "busy");
+  const sessionUnavailable = target => target.busy || target.sending || sessionPending.has(sessionKey(target));
 
   function closeSessionSurfaces(restore = false, force = false) {
     if (sessionSurface?.pending && !force) return false;
@@ -70,19 +69,11 @@ export function createSessionSurfaces({
     };
     const busy = sessionUnavailable(target);
     add("上下文用量", "context");
-    if (target.provider !== "antigravity") {
-      add("重命名", "rename", busy); add("创建分支", "fork", busy);
-      if (target.provider === "codex") {
-        add("目标", "goal", busy); add("审查改动", "review", busy);
-        add(target.data?.archived ? "恢复归档" : "归档", target.data?.archived ? "unarchive" : "archive", busy);
-      }
-      if (target.provider === "claude") add("回退文件", "rewind", busy);
-    }
+    add("重命名", "rename", busy);
+    add(target.data?.pinned ? "取消置顶" : "置顶会话", "pin", busy);
+    add(target.data?.archived ? "恢复归档" : "归档", target.data?.archived ? "unarchive" : "archive", busy);
     add("本轮设置", "setup", busy);
-    if (target.provider !== "antigravity") {
-      list.append(element("div", t("高级操作"), "session-menu-section"));
-      add("MCP 与扩展", "extensions", busy);
-    }
+    add("删除会话", "delete", busy);
     if (busy) list.append(element("p", t("运行结束后可用"), "session-hint"));
     sessionSurface = {target, kind:"menu", trigger:$("session-more")};
     $("session-more").setAttribute("aria-expanded", "true");
@@ -127,7 +118,7 @@ export function createSessionSurfaces({
 
   function activeSurface(state) { return sessionSurface === state && sameSession(state.target); }
 
-  async function mutateSession(state, action, after) {
+  async function mutateConversation(state, {method = "PATCH", body = undefined}, after) {
     if (!activeSurface(state) || state.pending || sessionUnavailable(state.target)) return;
     const target = state.target;
     state.pending = true; sessionPending.add(sessionKey(target));
@@ -136,7 +127,7 @@ export function createSessionSurfaces({
     for (const control of sessionDialog.querySelectorAll("button,input,textarea,select")) control.disabled = true;
     if (state.confirm) state.confirm.textContent = t("正在处理…");
     try {
-      const result = await api(`/sessions/${target.provider}/${target.sessionId}/actions`, action);
+      const result = await api(`/conversations/${encodeURIComponent(target.sessionId)}`, body, {method});
       await after(result, activeSurface(state));
     } catch (error) {
       if (activeSurface(state)) notice($("session-error"), error.message);
@@ -151,34 +142,80 @@ export function createSessionSurfaces({
   }
 
   function openSessionForm(kind, target = getView()) {
-    if (target !== getView() || (!target.sessionId && kind !== "setup")) return;
+    if (target !== getView() || !target.sessionId) return;
+    if (kind === "pin") {
+      closeSessionSurfaces(false);
+      void api(`/conversations/${encodeURIComponent(target.sessionId)}`, {pinned: !target.data?.pinned}, {method: "PATCH"})
+        .then(updated => {
+          if (target === getView() && updated) target.data = updated;
+          void refreshHistories(true);
+        })
+        .catch(error => notice(composerNotice, error.message));
+      return;
+    }
     if (!closeSessionSurfaces(false)) return;
     closeComposerSettings(); closePicker(); drawer(false);
     const state = {target, kind, pending:false, trigger:$("session-more")};
     sessionSurface = state;
     $("session-dialog-close").disabled = false;
-    const title = {rename:"重命名",fork:"创建分支",goal:"目标",review:"审查改动",archive:"归档",unarchive:"恢复归档",rewind:"回退文件",context:"上下文用量",extensions:"MCP 与扩展",setup:"本轮设置"}[kind];
+    const title = {rename:"重命名",archive:"归档",unarchive:"恢复归档",delete:"删除会话",context:"上下文用量",setup:"本轮设置"}[kind] || "会话操作";
     const heading = $("session-dialog-title");
     setText(heading, t(title));
     const body = $("session-form-body"); body.replaceChildren(); notice($("session-error"), "");
     if (kind === "rename") {
       const input = sessionField(body, "会话名称", sessionInput(target.data?.title || target.title || ""));
-      input.required = true; input.maxLength = 150; input.autocomplete = "off";
-      state.confirmLabel = "保存";
-      sessionFooter(state, "保存", () => {
-        const name = input.value.trim(); if (!name) { input.focus(); return; }
-        return mutateSession(state, {action:"rename",name}, async (_result, current) => {
-          if (target.data) target.data = {...target.data, title:name}; target.title = name;
-          if (current) { closeSessionSurfaces(false, true); renderHeader(); feedback("会话名称已更新"); }
-          await refreshHistories(true);
+      sessionFooter(state, "保存", async () => {
+        const name = input.value.trim();
+        if (!name) { notice($("session-error"), "请输入会话名称"); input.focus(); return; }
+        await mutateConversation(state, {method: "PATCH", body: {title: name}}, (updated, live) => {
+          if (updated) { target.data = updated; target.title = updated.title; }
+          if (live) { renderHeader(); closeSessionSurfaces(true, true); }
+          void refreshHistories(true);
         });
       });
-    } else {
-      renderSessionTask(state, body);
+    } else if (kind === "archive" || kind === "unarchive") {
+      const archiving = kind === "archive";
+      body.append(sessionStatus(archiving ? "归档后会话仍可通过全文搜索找回。" : "恢复后会话将重新出现在项目列表中。"));
+      sessionFooter(state, archiving ? "归档" : "恢复归档", async () => {
+        await mutateConversation(state, {method: "PATCH", body: {archived: archiving}}, (updated, live) => {
+          if (updated) target.data = updated;
+          if (live) {
+            closeSessionSurfaces(true, true);
+            if (archiving) startNew(target.provider, target.data?.cwd, target.data?.project_id);
+          }
+          void refreshHistories(true);
+        });
+      });
+    } else if (kind === "delete") {
+      body.append(sessionStatus("仅删除 Naro 中保存的会话记录与附件，不会影响电脑上的代码或原生 CLI 文件。"));
+      sessionFooter(state, "确认删除", async () => {
+        await mutateConversation(state, {method: "DELETE"}, (_, live) => {
+          if (live) {
+            closeSessionSurfaces(true, true);
+            startNew(target.provider, target.data?.cwd, target.data?.project_id);
+          }
+          void refreshHistories(true);
+        });
+      });
+    } else if (kind === "context") {
+      const usage = latestContext(target);
+      if (usage?.used_tokens != null || usage?.total_tokens != null) {
+        const used = usage.used_tokens ?? usage.total_tokens;
+        const max = usage.max_tokens ?? usage.context_window;
+        body.append(sessionStatus(max ? `${used.toLocaleString()} / ${max.toLocaleString()} tokens` : `${used.toLocaleString()} tokens`));
+      } else {
+        body.append(sessionStatus("当前暂无上下文用量记录"));
+      }
+      sessionFooter(state, "", null);
+    } else if (kind === "setup") {
+      const worktree = sessionField(body, "Worktree", sessionInput(target.turnSettings.get("worktree") || ""));
+      sessionFooter(state, "保存", () => {
+        target.turnSettings.set("worktree", worktree.value.trim());
+        closeSessionSurfaces(true, true);
+      });
     }
     sessionDialog.showModal();
-    const focus = kind === "context" ? heading : body.querySelector("input,textarea,select");
-    focus?.focus({preventScroll:true});
+    body.querySelector("input,textarea,select")?.focus();
   }
 
   function draftConfiguration(target) {
@@ -188,7 +225,7 @@ export function createSessionSurfaces({
     return target.turnSettings.get(key);
   }
 
-  function buildSetupFields(body, target, configuration, update = () => {}) {
+  function buildSetupFields(body, target, configuration) {
     const cwd = (target.data?.cwd || target.cwd || "").trim();
 
     const pathSelector = (label, key, mode, buttonLabel, help) => {
@@ -206,7 +243,6 @@ export function createSessionSurfaces({
           onChange: (next) => {
             configuration[key] = next.join("\n");
             renderChips();
-            update();
           },
         });
       });
@@ -226,7 +262,6 @@ export function createSessionSurfaces({
             const next = parsePathList(configuration[key]).filter(item => item !== path);
             configuration[key] = next.join("\n");
             renderChips();
-            update();
           });
           remove.type = "button";
           remove.setAttribute("aria-label", t("移除"));
@@ -298,12 +333,10 @@ export function createSessionSurfaces({
           custom.hidden = true;
           configuration.agent = select.value;
           custom.value = select.value;
-          update();
         }
       });
       custom.addEventListener("input", () => {
         configuration.agent = custom.value;
-        update();
       });
 
       const params = new URLSearchParams();
@@ -314,24 +347,6 @@ export function createSessionSurfaces({
         })
         .catch(() => {});
     }
-    if (target.provider === "claude" && isNewView(target)) {
-      const worktree = sessionField(body, "独立 Worktree", sessionInput(configuration.worktree), "可选，输入新 Worktree 名称");
-      worktree.addEventListener("input", () => { configuration.worktree = worktree.value; update(); });
-    }
-  }
-
-  let draftSettingsKey = "";
-  let draftSettingsTarget = null;
-  let draftSettingsConfiguration = null;
-  function renderDraftSettings() {
-    const key = `${getLanguage()}:${getView().provider}:${getView().data?.cwd || getView().cwd}:${isNewView(getView())}`;
-    const configuration = draftConfiguration(getView());
-    if (draftSettingsKey === key && draftSettingsTarget === getView() && draftSettingsConfiguration === configuration) return;
-    draftSettingsTarget = getView();
-    draftSettingsConfiguration = configuration;
-    draftSettingsKey = key; $("draft-settings").open = false;
-    const body = $("draft-settings-fields"); body.replaceChildren();
-    buildSetupFields(body, getView(), configuration);
   }
 
   $("session-more").addEventListener("click", openSessionMenu);
@@ -353,44 +368,44 @@ export function createSessionSurfaces({
   const nativeSearch = {query:"",archived:false,active:false,pending:false,hits:[],error:"",revision:0};
   function renderNativeSearch() {
     const query = $("session-search").value.trim();
-    const allowed = getFilter() === "all" || getFilter() === "codex";
-    if (nativeSearch.query !== query || !allowed) {
+    if (nativeSearch.query !== query) {
       nativeSearch.revision++; nativeSearch.query = query; nativeSearch.active = false;
       nativeSearch.pending = false; nativeSearch.hits = []; nativeSearch.error = "";
     }
-    $("search-tools").hidden = !query || !allowed;
+    $("search-tools").hidden = !query;
     $("search-archived-row").hidden = !nativeSearch.active;
-    const area = $("search-results"); area.hidden = !nativeSearch.active || !allowed || !query;
+    const area = $("search-results"); area.hidden = !nativeSearch.active || !query;
     if (area.hidden) return;
-    area.replaceChildren(element("h3",t("Codex 原生全文搜索")));
+    area.replaceChildren(element("h3",t("全文搜索结果")));
     if (nativeSearch.pending) { area.append(sessionStatus("正在搜索…")); return; }
     if (nativeSearch.error) { area.append(sessionStatus(nativeSearch.error)); return; }
-    if (!nativeSearch.hits.length) { area.append(sessionStatus("没有匹配的消息")); return; }
     for (const hit of nativeSearch.hits) {
-      if (ownsHelperSession(hit.thread.id)) continue;
+      const conv = hit.conversation;
+      if (!conv) continue;
+      const title = conv.title || t("未命名会话");
       const row = button("","search-hit",async () => {
-        const thread = hit.thread, term = nativeSearch.query, archived = nativeSearch.archived;
-        await openSession({provider:"codex",id:thread.id,title:thread.name || thread.preview || t("未命名会话"),cwd:thread.cwd,project_id:thread.projectId,archived});
-        const target = getView();
-        if (target.sessionId !== thread.id) return;
+        const term = nativeSearch.query;
+        const target = await openSession(conv);
+        if (target !== getView()) return;
         try {
-          const occurrences = await api(`/sessions/codex/${thread.id}/occurrences?q=${encodeURIComponent(term)}`);
+          const occ = await api(`/conversations/${encodeURIComponent(conv.id)}/occurrences?q=${encodeURIComponent(term)}`);
           if (target !== getView()) return;
-          const turn = occurrences.data?.[0]?.turnId;
-          const index = target.messages.findIndex(message => message.turn_id === turn && message.text.toLowerCase().includes(term.toLowerCase()));
+          const first = occ?.occurrences?.[0];
+          const turnId = first ? `turn-${first.turn_seq}` : null;
+          const index = target.messages.findIndex(message =>
+            (turnId ? message.turn_id === turnId : true) && message.text.toLowerCase().includes(term.toLowerCase()));
           const node = $("messages").children[index];
           if (node) { node.scrollIntoView({block:"center"}); node.tabIndex = -1; node.focus({preventScroll:true}); }
-          else feedback("匹配消息尚未载入，可在原会话中继续查看。");
         } catch (error) { if (target === getView()) notice(composerNotice,error.message); }
       });
-      const title = hit.thread.name || hit.thread.preview || t("未命名会话");
-      const kinds = attentionMarksFor(attentionFor("codex", hit.thread.id));
+      const kinds = attentionMarksFor(attentionFor(conv.last_provider, conv.id));
       const heading = element("span", "", "search-hit-heading");
       heading.append(element("strong", title), attentionMarks(kinds));
-      row.append(heading, element("small", hit.snippet || ""));
-      if (kinds.length) row.setAttribute("aria-label", [title, hit.snippet, ...kinds.map(kind => t(attentionLabels[kind]))].filter(Boolean).join(" · "));
+      const sub = [hit.project_name, hit.snippet].filter(Boolean).join(" · ");
+      row.append(heading, element("small", sub));
       area.append(row);
     }
+    if (!nativeSearch.hits.length) area.append(sessionStatus("没有匹配的消息"));
   }
   async function searchNativeMessages() {
     const query = $("session-search").value.trim(); if (!query) return;
@@ -398,23 +413,23 @@ export function createSessionSurfaces({
     Object.assign(nativeSearch,{query,active:true,pending:true,error:"",archived:$("search-archived").checked});
     renderNativeSearch();
     try {
-      const result = await api(`/search/codex?q=${encodeURIComponent(query)}&archived=${nativeSearch.archived}`);
+      const result = await api(`/conversations/search?q=${encodeURIComponent(query)}&archived=${nativeSearch.archived}`);
       if (nativeSearch.revision !== revision) return;
-      nativeSearch.hits = result.data || [];
+      nativeSearch.hits = result.hits || [];
     } catch (error) { if (nativeSearch.revision === revision) nativeSearch.error = error.message; }
     finally { if (nativeSearch.revision === revision) { nativeSearch.pending = false; renderNativeSearch(); } }
   }
   $("search-native").addEventListener("click",searchNativeMessages);
   $("search-archived").addEventListener("change",searchNativeMessages);
-  $("session-search").addEventListener("keydown",event => { if (event.key === "Enter" && (getFilter() === "all" || getFilter() === "codex")) {event.preventDefault();searchNativeMessages();} });
+  $("session-search").addEventListener("keydown",event => { if (event.key === "Enter") {event.preventDefault();searchNativeMessages();} });
 
   function latestContext(target) {
     const live = target.snapshot?.replies?.map(reply => reply.work?.context).filter(Boolean).at(-1);
     return target.contextOverride || live || target.messages?.map(message => message.work?.context).filter(Boolean).at(-1) || null;
   }
 
-  function nativeAction(target, action) {
-    return api(`/sessions/${target.provider}/${target.sessionId}/actions`, action);
+  function nativeAction() {
+    return Promise.resolve({});
   }
 
   async function loadSessionSurface(state, load, render) {
@@ -437,7 +452,7 @@ export function createSessionSurfaces({
     const metrics = element("dl", "", "session-metrics");
     for (const [label,key] of [["已用","used"],["上限","limit"],["剩余","remaining"]]) {
       const row = element("div", "", "session-metric");
-      row.append(element("dt",t(label)),element("dd",usage?.[key] == null ? t("引擎未报告") : usage[key].toLocaleString(language)));
+      row.append(element("dt",t(label)),element("dd",usage?.[key] == null ? t("引擎未报告") : usage[key].toLocaleString(getLanguage())));
       metrics.append(row);
     }
     return metrics;
@@ -500,7 +515,7 @@ export function createSessionSurfaces({
           await refreshHistories(true);
           if (!activeSurface(state)) return;
           const session = listedSessions().find(row => row.provider === target.provider && row.id === result.session_id) ||
-            {...target.data,provider:target.provider,id:result.session_id,title:t("会话分支"),cwd:target.data?.cwd || target.cwd};
+            {provider:target.provider,id:result.session_id,title:t("会话分支"),cwd:target.data?.cwd || target.cwd,project_id:target.data?.project_id};
           closeSessionSurfaces(false,true); await openSession(session);
         } else {
           if (current) closeSessionSurfaces(false,true);
@@ -520,7 +535,7 @@ export function createSessionSurfaces({
         if (goal) {
           const status = {active:"进行中",paused:"已暂停",blocked:"等待处理",usageLimited:"用量受限",budgetLimited:"预算已用完",complete:"已完成"}[goal.status] || "引擎未报告";
           area.append(sessionStatus(t("目标状态：{status}",{status:t(status)})));
-          if (goal.tokensUsed != null) area.append(sessionStatus(t("已使用 {count} Token",{count:goal.tokensUsed.toLocaleString(language)})));
+          if (goal.tokensUsed != null) area.append(sessionStatus(t("已使用 {count} Token",{count:goal.tokensUsed.toLocaleString(getLanguage())})));
         }
         const clear = goal ? button(t("清除目标"),"secondary session-clear",() => mutateSession(state,{action:"goal_clear"},async (_result,current) => {
           if (current) { closeSessionSurfaces(false,true); feedback("目标已清除"); }
@@ -652,7 +667,6 @@ export function createSessionSurfaces({
     openSessionMenu,
     openSessionForm,
     draftConfiguration,
-    renderDraftSettings,
     renderNativeSearch,
     searchNativeMessages,
     latestContext,

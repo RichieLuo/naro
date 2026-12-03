@@ -35,6 +35,65 @@ struct ConversationDeliveryNotice {
     var activity: Activity? = nil
 }
 
+struct ConversationTurnModel {
+    let provider: String
+    let model: String?
+
+    init(_ provider: String, _ model: String?, fallback: String? = nil) {
+        self.provider = provider
+        func concreteModel(_ value: String?) -> String? {
+            let model = value?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return model.flatMap { $0.isEmpty || $0.lowercased() == "default" ? nil : $0 }
+        }
+        self.model = concreteModel(model) ?? concreteModel(fallback)
+    }
+
+    func change(from previous: Self?) -> ConversationModelChange? {
+        guard let previous else { return nil }
+        guard let model, let from = previous.model, from != model else { return nil }
+        return .init(fromProvider: previous.provider, from: from, toProvider: provider, to: model)
+    }
+
+    func record(after previous: inout Self?) -> ConversationModelChange? {
+        let change = change(from: previous)
+        if model != nil || previous?.provider != provider { previous = self }
+        return change
+    }
+}
+
+struct ConversationModelChange: View {
+    @Environment(\.naroLanguage) private var language
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(ModelCatalogCache.self) private var catalogs
+    let fromProvider: String
+    let from: String
+    let toProvider: String
+    let to: String
+
+    var body: some View {
+        let palette = NaroWorkspacePalette(colorScheme)
+        let line = Rectangle().fill(palette.line).frame(height: 1)
+            .frame(minWidth: 12, maxWidth: 64)
+            .accessibilityHidden(true)
+        HStack(spacing: 8) {
+            line
+            Text(language("模型已从 {from} 切换为 {to}", [
+                "from": catalogs.displayLabel(for: from, provider: fromProvider),
+                "to": catalogs.displayLabel(for: to, provider: toProvider),
+            ]))
+                .font(.caption)
+                .foregroundStyle(palette.muted)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .layoutPriority(1)
+                .accessibilityIdentifier("conversation.modelChange")
+            line
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 4)
+    }
+}
+
 struct ConversationMessage: View {
     @Environment(\.naroLanguage) private var language
     @Environment(\.colorScheme) private var colorScheme
@@ -47,7 +106,6 @@ struct ConversationMessage: View {
     var isRunning = false
     var localImages: [ConversationImageReference] = []
     var delivery: ConversationDeliveryNotice? = nil
-    var defaultProvider: String? = nil
     var onEdit: (() -> Void)? = nil
     var onRetry: (() -> Void)? = nil
     var findAgent: ((String) -> ConversationAgent?)? = nil
@@ -157,23 +215,9 @@ struct ConversationMessage: View {
         return value
     }
 
-    private var replyMetaLabel: String? {
-        let provider = entry["provider"].optionalString ?? defaultProvider
-        let providerName = provider.map { SessionInventory.providerName($0) }
-        let modelName = entry["model"].optionalString
-        let parts = [providerName, modelName].compactMap { $0 }.filter { !$0.isEmpty }
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
-    }
-
     private var assistantMessage: some View {
         let activitySplitsText = work["agent_activity"].array.contains { $0["text_offset"].int > 0 }
         return VStack(alignment: .leading, spacing: 11) {
-            if let meta = replyMetaLabel {
-                Text(meta)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(palette.muted)
-                    .accessibilityIdentifier("conversation.replyMeta")
-            }
             if !work["plan"].array.isEmpty { plan(work["plan"].array) }
             ForEach(Array(work["steps"].array.filter({ $0["kind"].string == "note" && !$0["text"].string.isEmpty }).enumerated()), id: \.offset) { _, note in
                 ChatMarkdown(text: note["text"].string, links: links, highlight: searchTerm, onFile: onFile)
@@ -352,9 +396,17 @@ struct ConversationMessage: View {
     }
 
     private func workSteps(_ entries: [JSON]) -> some View {
-        let heading = entries.allSatisfy { ["thinking", "reasoning"].contains($0["kind"].string) } ? "思考"
-            : entries.allSatisfy { $0["kind"].string == "command" } ? (isRunning ? "命令" : "运行了命令") : "工作过程"
-        return DisclosureGroup {
+        let onlyCommands = entries.allSatisfy { $0["kind"].string == "command" }
+        let runningKind = entries.last { $0["status"].string == "running" }?["kind"].string
+        let heading = switch runningKind {
+        case "command": "正在运行命令"
+        case "tool": "正在使用工具"
+        case "reasoning", "thinking": "正在思考"
+        case _ where onlyCommands: "运行了命令"
+        case _ where entries.allSatisfy({ ["thinking", "reasoning"].contains($0["kind"].string) }): "思考"
+        default: "工作过程"
+        }
+        return WorkStepsPanel(heading: language(heading), count: entries.count) {
             VStack(alignment: .leading, spacing: 0) {
                 ForEach(Array(entries.enumerated()), id: \.offset) { index, step in
                     if index > 0 { palette.line.frame(height: 1) }
@@ -363,15 +415,7 @@ struct ConversationMessage: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.leading, 12)
-            .overlay(alignment: .leading) { palette.line.frame(width: 2) }
-            .padding(.top, 4)
-        } label: {
-            Text(language(heading))
-                .font(.footnote)
-                .foregroundStyle(palette.muted)
         }
-        .disclosureGroupStyle(TranscriptDisclosureStyle(.work))
     }
 
     private func workStep(_ step: JSON) -> some View {
@@ -587,8 +631,60 @@ private extension EnvironmentValues {
     @Entry var fileDisclosureExpansion: Binding<Bool>? = nil
 }
 
+private struct WorkStepsPanel<Content: View>: View {
+    @Environment(\.naroLanguage) private var language
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var expanded = false
+    @State private var visibleHeight: CGFloat = 200
+    let heading: String
+    let count: Int
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        let palette = NaroWorkspacePalette(colorScheme)
+        VStack(alignment: .leading, spacing: 4) {
+            Button {
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) { expanded.toggle() }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrowtriangle.right.fill")
+                        .font(.system(size: 8, weight: .semibold))
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                        .accessibilityHidden(true)
+                    Text(heading)
+                    if count > 1 {
+                        Text(language("{count} 项", ["count": String(count)])).font(.caption)
+                    }
+                }
+                .font(.footnote)
+                .foregroundStyle(palette.muted)
+                .frame(minHeight: 30)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(expanded
+                ? language("已展开", "Expanded", "展開中")
+                : language("已折叠", "Collapsed", "折りたたみ"))
+            if expanded {
+                ScrollView(.vertical) {
+                    content
+                        .onGeometryChange(for: CGFloat.self) { min(200, ceil($0.size.height)) } action: {
+                            visibleHeight = $0
+                        }
+                }
+                .scrollBounceBehavior(.basedOnSize, axes: .vertical)
+                .frame(height: visibleHeight)
+                .accessibilityIdentifier("conversation.workSteps")
+                .padding(.leading, 12)
+                .overlay(alignment: .leading) { palette.line.frame(width: 2) }
+            }
+        }
+    }
+}
+
 private struct TranscriptDisclosureStyle: DisclosureGroupStyle {
-    enum Kind: Equatable { case work, filesHeader, fileRow }
+    enum Kind: Equatable { case filesHeader, fileRow }
 
     @Environment(\.naroLanguage) private var language
     @Environment(\.colorScheme) private var colorScheme
@@ -599,25 +695,24 @@ private struct TranscriptDisclosureStyle: DisclosureGroupStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         let palette = NaroWorkspacePalette(colorScheme)
-        let work = kind == .work
         let expansion = configuration.$isExpanded.animation(reduceMotion ? nil : .easeInOut(duration: 0.16))
         return VStack(alignment: .leading, spacing: 0) {
             Button {
                 expansion.wrappedValue.toggle()
             } label: {
-                HStack(spacing: work ? 6 : 8) {
-                    Image(systemName: work ? "arrowtriangle.right.fill" : "chevron.right")
+                HStack(spacing: 8) {
+                    Image(systemName: "chevron.right")
                         .font(.system(size: 8, weight: .semibold))
                         .frame(width: 8)
                         .rotationEffect(.degrees(configuration.isExpanded ? 90 : 0))
-                        .foregroundStyle(!work && configuration.isExpanded ? palette.accent : palette.muted)
+                        .foregroundStyle(configuration.isExpanded ? palette.accent : palette.muted)
                         .accessibilityHidden(true)
                     configuration.label
                         .environment(\.fileDisclosureExpansion, kind == .fileRow ? expansion : nil)
                 }
-                .padding(.horizontal, work ? 0 : 11)
+                .padding(.horizontal, 11)
                 .padding(.vertical, 5)
-                .frame(minHeight: work ? 30 : 44)
+                .frame(minHeight: 44)
                 .background(kind == .filesHeader ? palette.soft : .clear)
                 .contentShape(Rectangle())
             }

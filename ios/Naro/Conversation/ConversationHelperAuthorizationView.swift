@@ -194,6 +194,11 @@ struct ConversationHelperAuthorizationView: View {
                 var next = authorization
                 next.enabled = true
                 next.profiles = persisted
+                if let team = store.matching(model.helperSelection).first(where: {
+                    ["active", "parent_finished"].contains($0.status) && $0.data["authorization"]["enabled"].bool
+                }) {
+                    _ = try await store.action(team.id, "update_profiles", fields: ["profiles": next.json["profiles"]])
+                }
                 model.authorizeHelpers(next)
                 dismiss()
             } catch {

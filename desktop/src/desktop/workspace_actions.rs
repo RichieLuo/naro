@@ -96,6 +96,7 @@ impl Desktop {
             std::thread::spawn(move || account::logout_relay(&relay_url, &token));
         }
         self.gateway.unbind_remote_account();
+        self.usage_cache.forget_remote();
         self.account_info = None;
         self.account_error = None;
         self.providers_relay_url = None;
@@ -193,7 +194,7 @@ impl Desktop {
         !self.target_device_pending
             && !self.view.pending()
             && !self.run_command_pending
-            && self.action_pending.is_empty()
+            && !self.action_pending
             && !self.codex_quota_reset.pending
             && self.collaborations.writing.is_empty()
     }
@@ -255,11 +256,13 @@ impl Desktop {
         self.view.helper_forms = ui::HelperForms::default();
         self.catalog_epoch += 1;
         self.begin_navigation();
-        self.inventories.clear();
+        self.projects.clear();
+        self.conversations.clear();
+        self.workspace_loading = false;
+        self.workspace_error = None;
         let scope = self.model_catalog_scope();
         self.model_catalogs.activate(&scope);
         self.models = self.model_catalogs.catalogs(&scope);
-        self.inventory_pending.clear();
         self.running.clear();
         self.attention.clear();
         self.attention_read_pending = false;
@@ -270,14 +273,14 @@ impl Desktop {
         self.last_runs = Instant::now() - Duration::from_secs(2);
         self.remote_error = None;
         self.run_command_pending = false;
-        self.filters = None;
         self.search.clear();
-        self.native_search = NativeSearch::default();
+        self.conversation_search = ConversationSearch::default();
+        self.cli_import = None;
         self.action_dialog = None;
-        self.action_pending.clear();
+        self.action_pending = false;
         self.quota_dialog = false;
-        self.quotas.clear();
-        self.token_usage = UsageData::default();
+        self.usage_cache
+            .activate(self.remote.as_ref().map(RemoteClient::usage_scope));
         self.codex_quota_reset = CodexQuotaReset::default();
         self.pair_dialog = false;
         self.pairing_qr = None;
@@ -299,15 +302,77 @@ impl Desktop {
         }
     }
 
-    pub(super) fn refresh_inventory(&mut self, ctx: &egui::Context, force: bool) {
-        let epoch = self.catalog_epoch;
-        for provider in Provider::ALL {
-            if self.inventory_pending.insert(provider) {
-                self.background(ctx, move |service| {
-                    Update::Inventory(epoch, provider, service.inventory(provider, force))
-                });
-            }
+    pub(super) fn refresh_inventory(&mut self, ctx: &egui::Context, _force: bool) {
+        if self.workspace_loading {
+            return;
         }
+        let epoch = self.catalog_epoch;
+        self.workspace_loading = true;
+        self.background(ctx, move |workspace| {
+            Update::Workspace(epoch, workspace.workspace_snapshot(false))
+        });
+    }
+
+    pub(super) fn add_project(&mut self, ctx: &egui::Context, path: PathBuf) {
+        self.background(ctx, move |workspace| {
+            Update::ProjectAdded(workspace.ensure_project(&path, None))
+        });
+    }
+
+    pub(super) fn open_cli_import(&mut self, ctx: &egui::Context) {
+        if self.remote.is_some() {
+            return;
+        }
+        let provider = self.view.target_provider;
+        let state = self.cli_import.get_or_insert_with(CliImportState::default);
+        state.provider = provider;
+        state.report = None;
+        state.error = None;
+        self.scan_cli_import(ctx, provider);
+    }
+
+    pub(super) fn scan_cli_import(&mut self, ctx: &egui::Context, provider: Provider) {
+        if self.remote.is_some() {
+            return;
+        }
+        let Some(state) = &mut self.cli_import else {
+            return;
+        };
+        state.provider = provider;
+        state.serial += 1;
+        let serial = state.serial;
+        state.scanning = true;
+        state.error = None;
+        state.warning = None;
+        state.candidates.clear();
+        state.selected.clear();
+        self.background(ctx, move |workspace| {
+            Update::CliImportScanned(serial, provider, workspace.scan_cli_sessions(provider))
+        });
+    }
+
+    pub(super) fn run_cli_import(&mut self, ctx: &egui::Context) {
+        let Some(state) = &mut self.cli_import else {
+            return;
+        };
+        if state.importing || state.scanning {
+            return;
+        }
+        let chosen: Vec<CliImportCandidate> = state
+            .candidates
+            .iter()
+            .filter(|c| !c.already_imported && state.selected.contains(&c.native_session_id))
+            .cloned()
+            .collect();
+        if chosen.is_empty() {
+            return;
+        }
+        state.importing = true;
+        state.error = None;
+        let serial = state.serial;
+        self.background(ctx, move |workspace| {
+            Update::CliImportCompleted(serial, workspace.import_cli_sessions(&chosen))
+        });
     }
 
     pub(super) fn model_catalog_scope(&self) -> ModelCatalogScope {
@@ -374,24 +439,33 @@ impl Desktop {
         if provider == Provider::Codex && self.codex_quota_reset.pending {
             return;
         }
-        if self.quotas.entry(provider).or_default().start(force) {
+        if let Some(id) = self
+            .usage_cache
+            .current_mut()
+            .quota_mut(provider)
+            .start(force)
+        {
             self.background(ctx, move |workspace| {
-                Update::Quota(provider, workspace.quota(provider))
+                Update::Quota(provider, id, workspace.quota(provider))
             });
         }
     }
 
     pub(super) fn load_token_usage(&mut self, ctx: &egui::Context, force: bool) {
-        if self.token_usage.start(force) {
-            self.background(ctx, |workspace| Update::TokenUsage(workspace.token_usage()));
+        if let Some(id) = self.usage_cache.current_mut().tokens.start(force) {
+            self.background(ctx, move |workspace| {
+                Update::TokenUsage(id, workspace.token_usage())
+            });
         }
     }
 
     pub(super) fn submit_quota_reset(&mut self, ctx: &egui::Context) {
         if self
+            .usage_cache
+            .current()
             .quotas
             .get(&Provider::Codex)
-            .is_some_and(|entry| entry.pending)
+            .is_some_and(UsageData::pending)
         {
             return;
         }
@@ -464,24 +538,15 @@ impl Desktop {
         self.model_catalogs.invalidate(&ModelCatalogScope::Local);
         if self.remote.is_none() {
             self.catalog_epoch += 1;
-            self.inventory_pending.clear();
+            self.workspace_loading = false;
             self.models.clear();
             self.refresh_inventory(ctx, true);
             self.warm_models(ctx);
         }
     }
 
-    pub(super) fn codex_projects(&self) -> &[Project] {
-        self.inventories
-            .get(&Provider::Codex)
-            .and_then(|result| result.as_ref().ok())
-            .map_or(&[], |inventory| inventory.projects.as_slice())
-    }
-
-    pub(super) fn codex_project(&self, id: &str) -> Option<&Project> {
-        self.codex_projects()
-            .iter()
-            .find(|project| project.id == id)
+    pub(super) fn project_by_id(&self, id: &str) -> Option<&NaroProject> {
+        self.projects.iter().find(|project| project.id == id)
     }
 
     pub(super) fn restore_model_preference(&mut self) {
@@ -503,6 +568,14 @@ impl Desktop {
             }
         }
         self.view.selection = selection;
+        if !self.view.is_new() {
+            // A provider preference supplies the model for a switch. The session may
+            // already have its own effort for that model.
+            let inherited_effort = self.view.selection.reasoning_effort.take();
+            self.view.selection.reasoning_effort = self.selected_reasoning_effort(self.models.get(&provider))
+                .map(str::to_owned)
+                .or(inherited_effort);
+        }
     }
 
     pub(super) fn select_target_provider(&mut self, ctx: &egui::Context, next: Provider) {
@@ -510,17 +583,13 @@ impl Desktop {
             return;
         }
         self.view.target_provider = next;
+        self.view.target_provider_explicit = true;
+        self.view.preview_model_change = true;
         if self.view.is_new() {
             self.view.provider = next;
-            if next != Provider::Codex {
-                self.view.project_id = None;
-            }
             if next != Provider::Claude {
                 self.view.startup.worktree.clear();
             }
-        }
-        if next != Provider::Codex {
-            self.view.collaboration_mode = None;
         }
         self.restore_model_preference();
         self.restore_permission_mode(ctx);
@@ -591,8 +660,8 @@ impl Desktop {
     }
 
     pub(super) fn outgoing_conversation(&self) -> OutgoingConversation {
-        let target = if let Some(session) = &self.view.id {
-            OutgoingTarget::Session(session.clone())
+        let target = if let Some(conv_id) = &self.view.id {
+            OutgoingTarget::Conversation(conv_id.clone())
         } else if let Some(run) = &self.view.run {
             OutgoingTarget::Run(run.clone())
         } else {
@@ -600,9 +669,14 @@ impl Desktop {
         };
         OutgoingConversation {
             scope: self.model_catalog_scope(),
-            provider: self.view.provider,
             target,
         }
+    }
+
+    pub(super) fn selected_reasoning_effort(&self, catalog: Option<&ModelCatalog>) -> Option<&str> {
+        self.conversation_preferences.selected_effort(
+            &self.outgoing_conversation(), &self.view, self.view.selected_model(catalog)?, catalog,
+        )
     }
 
     pub(super) fn selected_fast_mode(&self, catalog: Option<&ModelCatalog>) -> Option<bool> {
@@ -617,7 +691,7 @@ impl Desktop {
             if self.view.is_new() {
                 return None;
             }
-            self.conversation_speeds.get(
+            self.conversation_preferences.speeds.get(
                 &self.outgoing_conversation(),
                 self.view.target_provider,
                 model,
@@ -628,7 +702,7 @@ impl Desktop {
     pub(super) fn remember_conversation_speed(&mut self, model: String, fast: bool) {
         let key = self.outgoing_conversation();
         if !matches!(key.target, OutgoingTarget::New(..)) {
-            self.conversation_speeds
+            self.conversation_preferences.speeds
                 .save(key, self.view.target_provider, model, fast);
         }
     }

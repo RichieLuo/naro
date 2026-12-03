@@ -1,27 +1,30 @@
-mod attention;
-mod conversations;
-mod permissions;
+mod importer;
+mod store;
 #[cfg(test)]
 mod tests;
-mod titles;
 mod workspace;
 
-pub use attention::{AttentionError, AttentionRead, SessionAttention};
-pub use permissions::PermissionTarget;
+pub use importer::{CliImportCandidate, CliImportReport, CliImportScanResult};
+pub use store::{
+    AttentionApproval, AttentionError, AttentionRead, ConversationOccurrence,
+    ConversationOccurrencesResponse, ConversationPatch, ConversationSearchHit,
+    ConversationSearchResponse, NaroConversation, NaroProject, PermissionTarget, ProjectPatch,
+    SessionAttention, WorkspaceSnapshot, parse_provider, provider_key, resolve_project_root,
+};
 
 use crate::engine::attachments::{self, ImageAttachment};
 use crate::engine::usage::{UsageCache, UsageReport};
-use crate::engine::work::{AgentDetail, RunOperation, StepKind, StepStatus, Work};
+use crate::engine::work::{AgentDetail, RunOperation, StepStatus, Work};
 use crate::engine::{
-    self, ApprovalOption, ApprovalReply, Event, FollowUpInput, Inventory, ModelCatalog,
-    ModelOptions, PermissionChoice, Provider, Question, QuestionAnswers, QuestionReply, Role,
-    Session, Transcript, Turn, TurnRequest,
+    self, ApprovalOption, ApprovalReply, Event, FollowUpInput, Message, ModelCatalog, ModelOptions,
+    PermissionChoice, Provider, Question, QuestionAnswers, QuestionReply, Role, Transcript, Turn,
+    TurnRequest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     borrow::Cow,
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     sync::{
@@ -29,28 +32,14 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::SyncSender,
     },
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 use tokio::sync::watch;
 
-type SessionKey = (Provider, String);
 type Timed<T> = (Instant, T);
 const MAX_FOLLOW_UPS: usize = 16;
 const MAX_FOLLOW_UP_TEXT: usize = 1024 * 1024;
 const MAX_RUN_IMAGES: usize = 2 * attachments::MAX_TOTAL_IMAGE_BYTES;
-
-#[derive(Default)]
-struct Catalog<T> {
-    generation: u64,
-    entries: HashMap<Provider, Timed<Result<T, String>>>,
-}
-
-impl<T> Catalog<T> {
-    fn invalidate(&mut self) {
-        self.generation += 1;
-        self.entries.clear();
-    }
-}
 
 const MODEL_ERROR_RETRY: Duration = Duration::from_secs(3);
 
@@ -67,7 +56,6 @@ struct ModelCatalogState {
 
 #[derive(Default)]
 struct ModelCatalogEntry {
-    // Successful catalogs live until explicit refresh or CLI settings invalidation.
     value: Option<ModelCatalog>,
     error: Option<Timed<String>>,
     loading: Option<Arc<ModelCatalogLoad>>,
@@ -96,8 +84,6 @@ impl ModelCatalogCache {
         let mut cache = self.state.lock().unwrap();
         cache.generation += 1;
         cache.entries.clear();
-        // Old callers still receive their own load's result, but new callers cannot
-        // join it and its completion cannot overwrite the new settings' catalog.
     }
 
     fn get(
@@ -113,14 +99,11 @@ impl ModelCatalogCache {
             if let Some(loading) = &entry.loading {
                 let loading = loading.clone();
                 drop(cache);
-                // Even refresh=true joins an existing load and waits for its fresh
-                // outcome, never returning the pre-refresh catalog early.
                 return loading.wait();
             }
             if let Some((at, error)) = &entry.error
                 && at.elapsed() < MODEL_ERROR_RETRY
             {
-                // Force bypasses successful cache hits, not the error backoff.
                 return entry.value.clone().ok_or_else(|| error.clone());
             }
             if !refresh && let Some(value) = &entry.value {
@@ -131,8 +114,6 @@ impl ModelCatalogCache {
             (generation, loading, entry.value.clone())
         };
 
-        // Never hold the cache lock while invoking a CLI or waiting for another
-        // provider. A failed refresh keeps the last successful catalog intact.
         let outcome = read(provider);
         let result = match &outcome {
             Ok(value) => Ok(value.clone()),
@@ -150,8 +131,6 @@ impl ModelCatalogCache {
             }
             entry.loading = None;
         }
-        // Publish before another refresh can start. Each waiter owns this load,
-        // so a subsequent refresh cannot make it wait for a different outcome.
         *loading.result.lock().unwrap() = Some(result.clone());
         loading.ready.notify_all();
         result
@@ -165,22 +144,29 @@ type ClientAuthChecker = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 #[derive(Default)]
 struct Shared {
-    attention: Mutex<Option<rusqlite::Connection>>,
-    conversations: Mutex<Option<rusqlite::Connection>>,
-    permissions: Mutex<Option<rusqlite::Connection>>,
-    inventory: Mutex<Catalog<Inventory>>,
+    store: Mutex<Option<rusqlite::Connection>>,
     models: ModelCatalogCache,
-    recent_sessions: Mutex<HashMap<SessionKey, Session>>,
-    transcripts: Mutex<HashMap<SessionKey, Timed<Transcript>>>,
+    transcripts: Mutex<HashMap<String, Timed<Transcript>>>,
+    starting_conversations: Mutex<HashSet<String>>,
     runs: Mutex<HashMap<String, Arc<Run>>>,
-    // Lock order is workspaces -> runs -> run.view. Admission and acquisition
-    // share this lock, so a lease cannot slip between checking and insertion.
+    // Lock order is workspaces -> runs -> run.view.
     workspaces: Mutex<workspace::Leases>,
     restarting_for_update: AtomicBool,
     token_usage: Mutex<UsageCache>,
     title_revision: AtomicU64,
     client_auth_check: Mutex<Option<ClientAuthChecker>>,
-    collaborations: Mutex<crate::collaboration::WeakCollaborations>,
+    orchestrator: Mutex<crate::orchestration::WeakOrchestrator>,
+}
+
+struct ConversationStartGuard<'a> {
+    starting: &'a Mutex<HashSet<String>>,
+    key: String,
+}
+
+impl Drop for ConversationStartGuard<'_> {
+    fn drop(&mut self) {
+        self.starting.lock().unwrap().remove(&self.key);
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -203,8 +189,8 @@ pub struct Run {
     workspace: workspace::Workspace,
     helper_lease_id: Option<String>,
     helper_run: bool,
-    collaboration_id: Option<String>,
-    collaborations: crate::collaboration::WeakCollaborations,
+    orchestration_token: Option<String>,
+    orchestrator: crate::orchestration::WeakOrchestrator,
     origin_client_id: Option<String>,
     view: Mutex<State>,
     cancel: AtomicBool,
@@ -255,7 +241,7 @@ struct State {
     composer_permission: Option<String>,
     images: HashMap<usize, ImageAttachment>,
     next_image_index: usize,
-    sent: usize, // Delivered entries form a prefix in conversation order.
+    sent: usize,
     output_bytes: usize,
     approvals: VecDeque<PendingApproval>,
     questions: VecDeque<PendingQuestion>,
@@ -275,7 +261,7 @@ pub enum Status {
 #[derive(Serialize)]
 pub(crate) struct RunActivityStatus {
     id: String,
-    session_id: Option<String>,
+    conversation_id: String,
     status: Status,
     waiting_for_input: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -375,7 +361,6 @@ pub struct Snapshot {
     )]
     pub local_files: Vec<attachments::LocalAttachment>,
     pub activity: String,
-    /// Host-measured time for the current native turn, frozen when it ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_elapsed_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -390,6 +375,8 @@ pub struct Snapshot {
     pub question: Option<QuestionRequest>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub follow_ups: Vec<FollowUp>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    saved_turn_seqs: Vec<i64>,
 }
 
 pub struct RunReply<'a> {
@@ -429,7 +416,11 @@ impl Snapshot {
             .any(|entry| entry.delivery == Delivery::Sent);
         let initial_model = self.initial_model.clone().or_else(|| {
             (!has_sent_follow_ups)
-                .then(|| self.reported_model.clone().or_else(|| self.run.model.clone()))
+                .then(|| {
+                    self.reported_model
+                        .clone()
+                        .or_else(|| self.run.model.clone())
+                })
                 .flatten()
         });
         let mut current = RunReply {
@@ -467,67 +458,44 @@ impl Snapshot {
         {
             return false;
         }
+        if !self.saved_turn_seqs.is_empty() {
+            return self.saved_turn_seqs.len() == 1 + self.follow_ups.len()
+                && self.saved_turn_seqs.iter().all(|seq| {
+                    history.messages.iter().any(|entry| {
+                        entry.role == Role::User && saved_turn_seq(entry) == Some(*seq)
+                    })
+                });
+        }
         let messages = history.messages.get(previous_count..).unwrap_or_default();
         let mut users = messages.iter().filter(|entry| entry.role == Role::User);
-        let prompts_found = std::iter::once(self.prompt.as_str())
+        std::iter::once(self.prompt.as_str())
             .chain(self.follow_ups.iter().map(|entry| entry.prompt.as_str()))
-            .all(|prompt| users.any(|entry| entry.text.trim() == prompt));
-        let replies = self.replies();
-        let recorded_agents = messages.iter().flat_map(|entry| &entry.work.agents);
-        if !prompts_found
-            || replies
-                .iter()
-                .flat_map(|reply| &reply.work.agents)
-                .any(|agent| {
-                    !recorded_agents.clone().any(|recorded| {
-                        recorded.id == agent.id
-                            && (agent.status.is_none()
-                                || self.status == Status::Stopped
-                                || recorded.status == agent.status)
-                    })
-                })
-        {
-            return false;
-        }
-        if self.run.provider != Provider::Codex {
-            return true;
-        }
-        let mut recorded_replies = HashMap::<&str, String>::new();
-        for entry in messages
-            .iter()
-            .filter(|entry| entry.role == Role::Assistant && !entry.text.is_empty())
-        {
-            if let Some(turn) = entry.turn_id.as_deref() {
-                let text = recorded_replies.entry(turn).or_default();
-                if !text.is_empty() {
-                    text.push_str("\n\n");
-                }
-                text.push_str(&entry.text);
-            }
-        }
-        replies.iter().all(|reply| {
-            (reply.text.is_empty()
-                || recorded_replies
-                    .values()
-                    .any(|text| text.contains(reply.text.as_ref()))
-                || messages.iter().any(|entry| {
-                    entry.role == Role::Assistant
-                        && entry.turn_id.is_none()
-                        && entry.text.contains(reply.text.as_ref())
-                }))
-                && reply
-                    .work
-                    .steps
-                    .iter()
-                    .filter(|step| step.kind == StepKind::Note)
-                    .all(|note| {
-                        messages
-                            .iter()
-                            .flat_map(|entry| &entry.work.steps)
-                            .any(|step| step.kind == StepKind::Note && step.text == note.text)
-                    })
-        })
+            .all(|prompt| users.any(|entry| entry.text.trim() == prompt))
     }
+
+    pub(crate) fn renders_saved_message(&self, message: &Message) -> bool {
+        let Some(seq) = saved_turn_seq(message) else {
+            return false;
+        };
+        let sent = self
+            .follow_ups
+            .iter()
+            .filter(|entry| entry.delivery == Delivery::Sent)
+            .count();
+        self.saved_turn_seqs
+            .iter()
+            .take(1 + sent)
+            .any(|saved| *saved == seq)
+    }
+}
+
+fn saved_turn_seq(message: &Message) -> Option<i64> {
+    message
+        .turn_id
+        .as_deref()?
+        .strip_prefix("turn-")?
+        .parse()
+        .ok()
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -535,10 +503,11 @@ pub struct RunSummary {
     pub id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_message_id: Option<uuid::Uuid>,
+    #[serde(default)]
+    pub conversation_id: String,
+    #[serde(default)]
+    pub project_id: String,
     pub provider: Provider,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_provider: Option<Provider>,
-    pub session_id: Option<String>,
     pub title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -552,6 +521,7 @@ pub struct Activity {
     #[serde(default)]
     pub attention: Vec<SessionAttention>,
 }
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Approval {
     pub id: String,
@@ -587,12 +557,25 @@ struct PendingQuestion {
 }
 
 struct TurnRunContext {
-    anchor_provider: Provider,
-    was_existing_session: bool,
     conversation_id: Option<String>,
     clean_prompt: String,
     client_message_id: Option<uuid::Uuid>,
     worktree: Option<String>,
+    initial_images: Vec<ImageAttachment>,
+    initial_local_files: Vec<attachments::LocalAttachment>,
+}
+
+struct TurnSegmentToPersist {
+    provider: Provider,
+    model: Option<String>,
+    reasoning_effort: Option<String>,
+    fast_mode: Option<bool>,
+    client_message_id: Option<uuid::Uuid>,
+    user_text: String,
+    local_files: Vec<attachments::LocalAttachment>,
+    images: Vec<ImageAttachment>,
+    assistant_text: String,
+    assistant_work: Work,
 }
 
 impl Service {
@@ -600,12 +583,12 @@ impl Service {
         *self.0.client_auth_check.lock().unwrap() = Some(checker);
     }
 
-    pub fn set_collaborations(&self, host: crate::collaboration::WeakCollaborations) {
-        *self.0.collaborations.lock().unwrap() = host;
+    pub fn set_orchestrator(&self, host: crate::orchestration::WeakOrchestrator) {
+        *self.0.orchestrator.lock().unwrap() = host;
     }
 
-    pub fn collaborations(&self) -> Option<crate::collaboration::Collaborations> {
-        self.0.collaborations.lock().unwrap().upgrade()
+    pub fn orchestrator(&self) -> Option<crate::orchestration::Orchestrator> {
+        self.0.orchestrator.lock().unwrap().upgrade()
     }
 
     pub(crate) fn client_authorized(&self, client_id: Option<&str>) -> bool {
@@ -621,14 +604,13 @@ impl Service {
     }
 
     pub fn revoke_client_work(&self, client_id: &str) -> WorkRevocationResult {
-        if let Some(host) = self.collaborations() {
+        if let Some(host) = self.orchestrator() {
             host.revoke_client(client_id);
         }
         let mut result = WorkRevocationResult::default();
         let runs: Vec<Arc<Run>> = self.0.runs.lock().unwrap().values().cloned().collect();
         for run in runs {
             let mut state = run.edit(false);
-            // 1. Cancel any pending queued or steering follow-ups submitted by this client.
             let sent = state.sent;
             for entry in &mut state.info.follow_ups[sent..] {
                 if entry.delivery == Delivery::Pending
@@ -639,7 +621,6 @@ impl Service {
                     result.cancelled_queued += 1;
                 }
             }
-            // 2. Check if this run itself (or its currently executing follow-up) was initiated by this client.
             let active_turn_client = state
                 .sent
                 .checked_sub(1)
@@ -648,7 +629,6 @@ impl Service {
                 .or(run.origin_client_id.as_deref());
             if active_turn_client == Some(client_id) {
                 let already_finished = state.info.status != Status::Running;
-                // Cancel pending approvals/questions so the CLI cannot hang awaiting a revoked device.
                 while let Some(pending) = state.approvals.pop_front() {
                     result.cancelled_approvals += 1;
                     match pending.reply {
@@ -688,196 +668,30 @@ impl Service {
     }
 
     pub fn invalidate_cli_catalogs(&self) {
-        self.0.inventory.lock().unwrap().invalidate();
         self.0.models.invalidate();
-    }
-
-    pub fn inventory(&self, provider: Provider, refresh: bool) -> Result<Inventory, String> {
-        let mut list = cached(
-            &self.0.inventory,
-            provider,
-            refresh,
-            Duration::from_secs(20),
-            engine::inventory,
-        )?;
-        let saved_titles = titles::for_provider(provider);
-        let conversations = self.all_conversations().unwrap_or_default();
-        let recent = self.0.recent_sessions.lock().unwrap();
-        for session in &mut list.sessions {
-            if !session.named
-                && let Some(title) = recent
-                    .get(&(provider, session.id.clone()))
-                    .filter(|recent| recent.named)
-                    .map(|recent| &recent.title)
-                    .or_else(|| saved_titles.get(&session.id))
-            {
-                session.title.clone_from(title);
-                session.named = true;
-            }
-        }
-        for session in recent
-            .values()
-            .filter(|session| session.provider == provider)
-        {
-            if !list
-                .sessions
-                .iter()
-                .any(|existing| existing.id == session.id)
-            {
-                list.sessions.push(session.clone());
-            }
-        }
-        drop(recent);
-        list.sessions.retain(|session| {
-            !conversations
-                .iter()
-                .any(|conv| conv.is_secondary(provider, &session.id))
-        });
-        for session in &mut list.sessions {
-            if let Some(conv) = conversations
-                .iter()
-                .find(|conv| conv.primary_provider == provider && conv.primary_session_id == session.id)
-            {
-                conv.apply_to_session(session);
-            }
-        }
-        for conv in conversations
-            .iter()
-            .filter(|conv| conv.primary_provider == provider)
-        {
-            if !list
-                .sessions
-                .iter()
-                .any(|existing| existing.id == conv.primary_session_id)
-            {
-                list.sessions.push(conv.into_session());
-            }
-        }
-        list.sessions
-            .sort_by_key(|session| std::cmp::Reverse(session.updated));
-        Ok(list)
     }
 
     pub fn models(&self, provider: Provider, refresh: bool) -> Result<ModelCatalog, String> {
         self.0.models.get(provider, refresh, engine::models)
     }
 
-    fn native_session(&self, provider: Provider, id: &str) -> Result<Session, String> {
-        if !engine::likely_id(id) {
-            return Err("会话 ID 无效".into());
-        }
-        let key = (provider, id.to_owned());
-        let recent = self.0.recent_sessions.lock().unwrap().get(&key).cloned();
-        if let Some(session) = &recent
-            && (provider != Provider::Codex || session.rollout.is_some())
-        {
-            let mut session = session.clone();
-            if let Some(title) = self.native_title(provider, id) {
-                session.title = title;
-                session.named = true;
-            }
-            return Ok(session);
-        }
-        for refresh in [false, true] {
-            let inventory = match self.inventory(provider, refresh) {
-                Ok(inventory) => inventory,
-                Err(error) => return recent.ok_or(error),
-            };
-            if let Some(session) = inventory.sessions.into_iter().find(|item| item.id == id)
-                && (session.rollout.is_some() || recent.is_none() || refresh)
-            {
-                return Ok(session);
-            }
-        }
-        if provider == Provider::Codex && recent.is_none() {
-            return engine::codex_session(id);
-        }
-        recent.ok_or_else(|| "找不到这个原始会话，请刷新历史".into())
-    }
-
-    pub fn session(&self, provider: Provider, id: &str) -> Result<Session, String> {
-        if !engine::likely_id(id) {
-            return Err("会话 ID 无效".into());
-        }
-        if let Ok(Some(conv)) = self.conversation_by_native(provider, id) {
-            let mut session = self
-                .native_session(conv.primary_provider, &conv.primary_session_id)
-                .unwrap_or_else(|_| conv.into_session());
-            conv.apply_to_session(&mut session);
-            return Ok(session);
-        }
-        self.native_session(provider, id)
-    }
-
-    fn native_title(&self, provider: Provider, id: &str) -> Option<String> {
-        let inventory = self.0.inventory.lock().unwrap();
-        let (_, catalog) = inventory.entries.get(&provider)?;
-        catalog
-            .as_ref()
-            .ok()?
-            .sessions
-            .iter()
-            .find(|session| session.id == id && session.named)
-            .map(|session| session.title.clone())
-    }
-
-    pub fn cached_transcript(&self, provider: Provider, id: &str) -> Option<Transcript> {
+    pub fn cached_transcript(&self, conversation_id: &str) -> Option<Transcript> {
         self.0
             .transcripts
             .lock()
             .unwrap()
-            .get(&(provider, id.to_owned()))
+            .get(conversation_id)
             .map(|(_, transcript)| transcript.clone())
     }
 
-    pub fn forget_transcript(&self, provider: Provider, id: &str) {
-        self.0
-            .transcripts
-            .lock()
-            .unwrap()
-            .remove(&(provider, id.to_owned()));
+    pub fn forget_transcript(&self, conversation_id: &str) {
+        self.0.transcripts.lock().unwrap().remove(conversation_id);
     }
 
-    pub fn transcript(&self, session: &Session, refresh: bool) -> Result<Transcript, String> {
-        if let Ok(Some(conv)) = self.conversation_by_native(session.provider, &session.id) {
-            return self.unified_transcript(&conv, refresh);
-        }
-        let key = (session.provider, session.id.clone());
-        let revision = session.revision();
-        let active = self.active_run(session.provider, &session.id).is_some();
-        {
-            let cache = self.0.transcripts.lock().unwrap();
-            if let Some((at, transcript)) = cache.get(&key)
-                && (active
-                    || (!refresh
-                        && transcript.revision == revision
-                        && (revision.is_some() || at.elapsed() < Duration::from_secs(10))))
-            {
-                return Ok(transcript.clone());
-            }
-        }
-        if active {
-            return Ok(Transcript::default());
-        }
-        let mut transcript = engine::transcript(session)?;
-        let fallback_model = transcript.model.clone().or_else(|| session.model.clone());
-        for message in &mut transcript.messages {
-            if message.provider.is_none() {
-                message.provider = Some(session.provider);
-            }
-            if message.role == Role::Assistant && message.model.is_none() {
-                message.model.clone_from(&fallback_model);
-            }
-        }
-        transcript.revision = revision;
-        self.cache_transcript(key, &transcript);
-        Ok(transcript)
-    }
-
-    fn cache_transcript(&self, key: SessionKey, transcript: &Transcript) {
+    pub(super) fn cache_transcript(&self, conversation_id: String, transcript: &Transcript) {
         let mut cache = self.0.transcripts.lock().unwrap();
-        if cache.len() >= 12
-            && !cache.contains_key(&key)
+        if cache.len() >= 16
+            && !cache.contains_key(&conversation_id)
             && let Some(oldest) = cache
                 .iter()
                 .min_by_key(|(_, (at, _))| *at)
@@ -885,14 +699,21 @@ impl Service {
         {
             cache.remove(&oldest);
         }
-        cache.insert(key, (Instant::now(), transcript.clone()));
+        cache.insert(conversation_id, (Instant::now(), transcript.clone()));
     }
 
-    pub fn agent_detail(&self, session: &Session, agent_id: &str) -> Result<AgentDetail, String> {
-        if session.provider != Provider::Codex {
-            return Err("这个引擎未提供子代理对话".into());
-        }
-        if !engine::likely_id(agent_id) || !engine::likely_id(&session.id) {
+    pub fn agent_detail(
+        &self,
+        conversation_id: &str,
+        agent_id: &str,
+    ) -> Result<AgentDetail, String> {
+        let Some(record) = self.conversation_record(conversation_id)? else {
+            return Err("找不到该会话".into());
+        };
+        let Some(binding) = record.bindings.get(&Provider::Codex) else {
+            return Err("此会话暂无 Codex 子代理记录".into());
+        };
+        if !engine::likely_id(agent_id) || !engine::likely_id(&binding.session_id) {
             return Err("子代理 ID 无效".into());
         }
         let agent = {
@@ -901,9 +722,7 @@ impl Service {
                 .filter_map(|run| {
                     let state = run.view.lock().unwrap();
                     let snapshot = &state.info;
-                    if snapshot.run.provider != session.provider
-                        || snapshot.run.session_id.as_deref() != Some(&session.id)
-                    {
+                    if snapshot.run.conversation_id != conversation_id {
                         return None;
                     }
                     let agent = std::iter::once(&snapshot.work)
@@ -916,7 +735,7 @@ impl Service {
         }
         .or_else(|| {
             let transcripts = self.0.transcripts.lock().unwrap();
-            let (_, transcript) = transcripts.get(&(session.provider, session.id.clone()))?;
+            let (_, transcript) = transcripts.get(conversation_id)?;
             transcript.messages.iter().rev().find_map(|message| {
                 message
                     .work
@@ -926,48 +745,7 @@ impl Service {
                     .cloned()
             })
         });
-        engine::codex_agent_detail(&session.id, agent_id, agent)
-    }
-
-    pub fn session_action(
-        &self,
-        session: &Session,
-        action: &engine::SessionAction,
-    ) -> Result<Value, String> {
-        let workspace = workspace::Workspace::resolve(&session.cwd, &[])?;
-        let leases = self.0.workspaces.lock().unwrap();
-        leases.admit(&workspace, None)?;
-        if self.running().iter().any(|run| {
-            run.provider == session.provider && run.session_id.as_deref() == Some(&session.id)
-        }) {
-            return Err("Wait for the running turn before changing the native session".into());
-        }
-        if session.provider == Provider::Claude
-            && let Ok(active) = engine::inventory(Provider::Claude)
-            && active
-                .native_sessions
-                .iter()
-                .any(|row| row["sessionId"] == session.id && row["status"] == "busy")
-        {
-            return Err("Claude Code is executing this session in another client".into());
-        }
-        let result = engine::session_action(session, action)?;
-        if let engine::SessionAction::Rename { name } = action {
-            let _ = self.update_conversation_title(session.provider, &session.id, name);
-        }
-        if matches!(action, engine::SessionAction::Archive)
-            && let Err(problem) = self.dismiss_session_attention(session.provider, &session.id)
-        {
-            eprintln!("Naro: {problem}");
-        }
-        self.0.inventory.lock().unwrap().invalidate();
-        self.forget_transcript(session.provider, &session.id);
-        self.0
-            .recent_sessions
-            .lock()
-            .unwrap()
-            .remove(&(session.provider, session.id.clone()));
-        Ok(result)
+        engine::codex_agent_detail(&binding.session_id, agent_id, agent)
     }
 
     pub fn git_status(&self, cwd: &Path) -> Result<crate::git::GitStatus, String> {
@@ -1027,55 +805,54 @@ impl Service {
         self.start_with_images_for_client(request, images, None, None, false)
     }
 
-    pub(crate) fn start_collaboration_helper(
+    pub(crate) fn start_orchestration_worker(
         &self,
         mut request: TurnRequest,
-        lease_id: Option<&str>,
         origin_client_id: Option<String>,
     ) -> Result<RunSummary, String> {
-        let permission = engine::helper_permission_options(
-            request.provider,
-            request.options.permission_mode.as_deref(),
-            request.materials_only,
-        )?;
-        request.options.permission_mode = permission.permission_mode;
-        request.options.approval_policy = permission.approval_policy;
-        request.collaboration = None;
-        request.helper_tools = None;
-        self.start_with_images_for_client(
-            request,
-            vec![],
-            origin_client_id,
-            lease_id.map(str::to_owned),
-            true,
-        )
+        request.orchestration = None;
+        self.start_with_images_for_client(request, vec![], origin_client_id, None, true)
     }
 
     fn resolve_target_permission_mode(
         &self,
         provider: Provider,
-        bound_session_id: Option<&str>,
+        conversation_id: Option<&str>,
     ) -> Option<String> {
-        if let Some(sid) = bound_session_id
-            && let Ok(Some(mode)) = self.permission_mode(
-                provider,
-                &PermissionTarget {
-                    session_id: Some(sid.to_owned()),
-                    run_id: None,
-                },
-            )
-        {
-            return Some(mode);
-        }
         self.permission_mode(
             provider,
             &PermissionTarget {
-                session_id: None,
+                conversation_id: conversation_id.map(str::to_owned),
                 run_id: None,
             },
         )
         .ok()
         .flatten()
+    }
+
+    fn prepare_conversation_turn(
+        &self,
+        request: &mut TurnRequest,
+        record: &store::ConversationRecord,
+        prompt: &str,
+    ) -> Result<(), String> {
+        let provider = request.provider;
+        let binding = record.bindings.get(&provider);
+        let handoff = self.build_handoff_prompt(record, provider, binding)?;
+        request.session_id = binding.map(|b| b.session_id.clone());
+        request.cwd.clone_from(&record.conversation.cwd);
+        request.project_id = None;
+        request.worktree = None;
+        if request.options.permission_mode.is_none() {
+            request.options.permission_mode =
+                self.resolve_target_permission_mode(provider, Some(&record.conversation.id));
+        }
+        if provider != Provider::Codex {
+            request.options.collaboration_mode = None;
+        }
+        validate_model_options(provider, &request.options)?;
+        request.prompt = store::apply_handoff_to_prompt(handoff.as_deref(), prompt);
+        Ok(())
     }
 
     fn find_dedup_run(&self, client_message_id: uuid::Uuid) -> Option<RunSummary> {
@@ -1099,30 +876,30 @@ impl Service {
 
     fn completed_dedup_run(
         &self,
-        anchor: &Session,
+        conv: &NaroConversation,
         target_provider: Provider,
-        client_message_id: uuid::Uuid,
+        saved_message: (uuid::Uuid, i64),
         prompt: &str,
         model: Option<String>,
     ) -> RunSummary {
         let summary = RunSummary {
             id: uuid::Uuid::new_v4().to_string(),
-            client_message_id: Some(client_message_id),
-            provider: anchor.provider,
-            active_provider: Some(target_provider),
-            session_id: Some(anchor.id.clone()),
-            title: anchor.title.clone(),
+            client_message_id: Some(saved_message.0),
+            conversation_id: conv.id.clone(),
+            project_id: conv.project_id.clone(),
+            provider: target_provider,
+            title: conv.title.clone(),
             model: model.clone(),
         };
-        let workspace = workspace::Workspace::resolve(&anchor.cwd, &[])
-            .unwrap_or_else(|_| workspace::Workspace::fallback(anchor.cwd.clone()));
+        let workspace = workspace::Workspace::resolve(&conv.cwd, &[])
+            .unwrap_or_else(|_| workspace::Workspace::fallback(conv.cwd.clone()));
         let run = Arc::new(Run {
             workspace,
-            cwd: anchor.cwd.clone(),
+            cwd: conv.cwd.clone(),
             helper_lease_id: None,
             helper_run: false,
-            collaboration_id: None,
-            collaborations: Default::default(),
+            orchestration_token: None,
+            orchestrator: Default::default(),
             origin_client_id: None,
             view: Mutex::new(State {
                 composer_permission: None,
@@ -1146,6 +923,7 @@ impl Service {
                     approval: None,
                     question: None,
                     follow_ups: Vec::new(),
+                    saved_turn_seqs: vec![saved_message.1],
                 },
                 images: HashMap::new(),
                 next_image_index: 0,
@@ -1171,6 +949,9 @@ impl Service {
         helper_lease_id: Option<String>,
         helper_run: bool,
     ) -> Result<RunSummary, String> {
+        if self.0.restarting_for_update.load(Ordering::Relaxed) {
+            return Err("Naro 正在重启更新，请稍后重试".into());
+        }
         if request.materials_only {
             if !images.is_empty() {
                 return Err("Materials-only accepts prompt text only".into());
@@ -1209,12 +990,9 @@ impl Service {
         }
         let target_provider = request.provider;
         let requested_worktree = request.worktree.clone();
-        let has_conversation_anchor =
-            request.conversation_provider.is_some() && request.conversation_session_id.is_some();
         if let Some(name) = request.worktree.as_deref()
             && (target_provider != Provider::Claude
-                || request.session_id.is_some()
-                || has_conversation_anchor
+                || request.conversation_id.is_some()
                 || !engine::likely_id(name))
         {
             return Err(
@@ -1233,190 +1011,156 @@ impl Service {
             return Err("Codex does not expose a session agent selector in this protocol".into());
         }
         let clean_prompt = request.prompt.trim().to_owned();
-        if target_provider != Provider::Codex && has_conversation_anchor {
+        if target_provider != Provider::Codex {
             request.options.collaboration_mode = None;
         }
         validate_model_options(target_provider, &request.options)?;
 
-        // Host-side deduplication for in-flight or recently completed retries.
         if let Some(cmid) = request.client_message_id
             && let Some(existing) = self.find_dedup_run(cmid)
         {
             return Ok(existing);
         }
 
-        let original = if let (Some(conv_provider), Some(conv_sid)) = (
-            request.conversation_provider,
-            request.conversation_session_id.as_deref(),
-        ) {
-            Some(self.session(conv_provider, conv_sid)?)
-        } else {
-            request
-                .session_id
-                .as_deref()
-                .map(|id| self.session(target_provider, id))
-                .transpose()?
-        };
-        if helper_lease_id.is_some()
-            && let Some(session) = &original
-        {
-            let requested = request
-                .cwd
-                .canonicalize()
-                .map_err(|_| "Cannot resolve helper workspace")?;
-            let native = session
-                .cwd
-                .canonicalize()
-                .map_err(|_| "Cannot resolve native session workspace")?;
-            if requested != native {
-                return Err("Native helper session belongs to a different workspace".into());
-            }
-        }
-        let anchor_provider = original
-            .as_ref()
-            .map_or(target_provider, |session| session.provider);
-        let anchor_session_id = original.as_ref().map(|session| session.id.clone());
-        let mut conversation_id: Option<String> = None;
-
-        if let Some(session) = &original {
-            request.cwd.clone_from(&session.cwd);
-            request.project_id = (target_provider == Provider::Codex
-                && session.provider == Provider::Codex)
-                .then(|| session.project_id.clone())
-                .flatten();
-            request.worktree = None;
-            let existing_conv = self.conversation_by_native(session.provider, &session.id)?;
-            if let Some(cmid) = request.client_message_id
-                && let Some(conv) = &existing_conv
-                && self.has_completed_client_message(&conv.id, cmid)?
-            {
-                let model = request
-                    .options
-                    .model
-                    .clone()
-                    .filter(|id| !id.eq_ignore_ascii_case("default"));
-                return Ok(self.completed_dedup_run(
-                    session,
-                    target_provider,
-                    cmid,
-                    &clean_prompt,
-                    model,
-                ));
-            }
-            let multi_engine =
-                !helper_run && (target_provider != session.provider || existing_conv.is_some());
-            if multi_engine {
-                let conv = match existing_conv {
-                    Some(conv) => conv,
-                    None => {
-                        let baseline = self.transcript(session, false).ok();
-                        self.ensure_conversation(
-                            session,
-                            baseline.as_ref(),
-                            session.worktree.as_deref(),
-                        )?
-                    }
-                };
-                let (native_session_id, handoff) =
-                    if let Some(binding) = conv.bindings.get(&target_provider) {
-                        let delta = self.build_handoff_prompt(
-                            &conv,
-                            target_provider,
-                            false,
-                            binding.last_seen_turn_seq,
-                        )?;
-                        (Some(binding.session_id.clone()), delta)
-                    } else {
-                        let initial =
-                            self.build_handoff_prompt(&conv, target_provider, true, 0)?;
-                        (None, initial)
-                    };
-                request.session_id = native_session_id;
-                if request.options.permission_mode.is_none() {
-                    request.options.permission_mode = self.resolve_target_permission_mode(
-                        target_provider,
-                        request.session_id.as_deref(),
-                    );
-                }
-                if target_provider != Provider::Codex {
-                    request.options.collaboration_mode = None;
-                }
-                validate_model_options(target_provider, &request.options)?;
-                request.prompt =
-                    conversations::apply_handoff_to_prompt(handoff.as_deref(), &clean_prompt);
-                conversation_id = Some(conv.id);
-            } else {
-                // The resolved conversation anchor is authoritative even when callers
-                // omit the redundant native session_id while changing models.
-                request.session_id = Some(session.id.clone());
-            }
-        }
-
-        if request
-            .project_id
-            .as_deref()
-            .is_some_and(|id| target_provider != Provider::Codex || !engine::likely_id(id))
-        {
-            return Err("项目无效，请重新选择项目".into());
-        }
-        if target_provider == Provider::Claude
-            && let Some(id) = request.session_id.as_deref()
-            && let Ok(active) = engine::inventory(Provider::Claude)
-            && active
-                .native_sessions
-                .iter()
-                .any(|row| row["sessionId"] == id && row["status"] == "busy")
-        {
-            return Err("Claude Code is executing this session in another client. Naro can continue a new turn when it is idle; it cannot take over the running turn.".into());
-        }
-        if !request.cwd.is_absolute() || !request.cwd.is_dir() {
-            return Err("在电脑上选择一个存在的工作目录".into());
-        }
         let configured_model = request
             .options
             .model
             .clone()
             .filter(|id| !id.eq_ignore_ascii_case("default"));
-        let summary = RunSummary {
-            id: uuid::Uuid::new_v4().to_string(),
-            client_message_id: request.client_message_id,
-            provider: anchor_provider,
-            active_provider: Some(target_provider),
-            session_id: anchor_session_id.clone(),
-            model: configured_model.clone(),
-            title: original
-                .as_ref()
-                .map(|session| session.title.clone())
-                .unwrap_or_else(|| engine::short(&clean_prompt, 120)),
-        };
-        let workspace =
-            workspace::Workspace::resolve(&request.cwd, &request.additional_directories)?;
-        let host = self.collaborations();
-        let collaboration_id = if !helper_run && !request.materials_only {
-            host.as_ref()
-                .map(|host| host.prepare(&mut request, &summary.id, origin_client_id.clone()))
-                .transpose()?
-                .flatten()
+
+        // Guard against concurrent starts on the same Naro conversation.
+        let _conv_guard = if let Some(cid) = request.conversation_id.as_deref() {
+            let starting = &self.0.starting_conversations;
+            if !starting.lock().unwrap().insert(cid.to_owned()) {
+                return Err("此会话正在另一窗口或设备启动".into());
+            }
+            Some(ConversationStartGuard {
+                starting,
+                key: cid.to_owned(),
+            })
         } else {
             None
         };
+
+        if request.conversation_id.is_none() && request.cwd.is_absolute() && request.cwd.is_dir() {
+            let candidate =
+                workspace::Workspace::resolve(&request.cwd, &request.additional_directories)?;
+            let leases = self.0.workspaces.lock().unwrap();
+            leases.admit(&candidate, helper_lease_id.as_deref())?;
+        }
+        let mut created_fresh_conversation = false;
+        let (conversation_id, project_id, title, conv_worktree) = if helper_run {
+            request.project_id = None;
+            (
+                String::new(),
+                String::new(),
+                engine::short(&clean_prompt, 120),
+                requested_worktree.clone(),
+            )
+        } else if let Some(cid) = request.conversation_id.clone() {
+            let Some(record) = self.conversation_record(&cid)? else {
+                return Err("找不到该会话，请刷新列表".into());
+            };
+            if let Some(cmid) = request.client_message_id
+                && let Some(seq) = self.completed_client_message_seq(&cid, cmid)?
+            {
+                return Ok(self.completed_dedup_run(
+                    &record.conversation,
+                    target_provider,
+                    (cmid, seq),
+                    &clean_prompt,
+                    configured_model,
+                ));
+            }
+            self.prepare_conversation_turn(&mut request, &record, &clean_prompt)?;
+            (
+                record.conversation.id,
+                record.conversation.project_id,
+                record.conversation.title,
+                record.conversation.worktree,
+            )
+        } else {
+            let project = if let Some(pid) = request.project_id.as_deref() {
+                if let Some(existing) = self.project(pid)? {
+                    if !request.cwd.is_absolute() || !request.cwd.is_dir() {
+                        request.cwd = existing.root_path.clone();
+                    }
+                    existing
+                } else {
+                    self.ensure_project(&request.cwd, None)?
+                }
+            } else {
+                self.ensure_project(&request.cwd, None)?
+            };
+            if !request.cwd.is_absolute() || !request.cwd.is_dir() {
+                return Err("在电脑上选择一个存在的工作目录".into());
+            }
+            if request.options.permission_mode.is_none() {
+                request.options.permission_mode =
+                    self.resolve_target_permission_mode(target_provider, None);
+            }
+            let initial_title = engine::short(&clean_prompt, 120);
+            let record = self.create_conversation(
+                &project.id,
+                &request.cwd,
+                requested_worktree.as_deref(),
+                &initial_title,
+                false,
+                target_provider,
+                configured_model.as_deref(),
+                request.options.reasoning_effort.as_deref(),
+                request.options.fast_mode,
+                Some(&clean_prompt),
+            )?;
+            if let Some(mode) = request.options.permission_mode.as_deref() {
+                let _ = self.save_initial_permission(&record.conversation.id, target_provider, mode);
+            }
+            request.session_id = None;
+            request.project_id = None;
+            created_fresh_conversation = true;
+            (
+                record.conversation.id,
+                record.conversation.project_id,
+                record.conversation.title,
+                record.conversation.worktree,
+            )
+        };
+
+        if !request.cwd.is_absolute() || !request.cwd.is_dir() {
+            return Err("在电脑上选择一个存在的工作目录".into());
+        }
+
+        let summary = RunSummary {
+            id: uuid::Uuid::new_v4().to_string(),
+            client_message_id: request.client_message_id,
+            conversation_id: conversation_id.clone(),
+            project_id,
+            provider: target_provider,
+            model: configured_model.clone(),
+            title,
+        };
+        let workspace =
+            workspace::Workspace::resolve(&request.cwd, &request.additional_directories)?;
+
+        // Smart Teams / Orchestration is hidden & disabled for user conversations in this release.
+        let orchestration_token: Option<String> = None;
+
+        let initial_images = images.clone();
+        let initial_local_files = request.local_files.clone();
         let run = Arc::new(Run {
             workspace,
             cwd: request.cwd.clone(),
             helper_lease_id,
             helper_run,
-            collaboration_id,
-            collaborations: host
-                .as_ref()
-                .map(|host| host.downgrade())
-                .unwrap_or_default(),
+            orchestration_token,
+            orchestrator: Default::default(),
             origin_client_id,
             view: Mutex::new(State {
                 composer_permission: request.options.permission_mode.clone(),
                 info: Snapshot {
                     run: summary.clone(),
                     initial_provider: Some(target_provider),
-                    initial_model: configured_model,
+                    initial_model: configured_model.clone(),
                     status: Status::Running,
                     prompt: clean_prompt.clone(),
                     output: String::new(),
@@ -1433,6 +1177,7 @@ impl Service {
                     approval: None,
                     question: None,
                     follow_ups: Vec::new(),
+                    saved_turn_seqs: Vec::new(),
                 },
                 images: images.iter().cloned().enumerate().collect(),
                 next_image_index: images.len(),
@@ -1446,6 +1191,7 @@ impl Service {
             cancel: AtomicBool::new(false),
             revision: watch::Sender::new(RunRevision::default()),
         });
+
         let admit = (|| -> Result<(), String> {
             let leases = self.0.workspaces.lock().unwrap();
             leases.admit(&run.workspace, run.helper_lease_id.as_deref())?;
@@ -1470,51 +1216,50 @@ impl Service {
                     (state.info.status == Status::Running).then(|| state.info.run.clone())
                 })
                 .collect::<Vec<_>>();
-            if summary.session_id.is_some()
-                && active.iter().any(|running| {
-                    running.provider == summary.provider && running.session_id == summary.session_id
-                })
+            if !summary.conversation_id.is_empty()
+                && active
+                    .iter()
+                    .any(|running| running.conversation_id == summary.conversation_id)
             {
                 return Err("此会话正在另一窗口或设备运行".into());
             }
-            if active.len() >= 6 || runs.len() >= 100 {
+            if active.len() >= 16 || runs.len() >= 128 {
                 return Err("运行任务过多，请稍后重试".into());
             }
             runs.insert(summary.id.clone(), run.clone());
             Ok(())
         })();
         if let Err(error) = admit {
-            if let Some(cid) = &run.collaboration_id
-                && let Some(host) = &host
-            {
-                host.parent_finished(cid, true);
+            if created_fresh_conversation && !conversation_id.is_empty() {
+                let _ = self.delete_conversation(&conversation_id);
             }
             return Err(error);
         }
-        if !helper_run && let Some(host) = &host {
-            let handoff = host.handoff(request.provider, request.session_id.as_deref());
-            request.prompt.push_str(&handoff);
+
+        if created_fresh_conversation && !request.materials_only && !conversation_id.is_empty() {
+            self.generate_title(
+                run.clone(),
+                conversation_id.clone(),
+                target_provider,
+                configured_model,
+                &clean_prompt,
+            );
         }
+
         let run_ctx = TurnRunContext {
-            anchor_provider,
-            was_existing_session: original.is_some(),
-            conversation_id,
+            conversation_id: (!conversation_id.is_empty()).then_some(conversation_id),
             clean_prompt,
             client_message_id: request.client_message_id,
-            worktree: requested_worktree.or_else(|| original.and_then(|s| s.worktree)),
+            worktree: conv_worktree,
+            initial_images,
+            initial_local_files,
         };
         let service = self.clone();
-        let collaboration_id_for_failure = run.collaboration_id.clone();
         let start = std::thread::Builder::new()
             .name(format!("narolink-{}", request.provider.label()))
             .spawn(move || service.run_turns(&run, request, images, run_ctx));
         if start.is_err() {
             self.0.runs.lock().unwrap().remove(&summary.id);
-            if let Some(cid) = &collaboration_id_for_failure
-                && let Some(host) = &host
-            {
-                host.parent_finished(cid, true);
-            }
             return Err("无法启动 CLI 后台任务".into());
         }
         Ok(summary)
@@ -1527,20 +1272,13 @@ impl Service {
         mut images: Vec<ImageAttachment>,
         mut ctx: TurnRunContext,
     ) {
-        let mut touched_providers = vec![ctx.anchor_provider, request.provider];
-        let mut is_first_turn_in_run = true;
+        let mut persisted_segments: usize = 0;
+        let mut retried_without_binding = false;
         loop {
-            if !touched_providers.contains(&request.provider) {
-                touched_providers.push(request.provider);
-            }
             let turn_native_session = Mutex::new(request.session_id.clone());
             let turn_native_cwd: Mutex<Option<PathBuf>> = Mutex::new(None);
             let event = |event| match event {
-                Event::Session {
-                    id,
-                    project_id,
-                    rollout,
-                } => {
+                Event::Session { id, .. } => {
                     *turn_native_session.lock().unwrap() = Some(id.clone());
                     let native_cwd =
                         if request.provider == Provider::Claude && request.worktree.is_some() {
@@ -1556,100 +1294,28 @@ impl Service {
                     if let Some(cwd) = &native_cwd {
                         *turn_native_cwd.lock().unwrap() = Some(cwd.clone());
                     }
-                    let native_title = self.native_title(request.provider, &id);
-                    let key = (request.provider, id.clone());
-                    if let Some(cid) = &run.collaboration_id
-                        && let Some(host) = run.collaborations.upgrade()
-                    {
-                        host.session_started(cid, &id);
-                    }
-                    let mut state = run.edit(false);
-                    let first_anchor = state.info.run.session_id.is_none();
-                    let current_model = state
-                        .info
-                        .reported_model
-                        .clone()
-                        .or_else(|| state.info.run.model.clone());
+                    let current_model = {
+                        let state = run.view.lock().unwrap();
+                        state
+                            .info
+                            .reported_model
+                            .clone()
+                            .or_else(|| state.info.run.model.clone())
+                    };
                     if let Some(conv_id) = &ctx.conversation_id {
                         if let Some(mode) = &request.options.permission_mode {
-                            let _ = self.save_initial_permission(request.provider, &id, mode);
+                            let _ =
+                                self.save_initial_permission(conv_id, request.provider, mode);
                         }
-                        let _ = self.upsert_conversation_binding(
+                        if let Err(error) = self.upsert_conversation_binding(
                             conv_id,
                             request.provider,
                             &id,
                             None,
                             current_model.as_deref(),
-                        );
-                        if let Some(anchor_sid) = state.info.run.session_id.clone() {
-                            let mut recent = self.0.recent_sessions.lock().unwrap();
-                            if let Some(anchor_session) =
-                                recent.get_mut(&(ctx.anchor_provider, anchor_sid))
-                            {
-                                anchor_session.active_provider = Some(request.provider);
-                                anchor_session.updated = engine::unix_time(SystemTime::now());
-                                anchor_session
-                                    .bindings
-                                    .insert(request.provider, id.clone());
-                                if !anchor_session.linked_providers.contains(&request.provider) {
-                                    anchor_session.linked_providers.push(request.provider);
-                                }
-                            }
+                        ) {
+                            eprintln!("Naro: {error}");
                         }
-                        return;
-                    }
-                    if first_anchor
-                        && !run.helper_run
-                        && let Some(mode) = &state.composer_permission
-                        && let Err(problem) =
-                            self.save_initial_permission(request.provider, &id, mode)
-                    {
-                        eprintln!("Naro: {problem}");
-                    }
-                    state.info.run.session_id = Some(id.clone());
-                    let mut recent = self.0.recent_sessions.lock().unwrap();
-                    let name = native_title.as_ref().or_else(|| {
-                        recent
-                            .get(&key)
-                            .filter(|session| session.named)
-                            .map(|session| &session.title)
-                    });
-                    if let Some(name) = name {
-                        state.info.run.title.clone_from(name);
-                    }
-                    let session = Session {
-                        provider: request.provider,
-                        id: id.clone(),
-                        cwd: native_cwd.unwrap_or_else(|| request.cwd.clone()),
-                        project_id,
-                        model: state.info.run.model.clone(),
-                        title: state.info.run.title.clone(),
-                        named: name.is_some(),
-                        updated: engine::unix_time(SystemTime::now()),
-                        preview: Some(engine::short(&ctx.clean_prompt, 300)),
-                        rollout,
-                        conversation_id: None,
-                        active_provider: Some(request.provider),
-                        linked_providers: Vec::new(),
-                        bindings: Default::default(),
-                        worktree: ctx.worktree.clone(),
-                    };
-                    recent.insert(key, session);
-                    let model = state.info.run.model.clone();
-                    drop(recent);
-                    drop(state);
-                    if first_anchor
-                        && !run.helper_run
-                        && !request.materials_only
-                        && request.provider != Provider::Antigravity
-                    {
-                        self.generate_title(
-                            run.clone(),
-                            request.provider,
-                            id,
-                            model,
-                            &ctx.clean_prompt,
-                        );
                     }
                 }
                 Event::Model(model) => {
@@ -1666,17 +1332,7 @@ impl Service {
                         entry.model = Some(model.clone());
                     }
                     if state.info.run.model.as_ref() != Some(&model) {
-                        state.info.run.model = Some(model.clone());
-                        if let Some(id) = &state.info.run.session_id
-                            && let Some(session) = self
-                                .0
-                                .recent_sessions
-                                .lock()
-                                .unwrap()
-                                .get_mut(&(ctx.anchor_provider, id.clone()))
-                        {
-                            session.model = Some(model);
-                        }
+                        state.info.run.model = Some(model);
                     }
                 }
                 Event::ReportedModel { model, source } => {
@@ -1701,11 +1357,8 @@ impl Service {
                     }
                 }
                 Event::Title(title) => {
-                    if ctx.conversation_id.is_none() {
-                        let id = run.view.lock().unwrap().info.run.session_id.clone();
-                        if let Some(id) = id {
-                            self.publish_title(ctx.anchor_provider, id, title);
-                        }
+                    if let Some(conv_id) = &ctx.conversation_id {
+                        self.publish_title(conv_id, title, false);
                     }
                 }
                 Event::Text(text) => {
@@ -1870,30 +1523,55 @@ impl Service {
                 emit: &event,
                 next_steering: &next_steering,
             };
-            let result =
+            let mut result =
                 engine::check_cancel(turn.cancel).and_then(|()| engine::run(&request, &turn));
             if let Some(cwd) = turn_native_cwd.into_inner().unwrap() {
                 request.cwd = cwd;
             }
             let current_native_session = turn_native_session.into_inner().unwrap();
-            // Authorization applies to this native turn, never silently to queued
-            // follow-ups. Session-scoped preferences are reused on explicit next starts.
-            if request.helper_tools.take().is_some()
-                && let Some(cid) = &run.collaboration_id
-                && let Some(host) = run.collaborations.upgrade()
-            {
-                host.parent_finished(cid, run.cancel.load(Ordering::Acquire));
-            }
-
             let cancelled = run.cancel.load(Ordering::Acquire);
-            let (
-                anchor_session_id,
-                turn_output,
-                turn_work,
-                turn_model,
-                next_queued_provider,
-                turn_title,
-            ) = {
+
+            // Auto-recover when a cached native CLI session has been deleted or expired.
+            if result.is_err()
+                && !cancelled
+                && !retried_without_binding
+                && !run.helper_run
+                && request.session_id.is_some()
+                && let Some(conv_id) = ctx.conversation_id.as_deref()
+            {
+                let has_output = {
+                    let state = run.view.lock().unwrap();
+                    if state.sent == 0 {
+                        !state.info.output.is_empty()
+                            || !state.info.draft.is_empty()
+                            || !state.info.work.is_empty()
+                    } else {
+                        let entry = &state.info.follow_ups[state.sent - 1];
+                        !entry.output.is_empty()
+                            || !state.info.draft.is_empty()
+                            || !entry.work.is_empty()
+                    }
+                };
+                if !has_output {
+                    retried_without_binding = true;
+                    let _ = self.clear_conversation_binding(conv_id, request.provider);
+                    if let Ok(Some(record)) = self.conversation_record(conv_id)
+                        && self
+                            .prepare_conversation_turn(&mut request, &record, &ctx.clean_prompt)
+                            .is_ok()
+                    {
+                        let mut state = run.edit(false);
+                        state.info.activity = "正在恢复上下文并重建引擎会话".into();
+                        drop(state);
+                        continue;
+                    }
+                }
+            }
+            retried_without_binding = false;
+
+            // Collect every newly completed segment (initial turn + any steered follow-ups)
+            // so each prompt/reply pair is stored as its own ordered `turn_seq`.
+            let segments_to_persist: Vec<TurnSegmentToPersist> = {
                 let mut state = run.edit(false);
                 state.info.work.finish(cancelled);
                 for entry in &mut state.info.follow_ups {
@@ -1902,139 +1580,131 @@ impl Service {
                 state.approvals.clear();
                 state.questions.clear();
                 state.close_steering();
-                let (output, work, model) = if state.sent == 0 {
-                    let mut text = state.info.output.clone();
-                    if !state.info.draft.is_empty() {
-                        if !text.is_empty() {
-                            text.push_str("\n\n");
+
+                let total_segments = state.sent + 1;
+                let draft = std::mem::take(&mut state.info.draft);
+                let mut segments = Vec::new();
+                for seg in persisted_segments..total_segments {
+                    let is_last = seg + 1 == total_segments;
+                    if seg == 0 {
+                        let mut text = state.info.output.clone();
+                        if is_last && !draft.is_empty() {
+                            if !text.is_empty() {
+                                text.push_str("\n\n");
+                            }
+                            text.push_str(&draft);
                         }
-                        text.push_str(&state.info.draft);
-                    }
-                    (
-                        text,
-                        state.info.work.clone(),
-                        state
+                        let model = state
                             .info
                             .initial_model
                             .clone()
                             .or_else(|| state.info.reported_model.clone())
-                            .or_else(|| state.info.run.model.clone()),
-                    )
-                } else {
-                    let entry = &state.info.follow_ups[state.sent - 1];
-                    let mut text = entry.output.clone();
-                    if !state.info.draft.is_empty() {
-                        if !text.is_empty() {
-                            text.push_str("\n\n");
+                            .or_else(|| state.info.run.model.clone());
+                        segments.push(TurnSegmentToPersist {
+                            provider: state
+                                .info
+                                .initial_provider
+                                .unwrap_or(state.info.run.provider),
+                            model,
+                            reasoning_effort: request.options.reasoning_effort.clone(),
+                            fast_mode: request.options.fast_mode,
+                            client_message_id: ctx.client_message_id,
+                            user_text: ctx.clean_prompt.clone(),
+                            local_files: ctx.initial_local_files.clone(),
+                            images: ctx.initial_images.clone(),
+                            assistant_text: text,
+                            assistant_work: state.info.work.clone(),
+                        });
+                    } else {
+                        let entry = &state.info.follow_ups[seg - 1];
+                        let mut text = entry.output.clone();
+                        if is_last && !draft.is_empty() {
+                            if !text.is_empty() {
+                                text.push_str("\n\n");
+                            }
+                            text.push_str(&draft);
                         }
-                        text.push_str(&state.info.draft);
-                    }
-                    (
-                        text,
-                        entry.work.clone(),
-                        entry
+                        let entry_images = (entry.image_start
+                            ..entry.image_start + entry.images.len())
+                            .filter_map(|idx| state.images.get(&idx).cloned())
+                            .collect();
+                        let model = entry
                             .model
                             .clone()
                             .or_else(|| state.info.reported_model.clone())
-                            .or_else(|| state.info.run.model.clone()),
-                    )
-                };
-                let next_queued_provider = state.pending(SendMode::Queue).map(|index| {
-                    state.info.follow_ups[index]
-                        .provider
-                        .unwrap_or(request.provider)
-                });
-                (
-                    state.info.run.session_id.clone(),
-                    output,
-                    work,
-                    model,
-                    next_queued_provider,
-                    state.info.run.title.clone(),
-                )
+                            .or_else(|| state.info.run.model.clone());
+                        segments.push(TurnSegmentToPersist {
+                            provider: entry.provider.unwrap_or(request.provider),
+                            model,
+                            reasoning_effort: request.options.reasoning_effort.clone(),
+                            fast_mode: request.options.fast_mode,
+                            client_message_id: entry.client_message_id,
+                            user_text: entry.prompt.clone(),
+                            local_files: entry.local_files.clone(),
+                            images: entry_images,
+                            assistant_text: text,
+                            assistant_work: entry.work.clone(),
+                        });
+                    }
+                }
+                persisted_segments = total_segments;
+                segments
             };
 
-            if result.is_ok()
-                && !cancelled
-                && !run.helper_run
-                && let Some(anchor_sid) = anchor_session_id.as_deref()
+            if !run.helper_run
+                && let Some(conv_id) = &ctx.conversation_id
             {
-                let needs_conversation = ctx.conversation_id.is_some()
-                    || next_queued_provider.is_some_and(|next| next != request.provider);
-                if needs_conversation {
-                    if ctx.conversation_id.is_none() {
-                        let anchor_session = self
-                            .0
-                            .recent_sessions
-                            .lock()
-                            .unwrap()
-                            .get(&(ctx.anchor_provider, anchor_sid.to_owned()))
-                            .cloned()
-                            .or_else(|| self.native_session(ctx.anchor_provider, anchor_sid).ok())
-                            .unwrap_or_else(|| Session {
-                                provider: ctx.anchor_provider,
-                                id: anchor_sid.to_owned(),
-                                title: turn_title.clone(),
-                                named: !turn_title.trim().is_empty(),
-                                cwd: request.cwd.clone(),
-                                project_id: request.project_id.clone(),
-                                model: turn_model.clone(),
-                                updated: engine::unix_time(SystemTime::now()),
-                                preview: Some(engine::short(&ctx.clean_prompt, 300)),
-                                rollout: None,
-                                conversation_id: None,
-                                active_provider: Some(request.provider),
-                                linked_providers: Vec::new(),
-                                bindings: Default::default(),
-                                worktree: ctx.worktree.clone(),
-                            });
-                        let baseline = if ctx.was_existing_session && is_first_turn_in_run {
-                            self.cached_transcript(ctx.anchor_provider, anchor_sid)
-                        } else {
-                            None
-                        };
-                        if let Ok(conv) = self.ensure_conversation(
-                            &anchor_session,
-                            baseline.as_ref(),
-                            ctx.worktree.as_deref(),
-                        ) {
-                            ctx.conversation_id = Some(conv.id);
-                        }
-                    }
-                    if let Some(conv_id) = &ctx.conversation_id {
-                        let native_sid = current_native_session
-                            .as_deref()
-                            .unwrap_or(anchor_sid);
-                        let _ = self.update_conversation_cwd(
+                let status = if cancelled {
+                    "stopped"
+                } else if result.is_ok() {
+                    "completed"
+                } else {
+                    "failed"
+                };
+                let saved = (|| -> Result<(), String> {
+                    let native_sid = current_native_session.as_deref().unwrap_or("");
+                    self.update_conversation_cwd(conv_id, &request.cwd, ctx.worktree.as_deref())?;
+                    let seg_count = segments_to_persist.len();
+                    for (idx, seg) in segments_to_persist.into_iter().enumerate() {
+                        let is_last = idx + 1 == seg_count;
+                        let turn_seq = self.record_conversation_turn(
                             conv_id,
-                            &request.cwd,
-                            ctx.worktree.as_deref(),
-                        );
-                        let _ = self.record_conversation_turn(
-                            conv_id,
-                            conversations::NewTurnRecord {
-                                provider: request.provider,
+                            store::NewTurnRecord {
+                                provider: seg.provider,
                                 native_session_id: native_sid,
-                                model: turn_model.as_deref(),
-                                client_message_id: ctx.client_message_id,
-                                user_text: &ctx.clean_prompt,
-                                local_files: &request.local_files,
-                                images: &images,
-                                assistant_text: &turn_output,
-                                assistant_work: &turn_work,
-                                status: "completed",
-                                error: None,
+                                model: seg.model.as_deref(),
+                                reasoning_effort: seg.reasoning_effort.as_deref(),
+                                fast_mode: seg.fast_mode,
+                                client_message_id: seg.client_message_id,
+                                user_text: &seg.user_text,
+                                local_files: &seg.local_files,
+                                images: &seg.images,
+                                assistant_text: &seg.assistant_text,
+                                assistant_work: &seg.assistant_work,
+                                status: if is_last { status } else { "completed" },
+                                error: if !is_last || cancelled {
+                                    None
+                                } else {
+                                    result.as_ref().err().map(String::as_str)
+                                },
                             },
-                        );
+                        )?;
+                        run.edit(false).info.saved_turn_seqs.push(turn_seq);
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = saved {
+                    eprintln!("Naro: {error}");
+                    if result.is_ok() {
+                        result = Err(error);
                     }
                 }
             }
 
-            is_first_turn_in_run = false;
-
+            // Advance to next queued follow-up if present.
             if result.is_ok()
                 && !cancelled
-                && let Some(anchor_sid) = anchor_session_id.clone()
+                && let Some(conv_id) = ctx.conversation_id.clone()
             {
                 let next_turn = {
                     let mut state = run.edit(false);
@@ -2062,7 +1732,7 @@ impl Service {
                             .filter(|id| !id.eq_ignore_ascii_case("default"));
                         state.info.follow_ups[index].provider = Some(next_provider);
                         state.info.follow_ups[index].model = display_model.clone();
-                        state.info.run.active_provider = Some(next_provider);
+                        state.info.run.provider = next_provider;
                         state.info.run.model = display_model;
                         state.mark_sent(index);
                         state.info.activity = if next_provider != request.provider {
@@ -2081,8 +1751,9 @@ impl Service {
                 {
                     let prepare_result = (|| -> Result<(), String> {
                         engine::ensure_cli_available(next_provider)?;
-                        let switching = next_provider != request.provider
-                            || ctx.conversation_id.is_some();
+                        let record = self
+                            .conversation_record(&conv_id)?
+                            .ok_or("找不到原 Naro 会话，已保留队列消息")?;
                         request.provider = next_provider;
                         request.options = next_options.unwrap_or(ModelOptions {
                             model: None,
@@ -2092,54 +1763,7 @@ impl Service {
                             approval_policy: None,
                             collaboration_mode: None,
                         });
-                        if next_provider != Provider::Codex {
-                            request.options.collaboration_mode = None;
-                        }
-                        if switching
-                            && let Some(conv) =
-                                self.conversation_by_native(ctx.anchor_provider, &anchor_sid)?
-                        {
-                            let (native_sid, handoff) =
-                                if let Some(binding) = conv.bindings.get(&next_provider) {
-                                    let delta = self.build_handoff_prompt(
-                                        &conv,
-                                        next_provider,
-                                        false,
-                                        binding.last_seen_turn_seq,
-                                    )?;
-                                    (Some(binding.session_id.clone()), delta)
-                                } else {
-                                    let initial = self.build_handoff_prompt(
-                                        &conv,
-                                        next_provider,
-                                        true,
-                                        0,
-                                    )?;
-                                    (None, initial)
-                                };
-                            request.session_id = native_sid;
-                            request.cwd = conv.cwd;
-                            request.project_id = (next_provider == Provider::Codex
-                                && conv.primary_provider == Provider::Codex)
-                                .then(|| conv.project_id)
-                                .flatten();
-                            request.worktree = None;
-                            if request.options.permission_mode.is_none() {
-                                request.options.permission_mode = self
-                                    .resolve_target_permission_mode(
-                                        next_provider,
-                                        request.session_id.as_deref(),
-                                    );
-                            }
-                            validate_model_options(next_provider, &request.options)?;
-                            request.prompt = conversations::apply_handoff_to_prompt(
-                                handoff.as_deref(),
-                                &next.prompt,
-                            );
-                        } else {
-                            request.session_id = Some(anchor_sid.clone());
-                            request.prompt = next.prompt.clone();
-                        }
+                        self.prepare_conversation_turn(&mut request, &record, &next.prompt)?;
                         Ok(())
                     })();
                     match prepare_result {
@@ -2183,21 +1807,6 @@ impl Service {
                 }
                 state.info.follow_ups[failed_idx].error = Some(err.clone());
             }
-            if let Some(id) = &state.info.run.session_id {
-                let key = (ctx.anchor_provider, id.clone());
-                // Keep the last readable projection until the CLI has published its new history.
-                if let Some((at, _)) = self.0.transcripts.lock().unwrap().get_mut(&key) {
-                    *at = Instant::now()
-                        .checked_sub(Duration::from_secs(20))
-                        .unwrap_or_else(Instant::now);
-                }
-            }
-            {
-                let mut inv = self.0.inventory.lock().unwrap();
-                for provider in &touched_providers {
-                    inv.entries.remove(provider);
-                }
-            }
             state.finish(result, cancelled);
             if !run.helper_run
                 && let Err(problem) = self.record_attention(&state.info)
@@ -2205,11 +1814,6 @@ impl Service {
                 eprintln!("Naro: {problem}");
             }
             drop(state);
-            if let Some(cid) = &run.collaboration_id
-                && let Some(host) = run.collaborations.upgrade()
-            {
-                host.parent_finished(cid, cancelled);
-            }
             break;
         }
     }
@@ -2217,8 +1821,8 @@ impl Service {
     fn generate_title(
         &self,
         run: Arc<Run>,
+        conversation_id: String,
         provider: Provider,
-        id: String,
         model: Option<String>,
         prompt: &str,
     ) {
@@ -2231,33 +1835,22 @@ impl Service {
                     engine::title::generate(provider, model.as_deref(), &prompt, &run.cancel)
                     && !run.cancel.load(Ordering::Acquire)
                 {
-                    let title = service
-                        .native_title(provider, &id)
-                        .unwrap_or_else(|| titles::save(provider, &id, &title).unwrap_or(title));
-                    service.publish_title(provider, id, title);
+                    service.publish_title(&conversation_id, title, false);
                 }
             });
     }
 
-    fn publish_title(&self, provider: Provider, id: String, title: String) {
-        let _ = self.update_conversation_title(provider, &id, &title);
-        let key = (provider, id);
-        {
-            let mut recent = self.0.recent_sessions.lock().unwrap();
-            let Some(session) = recent.get_mut(&key) else {
-                return;
-            };
-            if session.named && session.title == title {
-                return;
-            }
-            session.title.clone_from(&title);
-            session.named = true;
+    fn publish_title(&self, conversation_id: &str, title: String, force: bool) {
+        let updated = self
+            .update_conversation_title_if_unnamed(conversation_id, &title, force)
+            .unwrap_or(false);
+        if !updated {
+            return;
         }
         let runs = self.0.runs.lock().unwrap();
         for run in runs.values() {
             let mut state = run.edit(false);
-            let summary = &state.info.run;
-            if summary.provider == provider && summary.session_id.as_ref() == Some(&key.1) {
+            if state.info.run.conversation_id == conversation_id {
                 state.info.run.title.clone_from(&title);
             }
         }
@@ -2274,7 +1867,7 @@ impl Service {
         };
         let mut finished = Vec::new();
         let mut pending = Vec::new();
-        for run in runs.values() {
+        for run in runs.values().filter(|run| !run.helper_run) {
             let state = run.view.lock().unwrap();
             if let Some(ended) = state.finished {
                 if ended.elapsed() < Duration::from_secs(300) {
@@ -2282,11 +1875,13 @@ impl Service {
                 }
             } else {
                 matches.running.push(state.info.run.clone());
-                if !run.helper_run
-                    && !run.cancel.load(Ordering::Acquire)
+                if !run.cancel.load(Ordering::Acquire)
                     && let Some(approval) = state.approvals.front()
                 {
-                    pending.push(SessionAttention::for_approval(&state.info.run, &approval.display));
+                    pending.push(SessionAttention::for_approval(
+                        &state.info.run,
+                        &approval.display,
+                    ));
                 }
             }
         }
@@ -2296,12 +1891,14 @@ impl Service {
         matches.finished = finished.into_iter().take(25).map(|(_, run)| run).collect();
         matches
     }
+
     pub fn running(&self) -> Vec<RunSummary> {
         self.0
             .runs
             .lock()
             .unwrap()
             .values()
+            .filter(|run| !run.helper_run)
             .filter_map(|run| {
                 let state = run.view.lock().unwrap();
                 (state.info.status == Status::Running).then(|| state.info.run.clone())
@@ -2309,14 +1906,12 @@ impl Service {
             .collect()
     }
 
-    pub fn active_run(&self, provider: Provider, session_id: &str) -> Option<RunSummary> {
+    pub fn active_run(&self, conversation_id: &str) -> Option<RunSummary> {
         self.0.runs.lock().unwrap().values().find_map(|run| {
             let state = run.view.lock().unwrap();
             let summary = &state.info.run;
-            (state.info.status == Status::Running
-                && summary.provider == provider
-                && summary.session_id.as_deref() == Some(session_id))
-            .then(|| summary.clone())
+            (state.info.status == Status::Running && summary.conversation_id == conversation_id)
+                .then(|| summary.clone())
         })
     }
 
@@ -2331,19 +1926,29 @@ impl Service {
     }
 
     pub fn shutdown(&self) {
+        if self.0.restarting_for_update.swap(true, Ordering::Relaxed) {
+            return;
+        }
         let runs: Vec<_> = self.0.runs.lock().unwrap().values().cloned().collect();
-        for run in runs {
+        for run in &runs {
             run.stop();
+        }
+        // The worker stores the stopped turn before marking it finished.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline
+            && runs
+                .iter()
+                .any(|run| run.view.lock().unwrap().finished.is_none())
+        {
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 
     pub fn reserve_update_restart(&self) -> bool {
-        // A write helper keeps its lease until its process and evidence collection finish.
         let leases = self.0.workspaces.lock().unwrap();
         if !leases.is_empty() {
             return false;
         }
-        // Check and reserve under the same lock used to admit work from any client.
         let runs = self.0.runs.lock().unwrap();
         if runs
             .values()
@@ -2357,38 +1962,6 @@ impl Service {
     pub fn release_update_restart(&self) {
         self.0.restarting_for_update.store(false, Ordering::Relaxed);
     }
-}
-
-fn cached<T: Clone>(
-    cache: &Mutex<Catalog<T>>,
-    provider: Provider,
-    refresh: bool,
-    ttl: Duration,
-    read: impl FnOnce(Provider) -> Result<T, String>,
-) -> Result<T, String> {
-    let generation = {
-        let cache = cache.lock().unwrap();
-        if !refresh
-            && let Some((at, value)) = cache.entries.get(&provider)
-            && at.elapsed()
-                < if value.is_ok() {
-                    ttl
-                } else {
-                    Duration::from_secs(3)
-                }
-        {
-            return value.clone();
-        }
-        cache.generation
-    };
-    let value = read(provider);
-    let mut cache = cache.lock().unwrap();
-    if generation == cache.generation {
-        cache
-            .entries
-            .insert(provider, (Instant::now(), value.clone()));
-    }
-    value
 }
 
 impl Run {
@@ -2418,7 +1991,7 @@ impl Run {
         let operation = state.activity_operation(self.cancel.load(Ordering::Acquire));
         RunActivityStatus {
             id: state.info.run.id.clone(),
-            session_id: state.info.run.session_id.clone(),
+            conversation_id: state.info.run.conversation_id.clone(),
             status: state.info.status,
             waiting_for_input: matches!(
                 operation,
@@ -2452,6 +2025,21 @@ impl Run {
     #[allow(dead_code)]
     pub fn follow_up(&self, request: FollowUpRequest) -> Result<(), String> {
         self.follow_up_for_client(request, None)
+    }
+
+    pub(crate) fn follow_up_internal(&self, request: FollowUpRequest) -> Result<(), String> {
+        let images =
+            attachments::decode_uploads(request.images).map_err(|error| error.to_string())?;
+        self.follow_up_with_attachments_for_client(
+            request.mode,
+            request.provider,
+            request.prompt,
+            images,
+            Vec::new(),
+            request.options,
+            request.client_message_id,
+            None,
+        )
     }
 
     pub fn follow_up_for_client(
@@ -2507,11 +2095,8 @@ impl Run {
         client_message_id: Option<uuid::Uuid>,
         origin_client_id: Option<String>,
     ) -> Result<(), String> {
-        if self.helper_run || self.helper_lease_id.is_some() {
-            return Err(
-                "Helper turns must be resumed through the collaboration host with their scoped workspace lease"
-                    .into(),
-            );
+        if self.helper_lease_id.is_some() {
+            return Err("Scoped workspace lease runs cannot accept external follow-ups".into());
         }
         validate_message(&mut prompt, &images, &local_files)?;
         let mut state = self.edit(false);
@@ -2524,11 +2109,7 @@ impl Run {
                 return Ok(());
             }
         }
-        let active_provider = state
-            .info
-            .run
-            .active_provider
-            .unwrap_or(state.info.run.provider);
+        let active_provider = state.info.run.provider;
         let target_provider = provider.unwrap_or(active_provider);
         if target_provider != active_provider {
             mode = SendMode::Queue;
@@ -2634,11 +2215,7 @@ impl Run {
 
     pub fn steer_queued(&self, message_id: &str) -> Result<(), String> {
         let mut state = self.edit(false);
-        let active_provider = state
-            .info
-            .run
-            .active_provider
-            .unwrap_or(state.info.run.provider);
+        let active_provider = state.info.run.provider;
         if !active_provider.supports_steering() {
             return Err("此引擎支持排队发送。".into());
         }
@@ -2672,7 +2249,6 @@ impl Run {
                 .try_send(allow)
                 .map_err(|_| "CLI 已结束这次请求".into()),
             PendingApprovalReply::Options { reply, .. } => {
-                // Older clients only expose Allow and Decline. Never expand the scope.
                 let kind = if allow { "allow_once" } else { "reject_once" };
                 let mut matching = pending
                     .display
@@ -2748,11 +2324,6 @@ impl Run {
         let mut state = self.edit(false);
         state.changed = !self.cancel.swap(true, Ordering::AcqRel);
         drop(state);
-        if let Some(cid) = &self.collaboration_id
-            && let Some(host) = self.collaborations.upgrade()
-        {
-            host.parent_finished(cid, true);
-        }
     }
 }
 
@@ -2857,7 +2428,6 @@ impl State {
     }
 
     fn work_for(&mut self, has_item: impl Fn(&Work) -> bool) -> &mut Work {
-        // Work may finish after a steering message. Update its original position.
         if has_item(&self.info.work) {
             return &mut self.info.work;
         }
@@ -2906,7 +2476,7 @@ impl State {
         while let Some(index) = self.pending(SendMode::Queue) {
             let error = match self.info.status {
                 Status::Stopped => "运行已停止。",
-                Status::Complete => "CLI 未提供可续聊的会话 ID。",
+                Status::Complete => "上一条消息未返回续聊状态。",
                 _ => "上一条消息未完成。",
             };
             self.mark_unsent(index, error.into());

@@ -371,6 +371,8 @@ pub struct Transcript {
     pub agents: Option<Vec<work::Agent>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
     pub warning: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
@@ -381,17 +383,15 @@ pub struct TurnRequest {
     /// Trusted host-only mode. HTTP/remote requests cannot enable it.
     #[serde(skip)]
     pub materials_only: bool,
-    /// User authorization, scoped to this turn or this native session only.
+    /// Optional per-turn orchestration override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub collaboration: Option<crate::collaboration::Authorization>,
+    pub orchestration: Option<crate::orchestration::TurnOrchestration>,
     /// Host-only connector; untrusted HTTP input can never supply a capability token.
     #[serde(skip)]
-    pub helper_tools: Option<crate::collaboration::ToolConnection>,
+    pub helper_tools: Option<crate::orchestration::ToolConnection>,
     pub provider: Provider,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub conversation_provider: Option<Provider>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub conversation_session_id: Option<String>,
+    pub conversation_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub client_message_id: Option<uuid::Uuid>,
     #[serde(default)]

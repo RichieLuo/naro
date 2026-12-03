@@ -7,22 +7,48 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.*
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+
+@Composable
+internal fun ChatModelChangeNotice(change: ChatModelChange) {
+    val p = NaroTheme.colors
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(vertical = 4.dp), contentAlignment = Alignment.Center) {
+        val lineWidth = minOf(64.dp, maxWidth * .1f)
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            HorizontalDivider(Modifier.width(lineWidth), color = p.line)
+            Text(
+                tr(change.pattern).replace("{from}", change.from).replace("{to}", change.to),
+                Modifier.weight(1f, fill = false).testTag("conversation.modelChange"),
+                color = p.muted,
+                fontSize = 12.sp,
+                textAlign = TextAlign.Center,
+            )
+            HorizontalDivider(Modifier.width(lineWidth), color = p.line)
+        }
+    }
+}
 
 @Composable
 internal fun ChatMessage(
@@ -39,10 +65,6 @@ internal fun ChatMessage(
     val user = turn.role == "user"
     val entry = turn.entry
     val work = entry.optJSONObject("work")
-    val meta =
-        listOf(chatEngine(entry.s("provider").ifBlank { s.baseProvider }), entry.s("model"))
-            .filter { it.isNotBlank() }
-            .joinToString(" · ")
     val text = turn.text
     Column(
         Modifier.fillMaxWidth().padding(start = if (user) 26.dp else 0.dp),
@@ -115,7 +137,6 @@ internal fun ChatMessage(
                 }
             }
         } else {
-            ChatLabel(meta, 12, true, p.muted)
             work.rows("plan").forEach { step ->
                 ChatLabel(
                     (if (step.s("status") == "completed") "✓  " else "○  ") + step.s("step"),
@@ -142,23 +163,18 @@ internal fun ChatMessage(
                 if (offset > cursor)
                     ChatMarkdown(text.substring(cursor, offset), links, term, onFile)
                 cursor = offset
-                group.forEach { step ->
-                    val kind = step.s("kind")
-                    if (kind == "note") ChatMarkdown(step.s("text"), links, term, onFile)
-                    else
-                        ChatDisclosure(
-                            tr(
-                                when (kind) {
-                                    "reasoning",
-                                    "thinking" -> "思考"
-                                    "command" -> "命令"
-                                    "tool" -> "工具"
-                                    else -> "进度"
-                                }
-                            ) + " · " + tr(step.s("status")),
-                            step.s("text"),
-                            kind == "command",
-                        )
+                var index = 0
+                while (index < group.size) {
+                    val first = group[index]
+                    val start = index++
+                    if (first.s("kind") == "note") {
+                        ChatMarkdown(first.s("text"), links, term, onFile)
+                    } else {
+                        while (index < group.size && group[index].s("kind") != "note") index++
+                        key(first.s("id").ifBlank { "$offset:$start" }) {
+                            ChatWorkSteps(group.subList(start, index), links, term, onFile)
+                        }
+                    }
                 }
             }
             if (cursor < text.length) ChatMarkdown(text.substring(cursor), links, term, onFile)
@@ -201,6 +217,117 @@ internal fun ChatMessage(
             if (text.isNotBlank()) ChatCopy(text)
         }
     }
+}
+
+private fun JSONObject.isThinkingStep() = s("kind") == "reasoning" || s("kind") == "thinking"
+
+@Composable
+private fun ChatWorkSteps(
+    group: List<JSONObject>,
+    links: JSONObject?,
+    term: String,
+    onFile: (String) -> Unit,
+) {
+    val steps =
+        group.filter { step ->
+            if (step.isThinkingStep()) step.s("text").isNotBlank()
+            else step.s("text").isNotEmpty() || step.s("status") == "running"
+        }
+    if (steps.isEmpty()) return
+    val running = steps.lastOrNull { it.s("status") == "running" }
+    val commandsOnly = steps.all { it.s("kind") == "command" }
+    val summary =
+        when (running?.s("kind")) {
+            "command" -> "正在运行命令"
+            "tool" -> "正在使用工具"
+            "thinking",
+            "reasoning" -> "正在思考"
+            else ->
+                when {
+                    commandsOnly -> "运行了命令"
+                    steps.all { it.isThinkingStep() } -> "思考"
+                    else -> "工作过程"
+                }
+        }
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    val p = NaroTheme.colors
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(
+            Modifier.clickable(role = Role.Button) { expanded = !expanded }
+                .heightIn(min = 44.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            ChatIcon(if (expanded) "down" else "right", p.muted, 12.dp)
+            ChatLabel(tr(summary), 13, color = p.muted)
+            if (steps.size > 1)
+                ChatLabel(
+                    tr("{count} 项").replace("{count}", steps.size.toString()),
+                    12,
+                    color = p.muted,
+                )
+        }
+        if (expanded) {
+            Column(
+                Modifier.fillMaxWidth()
+                    .heightIn(max = 200.dp)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 11.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                steps.forEachIndexed { index, step ->
+                    if (index > 0) HorizontalDivider(color = p.line)
+                    ChatWorkStep(step, links, term, onFile)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ChatWorkStep(
+    step: JSONObject,
+    links: JSONObject?,
+    term: String,
+    onFile: (String) -> Unit,
+) {
+    val p = NaroTheme.colors
+    val kind = step.s("kind")
+    val label =
+        when (kind) {
+            "thinking",
+            "reasoning" -> "思考"
+            "tool" -> "工具"
+            "command" -> "命令"
+            else -> "进度"
+        }
+    val (status, color) =
+        when (val value = step.s("status")) {
+            "running" -> "进行中" to p.accent
+            "complete" -> "已完成" to p.muted
+            "failed" -> "未成功" to p.danger
+            "interrupted" -> "已中断" to p.muted
+            else -> value to p.muted
+        }
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        ChatLabel(tr(label), 13, true)
+        if (status.isNotEmpty()) ChatLabel(tr(status), 12, color = color)
+    }
+    val text = step.s("text")
+    if (step.isThinkingStep()) ChatMarkdown(text, links, term, onFile)
+    else if (text.isNotEmpty())
+        SelectionContainer {
+            Text(
+                chatHighlight(text, term, p),
+                fontFamily = if (kind == "command") FontFamily.Monospace else FontFamily.Default,
+                fontSize = 13.sp,
+                lineHeight = 19.sp,
+                color = p.ink,
+            )
+        }
 }
 
 @Composable

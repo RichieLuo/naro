@@ -19,6 +19,7 @@ mod syntax;
 mod thumbnails;
 mod ui;
 mod updates;
+mod usage_cache;
 #[cfg(target_os = "windows")]
 mod windows;
 mod workspace;
@@ -31,18 +32,21 @@ mod view_state;
 mod workspace_actions;
 
 use model_cache::*;
+use usage_cache::{UsageCache, UsageData};
 use view_state::*;
 
 use crate::{
     engine::{
-        self, CodexQuotaResetOutcome, CollaborationMode, Inventory, ModelCatalog, ModelOptions,
-        Project, Provider, QuestionAnswers, Quota, Session, Transcript, TurnRequest,
+        self, CodexQuotaResetOutcome, CollaborationMode, ModelCatalog, ModelOptions, Provider,
+        QuestionAnswers, Quota, Transcript, TurnRequest,
         usage::{UsagePeriod, UsageReport},
         work::AgentDetail,
     },
     service::{
-        Activity, AttentionError, AttentionRead, PermissionTarget, RunSummary, SendMode, Service,
-        SessionAttention, Snapshot, Status,
+        Activity, AttentionError, AttentionRead, CliImportCandidate, CliImportReport,
+        CliImportScanResult, ConversationPatch, ConversationSearchHit, ConversationSearchResponse,
+        NaroConversation, NaroProject, PermissionTarget, ProjectPatch, RunSummary, SendMode,
+        Service, SessionAttention, Snapshot, Status, WorkspaceSnapshot,
     },
     settings::{self, CliPathError, CliPaths, STATE_APP_ID},
     update,
@@ -153,15 +157,22 @@ pub fn run(service: Service, gateway: Gateway, startup: update::Startup) -> efra
 }
 
 enum Update {
-    Inventory(u64, Provider, Result<Inventory, String>),
+    Workspace(u64, Result<WorkspaceSnapshot, String>),
+    ProjectAdded(Result<NaroProject, String>),
+    ProjectUpdated(u64, Result<NaroProject, String>),
+    ProjectDeleted(u64, String, Result<(), String>),
+    ConversationUpdated(u64, Result<NaroConversation, String>),
+    ConversationDeleted(u64, String, Result<(), String>),
+    CliImportScanned(u64, Provider, Result<CliImportScanResult, String>),
+    CliImportCompleted(u64, Result<CliImportReport, String>),
     Models(
         ModelCatalogScope,
         Provider,
         uuid::Uuid,
         Result<ModelCatalog, String>,
     ),
-    Quota(Provider, Result<Quota, String>),
-    TokenUsage(Result<UsageReport, String>),
+    Quota(Provider, uuid::Uuid, Result<Quota, String>),
+    TokenUsage(uuid::Uuid, Result<UsageReport, String>),
     CodexQuotaReset(Result<CodexQuotaResetOutcome, String>),
     Transcript(
         u64,
@@ -171,8 +182,7 @@ enum Update {
     ),
     AgentDetail(uuid::Uuid, Result<AgentDetail, String>),
     Submitted(uuid::Uuid, Result<Option<RunSummary>, SendFailure>),
-    NativeAction(NativeRequest, Result<serde_json::Value, String>),
-    NativeSearch(u64, Result<serde_json::Value, String>),
+    SearchResults(u64, Result<ConversationSearchResponse, String>),
     Connected(Result<RemoteClient, String>),
     PairingStarted(Result<remote::PendingRemotePairing, String>),
     PairingPolled(String, Result<remote::PairingPollResult, String>),
@@ -209,10 +219,12 @@ struct Desktop {
     collaborations: collaboration::Collaborations,
     inbox: Receiver<(u64, Update)>,
     outbox: Sender<(u64, Update)>,
-    inventories: HashMap<Provider, Result<Inventory, String>>,
+    projects: Vec<NaroProject>,
+    conversations: Vec<NaroConversation>,
+    workspace_loading: bool,
+    workspace_error: Option<String>,
     models: HashMap<Provider, ModelCatalog>,
     model_catalogs: ModelCatalogCache,
-    inventory_pending: HashSet<Provider>,
     catalog_epoch: u64,
     running: Vec<RunSummary>,
     attention: Vec<SessionAttention>,
@@ -234,7 +246,7 @@ struct Desktop {
     history_serial: u64,
     parked_outgoing: HashMap<OutgoingConversation, ParkedOutgoing>,
     model_preferences: HashMap<Provider, ModelSelection>,
-    conversation_speeds: ConversationSpeeds,
+    conversation_preferences: ConversationPreferences,
     recent_run_snapshots: RecentRunSnapshots,
     clipboard: Rc<input::ComposerClipboard>,
     language: Language,
@@ -242,12 +254,12 @@ struct Desktop {
     send_mode: SendMode,
     epoch: u64,
     folder: PathBuf,
-    filters: Option<Provider>,
     search: String,
-    native_search: NativeSearch,
+    conversation_search: ConversationSearch,
+    cli_import: Option<CliImportState>,
     action_dialog: Option<ActionDialog>,
     action_serial: u64,
-    action_pending: HashMap<(Provider, String), u64>,
+    action_pending: bool,
     composer_focus: Option<egui::Id>,
     restore_composer_focus: bool,
     pair_dialog: bool,
@@ -256,8 +268,7 @@ struct Desktop {
     quota_dialog: bool,
     showing_account_quota: bool,
     quota_provider: Provider,
-    quotas: HashMap<Provider, UsageData<Quota>>,
-    token_usage: UsageData<UsageReport>,
+    usage_cache: UsageCache,
     token_period: UsagePeriod,
     codex_quota_reset: CodexQuotaReset,
     target_device_url: String,
@@ -345,10 +356,12 @@ impl Desktop {
             collaborations: collaboration::Collaborations::default(),
             inbox,
             outbox,
-            inventories: HashMap::new(),
+            projects: Vec::new(),
+            conversations: Vec::new(),
+            workspace_loading: false,
+            workspace_error: None,
             models,
             model_catalogs,
-            inventory_pending: HashSet::new(),
             catalog_epoch: 0,
             running: Vec::new(),
             attention: Vec::new(),
@@ -373,10 +386,7 @@ impl Desktop {
                 .storage
                 .and_then(|storage| eframe::get_value(storage, "model_preferences"))
                 .unwrap_or_default(),
-            conversation_speeds: cc
-                .storage
-                .and_then(|storage| eframe::get_value(storage, CONVERSATION_SPEEDS_STORAGE_KEY))
-                .unwrap_or_default(),
+            conversation_preferences: ConversationPreferences::restore(cc.storage),
             recent_run_snapshots: RecentRunSnapshots::default(),
             clipboard,
             language: cc
@@ -399,12 +409,12 @@ impl Desktop {
                 .and_then(|storage| storage.get_string("folder"))
                 .map(PathBuf::from)
                 .unwrap_or_default(),
-            filters: None,
             search: String::new(),
-            native_search: NativeSearch::default(),
+            conversation_search: ConversationSearch::default(),
+            cli_import: None,
             action_dialog: None,
             action_serial: 0,
-            action_pending: HashMap::new(),
+            action_pending: false,
             composer_focus: None,
             restore_composer_focus: false,
             pair_dialog: false,
@@ -413,8 +423,7 @@ impl Desktop {
             quota_dialog: false,
             showing_account_quota: false,
             quota_provider: Provider::Codex,
-            quotas: HashMap::new(),
-            token_usage: UsageData::default(),
+            usage_cache: UsageCache::restore(cc.storage),
             token_period: UsagePeriod::default(),
             codex_quota_reset: CodexQuotaReset::default(),
             target_device_url: String::new(),
@@ -472,21 +481,25 @@ impl eframe::App for Desktop {
         visuals.panel_fill.to_normalized_gamma_f32()
     }
 
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.service.shutdown();
+    }
+
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        if self.remote.is_none() {
+        if let Some(remote) = self.remote.clone() {
+            if !self.collaborations.is_remote_connected() {
+                self.collaborations.connect_remote(ctx, remote);
+            }
+        } else {
             self.collaborations.connect_local(
                 ctx,
-                self.gateway.local_url(),
-                &self.gateway.pairing_code(),
+                self.gateway.local_url().to_owned(),
+                self.gateway.pairing_code(),
             );
         }
-        let api = self
-            .remote
-            .as_ref()
-            .map(|api| collaboration::Api::Remote(api.clone()));
-        let privacy_generation = self.collaborations.privacy_generation;
-        self.collaborations.poll(ctx, api);
-        if self.collaborations.privacy_generation != privacy_generation {
+        let was_revoked = self.collaborations.access_revoked;
+        self.collaborations.poll(ctx);
+        if !was_revoked && self.collaborations.access_revoked {
             self.view.helper_authorization = collaboration::Draft::default();
             self.view.helper_forms = ui::HelperForms::default();
             self.files = files::FileViewer::default();
@@ -500,17 +513,19 @@ impl eframe::App for Desktop {
         self.clipboard.editor.set(None);
         self.language.apply(ctx);
         self.paint(ctx);
-        if self.model_catalogs.dirty
+        if (self.model_catalogs.dirty || self.usage_cache.dirty)
             && let Some(storage) = frame.storage_mut()
         {
-            // Save at completion/invalidation, not only at eframe's periodic autosave.
+            // Persist as soon as the report or its authorization changes.
             self.model_catalogs.persist(storage);
+            self.usage_cache.persist(storage);
             storage.flush();
         }
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         self.model_catalogs.persist(storage);
+        self.usage_cache.persist(storage);
         storage.set_string("relay_url", self.relay_url.clone());
         storage.set_string("language", self.language.code().to_owned());
         storage.set_string("appearance", self.appearance.code().to_owned());
@@ -520,11 +535,7 @@ impl eframe::App for Desktop {
             None => (&self.model_preferences, &self.folder),
         };
         eframe::set_value(storage, "model_preferences", preferences);
-        eframe::set_value(
-            storage,
-            CONVERSATION_SPEEDS_STORAGE_KEY,
-            &self.conversation_speeds,
-        );
+        self.conversation_preferences.persist(storage);
         if let Some(path) = folder.to_str() {
             storage.set_string("folder", path.to_owned());
         }

@@ -1,5 +1,4 @@
-//! Loopback-only authenticated API transport for conversation helpers.
-use super::options::Catalog;
+//! Loopback-only authenticated API transport for Naro Orchestration.
 use reqwest::{Method, blocking::Client, header};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -14,7 +13,6 @@ pub(in crate::desktop) struct LocalApi {
 }
 
 impl LocalApi {
-    // Background-thread only. Credentials are neither persisted nor sent off-machine.
     pub fn connect(address: &str, code: &str) -> Result<Self, String> {
         let base = url::Url::parse(address).map_err(|error| error.to_string())?;
         if base.scheme() != "http"
@@ -22,7 +20,7 @@ impl LocalApi {
             || !base.username().is_empty()
             || base.password().is_some()
         {
-            return Err("会话帮手只连接 Naro Gateway 的本机地址".into());
+            return Err("智能编排只连接 Naro Gateway 的本机地址".into());
         }
         let origin = base.origin().ascii_serialization();
         let http = Client::builder()
@@ -35,9 +33,9 @@ impl LocalApi {
         let response = http
             .post(base.join("/api/pair").map_err(|error| error.to_string())?)
             .header(header::ORIGIN, &origin)
-            .json(&json!({"code":code}))
+            .json(&json!({"code": code}))
             .send()
-            .map_err(|error| format!("无法连接 Naro 本机会话帮手 API：{error}"))?;
+            .map_err(|error| format!("无法连接 Naro 本机编排 API：{error}"))?;
         let cookie = response
             .headers()
             .get_all(header::SET_COOKIE)
@@ -84,26 +82,7 @@ impl LocalApi {
         decode(
             request
                 .send()
-                .map_err(|error| format!("Naro 会话帮手请求未确认：{error}"))?,
-        )
-    }
-
-    pub fn models(&self, provider: &str) -> Result<Catalog, String> {
-        let mut url = self.base.clone();
-        url.path_segments_mut()
-            .map_err(|_| "无效的 Gateway 地址")?
-            .clear()
-            .extend(["api", "models", provider]);
-        url.query_pairs_mut()
-            .append_pair("settings", "true")
-            .append_pair("refresh", "true");
-        decode(
-            self.http
-                .get(url)
-                .header(header::COOKIE, &self.cookie)
-                .header(header::ORIGIN, &self.origin)
-                .send()
-                .map_err(|error| error.to_string())?,
+                .map_err(|error| format!("Naro 编排请求未确认：{error}"))?,
         )
     }
 }
@@ -118,15 +97,11 @@ fn decode<T: DeserializeOwned>(response: reqwest::blocking::Response) -> Result<
             .or(value["message"].as_str())
             .map(str::to_owned)
             .unwrap_or_else(|| text.chars().take(1500).collect());
-        return Err(format!(
-            "{} · {}",
-            status.as_u16(),
-            if reason.is_empty() {
-                status.to_string()
-            } else {
-                reason
-            }
-        ));
+        return Err(if reason.is_empty() {
+            format!("请求失败（{}）", status.as_u16())
+        } else {
+            reason
+        });
     }
-    serde_json::from_str(&text).map_err(|error| format!("Naro 会话帮手响应格式无效：{error}"))
+    serde_json::from_str(&text).map_err(|error| format!("无法解析编排数据：{error}"))
 }

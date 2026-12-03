@@ -257,9 +257,9 @@ struct ConversationAgentDetailSheet: View {
     }
 
     var body: some View {
-        let path = model.destination.provider == "codex" ? model.sessionID.map {
-            "/sessions/codex/\(NaroClient.segment($0))/agents/\(NaroClient.segment(selected.id))"
-        } : nil
+        let path = model.sessionID.map {
+            "/conversations/\(NaroClient.segment($0))/agents/\(NaroClient.segment(selected.id))"
+        }
         VStack(spacing: 0) {
             header
             ScrollView {

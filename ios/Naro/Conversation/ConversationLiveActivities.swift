@@ -36,7 +36,8 @@ final class ConversationLiveActivities {
 
         init?(_ run: JSON) {
             guard let id = run["id"].optionalString, !id.isEmpty else { return nil }
-            self.init(id: id, sessionID: run["session_id"].optionalString, title: run["title"].optionalString)
+            let convID = run["conversation_id"].optionalString ?? run["session_id"].optionalString
+            self.init(id: id, sessionID: convID, title: run["title"].optionalString)
         }
     }
 
@@ -245,7 +246,7 @@ final class ConversationLiveActivities {
         let followUpPrompt = snapshot["follow_ups"].array.last {
             $0["delivery"].string == "sent"
         }?["prompt"].optionalString
-        let sessionID = snapshot["session_id"].optionalString ?? old.state.sessionID
+        let sessionID = snapshot["conversation_id"].optionalString ?? snapshot["session_id"].optionalString ?? old.state.sessionID
         let namedSession = acceptedRuns[activity.id].flatMap { $0.sessionID == nil ? nil : $0.title }
         let state = NaroActivityAttributes.ContentState(
             phase: phase, runID: snapshot["id"].optionalString ?? old.state.runID,

@@ -2,9 +2,8 @@ use super::{HistoryError, SendFailure};
 pub(super) use crate::web::REMOTE_FILE_ACCESS_DENIED;
 use crate::{
     engine::{
-        CodexQuotaResetOutcome, CollaborationMode, Inventory, Message, Model, ModelCatalog,
-        ModelOptions, PermissionChoice, Provider, QuestionAnswers, Quota, Session, SessionAction,
-        Transcript, TurnRequest,
+        CodexQuotaResetOutcome, CollaborationMode, Message, Model, ModelCatalog, ModelOptions,
+        PermissionChoice, Provider, QuestionAnswers, Quota, Transcript, TurnRequest,
         attachments::{
             HistoryImage, ImageAttachment, ImageUpload, MAX_IMAGE_SOURCE_BYTES, UserAttachment,
             decode_uploads,
@@ -14,8 +13,10 @@ use crate::{
     },
     file_preview::MAX_FILE_BYTES,
     service::{
-        Activity, AttentionRead, FollowUpRequest, PermissionTarget, RunSummary, SendMode,
-        SessionAttention, Snapshot,
+        Activity, AttentionRead, ConversationOccurrencesResponse, ConversationPatch,
+        ConversationSearchResponse, FollowUpRequest, NaroConversation, NaroProject,
+        PermissionTarget, ProjectPatch, RunSummary, SendMode, SessionAttention, Snapshot,
+        WorkspaceSnapshot,
     },
     web,
 };
@@ -55,7 +56,7 @@ struct Connection {
     name: String,
     session_token: Option<HeaderValue>,
     cookie: HeaderValue,
-    history: Mutex<VecDeque<(Provider, String, Transcript)>>,
+    history: Mutex<VecDeque<(String, Transcript)>>,
 }
 
 #[derive(Clone, Debug)]
@@ -334,11 +335,74 @@ impl RemoteClient {
         super::ModelCatalogScope::remote(self.address(), self.0.cookie.as_bytes())
     }
 
-    pub fn inventory(&self, provider: Provider, force: bool) -> Result<Inventory, String> {
+    pub(super) fn usage_scope(&self) -> super::ModelCatalogScope {
+        // Renewal changes the expiry, nonce and signature. The authenticated client
+        // ID and revocation epoch still identify the same pairing across launches.
+        let cookie = self.0.cookie.as_bytes();
+        let pairing = if cookie.starts_with(b"naro_device_v2=v2.") {
+            cookie.rsplitn(4, |&byte| byte == b'.').nth(3).unwrap_or(cookie)
+        } else {
+            cookie
+        };
+        super::ModelCatalogScope::remote(self.address(), pairing)
+    }
+
+    pub fn workspace_snapshot(&self, include_archived: bool) -> Result<WorkspaceSnapshot, String> {
         read_json(send(
-            self.get(&["sessions", provider_name(provider)])
-                .query(&[("refresh", force)]),
+            self.get(&["workspace"])
+                .query(&[("archived", include_archived)]),
         )?)
+    }
+
+    pub fn ensure_project(
+        &self,
+        path: &std::path::Path,
+        name: Option<&str>,
+    ) -> Result<NaroProject, String> {
+        read_json(self.post(
+            &["projects"],
+            &json!({"path": path.to_string_lossy(), "name": name}),
+        )?)
+    }
+
+    pub fn update_project(
+        &self,
+        id: &str,
+        patch: &ProjectPatch,
+    ) -> Result<NaroProject, String> {
+        let req = self
+            .request(Method::PATCH, &["projects", id])
+            .header(header::ORIGIN, self.0.origin.as_str())
+            .json(patch);
+        read_json(send(req)?)
+    }
+
+    pub fn delete_project(&self, id: &str) -> Result<(), String> {
+        let req = self
+            .request(Method::DELETE, &["projects", id])
+            .header(header::ORIGIN, self.0.origin.as_str());
+        send(req)?;
+        Ok(())
+    }
+
+    pub fn update_conversation(
+        &self,
+        id: &str,
+        patch: &ConversationPatch,
+    ) -> Result<NaroConversation, String> {
+        let req = self
+            .request(Method::PATCH, &["conversations", id])
+            .header(header::ORIGIN, self.0.origin.as_str())
+            .json(patch);
+        read_json(send(req)?)
+    }
+
+    pub fn delete_conversation(&self, id: &str) -> Result<(), String> {
+        let req = self
+            .request(Method::DELETE, &["conversations", id])
+            .header(header::ORIGIN, self.0.origin.as_str());
+        send(req)?;
+        Ok(())
     }
 
     pub fn models(&self, provider: Provider, force: bool) -> Result<ModelCatalog, String> {
@@ -355,23 +419,13 @@ impl RemoteClient {
         })
     }
 
-    // Collaboration uses the same authenticated route, origin, response bounds and privacy
+    // Orchestration uses the same authenticated route, origin, response bounds and privacy
     // errors as the ordinary remote workspace. No local credentials cross this connection.
     pub(super) fn collaboration_get<T: DeserializeOwned>(
         &self,
         path: &[&str],
     ) -> Result<T, String> {
-        read_json(send_collaboration(self.get(path))?)
-    }
-
-    pub(super) fn collaboration_models(
-        &self,
-        provider: &str,
-    ) -> Result<super::collaboration::options::Catalog, String> {
-        read_json(send_collaboration(
-            self.get(&["models", provider])
-                .query(&[("settings", true), ("refresh", true)]),
-        )?)
+        read_json(send_with_access_status(self.get(path))?)
     }
 
     pub(super) fn collaboration_post<T: DeserializeOwned>(
@@ -379,15 +433,15 @@ impl RemoteClient {
         path: &[&str],
         body: &Value,
     ) -> Result<T, String> {
-        read_json(send_collaboration(self.post_request(path, body))?)
+        read_json(send_with_access_status(self.post_request(path, body))?)
     }
 
     pub fn quota(&self, provider: Provider) -> Result<Quota, String> {
-        read_json(send(self.get(&["quotas", provider_name(provider)]))?)
+        read_json(send_with_access_status(self.get(&["quotas", provider_name(provider)]))?)
     }
 
     pub fn token_usage(&self) -> Result<UsageReport, String> {
-        read_json(send(self.get(&["usage"]))?)
+        read_json(send_with_access_status(self.get(&["usage"]))?)
     }
 
     pub fn git_status(&self, cwd: &std::path::Path) -> Result<crate::git::GitStatus, String> {
@@ -508,48 +562,45 @@ impl RemoteClient {
     ) -> Result<(), String> {
         self.post(
             &["permissions", provider_name(provider)],
-            &json!({"session_id": target.session_id, "run_id": target.run_id, "permission_mode": mode}),
+            &json!({"conversation_id": target.conversation_id, "run_id": target.run_id, "permission_mode": mode}),
         )?;
         Ok(())
     }
 
-    pub fn cached_transcript(&self, provider: Provider, id: &str) -> Option<Transcript> {
+    pub fn cached_transcript(&self, id: &str) -> Option<Transcript> {
         let mut entries = self.0.history.lock().unwrap();
-        let index = entries
-            .iter()
-            .position(|(p, key, _)| *p == provider && key == id)?;
+        let index = entries.iter().position(|(key, _)| key == id)?;
         let entry = entries.remove(index)?;
-        let transcript = entry.2.clone();
+        let transcript = entry.1.clone();
         entries.push_back(entry);
         Some(transcript)
     }
 
-    pub fn remember_history(&self, provider: Provider, id: &str, transcript: &Transcript) {
+    pub fn remember_history(&self, id: &str, transcript: &Transcript) {
         let mut entries = self.0.history.lock().unwrap();
-        entries.retain(|(p, key, _)| *p != provider || key != id);
-        entries.push_back((provider, id.to_owned(), transcript.clone()));
-        if entries.len() > 12 {
+        entries.retain(|(key, _)| key != id);
+        entries.push_back((id.to_owned(), transcript.clone()));
+        if entries.len() > 16 {
             entries.pop_front();
         }
     }
 
-    pub fn forget_history(&self, provider: Provider, id: &str) {
+    pub fn forget_history(&self, id: &str) {
         self.0
             .history
             .lock()
             .unwrap()
-            .retain(|(p, key, _)| *p != provider || key != id);
+            .retain(|(key, _)| key != id);
     }
 
     pub fn history(
         &self,
-        provider: Provider,
         id: &str,
         refresh: bool,
         since: Option<&str>,
-    ) -> Result<(Session, Option<Transcript>, Option<RunSummary>), HistoryError> {
+    ) -> Result<(NaroConversation, Option<Transcript>, Option<RunSummary>), HistoryError> {
         let mut request = self
-            .get(&["sessions", provider_name(provider), id])
+            .get(&["conversations", id])
             .query(&[("refresh", refresh)]);
         if !refresh && let Some(since) = since {
             request = request.query(&[("since", since)]);
@@ -577,57 +628,42 @@ impl RemoteClient {
                     || report.warning.is_some()
             })
             .map(Transcript::from);
-        Ok((history.session, transcript, history.active))
+        Ok((history.conversation, transcript, history.active))
     }
 
     pub fn agent_detail(
         &self,
-        provider: Provider,
-        session_id: &str,
+        conversation_id: &str,
         agent_id: &str,
     ) -> Result<AgentDetail, String> {
         read_json(send(self.get(&[
-            "sessions",
-            provider_name(provider),
-            session_id,
+            "conversations",
+            conversation_id,
             "agents",
             agent_id,
         ]))?)
     }
 
-    pub fn session_action(
+    pub fn search_conversations(
         &self,
-        session: &Session,
-        action: &SessionAction,
-    ) -> Result<Value, String> {
-        read_json(self.post(
-            &[
-                "sessions",
-                provider_name(session.provider),
-                &session.id,
-                "actions",
-            ],
-            action,
-        )?)
-    }
-
-    pub fn search(&self, provider: Provider, query: &str, archived: bool) -> Result<Value, String> {
+        query: &str,
+        archived: bool,
+    ) -> Result<ConversationSearchResponse, String> {
         read_json(send(
-            self.get(&["search", provider_name(provider)])
+            self.get(&["conversations", "search"])
                 .query(&[("q", query)])
                 .query(&[("archived", archived)]),
         )?)
     }
 
-    pub fn occurrences(&self, session: &Session, query: &str) -> Result<Value, String> {
+    pub fn occurrences(
+        &self,
+        conversation_id: &str,
+        query: &str,
+    ) -> Result<ConversationOccurrencesResponse, String> {
         read_json(send(
-            self.get(&[
-                "sessions",
-                provider_name(session.provider),
-                &session.id,
-                "occurrences",
-            ])
-            .query(&[("q", query)]),
+            self.get(&["conversations", conversation_id, "occurrences"])
+                .query(&[("q", query)]),
         )?)
     }
 
@@ -640,11 +676,8 @@ impl RemoteClient {
         target: &SessionAttention,
         read: &AttentionRead,
     ) -> Result<(), String> {
-        if let Some(id) = target.session_id.as_deref() {
-            self.post(
-                &["sessions", provider_name(target.provider), id, "attention"],
-                read,
-            )?;
+        if !target.conversation_id.is_empty() {
+            self.post(&["conversations", &target.conversation_id, "attention"], read)?;
         } else {
             self.post(&["runs", &target.run_id, "attention"], read)?;
         }
@@ -964,7 +997,7 @@ fn send(request: RequestBuilder) -> Result<Response, String> {
     check_response(request.send().map_err(|_| CONNECTION_ERROR)?)
 }
 
-fn send_collaboration(request: RequestBuilder) -> Result<Response, String> {
+fn send_with_access_status(request: RequestBuilder) -> Result<Response, String> {
     let response = request.send().map_err(|_| CONNECTION_ERROR)?;
     let status = response.status();
     check_response(response).map_err(|error| {
@@ -1150,7 +1183,7 @@ struct QuotaReset {
 
 #[derive(Deserialize)]
 struct History {
-    session: Session,
+    conversation: NaroConversation,
     transcript: Option<RemoteTranscript>,
     active: Option<RunSummary>,
 }
@@ -1161,6 +1194,7 @@ struct RemoteTranscript {
     #[serde(default)]
     agents: Option<Vec<Agent>>,
     model: Option<String>,
+    reasoning_effort: Option<String>,
     warning: Option<String>,
     revision: Option<String>,
 }
@@ -1237,6 +1271,7 @@ impl From<RemoteTranscript> for Transcript {
             messages,
             agents: history.agents,
             model: history.model,
+            reasoning_effort: history.reasoning_effort,
             warning: history.warning,
             revision: history.revision,
         }

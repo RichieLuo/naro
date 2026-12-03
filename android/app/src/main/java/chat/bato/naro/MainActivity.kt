@@ -10,6 +10,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.layout
@@ -53,7 +54,14 @@ class MainActivity : ComponentActivity() {
             androidx.lifecycle.ViewModelProvider(this)[ChatSessionsViewModel::class.java]
         setContent {
             val api = directory.client
-            SideEffect { chatSessions.selectScope(api?.cacheScope) }
+            val workspaces = rememberSaveableStateHolder()
+            val cacheScope = api?.cacheScope
+            val deviceAddresses = directory.devices.map { it.address }
+            LaunchedEffect(cacheScope, deviceAddresses, directory.loggedIn) {
+                chatSessions.forgetUnpaired(directory::clientForScope).forEach(workspaces::removeState)
+            }
+            var sidebarOpen by rememberSaveable { mutableStateOf(false) }
+            var route by rememberSaveable { mutableStateOf("") }
             val inventory = remember(api, api?.cacheScope) { api?.let(::SidebarInventory) }
             CompositionLocalProvider(
                 LocalAppActive provides foreground,
@@ -61,15 +69,13 @@ class MainActivity : ComponentActivity() {
             ) {
                 NaroAppearance(prefs) {
                     RunNotifications.Permission()
-                    key(api?.cacheScope) {
-                        var route by rememberSaveable { mutableStateOf("") }
+                    workspaces.SaveableStateProvider(cacheScope ?: "pairing") {
                         var target by rememberSaveable { mutableStateOf<ConversationTarget?>(null) }
                         var draftEpoch by rememberSaveable { mutableIntStateOf(0) }
-                        var drawer by remember { mutableStateOf(false) }
                         val focus = LocalFocusManager.current
                         val open: (String) -> Unit = { page ->
                             focus.clearFocus()
-                            drawer = false
+                            sidebarOpen = false
                             if (page == "new") {
                                 target =
                                     target?.let {
@@ -94,7 +100,7 @@ class MainActivity : ComponentActivity() {
                             notificationTarget?.let { (scope, selected) ->
                                 if (scope == api?.cacheScope) {
                                     route = ""
-                                    drawer = false
+                                    sidebarOpen = false
                                     target = selected
                                     notificationTarget = null
                                 }
@@ -127,11 +133,11 @@ class MainActivity : ComponentActivity() {
                                 if (api == null) PairingHome(directory) { open("settings") }
                                 else
                                     PhoneSidebar(
-                                        drawer,
+                                        sidebarOpen,
                                         enabled = route.isEmpty(),
                                         onChange = {
-                                            if (it) focus.clearFocus()
-                                            drawer = it
+                                            focus.clearFocus()
+                                            sidebarOpen = it
                                         },
                                         panel = {
                                             SessionSidebar(
@@ -143,13 +149,19 @@ class MainActivity : ComponentActivity() {
                                                             (it.id.isEmpty() && it.liveId.isEmpty())
                                                     )
                                                         draftEpoch++
+                                                    focus.clearFocus()
                                                     target = it
-                                                    drawer = false
+                                                    sidebarOpen = false
                                                 },
-                                                { drawer = false },
+                                                {
+                                                    focus.clearFocus()
+                                                    sidebarOpen = false
+                                                },
                                                 { open("settings") },
-                                                { open("devices") },
+                                                { route = "add-device" },
                                                 open,
+                                                directory = directory,
+                                                open = sidebarOpen,
                                             )
                                         },
                                     ) {
@@ -159,7 +171,7 @@ class MainActivity : ComponentActivity() {
                                                 target,
                                                 {
                                                     focus.clearFocus()
-                                                    drawer = true
+                                                    sidebarOpen = true
                                                 },
                                                 open,
                                                 { selected ->
@@ -172,7 +184,7 @@ class MainActivity : ComponentActivity() {
                                                     target = selected
                                                 },
                                                 prefs.sendMode,
-                                                visible = route.isEmpty() && !drawer && foreground,
+                                                visible = route.isEmpty() && !sidebarOpen && foreground,
                                                 draftEpoch = draftEpoch,
                                             )
                                         }
@@ -183,6 +195,7 @@ class MainActivity : ComponentActivity() {
                             when {
                                 route == "settings" -> SettingsScreen(directory, close)
                                 route == "devices" -> DeviceList(directory, close)
+                                route == "add-device" -> DeviceList(directory, close, adding = true)
                                 route.isNotEmpty() && api != null ->
                                     ToolScreen(route, api, target, close)
                             }

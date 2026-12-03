@@ -92,19 +92,17 @@ final class ConversationCollaborationStore {
         refreshing = true
         defer { refreshing = false }
         do {
-            let reply = try await client.request("/collaborations", quiet: true)
+            let reply = try await client.request("/orchestration/runs", quiet: true)
             guard current(scope, revision), !Task.isCancelled else { return }
-            guard reply == .list(reply.array), reply.array.allSatisfy({ !$0["id"].string.isEmpty }) else { return }
+            guard reply == .list(reply.array) else { return }
+            let mapped: [ConversationCollaboration] = reply.array.compactMap { Self.projectRunSnapshot($0) }
             let previous = Dictionary(records.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-            records = reply.array.map { value in
-                let next = ConversationCollaboration(data: value)
+            records = mapped.map { next in
                 if let old = previous[next.id], old.revision > next.revision { return old }
                 return next
             }
             rememberMembers(); error = nil; accessError = nil
-            if !profilesLoaded {
-                await loadSavedProfiles()
-            }
+            profilesLoaded = true
         } catch is CancellationError {
         } catch {
             if revoked(error, scope: scope, revision: revision) { return }
@@ -120,23 +118,10 @@ final class ConversationCollaborationStore {
         let request = configurationRevision
         configurationError = nil
         do {
-            async let helpers = client.request("/collaboration-capabilities", quiet: true)
-            async let native = client.request("/helper-options-capabilities", quiet: true)
-            let (capabilities, permissions) = try await (helpers, native)
+            let cfg = try await client.request("/orchestration/settings", quiet: true)
             guard current(scope, revision), request == configurationRevision, !Task.isCancelled else { return }
-            self.capabilities = capabilities
-            self.permissions = permissions
-            var query = ["settings": "true"]
-            if refresh { query["refresh"] = "true" }
-            for provider in ["claude", "codex", "antigravity"] {
-                if let result = try? await client.request("/models/" + NaroClient.segment(provider), query: query, quiet: true),
-                   current(scope, revision), request == configurationRevision {
-                    let catalog: JSON = result == .list(result.array) ? ["models": result] : result
-                    if catalog["models"] == .list(catalog["models"].array) {
-                        catalogs[provider] = catalog
-                    }
-                }
-            }
+            self.capabilities = cfg
+            self.permissions = cfg
         } catch is CancellationError {
         } catch {
             if revoked(error, scope: scope, revision: revision) { return }
@@ -145,21 +130,49 @@ final class ConversationCollaborationStore {
     }
 
     func loadSavedProfiles() async {
-        resetScopeIfNeeded()
-        guard client.paired, client.collaborationRemoteAccessAllowed != false else { return }
-        let scope = scope, revision = accessRevision
-        do {
-            let reply = try await client.request("/helper-profiles", quiet: true)
-            guard current(scope, revision), accessError == nil, !Task.isCancelled else { return }
-            if reply == .list(reply.array) {
-                savedProfiles = reply.array.map(ConversationHelperProfile.init)
-                profilesLoaded = true
-                profileError = nil
-            }
-        } catch {
-            if revoked(error, scope: scope, revision: revision) { return }
-            if current(scope, revision), !(error is CancellationError) { profileError = error.localizedDescription }
+        profilesLoaded = true
+    }
+
+    private static func projectRunSnapshot(_ snap: JSON) -> ConversationCollaboration? {
+        let run = snap["run"]
+        let runID = run["id"].string
+        guard !runID.isEmpty else { return nil }
+        let dispatches = snap["dispatches"].array.filter { !$0["cleared"].bool }.map { d -> JSON in
+            let title = d["title"].string.isEmpty ? d["spec"].string : d["title"].string
+            let note = d["progress_note"].optionalString
+            let goalText = (note != nil && !(note?.isEmpty ?? true)) ? "\(title)\n\(note!)" : title
+            return [
+                "id": d["id"],
+                "status": d["status"],
+                "goal": .text(goalText),
+                "output": d["summary"].string.isEmpty ? d["output"] : d["summary"],
+                "error": d["error"],
+                "session_id": d["worker_session_id"],
+                "run_id": d["worker_run_id"],
+                "reported_model": d["reported_model"],
+                "approval": d["approval"],
+                "question": d["question"],
+                "profile": [
+                    "id": d["id"],
+                    "name": d["title"],
+                    "provider": d["provider"],
+                    "model": d["model"],
+                ],
+                "attempts": .list([]),
+            ]
         }
+        return ConversationCollaboration(data: [
+            "id": .text(runID),
+            "parent_provider": run["coordinator_provider"],
+            "parent_session_id": run["coordinator_session_id"],
+            "parent_run_id": run["coordinator_run_id"],
+            "cwd": run["cwd"],
+            "scope": .text("session"),
+            "status": run["status"],
+            "revision": run["revision"],
+            "authorization": ["enabled": true, "scope": .text("session"), "profiles": .list([])],
+            "helpers": .list(dispatches),
+        ])
     }
 
     func saveProfile(_ profile: ConversationHelperProfile) async throws {
@@ -218,22 +231,27 @@ final class ConversationCollaborationStore {
         mutations[key] = mutation
         mutating = true
         defer { mutating = false }
+        let mappedAction: String
+        switch action {
+        case "stop": mappedAction = "stop_run"
+        case "stop_helper": mappedAction = "stop_worker"
+        case "answer": mappedAction = "answer_question"
+        default: mappedAction = action
+        }
+        var orchBody: [String: JSON] = ["action": .text(mappedAction), "run_id": .text(id)]
+        if let hid = fields["helper_id"] { orchBody["dispatch_id"] = hid }
+        if let aid = fields["approval_id"] { orchBody["approval_id"] = aid }
+        if let allow = fields["allow"] { orchBody["allow"] = allow }
+        if let opt = fields["option_id"] { orchBody["option_id"] = opt }
+        if let qid = fields["question_id"] { orchBody["question_id"] = qid }
+        if let ans = fields["answers"] { orchBody["answers"] = ans }
         do {
-            let reply = try await client.request("/collaborations/" + NaroClient.segment(id) + "/actions", body: mutation.body)
+            _ = try await client.request("/orchestration/actions", body: orchBody)
             guard current(scope, revision), !Task.isCancelled else { throw CancellationError() }
-            let next = ConversationCollaboration(data: reply)
-            if reply["redacted"].bool {
-                invalidate(reply["error"].optionalString ?? "远程访问已关闭")
-            }
-            if accessError == nil {
-                if let index = records.firstIndex(where: { $0.id == id }) {
-                    if next.revision >= records[index].revision { records[index] = next }
-                } else { records.append(next) }
-                rememberMembers()
-            }
             if action == "stop" { safetyControls.removeAll { $0.id == id } }
             mutations[key] = nil; error = nil
-            return next
+            await refresh()
+            return record(id) ?? ConversationCollaboration(data: ["id": .text(id), "status": .text("active"), "helpers": .list([])])
         } catch {
             if revoked(error, scope: scope, revision: revision) { throw error }
             if current(scope, revision) {

@@ -8,6 +8,7 @@ export function createScanner({
   connectionAddress,
   parseV2Invite,
   startRemoteInvitePairing,
+  navigateDevice,
   getPaired,
 }) {
   let scanSession = null;
@@ -88,12 +89,12 @@ export function createScanner({
               if (url.origin === location.origin && url.pathname === location.pathname) {
                 void startRemoteInvitePairing(parseV2Invite(url.href));
               } else {
-                location.assign(url.href);
+                navigateDevice(url);
               }
               return;
             }
             if (!(getPaired() && url.origin === location.origin && url.pathname === location.pathname)) {
-              location.assign(url.href);
+              navigateDevice(url);
             }
             return;
           }

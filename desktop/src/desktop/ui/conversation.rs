@@ -6,7 +6,7 @@ impl Desktop {
         let language = Language::in_ui(ui);
         ui.label(RichText::new(language.text("新建会话")).size(31.));
         ui.label(
-            RichText::new("直接发送即可开始普通对话；输入区可选允许当前智能体按需使用帮手。")
+            RichText::new("选择项目目录和执行引擎，直接发送即可开始对话；对话过程中可随时切换引擎与模型。")
                 .small()
                 .color(palette.muted),
         );
@@ -44,7 +44,7 @@ impl Desktop {
                     .view
                     .project_id
                     .as_deref()
-                    .and_then(|id| self.codex_project(id));
+                    .and_then(|id| self.project_by_id(id));
                 let title = project
                     .map(|project| project.name.as_str())
                     .or(name.as_deref())
@@ -104,9 +104,7 @@ impl Desktop {
                         .set_title(language.text("选择 Naro 的工作目录"))
                         .pick_folder()
                 {
-                    if !project.is_some_and(|project| {
-                        project.roots.iter().any(|root| path.starts_with(root))
-                    }) {
+                    if !project.is_some_and(|project| path.starts_with(&project.root_path)) {
                         self.view.project_id = None;
                     }
                     self.view.clear_startup_settings();
@@ -131,25 +129,10 @@ impl Desktop {
                     );
                     if button.clicked() && !active {
                         self.view.clear_startup_settings();
-                        self.view.project_id = None;
                         self.select_target_provider(ctx, provider);
                     }
                 }
             });
-            ui.add_space(10.);
-            egui::CollapsingHeader::new(language.text("更多设置"))
-                .id_salt(("startup settings", self.epoch, self.view.provider))
-                .default_open(false)
-                .show(ui, |ui| {
-                    let local_cwd = self.remote.is_none().then_some(self.folder.as_path());
-                    startup_settings(
-                        ui,
-                        &mut self.view.startup,
-                        self.view.provider,
-                        true,
-                        local_cwd,
-                    )
-                });
         });
     }
 
@@ -189,7 +172,24 @@ impl Desktop {
         }
         let agents = self.view.agents();
         let mut selected_agent = None;
-        for (index, entry) in self.view.transcript.messages.iter().enumerate().skip(shown) {
+        let mut models = ConversationModels::default();
+        let history = &self.view.transcript.messages;
+        for (index, entry) in history.iter().enumerate() {
+            if self
+                .view
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.renders_saved_message(entry))
+            {
+                continue;
+            }
+            let change = models.record_history(history, index, self.view.provider);
+            if index < shown {
+                continue;
+            }
+            if let Some(change) = change.filter(|_| index > shown) {
+                render_model_change(ui, &self.models, change);
+            }
             ui.push_id(("message", index), |ui| match entry.role {
                 Role::User => {
                     self.thumbnails.show(
@@ -201,11 +201,6 @@ impl Desktop {
                     render_prompt(ui, &entry.text);
                 }
                 Role::Assistant => {
-                    render_reply_meta(
-                        ui,
-                        entry.provider.or(Some(self.view.provider)),
-                        entry.model.as_deref(),
-                    );
                     let file_links = ReplyFileLinks::new(cwd, self.remote.as_ref(), &entry.work);
                     for step in entry
                         .work
@@ -247,7 +242,7 @@ impl Desktop {
         if let Some(agent) = selected_agent {
             self.view.agent_inspection = Some(AgentInspection::new(agent));
         }
-        self.render_live(ui);
+        self.render_live(ui, &mut models);
         if self.view.unavailable_attention_reply.is_some() {
             ui.label(
                 RichText::new(language.text("回复已完成，原会话未保存"))
@@ -264,7 +259,7 @@ impl Desktop {
         {
             ui.label(RichText::new(language.text(&error.message)).color(palette.danger));
         }
-        self.render_outgoing(ui);
+        self.render_outgoing(ui, &models);
         if self.view.run.is_some() && self.view.snapshot.is_none() {
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new().size(14.).color(palette.accent));
@@ -275,10 +270,19 @@ impl Desktop {
                 );
             });
         }
-        self.conversation_collaboration(ui);
+        // Smart Teams / Orchestration dock hidden in this version.
+        if self.view.preview_model_change
+            && let Some(change) = models.change_to(
+                self.view.target_provider,
+                self.view
+                    .selected_model(self.models.get(&self.view.target_provider)),
+            )
+        {
+            render_model_change(ui, &self.models, change);
+        }
     }
 
-    pub(super) fn render_outgoing(&mut self, ui: &mut Ui) {
+    pub(super) fn render_outgoing(&mut self, ui: &mut Ui, models: &ConversationModels) {
         let mut edit = None;
         let mut retry = None;
         for message in &self.view.outgoing {
@@ -291,6 +295,12 @@ impl Desktop {
                     .is_some_and(|snapshot| message.visible_in(snapshot))
             {
                 continue;
+            }
+            if message.failure.is_none()
+                && let Some(change) =
+                    models.change_to(message.provider, message.options.model.as_deref())
+            {
+                render_model_change(ui, &self.models, change);
             }
             ui.push_id(("outgoing", message.id), |ui| {
                 let images: Vec<_> = message
@@ -331,7 +341,7 @@ impl Desktop {
         }
     }
 
-    pub(super) fn render_live(&mut self, ui: &mut Ui) {
+    fn render_live(&mut self, ui: &mut Ui, models: &mut ConversationModels) {
         let palette = Palette::of(ui);
         let language = Language::in_ui(ui);
         let Some(snapshot) = &self.view.snapshot else {
@@ -385,6 +395,16 @@ impl Desktop {
         let mut selected_agent = None;
         for (after, prompt, images, files, image_start) in std::iter::once(first).chain(follow_ups)
         {
+            let reply = replies.iter().find(|reply| reply.after == after);
+            if let Some(reply) = reply
+                && !(after.is_none() && initial_delivery_unconfirmed(snapshot))
+                && let Some(change) = models.record(
+                    reply.provider.unwrap_or(snapshot.run.provider),
+                    reply.model.as_deref(),
+                )
+            {
+                render_model_change(ui, &self.models, change);
+            }
             ui.push_id((&snapshot.run.id, after), |ui| {
                 let delivery_unconfirmed =
                     after.is_none() && initial_delivery_unconfirmed(snapshot);
@@ -428,10 +448,7 @@ impl Desktop {
                         );
                     }
                 }
-                if let Some(reply) = replies.iter().find(|reply| reply.after == after) {
-                    if !reply.text.is_empty() || !reply.work.is_empty() {
-                        render_reply_meta(ui, reply.provider, reply.model.as_deref());
-                    }
+                if let Some(reply) = reply {
                     if let Some(agent) = render_reply(
                         ui,
                         &mut self.markdown,
@@ -562,7 +579,7 @@ impl Desktop {
             None
         };
         let running = snapshot.status == Status::Running && !self.view.stopping;
-        let active_provider = snapshot.run.active_provider.unwrap_or(snapshot.run.provider);
+        let active_provider = snapshot.run.provider;
         let can_steer = active_provider.supports_steering();
         let mut action = None;
         surface(palette, palette.soft, Margin::symmetric(11, 7))
@@ -620,9 +637,8 @@ impl Desktop {
                                                 .join(" ");
                                             ui.add(Label::new(preview).truncate())
                                                 .on_hover_text(engine::cut(&entry.prompt, 1200));
-                                            let mut detail_parts = vec![
-                                                entry_provider.label().to_owned(),
-                                            ];
+                                            let mut detail_parts =
+                                                vec![entry_provider.label().to_owned()];
                                             if let Some(model) = &entry.model {
                                                 detail_parts.push(model.clone());
                                             }
@@ -668,7 +684,6 @@ impl Desktop {
             self.run_command(ui.ctx(), run_id.clone(), command);
         }
     }
-
 }
 
 #[derive(Clone, Copy)]
@@ -678,7 +693,11 @@ pub(super) enum ReplyFileLinks<'a> {
 }
 
 impl<'a> ReplyFileLinks<'a> {
-    pub(super) fn new(cwd: &'a Path, client: Option<&'a remote::RemoteClient>, work: &'a Work) -> Self {
+    pub(super) fn new(
+        cwd: &'a Path,
+        client: Option<&'a remote::RemoteClient>,
+        work: &'a Work,
+    ) -> Self {
         match client {
             Some(client) => Self::Remote(client, &work.remote_file_links),
             None => Self::Local(cwd),
@@ -723,7 +742,11 @@ pub(super) fn render_document(
     }
 }
 
-pub(super) fn local_file_chip(ui: &mut Ui, file: &LocalAttachment, removable: bool) -> egui::Response {
+pub(super) fn local_file_chip(
+    ui: &mut Ui,
+    file: &LocalAttachment,
+    removable: bool,
+) -> egui::Response {
     let palette = Palette::of(ui);
     let icon = if file.directory {
         Icon::Folder
@@ -814,23 +837,191 @@ pub(super) fn render_prompt_files(ui: &mut Ui, files: &[LocalAttachment]) {
     }
 }
 
-pub(super) fn render_reply_meta(ui: &mut Ui, provider: Option<Provider>, model: Option<&str>) {
-    let mut parts = Vec::new();
-    if let Some(provider) = provider {
-        parts.push(provider.label());
+#[derive(Default)]
+pub(super) struct ConversationModels(Option<(Provider, Option<String>)>);
+
+#[derive(Debug, PartialEq)]
+struct ModelChange {
+    from: (Provider, String),
+    to: (Provider, String),
+}
+
+impl ConversationModels {
+    fn record_history(
+        &mut self,
+        history: &[engine::Message],
+        index: usize,
+        provider: Provider,
+    ) -> Option<ModelChange> {
+        let entry = &history[index];
+        if entry.role == Role::Assistant && index > 0 && history[index - 1].role == Role::User {
+            return None;
+        }
+        let reply = history
+            .get(index + 1)
+            .filter(|reply| entry.role == Role::User && reply.role == Role::Assistant);
+        let provider = reply
+            .and_then(|reply| reply.provider)
+            .or(entry.provider)
+            .unwrap_or(provider);
+        let model = reply
+            .and_then(|reply| concrete_model(reply.model.as_deref()))
+            .or(entry.model.as_deref());
+        self.record(provider, model)
     }
-    if let Some(model) = model.filter(|m| !m.trim().is_empty()) {
-        parts.push(model);
+
+    fn record(&mut self, provider: Provider, model: Option<&str>) -> Option<ModelChange> {
+        let model = concrete_model(model);
+        let change = self.change_to(provider, model);
+        if model.is_some() || self.0.as_ref().is_none_or(|(last, _)| *last != provider) {
+            self.0 = Some((provider, model.map(str::to_owned)));
+        }
+        change
     }
-    if parts.is_empty() {
-        return;
+
+    fn change_to(&self, provider: Provider, model: Option<&str>) -> Option<ModelChange> {
+        let (previous_provider, previous_model) = self.0.as_ref()?;
+        let from = previous_model.as_deref()?;
+        let to = concrete_model(model)?;
+        (from != to).then(|| ModelChange {
+            from: (*previous_provider, from.to_owned()),
+            to: (provider, to.to_owned()),
+        })
     }
+}
+
+#[cfg(test)]
+mod model_change_tests {
+    use super::*;
+
+    #[test]
+    fn notices_only_show_model_names_within_and_across_engines() {
+        for provider in Provider::ALL {
+            let mut models = ConversationModels::default();
+            assert!(
+                models
+                    .record(Provider::Codex, Some(" model-one "))
+                    .is_none()
+            );
+            assert_eq!(
+                models.record(provider, Some("model-two")),
+                Some(ModelChange {
+                    from: (Provider::Codex, "model-one".into()),
+                    to: (provider, "model-two".into()),
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn model_change_uses_its_provider_catalog_and_preserves_unknown_ids() {
+        let catalog = ModelCatalog {
+            models: vec![
+                serde_json::from_value(serde_json::json!({
+                    "id": "shared", "label": "Codex display name"
+                }))
+                .unwrap(),
+            ],
+            ..Default::default()
+        };
+        let catalogs = HashMap::from([(Provider::Codex, catalog)]);
+        assert_eq!(
+            model_change_name(&catalogs, &(Provider::Codex, "shared".into())),
+            "Codex display name"
+        );
+        assert_eq!(
+            model_change_name(&catalogs, &(Provider::Claude, "shared".into())),
+            "shared"
+        );
+        assert_eq!(
+            model_change_name(&catalogs, &(Provider::Codex, "archived".into())),
+            "archived"
+        );
+    }
+
+    #[test]
+    fn same_model_or_unknown_model_does_not_show_an_engine_notice() {
+        let mut models = ConversationModels::default();
+        assert!(models.record(Provider::Codex, Some("model-one")).is_none());
+        assert!(models.record(Provider::Claude, Some("model-one")).is_none());
+        assert!(
+            models
+                .record(Provider::Antigravity, Some("default"))
+                .is_none()
+        );
+        assert!(
+            models
+                .record(Provider::Antigravity, Some("model-two"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn preview_does_not_replace_the_recorded_model() {
+        let mut models = ConversationModels::default();
+        models.record(Provider::Codex, Some("model-one"));
+        assert!(
+            models
+                .change_to(Provider::Codex, Some("model-two"))
+                .is_some()
+        );
+        assert!(
+            models
+                .change_to(Provider::Codex, Some("model-one"))
+                .is_none()
+        );
+    }
+}
+
+fn concrete_model(model: Option<&str>) -> Option<&str> {
+    model
+        .map(str::trim)
+        .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case("default"))
+}
+
+fn model_change_name<'a>(
+    catalogs: &'a HashMap<Provider, ModelCatalog>,
+    (provider, id): &'a (Provider, String),
+) -> &'a str {
+    catalogs
+        .get(provider)
+        .and_then(|catalog| catalog.models.iter().find(|model| model.id == *id))
+        .map(|model| model.label.trim())
+        .filter(|label| !label.is_empty())
+        .unwrap_or(id)
+}
+
+fn render_model_change(
+    ui: &mut Ui,
+    catalogs: &HashMap<Provider, ModelCatalog>,
+    change: ModelChange,
+) {
     let palette = Palette::of(ui);
-    ui.label(
-        RichText::new(parts.join(" · "))
-            .size(11.5)
-            .color(palette.muted),
-    );
+    let from = model_change_name(catalogs, &change.from);
+    let to = model_change_name(catalogs, &change.to);
+    let label =
+        Language::in_ui(ui).format("模型已从 {from} 切换为 {to}", &[("from", from), ("to", to)]);
+    ui.add_space(5.);
+    let width = ui.available_width();
+    let side = (width * 0.08).min(64.);
+    ui.with_layout(Layout::top_down(Align::Center), |ui| {
+        let text = ui
+            .allocate_ui_with_layout(
+                vec2((width - side * 2. - 16.).max(1.), 0.),
+                Layout::top_down(Align::Center),
+                |ui| ui.add(Label::new(RichText::new(label).size(12.).color(palette.muted)).wrap()),
+            )
+            .inner;
+        let y = text.rect.center().y;
+        for (left, right) in [
+            (text.rect.left() - side - 8., text.rect.left() - 8.),
+            (text.rect.right() + 8., text.rect.right() + side + 8.),
+        ] {
+            ui.painter()
+                .hline(left..=right, y, Stroke::new(1., palette.line));
+        }
+    });
+    ui.add_space(5.);
 }
 
 pub(super) fn render_prompt(ui: &mut Ui, text: &str) {
@@ -1098,92 +1289,123 @@ pub(super) fn render_work_steps(
         _ if steps.clone().all(|step| step.kind.is_thinking()) => language.text("思考"),
         _ => language.text("工作过程"),
     };
-    let icon = if only_commands || running.is_some_and(|step| step.kind == StepKind::Command) {
-        Icon::Terminal
-    } else {
-        Icon::Lightning
-    };
-
     ui.add_space(4.);
     disclosure(
         ui,
         "work summary",
         |ui, openness| {
-            let mut atoms = Atoms::new((icon.atom(), RichText::new(summary).size(13.).strong()));
+            let triangle = egui::Id::new("work disclosure triangle");
+            let mut atoms = Atoms::new((
+                Atom::custom(triangle, vec2(8., 8.)),
+                RichText::new(summary).size(13.).color(palette.muted),
+            ));
             if count > 1 {
                 atoms.push_right(
                     RichText::new(language.format("{count} 项", &[("count", &count.to_string())]))
-                        .size(11.5)
+                        .size(12.)
                         .color(palette.muted),
                 );
             }
-            let button = disclosure_button(ui, atoms, 0., openness, true);
-            icon.paint_in(ui, &button, palette.accent);
-            button.response
+            ui.spacing_mut().item_spacing.y = 4.;
+            ui.spacing_mut().icon_spacing = 6.;
+            let button = Button::new(atoms)
+                .truncate()
+                .frame(false)
+                .min_size(vec2(0., 30.))
+                .atom_ui(ui);
+            if let Some((_, rect)) = button.custom_rects().find(|(id, _)| *id == triangle) {
+                let rotation = egui::emath::Rot2::from_angle(openness * std::f32::consts::FRAC_PI_2);
+                let points = [vec2(-2.5, -3.5), vec2(2.5, 0.), vec2(-2.5, 3.5)]
+                    .into_iter()
+                    .map(|point| rect.center() + rotation * point)
+                    .collect();
+                ui.painter().add(egui::Shape::convex_polygon(
+                    points,
+                    palette.muted,
+                    Stroke::NONE,
+                ));
+            }
+            let response = button.response;
+            if response.has_focus() && !response.hovered() {
+                ui.painter().rect_stroke(
+                    response.rect.expand(2.),
+                    5,
+                    Stroke::new(1., palette.accent),
+                    StrokeKind::Inside,
+                );
+            }
+            response.on_hover_cursor(egui::CursorIcon::PointingHand)
         },
         |ui| {
-            surface(palette, palette.paper, Margin::symmetric(12, 10)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                egui::ScrollArea::vertical()
-                    .id_salt("work steps")
-                    .max_height(200.)
-                    .min_scrolled_height(200.)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        for (index, step) in steps.enumerate() {
-                            if index > 0 {
-                                turn_divider(ui);
-                            }
-                            let label = match step.kind {
-                                StepKind::Note => language.text("进度更新"),
-                                StepKind::Reasoning | StepKind::Thinking => language.text("思考"),
-                                StepKind::Command => language.text("命令"),
-                                StepKind::Tool => language.text("工具"),
-                            };
-                            let (status, color) = match step.status {
-                                StepStatus::Running => (language.text("进行中"), palette.accent),
-                                StepStatus::Complete => (language.text("已完成"), palette.muted),
-                                StepStatus::Failed => (language.text("未成功"), palette.danger),
-                                StepStatus::Interrupted => (language.text("已中断"), palette.warn),
-                            };
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(label).size(13.).strong());
-                                ui.label(RichText::new(status).size(11.5).color(color));
-                            });
-                            if step.text.is_empty() {
-                                continue;
-                            }
-                            if step.kind == StepKind::Command {
-                                egui::Frame::new()
-                                    .fill(palette.soft)
-                                    .corner_radius(6)
-                                    .inner_margin(Margin::symmetric(9, 6))
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui.add(
-                                            Label::new(RichText::new(&step.text).monospace())
-                                                .wrap()
-                                                .selectable(true),
-                                        );
-                                    });
-                            } else if step.kind.is_thinking() {
-                                ui.push_id(&step.id, |ui| {
-                                    ui.style_mut().override_font_id =
-                                        Some(egui::FontId::proportional(13.));
-                                    render_document(ui, cache, files, &step.text, links);
-                                });
-                            } else {
-                                ui.add(
-                                    Label::new(RichText::new(&step.text).size(13.))
-                                        .wrap()
-                                        .selectable(true),
-                                );
-                            }
-                        }
-                    });
-            });
+            let details = egui::Frame::new()
+                .inner_margin(Margin {
+                    left: 12,
+                    ..Margin::ZERO
+                })
+                .show(ui, |ui| render_work_step_details(ui, cache, files, steps, links));
+            let rect = details.response.rect;
+            ui.painter().vline(
+                rect.left() + 1.,
+                rect.y_range(),
+                Stroke::new(2., palette.line),
+            );
         },
     );
+}
+
+fn render_work_step_details<'a>(
+    ui: &mut Ui,
+    cache: &mut egui_commonmark::CommonMarkCache,
+    files: &mut files::FileViewer,
+    steps: impl Iterator<Item = &'a Step>,
+    links: ReplyFileLinks<'_>,
+) {
+    let palette = Palette::of(ui);
+    let language = Language::in_ui(ui);
+    ui.set_width(ui.available_width());
+    egui::ScrollArea::vertical()
+        .id_salt("work steps")
+        .max_height(200.)
+        .min_scrolled_height(200.)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            for (index, step) in steps.enumerate() {
+                if index > 0 {
+                    turn_divider(ui);
+                }
+                let label = match step.kind {
+                    StepKind::Note => language.text("进度更新"),
+                    StepKind::Reasoning | StepKind::Thinking => language.text("思考"),
+                    StepKind::Command => language.text("命令"),
+                    StepKind::Tool => language.text("工具"),
+                };
+                let (status, color) = match step.status {
+                    StepStatus::Running => (language.text("进行中"), palette.accent),
+                    StepStatus::Complete => (language.text("已完成"), palette.muted),
+                    StepStatus::Failed => (language.text("未成功"), palette.danger),
+                    StepStatus::Interrupted => (language.text("已中断"), palette.warn),
+                };
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(label).size(13.).strong().color(palette.muted));
+                    ui.label(RichText::new(status).size(12.).color(color));
+                });
+                if step.text.is_empty() {
+                    continue;
+                }
+                if step.kind.is_thinking() {
+                    ui.push_id(&step.id, |ui| {
+                        ui.style_mut().override_font_id = Some(egui::FontId::proportional(13.));
+                        render_document(ui, cache, files, &step.text, links);
+                    });
+                } else {
+                    let mut text = RichText::new(&step.text).size(13.);
+                    if step.kind == StepKind::Command {
+                        text = text.monospace();
+                    }
+                    ui.add(Label::new(text).wrap().selectable(true));
+                }
+            }
+        });
 }
 
 

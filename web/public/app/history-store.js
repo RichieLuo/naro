@@ -15,10 +15,13 @@ export function createHistoryStore({
 
   function openHistoryDatabase() {
     historyDatabase ??= new Promise(resolve => {
-      const request = indexedDB.open("narolink-conversation-history", 1);
-      request.onupgradeneeded = () => {
-        request.result.createObjectStore("transcripts");
-        request.result.createObjectStore("entries");
+      const request = indexedDB.open("narolink-conversation-history", 2);
+      request.onupgradeneeded = event => {
+        if (event.oldVersion < 1) {
+          request.result.createObjectStore("transcripts");
+          request.result.createObjectStore("entries");
+        }
+        request.result.createObjectStore("deviceViews").createIndex("saved", "saved");
       };
       request.onsuccess = () => {
         const database = request.result;
@@ -45,6 +48,39 @@ export function createHistoryStore({
     }
   }
 
+  // A tab owns its device drafts. Use structured clones so attachment bytes survive a page change.
+  async function deviceViewRecord(tab, account, state) {
+    const db = await openHistoryDatabase();
+    if (!db) throw new Error("Device workspace storage unavailable");
+    const key = [tab, account, deviceScope];
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction("deviceViews", "readwrite");
+      const store = tx.objectStore("deviceViews");
+      let result;
+      if (state) {
+        store.put({saved: Date.now(), state}, key);
+        const expired = store.index("saved").openKeyCursor(IDBKeyRange.upperBound(Date.now() - 30 * 86400000));
+        expired.onsuccess = () => {
+          if (!expired.result) return;
+          store.delete(expired.result.primaryKey);
+          expired.result.continue();
+        };
+      } else {
+        const request = store.get(key);
+        request.onsuccess = () => { result = request.result?.state; };
+        store.delete(key);
+      }
+      tx.oncomplete = () => resolve(result);
+      tx.onabort = () => reject(tx.error);
+    });
+  }
+
+  async function forgetDeviceViews(tab) {
+    const db = tab && await openHistoryDatabase();
+    if (db) db.transaction("deviceViews", "readwrite").objectStore("deviceViews")
+      .delete(IDBKeyRange.bound([tab], [tab, []]));
+  }
+
   function historyKey(target) {
     return [deviceScope, target.provider, target.sessionId];
   }
@@ -68,7 +104,7 @@ export function createHistoryStore({
     if (!target.sessionId && !target.run) return;
     const {snapshot, earlierRuns, turnClockStartedAt} = target;
     const live = (snapshot || earlierRuns.length) && new Blob([JSON.stringify([snapshot, earlierRuns])]).size <= historyMemoryEntryBytes
-      ? {snapshot, earlierRuns, turnClockStartedAt, engine: activeTargetProvider(target), fast: target.fast, fastModel: target.fastModel}
+      ? {snapshot, earlierRuns, turnClockStartedAt, engine: activeTargetProvider(target), model: target.model, effort: target.effort, fast: target.fast, fastModel: target.fastModel}
       : null;
     updateRecentHistory(recentHistoryKey(target), {live});
   }
@@ -82,6 +118,7 @@ export function createHistoryStore({
     if (Array.isArray(transcript.agents)) target.historyAgents = transcript.agents;
     target.historyRevision = revision;
     target.historyModel = transcript.model ?? null;
+    target.historyEffort = transcript.reasoning_effort ?? null;
     target.historyWarning = target.warning = transcript.warning ?? "";
     target.historyLoaded = true;
   }
@@ -158,13 +195,16 @@ export function createHistoryStore({
     target.runProvider = live.snapshot.active_provider ?? target.runProvider;
     target.turnClockStartedAt = live.turnClockStartedAt;
     if (!target.sessionId && activeTargetProvider(target) === live.engine) {
+      if (live.effort && live.model) {
+        target.model = live.model;
+        target.effort = live.effort;
+      }
       target.fast = live.fast;
       target.fastModel = live.fastModel;
     }
     if (live.snapshot.status === "running") {
       target.run = live.snapshot.id;
       target.busy = true;
-      target.restoringRun = true;
     } else {
       target.run = null;
       target.busy = false;
@@ -188,6 +228,8 @@ export function createHistoryStore({
 
 
   return {
+    deviceViewRecord,
+    forgetDeviceViews,
     recentHistory,
     historyMemoryEntryBytes,
     openHistoryDatabase,

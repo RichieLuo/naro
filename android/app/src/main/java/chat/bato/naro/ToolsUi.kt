@@ -117,6 +117,7 @@ internal fun ToolIcon(type: String, color: Color, size: Dp = 19.dp) {
                 "folder" -> poly(2, 6, 9, 6, 11, 8, 21, 8, 21, 19, 2, 19, 2, 6)
                 "down" -> poly(5, 9, 12, 16, 19, 9)
                 "right" -> poly(9, 5, 16, 12, 9, 19)
+                "arrow-left" -> { poly(11, 4, 3, 12, 11, 20); poly(3, 12, 21, 12) }
                 "back" -> poly(15, 3, 6, 12, 15, 21)
                 "settings" -> {
                     line(3, 7, 21, 7)

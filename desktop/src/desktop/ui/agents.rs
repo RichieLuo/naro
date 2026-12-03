@@ -202,19 +202,20 @@ impl Desktop {
         {
             inspection.agent = latest;
         }
-        let has_transcript = self.view.provider == Provider::Codex;
+        let has_transcript = self
+            .view
+            .session
+            .as_ref()
+            .is_some_and(|s| s.linked_providers.contains(&Provider::Codex))
+            || self.view.provider == Provider::Codex;
         if has_transcript
-            && let Some(session_id) = &self.view.id
+            && let Some(conv_id) = &self.view.id
             && let Some(request) = inspection.request(ctx)
         {
-            let provider = self.view.provider;
-            let session_id = session_id.clone();
+            let conv_id = conv_id.clone();
             let agent_id = inspection.agent.id.clone();
             self.background(ctx, move |workspace| {
-                Update::AgentDetail(
-                    request,
-                    workspace.agent_detail(provider, &session_id, &agent_id),
-                )
+                Update::AgentDetail(request, workspace.agent_detail(&conv_id, &agent_id))
             });
         }
         let cwd = self

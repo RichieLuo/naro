@@ -14,9 +14,135 @@ final class NaroSmokeTests: XCTestCase {
         let code: String
     }
 
-    private struct Run: Decodable { let id: String }
+    private struct Run: Decodable {
+        let conversation_id: String
+        let project_id: String
+    }
 
     override func setUp() { continueAfterFailure = false }
+
+    func testSessionListPagesWithHorizontalDrags() async throws {
+        let device: PairingProxy
+        do { device = try await control("history/fixture") }
+        catch { throw XCTSkip("Start the local fixture with ios/tests/run-smoke.mjs") }
+        guard URL(string: device.address)?.path == "/" else {
+            throw XCTSkip("Run the loopback fixture with NARO_IOS_SMOKE_LOCAL=1")
+        }
+        let app = XCUIApplication()
+        app.launchArguments = ["-naro.ios.language", "zh-CN", "-naro.ios.selected-device", "unpaired"]
+        app.launchEnvironment["NARO_UI_TEST_LOOPBACK_PAIRING"] = device.address + "#pair=" + device.code
+        app.launch()
+        let open = app.buttons["home.sessions"]
+        XCTAssertTrue(open.waitForExistence(timeout: 10))
+        let run: Run = try await control("run", method: "POST")
+        open.tap()
+        let list = app.scrollViews["sessions.list"]
+        XCTAssertGreaterThan(list.frame.width, app.frame.width * 0.9)
+        XCTAssertEqual(list.frame.midX, app.frame.midX, accuracy: 2)
+        let search = app.textFields["sessions.search"]
+        XCTAssertFalse(search.isHittable)
+        app.buttons["sessions.openSearch"].tap()
+        search.typeText("test")
+        capture("session-list-search", app)
+        app.buttons["sessions.cancelSearch"].tap()
+        XCTAssertFalse(search.isHittable)
+        let row = app.buttons["sessions.row.conv:" + run.conversation_id]
+        XCTAssertTrue(row.waitForExistence(timeout: 8))
+        row.tap()
+        let transcript = app.scrollViews["conversation.transcript"]
+        XCTAssertTrue(transcript.waitForExistence(timeout: 8))
+        let close = app.buttons["sessions.close"]
+        let start = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.28, dy: 0.5))
+        for delta in [CGVector(dx: 30, dy: -150), CGVector(dx: 30, dy: 150), CGVector(dx: 112, dy: 80)] {
+            start.press(forDuration: 0.01, thenDragTo: start.withOffset(delta),
+                        withVelocity: .fast, thenHoldForDuration: 0)
+            XCTAssertTrue(open.isHittable, "A scroll with rightward drift must leave the conversation visible")
+        }
+        start.press(forDuration: 0.01, thenDragTo: start.withOffset(CGVector(dx: 120, dy: 4)))
+        await expectSidebar(close, visible: true)
+        let from = list.coordinate(withNormalizedOffset: CGVector(dx: 0.84, dy: 0.48))
+        from.press(forDuration: 0.01, thenDragTo: from.withOffset(CGVector(dx: -46, dy: 2)),
+                   withVelocity: .slow, thenHoldForDuration: 0.5)
+        XCTAssertEqual(list.frame.midX, app.frame.midX, accuracy: 2)
+        capture("session-list-full-page", app)
+        from.press(forDuration: 0.01, thenDragTo: list.coordinate(withNormalizedOffset: CGVector(dx: 0.17, dy: 0.48)))
+        await expectSidebar(close, visible: false)
+        await expectSidebar(open, visible: true)
+        start.press(forDuration: 0.01, thenDragTo: start.withOffset(CGVector(dx: 48, dy: 3)),
+                    withVelocity: .fast, thenHoldForDuration: 0)
+        await expectSidebar(close, visible: true)
+        close.tap()
+        await expectSidebar(open, visible: true)
+        open.tap()
+        close.tap()
+        await expectSidebar(open, visible: true)
+    }
+
+    func testDeviceTabsRestoreTheRunningConversation() async throws {
+        let devices: [Fixture]
+        do { devices = try await control("fixture") }
+        catch { throw XCTSkip("Start the local fixture with ios/tests/run-smoke.mjs") }
+        guard devices.count == 2, URL(string: devices[0].address)?.path == "/" else {
+            throw XCTSkip("Run the two loopback desktops with NARO_IOS_SMOKE_LOCAL=1")
+        }
+        let app = XCUIApplication()
+        app.launchArguments = ["-naro.ios.language", "zh-CN", "-naro.ios.selected-device", "unpaired"]
+        app.launchEnvironment["NARO_UI_TEST_LOOPBACK_PAIRING"] = devices[0].address + "#pair=" + devices[0].code
+        app.launch()
+        let sidebar = app.buttons["home.sessions"]
+        XCTAssertTrue(sidebar.waitForExistence(timeout: 10))
+        let run: Run = try await control("run", method: "POST")
+        sidebar.tap()
+        let running = app.buttons["sessions.row.conv:" + run.conversation_id]
+        let project = app.buttons["sessions.group.project:" + run.project_id]
+        XCTAssertTrue(project.waitForExistence(timeout: 10))
+        if (project.value as? String)?.contains("已折叠") == true { project.tap() }
+        XCTAssertTrue(running.waitForExistence(timeout: 10))
+        XCTAssertTrue((running.value as? String)?.contains("正在运行") == true)
+        project.tap()
+        XCTAssertTrue((project.value as? String)?.contains("正在运行") == true)
+        XCTAssertFalse(running.exists)
+        project.tap()
+        XCTAssertTrue(running.waitForExistence(timeout: 8))
+        running.tap()
+        let stop = app.buttons["conversation.stop"]
+        XCTAssertTrue(stop.waitForExistence(timeout: 8))
+        let title = app.staticTexts["home.title"].label
+        sidebar.tap()
+        app.buttons["sessions.addDevice"].tap()
+        pair(devices[1], in: app)
+        XCTAssertTrue(sidebar.waitForExistence(timeout: 8))
+        sidebar.tap()
+        let first = app.buttons["sessions.device." + devices[0].address]
+        let second = app.buttons["sessions.device." + devices[1].address]
+        await fulfillment(of: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "selected == true"), object: second)], timeout: 8)
+        XCTAssertEqual(first.label, devices[0].name)
+        XCTAssertEqual(second.label, devices[1].name)
+        let connected = NSPredicate(format: "value == %@", "已连接")
+        for tab in [first, second] {
+            await fulfillment(of: [XCTNSPredicateExpectation(predicate: connected, object: tab)], timeout: 20)
+        }
+        XCTAssertFalse(app.staticTexts["已连接电脑"].exists)
+        XCTAssertFalse(running.exists)
+        first.tap()
+        let selected = NSPredicate(format: "selected == true")
+        await fulfillment(of: [XCTNSPredicateExpectation(predicate: selected, object: first)], timeout: 8)
+        XCTAssertTrue(running.waitForExistence(timeout: 8))
+        capture("device-tabs-running-session", app)
+        app.buttons["sessions.close"].tap()
+        XCTAssertTrue(stop.waitForExistence(timeout: 8))
+        XCTAssertEqual(app.staticTexts["home.title"].label, title)
+        stop.tap()
+        app.terminate()
+        app.launchArguments = ["-naro.ios.language", "zh-CN"]
+        app.launchEnvironment.removeValue(forKey: "NARO_UI_TEST_LOOPBACK_PAIRING")
+        app.launch()
+        XCTAssertTrue(sidebar.waitForExistence(timeout: 10))
+        sidebar.tap()
+        for tab in [first, second] {
+            await fulfillment(of: [XCTNSPredicateExpectation(predicate: connected, object: tab)], timeout: 20)
+        }
+    }
 
     func testLinkAnotherLoginAndLogout() throws {
         guard let origin = ProcessInfo.processInfo.environment["NARO_ACCOUNT_FIXTURE"],
@@ -66,6 +192,32 @@ final class NaroSmokeTests: XCTestCase {
         }
     }
 
+    func testNewConversationWelcomeOffersWorkspaceAndEngineSelection() async throws {
+        let device: PairingProxy
+        do {
+            device = try await control("history/fixture")
+        } catch {
+            throw XCTSkip("Start the local fixture with ios/tests/run-smoke.mjs")
+        }
+        guard URL(string: device.address)?.path == "/" else {
+            throw XCTSkip("Run the loopback fixture with NARO_IOS_SMOKE_LOCAL=1")
+        }
+        let app = XCUIApplication()
+        app.launchArguments = ["-naro.ios.language", "zh-CN", "-naro.ios.selected-device", "unpaired"]
+        app.launchEnvironment["NARO_UI_TEST_LOOPBACK_PAIRING"] = device.address + "#pair=" + device.code
+        app.launch()
+        let newConversation = app.buttons["home.new"]
+        XCTAssertTrue(newConversation.waitForExistence(timeout: 10))
+        newConversation.tap()
+
+        XCTAssertTrue(app.buttons["conversation.destination"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.segmentedControls.buttons["Claude Code"].exists)
+        XCTAssertFalse(app.buttons["更多设置"].exists)
+        app.buttons["conversation.attach"].tap()
+        app.buttons["会话配置"].tap()
+        XCTAssertTrue(app.buttons["setup.files.pick"].waitForExistence(timeout: 5))
+    }
+
     func testUsageReportsStayVisibleWhenReopenedAndRefreshed() async throws {
         let device: PairingProxy
         do {
@@ -85,9 +237,14 @@ final class NaroSmokeTests: XCTestCase {
         let tokens = app.descendants(matching: .any)["usage.total"].firstMatch
         let loading = app.descendants(matching: .any)["usage.loading"].firstMatch
         let quota = app.staticTexts["Other model"].firstMatch
+        let updated = app.staticTexts["usage.updated"].firstMatch
         XCTAssertTrue(tokens.waitForExistence(timeout: 10))
+        XCTAssertTrue(updated.waitForExistence(timeout: 4))
+        let tokenValue = tokens.label
+        let tokenDate = updated.label
         app.buttons["usage.page.quota"].tap()
         XCTAssertTrue(quota.waitForExistence(timeout: 8))
+        let quotaDate = updated.label
         app.buttons["关闭"].tap()
 
         let _: Empty = try await control("usage/hold", method: "POST")
@@ -97,28 +254,76 @@ final class NaroSmokeTests: XCTestCase {
             request.timeoutInterval = 2
             _ = try await URLSession.shared.data(for: request)
         }
+        app.terminate()
+        app.launchArguments = ["-naro.ios.language", "zh-CN"]
+        app.launchEnvironment = [:]
+        app.launch()
+        XCTAssertTrue(app.buttons["home.sessions"].waitForExistence(timeout: 10))
         openSidebarItem("sessions.usage", in: app)
         XCTAssertTrue(tokens.waitForExistence(timeout: 4))
         XCTAssertFalse(loading.exists)
+        XCTAssertEqual(tokens.label, tokenValue)
+        XCTAssertEqual(updated.label, tokenDate)
+        app.buttons["usage.page.quota"].tap()
+        XCTAssertTrue(quota.waitForExistence(timeout: 4))
+        XCTAssertFalse(loading.exists)
+        XCTAssertEqual(updated.label, quotaDate)
+
+        func heldRequests() async throws -> [String] {
+            var held: [String] = []
+            for _ in 0..<30 {
+                held = try await control("usage/held")
+                if held.count >= 2 { break }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            return held.sorted()
+        }
+        // Disk-restored cache must trigger automatic revalidation, not skip the load.
+        let automaticRequests = try await heldRequests()
+        XCTAssertEqual(automaticRequests, ["quotas/codex", "usage"])
+        app.buttons["usage.page.tokens"].tap()
         app.buttons["刷新用量"].tap()
         XCTAssertTrue(tokens.exists)
         XCTAssertFalse(loading.exists)
         app.buttons["usage.page.quota"].tap()
-        XCTAssertTrue(quota.waitForExistence(timeout: 4))
-        XCTAssertFalse(loading.exists)
         app.buttons["刷新额度"].tap()
         XCTAssertTrue(quota.exists)
         XCTAssertFalse(loading.exists)
-
-        var held: [String] = []
-        for _ in 0..<30 {
-            held = try await control("usage/held")
-            if held.count >= 2 { break }
-            try await Task.sleep(for: .milliseconds(100))
-        }
-        XCTAssertEqual(held.sorted(), ["quotas/codex", "usage"])
+        XCUIDevice.shared.press(.home)
+        app.activate()
+        XCTAssertTrue(quota.waitForExistence(timeout: 4))
+        let coalesced = try await heldRequests()
+        XCTAssertEqual(coalesced, ["quotas/codex", "usage"])
+        app.buttons["刷新额度"].tap()
+        XCTAssertTrue(app.buttons["刷新额度"].waitForNonExistence(timeout: 3))
         let _: Empty = try await control("usage/release", method: "POST")
         XCTAssertTrue(app.buttons["刷新额度"].waitForExistence(timeout: 8))
+
+        // With no in-flight load left, foreground resume itself must start a new one.
+        let _: Empty = try await control("usage/hold", method: "POST")
+        let successfulDate = updated.label
+        XCUIDevice.shared.press(.home)
+        app.activate()
+        XCTAssertTrue(quota.waitForExistence(timeout: 4))
+        var resumed: [String] = []
+        for _ in 0..<30 {
+            resumed = try await control("usage/held")
+            if !resumed.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        XCTAssertEqual(resumed, ["quotas/codex"])
+        XCTAssertEqual(updated.label, successfulDate)
+        XCTAssertFalse(loading.exists)
+        // The existing fixture can hold a read until URLSession times out (42 seconds).
+        let failed = app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "无法连接电脑")).firstMatch
+        XCTAssertTrue(failed.waitForExistence(timeout: 55))
+        XCTAssertTrue(quota.exists)
+        XCTAssertEqual(updated.label, successfulDate)
+        XCTAssertFalse(loading.exists)
+        let _: Empty = try await control("usage/release", method: "POST")
+        app.buttons["刷新额度"].tap()
+        XCTAssertTrue(app.buttons["刷新额度"].waitForExistence(timeout: 8))
+        XCTAssertTrue(failed.waitForNonExistence(timeout: 8))
         XCTAssertTrue(quota.exists)
     }
 
@@ -140,7 +345,6 @@ final class NaroSmokeTests: XCTestCase {
         let sessions = app.buttons["home.sessions"]
         XCTAssertTrue(sessions.waitForExistence(timeout: 10))
         sessions.tap()
-        app.buttons["sessions.filter.codex"].tap()
         let row = app.buttons["sessions.row.codex:d637f227-050d-484d-bfa7-d43678be869a"]
         XCTAssertTrue(row.waitForExistence(timeout: 8))
         row.tap()
@@ -150,7 +354,7 @@ final class NaroSmokeTests: XCTestCase {
         composer.tap()
         composer.typeText("Keep this draft")
 
-        openSidebarItem("sessions.settings", in: app)
+        openSidebarItem("sessions.settings", in: app, captureFooter: true)
         let settingsBar = app.navigationBars["设置"]
         XCTAssertTrue(settingsBar.waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["sessions.settings"].isHittable)
@@ -212,9 +416,8 @@ final class NaroSmokeTests: XCTestCase {
 
         let settingsPath = "Settings → Privacy → Allow remote file access"
         let instruction = app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", settingsPath))
-        let setup = app.buttons["conversation.setup"]
-        XCTAssertTrue(setup.waitForExistence(timeout: 8))
-        setup.tap()
+        app.buttons["conversation.attach"].tap()
+        app.buttons["Session setup"].tap()
         app.buttons["setup.files.pick"].tap()
         let fileContext = app.navigationBars["File context"]
         XCTAssertTrue(fileContext.waitForExistence(timeout: 8))
@@ -418,11 +621,17 @@ final class NaroSmokeTests: XCTestCase {
         XCTAssertTrue(app.buttons["home.sessions"].waitForExistence(timeout: 8))
         let run: Run = try await control("run", method: "POST")
         app.buttons["home.sessions"].tap()
-        let running = app.buttons["sessions.running." + run.id]
+        let running = app.buttons["sessions.row.conv:" + run.conversation_id]
+        let project = app.buttons["sessions.group.project:" + run.project_id]
+        XCTAssertTrue(project.waitForExistence(timeout: 10))
+        if (project.value as? String)?.contains("已折叠") == true { project.tap() }
         XCTAssertTrue(running.waitForExistence(timeout: 12))
         let sidebar = app.buttons["sessions.close"]
         XCTAssertTrue(sidebar.exists)
-        XCTAssertLessThan(sidebar.frame.maxX, app.frame.maxX)
+        let list = app.scrollViews["sessions.list"]
+        XCTAssertGreaterThan(list.frame.width, app.frame.width * 0.9)
+        XCTAssertEqual(list.frame.midX, app.frame.midX, accuracy: 2)
+        XCTAssertFalse(app.buttons["home.sessions"].isHittable)
         capture("03-native-sidebar", app)
         running.tap()
         XCTAssertTrue(app.buttons["conversation.stop"].waitForExistence(timeout: 10))
@@ -458,7 +667,6 @@ final class NaroSmokeTests: XCTestCase {
         replyStart.press(forDuration: 0.01, thenDragTo: replyEnd, withVelocity: .slow, thenHoldForDuration: 0.7)
         await expectSidebar(sidebar, visible: true)
         let expandedSidebarButtonX = sidebar.frame.minX
-        let list = app.scrollViews["sessions.list"]
         XCTAssertTrue(list.exists)
         let sidebarStart = list.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.55))
         let diagonalClose = list.coordinate(withNormalizedOffset: CGVector(dx: 0.50, dy: 0.15))
@@ -475,9 +683,9 @@ final class NaroSmokeTests: XCTestCase {
 
         center.press(forDuration: 0.01, thenDragTo: shortDrag, withVelocity: .fast, thenHoldForDuration: 0)
         await expectSidebar(sidebar, visible: true)
-        let backdrop = app.coordinate(withNormalizedOffset: CGVector(dx: 0.94, dy: 0.65))
+        let rightSide = app.coordinate(withNormalizedOffset: CGVector(dx: 0.94, dy: 0.65))
         let flickEnd = app.coordinate(withNormalizedOffset: CGVector(dx: 0.66, dy: 0.65))
-        backdrop.press(forDuration: 0.01, thenDragTo: flickEnd, withVelocity: .fast, thenHoldForDuration: 0)
+        rightSide.press(forDuration: 0.01, thenDragTo: flickEnd, withVelocity: .fast, thenHoldForDuration: 0)
         await expectSidebar(sidebar, visible: false)
 
         let prompt = app.staticTexts["wait until cancelled"].firstMatch
@@ -532,16 +740,16 @@ final class NaroSmokeTests: XCTestCase {
         XCTAssertTrue(quotaLoading.waitForNonExistence(timeout: 3))
         app.buttons["关闭"].tap()
 
-        openSidebarItem("sessions.devices", in: app)
+        openSidebarItem("sessions.addDevice", in: app)
         pair(devices[1], in: app)
         XCTAssertTrue(app.buttons["home.sessions"].waitForExistence(timeout: 8))
-        openSidebarItem("sessions.devices", in: app)
+        openSidebarItem("sessions.addDevice", in: app)
         let deviceID = try XCTUnwrap(URL(string: devices[0].address)).lastPathComponent
         let first = app.buttons["devices.saved." + deviceID]
         XCTAssertTrue(first.waitForExistence(timeout: 5))
         first.tap()
         XCTAssertTrue(app.buttons["home.sessions"].waitForExistence(timeout: 8))
-        openSidebarItem("sessions.devices", in: app)
+        openSidebarItem("sessions.addDevice", in: app)
         XCTAssertTrue(app.navigationBars["设备列表"].waitForExistence(timeout: 8))
     }
 
@@ -554,11 +762,9 @@ final class NaroSmokeTests: XCTestCase {
         let address = app.textFields["pairing.address"]
         XCTAssertTrue(address.waitForExistence(timeout: 6))
         address.tap()
-        address.typeText(device.address)
-        XCTAssertEqual(address.value as? String, device.address)
-        let code = app.textFields["pairing.code"]
-        code.tap()
-        code.typeText(device.code)
+        let link = device.address + "#pair=" + device.code
+        address.typeText(link)
+        XCTAssertEqual(address.value as? String, link)
         app.buttons["pairing.connect"].tap()
     }
 
@@ -586,10 +792,18 @@ final class NaroSmokeTests: XCTestCase {
             .matching(NSCompoundPredicate(orPredicateWithSubpredicates: predicates)).firstMatch
     }
 
-    private func openSidebarItem(_ id: String, in app: XCUIApplication) {
+    private func openSidebarItem(_ id: String, in app: XCUIApplication, captureFooter: Bool = false) {
         app.buttons["home.sessions"].tap()
         let item = app.buttons[id]
         XCTAssertTrue(item.waitForExistence(timeout: 5))
+        if captureFooter {
+            let usage = app.buttons["sessions.usage"]
+            let settings = app.buttons["sessions.settings"]
+            XCTAssertTrue(usage.isHittable && settings.isHittable)
+            XCTAssertEqual(usage.label, "用量")
+            XCTAssertEqual(settings.label, "设置")
+            capture("sidebar-footer", app)
+        }
         item.tap()
     }
 

@@ -41,6 +41,14 @@ impl SettingsTab {
 }
 
 
+pub(super) fn settings_sidebar_width(ctx: &egui::Context) -> f32 {
+    let max_width = sidebar_max_width(ctx);
+    egui::containers::panel::PanelState::load(ctx, egui::Id::new("sidebar"))
+        .map(|state| state.rect.width())
+        .unwrap_or(SIDEBAR_DEFAULT_WIDTH)
+        .clamp(SIDEBAR_MIN_WIDTH, max_width)
+}
+
 impl Desktop {
     pub(super) fn settings(&mut self, ctx: &egui::Context, header: &WindowHeader) {
         let palette = Palette::from_context(ctx);
@@ -55,32 +63,6 @@ impl Desktop {
             Layout::left_to_right(Align::Center),
             |ui| {
                 ui.spacing_mut().item_spacing = vec2(8., 0.);
-                let back_btn = Button::new((
-                    Icon::Left.atom(),
-                    RichText::new(language.text("返回会话"))
-                        .size(12.5)
-                        .color(palette.ink),
-                ))
-                .corner_radius(7)
-                .min_size(vec2(0., 28.))
-                .frame_when_inactive(false)
-                .atom_ui(ui);
-                Icon::Left.paint_in(
-                    ui,
-                    &back_btn,
-                    if back_btn.response.hovered() {
-                        palette.accent
-                    } else {
-                        palette.muted
-                    },
-                );
-                back = back_btn.response.clicked();
-                let (sep_rect, _) = ui.allocate_exact_size(vec2(1., 14.), egui::Sense::hover());
-                ui.painter().vline(
-                    sep_rect.center().x,
-                    sep_rect.y_range(),
-                    Stroke::new(1., palette.line),
-                );
                 ui.label(
                     RichText::new(language.text("设置"))
                         .size(13.5)
@@ -98,11 +80,12 @@ impl Desktop {
         let mut restart = false;
         let mut refresh_account = false;
         let mut open_privacy = false;
+        let mut open_cli_import = false;
         let mut do_logout = false;
         let mut do_delete_account = false;
         let has_update = self.updates.has_update();
         egui::SidePanel::left("settings-tabs")
-            .exact_width(196.)
+            .exact_width(settings_sidebar_width(ctx))
             .resizable(false)
             .show_separator_line(false)
             .frame(
@@ -113,6 +96,35 @@ impl Desktop {
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing = vec2(8., 4.);
                 let width = ui.available_width();
+                let back_btn = Button::new((
+                    Icon::Left.atom(),
+                    RichText::new(language.text("返回会话"))
+                        .size(13.)
+                        .color(palette.ink),
+                    egui::Atom::grow(),
+                ))
+                .corner_radius(8)
+                .min_size(vec2(width, 34.))
+                .frame_when_inactive(false)
+                .atom_ui(ui);
+                Icon::Left.paint_in(
+                    ui,
+                    &back_btn,
+                    if back_btn.response.hovered() {
+                        palette.accent
+                    } else {
+                        palette.muted
+                    },
+                );
+                back = back_btn.response.clicked();
+                ui.add_space(4.);
+                let (sep_rect, _) = ui.allocate_exact_size(vec2(width, 1.), egui::Sense::hover());
+                ui.painter().hline(
+                    sep_rect.x_range(),
+                    sep_rect.center().y,
+                    Stroke::new(1., palette.line),
+                );
+                ui.add_space(6.);
                 for choice in SettingsTab::ALL {
                     let selected = page.tab == choice;
                     let icon = choice.icon();
@@ -187,14 +199,9 @@ impl Desktop {
                         egui::Frame::new()
                             .inner_margin(Margin::symmetric(36, 26))
                             .show(ui, |ui| {
-                                let content_width = ui.available_width().min(660.).max(1.);
-                                ui.allocate_ui_with_layout(
-                                    vec2(content_width, 0.),
-                                    Layout::top_down(Align::Min),
-                                    |ui| {
-                                        ui.set_width(content_width);
-                                        ui.spacing_mut().item_spacing = vec2(8., 0.);
-                                        settings_page_header(ui, language.text(page.tab.label()));
+                                centered(ui, COLUMN, |ui| {
+                                    ui.spacing_mut().item_spacing = vec2(8., 0.);
+                                    settings_page_header(ui, language.text(page.tab.label()));
                                         match page.tab {
                                             SettingsTab::General => {
                                                 settings_card(ui, |ui| {
@@ -661,6 +668,33 @@ impl Desktop {
                                                         save = proxy_settings(ui, page, language);
                                                     },
                                                 );
+                                                if self.remote.is_none() {
+                                                    ui.add_space(20.);
+                                                    settings_section(
+                                                        ui,
+                                                        language.text("会话导入"),
+                                                        None,
+                                                        |ui| {
+                                                            settings_row(
+                                                                ui,
+                                                                language.text("从本机 CLI 导入会话"),
+                                                                Some(language.text(
+                                                                    "按需扫描 Codex、Claude Code 或 Antigravity 的本机历史并单向导入到 Naro，不会修改原生 CLI 数据。",
+                                                                )),
+                                                                |ui| {
+                                                                    if settings_primary_button(
+                                                                        ui,
+                                                                        language.text("导入会话…"),
+                                                                    )
+                                                                    .clicked()
+                                                                    {
+                                                                        open_cli_import = true;
+                                                                    }
+                                                                },
+                                                            );
+                                                        },
+                                                    );
+                                                }
                                             }
                                             SettingsTab::Updates => {
                                                 settings_card(ui, |ui| {
@@ -693,6 +727,9 @@ impl Desktop {
         }
         if open_privacy {
             self.open_privacy_dialog(ctx);
+        }
+        if open_cli_import {
+            self.open_cli_import(ctx);
         }
         if do_logout {
             self.logout_cloud_account(ctx);
@@ -1056,6 +1093,7 @@ pub(super) fn cli_path_settings(ui: &mut Ui, page: &mut SettingsPage, language: 
                             vec2(SETTINGS_FIELD_LABEL_WIDTH, 28.),
                             Layout::left_to_right(Align::Center),
                             |ui| {
+                                ui.set_min_size(vec2(SETTINGS_FIELD_LABEL_WIDTH, 28.));
                                 ui.label(
                                     RichText::new(provider.label())
                                         .size(13.5)
@@ -1152,6 +1190,7 @@ pub(super) fn proxy_settings(ui: &mut Ui, page: &mut SettingsPage, language: Lan
                     vec2(SETTINGS_FIELD_LABEL_WIDTH, 28.),
                     Layout::left_to_right(Align::Center),
                     |ui| {
+                        ui.set_min_size(vec2(SETTINGS_FIELD_LABEL_WIDTH, 28.));
                         ui.label(
                             RichText::new(language.text("代理地址"))
                                 .size(13.5)

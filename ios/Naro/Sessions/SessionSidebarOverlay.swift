@@ -14,7 +14,8 @@ final class SessionSidebarPresentation {
     @ObservationIgnored private var dragStart: CGFloat?
     @ObservationIgnored private let feedbackGenerator = UIImpactFeedbackGenerator(style: .light)
 
-    init(inventory: SessionInventory) {
+    init(inventory: SessionInventory, open: Bool = false) {
+        self.isOpen = open
         self.inventory = inventory
     }
 
@@ -34,8 +35,11 @@ final class SessionSidebarPresentation {
             guard dragStart != nil else { return }
             let traveled = min(width, max(0, distance))
             let momentum = min(width / 2, max(-width / 2, velocity * 0.18))
-            let threshold = opening ? min(80, width * 0.28) : width / 2
-            let completed = traveled >= 24 && traveled + momentum >= threshold
+            // Measure commitment against the original gesture distance even on a full-width phone page.
+            let gestureWidth = controller.usesFullPage ? min(width * 0.88, 336) : width
+            let threshold = opening ? min(80, gestureWidth * 0.28) : gestureWidth / 2
+            let minimumTravel: CGFloat = opening ? 36 : 24
+            let completed = traveled >= minimumTravel && traveled + momentum >= threshold
             setOpen(completed ? opening : !opening, feedback: true, duration: 0.30)
         case .cancelled:
             setOpen(isOpen, duration: 0.30)
@@ -57,7 +61,7 @@ final class SessionSidebarPresentation {
         controller.animate(to: open ? 1 : 0, duration: reduceMotion ? 0 : duration) { [weak self] in
             guard let self else { return }
             inventory.deferSessionListUpdates(false)
-            if !open { resetRevision += 1 }
+            if !open && !controller.usesFullPage { resetRevision += 1 }
         }
     }
 }
@@ -107,7 +111,7 @@ fileprivate struct SidebarContent: View {
 
     func hasSameInputs(as other: Self) -> Bool {
         sidebar.inventory === other.sidebar.inventory && sidebar.presentation === other.sidebar.presentation &&
-        sidebar.current == other.sidebar.current && sidebar.online == other.sidebar.online &&
+        sidebar.current == other.sidebar.current &&
         language == other.language && locale == other.locale && colorScheme == other.colorScheme &&
         dynamicTypeSize == other.dynamicTypeSize
     }
@@ -125,6 +129,7 @@ final class SessionSidebarController: UIViewController {
     private var laidOutBounds: CGRect?
     private var onClose: () -> Void
     private(set) var panelWidth: CGFloat = 0
+    fileprivate var usesFullPage: Bool { traitCollection.userInterfaceIdiom == .phone }
 
     fileprivate init(content: SidebarContent) {
         host = UIHostingController(rootView: content)
@@ -141,10 +146,12 @@ final class SessionSidebarController: UIViewController {
         view.backgroundColor = .clear
         view.clipsToBounds = true
         scrim.isAccessibilityElement = false
+        scrim.isHidden = usesFullPage
         scrim.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(close)))
         view.addSubview(scrim)
         view.addSubview(panel)
         shadowView.isUserInteractionEnabled = false
+        shadowView.isHidden = usesFullPage
         panel.addSubview(shadowView)
         shadowView.layer.addSublayer(shadow)
         shadow.startPoint = CGPoint(x: 0, y: 0.5)
@@ -161,7 +168,7 @@ final class SessionSidebarController: UIViewController {
         super.viewDidLayoutSubviews()
         guard laidOutBounds != view.bounds else { return }
         laidOutBounds = view.bounds
-        let width = min(view.bounds.width * 0.88, 336)
+        let width = usesFullPage ? view.bounds.width : min(view.bounds.width * 0.88, 336)
         let resized = panelWidth != width
         panelWidth = width
         scrim.frame = view.bounds
@@ -199,7 +206,9 @@ final class SessionSidebarController: UIViewController {
 
     func interruptAnimation() -> CGFloat {
         if let animator {
-            let visible = CGFloat(scrim.layer.presentation()?.opacity ?? Float(progress))
+            let visible = panelWidth > 0
+                ? panel.layer.presentation().map { 1 + $0.affineTransform().tx / panelWidth } ?? progress
+                : progress
             animator.stopAnimation(true)
             self.animator = nil
             applyProgress(visible)

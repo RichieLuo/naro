@@ -182,8 +182,18 @@ async function serve() {
     if (ordinary) return finish('MOCK_PARENT_RESULT ' + JSON.stringify({case_id: scenario.case_id, session_id: session, no_helpers: true}));
     await connectBridge();
     if (scenario.action === 'authorized_idle') return finish('MOCK_PARENT_RESULT authorized without forced dispatch');
+    if (scenario.action === 'edit_permissions') await gate(scenario, 'save-team');
     const status = await tool('naro_helper_status', {});
     assert.ok(status.profiles.length);
+    if (scenario.action === 'resume_permissions') {
+      const member = status.helpers[0];
+      const text = MATERIAL_MARKER + JSON.stringify({...scenario, role: 'helper'});
+      await tool('naro_message_helper', {helper_id: member.id, text});
+      const result = await waitHelper(member.id);
+      assert.equal(result.status, 'completed');
+      assert.equal(result.session_id, member.session_id);
+      return finish('MOCK_PARENT_RESULT updated member resumed');
+    }
     if (scenario.action === 'continue_existing') {
       assert.equal(status.helpers.length, 1); assert.equal(status.attempt_count, 1);
       const original = status.helpers[0];
@@ -229,7 +239,7 @@ async function serve() {
     assert.equal(result.status, 'completed', result.error || 'Independent helper did not complete');
     assert.ok(result.output.includes('MOCK_HELPER_RESULT ' + scenario.nonce));
     assert.notEqual(result.session_id, session, 'Helper must have an independent native session');
-    assert.equal(result.delivery, 'tool_result');
+    assert.equal(result.done, true);
     if (scenario.action === 'idempotent') {
       const originalSession = result.session_id;
       const message = {operation_id: randomUUID(), helper_id: first.id, text: 'NARO_HELPER_CONTINUATION bounded follow-up'};
@@ -301,6 +311,7 @@ async function serve() {
       capture('materials_boundary', {case_id: scenario.case_id, session_id: session, read_denied: readDenied, write_denied: writeDenied});
       assert.ok(readDenied && writeDenied, 'Materials helper was not enforced by the real host sandbox');
     }
+    if (scenario.behavior === 'hold_for_listing') await gate(scenario, 'release-helper');
     if (scenario.behavior === 'hold') {
       await gate(scenario, 'release-helper');
       return finish('MOCK_HELPER_RESULT ' + scenario.nonce + ' LATE_NATIVE_RESULT session=' + session);
@@ -328,7 +339,7 @@ async function serve() {
       (prompt.includes('NARO_HELPER_CONTINUATION') ? ' continuation=2' : ' initial=1'));
   }
   async function run(prompt) {
-    const role = prompt.startsWith('Naro 独立帮手子任务。') ? 'helper' : 'parent';
+    const role = prompt.includes(MATERIAL_MARKER) ? 'helper' : 'parent';
     const scenario = marker(prompt, role === 'helper' ? MATERIAL_MARKER : PARENT_MARKER);
     activeScenario = {...scenario, role};
     capture('native_user', {case_id: scenario.case_id, role, session_id: session, prompt, has_bridge: Boolean(bridgeConfig),

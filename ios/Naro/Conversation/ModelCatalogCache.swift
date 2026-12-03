@@ -17,6 +17,7 @@ final class ModelCatalogCache {
     }
 
     private(set) var catalogs: [String: JSON] = [:]
+
     @ObservationIgnored private let scope: String?
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private var validated: Set<String> = []
@@ -31,6 +32,21 @@ final class ModelCatalogCache {
            let saved = try? JSONDecoder().decode([String: JSON].self, from: data) {
             catalogs = saved.filter { Self.providers.contains($0.key) && Self.normalized($0.value) != nil }
         }
+    }
+
+    func displayLabel(for id: String, provider: String) -> String {
+        let model = catalogs[provider]?["models"].array.first { $0["id"].string == id }
+        let label = model?["label"].string.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !label.isEmpty, label != id { return label }
+        // Only canonical Claude IDs are safe to humanize without a catalog. Keep custom
+        // IDs (including provider/proxy prefixes and suffixes) exactly as reported.
+        if provider == "claude",
+           let match = id.wholeMatch(of: /^claude-(opus|sonnet|haiku)-([0-9]+)(?:-([0-9]{1,2}))?(?:-[0-9]{8})?$/) {
+            let family = String(match.1).capitalized
+            let version = String(match.2) + (match.3.map { "." + String($0) } ?? "")
+            return family + " " + version
+        }
+        return id
     }
 
     func load(_ provider: String, refresh: Bool = false,

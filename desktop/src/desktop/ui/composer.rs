@@ -8,17 +8,19 @@ impl Desktop {
         self.composer_focus = Some(editor_id);
         self.follow_up_queue(ui);
         self.composer_agents(ui);
-        self.composer_collaboration(ui);
+        // Smart Teams / Orchestration banner hidden in this version.
         if self.restore_composer_focus
             && self.action_dialog.is_none()
-            && !self.view.helper_authorization.open
+            && !self.view.helper_authorization.settings_open
+            && self.view.helper_authorization.diff_modal.is_none()
         {
             ctx.memory_mut(|memory| memory.request_focus(editor_id));
             self.restore_composer_focus = false;
         }
         let keyboard_enabled = self.action_dialog.is_none()
             && self.view.agent_inspection.is_none()
-            && !self.view.helper_authorization.open
+            && !self.view.helper_authorization.settings_open
+            && self.view.helper_authorization.diff_modal.is_none()
             && !self.pair_dialog
             && !self.quota_dialog
             && !self.thumbnails.is_preview_open()
@@ -89,7 +91,7 @@ impl Desktop {
                         spacing.button_padding.x = 8.;
                         self.composer_attachments(ui, editor_id);
                         self.permission_settings(ui, busy);
-                        self.composer_collaboration_button(ui);
+                        // Smart Teams / Orchestration button hidden in this version.
                     });
 
                     let has_draft = self.view.has_draft();
@@ -321,6 +323,7 @@ impl Desktop {
         let provider = self.view.target_provider;
         let catalog = self.models.get(&provider);
         let choices = catalog.map_or(&[][..], |catalog| catalog.models.as_slice());
+        let conversation = self.outgoing_conversation();
         let model_id = self.view.selected_model(catalog).map(str::to_owned);
         let entry = self.model_catalog_entry(provider);
         let pending = entry.is_some_and(|entry| entry.request.is_some());
@@ -348,15 +351,14 @@ impl Desktop {
             } else {
                 language.text("选择模型")
             })];
-        if let Some(effort) = selected.and_then(|model| {
-            model.reasoning_choice(self.view.selection.reasoning_effort.as_deref())
-        }) {
+        let selected_effort = selected.and_then(|model| {
+            let effort = self.conversation_preferences.selected_effort(
+                &conversation, &self.view, &model.id, catalog,
+            );
+            model.reasoning_choice(effort)
+        });
+        if let Some(effort) = selected_effort {
             summary.push(language.text(&effort.label));
-        }
-        if provider == Provider::Codex
-            && self.view.collaboration_mode == Some(CollaborationMode::Plan)
-        {
-            summary.push(language.text(CollaborationMode::Plan.label()));
         }
         let caption = summary.join(" · ");
         let description = language.format("模型设置 · {summary}", &[("summary", &caption)]);
@@ -387,6 +389,7 @@ impl Desktop {
 
         let mut remember_selection = false;
         let mut updated_speed = None;
+        let mut updated_effort = None;
         let mut next_provider = None;
         if let Some(model) = fast_model {
             let fast = model
@@ -436,11 +439,21 @@ impl Desktop {
         let mut refresh = false;
         let panel = egui::Popup::menu(&trigger);
         let opening = trigger.clicked() && !panel.is_open();
+        let dropdown_id = ui.make_persistent_id("composer-model-dropdown");
+        if opening || !panel.is_open() {
+            ui.data_mut(|d| d.insert_temp(dropdown_id, false));
+        }
+        let dropdown_was_open = ui.data(|d| d.get_temp::<bool>(dropdown_id).unwrap_or(false));
+        let close_behavior = if dropdown_was_open {
+            egui::PopupCloseBehavior::IgnoreClicks
+        } else {
+            egui::PopupCloseBehavior::CloseOnClickOutside
+        };
         panel
             .align(egui::RectAlign::TOP_END)
             .gap(7.)
             .frame(popup(palette, Margin::same(12)))
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .close_behavior(close_behavior)
             .show(|ui| {
                 ui.set_width(300.);
                 ui.horizontal(|ui| {
@@ -520,60 +533,51 @@ impl Desktop {
                         .color(palette.muted)
                         .size(12.),
                 );
-                egui::ScrollArea::vertical()
-                    .max_height(154.)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        if selected.is_none()
-                            && let Some(id) = &model_id
-                        {
-                            model_row(ui, id, true);
-                        }
-                        for model in choices {
-                            let active = model_id.as_ref() == Some(&model.id);
-                            if model_row(ui, &model.label, active) {
-                                if !active {
-                                    self.view.selection = ModelSelection::default();
-                                }
-                                self.view.selection.model = Some(model.id.clone());
-                                self.view.needs_model_reselect = None;
-                                remember_selection = true;
-                            }
-                        }
-                    });
-                if let Some(catalog) = catalog
-                    && !catalog.collaboration_modes.is_empty()
-                {
-                    ui.label(
-                        RichText::new(language.text("协作模式"))
-                            .color(palette.muted)
-                            .size(12.),
-                    );
-                    ui.horizontal_wrapped(|ui| {
-                        for &mode in &catalog.collaboration_modes {
-                            let active = self
-                                .view
-                                .collaboration_mode
-                                .unwrap_or(CollaborationMode::Default)
-                                == mode;
-                            if ui
-                                .selectable_label(active, language.text(mode.label()))
-                                .clicked()
-                                && !active
-                            {
-                                self.view.collaboration_mode = Some(mode);
-                            }
-                        }
-                    });
+                let selected_label = selected
+                    .map(|model| model.label.as_str())
+                    .or(model_id.as_deref())
+                    .unwrap_or_else(|| language.text("选择模型"));
+                let mut dropdown_open = ui.data(|d| d.get_temp::<bool>(dropdown_id).unwrap_or(false));
+                if let Some(chosen) = model_dropdown(
+                    ui,
+                    dropdown_id,
+                    &mut dropdown_open,
+                    selected_label,
+                    model_id.as_deref(),
+                    selected.is_none(),
+                    choices,
+                ) {
+                    if model_id.as_deref() != Some(chosen.as_str()) {
+                        let effort = selected_effort
+                            .filter(|effort| {
+                                choices.iter().any(|model| {
+                                    model.id == chosen
+                                        && model.reasoning_choice(Some(&effort.id)).is_some()
+                                })
+                            })
+                            .map(|effort| effort.id.clone());
+                        updated_effort =
+                            effort.as_ref().map(|effort| (chosen.clone(), effort.clone()));
+                        self.view.selection.reasoning_effort = effort;
+                        self.view.selection.fast_mode = None;
+                        self.view.preview_model_change = true;
+                    }
+                    self.view.selection.model = Some(chosen);
+                    self.view.needs_model_reselect = None;
+                    remember_selection = true;
                 }
+                ui.data_mut(|d| d.insert_temp(dropdown_id, dropdown_open));
                 if let Some(model) = choices
                     .iter()
                     .find(|model| Some(model.id.as_str()) == self.view.selected_model(catalog))
                 {
                     if !model.reasoning_efforts.is_empty() {
-                        let selected =
-                            model.reasoning_choice(self.view.selection.reasoning_effort.as_deref());
+                        let effort = self.conversation_preferences.selected_effort(
+                            &conversation, &self.view, &model.id, catalog,
+                        );
+                        let selected = model.reasoning_choice(effort);
                         if let Some(effort) = effort_track(ui, &model.reasoning_efforts, selected) {
+                            updated_effort = Some((model.id.clone(), effort.id.clone()));
                             self.view.selection.reasoning_effort = Some(effort.id.clone());
                             self.view.selection.model = Some(model.id.clone());
                             self.view.needs_model_reselect = None;
@@ -583,14 +587,30 @@ impl Desktop {
                 }
             });
         if let Some(option) = next_provider {
+            ui.data_mut(|d| d.insert_temp(dropdown_id, false));
             self.select_target_provider(ctx, option);
             return;
         }
         if remember_selection {
-            self.model_preferences
-                .insert(provider, self.view.selection.clone());
+            self.view.target_provider_explicit = true;
+            let mut preference = self.view.selection.clone();
+            if updated_effort.is_none()
+                && let Some(previous) = self.model_preferences.get(&provider)
+                && previous.model == preference.model
+            {
+                preference.reasoning_effort.clone_from(&previous.reasoning_effort);
+            } else {
+                preference.reasoning_effort = self.selected_reasoning_effort(catalog).map(str::to_owned);
+            }
+            self.model_preferences.insert(provider, preference);
+        }
+        if let Some((model, effort)) = updated_effort
+            && !matches!(conversation.target, OutgoingTarget::New(..))
+        {
+            self.conversation_preferences.save_effort(conversation, provider, model, effort);
         }
         if let Some((model, fast)) = updated_speed {
+            self.view.target_provider_explicit = true;
             self.remember_conversation_speed(model, fast);
         }
         if opening || refresh {
@@ -796,6 +816,102 @@ pub(super) fn composer_tool(ui: &mut Ui, icon: Icon, label: &str, color: Color32
     let response = button.response;
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, response.enabled(), label));
     response.on_hover_text(label)
+}
+
+pub(super) fn model_dropdown(
+    ui: &mut Ui,
+    id: egui::Id,
+    open: &mut bool,
+    selected_label: &str,
+    model_id: Option<&str>,
+    missing_selected: bool,
+    choices: &[crate::engine::Model],
+) -> Option<String> {
+    let palette = Palette::of(ui);
+    let mut atoms = egui::Atoms::new((
+        RichText::new(selected_label).color(palette.ink).strong(),
+        Atom::grow(),
+    ));
+    atoms.push_right(Icon::Down.atom());
+    let trigger = Button::new(atoms)
+        .min_size(vec2(ui.available_width(), 32.))
+        .truncate()
+        .fill(palette.tint)
+        .stroke(Stroke::new(1., palette.tint_line))
+        .corner_radius(8)
+        .atom_ui(ui);
+    Icon::Down.paint_in(ui, &trigger, palette.accent);
+    let trigger_rect = trigger.response.rect;
+    let toggled = trigger.response.on_hover_text(selected_label).clicked();
+    if toggled {
+        *open = !*open;
+    }
+
+    let mut chosen = None;
+    if *open {
+        let screen = ui.ctx().content_rect();
+        let row_count = choices.len() + usize::from(missing_selected && model_id.is_some());
+        let estimated_height = (row_count as f32 * 33. + 10.).min(200.);
+        let space_below = (screen.bottom() - trigger_rect.bottom() - 8.).max(0.);
+        let space_above = (trigger_rect.top() - screen.top() - 8.).max(0.);
+        let (menu_pos, max_height) = if space_below >= estimated_height || space_below >= space_above {
+            (
+                egui::pos2(trigger_rect.left(), trigger_rect.bottom() + 4.),
+                space_below.min(200.).max(90.),
+            )
+        } else {
+            let max_h = space_above.min(200.).max(90.);
+            let height = estimated_height.min(max_h);
+            (
+                egui::pos2(trigger_rect.left(), (trigger_rect.top() - height - 4.).max(screen.top() + 4.)),
+                max_h,
+            )
+        };
+        let menu_width = (trigger_rect.width() - 8.).max(0.);
+        let area = egui::Area::new(id.with("menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(menu_pos)
+            .constrain_to(screen)
+            .show(ui.ctx(), |ui| {
+                popup(palette, Margin::same(4))
+                    .show(ui, |ui| {
+                        ui.set_width(menu_width);
+                        egui::ScrollArea::vertical()
+                            .max_height(max_height)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                if missing_selected
+                                    && let Some(id) = model_id
+                                    && model_row(ui, id, true)
+                                {
+                                    *open = false;
+                                }
+                                for model in choices {
+                                    let active = model_id == Some(model.id.as_str());
+                                    if model_row(ui, &model.label, active) {
+                                        chosen = Some(model.id.clone());
+                                        *open = false;
+                                    }
+                                }
+                            });
+                    })
+                    .response
+            });
+        let menu_rect = area.response.rect;
+        if !toggled && *open {
+            let escape = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
+            let clicked_outside = ui.ctx().input(|i| {
+                i.pointer.any_pressed()
+                    && i.pointer.interact_pos().is_some_and(|pos| {
+                        !menu_rect.contains(pos) && !trigger_rect.contains(pos)
+                    })
+            });
+            if escape || clicked_outside {
+                *open = false;
+            }
+        }
+    }
+    chosen
 }
 
 pub(super) fn model_row(ui: &mut Ui, label: &str, selected: bool) -> bool {

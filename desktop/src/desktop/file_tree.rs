@@ -3,7 +3,7 @@ use super::{
     Language,
     git::status_color,
     markdown,
-    style::{Icon, Palette, show_side_panel},
+    style::{Icon, Palette, context_menu_layout, show_side_panel},
 };
 use crate::git::GitStatus;
 use eframe::egui::{
@@ -377,6 +377,7 @@ impl FileTree {
                                         }
                                     }
                                     response.context_menu(|ui| {
+                                        context_menu_layout(ui);
                                         if ui.button(language.text("在文件夹中显示")).clicked()
                                         {
                                             let path = entry.path.clone();

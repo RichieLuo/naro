@@ -88,25 +88,32 @@
   <div class="status-bar-fill" aria-hidden="true"></div>
 
   <div class="workspace" id="workspace" hidden>
-    <button class="blanket" id="scrim" type="button" tabindex="-1" aria-label="收起会话列表" hidden data-i18n-attrs="aria-label"></button>
     <aside class="rail" id="rail" aria-label="会话列表" data-i18n-attrs="aria-label">
       <div class="rail-resizer" id="rail-resizer" role="separator" tabindex="0" aria-orientation="vertical"
         aria-controls="rail" aria-label="调整侧栏宽度" title="调整侧栏宽度" data-i18n-attrs="aria-label title"></div>
       <div class="brand">
         <img src="/icons/192.png" width="34" height="34" alt="">
         <div>Naro</div>
-        <button class="icon mobile-only" id="close-drawer" type="button" aria-label="收起会话列表" data-i18n-attrs="aria-label"><span class="close-mark" aria-hidden="true"></span></button>
+        <button class="icon mobile-only" id="close-drawer" type="button" aria-label="返回会话" data-i18n-attrs="aria-label"><span class="sidebar-back" aria-hidden="true">←</span></button>
+        <button class="icon mobile-only" id="open-session-search" type="button" aria-label="搜索会话" aria-controls="session-search" aria-expanded="false" data-i18n-attrs="aria-label"><span class="search-mark" aria-hidden="true"></span></button>
       </div>
       <button id="new-chat" class="new-chat" type="button"><span class="plus-mark" aria-hidden="true"></span><span data-i18n>新建会话</span></button>
-      <div class="search-field">
-        <span class="search-mark" aria-hidden="true"></span>
-        <input class="search" id="session-search" type="search" aria-label="搜索会话" placeholder="搜索会话或目录" data-i18n-attrs="aria-label placeholder">
+      <div class="rail-search-row">
+        <div class="search-field">
+          <span class="search-mark" aria-hidden="true"></span>
+          <input class="search" id="session-search" type="search" aria-label="搜索会话" placeholder="搜索会话或目录" data-i18n-attrs="aria-label placeholder">
+        </div>
+        <button class="icon mobile-only" id="cancel-session-search" type="button" aria-label="取消搜索" data-i18n-attrs="aria-label"><span class="close-mark" aria-hidden="true"></span></button>
       </div>
       <div class="search-tools" id="search-tools" hidden>
-        <button class="search-native-trigger" id="search-native" type="button" data-i18n>在 Codex 消息中搜索</button>
+        <button class="search-native-trigger" id="search-native" type="button" data-i18n>全文搜索对话</button>
         <label class="compact-check" id="search-archived-row" hidden><input id="search-archived" type="checkbox"><span data-i18n>包含已归档会话</span></label>
       </div>
-      <div class="filters" id="filters" aria-label="筛选引擎" data-i18n-attrs="aria-label"></div>
+      <nav class="device-tabs" id="device-tabs" aria-label="切换设备" data-i18n-attrs="aria-label">
+        <div id="device-tab-list"></div>
+        <button class="icon" id="add-device" type="button" aria-label="添加设备" aria-haspopup="dialog" aria-controls="device-dialog" data-i18n-attrs="aria-label"><span class="plus-mark" aria-hidden="true"></span></button>
+      </nav>
+      <div class="filters" id="filters" aria-label="筛选引擎" data-i18n-attrs="aria-label" hidden></div>
       <div class="rail-title">
         <h2 data-i18n>项目</h2>
         <button id="refresh" class="icon refresh-button" type="button" aria-label="刷新历史" title="刷新历史" data-i18n-attrs="aria-label title">
@@ -195,10 +202,6 @@
             </div>
             <h2 id="engine-heading" data-i18n>引擎</h2>
             <div class="engine-grid" id="new-engines" role="group" aria-labelledby="engine-heading"></div>
-            <details class="draft-settings" id="draft-settings">
-              <summary data-i18n>更多设置</summary>
-              <div class="draft-settings-fields" id="draft-settings-fields"></div>
-            </details>
           </section>
           <p class="notice" id="history-notice" role="status" hidden></p>
           <div class="messages" id="messages"></div>
@@ -253,7 +256,7 @@
               <div class="model-panel-header"><h2 id="permission-heading" data-i18n>权限</h2></div>
               <div id="permission-options" class="model-options"></div>
             </section>
-            <button class="smart-team-trigger" id="collaboration-configure" type="button" aria-haspopup="dialog" aria-controls="collaboration-dialog" aria-pressed="false" aria-label="智能团队" title="智能团队">
+            <button class="smart-team-trigger" id="collaboration-configure" type="button" aria-haspopup="dialog" aria-controls="collaboration-dialog" aria-pressed="true" aria-label="智能编排" title="智能编排" hidden>
               <svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7" cy="6.5" r="2.5"/><path d="M2.5 15.5v-1a4.5 4.5 0 0 1 9 0v1M13.2 4.2a2.4 2.4 0 0 1 0 4.6M14.7 10.3a4.2 4.2 0 0 1 2.8 4v1.2"/></svg>
               <span class="smart-team-trigger-count" id="collaboration-count" hidden></span>
             </button>
@@ -307,12 +310,14 @@
               <button class="provider-choice" type="button" value="7d" aria-pressed="false" data-i18n>最近 7 天</button>
               <button class="provider-choice" type="button" value="30d" aria-pressed="false" data-i18n>最近 30 天</button>
             </div>
+            <p class="token-scope" id="token-updated" hidden></p>
             <p class="rail-notice" id="token-status" role="status" hidden></p>
             <div class="token-details" id="token-details"></div>
             <p class="token-scope" data-i18n>统计所连接电脑上的 CLI 历史。输入含缓存读取和写入。</p>
           </div>
           <div id="account-quota" hidden>
             <div class="engine-grid quota-engines" id="quota-engines" role="group" aria-label="选择额度引擎" data-i18n-attrs="aria-label"></div>
+            <p class="token-scope" id="quota-updated" hidden></p>
             <p class="rail-notice" id="quota-status" role="status" hidden></p>
             <div class="quota-details" id="quota-details"></div>
             <section class="quota-reset" id="quota-reset" aria-label="重置 Codex 额度" hidden data-i18n-attrs="aria-label">

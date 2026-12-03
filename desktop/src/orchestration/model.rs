@@ -1,0 +1,253 @@
+//! Core domain types for Naro Orchestration (async coordinator-worker runtime).
+use crate::{
+    engine::Provider,
+    service::{Approval, QuestionRequest},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+/// MCP bridge role attached to a turn.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolRole {
+    Coordinator,
+    Worker,
+}
+
+/// Host-only MCP bridge connection injected into engine turns.
+#[derive(Clone)]
+pub struct ToolConnection {
+    pub endpoint: String,
+    pub token: String,
+    pub role: ToolRole,
+    pub instructions: String,
+}
+
+impl ToolConnection {
+    pub fn instructions_text(&self) -> &str {
+        if self.instructions.trim().is_empty() {
+            crate::orchestration::prompts::COORDINATOR_FALLBACK_INSTRUCTIONS
+        } else {
+            &self.instructions
+        }
+    }
+}
+
+impl std::fmt::Debug for ToolConnection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ToolConnection")
+            .field("endpoint", &self.endpoint)
+            .field("role", &self.role)
+            .field("token", &"[redacted]")
+            .finish()
+    }
+}
+
+/// Optional per-turn override sent by Desktop / Web / Mobile clients.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct TurnOrchestration {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Persistent global orchestration configuration.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct OrchestrationSettings {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_max_concurrent")]
+    pub max_concurrent_workers: u32,
+    #[serde(default = "default_max_depth")]
+    pub max_nesting_depth: u32,
+}
+
+fn default_max_concurrent() -> u32 {
+    4
+}
+fn default_max_depth() -> u32 {
+    2
+}
+
+impl Default for OrchestrationSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_concurrent_workers: default_max_concurrent(),
+            max_nesting_depth: default_max_depth(),
+        }
+    }
+}
+
+/// One orchestration Run anchored to a Coordinator conversation.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct OrchestrationRun {
+    pub id: String,
+    pub objective: String,
+    pub coordinator_provider: Provider,
+    pub coordinator_session_id: Option<String>,
+    pub coordinator_run_id: Option<String>,
+    pub coordinator_model: Option<String>,
+    pub coordinator_reasoning_effort: Option<String>,
+    pub coordinator_permission_mode: Option<String>,
+    pub cwd: String,
+    pub status: String, // active | completed | stopped
+    pub revision: u64,
+    pub consumer_generation: u64,
+    pub origin_client_id: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// A DAG Task node belonging to an OrchestrationRun.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct TaskNode {
+    pub id: String,
+    pub run_id: String,
+    pub parent_task_id: Option<String>,
+    pub title: String,
+    pub spec: String,
+    #[serde(default)]
+    pub deps: Vec<String>,
+    pub status: String, // pending | ready | dispatched | completed | failed | blocked
+    pub result_summary: Option<String>,
+    pub created_at: i64,
+    pub completed_at: Option<i64>,
+}
+
+/// One Worker execution attempt (Dispatch) — first-class live session in Naro.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct WorkerDispatch {
+    pub id: String,
+    pub run_id: String,
+    pub task_id: String,
+    pub title: String,
+    pub spec: String,
+    pub provider: Provider,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub permission_mode: Option<String>,
+    pub worktree_mode: String, // current | new
+    pub worktree_path: Option<String>,
+    pub worktree_branch: Option<String>,
+    pub base_commit: Option<String>,
+    pub worker_session_id: Option<String>,
+    pub worker_run_id: Option<String>,
+    /// starting | running | waiting_approval | waiting_answer | waiting_user | completed | failed | stopped | circuit_broken
+    pub status: String,
+    pub outcome: Option<String>, // succeeded | failed | stopped
+    pub summary: String,
+    #[serde(default)]
+    pub files_modified: Vec<String>,
+    pub output: String,
+    pub error: Option<String>,
+    pub reported_model: Option<String>,
+    pub progress_note: Option<String>,
+    pub progress_updated_at: Option<i64>,
+    #[serde(default)]
+    pub approval: Option<Approval>,
+    #[serde(default)]
+    pub question: Option<QuestionRequest>,
+    pub retry_of_dispatch_id: Option<String>,
+    pub failure_count: u32,
+    pub depth: u32,
+    pub keep_open: bool,
+    pub cleared: bool,
+    pub origin_client_id: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub ended_at: Option<i64>,
+}
+
+impl WorkerDispatch {
+    pub fn is_live(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "starting" | "running" | "waiting_approval" | "waiting_answer" | "waiting_user"
+        )
+    }
+
+    pub fn needs_attention(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "waiting_approval" | "waiting_user" | "failed" | "circuit_broken"
+        ) || self.approval.is_some()
+            || self.question.is_some()
+    }
+}
+
+/// Persistent mailbox message between Coordinator and Workers.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct MailMessage {
+    pub id: String,
+    pub run_id: String,
+    pub from_actor: String, // coordinator | dispatch:<id> | user
+    pub to_actor: String,   // coordinator | dispatch:<id> | @all
+    /// dispatch | worker_done | question | answer | escalation | instruction | status
+    pub msg_type: String,
+    pub subject: String,
+    pub body: String,
+    pub thread_id: Option<String>,
+    pub delivered_at: Option<i64>,
+    pub read_at: Option<i64>,
+    pub created_at: i64,
+}
+
+/// Blocking question asked by a Worker to its Coordinator.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PendingQuestion {
+    pub message_id: String,
+    pub run_id: String,
+    pub dispatch_id: String,
+    pub question: String,
+    pub status: String, // pending | answered | closed
+    pub answer_body: Option<String>,
+    pub created_at: i64,
+    pub answered_at: Option<i64>,
+}
+
+/// Full run snapshot delivered to Desktop / Web / iOS / Android UIs.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RunSnapshot {
+    pub run: OrchestrationRun,
+    pub tasks: Vec<TaskNode>,
+    pub dispatches: Vec<WorkerDispatch>,
+    pub messages: Vec<MailMessage>,
+    pub pending_questions: Vec<PendingQuestion>,
+}
+
+/// Lightweight UI action payload for `/api/orchestration/actions`.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct UiAction {
+    pub action: String,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub dispatch_id: Option<String>,
+    #[serde(default)]
+    pub approval_id: Option<String>,
+    #[serde(default)]
+    pub allow: Option<bool>,
+    #[serde(default)]
+    pub option_id: Option<String>,
+    #[serde(default)]
+    pub question_id: Option<String>,
+    #[serde(default)]
+    pub answers: Option<BTreeMap<String, Vec<String>>>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub interrupt: Option<bool>,
+    #[serde(default)]
+    pub delete_branch: Option<bool>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub settings: Option<OrchestrationSettings>,
+    #[serde(default)]
+    pub extra: Option<Value>,
+}

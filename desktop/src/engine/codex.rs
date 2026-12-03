@@ -162,23 +162,17 @@ fn materials_config() -> Value {
     config
 }
 
-fn helper_mcp_config(bridge: &crate::collaboration_bridge::McpBridge) -> Value {
+fn helper_mcp_config(bridge: &crate::orchestration_bridge::McpBridge) -> Value {
     let mut config = bridge.server_config();
     config["enabled"] = json!(true);
-    // Accommodate the host's 300-second event wait, not Codex's shorter default.
-    config["tool_timeout_sec"] = json!(320);
-    let names: Vec<_> = crate::collaboration_bridge::tool_definitions()
+    config["tool_timeout_sec"] = json!(65);
+    let names: Vec<_> = crate::orchestration_bridge::tool_definitions_for(bridge.role())
         .as_array()
         .unwrap()
         .iter()
         .map(|tool| tool["name"].as_str().unwrap().to_owned())
         .collect();
     config["enabled_tools"] = json!(names);
-    // The user's explicit helper authorization grants only these host-enforced
-    // operations for this run. Do not change approvalPolicy, sandbox, other MCP
-    // servers or native helper approvals. Without this exact-tool opt-in Codex
-    // treats unannotated MCP calls as unknown writes and denies them under never.
-    // "approve" is the installed 0.169.0 per-tool mode, not a global policy.
     config["tools"] = json!(
         names
             .into_iter()
@@ -195,13 +189,9 @@ fn connect_turn(
     timeout: Duration,
     materials_only: bool,
     native_session: Option<&str>,
-    helper_bridge: Option<&crate::collaboration_bridge::McpBridge>,
+    helper_bridge: Option<&crate::orchestration_bridge::McpBridge>,
 ) -> Result<Rpc, String> {
     let sandbox_config = sandbox.map(|mode| format!("sandbox_mode={}", json!(mode)));
-    // 0.169.0 persists thread/start.dynamicTools, and resume cannot replace or
-    // remove them. Use an additive per-process MCP server for both new and
-    // existing sessions so revoked tools never leak into later native turns.
-    // No global config or rollout is rewritten; native tools remain enabled.
     let helper_config = if materials_only {
         Vec::new()
     } else {
@@ -214,7 +204,7 @@ fn connect_turn(
                     .map(|(key, value)| {
                         format!(
                             "mcp_servers.{}.{key}={}",
-                            crate::collaboration_bridge::MCP_SERVER_NAME,
+                            crate::orchestration_bridge::MCP_SERVER_NAME,
                             config_toml(value)
                         )
                     })
@@ -717,6 +707,13 @@ pub(super) fn transcript(session: &Session) -> Result<Transcript, String> {
     let mut rpc = connect(&current_workspace(), &cancel, Some("read-only"), HANDSHAKE)?;
     let mut history = read_transcript(&mut rpc, &cancel, &session.id, &session.cwd)?;
     restore_saved_events(&mut history, session);
+    if let Some(file) = session
+        .rollout
+        .as_ref()
+        .and_then(|path| std::fs::File::open(path).ok())
+    {
+        restore_saved_models(&mut history, std::io::BufReader::new(file));
+    }
     history.agents = thread_agents(&mut rpc, &cancel, &session.id, &history.messages);
     Ok(history)
 }
@@ -970,6 +967,45 @@ fn restore_saved_events(transcript: &mut Transcript, session: &Session) {
         .find(|m| m.role == Role::Assistant)
     {
         entry.work.context = Some(usage.unwrap_or_default());
+    }
+}
+
+fn restore_saved_models(transcript: &mut Transcript, mut reader: impl std::io::BufRead) {
+    let mut remaining: HashSet<_> = transcript
+        .messages
+        .iter()
+        .filter_map(|entry| entry.turn_id.as_deref())
+        .collect();
+    let latest_turn = transcript.messages.last().and_then(|entry| entry.turn_id.as_deref());
+    let mut models = HashMap::new();
+    let mut line = Vec::new();
+    let context = b"\"turn_context\"";
+    while !remaining.is_empty() && reader.read_until(b'\n', &mut line).is_ok_and(|size| size > 0) {
+        if line.windows(context.len()).any(|bytes| bytes == context)
+            && let Ok(row) = serde_json::from_slice::<Value>(&line)
+            && row["type"] == "turn_context"
+        {
+            let payload = &row["payload"];
+            if let (Some(id), Some(model)) = (
+                payload["turn_id"].as_str(),
+                reported_model(&payload["model"]),
+            ) && remaining.remove(id)
+            {
+                if Some(id) == latest_turn {
+                    transcript.reasoning_effort = payload["effort"].as_str().map(str::to_owned);
+                }
+                models.insert(id.to_owned(), model.to_owned());
+            }
+        }
+        line.clear();
+    }
+    for message in &mut transcript.messages {
+        if let Some(model) = message.turn_id.as_ref().and_then(|id| models.get(id)) {
+            message.model = Some(model.clone());
+        }
+    }
+    if let Some(latest) = transcript.messages.last() {
+        transcript.model.clone_from(&latest.model);
     }
 }
 
@@ -1843,7 +1879,7 @@ fn apply_config_resume_permissions(
     Ok(())
 }
 
-fn helper_connection(request: &TurnRequest) -> Option<&crate::collaboration::ToolConnection> {
+fn helper_connection(request: &TurnRequest) -> Option<&crate::orchestration::ToolConnection> {
     (!request.materials_only)
         .then_some(request.helper_tools.as_ref())
         .flatten()
@@ -1862,7 +1898,7 @@ fn add_helper_tools(params: &mut Value, request: &TurnRequest) {
 pub(super) fn run(request: &TurnRequest, turn: &Turn<'_>) -> Result<(), String> {
     // The file is removed after the app-server and its MCP child have exited.
     let helper_bridge = helper_connection(request)
-        .map(crate::collaboration_bridge::McpBridge::new)
+        .map(crate::orchestration_bridge::McpBridge::new)
         .transpose()?;
     let mode = request.options.permission_mode.as_deref();
     let overrides = if request.materials_only {
@@ -2905,6 +2941,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn saved_reasoning_effort_belongs_to_latest_visible_turn() {
+        let rollout = concat!(
+            r#"{"type":"turn_context","payload":{"turn_id":"t1","model":"m","effort":"ultra"}}"#, "\n",
+            r#"{"type":"turn_context","payload":{"turn_id":"t2","model":"m","effort":"medium"}}"#, "\n",
+            r#"{"type":"turn_context","payload":{"turn_id":"t3","model":"m"}}"#, "\n",
+        );
+        let mut history = Transcript::default();
+        for (id, expected) in [("t1", Some("ultra")), ("t2", Some("medium")), ("t3", None)] {
+            let mut message = Message::new(Role::Assistant, "reply".into());
+            message.turn_id = Some(id.into());
+            history.messages.push(message);
+            restore_saved_models(&mut history, rollout.as_bytes());
+            assert_eq!(history.reasoning_effort.as_deref(), expected);
+        }
+    }
+
+    #[test]
     fn helper_instructions_are_per_run_without_persisted_dynamic_tools_or_permission_changes() {
         let mut request: TurnRequest = serde_json::from_value(json!({
             "provider":"codex","cwd":std::env::temp_dir(),"prompt":"native turn"
@@ -2917,9 +2970,10 @@ mod tests {
         let mut params = ordinary.clone();
         add_helper_tools(&mut params, &request);
         assert_eq!(params, ordinary);
-        request.helper_tools = Some(crate::collaboration::ToolConnection {
+        request.helper_tools = Some(crate::orchestration::ToolConnection {
             endpoint: "http://127.0.0.1:9/tools".into(),
             token: "private-codex-tool-token".into(),
+            role: crate::orchestration::ToolRole::Coordinator,
             instructions: String::new(),
         });
         for session_id in [None, Some("existing-native-thread".into())] {
@@ -2932,7 +2986,7 @@ mod tests {
                 params["developerInstructions"]
                     .as_str()
                     .unwrap()
-                    .contains("naro_helper_status")
+                    .contains("naro_worker_start")
             );
             for key in ["approvalPolicy", "approvalsReviewer", "sandbox"] {
                 assert_eq!(params[key], ordinary[key]);
@@ -2949,19 +3003,23 @@ mod tests {
     #[test]
     fn authorized_mcp_grants_only_exact_host_tools_not_native_permissions() {
         let bridge =
-            crate::collaboration_bridge::McpBridge::new(&crate::collaboration::ToolConnection {
+            crate::orchestration_bridge::McpBridge::new(&crate::orchestration::ToolConnection {
                 endpoint: "http://127.0.0.1:9/tools".into(),
                 token: "scoped-test-token".into(),
+                role: crate::orchestration::ToolRole::Coordinator,
                 instructions: String::new(),
             })
             .unwrap();
         let config = helper_mcp_config(&bridge);
         let names = config["enabled_tools"].as_array().unwrap();
-        assert_eq!(names.len(), 5);
-        assert_eq!(config["tools"].as_object().unwrap().len(), 5);
+        assert_eq!(names.len(), 8);
+        assert_eq!(config["tools"].as_object().unwrap().len(), 8);
         for name in names {
             let name = name.as_str().unwrap();
-            assert!(crate::collaboration_bridge::is_helper_tool(name));
+            assert!(crate::orchestration_bridge::is_allowed_tool(
+                crate::orchestration::ToolRole::Coordinator,
+                name
+            ));
             assert_eq!(config["tools"][name]["approval_mode"], "approve");
         }
         for key in [

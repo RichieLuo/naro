@@ -53,8 +53,9 @@ final class NaroClient {
     @ObservationIgnored private let session: URLSession
     @ObservationIgnored private let attachmentSession: URLSession
     private(set) var modelCatalogs: ModelCatalogCache
-    private(set) var usageReports: [String: JSON] = [:]
-    @ObservationIgnored private var usageUpdated: [String: ContinuousClock.Instant] = [:]
+    private static let usagePaths = ["/usage"] + ModelCatalogCache.providers.map { "/quotas/\($0)" }
+    private var usageReports: [String: UsageSnapshot] = [:]
+    @ObservationIgnored private var usageStorageKey: String?
     @ObservationIgnored private var usageRequests: [String: Task<Void, Error>] = [:]
     @ObservationIgnored private(set) var conversationImages: ConversationImages
     @ObservationIgnored private var collaborationStorage: ConversationCollaborationStore?
@@ -73,6 +74,9 @@ final class NaroClient {
         paired = saved != nil
         let scope = saved.map { ConversationHistoryCache.scope(address: address, pairing: $0.header) }
         historyCacheScope = scope
+        let usageKey = Self.usageKey(address: address, pairingScope: scope)
+        usageStorageKey = usageKey
+        usageReports = Self.restoreUsageReports(usageKey)
         modelCatalogs = ModelCatalogCache.forScope(scope)
         conversationImages = ConversationImages(scope: scope)
         let config = URLSessionConfiguration.ephemeral
@@ -100,13 +104,14 @@ final class NaroClient {
 
     func request(
         _ path: String,
+        method: String? = nil,
         body: [String: JSON]? = nil,
         query: [String: String] = [:],
         quiet: Bool = false,
         preservePairing: Bool = false
     ) async throws -> JSON {
         let revision = authenticationRevision
-        let (data, _) = try await response(path, body: body, query: query, quiet: quiet, preservePairing: preservePairing)
+        let (data, _) = try await response(path, method: method, body: body, query: query, quiet: quiet, preservePairing: preservePairing)
         let result: JSON = data.isEmpty ? .null : try JSONDecoder().decode(JSON.self, from: data)
         if revision == authenticationRevision, path == "/activity",
            let allowed = result["remote_file_access"].optionalBool {
@@ -147,23 +152,28 @@ final class NaroClient {
         }
     }
 
-    func hasFreshUsageReport(_ path: String) -> Bool {
-        guard let updated = usageUpdated[path] else { return false }
-        return updated.duration(to: .now) < .seconds(30)
+    func usageReport(_ path: String) -> JSON? {
+        usageReports[path]?.value
     }
 
-    func loadUsageReport(_ path: String) async throws {
+    func usageUpdatedAt(_ path: String) -> Date? {
+        usageReports[path]?.updated
+    }
+
+    func loadUsageReport(_ path: String, quiet: Bool) async throws {
         if let pending = usageRequests[path] {
             return try await pending.value
         }
-        let scope = historyCacheScope
+        let revision = authenticationRevision
         let task = Task {
             defer { if !Task.isCancelled { usageRequests[path] = nil } }
-            let report = try await request(path)
+            let report = try await request(path, quiet: quiet)
             try Task.checkCancellation()
-            guard scope == historyCacheScope else { throw CancellationError() }
-            usageReports[path] = report
-            usageUpdated[path] = .now
+            guard revision == authenticationRevision else { throw CancellationError() }
+            guard Self.usagePaths.contains(path), UsageSnapshot.valid(report, at: path) else {
+                throw NaroProblem("电脑端返回的数据无效，请更新目标电脑上的 Naro。")
+            }
+            saveUsageReport(UsageSnapshot(value: report, updated: .now), at: path)
         }
         usageRequests[path] = task
         try await task.value
@@ -172,11 +182,48 @@ final class NaroClient {
     func invalidateCodexQuota() {
         let path = "/quotas/codex"
         usageRequests.removeValue(forKey: path)?.cancel()
-        usageUpdated[path] = nil
-        if var quota = usageReports[path]?.object {
+        if var quota = usageReport(path)?.object {
             quota.removeValue(forKey: "reset_credits")
-            usageReports[path] = .record(quota)
+            saveUsageReport(UsageSnapshot(value: .record(quota), updated: usageUpdatedAt(path)), at: path)
         }
+    }
+
+    private struct UsageSnapshot: Codable {
+        let value: JSON
+        let updated: Date?
+
+        static func valid(_ report: JSON, at path: String) -> Bool {
+            let windows = report[path == "/usage" ? "windows" : "limits"]
+            return windows == .list(windows.array)
+        }
+    }
+
+    private static func usageKey(address: URL, pairingScope: String?) -> String? {
+        guard let pairingScope else { return nil }
+        let prefix = "naro.ios.usage-reports.v1." + pairingScope
+        if address.path == "/" { return prefix }
+        guard let account = RelayAccountSession.read() else { return nil }
+        return prefix + "." + account.userID
+    }
+
+    private static func restoreUsageReports(_ key: String?) -> [String: UsageSnapshot] {
+        guard let key else { return [:] }
+        let decoder = JSONDecoder()
+        var reports: [String: UsageSnapshot] = [:]
+        for path in usagePaths {
+            if let data = UserDefaults.standard.data(forKey: key + path),
+               let snapshot = try? decoder.decode(UsageSnapshot.self, from: data),
+               UsageSnapshot.valid(snapshot.value, at: path) {
+                reports[path] = snapshot
+            }
+        }
+        return reports
+    }
+
+    private func saveUsageReport(_ snapshot: UsageSnapshot, at path: String) {
+        usageReports[path] = snapshot
+        guard let key = usageStorageKey, let data = try? JSONEncoder().encode(snapshot) else { return }
+        UserDefaults.standard.set(data, forKey: key + path)
     }
 
     func data(_ path: String, query: [String: String] = [:]) async throws -> (Data, HTTPURLResponse) {
@@ -208,15 +255,17 @@ final class NaroClient {
 
     private func response(
         _ path: String,
+        method: String? = nil,
         body: [String: JSON]?,
         query: [String: String],
         quiet: Bool = false,
         preservePairing: Bool = false
     ) async throws -> (Data, HTTPURLResponse) {
         let revision = authenticationRevision
-        var urlRequest = try makeRequest(path, body: body, query: query)
+        var urlRequest = try makeRequest(path, method: method, body: body, query: query)
         let endpoint = path.hasPrefix("/api/") ? String(path.dropFirst(4)) : path
         let sendsMessage = endpoint == "/runs" || (endpoint.hasPrefix("/runs/") && endpoint.hasSuffix("/messages"))
+        let readsSessionList = body == nil && (method == nil || method == "GET") && (endpoint == "/workspace" || endpoint == "/conversations")
         let sendsAttachments = sendsMessage && body?["images"]?.array.isEmpty == false
         let requestSession = sendsAttachments ? attachmentSession : session
         if sendsAttachments { urlRequest.timeoutInterval = 260 }
@@ -243,8 +292,7 @@ final class NaroClient {
             if let http = response as? HTTPURLResponse,
                http.statusCode == 503,
                attempt < retryDelays.count,
-               let parsed = try? JSONDecoder().decode(JSON.self, from: data),
-               parsed["online"].optionalBool == false {
+               (readsSessionList || (try? JSONDecoder().decode(JSON.self, from: data))?["online"].optionalBool == false) {
                 let delay = retryDelays[attempt]
                 attempt += 1
                 try await Task.sleep(for: delay)
@@ -257,7 +305,7 @@ final class NaroClient {
         }
     }
 
-    private func makeRequest(_ path: String, body: [String: JSON]?, query: [String: String]) throws -> URLRequest {
+    private func makeRequest(_ path: String, method: String? = nil, body: [String: JSON]?, query: [String: String]) throws -> URLRequest {
         guard path.hasPrefix("/"), !path.hasPrefix("//"), !path.contains("#"),
               var components = URLComponents(url: address, resolvingAgainstBaseURL: false),
               let target = URLComponents(string: path),
@@ -287,9 +335,14 @@ final class NaroClient {
         }
         if let credential { request.setValue(credential.header, forHTTPHeaderField: "Cookie") }
         if let body {
-            request.httpMethod = "POST"
+            request.httpMethod = method ?? "POST"
             request.httpBody = try JSONEncoder().encode(body)
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            components.path = ""
+            components.query = nil
+            request.setValue(components.string, forHTTPHeaderField: "Origin")
+        } else if let method, method != "GET" {
+            request.httpMethod = method
             components.path = ""
             components.query = nil
             request.setValue(components.string, forHTTPHeaderField: "Origin")
@@ -381,6 +434,8 @@ final class NaroClient {
                         modelCatalogs = ModelCatalogCache.forScope(scope)
                         conversationImages.remove()
                         conversationImages = ConversationImages(scope: scope)
+                        usageStorageKey = Self.usageKey(address: address, pairingScope: scope)
+                        usageReports = Self.restoreUsageReports(usageStorageKey)
                     }
                     historyCacheScope = scope
                     collaborationRemoteAccessAllowed = nil
@@ -420,8 +475,11 @@ final class NaroClient {
     private func removeCachedHistory() {
         for task in usageRequests.values { task.cancel() }
         usageRequests.removeAll()
-        usageUpdated.removeAll()
         usageReports.removeAll()
+        if let key = usageStorageKey {
+            for path in Self.usagePaths { UserDefaults.standard.removeObject(forKey: key + path) }
+        }
+        usageStorageKey = nil
         guard let scope = historyCacheScope else { return }
         historyCacheScope = nil
         Task { await ConversationHistoryCache.shared.remove(scope: scope) }

@@ -19,6 +19,7 @@ import androidx.compose.ui.unit.*
 import java.text.DateFormat
 import java.text.NumberFormat
 import java.util.Date
+import java.util.Locale
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -37,25 +38,39 @@ internal fun UsageScreen(api: NaroApi, initial: String, onBack: () -> Unit) {
     }
     val provider = sidebarProviders[engine]
     val endpoint = if (page == 0) "/api/usage" else "/api/quotas/$provider"
-    val cache = remember(key) { mutableStateMapOf<String, JSONObject>() }
-    var refresh by remember { mutableIntStateOf(0) }
-    var busy by remember { mutableStateOf(false) }
-    var error by remember(endpoint) { mutableStateOf("") }
+    val cache = remember(api, key) {
+        mutableStateMapOf<String, UsageSnapshot>().apply { putAll(api.cachedUsageReports(key)) }
+    }
+    var refresh by remember(key, endpoint) { mutableIntStateOf(0) }
+    var handledRefresh by remember(key, endpoint) { mutableIntStateOf(0) }
+    var busy by remember(key, endpoint) { mutableStateOf(false) }
+    var manualRefresh by remember(key, endpoint) { mutableStateOf(false) }
+    var error by remember(key, endpoint) { mutableStateOf("") }
     var confirming by remember { mutableStateOf(false) }
     var resetting by remember { mutableStateOf(false) }
     var retryId by remember(key) { mutableStateOf(prefs.getString(key, null)) }
     var notice by remember { mutableStateOf("") }
     val foreground = LocalAppActive.current
-    LaunchedEffect(api, endpoint, refresh, foreground) {
-        if (!foreground) return@LaunchedEffect
+    val codexResetting = endpoint == "/api/quotas/codex" && resetting
+    LaunchedEffect(api, key, endpoint, refresh, foreground, codexResetting) {
+        if (!foreground || codexResetting) return@LaunchedEffect
+        val force = refresh != handledRefresh
+        handledRefresh = refresh
+        // A shared request may have finished while this view was inactive.
+        cache.putAll(api.cachedUsageReports(key))
+        // Revalidate on entry, endpoint changes, and resume without hiding the cached snapshot.
         busy = true
+        manualRefresh = force
         error = ""
         try {
-            cache[endpoint] = api.get(endpoint)
+            cache[endpoint] = api.loadUsageReport(endpoint, key)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (e.toolAccessDenied) cache.clear()
+            if (e.toolAccessDenied) {
+                api.forgetUsageReports(key)
+                cache.clear()
+            }
             error = e.localizedMessage.orEmpty()
         } finally {
             busy = false
@@ -74,11 +89,15 @@ internal fun UsageScreen(api: NaroApi, initial: String, onBack: () -> Unit) {
                 prefs.edit().remove(key).apply()
                 retryId = null
                 notice = reply.toolString("message")
-                refresh++
+                val codex = "/api/quotas/codex"
+                val outdated = api.invalidateCodexQuota(key)
+                if (outdated == null) cache.remove(codex) else cache[codex] = outdated
+                if (page == 1 && sidebarProviders[engine] == "codex") refresh++
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 if (e.toolAccessDenied) {
+                    api.forgetUsageReports(key)
                     cache.clear()
                     error = e.localizedMessage.orEmpty()
                 }
@@ -89,7 +108,13 @@ internal fun UsageScreen(api: NaroApi, initial: String, onBack: () -> Unit) {
         }
     }
     Column(Modifier.fillMaxSize().background(p.canvas)) {
-        ToolHeader(tr("用量"), onBack) { if (!busy) ToolButton("refresh", tr("刷新"), { refresh++ }) }
+        ToolHeader(tr("用量"), onBack) {
+            if (!codexResetting && (!busy || !manualRefresh && cache[endpoint] != null)) {
+                ToolButton("refresh", tr("刷新"), {
+                    if (busy) manualRefresh = true else refresh++
+                })
+            }
+        }
         Column(
             Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState()).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -106,7 +131,15 @@ internal fun UsageScreen(api: NaroApi, initial: String, onBack: () -> Unit) {
                     }
             }
             if (error.isNotEmpty()) Text(error, color = p.danger)
-            val report = cache[endpoint]
+            val snapshot = cache[endpoint]
+            val updated = snapshot?.updated ?: 0
+            if (updated > 0) {
+                val locale = Locale.forLanguageTag(LocalPrefs.current.language)
+                val time = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT, locale)
+                    .format(Date(updated))
+                ToolLabel(tr("最近更新 {time}").replace("{time}", time))
+            }
+            val report = snapshot?.report
             if (report == null && busy)
                 Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(

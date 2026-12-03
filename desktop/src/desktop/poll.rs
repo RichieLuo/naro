@@ -168,6 +168,7 @@ impl Desktop {
                             self.delete_account_confirm = false;
                             self.delete_account_error = None;
                             self.gateway.unbind_remote_account();
+                            self.usage_cache.forget_remote();
                             self.account_info = None;
                             self.pairing_qr = None;
                             if self.remote.is_some() {
@@ -200,7 +201,7 @@ impl Desktop {
                                 .set_remote_file_access(activity.remote_file_access);
                             if self.remote_error.take().is_some() {
                                 self.refresh_inventory(ctx, false);
-                                self.load_models(ctx, self.view.provider, false);
+                                self.load_models(ctx, self.view.target_provider, false);
                                 self.refresh_outgoing_snapshots(ctx);
                                 if self.view.run.is_none() {
                                     self.read_history(ctx, false);
@@ -226,9 +227,8 @@ impl Desktop {
                     self.attention_read_pending = false;
                     if succeeded {
                         if let Some(entry) = self.attention.iter_mut().find(|entry| {
-                            entry.provider == target.provider
-                                && entry.session_id == target.session_id
-                                && (entry.session_id.is_some() || entry.run_id == target.run_id)
+                            entry.conversation_id == target.conversation_id
+                                && (!entry.conversation_id.is_empty() || entry.run_id == target.run_id)
                         }) {
                             if entry.unread_reply == read.unread_reply {
                                 entry.unread_reply = None;
@@ -309,35 +309,205 @@ impl Desktop {
                 Update::GitCommitMessage(serial, result) => {
                     self.git.apply_generated_message(serial, result);
                 }
-                Update::Inventory(epoch, provider, result) if epoch == self.catalog_epoch => {
-                    self.inventory_pending.remove(&provider);
-                    if self.view.provider == provider
-                        && !self.view.busy()
-                        && let (Some(id), Ok(inventory)) = (&self.view.id, &result)
-                        && let Some(session) = inventory.sessions.iter().find(|row| &row.id == id)
-                    {
-                        self.view.title = Some(session.title.clone());
-                    }
-                    self.inventories.insert(provider, result);
-                }
-                Update::Quota(provider, result) => {
-                    self.quotas.entry(provider).or_default().finish(result);
-                }
-                Update::NativeSearch(serial, result) if serial == self.native_search.serial => {
-                    self.native_search.pending = false;
+                Update::Workspace(epoch, result) if epoch == self.catalog_epoch => {
+                    self.workspace_loading = false;
                     match result {
-                        Ok(value) => {
-                            self.native_search.hits =
-                                value["data"].as_array().cloned().unwrap_or_default()
+                        Ok(snapshot) => {
+                            self.workspace_error = None;
+                            self.projects = snapshot.projects;
+                            if !self.view.busy()
+                                && let Some(id) = &self.view.id
+                                && let Some(conv) =
+                                    snapshot.conversations.iter().find(|row| &row.id == id)
+                            {
+                                self.view.title = Some(conv.title.clone());
+                                self.view.session = Some(conv.clone());
+                            }
+                            self.conversations = snapshot.conversations;
                         }
-                        Err(error) => self.native_search.error = Some(error),
+                        Err(error) => {
+                            self.workspace_error = Some(error);
+                        }
                     }
                 }
-                Update::NativeAction(request, result) => {
-                    self.finish_native_action(ctx, request, result)
+                Update::ProjectAdded(result) => match result {
+                    Ok(project) => {
+                        self.folder = project.root_path.clone();
+                        self.refresh_inventory(ctx, true);
+                        self.new_view(ctx, Some(project.root_path), Some(project.id));
+                    }
+                    Err(error) => self.note = Some(error),
+                },
+                Update::ProjectUpdated(serial, result) => {
+                    self.action_pending = false;
+                    if let Some(dialog) = &mut self.action_dialog
+                        && dialog.id == serial
+                    {
+                        dialog.pending = false;
+                        match result {
+                            Ok(_) => {
+                                self.action_dialog = None;
+                                self.refresh_inventory(ctx, true);
+                            }
+                            Err(error) => dialog.error = Some(error),
+                        }
+                    } else if let Err(error) = result {
+                        self.note = Some(error);
+                    } else {
+                        self.refresh_inventory(ctx, true);
+                    }
                 }
-                Update::TokenUsage(report) => {
-                    self.token_usage.finish(report);
+                Update::ProjectDeleted(serial, project_id, result) => {
+                    self.action_pending = false;
+                    if let Some(dialog) = &mut self.action_dialog
+                        && dialog.id == serial
+                    {
+                        dialog.pending = false;
+                        match result {
+                            Ok(()) => {
+                                self.action_dialog = None;
+                                if self.view.project_id.as_deref() == Some(project_id.as_str()) {
+                                    self.new_view(ctx, None, None);
+                                }
+                                self.refresh_inventory(ctx, true);
+                            }
+                            Err(error) => dialog.error = Some(error),
+                        }
+                    } else if let Err(error) = result {
+                        self.note = Some(error);
+                    } else {
+                        if self.view.project_id.as_deref() == Some(project_id.as_str()) {
+                            self.new_view(ctx, None, None);
+                        }
+                        self.refresh_inventory(ctx, true);
+                    }
+                }
+                Update::ConversationUpdated(serial, result) => {
+                    self.action_pending = false;
+                    let updated_id = result.as_ref().ok().map(|c| c.id.clone());
+                    let updated_title = result.as_ref().ok().map(|c| c.title.clone());
+                    let is_archived = result.as_ref().ok().is_some_and(|c| c.archived);
+                    if let Some(dialog) = &mut self.action_dialog
+                        && dialog.id == serial
+                    {
+                        dialog.pending = false;
+                        match result {
+                            Ok(conv) => {
+                                if self.view.id.as_deref() == Some(conv.id.as_str()) {
+                                    self.view.title = Some(conv.title.clone());
+                                    self.view.session = Some(conv);
+                                }
+                                self.action_dialog = None;
+                                self.refresh_inventory(ctx, true);
+                            }
+                            Err(error) => dialog.error = Some(error),
+                        }
+                    } else {
+                        match result {
+                            Ok(conv) => {
+                                if self.view.id.as_deref() == Some(conv.id.as_str()) {
+                                    if is_archived {
+                                        self.new_view(ctx, None, None);
+                                    } else {
+                                        self.view.title = updated_title;
+                                        self.view.session = Some(conv);
+                                    }
+                                }
+                                self.refresh_inventory(ctx, true);
+                            }
+                            Err(error) => self.note = Some(error),
+                        }
+                    }
+                    let _ = updated_id;
+                }
+                Update::ConversationDeleted(serial, conv_id, result) => {
+                    self.action_pending = false;
+                    if let Some(dialog) = &mut self.action_dialog
+                        && dialog.id == serial
+                    {
+                        dialog.pending = false;
+                        match result {
+                            Ok(()) => {
+                                self.action_dialog = None;
+                                if self.view.id.as_deref() == Some(conv_id.as_str()) {
+                                    self.new_view(ctx, None, None);
+                                }
+                                self.refresh_inventory(ctx, true);
+                            }
+                            Err(error) => dialog.error = Some(error),
+                        }
+                    } else if let Err(error) = result {
+                        self.note = Some(error);
+                    } else {
+                        if self.view.id.as_deref() == Some(conv_id.as_str()) {
+                            self.new_view(ctx, None, None);
+                        }
+                        self.refresh_inventory(ctx, true);
+                    }
+                }
+                Update::CliImportScanned(serial, provider, result) => {
+                    if let Some(state) = &mut self.cli_import
+                        && state.serial == serial
+                        && state.provider == provider
+                    {
+                        state.scanning = false;
+                        match result {
+                            Ok(scan) => {
+                                state.candidates = scan.candidates;
+                                state.warning = scan.warning;
+                                state.error = None;
+                                state.selected.clear();
+                            }
+                            Err(error) => {
+                                state.candidates.clear();
+                                state.error = Some(error);
+                            }
+                        }
+                    }
+                }
+                Update::CliImportCompleted(serial, result) => {
+                    let mut rescan = None;
+                    if let Some(state) = &mut self.cli_import
+                        && state.serial == serial
+                    {
+                        state.importing = false;
+                        match result {
+                            Ok(report) => {
+                                let imported_any = !report.imported.is_empty();
+                                state.selected.clear();
+                                state.report = Some(report);
+                                state.error = None;
+                                if imported_any {
+                                    rescan = Some(state.provider);
+                                }
+                            }
+                            Err(error) => state.error = Some(error),
+                        }
+                    }
+                    if let Some(provider) = rescan {
+                        self.refresh_inventory(ctx, true);
+                        self.scan_cli_import(ctx, provider);
+                    }
+                }
+                Update::Quota(provider, id, result) => {
+                    self.usage_cache
+                        .complete(|usage| usage.quota_mut(provider), id, result);
+                }
+                Update::SearchResults(serial, result)
+                    if serial == self.conversation_search.serial =>
+                {
+                    self.conversation_search.pending = false;
+                    match result {
+                        Ok(response) => {
+                            self.conversation_search.hits = response.hits;
+                            self.conversation_search.error = None;
+                        }
+                        Err(error) => self.conversation_search.error = Some(error),
+                    }
+                }
+                Update::TokenUsage(id, report) => {
+                    self.usage_cache
+                        .complete(|usage| &mut usage.tokens, id, report);
                 }
                 Update::CodexQuotaReset(result) => {
                     let reset = &mut self.codex_quota_reset;
@@ -346,12 +516,10 @@ impl Desktop {
                         Ok(outcome) => {
                             reset.request = None;
                             reset.message = Some(outcome.message());
-                            if let Some(quota) = self
-                                .quotas
-                                .get_mut(&Provider::Codex)
-                                .and_then(|entry| entry.value.as_mut())
-                            {
+                            let entry = self.usage_cache.current_mut().quota_mut(Provider::Codex);
+                            if let Some(quota) = &mut entry.value {
                                 quota.reset_credits = None;
+                                self.usage_cache.dirty = true;
                             }
                             self.load_quota(ctx, Provider::Codex, true);
                         }
@@ -368,49 +536,65 @@ impl Desktop {
                     self.view.history_loading = false;
                     match result {
                         Ok(HistoryRead {
-                            session,
+                            conversation,
                             transcript,
                             active,
                             snapshot_serial,
                             first_message,
                         }) => {
                             self.view.history_request_warning = None;
+                            let previous_permission = self.view.permission_target();
+                            let previous_target = self.view.target_provider;
+                            let changed_identity =
+                                self.view.adopt_conversation(&conversation, active.as_ref());
+                            if changed_identity
+                                && self.view.outgoing.is_empty()
+                                && !self.view.pending()
+                            {
+                                self.restore_outgoing(ctx);
+                            }
                             if snapshot_serial == self.snapshot_serial
                                 && !self.view.pending()
                                 && let Some(run) = active
-                                && run.provider == session.provider
-                                && run.session_id.as_ref() == Some(&session.id)
+                                && run.conversation_id == conversation.id
                                 && self.view.last_finished.as_ref() != Some(&run.id)
                                 && self.view.track_run(&run)
                             {
                                 self.reset_snapshot_poll();
                             }
-                            if !self.view.busy() && (session.named || self.view.title.is_none()) {
-                                self.view.title = Some(session.title.clone());
+                            if !self.view.busy()
+                                && (changed_identity
+                                    || conversation.named
+                                    || self.view.title.is_none())
+                            {
+                                self.view.title = Some(conversation.title.clone());
                             }
                             if let Some(mut history) = transcript {
                                 if history.messages.is_empty()
-                                    && history.warning.as_deref() == Some(CLAUDE_HISTORY_MISSING)
-                                {
-                                    self.discard_cached_history(CLAUDE_HISTORY_MISSING.into());
-                                } else if history.messages.is_empty()
                                     && history.revision.is_none()
                                     && (history.warning.is_some() || self.view.busy())
                                 {
                                     self.view.history_request_warning = history.warning;
                                 } else {
                                     if let Some(remote) = &self.remote {
-                                        remote.remember_history(
-                                            session.provider,
-                                            &session.id,
-                                            &history,
-                                        );
+                                        remote.remember_history(&conversation.id, &history);
                                     }
                                     history.messages.drain(..first_message);
                                     self.apply_history(history, refresh, unread_reply);
                                 }
                             }
-                            self.view.session = Some(session);
+                            self.view.session = Some(conversation);
+                            let target = self.view.permission_target();
+                            if changed_identity
+                                || previous_permission.conversation_id != target.conversation_id
+                                || previous_permission.run_id != target.run_id
+                                || previous_target != self.view.target_provider
+                            {
+                                self.restore_permission_mode(ctx);
+                            }
+                            if previous_target != self.view.target_provider {
+                                self.load_models(ctx, self.view.target_provider, false);
+                            }
                         }
                         Err(problem) => {
                             if problem.discard_cached {
@@ -517,7 +701,7 @@ impl Desktop {
     pub(super) fn apply_activity(&mut self, ctx: &egui::Context, activity: Activity) {
         let scope = self.model_catalog_scope();
         for run in activity.running.iter().chain(&activity.finished) {
-            self.conversation_speeds.associate_session(&scope, run);
+            self.conversation_preferences.associate_session(&scope, run);
         }
         let previous_reply = self
             .active_attention()
@@ -562,7 +746,7 @@ impl Desktop {
             .cloned();
         self.running = activity.running;
         let latest = activity.finished.first().map(|run| run.id.clone());
-        if self.inventory_pending.is_empty()
+        if !self.workspace_loading
             && ((latest.is_some() && self.recent_run != latest)
                 || self.title_revision != activity.title_revision)
         {
@@ -598,15 +782,18 @@ impl Desktop {
             return;
         }
         let scope = self.model_catalog_scope();
-        self.conversation_speeds
+        self.conversation_preferences
             .associate_session(&scope, &snapshot.run);
         self.view.context_report = None;
-        if self.view.id.is_none() {
-            self.view.id.clone_from(&snapshot.run.session_id);
+        if self.view.id.is_none() && !snapshot.run.conversation_id.is_empty() {
+            self.view.id = Some(snapshot.run.conversation_id.clone());
         }
-        if snapshot.run.model.is_some() {
-            self.view.run_model.clone_from(&snapshot.run.model);
+        if !snapshot.run.project_id.is_empty() {
+            self.view.project_id = Some(snapshot.run.project_id.clone());
         }
+        self.view.provider = snapshot.run.provider;
+        self.view.run_provider = Some(snapshot.run.provider);
+        self.view.run_model.clone_from(&snapshot.run.model);
         self.view.title = Some(snapshot.run.title.clone());
         let finished = snapshot.status != Status::Running;
         self.view.finished_turn_elapsed_ms = None;

@@ -12,7 +12,9 @@ struct NaroDevice: Codable, Identifiable, Equatable {
     func title(_ language: NaroLanguage) -> String {
         if name == "Naro 电脑" { return language(name) }
         if !name.isEmpty { return name }
-        if address.path == "/" { return language("当前电脑") }
+        if address.path == "/", let host = address.host {
+            return address.port.map { "\(host):\($0)" } ?? host
+        }
         return language("设备 {id}", ["id": String(address.lastPathComponent.prefix(6))])
     }
 }
@@ -64,6 +66,74 @@ final class DeviceDirectory {
     private(set) var providersLoading = false
     private(set) var providersError = ""
     var relayURLString: String
+
+    private var connectedClients: [URL: NaroClient] = [:]
+
+    func isConnected(_ address: URL) -> Bool {
+        guard address.path == "/" || account != nil else { return false }
+        if let cloud = cloudDevices.first(where: { $0.deviceURL == address }), !cloud.online { return false }
+        guard let verified = connectedClients[address] else { return false }
+        return verified.paired && verified.online
+    }
+
+    func refreshConnections() async {
+        await refreshCloudAccount()
+        let session = account
+        let rows = listedDevices.filter { row in
+            let address = row.device.address
+            return address.path == "/" || (session != nil && row.cloud?.online == true &&
+                (PairingCredential.read(for: address) != nil || savedClientID(for: address) != nil))
+        }
+        let addresses = Set(rows.map { $0.device.address })
+        connectedClients = connectedClients.filter { addresses.contains($0.key) }
+        await withTaskGroup(of: Void.self) { group in
+            for row in rows {
+                group.addTask { @MainActor in
+                    let address = row.device.address
+                    let target = self.savedClient(for: address)
+                    do {
+                        if let cloud = row.cloud {
+                            let access = try await self.probeCloudDevice(cloud, using: target)
+                            if !access.paired {
+                                guard let id = self.savedClientID(for: address) else { throw NaroProblem("需要配对") }
+                                try await self.renewAuthorized(address: address, clientID: id, using: target, select: false)
+                                _ = try await target.request("/activity", preservePairing: true)
+                            }
+                        } else {
+                            let access = try await target.request("/access", preservePairing: true)
+                            guard access["paired"].bool, target.online else { throw NaroProblem("电脑未连接") }
+                        }
+                        guard !Task.isCancelled, self.account == session, self.listedDevices.contains(where: { $0.device.address == address }) else { return }
+                        self.connectedClients[address] = target
+                        if self.client?.paired != true && !self.connecting {
+                            self.selectCloudClient(target, name: row.device.name)
+                        }
+                    } catch {
+                        if !Task.isCancelled, self.account == session { self.connectedClients.removeValue(forKey: address) }
+                    }
+                }
+            }
+        }
+    }
+
+    @ObservationIgnored var workspaces: [URL: DeviceConversationSnapshot] = [:]
+    @ObservationIgnored var openingSessionsFor: URL?
+
+    private func savedClient(for address: URL) -> NaroClient {
+        if let client, client.address == address { return client }
+        if let verified = connectedClients[address], isConnected(address),
+           let credential = PairingCredential.read(for: address),
+           verified.historyCacheScope == ConversationHistoryCache.scope(address: address, pairing: credential.header) {
+            return verified
+        }
+        if let snapshot = workspaces[address], let credential = PairingCredential.read(for: address),
+           snapshot.scope == ConversationHistoryCache.scope(address: address, pairing: credential.header),
+           snapshot.inventory.client.historyCacheScope == snapshot.scope {
+            return snapshot.inventory.client
+        }
+        workspaces.removeValue(forKey: address)
+        return NaroClient(address: address)
+    }
 
     private let selectedKey = "naro.ios.selected-device"
     private let directoryKey = "naro.ios.devices"
@@ -365,6 +435,7 @@ final class DeviceDirectory {
             if http.statusCode == 401 {
                 RelayAccountSession.clear()
                 self.account = nil
+                connectedClients = connectedClients.filter { $0.key.path == "/" }
                 linkedProviders.removeAll()
                 self.cloudDevices = []
                 cloudRefreshFailed = false
@@ -411,8 +482,10 @@ final class DeviceDirectory {
             _ = try? await URLSession.shared.data(for: req)
         }
         cancelPendingPairing()
+        workspaces = workspaces.filter { $0.key.path == "/" }
         RelayAccountSession.clear()
         self.account = nil
+        connectedClients = connectedClients.filter { $0.key.path == "/" }
         linkedProviders.removeAll()
         cloudDevices = []
         cloudRefreshFailed = false
@@ -437,9 +510,11 @@ final class DeviceDirectory {
             throw NaroProblem(parsed["error"].optionalString ?? "删除账号失败，请稍后重试。")
         }
         cancelPendingPairing()
+        workspaces.removeAll()
         for dev in devices { PairingCredential.clear(for: dev.address) }
         RelayAccountSession.clear()
         self.account = nil
+        connectedClients = connectedClients.filter { $0.key.path == "/" }
         linkedProviders.removeAll()
         cloudDevices = []
         cloudRefreshFailed = false
@@ -501,9 +576,8 @@ final class DeviceDirectory {
         }
 
         let existing = devices.first { $0.address == link.address }?.name ?? ""
-        save(NaroDevice(address: link.address, name: access["name"].optionalString ?? existing))
-        client = desired
-        UserDefaults.standard.set(link.address.absoluteString, forKey: selectedKey)
+        let name = await localDeviceName(client: desired, access: access, saved: existing)
+        selectCloudClient(desired, name: name)
     }
 
     func connectCloudDevice(_ device: RelayCloudDevice) async throws {
@@ -511,6 +585,10 @@ final class DeviceDirectory {
         connecting = true
         defer { connecting = false }
         let desired = clientForCloudDevice(device)
+        if connectedClients[device.deviceURL] === desired, isConnected(device.deviceURL) {
+            selectCloudClient(desired, name: device.name)
+            return
+        }
         let access = try await probeCloudDevice(device, using: desired)
         if access.paired {
             selectCloudClient(desired, name: access.name)
@@ -534,7 +612,7 @@ final class DeviceDirectory {
 
     private func clientForCloudDevice(_ device: RelayCloudDevice) -> NaroClient {
         if let client, client.address == device.deviceURL { return client }
-        return NaroClient(address: device.deviceURL)
+        return savedClient(for: device.deviceURL)
     }
 
     private func probeCloudDevice(_ device: RelayCloudDevice, using desired: NaroClient) async throws -> (paired: Bool, name: String) {
@@ -571,6 +649,7 @@ final class DeviceDirectory {
     }
 
     private func selectCloudClient(_ desired: NaroClient, name: String) {
+        if desired.paired && desired.online { connectedClients[desired.address] = desired }
         let device = NaroDevice(address: desired.address, name: name)
         if !devices.contains(device) { save(device) }
         if client !== desired {
@@ -649,9 +728,7 @@ final class DeviceDirectory {
                 saveClientID(cid, for: address)
             }
             let existing = devices.first { $0.address == address }?.name ?? fallbackName
-            save(NaroDevice(address: address, name: res["name"].optionalString ?? existing))
-            client = desired
-            UserDefaults.standard.set(address.absoluteString, forKey: selectedKey)
+            selectCloudClient(desired, name: res["name"].optionalString ?? existing)
             return
         }
         pendingPairing = nil
@@ -663,7 +740,7 @@ final class DeviceDirectory {
         address: URL,
         clientID: String,
         fallbackName: String = "",
-        using existingClient: NaroClient? = nil
+        using existingClient: NaroClient? = nil, select: Bool = true
     ) async throws {
         let desired = existingClient ?? NaroClient(address: address)
         let key = try NaroClientIdentity.loadOrCreate()
@@ -682,7 +759,7 @@ final class DeviceDirectory {
                 "signature": .text(sig),
             ])
             let existing = devices.first { $0.address == address }?.name ?? fallbackName
-            selectCloudClient(desired, name: res["name"].optionalString ?? existing)
+            if select { selectCloudClient(desired, name: res["name"].optionalString ?? existing) }
         } catch let error as NaroProblem where Self.requiresNewPairing(error) {
             saveClientID(nil, for: address)
             throw error
@@ -703,17 +780,24 @@ final class DeviceDirectory {
                 return
             }
         }
-        client = NaroClient(address: device.address)
+        client = savedClient(for: device.address)
         UserDefaults.standard.set(device.address.absoluteString, forKey: selectedKey)
+    }
+
+    private func localDeviceName(client: NaroClient, access: JSON, saved: String) async -> String {
+        if let name = access["name"].optionalString, !name.isEmpty { return name }
+        if !saved.isEmpty || client.address.path != "/" { return saved }
+        let status = try? await client.request("/local/remote/status", quiet: true)
+        return status?["device_name"].optionalString ?? saved
     }
 
     func refresh(_ target: NaroClient) async {
         do {
             let access = try await target.request("/access")
-            if client === target, target.paired, let name = access["name"].optionalString,
-               name != currentDevice?.name {
-                save(NaroDevice(address: target.address, name: name))
-            }
+            guard client === target, target.paired else { return }
+            let saved = currentDevice?.name ?? ""
+            let name = await localDeviceName(client: target, access: access, saved: saved)
+            if client === target, name != saved { save(NaroDevice(address: target.address, name: name)) }
         } catch {}
     }
 
@@ -721,7 +805,10 @@ final class DeviceDirectory {
         do {
             _ = try await target.request("/logout", body: [:])
         } catch let error as NaroProblem where error.status == 401 {}
+        connectedClients.removeValue(forKey: target.address)
+        saveClientID(nil, for: target.address)
         target.clearCredential()
+        workspaces.removeValue(forKey: target.address)
         devices.removeAll { $0.address == target.address }
         persist()
         if client === target {
@@ -761,5 +848,31 @@ private final class AuthPresentationAnchor: NSObject, ASWebAuthenticationPresent
     func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         return scenes.flatMap(\.windows).first(where: \.isKeyWindow) ?? ASPresentationAnchor()
+    }
+}
+
+extension DeviceDirectory {
+    struct ListedDevice: Identifiable {
+        let device: NaroDevice
+        let cloud: RelayCloudDevice?
+
+        var id: String { Self.identity(device.address) }
+
+        static func identity(_ address: URL) -> String {
+            address.path == "/" ? address.absoluteString : address.lastPathComponent
+        }
+    }
+
+    var listedDevices: [ListedDevice] {
+        var seen = Set<String>()
+        var rows = cloudDevices.compactMap { device -> ListedDevice? in
+            let row = ListedDevice(device: NaroDevice(address: device.deviceURL, name: device.name), cloud: device)
+            return seen.insert(row.id).inserted ? row : nil
+        }
+        let saved = devices + (currentDevice.map { [$0] } ?? [])
+        for device in saved where seen.insert(ListedDevice.identity(device.address)).inserted {
+            rows.append(ListedDevice(device: device, cloud: nil))
+        }
+        return rows
     }
 }

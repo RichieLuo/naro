@@ -11,16 +11,17 @@ import kotlinx.coroutines.launch
  * addressable by its original key and the server-assigned session ID.
  */
 internal class ChatSessionsViewModel : ViewModel() {
-    private var scope: String? = null
-    private val conversations = LinkedHashMap<String, ChatState>(16, .75f, true)
-    private val deliveries = mutableSetOf<Job>()
+    private class DeviceSessions {
+        val conversations = LinkedHashMap<String, ChatState>(16, .75f, true)
+        val deliveries = mutableSetOf<Job>()
+    }
 
-    fun selectScope(value: String?) {
-        if (scope == value) return
-        deliveries.toList().forEach { it.cancel() }
-        deliveries.clear()
-        conversations.clear()
-        scope = value
+    private val devices = mutableMapOf<String, DeviceSessions>()
+
+    fun forgetUnpaired(findClient: (String) -> NaroApi?): List<String> {
+        val removed = devices.keys.filter { findClient(it) == null }
+        for (scope in removed) devices.remove(scope)?.deliveries?.toList()?.forEach { it.cancel() }
+        return removed
     }
 
     fun conversation(
@@ -29,7 +30,7 @@ internal class ChatSessionsViewModel : ViewModel() {
         target: ConversationTarget?,
         draftEpoch: Int,
     ): ChatState {
-        selectScope(api.cacheScope)
+        val conversations = devices.getOrPut(api.cacheScope, ::DeviceSessions).conversations
         val key =
             when {
                 target == null || (target.id.isEmpty() && target.liveId.isEmpty()) ->
@@ -68,6 +69,7 @@ internal class ChatSessionsViewModel : ViewModel() {
     }
 
     fun send(state: ChatState, behavior: String, retry: ChatOutgoing? = null) {
+        val deliveries = devices[state.scope]?.deliveries ?: return
         val job = viewModelScope.launch { state.send(behavior, retry) }
         deliveries += job
         job.invokeOnCompletion { deliveries.remove(job) }

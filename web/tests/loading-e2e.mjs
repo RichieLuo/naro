@@ -40,7 +40,8 @@ async function expectCentered(page, id, viewport) {
 }
 
 async function verifyLoading(browser, width, reducedMotion) {
-  const page = await browser.newPage({viewport: {width, height: 874}, serviceWorkers: "block", reducedMotion});
+  const timezoneId = width < 740 ? "Asia/Hong_Kong" : "America/Los_Angeles";
+  const page = await browser.newPage({viewport: {width, height: 874}, serviceWorkers: "block", reducedMotion, timezoneId});
   const inventory = Promise.withResolvers();
   let history = Promise.withResolvers();
   const usage = {windows: [{period: "24h", providers: [],
@@ -50,21 +51,40 @@ async function verifyLoading(browser, width, reducedMotion) {
     ["claude", {limits: [{name: "Quota for Claude", windows: [{label: "7 天", remaining_percent: 28}]}]}],
   ]);
   const usageRequests = [];
+  page.on("request", request => {
+    const {pathname} = new URL(request.url());
+    if (pathname === "/api/usage" || pathname.startsWith("/api/quotas/")) usageRequests.push(pathname);
+  });
+  let tokenRefresh;
   let quotaRefresh;
+  let quotaRejected = false;
+  let usageFailed = false;
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
   try {
+    await page.clock.setFixedTime(new Date("2026-12-02T17:30:00Z"));
     await page.route("**/api/**", async route => {
       const {pathname} = new URL(route.request().url());
       let json = null;
       if (pathname === "/api/access") json = {paired: true, online: true};
       else if (pathname === "/api/activity") json = {running: [], finished: []};
       else if (pathname === "/api/usage") {
-        usageRequests.push(pathname);
+        if (tokenRefresh) await tokenRefresh.promise;
+        if (usageFailed) {
+          await route.fulfill({status: 502, json: {error: "Usage temporarily unavailable"}});
+          return;
+        }
         json = usage;
       } else if (pathname.startsWith("/api/quotas/")) {
-        usageRequests.push(pathname);
+        if (quotaRejected) {
+          await route.fulfill({status: 401, json: {code: "device_revoked"}});
+          return;
+        }
         if (quotaRefresh) await quotaRefresh.promise;
+        if (usageFailed) {
+          await route.fulfill({status: 502, json: {error: "Quota temporarily unavailable"}});
+          return;
+        }
         json = quotas.get(pathname.split("/").at(-1));
       }
       else if (pathname === "/api/sessions/codex/test") {
@@ -111,10 +131,23 @@ async function verifyLoading(browser, width, reducedMotion) {
     await openUsage();
     const tokens = page.locator(".token-total");
     await tokens.waitFor();
+    async function expectLocalUpdated(id) {
+      const text = await page.locator(id).textContent();
+      const localTime = new Intl.DateTimeFormat("zh-CN", {
+        dateStyle: "medium", timeStyle: "short", timeZone: timezoneId,
+      }).format(new Date("2026-12-02T17:30:00Z"));
+      const utcTime = new Intl.DateTimeFormat("zh-CN", {
+        dateStyle: "medium", timeStyle: "short", timeZone: "UTC",
+      }).format(new Date("2026-12-02T17:30:00Z"));
+      assert.equal(text, `最近更新 ${localTime}`);
+      assert.notEqual(text, `最近更新 ${utcTime}`);
+    }
+    await expectLocalUpdated("#token-updated");
     const account = page.locator('[data-usage-section="quota"]');
     const quota = page.locator("#quota-details").getByText("Quota for Codex");
     await account.click();
     await quota.waitFor();
+    await expectLocalUpdated("#quota-updated");
     const codexBounds = await page.locator("#quota-details").boundingBox();
     await page.locator('#quota-engines [value="claude"]').click();
     await page.getByText("Quota for Claude", {exact: true}).waitFor();
@@ -128,7 +161,10 @@ async function verifyLoading(browser, width, reducedMotion) {
     assert.equal(await page.locator("#token-status").isVisible(), false);
     await account.click();
     assert.equal(await quota.isVisible(), true);
-    assert.deepEqual(usageRequests, ["/api/usage", "/api/quotas/codex", "/api/quotas/claude"]);
+    assert.deepEqual(usageRequests, [
+      "/api/usage", "/api/quotas/codex", "/api/quotas/claude",
+      "/api/quotas/codex", "/api/usage", "/api/quotas/codex",
+    ]);
 
     quotaRefresh = Promise.withResolvers();
     const quotaRequest = page.waitForRequest(request => new URL(request.url()).pathname === "/api/quotas/codex");
@@ -152,10 +188,119 @@ async function verifyLoading(browser, width, reducedMotion) {
     assert.equal(await transcript.isVisible(), true);
     assert.equal(await page.locator("#history-loading").isVisible(), false);
     history.resolve();
+
+    const requestsBeforeReopen = [...usageRequests];
+    tokenRefresh = Promise.withResolvers();
+    quotaRefresh = Promise.withResolvers();
+    await openUsage();
+    await tokens.waitFor();
+    await account.click();
+    await page.locator("#quota-details").getByText(/72%/).waitFor();
+    await page.waitForFunction(() => document.querySelector("#refresh-quota")?.disabled === false);
+    assert.deepEqual(usageRequests, [...requestsBeforeReopen, "/api/usage", "/api/quotas/codex"]);
+
+    const oldQuotaDate = await page.locator("#quota-updated").textContent();
+    assert.ok(oldQuotaDate.includes("最近更新"));
+    await page.clock.setFixedTime(new Date("2027-12-02T17:30:00Z"));
+    const restoredRequest = page.waitForRequest(request => new URL(request.url()).pathname === "/api/quotas/codex");
+    await page.reload();
+    await restoredRequest;
+    await page.locator("#quota-details").getByText(/72%/).waitFor();
+    assert.equal(await page.locator("#quota-updated").textContent(), oldQuotaDate);
+    const refreshButton = page.locator("#refresh-quota");
+    assert.equal(await refreshButton.isEnabled(), true);
+    assert.equal(await page.locator("#quota-status").isVisible(), false);
+    const requestsDuringRefresh = usageRequests.length;
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    assert.equal(usageRequests.length, requestsDuringRefresh, "foreground must join an existing fetch");
+    quotas.get("codex").limits[0].windows[0].remaining_percent = 75;
+    quotaRefresh.resolve();
+    await page.locator("#quota-details").getByText(/75%/).waitFor();
+    assert.notEqual(await page.locator("#quota-updated").textContent(), oldQuotaDate);
+
+    const tokenRequest = page.waitForRequest(request => new URL(request.url()).pathname === "/api/usage");
+    await page.locator('[data-usage-section="tokens"]').click();
+    await tokenRequest;
+    await tokens.waitFor();
+    assert.match(await tokens.textContent(), /195/);
+    const oldTokenDate = await page.locator("#token-updated").textContent();
+    assert.ok(oldTokenDate.includes("最近更新"));
+    assert.equal(await refreshButton.isEnabled(), true);
+    assert.equal(await page.locator("#token-status").isVisible(), false);
+    usage.windows[0].total.output_tokens = 60;
+    tokenRefresh.resolve();
+    await page.waitForFunction(() => document.querySelector(".token-total")?.textContent.startsWith("200"));
+    assert.notEqual(await page.locator("#token-updated").textContent(), oldTokenDate);
+
+    // Returning to the foreground revalidates, even when the page has stayed open.
+    await page.clock.setFixedTime(new Date("2027-12-02T18:30:00Z"));
+    usage.windows[0].total.output_tokens = 65;
+    const foregroundToken = page.waitForRequest(request => new URL(request.url()).pathname === "/api/usage");
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await foregroundToken;
+    await page.waitForFunction(() => document.querySelector(".token-total")?.textContent.startsWith("205"));
+
+    const requestsBeforeBackground = usageRequests.length;
+    await page.evaluate(() => {
+      Object.defineProperty(document, "visibilityState", {configurable: true, value: "hidden"});
+      document.dispatchEvent(new Event("visibilitychange"));
+      window.dispatchEvent(new Event("online"));
+    });
+    assert.equal(usageRequests.length, requestsBeforeBackground, "hidden pages must not refresh");
+    usage.windows[0].total.output_tokens = 66;
+    const restoredToken = page.waitForRequest(request => new URL(request.url()).pathname === "/api/usage");
+    await page.evaluate(() => {
+      delete document.visibilityState;
+      window.dispatchEvent(new PageTransitionEvent("pageshow", {persisted: true}));
+    });
+    await restoredToken;
+    await page.waitForFunction(() => document.querySelector(".token-total")?.textContent.startsWith("206"));
+
+    quotas.get("codex").limits[0].windows[0].remaining_percent = 76;
+    await account.click();
+    await page.locator("#quota-details").getByText(/76%/).waitFor();
+    const previousDate = await page.locator("#quota-updated").textContent();
+    usageFailed = true;
+    await page.clock.setFixedTime(new Date("2027-12-02T19:30:00Z"));
+    const failedQuota = page.waitForRequest(request => new URL(request.url()).pathname === "/api/quotas/codex");
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await failedQuota;
+    await page.locator("#quota-status").getByText("Quota temporarily unavailable").waitFor();
+    assert.equal(await page.locator("#quota-details").getByText(/76%/).isVisible(), true);
+    assert.equal(await page.locator("#quota-updated").textContent(), previousDate);
+    const tokenDateBeforeFailure = await page.locator("#token-updated").textContent();
+    await page.locator('[data-usage-section="tokens"]').click();
+    await page.locator("#token-status").getByText("Usage temporarily unavailable").waitFor();
+    assert.match(await tokens.textContent(), /206/);
+    assert.equal(await page.locator("#token-updated").textContent(), tokenDateBeforeFailure);
+    usageFailed = false;
+    quotas.get("codex").limits[0].windows[0].remaining_percent = 77;
+    await account.click();
+    await page.locator("#quota-details").getByText(/77%/).waitFor();
+    await page.locator("#quota-status").waitFor({state: "hidden"});
+
+    // Manual refresh still joins a pending background fetch instead of duplicating it.
+    quotaRefresh = Promise.withResolvers();
+    const newQuotaRequest = page.waitForRequest(request => new URL(request.url()).pathname === "/api/quotas/codex");
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await newQuotaRequest;
+    const beforeManualRefresh = usageRequests.length;
+    await refreshButton.click();
+    assert.equal(usageRequests.length, beforeManualRefresh);
+    assert.equal(await refreshButton.isEnabled(), false);
+    quotas.get("codex").limits[0].windows[0].remaining_percent = 78;
+    quotaRefresh.resolve();
+    await page.locator("#quota-details").getByText(/78%/).waitFor();
+    quotaRejected = true;
+    await refreshButton.click();
+    await page.locator("#gate").waitFor();
+    assert.equal(await page.evaluate(() =>
+      Object.keys(localStorage).some(key => key.startsWith("narolink.usage-reports.v1:"))), false);
     assert.deepEqual(errors, []);
   } finally {
     inventory.resolve();
     history.resolve();
+    tokenRefresh?.resolve();
     quotaRefresh?.resolve();
     await page.close();
   }
@@ -166,11 +311,12 @@ async function verifyConversationRestore(browser, width) {
   const model = "test-model";
   const first = {...session, model};
   const second = {...first, id: "other", title: "Other conversation"};
-  let transcript = {messages, model, revision: "1"};
+  let transcript = {messages, model, reasoning_effort: "high", revision: "1"};
   let snapshot = null;
   let refreshGate;
   let streamGate;
   const speedValues = [];
+  const efforts = [];
   try {
     await page.route("**/api/**", async route => {
       const url = new URL(route.request().url());
@@ -179,17 +325,19 @@ async function verifyConversationRestore(browser, width) {
       else if (url.pathname === "/api/activity") {
         json = {running: snapshot?.status === "running" ? [snapshot] : [], finished: []};
       } else if (url.pathname === "/api/models/codex") {
-        json = {models: [{id: model, fast_mode: true, default_fast_mode: false}], default_model: model};
+        json = {models: [{id: model, fast_mode: true, default_fast_mode: false, default_reasoning_effort: "medium",
+          reasoning_efforts: ["medium", "high", "ultra"].map(id => ({id, label: id}))}], default_model: model};
       } else if (url.pathname === `/api/sessions/codex/${first.id}`) {
         if (refreshGate) await refreshGate.promise;
         json = {session: first, transcript, active: snapshot?.status === "running" ? snapshot : null};
       } else if (url.pathname === `/api/sessions/codex/${second.id}`) {
-        json = {session: second, transcript: {messages: [], model, revision: "other"}};
+        json = {session: second, transcript: {messages: [], model, reasoning_effort: "medium", revision: "other"}};
       } else if (url.pathname.startsWith("/api/sessions/")) {
         json = {sessions: url.pathname.endsWith("/codex") ? [first, second] : []};
       } else if (url.pathname === "/api/runs" && route.request().method() === "POST") {
         const request = route.request().postDataJSON();
         speedValues.push(request.fast_mode);
+        efforts.push(request.reasoning_effort);
         if (request.prompt === "Standard message") {
           await route.fulfill({status: 400, json: {error: "Test send failure"}});
           return;
@@ -224,6 +372,11 @@ async function verifyConversationRestore(browser, width) {
     await open(first);
     const past = page.locator("#messages").getByText(messages[0].text, {exact: true});
     await past.waitFor();
+    const summary = page.locator("#model-summary");
+    await page.getByText(model + " · high", {exact: true}).waitFor();
+    await page.locator("#models").click();
+    await page.locator('#model-options [data-effort="ultra"]').click();
+    await page.locator("#models").click();
     const speed = page.locator("#model-speed");
     await speed.click();
     await send("Fast message");
@@ -235,9 +388,18 @@ async function verifyConversationRestore(browser, width) {
     streamGate = Promise.withResolvers();
     await open(second);
     assert.equal(await speed.getAttribute("aria-pressed"), "false");
+    assert.equal(await summary.textContent(), model + " · medium");
+    // Changing only speed in a second conversation must preserve the new-chat effort.
+    await speed.click();
+    const savedEffort = await page.evaluate(() => {
+      const key = Object.keys(localStorage).find(key => key.startsWith("narolink.model-preference") && key.endsWith(":codex"));
+      return JSON.parse(localStorage.getItem(key)).effort;
+    });
+    assert.equal(savedEffort, "ultra");
     const historyRefresh = page.waitForRequest(request => new URL(request.url()).searchParams.get("since") === "1");
     await open(first);
     await historyRefresh;
+    assert.equal(await summary.textContent(), model + " · ultra");
     assert.equal(await past.isVisible(), true);
     assert.equal(await live.isVisible(), true);
     assert.equal(await page.locator("#live").getByText("Fast message", {exact: true}).isVisible(), true);
@@ -266,11 +428,15 @@ async function verifyConversationRestore(browser, width) {
     await send("Standard message");
     assert.equal((await submitted).postDataJSON().fast_mode, false);
     assert.deepEqual(speedValues.slice(0, 2), [true, true]);
+    assert.deepEqual(efforts, ["ultra", "ultra", "ultra"]);
     await page.locator("#live .message-delivery-error").waitFor();
     await open(second);
     await open(first);
     assert.equal(await page.locator("#live").getByText("Standard message", {exact: true}).isVisible(), true);
     assert.equal(await page.locator("#live .message-delivery-error").isVisible(), true);
+    await page.reload();
+    await open(first);
+    await page.getByText(model + " · ultra", {exact: true}).waitFor();
   } finally {
     refreshGate?.resolve();
     streamGate?.resolve();
@@ -365,7 +531,7 @@ try {
         await verifyLoading(browser, width, motion);
         console.log(`${name} ${width}px: cached history, Token usage and quotas stay visible`);
         await verifyConversationRestore(browser, width);
-        console.log(`${name} ${width}px: switching chats restores the live reply and speed`);
+        console.log(`${name} ${width}px: switching chats restores the live reply, speed and reasoning effort`);
       }
       await verifyActiveRunHandoff(browser);
       console.log(`${name}: active run supersedes a stale stream and advances to the queued turn`);

@@ -20,13 +20,9 @@ import org.json.JSONObject
 private enum class SessionCommand(val title: String) {
     Context("上下文用量"),
     Rename("重命名"),
-    Fork("创建分支"),
-    Goal("目标"),
-    Review("审查改动"),
     Archive("归档"),
     Unarchive("恢复归档"),
-    Rewind("回退文件"),
-    Extensions("MCP 与扩展"),
+    Delete("删除会话"),
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -45,21 +41,12 @@ fun SessionActionMenu(
     val unavailable = busy || LocalSessionInventory.current?.isNativeBusy(target) == true
     var open by remember(api, target.id) { mutableStateOf(false) }
     var action by remember(api, target.id) { mutableStateOf<SessionCommand?>(null) }
-    val items = buildList {
-        add(SessionCommand.Context)
-        if (target.provider in listOf("codex", "claude")) {
-            add(SessionCommand.Rename)
-            add(SessionCommand.Fork)
-        }
-        when (target.provider) {
-            "codex" -> {
-                add(SessionCommand.Goal)
-                add(SessionCommand.Review)
-                add(if (target.archived) SessionCommand.Unarchive else SessionCommand.Archive)
-            }
-            "claude" -> add(SessionCommand.Rewind)
-        }
-    }
+    val items = listOf(
+        SessionCommand.Context,
+        SessionCommand.Rename,
+        if (target.archived) SessionCommand.Unarchive else SessionCommand.Archive,
+        SessionCommand.Delete,
+    )
     ToolButton("more", tr("更多会话操作"), { open = true }, filled = true)
     if (open)
         ModalBottomSheet(
@@ -95,11 +82,6 @@ fun SessionActionMenu(
                 }
                 HorizontalDivider(color = p.line)
                 ToolLabel(tr("高级操作"))
-                if (target.provider != "antigravity")
-                    SessionActionRow(tr(SessionCommand.Extensions.title), !unavailable) {
-                        open = false
-                        action = SessionCommand.Extensions
-                    }
                 SessionActionRow(tr("工作目录"), true) {
                     open = false
                     onWorkspace()
@@ -159,41 +141,31 @@ private fun SessionActionSheet(
 ) {
     val p = NaroTheme.colors
     val scope = rememberCoroutineScope()
-    val browser = LocalUriHandler.current
-    val base = "/api/sessions/${Uri.encode(target.provider)}/${Uri.encode(target.id)}"
-    var result by remember { mutableStateOf<JSONObject?>(null) }
+    val base = "/api/conversations/${Uri.encode(target.id)}"
     var context by remember { mutableStateOf(contextUsage) }
     var pending by remember { mutableStateOf(false) }
     var issue by remember { mutableStateOf("") }
     var name by remember { mutableStateOf(if (kind == SessionCommand.Rename) target.title else "") }
-    var budget by remember { mutableStateOf("") }
-    var checkpoint by remember { mutableStateOf("") }
-    var preview by remember { mutableStateOf<JSONObject?>(null) }
-    var reviewBranch by remember { mutableStateOf(false) }
     val canAct = !busy && !pending
-    val invalidFork = tr("引擎未返回新会话，请刷新历史确认。")
+    val inventory = LocalSessionInventory.current
     fun submit(
-        method: String,
-        body: JSONObject = JSONObject(),
-        done: (JSONObject) -> Unit = { close() },
+        op: suspend () -> Unit,
+        done: () -> Unit = { close() },
     ) {
         if (!canAct) return
         pending = true
         issue = ""
         scope.launch {
             try {
-                val reply = api.post("$base/actions", body.put("action", method))
-                done(reply)
+                op()
+                done()
+                inventory?.load(true)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 if (e.toolAccessDenied) {
-                    result = null
                     context = null
-                    preview = null
                     name = ""
-                    budget = ""
-                    checkpoint = ""
                 }
                 issue = e.localizedMessage.orEmpty()
             } finally {
@@ -201,52 +173,23 @@ private fun SessionActionSheet(
             }
         }
     }
-    var reload by remember { mutableIntStateOf(0) }
-    LaunchedEffect(api, target.id, kind, reload) {
+    LaunchedEffect(api, target.id, kind) {
+        if (kind != SessionCommand.Context || context != null) return@LaunchedEffect
         pending = true
         try {
-            when (kind) {
-                SessionCommand.Context ->
-                    if (context == null) {
-                        val transcript = api.get(base)
-                        context =
-                            transcript
-                                .optJSONObject("transcript")
-                                .toolObjects("messages")
-                                .asReversed()
-                                .firstNotNullOfOrNull {
-                                    it.optJSONObject("work")?.optJSONObject("context")
-                                }
+            val transcript = api.get(base)
+            context =
+                transcript
+                    .optJSONObject("transcript")
+                    .toolObjects("messages")
+                    .asReversed()
+                    .firstNotNullOfOrNull {
+                        it.optJSONObject("work")?.optJSONObject("context")
                     }
-                SessionCommand.Goal -> {
-                    result = api.post("$base/actions", toolJson("action" to "goal_get"))
-                    val goal = result?.optJSONObject("goal")
-                    name = goal.toolString("objective")
-                    budget = goal.toolString("tokenBudget")
-                }
-                SessionCommand.Extensions -> {
-                    result =
-                        api.post(
-                            "$base/actions",
-                            toolJson(
-                                "action" to
-                                    if (target.provider == "codex") "extensions" else "mcp_status"
-                            ),
-                        )
-                }
-                SessionCommand.Rewind -> {
-                    result = api.get(base)
-                }
-                else -> Unit
-            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (e.toolAccessDenied) {
-                result = null
-                context = null
-                preview = null
-            }
+            if (e.toolAccessDenied) context = null
             issue = e.localizedMessage.orEmpty()
         } finally {
             pending = false
@@ -279,22 +222,6 @@ private fun SessionActionSheet(
                         Text(context.toolString(field).ifBlank { tr("引擎未报告") })
                     }
                 }
-                if (target.provider == "claude")
-                    ToolAction(tr("刷新上下文"), canAct) {
-                        submit("context") { res ->
-                            val used = res.optLong("totalTokens")
-                            val limit = res.optLong("maxTokens")
-                            context =
-                                toolJson(
-                                    "used" to if (res.isNull("totalTokens")) null else used,
-                                    "limit" to if (res.isNull("maxTokens")) null else limit,
-                                    "remaining" to
-                                        if (res.isNull("maxTokens") || res.isNull("totalTokens"))
-                                            null
-                                        else (limit - used).coerceAtLeast(0),
-                                )
-                        }
-                    }
                 if (target.provider != "antigravity")
                     ToolAction(tr("压缩上下文"), canAct) {
                         close()
@@ -304,47 +231,19 @@ private fun SessionActionSheet(
             SessionCommand.Rename -> {
                 ToolInput(name, { name = it.take(150) }, tr("会话名称"))
                 ToolAction(tr("保存"), canAct && name.isNotBlank()) {
-                    submit("rename", toolJson("name" to name.trim())) {
+                    val trimmed = name.trim()
+                    submit({ api.patch(base, toolJson("title" to trimmed)) }) {
                         close()
-                        onSelect(target.copy(title = name.trim()))
-                    }
-                }
-            }
-            SessionCommand.Fork -> {
-                ToolLabel(
-                    tr(
-                        "从当前记录创建独立会话。",
-                        "Start a separate session from this history.",
-                        "現在の履歴から別のセッションを作成します。",
-                    )
-                )
-                val title = tr("会话分支")
-                ToolAction(tr("创建分支"), canAct) {
-                    submit("fork") { reply ->
-                        val id = reply.toolString("session_id")
-                        if (id.isBlank()) issue = invalidFork
-                        else {
-                            close()
-                            onSelect(
-                                target.copy(
-                                    id = id,
-                                    liveId = "",
-                                    title = title,
-                                    archived = false,
-                                    turnId = "",
-                                    searchTerm = "",
-                                )
-                            )
-                        }
+                        onSelect(target.copy(title = trimmed))
                     }
                 }
             }
             SessionCommand.Archive,
             SessionCommand.Unarchive -> {
                 val archive = kind == SessionCommand.Archive
-                ToolLabel(tr(if (archive) "归档后可从侧栏的 Codex 搜索中找到并恢复。" else "恢复后，此会话将重新出现在历史列表中。"))
+                ToolLabel(tr(if (archive) "归档后可从侧栏的全文搜索中找到并恢复。" else "恢复后，此会话将重新出现在历史列表中。"))
                 ToolAction(tr(kind.title), canAct) {
-                    submit(if (archive) "archive" else "unarchive") {
+                    submit({ api.patch(base, toolJson("archived" to archive)) }) {
                         close()
                         onSelect(
                             if (archive)
@@ -359,153 +258,21 @@ private fun SessionActionSheet(
                     }
                 }
             }
-            SessionCommand.Goal -> {
-                ToolInput(name, { name = it }, tr("说明希望达成的结果"), true)
-                ToolInput(budget, { budget = it.filter(Char::isDigit) }, tr("Token 预算"))
-                val goal = result?.optJSONObject("goal")
-                if (goal != null) ToolLabel(tr("目标状态") + "  " + tr(goal.toolString("status")))
-                ToolAction(
-                    tr("保存目标"),
-                    canAct &&
-                        name.isNotBlank() &&
-                        (budget.isEmpty() || (budget.toIntOrNull() ?: 0) > 0),
-                ) {
-                    submit(
-                        "goal_set",
-                        toolJson("objective" to name.trim(), "token_budget" to budget.toIntOrNull()),
-                    )
-                }
-                if (goal != null) ToolAction(tr("清除目标"), canAct, true) { submit("goal_clear") }
-            }
-            SessionCommand.Review -> {
-                ToolSegments(listOf(tr("未提交的改动"), tr("指定分支")), if (reviewBranch) 1 else 0) {
-                    reviewBranch = it == 1
-                }
-                if (reviewBranch) ToolInput(name, { name = it }, tr("分支名称"))
-                ToolAction(tr("审查改动"), canAct && (!reviewBranch || name.isNotBlank())) {
-                    close()
-                    onCommand(if (reviewBranch) "/review " + name.trim() else "/review")
-                }
-                ToolLabel(tr("返回输入框确认发送"))
-            }
-            SessionCommand.Rewind -> {
-                val turns =
-                    result?.optJSONObject("transcript").toolObjects("messages").filter {
-                        it.toolString("role") == "user" &&
-                            runCatching { UUID.fromString(it.toolString("turn_id")) }.isSuccess
-                    }
-                if (turns.isEmpty()) ToolLabel(tr("暂无可回退的用户消息"))
-                for ((i, turn) in turns.withIndex()) {
-                    val id = turn.toolString("turn_id")
-                    ToolAction(
-                        (if (checkpoint == id) "✓ " else "") +
-                            (i + 1) +
-                            ". " +
-                            turn.toolString("text").take(90),
-                        canAct,
-                    ) {
-                        checkpoint = id
-                        preview = null
-                    }
-                }
-                val noCheckpoint = tr("这条消息没有可用的文件检查点。")
-                if (preview == null)
-                    ToolAction(tr("预览文件回退"), canAct && checkpoint.isNotBlank()) {
-                        submit("checkpoint_preview", toolJson("message_id" to checkpoint)) {
-                            if (it.optBoolean("canRewind")) preview = it else issue = noCheckpoint
-                        }
-                    }
-                else {
-                    preview.toolStrings("filesChanged").forEach { ToolLabel(it) }
-                    ToolAction(tr("确认文件回退"), canAct, true) {
-                        submit("checkpoint_rewind", toolJson("message_id" to checkpoint)) {
-                            close()
-                            onSelect(target)
-                        }
-                    }
-                }
-            }
-            SessionCommand.Extensions -> {
-                val mcp =
-                    result
-                        ?.optJSONObject("mcp")
-                        .toolObjects("data")
-                        .ifEmpty { result.toolObjects("data") }
-                        .ifEmpty { result.toolObjects("mcpServers") }
-                if (mcp.isEmpty()) ToolLabel(tr("当前引擎未报告可读条目"))
-                for (server in mcp) {
-                    val id = server.toolString("name").ifBlank { server.toolString("serverName") }
-                    Text(id, fontWeight = FontWeight.SemiBold)
-                    ToolLabel(
-                        tr(
-                            server.toolString("runtimeStatus").ifBlank {
-                                server.toolString("status")
-                            }
-                        )
-                    )
-                    val tools =
-                        server.toolObjects("tools").map { it.toolString("name") } +
-                            server.toolStrings("tools") +
-                            (server
-                                .optJSONObject("tools")
-                                ?.keys()
-                                ?.asSequence()
-                                ?.toList()
-                                .orEmpty())
-                    if (tools.isNotEmpty()) {
-                        var expanded by remember(server) { mutableStateOf(false) }
-                        ToolAction(
-                            tr("已加载 {count} 个工具").replace("{count}", tools.size.toString())
-                        ) {
-                            expanded = !expanded
-                        }
-                        if (expanded) ToolLabel(tools.joinToString(" · "))
-                    }
-                    if (
-                        target.provider == "codex" &&
-                            server.toolString("authStatus") in
-                                listOf("unauthenticated", "notLoggedIn")
-                    ) {
-                        val invalidUrl = tr("引擎未返回授权地址")
-                        ToolAction(tr("MCP 授权"), canAct) {
-                            submit("mcp_authorize", toolJson("name" to id)) {
-                                val uri = Uri.parse(it.toolString("authorizationUrl"))
-                                if (
-                                    uri.scheme in listOf("http", "https") &&
-                                        !uri.host.isNullOrBlank()
-                                )
-                                    browser.openUri(uri.toString())
-                                else issue = invalidUrl
-                            }
-                        }
-                    }
-                }
-                for (key in listOf("hooks", "plugins", "apps")) if (
-                    result?.has(key) == true || result?.has(key + "_error") == true
-                ) {
-                    Text(key.replaceFirstChar { it.uppercase() }, fontWeight = FontWeight.SemiBold)
-                    val data = result?.optJSONObject(key)
-                    val entries =
-                        when (key) {
-                            "hooks" -> data.toolObjects("data").flatMap { it.toolObjects("hooks") }
-                            "plugins" ->
-                                data.toolObjects("marketplaces").flatMap {
-                                    it.toolObjects("plugins")
-                                }
-                            else -> data.toolObjects("data").ifEmpty { data.toolObjects("apps") }
-                        }
-                    if (entries.isEmpty())
-                        ToolLabel(result.toolString(key + "_error").ifBlank { tr("未报告已加载条目") })
-                    entries.forEach {
-                        ToolLabel(
-                            it.toolString("name")
-                                .ifBlank { it.toolString("displayName") }
-                                .ifBlank { it.toolString("eventName") }
+            SessionCommand.Delete -> {
+                ToolLabel(tr("仅从 Naro 中移除该会话记录，不会删除电脑上的项目代码或 CLI 原始记录。"))
+                ToolAction(tr("删除会话"), canAct, true) {
+                    submit({ api.delete(base) }) {
+                        close()
+                        onSelect(
+                            ConversationTarget(
+                                target.provider,
+                                "",
+                                target.directory,
+                                projectId = target.projectId,
+                            )
                         )
                     }
                 }
-                if (target.provider == "codex")
-                    ToolAction(tr("重新加载 MCP"), canAct) { submit("mcp_reconnect") { reload++ } }
             }
         }
     }

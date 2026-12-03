@@ -179,13 +179,12 @@ impl ModelCatalogCache {
 #[derive(Clone, Deserialize, Hash, PartialEq, Eq, Serialize)]
 pub(super) struct OutgoingConversation {
     pub(super) scope: ModelCatalogScope,
-    pub(super) provider: Provider,
     pub(super) target: OutgoingTarget,
 }
 
 #[derive(Clone, Deserialize, Hash, PartialEq, Eq, Serialize)]
 pub(super) enum OutgoingTarget {
-    Session(String),
+    Conversation(String),
     Run(String),
     New(PathBuf, Option<String>),
 }
@@ -194,11 +193,11 @@ impl OutgoingConversation {
     pub(super) fn for_run(scope: ModelCatalogScope, run: &RunSummary) -> Self {
         Self {
             scope,
-            provider: run.provider,
-            target: run.session_id.as_ref().map_or_else(
-                || OutgoingTarget::Run(run.id.clone()),
-                |id| OutgoingTarget::Session(id.clone()),
-            ),
+            target: if !run.conversation_id.is_empty() {
+                OutgoingTarget::Conversation(run.conversation_id.clone())
+            } else {
+                OutgoingTarget::Run(run.id.clone())
+            },
         }
     }
 }
@@ -226,34 +225,138 @@ impl ConversationSpeeds {
             .or_default()
             .insert(provider, ConversationSpeed { model, fast });
     }
+}
 
-    pub(super) fn remember_submission(&mut self, key: &OutgoingConversation, message: &OutgoingMessage) {
-        if let (Some(model), Some(fast)) = (&message.options.model, message.options.fast_mode) {
-            self.0
+pub(super) const CONVERSATION_EFFORTS_STORAGE_KEY: &str = "conversation_efforts";
+
+#[derive(Default)]
+pub(super) struct ConversationPreferences {
+    pub(super) speeds: ConversationSpeeds,
+    pub(super) efforts: HashMap<OutgoingConversation, HashMap<(Provider, String), String>>,
+}
+
+impl ConversationPreferences {
+    pub(super) fn restore(storage: Option<&dyn eframe::Storage>) -> Self {
+        Self {
+            speeds: storage
+                .and_then(|storage| eframe::get_value(storage, CONVERSATION_SPEEDS_STORAGE_KEY))
+                .unwrap_or_default(),
+            efforts: storage
+                .and_then(|storage| eframe::get_value(storage, CONVERSATION_EFFORTS_STORAGE_KEY))
+                .unwrap_or_default(),
+        }
+    }
+
+    pub(super) fn persist(&self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, CONVERSATION_SPEEDS_STORAGE_KEY, &self.speeds);
+        eframe::set_value(storage, CONVERSATION_EFFORTS_STORAGE_KEY, &self.efforts);
+    }
+
+    pub(super) fn selected_effort<'a>(
+        &'a self,
+        key: &OutgoingConversation,
+        view: &'a View,
+        model: &str,
+        catalog: Option<&ModelCatalog>,
+    ) -> Option<&'a str> {
+        let provider = view.target_provider;
+        let session_provider = view
+            .session
+            .as_ref()
+            .map(|session| session.last_provider)
+            .unwrap_or(view.provider);
+        let effort = view
+            .selection
+            .reasoning_effort
+            .as_deref()
+            .or_else(|| {
+                self.efforts
+                    .get(key)?
+                    .get(&(provider, model.into()))
+                    .map(String::as_str)
+            })
+            .or_else(|| {
+                if provider == Provider::Codex
+                    && provider == session_provider
+                    && view.transcript.model.as_deref() == Some(model)
+                {
+                    view.transcript.reasoning_effort.as_deref()
+                } else {
+                    None
+                }
+            })?;
+        if let Some(catalog) = catalog {
+            catalog
+                .models
+                .iter()
+                .find(|entry| entry.id == model)?
+                .reasoning_choice(Some(effort))?;
+        }
+        Some(effort)
+    }
+
+    pub(super) fn save_effort(
+        &mut self,
+        key: OutgoingConversation,
+        provider: Provider,
+        model: String,
+        effort: String,
+    ) {
+        self.efforts
+            .entry(key)
+            .or_default()
+            .insert((provider, model), effort);
+    }
+
+    pub(super) fn remember_submission(
+        &mut self,
+        key: &OutgoingConversation,
+        provider: Provider,
+        options: &ModelOptions,
+    ) {
+        let Some(model) = &options.model else { return };
+        if let Some(fast) = options.fast_mode {
+            self.speeds
+                .0
                 .entry(key.clone())
                 .or_default()
-                .entry(message.provider)
+                .entry(provider)
                 .or_insert_with(|| ConversationSpeed {
                     model: model.clone(),
                     fast,
                 });
         }
+        if let Some(effort) = &options.reasoning_effort {
+            self.efforts
+                .entry(key.clone())
+                .or_default()
+                .entry((provider, model.clone()))
+                .or_insert_with(|| effort.clone());
+        }
     }
 
     pub(super) fn associate_session(&mut self, scope: &ModelCatalogScope, run: &RunSummary) {
-        let Some(session) = &run.session_id else {
+        if run.conversation_id.is_empty() {
             return;
-        };
-        let mut key = OutgoingConversation {
+        }
+        let run_key = OutgoingConversation {
             scope: scope.clone(),
-            provider: run.provider,
             target: OutgoingTarget::Run(run.id.clone()),
         };
-        if let Some(speeds) = self.0.remove(&key) {
-            key.target = OutgoingTarget::Session(session.clone());
-            let saved = self.0.entry(key).or_default();
+        let session_key = OutgoingConversation {
+            scope: scope.clone(),
+            target: OutgoingTarget::Conversation(run.conversation_id.clone()),
+        };
+        if let Some(speeds) = self.speeds.0.remove(&run_key) {
+            let saved = self.speeds.0.entry(session_key.clone()).or_default();
             for (provider, speed) in speeds {
                 saved.entry(provider).or_insert(speed);
+            }
+        }
+        if let Some(efforts) = self.efforts.remove(&run_key) {
+            let saved = self.efforts.entry(session_key).or_default();
+            for (model, effort) in efforts {
+                saved.entry(model).or_insert(effort);
             }
         }
     }
@@ -274,9 +377,8 @@ impl RecentRunSnapshots {
             let previous = &entry.snapshot.run;
             entry.scope != scope
                 || !(previous.id == snapshot.run.id
-                    || (previous.provider == snapshot.run.provider
-                        && previous.session_id.is_some()
-                        && previous.session_id == snapshot.run.session_id))
+                    || (!previous.conversation_id.is_empty()
+                        && previous.conversation_id == snapshot.run.conversation_id))
         });
         self.0.push_back(RecentRunSnapshot {
             scope,
@@ -292,9 +394,8 @@ impl RecentRunSnapshots {
         let index = self.0.iter().rposition(|entry| {
             let run = &entry.snapshot.run;
             &entry.scope == scope
-                && run.provider == view.provider
                 && view.run.as_ref().map_or_else(
-                    || view.id.is_some() && view.id == run.session_id,
+                    || view.id.as_deref() == Some(run.conversation_id.as_str()),
                     |id| id == &run.id,
                 )
         })?;

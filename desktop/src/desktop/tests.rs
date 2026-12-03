@@ -1,22 +1,31 @@
 use super::*;
 
 #[test]
-fn remembered_usage_skips_fresh_reopens_and_survives_a_failed_refresh() {
+fn remembered_usage_revalidates_without_hiding_cached_values_or_dates() {
     let mut usage = UsageData::default();
-    assert!(usage.start(false));
-    assert!(!usage.start(false));
+    assert!(usage.start(false).is_some());
+    assert!(usage.spinning());
+    assert!(usage.start(false).is_none());
     usage.finish(Ok(42));
-    assert!(!usage.start(false));
-    assert!(usage.start(true));
+    usage.updated = usage.updated.map(|at| at - 365 * 86400);
+    let updated = usage.updated;
+    assert!(usage.start(false).is_some());
+    assert!(usage.pending());
+    assert!(!usage.spinning());
     assert_eq!(usage.value, Some(42));
-    assert!(!usage.start(true));
+    assert_eq!(usage.updated, updated);
+    assert!(usage.start(false).is_none());
+    assert!(usage.start(true).is_none());
+    assert!(usage.spinning());
     usage.finish(Err("Connection interrupted".into()));
     assert_eq!(usage.value, Some(42));
+    assert_eq!(usage.updated, updated);
     assert_eq!(usage.error.as_deref(), Some("Connection interrupted"));
-    usage.updated = Some(Instant::now() - Duration::from_secs(31));
-    assert!(usage.start(false));
+    assert!(usage.start(false).is_some());
+    assert!(!usage.spinning());
     usage.finish(Ok(43));
     assert_eq!(usage.value, Some(43));
+    assert!(usage.updated > updated);
     assert!(usage.error.is_none());
 }
 
@@ -30,7 +39,7 @@ fn visible_attention_read_only_acknowledges_the_displayed_outcome() {
     });
     let entry = serde_json::from_value::<SessionAttention>(serde_json::json!({
         "provider": "codex",
-        "session_id": "session",
+        "conversation_id": "session",
         "run_id": "current-reply",
         "title": "Conversation",
         "unread_reply": "current-reply",
@@ -67,6 +76,83 @@ impl eframe::Storage for CatalogStorage {
     }
 
     fn flush(&mut self) {}
+}
+
+#[test]
+fn usage_reports_restore_after_restart_and_stay_with_their_pairing() {
+    let mut storage = CatalogStorage::default();
+    let mut cache = UsageCache::restore(Some(&storage));
+    let id = cache.current_mut().tokens.start(false).unwrap();
+    let report = UsageReport {
+        windows: UsagePeriod::ALL.map(|period| engine::usage::UsageWindow {
+            period,
+            total: None,
+            providers: Provider::ALL.map(|provider| engine::usage::ProviderUsage {
+                provider,
+                counts: None,
+                partial: false,
+            }),
+        }),
+    };
+    cache.complete(|usage| &mut usage.tokens, id, Ok(report));
+
+    let first = ModelCatalogScope::remote("device", b"first pairing");
+    cache.activate(Some(first.clone()));
+    assert!(cache.current().tokens.value.is_none());
+    for provider in Provider::ALL {
+        let id = cache.current_mut().quota_mut(provider).start(false).unwrap();
+        cache.complete(
+            |usage| usage.quota_mut(provider),
+            id,
+            Ok(Quota {
+                limits: vec![engine::QuotaLimit {
+                    name: provider.label().into(),
+                    windows: vec![engine::QuotaWindow {
+                        label: "7 天".into(),
+                        remaining_percent: Some(63),
+                        remaining_amount: None,
+                        resets_at: None,
+                    }],
+                }],
+                ..Quota::default()
+            }),
+        );
+    }
+    cache.persist(&mut storage);
+
+    let mut restored = UsageCache::restore(Some(&storage));
+    assert!(restored.current().tokens.value.is_some());
+    assert!(restored.current_mut().tokens.start(false).is_some());
+    assert!(!restored.current().tokens.spinning());
+    assert!(restored.current().quotas.is_empty());
+    restored.activate(Some(first.clone()));
+    for provider in Provider::ALL {
+        let entry = restored.current_mut().quota_mut(provider);
+        assert_eq!(
+            entry.value.as_ref().unwrap().limits[0].name,
+            provider.label()
+        );
+        assert!(entry.start(false).is_some());
+        assert!(!entry.spinning());
+    }
+    restored.activate(Some(first.clone()));
+    let id = restored
+        .current_mut()
+        .quota_mut(Provider::Codex)
+        .start(true)
+        .unwrap();
+    restored.complete(
+        |usage| usage.quota_mut(Provider::Codex),
+        id,
+        Err("401 · Device revoked".into()),
+    );
+    assert!(restored.current().quotas[&Provider::Codex].value.is_none());
+    restored.persist(&mut storage);
+    let mut restored = UsageCache::restore(Some(&storage));
+    restored.activate(Some(first));
+    assert!(restored.current().quotas[&Provider::Codex].value.is_none());
+    restored.activate(None);
+    assert!(restored.current().tokens.value.is_some());
 }
 
 fn test_catalog(label: &str) -> ModelCatalog {
@@ -432,45 +518,6 @@ fn outgoing_message_survives_failure_until_its_own_follow_up_is_delivered() {
 }
 
 #[test]
-fn native_results_require_the_same_provider_session_and_navigation_epoch() {
-    let mut view = View::new(Provider::Codex);
-    view.id = Some("origin".into());
-    let request = NativeRequest {
-        serial: 4,
-        dialog: 3,
-        epoch: 8,
-        session: Session {
-            provider: Provider::Codex,
-            id: "origin".into(),
-            title: "Original".into(),
-            named: true,
-            cwd: PathBuf::from("/workspace"),
-            project_id: None,
-            model: None,
-            updated: 0,
-            preview: None,
-            rollout: None,
-            conversation_id: None,
-            active_provider: None,
-            linked_providers: Vec::new(),
-            bindings: Default::default(),
-            worktree: None,
-        },
-        action: engine::SessionAction::Fork,
-    };
-    assert!(request.is_current(&view, 8));
-    assert!(
-        !request.is_current(&view, 9),
-        "returning to origin is a different view"
-    );
-    view.id = Some("other".into());
-    assert!(!request.is_current(&view, 8));
-    view.id = Some("origin".into());
-    view.provider = Provider::Claude;
-    assert!(!request.is_current(&view, 8));
-}
-
-#[test]
 fn startup_settings_follow_the_draft_and_new_views_start_clean() {
     let mut view = View::new(Provider::Claude);
     view.draft = "original".into();
@@ -570,31 +617,31 @@ fn conversation_speed_moves_to_the_assigned_session_and_keeps_standard() {
     let mut run = RunSummary {
         id: "run".into(),
         client_message_id: None,
+        conversation_id: String::new(),
+        project_id: "proj-1".into(),
         provider: Provider::Codex,
-        active_provider: None,
-        session_id: None,
         title: "Conversation".into(),
         model: Some("chosen".into()),
     };
     let run_key = OutgoingConversation::for_run(scope.clone(), &run);
-    let mut speeds = ConversationSpeeds::default();
-    speeds.save(run_key.clone(), Provider::Codex, "chosen".into(), true);
-    run.session_id = Some("session".into());
-    speeds.associate_session(&remote, &run);
-    assert_eq!(speeds.get(&run_key, Provider::Codex, "chosen"), Some(true));
-    speeds.associate_session(&scope, &run);
+    let mut prefs = ConversationPreferences::default();
+    prefs.speeds.save(run_key.clone(), Provider::Codex, "chosen".into(), true);
+    run.conversation_id = "session".into();
+    prefs.associate_session(&remote, &run);
+    assert_eq!(prefs.speeds.get(&run_key, Provider::Codex, "chosen"), Some(true));
+    prefs.associate_session(&scope, &run);
     let session_key = OutgoingConversation::for_run(scope, &run);
-    assert_eq!(speeds.get(&run_key, Provider::Codex, "chosen"), None);
+    assert_eq!(prefs.speeds.get(&run_key, Provider::Codex, "chosen"), None);
     assert_eq!(
-        speeds.get(&session_key, Provider::Codex, "chosen"),
+        prefs.speeds.get(&session_key, Provider::Codex, "chosen"),
         Some(true)
     );
-    assert_eq!(speeds.get(&session_key, Provider::Codex, "other"), None);
-    assert_eq!(speeds.get(&session_key, Provider::Claude, "chosen"), None);
+    assert_eq!(prefs.speeds.get(&session_key, Provider::Codex, "other"), None);
+    assert_eq!(prefs.speeds.get(&session_key, Provider::Claude, "chosen"), None);
 
-    speeds.save(session_key.clone(), Provider::Codex, "chosen".into(), false);
+    prefs.speeds.save(session_key.clone(), Provider::Codex, "chosen".into(), false);
     let mut storage = CatalogStorage::default();
-    eframe::set_value(&mut storage, CONVERSATION_SPEEDS_STORAGE_KEY, &speeds);
+    eframe::set_value(&mut storage, CONVERSATION_SPEEDS_STORAGE_KEY, &prefs.speeds);
     let restored: ConversationSpeeds =
         eframe::get_value(&storage, CONVERSATION_SPEEDS_STORAGE_KEY).unwrap();
     assert_eq!(
@@ -604,9 +651,76 @@ fn conversation_speed_moves_to_the_assigned_session_and_keeps_standard() {
 }
 
 #[test]
+fn conversation_effort_survives_reopen_restart_and_model_changes() {
+    let provider = Provider::Codex;
+    let mut run = RunSummary {
+        id: "run".into(),
+        client_message_id: None,
+        conversation_id: String::new(),
+        project_id: "proj-1".into(),
+        provider,
+        title: "Conversation".into(),
+        model: Some("chosen".into()),
+    };
+    let scope = ModelCatalogScope::Local;
+    let run_key = OutgoingConversation::for_run(scope.clone(), &run);
+    let mut prefs = ConversationPreferences::default();
+    let options: ModelOptions = serde_json::from_value(serde_json::json!({
+        "model": "chosen", "reasoning_effort": "ultra"
+    }))
+    .unwrap();
+    prefs.remember_submission(&run_key, provider, &options);
+    run.conversation_id = "session".into();
+    prefs.associate_session(&scope, &run);
+    let key = OutgoingConversation::for_run(scope, &run);
+    prefs.save_effort(key.clone(), provider, "other".into(), "low".into());
+
+    let mut storage = CatalogStorage::default();
+    prefs.persist(&mut storage);
+    let prefs = ConversationPreferences::restore(Some(&storage));
+    let mut view = View::new(provider);
+    view.id = Some(run.conversation_id.clone());
+    view.transcript.model = Some("chosen".into());
+    view.transcript.reasoning_effort = Some("high".into());
+    let mut catalog = test_catalog("Chosen");
+    catalog.models[0].reasoning_efforts.push("ultra".into());
+    catalog.models[0].default_reasoning_effort = Some("medium".into());
+    assert_eq!(
+        prefs.selected_effort(&key, &view, "chosen", Some(&catalog)),
+        Some("ultra")
+    );
+    assert_eq!(
+        prefs.selected_effort(&key, &view, "other", None),
+        Some("low")
+    );
+    let legacy = ConversationPreferences::default();
+    assert_eq!(
+        legacy.selected_effort(&key, &view, "chosen", Some(&catalog)),
+        Some("high")
+    );
+    assert_eq!(legacy.selected_effort(&key, &view, "other", None), None);
+    view.selection.reasoning_effort = Some("high".into());
+    assert_eq!(
+        prefs.selected_effort(&key, &view, "chosen", Some(&catalog)),
+        Some("high")
+    );
+    view.selection.reasoning_effort = None;
+    catalog.models[0]
+        .reasoning_efforts
+        .retain(|effort| effort.id != "ultra");
+    assert_eq!(
+        prefs.selected_effort(&key, &view, "chosen", Some(&catalog)),
+        None
+    );
+    view.target_provider = Provider::Claude;
+    assert_eq!(prefs.selected_effort(&key, &view, "chosen", None), None);
+}
+
+#[test]
 fn live_run_cache_restores_the_visible_reply_by_session_before_refresh() {
     let snapshot: Snapshot = serde_json::from_value(serde_json::json!({
-        "id": "run", "provider": "codex", "session_id": "session", "title": "Conversation",
+        "id": "run", "conversation_id": "session", "project_id": "proj-1", "provider": "codex",
+        "title": "Conversation",
         "status": "running", "prompt": "Hello", "output": "Partial reply", "images": [],
         "activity": "Working"
     }))
@@ -636,7 +750,8 @@ fn live_run_cache_restores_the_visible_reply_by_session_before_refresh() {
 fn activity_replaces_only_the_finished_run_in_the_same_conversation() {
     for provider in Provider::ALL {
         let previous: Snapshot = serde_json::from_value(serde_json::json!({
-            "id": "previous", "provider": provider, "session_id": "session", "title": "Conversation",
+            "id": "previous", "conversation_id": "session", "project_id": "proj-1",
+            "provider": provider, "title": "Conversation",
             "status": "running", "prompt": "Old prompt", "output": "Old reply",
             "images": [], "activity": "Working"
         }))
@@ -648,7 +763,7 @@ fn activity_replaces_only_the_finished_run_in_the_same_conversation() {
         };
         let unrelated = RunSummary {
             id: "unrelated".into(),
-            session_id: Some("elsewhere".into()),
+            conversation_id: "elsewhere".into(),
             ..previous.run.clone()
         };
         let mut view = View::new(provider);
@@ -711,4 +826,103 @@ fn switching_target_provider_preserves_draft_and_flags_unavailable_saved_model()
         view.selected_model(Some(&claude_catalog)),
         Some("claude-sonnet-4-6")
     );
+}
+
+#[test]
+fn pending_first_turn_keeps_its_anchor_and_tracks_its_actual_engine() {
+    let mut view = View::new(Provider::Codex);
+    view.submission = Some(uuid::Uuid::new_v4());
+    view.show_draft(ComposerDraft {
+        text: "Next message".into(),
+        images: Vec::new(),
+        local_files: Vec::new(),
+        startup: StartupDraft::default(),
+        withdrawn: false,
+        provider: Some(Provider::Claude),
+        selection: None,
+    });
+    assert_eq!(view.provider, Provider::Codex);
+    assert_eq!(view.target_provider, Provider::Claude);
+
+    view.submission = None;
+    let run = RunSummary {
+        id: "run".into(),
+        client_message_id: None,
+        conversation_id: "codex-anchor".into(),
+        project_id: "proj-1".into(),
+        provider: Provider::Antigravity,
+        title: "One conversation".into(),
+        model: Some("gemini".into()),
+    };
+    assert!(view.track_run(&run));
+    assert_eq!(view.id.as_deref(), Some("codex-anchor"));
+    assert_eq!(view.active_run_provider(), Provider::Antigravity);
+    assert_eq!(view.target_provider, Provider::Claude);
+    assert_eq!(
+        view.selected_model(Some(&test_catalog("Claude"))),
+        Some("chosen")
+    );
+    assert_eq!(view.draft, "Next message");
+}
+
+#[test]
+fn history_from_a_naro_conversation_restores_identity_and_last_provider() {
+    let conversation: crate::service::NaroConversation = serde_json::from_value(serde_json::json!({
+        "id": "conv-1",
+        "project_id": "proj-1",
+        "title": "One conversation",
+        "named": true,
+        "cwd": "/workspace",
+        "last_provider": "antigravity",
+        "linked_providers": ["claude", "codex", "antigravity"],
+        "pinned": false,
+        "archived": false,
+        "turn_count": 3,
+        "created_at": 1,
+        "updated_at": 2
+    }))
+    .unwrap();
+    let mut view = View::new(Provider::Codex);
+    view.id = Some("other".into());
+    assert!(view.adopt_conversation(&conversation, None));
+    assert_eq!(view.id.as_deref(), Some("conv-1"));
+    assert_eq!(view.provider, Provider::Antigravity);
+    assert_eq!(view.target_provider, Provider::Antigravity);
+
+    view.target_provider = Provider::Codex;
+    view.target_provider_explicit = true;
+    assert!(!view.adopt_conversation(&conversation, None));
+    assert_eq!(view.target_provider, Provider::Codex);
+}
+
+#[test]
+fn fresh_history_updates_the_inferred_engine_for_an_existing_sidebar_row() {
+    let mut conversation: crate::service::NaroConversation =
+        serde_json::from_value(serde_json::json!({
+            "id": "conv-1",
+            "project_id": "proj-1",
+            "title": "One conversation",
+            "named": true,
+            "cwd": "/workspace",
+            "last_provider": "codex",
+            "linked_providers": ["codex"],
+            "pinned": false,
+            "archived": false,
+            "turn_count": 1,
+            "created_at": 1,
+            "updated_at": 1
+        }))
+        .unwrap();
+    let mut view = View::new(conversation.last_provider);
+    view.id = Some(conversation.id.clone());
+    view.session = Some(conversation.clone());
+
+    conversation.last_provider = Provider::Claude;
+    assert!(!view.adopt_conversation(&conversation, None));
+    assert_eq!(view.target_provider, Provider::Claude);
+
+    view.target_provider = Provider::Antigravity;
+    view.target_provider_explicit = true;
+    assert!(!view.adopt_conversation(&conversation, None));
+    assert_eq!(view.target_provider, Provider::Antigravity);
 }

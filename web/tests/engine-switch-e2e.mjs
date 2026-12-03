@@ -14,6 +14,7 @@ const catalogs = {
     models: [
       {id: "gpt-5.4", label: "GPT-5.4", reasoning_efforts: [{id: "medium", label: "中"}, {id: "high", label: "高"}],
         default_reasoning_effort: "medium", fast_mode: true, default_fast_mode: false},
+      {id: "gpt-5.4-mini", label: "GPT-5.4 Mini", reasoning_efforts: [{id: "medium", label: "中"}]},
     ],
     default_model: "gpt-5.4",
     permission_modes: [{id: "request-approval", label: "需要批准", description: "每次操作都询问"}],
@@ -50,15 +51,30 @@ let browser;
 before(async () => { browser = await chromium.launch({headless: true, channel: "chrome"}); });
 after(async () => { await browser?.close(); });
 
-test("Web model panel switches engines, preserves image draft, queues cross-engine, retries with same client_message_id, and renders reply meta", async t => {
+test("Web switches engines, queues and retries turns, and reopens one conversation", async t => {
   const requests = {runs: [], messages: [], approvals: [], permissions: []};
   let failNextRun = false;
   let activeRunSnapshot = null;
+  let staleInventory = false;
+  let staleBindings = false;
+  let staleActivity = false;
+  const firstPrompt = "Start a new Codex conversation";
+  const firstTurn = Promise.withResolvers();
   const session = {
     provider: "codex", id: "codex-s1", title: "Fix auth flow", cwd: "/work/repo",
-    updated: 1700000000, model: "gpt-5.4", active_provider: "codex",
+    updated: 1700000000, model: "gpt-5.4", active_provider: "codex", conversation_id: "naro-conversation-1",
     linked_providers: ["codex", "claude"], bindings: {codex: "codex-s1"},
   };
+  const legacyAlias = {
+    provider: "antigravity", session_id: "agy-s1", title: "Native Antigravity session", id: "old-agy-run",
+  };
+  const searchOwner = {
+    provider: "claude", id: "claude-search-primary", title: "Unified search conversation", cwd: session.cwd,
+    active_provider: "codex", conversation_id: "naro-search", linked_providers: ["claude", "codex"],
+    bindings: {claude: "claude-search-primary", codex: "codex-search-alias"},
+  };
+  const searchThread = {id: "codex-search-alias", name: "Native Codex search title", cwd: session.cwd};
+  const searchText = "Found in Codex after switching engines";
   let transcriptMessages = [
     {role: "user", text: "Initial codex task", provider: "codex"},
     {role: "assistant", text: "Codex completed step 1.", provider: "codex", model: "gpt-5.4"},
@@ -76,7 +92,21 @@ test("Web model panel switches engines, preserves image draft, queues cross-engi
       res.end(JSON.stringify(data));
     };
     if (route === "/api/access") return send({paired: true, online: true, name: "Naro test"});
-    if (route === "/api/activity") return send({running: activeRunSnapshot?.status === "running" ? [activeRunSnapshot] : [], finished: []});
+    if (route === "/api/activity") return send({
+      running: staleActivity ? [legacyAlias] : activeRunSnapshot?.status === "running" ? [activeRunSnapshot] : [],
+      finished: [],
+      attention: staleActivity ? [{...legacyAlias, run_id: legacyAlias.id, pending_approval: true}] : [],
+    });
+    if (route === "/api/search/codex") return send({data: [
+      {thread: searchThread, snippet: searchText, naro_session: searchOwner},
+      {thread: searchThread, snippet: "Another search hit", naro_session: searchOwner},
+      {thread: {id: "codex-unbound", name: "Independent Codex conversation", cwd: session.cwd}, snippet: searchText},
+    ]});
+    if (route === "/api/sessions/claude/claude-search-primary") return send({
+      session: searchOwner,
+      transcript: {messages: [{role: "assistant", text: searchText, provider: "codex", model: "gpt-5.4"}]},
+      active: null,
+    });
     if (route.startsWith("/api/models/")) {
       const id = route.split("/")[3];
       return send(catalogs[id]);
@@ -87,9 +117,16 @@ test("Web model panel switches engines, preserves image draft, queues cross-engi
       return send(id === "claude" ? "acceptEdits" : id === "antigravity" ? "accept-edits" : "request-approval");
     }
     if (route.startsWith("/api/agents/")) return send([]);
-    if (route === "/api/sessions/codex") return send({sessions: [session]});
-    if (route === "/api/sessions/claude" || route === "/api/sessions/antigravity") return send({sessions: []});
-    if (route === "/api/sessions/codex/codex-s1") {
+    if (route === "/api/sessions/codex") return send({sessions: [staleInventory ? {
+      ...session, model: "gpt-5.4", active_provider: "codex",
+      bindings: staleBindings ? {codex: "codex-s1"} : session.bindings,
+    } : session]});
+    if (route === "/api/sessions/claude") return send({sessions: []});
+    if (route === "/api/sessions/antigravity") return send({sessions: staleInventory ? [{
+      provider: "antigravity", id: "agy-s1", title: "Native Antigravity session", cwd: session.cwd,
+      updated: session.updated, model: "agy-pro",
+    }] : []});
+    if (route === "/api/sessions/codex/codex-s1" || route === "/api/sessions/antigravity/agy-s1") {
       return send({
         session,
         transcript: {messages: transcriptMessages, model: session.model, revision: String(transcriptMessages.length)},
@@ -102,15 +139,17 @@ test("Web model panel switches engines, preserves image draft, queues cross-engi
         failNextRun = false;
         return send({error: "Claude Code 不可用：未找到 CLI"}, 400);
       }
+      const newConversation = body.prompt === firstPrompt;
+      if (newConversation) await firstTurn.promise;
       activeRunSnapshot = {
-        id: "run-1",
+        id: newConversation ? "run-new" : "run-1",
         client_message_id: body.client_message_id,
         provider: body.conversation_provider || body.provider,
         active_provider: body.provider,
         initial_provider: body.provider,
         initial_model: body.model,
-        session_id: body.conversation_session_id || body.session_id || "codex-s1",
-        title: session.title,
+        session_id: body.conversation_session_id || body.session_id || "codex-s2",
+        title: newConversation ? firstPrompt : session.title,
         model: body.model,
         status: "running",
         prompt: body.prompt,
@@ -126,7 +165,7 @@ test("Web model panel switches engines, preserves image draft, queues cross-engi
       };
       return send(activeRunSnapshot);
     }
-    if (route === "/api/runs/run-1/events") {
+    if (/^\/api\/runs\/(run-1|run-new)\/events$/.test(route)) {
       res.writeHead(200, {"Content-Type": "text/event-stream", "Cache-Control": "no-store"});
       res.write("event: snapshot\ndata: " + JSON.stringify(activeRunSnapshot) + "\n\n");
       const timer = setInterval(() => {
@@ -136,13 +175,13 @@ test("Web model panel switches engines, preserves image draft, queues cross-engi
       req.on("close", () => clearInterval(timer));
       return;
     }
-    if (route === "/api/runs/run-1") return send(activeRunSnapshot);
+    if (route === "/api/runs/run-1" || route === "/api/runs/run-new") return send(activeRunSnapshot);
     if (route === "/api/runs/run-1/images/0") {
       res.writeHead(200, {"Content-Type": "image/png"});
       res.end(tinyPng);
       return;
     }
-    if (route === "/api/runs/run-1/messages" && req.method === "POST") {
+    if (/^\/api\/runs\/(run-1|run-new)\/messages$/.test(route) && req.method === "POST") {
       requests.messages.push(body);
       activeRunSnapshot.follow_ups.push({
         id: "fu-" + requests.messages.length,
@@ -180,6 +219,10 @@ test("Web model panel switches engines, preserves image draft, queues cross-engi
           {role: "assistant", text: "Antigravity finished queued check.", provider: fu.provider, model: fu.model},
         ]),
       ];
+      Object.assign(session, {
+        active_provider: "antigravity", model: "agy-pro", linked_providers: ["codex", "claude", "antigravity"],
+        bindings: {codex: "codex-s1", claude: "claude-s1", antigravity: "agy-s1"},
+      });
       res.writeHead(204).end();
       return;
     }
@@ -205,6 +248,7 @@ test("Web model panel switches engines, preserves image draft, queues cross-engi
     localStorage.setItem("narolink.send-mode", "steer");
   });
   t.after(async () => {
+    firstTurn.resolve();
     await context.close();
     server.closeAllConnections?.();
     await new Promise(resolve => server.close(resolve));
@@ -213,6 +257,7 @@ test("Web model panel switches engines, preserves image draft, queues cross-engi
 
   await page.goto(origin + "/");
   await page.locator("#workspace").waitFor({state: "visible"});
+  await page.locator("#refresh:not([disabled])").waitFor();
 
   // Sidebar shows 1 record for the multi-engine session and matches both Codex and Claude filters.
   assert.equal(await page.locator("#session-list .session").count(), 1);
@@ -220,9 +265,10 @@ test("Web model panel switches engines, preserves image draft, queues cross-engi
   assert.equal(await page.locator("#session-list .session").count(), 1);
   await page.locator("#filters").getByRole("button", {name: "全部", exact: true}).click();
 
-  // Open historical Codex session and verify assistant reply shows actual engine & model.
+  // The first recorded model establishes the baseline without adding a label.
   await page.locator("#session-list .session").first().click();
-  await page.locator("#messages .message-meta").getByText("Codex · gpt-5.4").waitFor();
+  await page.locator("#messages").getByText("Codex completed step 1.").waitFor();
+  assert.equal(await page.locator(".message-meta, .model-change").count(), 0);
 
   // Type a draft + attach an image before switching engines!
   await page.locator("#prompt").fill("Continue with Claude and verify image");
@@ -235,6 +281,12 @@ test("Web model panel switches engines, preserves image draft, queues cross-engi
   await page.locator('.model-engine-choice[data-engine="claude"]').waitFor();
   await page.locator('.model-engine-choice[data-engine="antigravity"]').waitFor();
 
+  assert.equal(await page.locator("#model-options").getByText("协作模式").count(), 0);
+  await page.locator("#model-options .model-select").selectOption({label: "GPT-5.4 Mini"});
+  await page.locator("#live .model-change").getByText("模型已从 GPT-5.4 切换为 GPT-5.4 Mini", {exact: true}).waitFor();
+  await page.locator("#model-options .model-select").selectOption({label: "GPT-5.4"});
+  await page.locator("#live .model-change").waitFor({state: "detached"});
+
   // Switch to Claude Code -> stale preference triggers explicit re-select warning!
   await page.locator('.model-engine-choice[data-engine="claude"]').click();
   await page.locator("#model-options .model-reselect").waitFor();
@@ -245,13 +297,29 @@ test("Web model panel switches engines, preserves image draft, queues cross-engi
   assert.equal(requests.runs.length, 0);
 
   // Models without fast-mode support must not show the lightning toggle.
-  await page.locator("#model-options .model-list-section .model-choice", {hasText: "Claude Opus 4.6"}).click();
+  await page.locator("#model-options .model-select").selectOption({label: "Claude Opus 4.6"});
   assert.equal(await page.locator("#model-speed").isVisible(), false);
 
   // Pick a valid Claude model and effort in the panel; speed has only the composer lightning toggle.
-  await page.locator("#model-options .model-list-section .model-choice", {hasText: "Claude Sonnet 4.6"}).click();
+  await page.evaluate(() => {
+    window.effortPulses = [];
+    navigator.vibrate = duration => { window.effortPulses.push(duration); return true; };
+  });
+  await page.locator("#model-options .model-select").selectOption({label: "Claude Sonnet 4.6"});
   assert.equal(await page.locator("#model-options .model-reselect").count(), 0);
-  await page.locator('#model-options [data-effort="high"]').click();
+  const highEffort = page.locator('#model-options [data-effort="high"]');
+  await highEffort.click();
+  await highEffort.click();
+  assert.deepEqual(await page.evaluate(() => window.effortPulses), [10]);
+  await highEffort.press("Home");
+  const rail = await page.locator(".effort-rail").boundingBox();
+  const y = rail.y + rail.height / 2;
+  await page.mouse.move(rail.x + 2, y);
+  await page.mouse.down();
+  await page.mouse.move(rail.x + rail.width - 2, y, {steps: 8});
+  assert.deepEqual(await page.evaluate(() => window.effortPulses), [10, 10, 10]);
+  await page.mouse.up();
+  assert.deepEqual(await page.evaluate(() => window.effortPulses), [10, 10, 10]);
   assert.equal(await page.locator("#model-options .model-speed-section, #model-options .model-speed-choice").count(), 0);
   const speed = page.locator("#model-speed");
   assert.equal(await speed.isVisible(), true);
@@ -266,11 +334,16 @@ test("Web model panel switches engines, preserves image draft, queues cross-engi
   assert.match(claudeSummary, /Claude Sonnet 4\.6.*高/);
   assert.doesNotMatch(claudeSummary, /Claude Code/);
   assert.equal(requests.runs.length, 0, "selection alone must not start execution");
+  const claudeChange = "模型已从 GPT-5.4 切换为 Claude Sonnet 4.6";
+  const agyChange = "模型已从 Claude Sonnet 4.6 切换为 Agy Pro";
+  await page.locator("#live .model-change").getByText(claudeChange, {exact: true}).waitFor();
+  assert.equal(await page.locator(".model-change").count(), 1, "successive selections update one notice");
 
   // Simulate engine unavailable failure on send -> error displays on bubble, retry preserves image & same client_message_id!
   failNextRun = true;
   await page.locator("#compose-action").click();
   await page.locator("#live .message-delivery-error").waitFor();
+  assert.equal(await page.locator(".model-change").count(), 0);
   assert.match(await page.locator("#live .message-delivery-detail").textContent(), /Claude Code 不可用/);
   assert.equal(requests.runs.length, 1);
   const failedCmid = requests.runs[0].client_message_id;
@@ -283,9 +356,13 @@ test("Web model panel switches engines, preserves image draft, queues cross-engi
   // Click Retry -> sends SAME client_message_id with preserved image!
   await page.locator("#live .message-retry").click();
   await page.locator("#live .approval").waitFor();
+  await page.locator("#live .model-change").getByText(claudeChange, {exact: true}).waitFor();
+  assert.match(await page.locator("#live .model-change + .message.user").textContent(), /Continue with Claude/);
   assert.equal(requests.runs.length, 2);
   assert.equal(requests.runs[1].client_message_id, failedCmid, "retry must reuse client_message_id for host dedup");
   assert.equal(requests.runs[1].images.length, 1, "retry must preserve attached image");
+  await page.locator("#session-list .session.running").getByText(session.title).waitFor();
+  assert.equal(await page.locator("#running-list .session").count(), 0, "the original sidebar row already shows the run");
 
   // While running (and waiting on Claude approval), switch engine in model panel to Antigravity and send -> queues!
   await page.locator("#models").click();
@@ -293,6 +370,7 @@ test("Web model panel switches engines, preserves image draft, queues cross-engi
   const agySummary = await page.locator("#model-summary").textContent();
   assert.match(agySummary, /Agy Pro/);
   assert.doesNotMatch(agySummary, /Antigravity/);
+  await page.locator("#live .model-change").getByText(agyChange, {exact: true}).waitFor();
   await page.locator("#prompt").fill("Queued check for Antigravity");
   await page.locator("#compose-action").click();
   await page.locator("#pending-messages .queue-row").waitFor();
@@ -302,10 +380,94 @@ test("Web model panel switches engines, preserves image draft, queues cross-engi
   assert.equal(requests.messages[0].options.model, "agy-pro");
   assert.match(await page.locator("#pending-messages .queue-status").textContent(), /Antigravity.*agy-pro/);
   assert.equal(await page.locator("#pending-messages .queue-steer").count(), 0, "cross-engine queued item must not offer Steer");
+  assert.deepEqual(await page.locator(".model-change").allTextContents(), [claudeChange]);
 
-  // Approve the active Claude turn -> completes and unified history shows Codex, Claude, and Antigravity replies with meta!
+  // Once executed, the switch appears once, immediately before the corresponding prompt.
   await page.locator("#live .approval button", {hasText: "允许一次"}).click();
-  await page.locator("#messages .message-meta").getByText("Claude Code · claude-sonnet-4-6").waitFor();
-  await page.locator("#messages .message-meta").getByText("Antigravity · agy-pro").waitFor();
+  await page.locator("#messages .model-change").getByText(agyChange, {exact: true}).waitFor();
+  assert.deepEqual(await page.locator(".model-change").allTextContents(), [claudeChange, agyChange]);
+  const changedPrompts = await page.locator("#messages .model-change + .message.user .message-text").allTextContents();
+  assert.deepEqual(changedPrompts, ["Continue with Claude and verify image", "Queued check for Antigravity"]);
+  assert.equal(await page.locator(".message-meta").count(), 0);
   assert.equal(requests.approvals.length, 1);
+
+  // An older inventory response can still include the bound Antigravity session.
+  staleInventory = true;
+  staleActivity = true;
+  await page.reload();
+  await page.locator("#refresh:not([disabled])").waitFor();
+  const sidebarSessions = page.locator("#session-list .session");
+  const parentRow = sidebarSessions.filter({hasText: session.title});
+  await parentRow.locator(".running-spinner").waitFor();
+  await parentRow.locator('[data-attention="pending_approval"]').waitFor();
+  assert.equal(await page.locator("#running-list .session").count(), 0);
+  assert.equal(await page.getByText(legacyAlias.title, {exact: true}).count(), 0);
+  staleActivity = false;
+  await page.reload();
+  await page.locator("#refresh:not([disabled])").waitFor();
+  assert.equal(await sidebarSessions.count(), 1);
+  await sidebarSessions.getByText(session.title, {exact: true}).click();
+  await page.locator("#messages .model-change").getByText(agyChange, {exact: true}).waitFor();
+  assert.deepEqual(await page.locator("#messages .model-change").allTextContents(), [claudeChange, agyChange]);
+  assert.equal(await page.locator("#active-provider").textContent(), "Antigravity");
+  await page.locator("#messages").getByText("Codex completed step 1.").waitFor();
+  await page.locator("#messages").getByText("Claude finished step 2.").waitFor();
+
+  // Reopen via a stale runner row when the inventory doesn't know its binding yet.
+  staleBindings = true;
+  await page.reload();
+  await page.locator("#refresh:not([disabled])").waitFor();
+  await sidebarSessions.getByText("Native Antigravity session", {exact: true}).click();
+  await page.locator("#messages").getByText("Codex completed step 1.").waitFor();
+  await sidebarSessions.filter({hasText: session.title}).and(page.locator('[aria-current="true"]')).waitFor();
+  assert.equal(await sidebarSessions.count(), 1);
+  await page.locator("#models").click();
+  await page.locator('.model-engine-choice[data-engine="codex"]').click();
+  await page.locator("#prompt").fill("Continue on the original Codex session");
+  await Promise.all([
+    page.waitForResponse(response => response.url().endsWith("/api/runs") && response.request().method() === "POST"),
+    page.locator("#compose-action").click(),
+  ]);
+  const continued = requests.runs.at(-1);
+  assert.equal(continued.provider, "codex");
+  assert.equal(continued.conversation_provider, "codex");
+  assert.equal(continued.conversation_session_id, "codex-s1");
+  assert.equal(continued.session_id, "codex-s1");
+
+  // Switching models before the first send returns retains the submitted turn and its owner.
+  await page.locator("#new-chat").click();
+  await page.locator("#prompt").fill(firstPrompt);
+  const [firstRequest] = await Promise.all([
+    page.waitForRequest(request => request.url().endsWith("/api/runs") && request.method() === "POST"),
+    page.locator("#compose-action").click(),
+  ]);
+  assert.equal(firstRequest.postDataJSON().provider, "codex");
+  await page.locator("#models").click();
+  await page.locator('.model-engine-choice[data-engine="claude"]').click();
+  await page.locator("#model-options .model-select").selectOption({label: "Claude Sonnet 4.6"});
+  await page.locator("#live").getByText(firstPrompt, {exact: true}).waitFor();
+  firstTurn.resolve();
+  await page.locator("#live .approval").waitFor();
+  assert.equal(await page.locator("#chat-title").textContent(), firstPrompt);
+  await page.locator("#prompt").fill("Switch this conversation to Claude");
+  const [followUp] = await Promise.all([
+    page.waitForRequest(request => request.url().endsWith("/api/runs/run-new/messages")),
+    page.locator("#compose-action").click(),
+  ]);
+  assert.equal(followUp.postDataJSON().provider, "claude");
+  assert.equal(followUp.postDataJSON().mode, "queue");
+
+  await page.locator("#session-search").fill("after switching engines");
+  await page.locator("#search-native").click();
+  const hits = page.locator("#search-results .search-hit");
+  const groupedHit = hits.filter({hasText: searchOwner.title});
+  await groupedHit.waitFor();
+  assert.equal(await hits.count(), 2);
+  assert.equal(await hits.getByText(searchThread.name, {exact: true}).count(), 0);
+  assert.equal(await hits.getByText("Independent Codex conversation", {exact: true}).count(), 1);
+  await Promise.all([
+    page.waitForRequest(request => request.url().endsWith("/api/sessions/claude/claude-search-primary")),
+    groupedHit.click(),
+  ]);
+  await page.locator("#messages").getByText(searchText, {exact: true}).waitFor();
 });

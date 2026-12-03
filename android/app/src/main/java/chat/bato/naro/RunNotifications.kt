@@ -30,7 +30,7 @@ object RunNotifications {
                 .putExtra("provider", provider)
                 .putExtra("run", id)
                 .putExtra("startedAt", System.currentTimeMillis())
-                .putExtra("session", run.s("session_id"))
+                .putExtra("session", run.s("conversation_id").ifBlank { run.s("session_id") })
                 .putExtra("title", run.s("title"))
         if (
             Build.VERSION.SDK_INT >= 33 &&
@@ -200,7 +200,9 @@ class RunStatusService : Service() {
                 .putExtra("provider", intent.getStringExtra("provider"))
                 .putExtra(
                     "session",
-                    snapshot.s("session_id").ifEmpty { intent.getStringExtra("session").orEmpty() },
+                    snapshot.s("conversation_id")
+                        .ifEmpty { snapshot.s("session_id") }
+                        .ifEmpty { intent.getStringExtra("session").orEmpty() },
                 )
         val terminal = status in setOf("complete", "failed", "stopped")
         return Notification.Builder(this, RunNotifications.CHANNEL)

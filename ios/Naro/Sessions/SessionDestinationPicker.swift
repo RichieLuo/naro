@@ -23,7 +23,6 @@ struct SessionDestinationPicker: View {
                     ForEach(SessionInventory.providers, id: \.self) { provider in
                         Button {
                             working.provider = provider
-                            if provider != "codex" { working.projectID = nil }
                         } label: {
                             option(SessionInventory.providerName(provider), icon: providerIcon(provider),
                                    selected: working.provider == provider)
@@ -178,11 +177,11 @@ private struct SessionLocationPicker: View {
                     }
                 }
             }
-            let projects = working.provider == "codex" ? inventory.projects.filter { !$0.roots.isEmpty } : []
+            let projects = inventory.projects.filter { !$0.roots.isEmpty }
             let projectRoots = Set(projects.flatMap(\.roots))
             let visibleProjects = projects.filter { matches($0.name) || $0.roots.contains(where: matches) }
             if !visibleProjects.isEmpty {
-                Section(language("Codex 项目")) {
+                Section(language("项目", "Projects", "プロジェクト")) {
                     ForEach(visibleProjects) { project in
                         Button {
                             let path = project.roots.contains(working.cwd) ? working.cwd : project.roots[0]

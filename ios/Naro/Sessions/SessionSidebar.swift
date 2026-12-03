@@ -3,12 +3,11 @@ import SwiftUI
 struct SessionSidebar: View {
     @Environment(\.naroLanguage) private var language
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var searching: Bool
 
     let inventory: SessionInventory
+    let directory: DeviceDirectory
     let current: ConversationTarget
-    let online: Bool
     let presentation: SessionSidebarPresentation
     let onClose: () -> Void
     let onSelect: (SessionChoice) -> Void
@@ -17,8 +16,11 @@ struct SessionSidebar: View {
     let onSettings: () -> Void
     let onDevices: () -> Void
 
-    @State private var provider = "all"
+    @State private var deviceIssue: String?
+    @State private var pinIssue: String?
+    @State private var pinning = false
     @State private var query = ""
+    @State private var searchExpanded = false
     @State private var expanded: [String: Bool] = [:]
     @State private var searchStarted = false
     @State private var searchLoading = false
@@ -33,24 +35,34 @@ struct SessionSidebar: View {
     private var palette: NaroWorkspacePalette { NaroWorkspacePalette(colorScheme) }
 
     var body: some View {
-        let groups = inventory.groups(provider: provider, query: query)
         let runs = runningChoices
-        let runningSessionIDs = Set(runs.map(\.target.id))
-        let unlisted = inventory.unlistedAttention(provider: provider, query: query, runningIDs: runningSessionIDs)
-        let showsFullTextSearch = !searchTerm.isEmpty && (provider == "all" || provider == "codex")
-        let loadingEmptyList = inventory.loading && groups.isEmpty && runs.isEmpty && unlisted.isEmpty && !showsFullTextSearch
+        let groups = inventory.groups(query: query, running: runs)
+        let runningBySession = Dictionary(runs.map { ($0.target.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let unlisted = inventory.unlistedAttention(provider: "all", query: query, runningIDs: Set(runningBySession.keys))
+        let showsFullTextSearch = !searchTerm.isEmpty
+        let loadingEmptyList = inventory.loading && groups.isEmpty && unlisted.isEmpty && !showsFullTextSearch
 
         VStack(spacing: 9) {
-            brand
-            searchField
-            providerFilter
+            if searchExpanded {
+                HStack(spacing: 8) {
+                    searchField.onAppear { searching = true }
+                    headerButton("xmark", language("取消搜索", "Cancel search", "検索を終了"), "sessions.cancelSearch") {
+                        searching = false
+                        query = ""
+                        searchExpanded = false
+                    }
+                }
+            } else {
+                brand
+                if UIDevice.current.userInterfaceIdiom != .phone { searchField }
+            }
+            deviceTabs
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 4) {
                     if showsFullTextSearch { fullTextSearch }
-                    runningRows(runs)
                     unlistedRows(unlisted)
                     if !loadingEmptyList {
-                        projectRows(groups, runningSessionIDs: runningSessionIDs, hasUnlistedAttention: !unlisted.isEmpty)
+                        projectRows(groups, runningBySession: runningBySession, hasUnlistedAttention: !unlisted.isEmpty)
                     }
                 }
                 .padding(.bottom, 5)
@@ -64,34 +76,55 @@ struct SessionSidebar: View {
             .overlay {
                 if loadingEmptyList { loadingSessions.allowsHitTesting(false) }
             }
-            if !searching { footer }
+            VStack(spacing: 0) {
+                Rectangle()
+                    .fill(palette.line)
+                    .frame(height: 0.5)
+                    .accessibilityHidden(true)
+                HStack(spacing: 6) {
+                    toolbarButton(language("用量"), icon: "chart.bar", action: onUsage)
+                        .accessibilityIdentifier("sessions.usage")
+                    toolbarButton(language("设置"), icon: "gearshape", action: onSettings)
+                        .accessibilityIdentifier("sessions.settings")
+                }
+                .padding(.top, 4)
+            }
         }
         .padding(.horizontal, 16)
         .padding(.top, 7)
         .padding(.bottom, 6)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
-            palette.paper.ignoresSafeArea(.container, edges: [.top, .bottom, .leading])
+            palette.paper.ignoresSafeArea(.container)
         }
         .overlay(alignment: .trailing) {
-            Rectangle()
-                .fill(palette.line.opacity(colorScheme == .dark ? 0.7 : 0.85))
-                .frame(width: 0.5)
-                .ignoresSafeArea(.container, edges: [.top, .bottom])
-                .allowsHitTesting(false)
+            if UIDevice.current.userInterfaceIdiom != .phone {
+                Rectangle()
+                    .fill(palette.line.opacity(colorScheme == .dark ? 0.7 : 0.85))
+                    .frame(width: 0.5)
+                    .ignoresSafeArea(.container, edges: [.top, .bottom])
+                    .allowsHitTesting(false)
+            }
         }
         .foregroundStyle(palette.ink)
         .tint(palette.accent)
         .accessibilityAction(.escape, onClose)
         .onChange(of: query) { _, _ in resetSearch() }
-        .onChange(of: provider) { _, _ in resetSearch() }
+        .task(id: presentation.isOpen) {
+            if presentation.isOpen, directory.account != nil { await directory.refreshCloudAccount() }
+        }
+        .alert(language("无法连接设备", "Could not connect", "接続できません"), isPresented: Binding(
+            get: { deviceIssue != nil }, set: { if !$0 { deviceIssue = nil } }
+        )) { Button(language("关闭")) { deviceIssue = nil } } message: { Text(language(deviceIssue ?? "")) }
+        .alert(language("置顶操作失败", "Could not change pin", "ピン留めを変更できません"), isPresented: Binding(
+            get: { pinIssue != nil }, set: { if !$0 { pinIssue = nil } }
+        )) { Button(language("关闭")) { pinIssue = nil } } message: { Text(pinIssue ?? "") }
         .onChange(of: searchArchived) { _, _ in
             if searchStarted { Task { await search() } }
         }
         .background {
             SidebarDismissalObserver(presentation: presentation) {
                 searching = false
-                searchRevision += 1
                 cancelOpeningHit()
             }
         }
@@ -102,36 +135,44 @@ struct SessionSidebar: View {
         HStack(spacing: 10) {
             Image("Brand")
                 .resizable()
-                .frame(width: 34, height: 34)
-                .clipShape(.rect(cornerRadius: 10, style: .continuous))
+                .frame(width: 32, height: 32)
+                .clipShape(.rect(cornerRadius: 9, style: .continuous))
                 .accessibilityHidden(true)
             Text("Naro")
                 .font(.title3.weight(.bold))
                 .accessibilityAddTraits(.isHeader)
             Spacer()
             newSessionButton
-            Button(action: onClose) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(palette.ink)
-                    .frame(width: 36, height: 36)
-                    .background(palette.soft, in: Circle())
-                    .overlay { Circle().strokeBorder(palette.line).allowsHitTesting(false) }
-                    .frame(width: 44, height: 44)
-                    .contentShape(Circle())
+            let phone = UIDevice.current.userInterfaceIdiom == .phone
+            headerButton(phone ? "arrow.left" : "xmark", language(phone ? "返回会话" : "收起会话列表"), "sessions.close", onClose)
+            if phone {
+                headerButton("magnifyingglass", language("搜索会话"), "sessions.openSearch") { searchExpanded = true }
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel(language("收起会话列表"))
-            .accessibilityIdentifier("sessions.close")
         }
+    }
+
+    private func headerButton(_ icon: String, _ label: String, _ id: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(palette.ink)
+                .frame(width: 36, height: 36)
+                .background(palette.soft, in: Circle())
+                .overlay { Circle().strokeBorder(palette.line).allowsHitTesting(false) }
+                .frame(width: 44, height: 44)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+        .accessibilityIdentifier(id)
     }
 
     private var newSessionButton: some View {
         Button {
-            let selected = provider == "all" ? current.provider : provider
+            let selected = current.provider
             let destination = current.cwd.isEmpty
                 ? inventory.defaultDestination(provider: selected)
-                : SessionDestination(provider: selected, cwd: current.cwd, projectID: selected == "codex" ? current.projectID : nil)
+                : SessionDestination(provider: selected, cwd: current.cwd, projectID: current.projectID)
             onNew(destination)
         } label: {
             Image(systemName: "plus")
@@ -163,7 +204,7 @@ struct SessionSidebar: View {
                 .focused($searching)
                 .accessibilityIdentifier("sessions.search")
                 .onSubmit {
-                    if (provider == "all" || provider == "codex") && !searchTerm.isEmpty {
+                    if !searchTerm.isEmpty {
                         searching = false
                         Task { await search() }
                     }
@@ -189,43 +230,24 @@ struct SessionSidebar: View {
         }
     }
 
-    private var footer: some View {
-        VStack(spacing: 4) {
-            Rectangle()
-                .fill(palette.line.opacity(0.6))
-                .frame(height: 1)
-                .accessibilityHidden(true)
+    private func toolbarButton(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
             HStack(spacing: 6) {
-                footerIcon(language("用量"), icon: "chart.bar", action: onUsage)
-                    .accessibilityIdentifier("sessions.usage")
-                footerIcon(language("设置"), icon: "slider.horizontal.3", action: onSettings)
-                    .accessibilityIdentifier("sessions.settings")
-                Circle()
-                    .fill(online ? palette.online : palette.muted)
-                    .frame(width: 7, height: 7)
-                    .padding(.leading, 4)
+                Image(systemName: icon)
+                    .font(.system(size: 14))
+                    .foregroundStyle(palette.muted)
                     .accessibilityHidden(true)
-                Text(language(online ? "已连接电脑" : "电脑未连接"))
-                    .font(.footnote.weight(.medium))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-                Spacer(minLength: 0)
-                Button(action: onDevices) {
-                    Text(language("切换设备"))
-                        .font(.footnote.weight(.semibold))
-                        .lineLimit(1)
-                        .foregroundStyle(palette.accent)
-                        .padding(.horizontal, 6)
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("sessions.devices")
+                Text(title)
+                    .font(.footnote)
+                    .foregroundStyle(palette.ink)
             }
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
     }
 
-    private func footerIcon(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
+    private func deviceActionButton(_ title: String, icon: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: icon)
                 .font(.system(size: 16, weight: .medium))
@@ -243,75 +265,65 @@ struct SessionSidebar: View {
 
     private var searchTerm: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
-    private var providerFilter: some View { providerChips }
-
-    private var providerChips: some View {
-        ScrollView(.horizontal) {
-            HStack(spacing: 5) {
-                ForEach(["all"] + SessionInventory.providers, id: \.self) { value in
-                    let selected = provider == value
-                    Button {
-                        withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
-                            provider = value
+    private var deviceTabs: some View {
+        HStack(spacing: 5) {
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal) {
+                    HStack(spacing: 6) {
+                        ForEach(directory.listedDevices) { row in
+                            let selected = row.id == DeviceDirectory.ListedDevice.identity(inventory.client.address)
+                            Button {
+                                guard !selected else { return }
+                                directory.openingSessionsFor = row.device.address
+                                if let cloud = row.cloud {
+                                    Task {
+                                        do { try await directory.connectCloudDevice(cloud) }
+                                        catch {
+                                            directory.openingSessionsFor = nil
+                                            if !(error is CancellationError) { deviceIssue = error.localizedDescription }
+                                        }
+                                    }
+                                } else {
+                                    directory.select(row.device)
+                                }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Label(row.device.title(language), systemImage: "desktopcomputer")
+                                    if directory.isConnected(row.device.address) {
+                                        Circle().fill(palette.online).frame(width: 7, height: 7)
+                                            .accessibilityHidden(true)
+                                    }
+                                }
+                                    .font(.footnote.weight(selected ? .semibold : .medium))
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 12)
+                                    .frame(height: 34)
+                                    .background(selected ? palette.accent.opacity(0.14) : palette.soft, in: Capsule())
+                                    .foregroundStyle(selected ? palette.ink : palette.muted)
+                                    .frame(minHeight: 44)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(directory.connecting || (row.cloud != nil && directory.cloudRefreshing))
+                            .accessibilityAddTraits(selected ? [.isSelected] : [])
+                            .accessibilityValue(directory.isConnected(row.device.address) ? language("已连接", "Connected", "接続済み") : "")
+                            .accessibilityIdentifier("sessions.device." + row.id)
+                            .id(row.id)
                         }
-                    } label: {
-                        Text(value == "all" ? language("全部") : SessionInventory.providerName(value, short: true))
-                            .font(.footnote.weight(selected ? .semibold : .medium))
-                            .lineLimit(1)
-                            .padding(.horizontal, 12)
-                            .frame(height: 34)
-                            .background(
-                                selected
-                                    ? palette.accent.opacity(colorScheme == .dark ? 0.24 : 0.14)
-                                    : palette.ink.opacity(colorScheme == .dark ? 0.06 : 0.04),
-                                in: Capsule()
-                            )
-                            .foregroundStyle(selected ? palette.ink : palette.muted)
-                            .frame(minHeight: 44)
-                            .contentShape(Capsule())
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(selected ? [.isSelected] : [])
-                    .accessibilityIdentifier("sessions.filter." + value)
+                }
+                .scrollIndicators(.hidden)
+                .onAppear {
+                    proxy.scrollTo(DeviceDirectory.ListedDevice.identity(inventory.client.address), anchor: .center)
                 }
             }
+            deviceActionButton(language("添加设备", "Add device", "デバイスを追加"), icon: "plus", action: onDevices)
+                .accessibilityIdentifier("sessions.addDevice")
         }
-        .scrollIndicators(.hidden)
     }
 
     private var runningChoices: [SessionChoice] {
-        inventory.running.compactMap(inventory.activeChoice)
-            .filter { provider == "all" || provider == $0.target.provider }
-    }
-
-    @ViewBuilder private func runningRows(_ runs: [SessionChoice]) -> some View {
-        if !runs.isEmpty {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(language("运行中", "Running", "実行中"))
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(palette.muted)
-                    .padding(.leading, 5)
-                    .accessibilityAddTraits(.isHeader)
-                ForEach(runs, id: \.target.initialRunID) { choice in
-                    let selected = isCurrent(choice.target)
-                    let statuses = inventory.attention(for: choice.target)?.statuses ?? []
-                    Button {
-                        onSelect(choice)
-                    } label: {
-                        sessionLabel(choice.target, running: true, statuses: statuses)
-                            .padding(.horizontal, 8)
-                            .frame(minHeight: 44)
-                            .background { selectionFill(selected) }
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityValue(statusDescription(statuses, running: true))
-                    .accessibilityAddTraits(selected ? .isSelected : [])
-                    .accessibilityIdentifier("sessions.running." + (choice.target.initialRunID ?? choice.target.id))
-                }
-            }
-            .padding(.bottom, 6)
-        }
+        var seen = Set<String>()
+        return inventory.running.compactMap(inventory.activeChoice).filter { seen.insert($0.target.id).inserted }
     }
 
     @ViewBuilder private func unlistedRows(_ choices: [SessionChoice]) -> some View {
@@ -352,36 +364,49 @@ struct SessionSidebar: View {
     }
 
     @ViewBuilder private func projectRows(
-        _ groups: [NaroSessionGroup], runningSessionIDs: Set<String>, hasUnlistedAttention: Bool
+        _ groups: [NaroSessionGroup], runningBySession: [String: SessionChoice], hasUnlistedAttention: Bool
     ) -> some View {
         if groups.isEmpty {
             if inventory.loading {
                 loadingSessions.frame(maxWidth: .infinity)
-            } else if let issue = inventory.issue(provider: provider) {
+            } else if let issue = inventory.issue(provider: "all") {
                 sidebarNote(issue)
-            } else if !hasUnlistedAttention && (!searchTerm.isEmpty || runningSessionIDs.isEmpty) {
+            } else if !hasUnlistedAttention {
                 sidebarNote(searchTerm.isEmpty ? language("暂无本机项目或会话") : language("没有匹配的项目或会话"))
             }
         } else {
             let byName = Dictionary(grouping: groups, by: \.name)
-            if let issue = inventory.issue(provider: provider) {
+            let pinnedCount = groups.prefix { $0.project?.pinned == true }.count
+            if let issue = inventory.issue(provider: "all") {
                 sidebarNote(issue)
             }
             ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
-                let open = expanded[group.id] ?? (index == 0 || !searchTerm.isEmpty || group.rows.contains(where: { isCurrent($0.choice.target) }))
+                if pinnedCount > 0, index == 0 || index == pinnedCount {
+                    sidebarNote(language(index == 0 ? "已置顶项目" : "其他项目"))
+                        .accessibilityAddTraits(.isHeader)
+                }
+                let open = isOpen(group, index: index)
                 let namesakes = byName[group.name] ?? []
                 let path = namesakes.count > 1 ? group.path : ""
                 let kind = namesakes.filter { $0.path == group.path }.count > 1
-                    ? language(group.project == nil ? "目录会话" : "Codex 项目") : ""
+                    ? language(group.project == nil ? "目录会话" : "项目") : ""
                 Section {
                     if open {
-                        ForEach(group.rows) { row in
+                        let pinned = group.rows.filter(\.pinned)
+                        let rows = pinned + group.rows.filter { !$0.pinned }
+                        ForEach(Array(rows.enumerated()), id: \.element.id) { rowIndex, row in
+                            if !pinned.isEmpty, rowIndex == 0 || rowIndex == pinned.count {
+                                sidebarNote(language(rowIndex == 0 ? "已置顶会话" : "其他会话"))
+                                    .padding(.leading, 16)
+                                    .accessibilityAddTraits(.isHeader)
+                            }
                             let selected = isCurrent(row.choice.target)
-                            let running = runningSessionIDs.contains(row.id)
+                            let run = runningBySession[row.id]
+                            let running = run != nil
                             let statuses = inventory.attention(for: row.choice.target)?.statuses ?? []
                             Button {
                                 expanded[group.id] = true
-                                onSelect(row.choice)
+                                onSelect(run ?? row.choice)
                             } label: {
                                 sessionLabel(row.choice.target, updated: row.updated, running: running, statuses: statuses)
                                     .padding(.horizontal, 8)
@@ -393,17 +418,29 @@ struct SessionSidebar: View {
                             .accessibilityValue(statusDescription(statuses, running: running))
                             .accessibilityAddTraits(selected ? .isSelected : [])
                             .accessibilityIdentifier("sessions.row." + row.id)
+                            .contextMenu {
+                                if let id = row.choice.target.sessionID, !id.isEmpty {
+                                    Button(language(row.pinned ? "取消置顶" : "置顶会话")) {
+                                        changePin("/conversations", id: id, pinned: !row.pinned)
+                                    }
+                                    .disabled(pinning)
+                                }
+                            }
                             .padding(.leading, 6)
                             .overlay(alignment: .leading) {
                                 Rectangle().fill(palette.line).frame(width: 1)
-                                    .padding(.bottom, row.id == group.rows.last?.id ? 0 : -4)
+                                    .padding(.bottom, row.id == rows.last?.id ? 0 : -4)
                                     .allowsHitTesting(false)
                             }
                             .padding(.leading, 10)
                         }
                     }
                 } header: {
-                    groupHeading(group, open: open, subtitle: [kind, path].filter { !$0.isEmpty }.joined(separator: " · "))
+                    groupHeading(
+                        group, open: open,
+                        running: !open && group.rows.contains { runningBySession[$0.id] != nil },
+                        subtitle: [kind, path].filter { !$0.isEmpty }.joined(separator: " · ")
+                    )
                 }
             }
         }
@@ -416,9 +453,29 @@ struct SessionSidebar: View {
             .padding(6)
     }
 
+    private func isOpen(_ group: NaroSessionGroup, index: Int) -> Bool {
+        expanded[group.id] ?? (index == 0 || group.project?.pinned == true || !searchTerm.isEmpty || group.rows.contains { isCurrent($0.choice.target) })
+    }
+
+    private func changePin(_ collection: String, id: String, pinned: Bool) {
+        guard !pinning else { return }
+        pinning = true
+        Task {
+            defer { pinning = false }
+            do {
+                _ = try await inventory.client.request(
+                    collection + "/" + NaroClient.segment(id), method: "PATCH", body: ["pinned": .flag(pinned)]
+                )
+                await inventory.refresh(force: true)
+            } catch {
+                pinIssue = error.localizedDescription
+            }
+        }
+    }
+
     private func isCurrent(_ target: ConversationTarget) -> Bool {
-        current.provider == target.provider && (current.id == target.id ||
-            (current.sessionID != nil && current.sessionID == target.sessionID))
+        if let sid = current.sessionID, !sid.isEmpty, sid == target.sessionID { return true }
+        return current.id == target.id
     }
 
     @ViewBuilder private func selectionFill(_ selected: Bool) -> some View {
@@ -428,7 +485,7 @@ struct SessionSidebar: View {
         }
     }
 
-    private func groupHeading(_ group: NaroSessionGroup, open: Bool, subtitle: String) -> some View {
+    private func groupHeading(_ group: NaroSessionGroup, open: Bool, running: Bool, subtitle: String) -> some View {
         let statuses: Set<SessionAttentionStatus> = open ? [] : group.rows.reduce(into: []) { result, row in
             result.formUnion(inventory.attention(for: row.choice.target)?.statuses ?? [])
         }
@@ -455,6 +512,7 @@ struct SessionSidebar: View {
                     }
                     Spacer(minLength: 3)
                     statusBadges(statuses)
+                    if running { runningIndicator }
                     Text(group.rows.count, format: .number)
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(palette.muted)
@@ -464,10 +522,20 @@ struct SessionSidebar: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityValue(([state] + statusLabels(statuses)).joined(separator: " · "))
+            .accessibilityValue([state, statusDescription(statuses, running: running)]
+                .filter { !$0.isEmpty }.joined(separator: " · "))
+            .accessibilityIdentifier("sessions.group." + group.id)
+            .contextMenu {
+                if let project = group.project {
+                    Button(language(project.pinned ? "取消置顶" : "置顶项目")) {
+                        changePin("/projects", id: project.id, pinned: !project.pinned)
+                    }
+                    .disabled(pinning)
+                }
+            }
             if !group.path.isEmpty {
                 Button {
-                    let engine = provider == "all" ? current.provider : provider
+                    let engine = current.provider
                     onNew(group.destination(provider: engine))
                 } label: {
                     Image(systemName: "plus")
@@ -483,6 +551,11 @@ struct SessionSidebar: View {
     }
 
     private var runningStatus: String { language("正在运行", "Running", "実行中") }
+
+    private var runningIndicator: some View {
+        ProgressView().controlSize(.small).tint(palette.accent)
+            .accessibilityHidden(true)
+    }
 
     private func statusLabels(_ statuses: Set<SessionAttentionStatus>) -> [String] {
         SessionAttentionStatus.allCases.filter(statuses.contains).map { status in
@@ -526,36 +599,27 @@ struct SessionSidebar: View {
                 Text(target.title.isEmpty ? language("未命名会话") : target.title)
                     .font(.subheadline.weight(.medium))
                     .lineLimit(1)
-                let engineLabel = target.linkedProviders.count > 1
-                    ? target.linkedProviders.map { SessionInventory.providerName($0) }.joined(separator: " · ")
-                    : SessionInventory.providerName(target.activeProvider ?? target.provider)
-                HStack(spacing: 5) {
-                    Text(engineLabel)
-                    if let updated {
-                        Text("·")
-                        Text(updated, format: .dateTime.month(.abbreviated).day())
-                    }
+                if let updated {
+                    Text(updated, format: .dateTime.month(.abbreviated).day())
+                        .font(.caption)
+                        .foregroundStyle(palette.muted)
+                        .lineLimit(1)
                 }
-                .font(.caption)
-                .foregroundStyle(palette.muted)
-                .lineLimit(1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             statusBadges(statuses)
-            if running {
-                ProgressView().controlSize(.small).tint(palette.accent)
-                    .accessibilityHidden(true)
-            }
+            if running { runningIndicator }
         }
     }
 
     private var fullTextSearch: some View {
-        Section {
+        let results = visibleSearchResults
+        return Section {
             Button {
                 searching = false
                 Task { await search() }
             } label: {
-                Label(language("在 Codex 消息中搜索"), systemImage: "text.magnifyingglass")
+                Label(language("全文搜索对话", "Search all messages", "すべてのメッセージを検索"), systemImage: "text.magnifyingglass")
                     .font(.footnote.weight(.semibold))
                     .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                     .padding(.horizontal, 8)
@@ -572,39 +636,63 @@ struct SessionSidebar: View {
                 if let searchError {
                     sidebarNote(language(searchError))
                 }
-                ForEach(searchHits.filter { !inventory.isHelperSession(provider: "codex", sessionID: $0["thread"]["id"].optionalString) }, id: \.self["thread"]["id"].string) { hit in
+                ForEach(results, id: \.self["conversation"]["id"].string) { hit in
                     searchResult(hit)
                 }
                 if searchLoading {
                     ProgressView(language("正在搜索…")).font(.footnote).padding(6)
-                } else if searchHits.isEmpty && searchError == nil {
+                } else if results.isEmpty && searchError == nil {
                     sidebarNote(language("没有匹配的消息"))
-                } else if let searchCursor {
-                    Button(language("加载更多", "Load more", "さらに読み込む")) {
-                        Task { await search(cursor: searchCursor) }
-                    }
                 }
             }
         } header: {
-            if searchStarted { Text(language("Codex 原生全文搜索")) }
+            if searchStarted { Text(language("全文搜索结果", "Search results", "検索結果")) }
+        }
+    }
+
+    private var visibleSearchResults: [JSON] {
+        var seen = Set<String>()
+        return searchHits.filter { hit in
+            let id = hit["conversation"]["id"].string
+            guard !id.isEmpty else { return false }
+            return seen.insert(id).inserted
         }
     }
 
     private func searchResult(_ hit: JSON) -> some View {
-        let thread = hit["thread"]
-        let id = thread["id"].string
-        let statuses = inventory.attention(for: ConversationTarget(id: "codex:\(id)", provider: "codex", sessionID: id))?.statuses ?? []
-        let name = [thread["name"].string, thread["preview"].string].first { !$0.isEmpty } ?? language("未命名会话")
+        let conversation = hit["conversation"]
+        let id = conversation["id"].string
+        let row = NaroSessionRow(conversation)
+        let provider = conversation["last_provider"].optionalString ?? "codex"
+        let target = row?.choice.target ?? ConversationTarget(
+            id: "conv:\(id)",
+            provider: provider,
+            sessionID: id,
+            cwd: conversation["cwd"].string,
+            projectID: conversation["project_id"].optionalString,
+            title: conversation["title"].string
+        )
+        let statuses = inventory.attention(for: target)?.statuses ?? []
+        let name = [target.title, conversation["preview"].string].first { !$0.isEmpty } ?? language("未命名会话")
+        let projectName = hit["project_name"].string
         return Button {
-            hitTask = Task { await openHit(thread, title: name) }
+            hitTask = Task { await openHit(conversation, target: target) }
         } label: {
             HStack {
                 VStack(alignment: .leading, spacing: 5) {
                     Text(name).font(.subheadline.weight(.medium)).lineLimit(2)
-                    Text(hit["snippet"].string)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(3)
+                    if !projectName.isEmpty {
+                        Text(projectName)
+                            .font(.caption2)
+                            .foregroundStyle(palette.muted)
+                            .lineLimit(1)
+                    }
+                    if !hit["snippet"].string.isEmpty {
+                        Text(hit["snippet"].string)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(3)
+                    }
                 }
                 Spacer()
                 statusBadges(statuses)
@@ -648,34 +736,33 @@ struct SessionSidebar: View {
         defer { if searchRevision == revision { searchLoading = false } }
 
         do {
-            var parameters = ["q": term, "archived": String(searchArchived)]
-            parameters["cursor"] = cursor
-            let response = try await inventory.client.request("/search/codex", query: parameters)
+            let parameters = ["q": term, "archived": String(searchArchived), "limit": "50"]
+            let response = try await inventory.client.request("/conversations/search", query: parameters)
             guard searchRevision == revision, !Task.isCancelled else { return }
-            var seen = Set(searchHits.map { $0["thread"]["id"].string })
-            searchHits += response["data"].array.filter { seen.insert($0["thread"]["id"].string).inserted }
-            searchCursor = response["nextCursor"].optionalString
+            searchHits = response["hits"].array
+            searchCursor = nil
         } catch {
             if searchRevision == revision, !Task.isCancelled { searchError = error.localizedDescription }
         }
     }
 
-    private func openHit(_ thread: JSON, title: String) async {
-        guard !Task.isCancelled, let id = thread["id"].optionalString, !id.isEmpty else { return }
+    private func openHit(_ conversation: JSON, target: ConversationTarget) async {
+        guard !Task.isCancelled, let id = conversation["id"].optionalString, !id.isEmpty else { return }
         let revision = searchRevision
         let term = searchTerm
-        let archived = searchArchived
+        let archived = conversation["archived"].optionalBool ?? searchArchived
         openingHit = id
         let escaped = NaroClient.segment(id)
-        let result = try? await inventory.client.request("/sessions/codex/\(escaped)/occurrences", query: ["q": term])
+        let result = try? await inventory.client.request("/conversations/\(escaped)/occurrences", query: ["q": term])
         guard searchRevision == revision, !Task.isCancelled else { return }
         hitTask = nil
         openingHit = nil
+        let turnID = result?["occurrences"].array.first?["turn_seq"].optionalInt.map { "turn-\($0)" }
         onSelect(SessionChoice(
-            target: ConversationTarget(id: "codex:" + id, provider: "codex", sessionID: id,
-                                       cwd: thread["cwd"].string, projectID: thread["projectId"].optionalString,
-                                       title: title, initialRunID: nil),
-            archived: archived, turnID: result?["data"].array.first?["turnId"].optionalString, searchTerm: term
+            target: target,
+            archived: archived,
+            turnID: turnID,
+            searchTerm: term
         ))
     }
 }

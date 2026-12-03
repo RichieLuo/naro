@@ -13,10 +13,13 @@ export function createModelsModule({
   modelCatalogKey,
   modelPreferenceKey,
   notice,
+  onCatalogChanged,
   providers,
   renderControls,
+  renderRun,
   selectTargetProvider,
   sessionSpeedKey,
+  sessionEffortKey,
   setText,
   t,
   getView,
@@ -100,6 +103,7 @@ export function createModelsModule({
         models.set(id, listing);
         try { localStorage.setItem(modelCatalogKey(id), JSON.stringify(listing)); } catch {}
       }
+      if (changed) onCatalogChanged();
       if (!previous && activeTargetProvider(getView()) === id && (isNewView(getView()) || activeTargetProvider(getView()) !== getView().provider)) {
         retainSupportedModelSelection(getView(), listing, activeTargetProvider(getView()) !== getView().provider);
       }
@@ -136,24 +140,40 @@ export function createModelsModule({
   }
 
   function setModel(id) {
-    const changed = id !== selectedModel(getView());
-    getView().model = id;
-    getView().needsModelReselect = null;
+    const target = getView();
+    const catalog = models.get(activeTargetProvider(target));
+    const current = selectedModel(target, catalog);
+    const changed = id !== current;
+    const previous = changed ? catalog?.models.find(model => model.id === current) : null;
+    const effort = effectiveEffort(target, previous, catalog);
+    target.targetProviderSelected = true;
+    target.model = id;
+    target.needsModelReselect = null;
     if (changed) {
-      getView().effort = null;
-      getView().fast = null;
-      getView().fastModel = null;
-      saveSessionSpeed(getView());
+      const next = catalog?.models.find(model => model.id === id);
+      target.previewModelChange = true;
+      target.effort = effort && next?.reasoning_efforts?.some(item => item.id === effort.id) ? effort.id : null;
+      saveSessionEffort(target);
+      target.fast = null;
+      target.fastModel = null;
+      saveSessionSpeed(target);
     }
-    rememberModelPreference();
+    rememberModelPreference({preserveEffort: !changed});
+    renderModels();
   }
 
-  function rememberModelPreference() {
+  function rememberModelPreference({preserveEffort = false} = {}) {
     const engine = activeTargetProvider(getView());
-    const {model, effort} = getView();
+    const {model} = getView();
+    let effort = selectedEffort(getView(), model);
     const fast = selectedFast(getView(), model);
     try {
-      localStorage.setItem(modelPreferenceKey(engine), JSON.stringify({model, effort, fast}));
+      const key = modelPreferenceKey(engine);
+      if (preserveEffort) {
+        const previous = JSON.parse(localStorage.getItem(key));
+        if (previous?.model === model) effort = previous.effort ?? null;
+      }
+      localStorage.setItem(key, JSON.stringify({model, effort, fast}));
     } catch {}
   }
 
@@ -162,13 +182,42 @@ export function createModelsModule({
     let saved;
     try { saved = JSON.parse(localStorage.getItem(modelPreferenceKey(engine))); } catch {}
     target.model = typeof saved?.model === "string" && saved.model ? saved.model : null;
-    target.effort = target.model && typeof saved.effort === "string" ? saved.effort : null;
+    target.effort = null;
+    if (target.model) {
+      target.effort = selectedEffort(target, target.model) ?? (typeof saved.effort === "string" ? saved.effort : null);
+    }
     target.fast = target.model && typeof saved.fast === "boolean" ? saved.fast : null;
     target.fastModel = target.fast === null ? null : target.model;
     target.needsModelReselect = null;
     if (validateLoaded && models.has(engine)) {
       retainSupportedModelSelection(target, models.get(engine), true);
     }
+  }
+
+  function selectedEffort(target, model, catalog = models.get(activeTargetProvider(target))) {
+    if (!model) return null;
+    const engine = activeTargetProvider(target);
+    let effort = target.model === model ? target.effort : null;
+    if (!effort && target.sessionId && !target.editingWithdrawn) {
+      try { effort = localStorage.getItem(sessionEffortKey(target.provider, target.sessionId, engine, model)); } catch {}
+      if (!effort && engine === "codex" && target.historyModel === model &&
+          (target.data?.active_provider || target.provider) === engine) effort = target.historyEffort;
+    }
+    const supported = catalog?.models?.find(item => item.id === model)?.reasoning_efforts;
+    if (catalog && !supported?.some(item => item.id === effort)) return null;
+    return effort || null;
+  }
+
+  function effectiveEffort(target, model, catalog) {
+    const effort = selectedEffort(target, model?.id, catalog) ?? model?.default_reasoning_effort;
+    return model?.reasoning_efforts?.find(item => item.id === effort);
+  }
+
+  function saveSessionEffort(target) {
+    if (!target.sessionId || !target.model || !target.effort) return;
+    try {
+      localStorage.setItem(sessionEffortKey(target.provider, target.sessionId, activeTargetProvider(target), target.model), target.effort);
+    } catch {}
   }
 
   function selectedFast(target, model, catalog) {
@@ -199,11 +248,15 @@ export function createModelsModule({
     } catch {}
   }
 
-  function bindInitialSessionSpeed(entry, sessionId) {
+  function bindInitialSessionSettings(entry, sessionId) {
     if (entry.sessionId || !sessionId) return;
-    const {model, fast_mode: fast} = entry.options;
+    const {model, fast_mode: fast, reasoning_effort: effort} = entry.options;
     const key = sessionSpeedKey(entry.provider, sessionId, entry.targetProvider);
     try {
+      if (model && effort) {
+        const effortKey = sessionEffortKey(entry.provider, sessionId, entry.targetProvider, model);
+        if (localStorage.getItem(effortKey) === null) localStorage.setItem(effortKey, effort);
+      }
       if (model && typeof fast === "boolean" && localStorage.getItem(key) === null) {
         localStorage.setItem(key, JSON.stringify({model, fast}));
       }
@@ -212,10 +265,7 @@ export function createModelsModule({
 
   function permissionTarget(target) {
     const engine = activeTargetProvider(target);
-    const bound = target.data?.bindings?.[engine];
-    if (bound) return {session_id: bound};
-    if (engine !== target.provider) return {};
-    if (target.sessionId) return {session_id: target.sessionId};
+    if (target.sessionId) return {conversation_id: target.sessionId};
     return target.run ? {run_id: target.run} : {};
   }
 
@@ -332,7 +382,10 @@ export function createModelsModule({
 
   function updateEffortSelection(section, selected, preview = false) {
     if (!section) return;
-    if (!preview) section.dataset.selected = selected ?? "";
+    if (!preview) {
+      section.dataset.selected = selected ?? "";
+      if (section.querySelector(".is-dragging")) return;
+    }
     const choices = [...section.querySelectorAll(".model-choice")];
     const index = choices.findIndex(choice => choice.dataset.effort === selected);
     choices.forEach((choice, position) => choice.setAttribute("aria-pressed", String(position === index)));
@@ -391,7 +444,16 @@ export function createModelsModule({
         : Math.floor((x - left) / width * choices.length);
       return Math.min(Math.max(index, 0), lastIndex);
     };
-    const highlight = index => updateEffortSelection(section, efforts[index]?.id, true);
+    const highlight = index => {
+      if (choices[index].getAttribute("aria-pressed") === "true") return;
+      navigator.vibrate?.(10);
+      updateEffortSelection(section, efforts[index].id, true);
+    };
+    // Keyboard and accessibility clicks can select a level without a pointer preview.
+    control.addEventListener("click", event => {
+      const index = choices.indexOf(event.target.closest(".model-choice"));
+      if (index >= 0) highlight(index);
+    }, {capture: true});
     control.addEventListener("pointerdown", event => {
       if (pointer !== null || !event.isPrimary || event.button !== 0) return;
       event.preventDefault();
@@ -505,14 +567,13 @@ export function createModelsModule({
     const id = selectedModel(getView(), catalog);
     const selected = choices.find(model => model.id === id);
     const efforts = selected?.reasoning_efforts || [];
-    const effort = efforts.find(item => item.id === (getView().effort ?? selected?.default_reasoning_effort));
+    const effort = effectiveEffort(getView(), selected, catalog);
     const fast = selected?.fast_mode ? (selectedFast(getView(), id) ?? selected.default_fast_mode ?? false) : false;
     const loading = modelLoading.has(engine);
     const label = selected?.label || id || t((loading && !catalog) || getView().historyPending
       ? "正在读取模型…"
       : (getView().needsModelReselect ? "请重新选择模型" : "选择模型"));
-    const summary = [label, effort && t(effort.label),
-      engine === "codex" && getView().collaborationMode === "plan" ? t("计划模式") : null]
+    const summary = [label, effort && t(effort.label)]
       .filter(Boolean).join(" · ");
     setText($("model-summary"), summary);
     const speedToggle = $("model-speed");
@@ -528,6 +589,7 @@ export function createModelsModule({
       trigger.title = description;
       trigger.setAttribute("aria-label", description);
     }
+    if (getView().previewModelChange) renderRun();
     if ($("model-panel").hidden) return;
     const refresh = $("refresh-models");
     refresh.disabled = loading;
@@ -536,7 +598,7 @@ export function createModelsModule({
     const needsReselect = getView().needsModelReselect || (catalog && !loading && choices.length && id && !selected ? id : null);
     const options = $("model-options");
     const key = JSON.stringify([getLanguage(), engine, catalog, id, needsReselect,
-      getView().collaborationMode, problem, getView().busy]);
+      problem, getView().busy]);
     if (modelPanelKey === key) {
       updateEffortSelection(options.querySelector(".model-effort"), effort?.id);
       return;
@@ -565,16 +627,38 @@ export function createModelsModule({
     } else if (catalog && !loading && choices.length && !selected) {
       options.append(element("p", t("请重新选择模型"), "model-hint model-reselect"));
     }
-    if (unique.size) options.append(modelChoices(t("模型"), [...unique], id, setModel, "model-list-section"));
-    if (catalog?.collaboration_modes?.length) {
-      options.append(modelChoices(t("协作模式"), catalog.collaboration_modes.map(mode => [mode, t(mode === "plan" ? "计划模式" : "执行")]),
-        getView().collaborationMode ?? "default", value => { getView().collaborationMode = value; }, "model-pills"));
+    if (unique.size) {
+      const section = element("div", "", "model-section model-list-section");
+      section.append(element("h3", t("模型")));
+      const select = element("select", "", "model-select");
+      select.dataset.choice = "model-select";
+      select.setAttribute("aria-label", t("模型"));
+      if (!id) {
+        const placeholder = element("option", t("选择模型"));
+        placeholder.value = "";
+        placeholder.disabled = true;
+        placeholder.selected = true;
+        select.append(placeholder);
+      }
+      for (const [value, name] of unique) {
+        const option = element("option", name);
+        option.value = value;
+        option.selected = value === id;
+        select.append(option);
+      }
+      select.addEventListener("change", () => {
+        if (select.value) setModel(select.value);
+      });
+      section.append(select);
+      options.append(section);
     }
     if (efforts.length) {
       const section = modelChoices(t("思考强度"), efforts.map(item => [item.id, t(item.label)]),
         effort?.id, value => {
+          getView().targetProviderSelected = true;
           getView().model = id;
           getView().effort = value;
+          saveSessionEffort(getView());
           getView().needsModelReselect = null;
           rememberModelPreference();
         }, "model-effort");
@@ -585,8 +669,8 @@ export function createModelsModule({
       options.append(element("p", t("此模型由引擎管理思考强度和速度。"), "model-hint"));
     }
     if (restore) {
-      const buttons = [...options.querySelectorAll("button")];
-      (buttons.find(button => button.dataset.choice === focusedChoice) || buttons[0])?.focus();
+      const controls = [...options.querySelectorAll("button, select")];
+      (controls.find(control => control.dataset.choice === focusedChoice) || controls[0])?.focus();
     }
   }
 
@@ -601,10 +685,12 @@ export function createModelsModule({
     setModel,
     rememberModelPreference,
     restoreModelPreference,
+    selectedEffort,
+    saveSessionEffort,
     selectedFast,
     restoreSessionSpeed,
     saveSessionSpeed,
-    bindInitialSessionSpeed,
+    bindInitialSessionSettings,
     permissionTarget,
     restorePermissionMode,
     savePermissionMode,

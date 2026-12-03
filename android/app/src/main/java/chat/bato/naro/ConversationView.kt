@@ -33,6 +33,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -216,6 +217,17 @@ fun ConversationScreen(
         }
         val visibleTurns =
             remember(state.history, state.snapshot, state.outgoing.toList()) { state.turns() }
+        val (modelChanges, recordedModel) = remember(visibleTurns, state.catalogs.toMap()) {
+            var previous: ChatTurnModel? = null
+            val changes = visibleTurns.map { turn ->
+                val identity = turn.turnModel ?: return@map null
+                val change = identity.changeFrom(previous, state.catalogs)
+                if (identity.model.isNotBlank() || identity.provider != previous?.provider)
+                    previous = identity
+                change
+            }
+            changes to previous
+        }
         val agents =
             remember(state.snapshot, state.history) {
                 (state.history.rows("agents") +
@@ -398,7 +410,7 @@ fun ConversationScreen(
                                 18.dp + if (height < 260.dp) 8.dp else minOf(76.dp, height * .12f)
                             )
                         )
-                        ChatWelcome(state, { show("destination") }, { show("setup") })
+                        ChatWelcome(state) { show("destination") }
                     }
                 else {
                     LazyColumn(
@@ -411,8 +423,9 @@ fun ConversationScreen(
                         item(key = "run-status") {
                             Column(Modifier.fillMaxWidth().heightIn(min = 1.dp)) {
                                 ChatRunStatus(state, sendMode, { show(it) })
-                                TeamActivityCard(state.baseProvider, state.id, state.run) {
-                                    show("helperActivity")
+                                if (state.previewModelChange) {
+                                    ChatTurnModel(state.provider, state.selectedModel)
+                                        .changeFrom(recordedModel, state.catalogs)?.let { ChatModelChangeNotice(it) }
                                 }
                             }
                         }
@@ -422,21 +435,28 @@ fun ConversationScreen(
                         ) { reverse ->
                             val at = visibleTurns.lastIndex - reverse
                             val turn = visibleTurns[at]
-                            ChatMessage(
-                                state,
-                                turn,
-                                session?.searchTerm.orEmpty(),
-                                { img ->
-                                    val all = visibleTurns.flatMap { it.images }
-                                    gallery = all to all.indexOf(img).coerceAtLeast(0)
-                                },
-                                { url -> onOpenTools("file:$url") },
-                                { failed -> sessions.send(state, sendMode, failed) },
-                                { failed ->
-                                    state.outgoing.removeAll { it.id == failed.id }
-                                    state.restoreDraft(failed.draft)
-                                },
-                            )
+                            val sending = turn.outgoing?.takeIf { it.error == null }
+                            val change = modelChanges[at] ?: sending?.let {
+                                ChatTurnModel(it.engine, it.options.s("model")).changeFrom(recordedModel, state.catalogs)
+                            }
+                            Column(verticalArrangement = Arrangement.spacedBy(17.dp)) {
+                                if (change != null) ChatModelChangeNotice(change)
+                                ChatMessage(
+                                    state,
+                                    turn,
+                                    session?.searchTerm.orEmpty(),
+                                    { img ->
+                                        val all = visibleTurns.flatMap { it.images }
+                                        gallery = all to all.indexOf(img).coerceAtLeast(0)
+                                    },
+                                    { url -> onOpenTools("file:$url") },
+                                    { failed -> sessions.send(state, sendMode, failed) },
+                                    { failed ->
+                                        state.outgoing.removeAll { it.id == failed.id }
+                                        state.restoreDraft(failed.draft)
+                                    },
+                                )
+                            }
                         }
                         if (state.readError.isNotBlank())
                             item { ChatLabel(tr(state.readError), 13, color = palette.danger) }
@@ -488,29 +508,6 @@ fun ConversationScreen(
             }
             if (agents.isNotEmpty())
                 ChatChip(tr("智能体") + " · ${agents.size}", panel == "agents") { toggle("agents") }
-            if (displayedHelpers?.optBoolean("enabled") == true)
-                Row(
-                    Modifier.widthIn(max = 736.dp)
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(palette.tint),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    ChatLabel(
-                        tr("智能团队") +
-                            "  " +
-                            displayedHelpers.rows("profiles").joinToString(" · ") {
-                                it.s("name").ifBlank { it.s("provider") }
-                            },
-                        13,
-                        true,
-                        palette.accent,
-                        Modifier.weight(1f).clickable { show("helpers") }.padding(8.dp),
-                        1,
-                    )
-                    ChatGlyph("close", tr("关闭智能团队")) { show("helpers") }
-                }
             Column(
                 Modifier.widthIn(max = 760.dp)
                     .fillMaxWidth()
@@ -568,7 +565,7 @@ fun ConversationScreen(
                             attach = true
                         }
                         DropdownMenu(attach, { attach = false }, containerColor = palette.paper) {
-                            listOf("照片图库", "从文件选取", "粘贴", "会话配置", "帮手活动与结果").forEachIndexed { i, v
+                            listOf("照片图库", "从文件选取", "粘贴", "会话配置").forEachIndexed { i, v
                                 ->
                                 DropdownMenuItem(
                                     text = { ChatLabel(tr(v)) },
@@ -599,7 +596,6 @@ fun ConversationScreen(
                                                 else state.notice = "请选择 PNG、JPEG、GIF 或 WebP 图片。"
                                             }
                                             3 -> show("setup")
-                                            4 -> show("helperActivity")
                                         }
                                     },
                                 )
@@ -629,16 +625,6 @@ fun ConversationScreen(
                         ) {
                             toggle("permissions")
                         }
-                    }
-                    ChatGlyph(
-                        "team",
-                        tr("智能团队"),
-                        Modifier.size(36.dp),
-                        color =
-                            if (displayedHelpers?.optBoolean("enabled") == true) palette.accent
-                            else palette.muted,
-                    ) {
-                        show("helpers")
                     }
                     Spacer(Modifier.weight(.15f))
                     if (state.supportsFast)
@@ -671,6 +657,7 @@ fun ConversationScreen(
                             .heightIn(min = 36.dp)
                             .clip(CircleShape)
                             .background(if (panel == "models") palette.tint else palette.soft)
+                            .testTag("conversation.models")
                             .clickable { toggle("models") }
                             .padding(horizontal = 6.dp),
                         contentAlignment = Alignment.Center,
@@ -698,7 +685,10 @@ fun ConversationScreen(
                             else if (state.run.isBlank()) "发送"
                             else if (
                                 sendMode == "steer" &&
-                                    state.provider == state.snapshot.s("active_provider")
+                                    state.provider ==
+                                        state.snapshot.s("provider").ifBlank {
+                                            state.snapshot.s("active_provider")
+                                        }
                             )
                                 "引导会话"
                             else "加入队列"
@@ -713,11 +703,7 @@ fun ConversationScreen(
                             .clickable(enabled = active) {
                                 panel = ""
                                 if (stop)
-                                    scope.launch {
-                                        state.action {
-                                            api.post("/api/runs/${segmentChat(state.run)}/stop")
-                                        }
-                                    }
+                                    scope.launch { state.stop() }
                                 else {
                                     focus.clearFocus()
                                     scrollPolicy.resume()
@@ -773,7 +759,7 @@ fun ConversationScreen(
 }
 
 @Composable
-private fun ChatWelcome(state: ChatState, onDestination: () -> Unit, onSetup: () -> Unit) {
+private fun ChatWelcome(state: ChatState, onDestination: () -> Unit) {
     val p = NaroTheme.colors
     Column(
         Modifier.widthIn(max = 408.dp).fillMaxWidth(),
@@ -815,18 +801,6 @@ private fun ChatWelcome(state: ChatState, onDestination: () -> Unit, onSetup: ()
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             ChatLabel(tr("引擎"), 13, true, p.muted, Modifier.padding(start = 4.dp))
             ChatEnginePicker(state.provider, welcome = true, onSelect = state::chooseProvider)
-        }
-        Row(
-            Modifier.naroGlass(CircleShape)
-                .heightIn(min = 40.dp)
-                .clickable(onClick = onSetup)
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            ChatIcon("permissions", p.ink, 16.dp)
-            ChatLabel(tr("更多设置"), 13)
-            ChatIcon("right", p.muted, 11.dp)
         }
     }
 }

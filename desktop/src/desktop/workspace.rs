@@ -1,13 +1,16 @@
 use super::{ComposerDraft, HistoryError, RemoteClient, RunCommand, SendFailure};
 use crate::{
     engine::{
-        self, CodexQuotaResetOutcome, Inventory, ModelCatalog, Provider, Quota, Session,
-        SessionAction, Transcript, TurnRequest, attachments::ImageAttachment, usage::UsageReport,
-        work::AgentDetail,
+        self, CodexQuotaResetOutcome, ModelCatalog, Provider, Quota, Transcript, TurnRequest,
+        attachments::ImageAttachment, usage::UsageReport, work::AgentDetail,
     },
-    service::{AttentionRead, PermissionTarget, RunSummary, SendMode, Service, SessionAttention},
+    service::{
+        AttentionRead, CliImportCandidate, CliImportReport, CliImportScanResult,
+        ConversationOccurrencesResponse, ConversationPatch, ConversationSearchResponse,
+        NaroConversation, NaroProject, PermissionTarget, ProjectPatch, RunSummary, SendMode,
+        Service, SessionAttention, WorkspaceSnapshot,
+    },
 };
-use serde_json::Value;
 
 pub(super) enum Workspace {
     Local(Service),
@@ -20,19 +23,86 @@ impl Workspace {
         target: &SessionAttention,
         read: &AttentionRead,
     ) -> Result<(), String> {
-        match (self, target.session_id.as_deref()) {
-            (Self::Local(service), Some(id)) => {
-                service.acknowledge_attention(target.provider, id, read)
+        match self {
+            Self::Local(service) => {
+                if !target.conversation_id.is_empty() {
+                    service.acknowledge_attention(&target.conversation_id, read)
+                } else {
+                    service.acknowledge_run_attention(&target.run_id, read)
+                }
             }
-            (Self::Local(service), None) => service.acknowledge_run_attention(&target.run_id, read),
-            (Self::Remote(remote), _) => remote.acknowledge_attention(target, read),
+            Self::Remote(remote) => remote.acknowledge_attention(target, read),
         }
     }
 
-    pub fn inventory(&self, provider: Provider, refresh: bool) -> Result<Inventory, String> {
+    pub fn workspace_snapshot(&self, include_archived: bool) -> Result<WorkspaceSnapshot, String> {
         match self {
-            Self::Local(service) => service.inventory(provider, refresh),
-            Self::Remote(remote) => remote.inventory(provider, refresh),
+            Self::Local(service) => service.workspace_snapshot(include_archived),
+            Self::Remote(remote) => remote.workspace_snapshot(include_archived),
+        }
+    }
+
+    pub fn ensure_project(
+        &self,
+        path: &std::path::Path,
+        name: Option<&str>,
+    ) -> Result<NaroProject, String> {
+        match self {
+            Self::Local(service) => service.ensure_project(path, name),
+            Self::Remote(remote) => remote.ensure_project(path, name),
+        }
+    }
+
+    pub fn update_project(
+        &self,
+        id: &str,
+        patch: &ProjectPatch,
+    ) -> Result<NaroProject, String> {
+        match self {
+            Self::Local(service) => service.update_project(id, patch),
+            Self::Remote(remote) => remote.update_project(id, patch),
+        }
+    }
+
+    pub fn delete_project(&self, id: &str) -> Result<(), String> {
+        match self {
+            Self::Local(service) => service.delete_project(id),
+            Self::Remote(remote) => remote.delete_project(id),
+        }
+    }
+
+    pub fn update_conversation(
+        &self,
+        id: &str,
+        patch: &ConversationPatch,
+    ) -> Result<NaroConversation, String> {
+        match self {
+            Self::Local(service) => service.update_conversation(id, patch),
+            Self::Remote(remote) => remote.update_conversation(id, patch),
+        }
+    }
+
+    pub fn delete_conversation(&self, id: &str) -> Result<(), String> {
+        match self {
+            Self::Local(service) => service.delete_conversation(id),
+            Self::Remote(remote) => remote.delete_conversation(id),
+        }
+    }
+
+    pub fn scan_cli_sessions(&self, provider: Provider) -> Result<CliImportScanResult, String> {
+        match self {
+            Self::Local(service) => service.scan_cli_sessions(provider),
+            Self::Remote(_) => Err("仅支持在本机桌面端导入 CLI 会话".into()),
+        }
+    }
+
+    pub fn import_cli_sessions(
+        &self,
+        candidates: &[CliImportCandidate],
+    ) -> Result<CliImportReport, String> {
+        match self {
+            Self::Local(service) => Ok(service.import_cli_sessions(candidates)),
+            Self::Remote(_) => Err("仅支持在本机桌面端导入 CLI 会话".into()),
         }
     }
 
@@ -134,68 +204,62 @@ impl Workspace {
         }
     }
 
-    pub fn cached_transcript(&self, provider: Provider, id: &str) -> Option<Transcript> {
+    pub fn cached_transcript(&self, id: &str) -> Option<Transcript> {
         match self {
-            Self::Local(service) => service.cached_transcript(provider, id),
-            Self::Remote(remote) => remote.cached_transcript(provider, id),
+            Self::Local(service) => service.cached_transcript(id),
+            Self::Remote(remote) => remote.cached_transcript(id),
         }
     }
 
     pub fn history(
         &self,
-        provider: Provider,
         id: &str,
         refresh: bool,
         since: Option<&str>,
-    ) -> Result<(Session, Option<Transcript>, Option<RunSummary>), HistoryError> {
+    ) -> Result<(NaroConversation, Option<Transcript>, Option<RunSummary>), HistoryError> {
         match self {
             Self::Local(service) => {
-                let session = service.session(provider, id)?;
-                let transcript = service.transcript(&session, refresh)?;
-                let active = service.active_run(session.provider, &session.id);
-                Ok((session, Some(transcript), active))
+                let conv = service
+                    .conversation(id)?
+                    .ok_or_else(|| HistoryError::from("找不到该会话".to_owned()))?;
+                let transcript = service.transcript(&conv.id, refresh)?;
+                let active = service.active_run(&conv.id);
+                Ok((conv, Some(transcript), active))
             }
-            Self::Remote(remote) => remote.history(provider, id, refresh, since),
+            Self::Remote(remote) => remote.history(id, refresh, since),
         }
     }
 
     pub fn agent_detail(
         &self,
-        provider: Provider,
-        session_id: &str,
+        conversation_id: &str,
         agent_id: &str,
     ) -> Result<AgentDetail, String> {
         match self {
-            Self::Local(service) => {
-                let session = service.session(provider, session_id)?;
-                service.agent_detail(&session, agent_id)
-            }
-            Self::Remote(remote) => remote.agent_detail(provider, session_id, agent_id),
+            Self::Local(service) => service.agent_detail(conversation_id, agent_id),
+            Self::Remote(remote) => remote.agent_detail(conversation_id, agent_id),
         }
     }
 
-    pub fn search(&self, provider: Provider, query: &str, archived: bool) -> Result<Value, String> {
-        match self {
-            Self::Local(_) => engine::search(provider, query, archived, None),
-            Self::Remote(remote) => remote.search(provider, query, archived),
-        }
-    }
-
-    pub fn occurrences(&self, session: &Session, query: &str) -> Result<Value, String> {
-        match self {
-            Self::Local(_) => engine::occurrences(session, query, None),
-            Self::Remote(remote) => remote.occurrences(session, query),
-        }
-    }
-
-    pub fn session_action(
+    pub fn search_conversations(
         &self,
-        session: &Session,
-        action: &SessionAction,
-    ) -> Result<Value, String> {
+        query: &str,
+        archived: bool,
+    ) -> Result<ConversationSearchResponse, String> {
         match self {
-            Self::Local(service) => service.session_action(session, action),
-            Self::Remote(remote) => remote.session_action(session, action),
+            Self::Local(service) => service.search_conversations(query, archived, 50),
+            Self::Remote(remote) => remote.search_conversations(query, archived),
+        }
+    }
+
+    pub fn occurrences(
+        &self,
+        conversation_id: &str,
+        query: &str,
+    ) -> Result<ConversationOccurrencesResponse, String> {
+        match self {
+            Self::Local(service) => service.conversation_occurrences(conversation_id, query),
+            Self::Remote(remote) => remote.occurrences(conversation_id, query),
         }
     }
 

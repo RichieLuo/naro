@@ -617,6 +617,7 @@ pub(super) fn transcript(session: &Session) -> Result<Transcript, String> {
         messages,
         agents: None,
         model,
+        reasoning_effort: None,
         warning: truncated.then(|| "已略过部分较大的 Claude Code 记录。".into()),
         revision: None,
     })
@@ -810,6 +811,34 @@ pub(super) fn supports_permission_mode(mode: &str) -> bool {
     PERMISSION_MODES.iter().any(|(id, _, _)| *id == mode)
 }
 
+fn model_label<'a>(row: &'a Value, id: &'a str) -> &'a str {
+    if row["value"] == "default" {
+        return id;
+    }
+    let Some(name) = row["displayName"]
+        .as_str()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    else {
+        return id;
+    };
+    // The CLI gives aliases a family name and puts the version before the description.
+    if let Some(title) = row["description"]
+        .as_str()
+        .and_then(|text| text.split('·').next())
+        .map(str::trim)
+        && let Some(version) = title
+            .strip_prefix(name)
+            .and_then(|tail| tail.strip_prefix(' '))
+        && version
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return title;
+    }
+    name
+}
+
 pub(super) fn models() -> Result<ModelCatalog, String> {
     let process = command(
         &current_workspace(),
@@ -836,14 +865,9 @@ pub(super) fn models() -> Result<ModelCatalog, String> {
             if !seen.insert(id) {
                 return None;
             }
-            let label = if row["value"] == id {
-                row["displayName"].as_str().unwrap_or(id)
-            } else {
-                id
-            };
             Some(Model {
                 id: id.into(),
-                label: label.into(),
+                label: model_label(row, id).into(),
                 reasoning_efforts: row["supportedEffortLevels"]
                     .as_array()
                     .into_iter()
@@ -999,14 +1023,14 @@ fn user_content(prompt: &str, images: &[attachments::ImageAttachment]) -> Vec<Va
 
 fn helper_bridge(
     request: &TurnRequest,
-) -> Result<Option<crate::collaboration_bridge::McpBridge>, String> {
+) -> Result<Option<crate::orchestration_bridge::McpBridge>, String> {
     if request.materials_only {
         return Ok(None);
     }
     request
         .helper_tools
         .as_ref()
-        .map(crate::collaboration_bridge::McpBridge::new)
+        .map(crate::orchestration_bridge::McpBridge::new)
         .transpose()
 }
 
@@ -1042,7 +1066,8 @@ pub(super) fn run(request: &TurnRequest, turn: &Turn<'_>) -> Result<(), String> 
             "--mcp-config",
             config,
             "--append-system-prompt",
-            helper_instructions.unwrap_or(crate::collaboration_bridge::CALLER_INSTRUCTIONS),
+            helper_instructions
+                .unwrap_or(crate::orchestration::prompts::COORDINATOR_FALLBACK_INSTRUCTIONS),
             // Claude 2.1.325 otherwise reuses the original system-prompt
             // snapshot on resume, ignoring this turn's authorization guidance.
             "--system-prompt-snapshot",

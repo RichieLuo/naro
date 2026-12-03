@@ -1,5 +1,16 @@
 import SwiftUI
 
+struct DeviceConversationSnapshot {
+    let scope: String
+    let inventory: SessionInventory
+    let target: ConversationTarget
+    let conversation: ConversationModel
+    let recent: [ConversationModel]
+    let context: ConversationContext
+    let archived: Bool
+    let title: String?
+}
+
 struct ConnectedHome: View {
     @Environment(\.naroLanguage) private var language
     @Environment(\.scenePhase) private var scenePhase
@@ -14,6 +25,7 @@ struct ConnectedHome: View {
     let liveActivities: ConversationLiveActivities
     let openSettings: () -> Void
 
+    @State private var pairingScope: String?
     @State private var inventory: SessionInventory
     @State private var target: ConversationTarget
     @State private var conversation: ConversationModel
@@ -45,17 +57,25 @@ struct ConnectedHome: View {
         self._activityLink = activityLink
         self.liveActivities = liveActivities
         self.openSettings = openSettings
-        let inventory = SessionInventory(client: client)
+        _pairingScope = State(initialValue: client.historyCacheScope)
+        let saved = directory.workspaces[client.address].flatMap {
+            $0.inventory.client === client && $0.scope == client.historyCacheScope ? $0 : nil
+        }
+        let inventory = saved?.inventory ?? SessionInventory(client: client)
         _inventory = State(initialValue: inventory)
-        _sidebar = State(initialValue: SessionSidebarPresentation(inventory: inventory))
+        _sidebar = State(initialValue: SessionSidebarPresentation(inventory: inventory, open: directory.openingSessionsFor == client.address))
         let destination = inventory.defaultDestination(provider: "codex")
-        let target = ConversationTarget(
+        let target = saved?.target ?? ConversationTarget(
             id: UUID().uuidString, provider: destination.provider, cwd: destination.cwd, projectID: destination.projectID
         )
         _target = State(initialValue: target)
-        _conversation = State(initialValue: Self.makeConversation(
+        _conversation = State(initialValue: saved?.conversation ?? Self.makeConversation(
             target, client: client, directory: directory, inventory: inventory, liveActivities: liveActivities
         ))
+        _recentConversations = State(initialValue: saved?.recent ?? [])
+        _context = State(initialValue: saved?.context ?? ConversationContext())
+        _archived = State(initialValue: saved?.archived ?? false)
+        _renamedTitle = State(initialValue: saved?.title)
     }
 
     var body: some View {
@@ -71,7 +91,7 @@ struct ConnectedHome: View {
             onChooseProvider: changeProvider,
             onSession: { session in
                 inventory.remember(SessionDestination(
-                    provider: target.provider,
+                    provider: conversation.destination.provider,
                     cwd: session["cwd"].optionalString ?? effective.cwd,
                     projectID: session["project_id"].optionalString ?? effective.projectID
                 ))
@@ -133,8 +153,23 @@ struct ConnectedHome: View {
         .accessibilityHidden(sidebar.isOpen)
         .overlay(alignment: .leading) { sidebarOverlay }
         .tint(palette.accent)
+        .onAppear {
+            if directory.openingSessionsFor == client.address { directory.openingSessionsFor = nil }
+        }
+        .onDisappear {
+            guard let scope = pairingScope, scope == client.historyCacheScope, client.paired,
+                  directory.devices.contains(where: { $0.address == client.address }),
+                  client.address.path == "/" || directory.account != nil else { return }
+            directory.workspaces[client.address] = DeviceConversationSnapshot(
+                scope: scope, inventory: inventory,
+                target: conversation.newConversation ? conversation.destination : target, conversation: conversation,
+                recent: recentConversations, context: context, archived: archived, title: renamedTitle
+            )
+        }
+        .onChange(of: directory.pendingPairing) { _, pending in
+            if pending != nil { route = .devices }
+        }
         .task {
-            await client.collaborations.refresh()
             await inventory.refresh()
         }
         .task(id: scenePhase) {
@@ -142,7 +177,6 @@ struct ConnectedHome: View {
             await directory.refresh(client)
             while !Task.isCancelled && client.paired {
                 if client.online {
-                    await client.collaborations.refresh()
                     await inventory.poll()
                 } else {
                     await directory.refresh(client)
@@ -156,7 +190,7 @@ struct ConnectedHome: View {
         .onChange(of: inventory.finished.first?["id"].optionalString) { _, _ in
             guard !context.busy, let id = effective.sessionID,
                   inventory.finished.contains(where: {
-                      $0["session_id"].string == id && $0["provider"].string == effective.provider
+                      ($0["conversation_id"].optionalString ?? $0["session_id"].optionalString) == id
                   }) else { return }
             refreshRevision += 1
         }
@@ -176,7 +210,7 @@ struct ConnectedHome: View {
             select(choice)
         } else if let sessionID = link.sessionID {
             select(inventory.session(provider: link.engine, id: sessionID) ?? SessionChoice(target: ConversationTarget(
-                id: "\(link.engine):\(sessionID)", provider: link.engine, sessionID: sessionID
+                id: "conv:\(sessionID)", provider: link.engine, sessionID: sessionID
             )))
         } else if let taskID = link.taskID, context.runID != taskID {
             select(SessionChoice(target: ConversationTarget(
@@ -187,7 +221,7 @@ struct ConnectedHome: View {
 
     private var sidebarOverlay: some View {
         SessionSidebarOverlay(sidebar: SessionSidebar(
-            inventory: inventory, current: effective, online: client.online, presentation: sidebar,
+            inventory: inventory, directory: directory, current: effective, presentation: sidebar,
             onClose: { setSidebar(open: false, feedback: true) },
             onSelect: { choice in
                 if choice.turnID == nil, choice.searchTerm == nil,
@@ -227,19 +261,20 @@ struct ConnectedHome: View {
 
     private var effective: ConversationTarget {
         var selection = target
+        selection.provider = conversation.destination.provider
         selection.sessionID = context.sessionID ?? target.sessionID
         if !context.cwd.isEmpty { selection.cwd = context.cwd }
         selection.projectID = context.session?["project_id"].optionalString ?? target.projectID
-        let indexedTitle = selection.sessionID.flatMap { inventory.session(provider: target.provider, id: $0)?.target.title }
+        let indexedTitle = selection.sessionID.flatMap { inventory.session(provider: selection.provider, id: $0)?.target.title }
         selection.title = renamedTitle ?? indexedTitle ?? context.session?["title"].optionalString ?? target.title
         return selection
     }
 
     private var destination: SessionDestination {
         if effective.cwd.isEmpty && effective.projectID == nil {
-            return inventory.defaultDestination(provider: target.provider)
+            return inventory.defaultDestination(provider: effective.provider)
         }
-        return SessionDestination(provider: target.provider, cwd: effective.cwd, projectID: effective.projectID)
+        return SessionDestination(provider: effective.provider, cwd: effective.cwd, projectID: effective.projectID)
     }
 
     private var projectTitle: String {
@@ -407,8 +442,8 @@ struct ConnectedHome: View {
         _ target: ConversationTarget, client: NaroClient, directory: DeviceDirectory,
         inventory: SessionInventory, liveActivities: ConversationLiveActivities
     ) -> ConversationModel {
-        ConversationModel(client: client, target: target, onChange: { await inventory.poll() }, onLiveActivity: { event in
-            let hostName = directory.devices.first { $0.address == client.address }?.name
+        ConversationModel(client: client, target: target, onChange: { await inventory.poll() }, onLiveActivity: { [weak directory] event in
+            let hostName = directory?.devices.first { $0.address == client.address }?.name
             liveActivities.handle(event, client: client, hostName: hostName)
         }) {
             guard UIApplication.shared.applicationState == .active else { return }
@@ -418,9 +453,9 @@ struct ConnectedHome: View {
 
     private func openConversation(_ next: ConversationTarget) {
         func matches(_ model: ConversationModel) -> Bool {
-            model.destination.provider == next.provider
-                && (next.sessionID.map { $0 == model.sessionID } ?? false
-                    || next.initialRunID.map { $0 == model.runID } ?? false)
+            if let id = next.sessionID, !id.isEmpty, id == model.sessionID { return true }
+            return model.destination.provider == next.provider
+                && (next.initialRunID.map { $0 == model.runID } ?? false)
         }
         if matches(conversation) {
             target = next
@@ -439,11 +474,9 @@ struct ConnectedHome: View {
     }
 
     private func changeProvider(_ provider: String) {
-        guard effective.sessionID == nil, !context.busy, provider != target.provider else { return }
+        guard effective.sessionID == nil, !context.busy, provider != effective.provider else { return }
         let current = destination
-        let project = provider == "codex"
-            ? current.projectID ?? inventory.uniqueProject(for: current.cwd)?.id
-            : nil
+        let project = current.projectID ?? inventory.uniqueProject(for: current.cwd)?.id
         applyDestination(SessionDestination(provider: provider, cwd: current.cwd, projectID: project))
     }
 
@@ -453,12 +486,16 @@ struct ConnectedHome: View {
         updated.provider = next.provider
         updated.cwd = next.cwd
         updated.projectID = next.projectID
+        if updated == target {
+            conversation.setDestination(updated)
+            Task { await conversation.load() }
+        }
         target = updated
     }
 
     private func select(_ choice: SessionChoice) {
-        if effective.sessionID != choice.target.sessionID || target.provider != choice.target.provider
-            || effective.sessionID == nil && target.id != choice.target.id {
+        if effective.sessionID != choice.target.sessionID
+            || (effective.sessionID == nil && (effective.provider != choice.target.provider || target.id != choice.target.id)) {
             context = ConversationContext()
             renamedTitle = nil
             openConversation(choice.target)

@@ -2,7 +2,7 @@
 use super::{
     Language,
     git::{GitCommand, SelectedDiff},
-    style::{Icon, Palette, popup},
+    style::{Icon, Palette, context_menu_layout, popup},
     syntax as desktop_syntax,
 };
 use crate::{
@@ -1570,6 +1570,7 @@ fn render_side_by_side(
                                 clicked_row = Some(*r_idx);
                             }
                             resp.context_menu(|ui| {
+                                context_menu_layout(ui);
                                 if left_line.is_some()
                                     && ui.button(language.text("复制旧版本行")).clicked()
                                 {
@@ -1919,6 +1920,7 @@ fn render_unified(
                             clicked_row = Some(*source_row);
                         }
                         resp.context_menu(|ui| {
+                            context_menu_layout(ui);
                             if ui.button(language.text("复制当前行")).clicked() {
                                 copy_text = Some(text.clone());
                                 ui.close();

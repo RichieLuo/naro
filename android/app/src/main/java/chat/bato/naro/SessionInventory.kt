@@ -10,18 +10,54 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import org.json.JSONArray
 import org.json.JSONObject
 
-internal data class SideProject(val id: String, val name: String, val paths: List<String>)
+internal data class SideProject(val id: String, val name: String, val paths: List<String>, val pinned: Boolean)
 
 internal data class SideSession(
     val target: ConversationTarget,
     val updated: Long = 0,
+    val pinned: Boolean = false,
     val engines: List<String> = listOf(target.activeProvider.ifBlank { target.provider }),
+    val bindingKeys: Set<String> = emptySet(),
 ) {
     val key
         get() =
-            if (target.id.isEmpty()) "run:" + target.liveId else target.provider + ":" + target.id
+            if (target.id.isEmpty()) "run:" + target.liveId else "conv:" + target.id
+
+    companion object {
+        fun from(session: JSONObject?, fallbackProvider: String = "codex"): SideSession? {
+            val id = session.toolString("id")
+            if (id.isBlank()) return null
+            val provider =
+                session.toolString("last_provider")
+                    .ifBlank { session.toolString("provider") }
+                    .ifBlank { fallbackProvider }
+            val archived = session?.optBoolean("archived", false) == true
+            val pinned = session?.optBoolean("pinned", false) == true
+            val target =
+                ConversationTarget(
+                    provider,
+                    id,
+                    session.toolString("cwd"),
+                    session.toolString("title"),
+                    projectId = session.toolString("project_id"),
+                    activeProvider = provider,
+                    archived = archived,
+                )
+            val updated =
+                (session?.optLong("updated_at") ?: 0L).takeIf { it > 0L }
+                    ?: (session?.optLong("updated") ?: 0L)
+            return SideSession(
+                target = target,
+                updated = updated,
+                pinned = pinned,
+                engines = session.toolStrings("linked_providers").ifEmpty { listOf(provider) },
+                bindingKeys = emptySet(),
+            )
+        }
+    }
 }
 
 internal data class SideGroup(
@@ -30,6 +66,7 @@ internal data class SideGroup(
     val path: String,
     val projectId: String,
     val rows: MutableList<SideSession> = mutableListOf(),
+    val pinned: Boolean = false,
 )
 
 internal data class SideMemberIds(val sessions: Set<String>, val runs: Set<String>) {
@@ -39,20 +76,15 @@ internal data class SideMemberIds(val sessions: Set<String>, val runs: Set<Strin
 internal val LocalSessionInventory = staticCompositionLocalOf<SidebarInventory?> { null }
 
 internal class SidebarInventory(private val api: NaroApi) {
-    private val nativeBusy = mutableStateMapOf<String, Set<String>>()
+    fun isNativeBusy(target: ConversationTarget) = false
 
-    fun isNativeBusy(target: ConversationTarget) =
-        nativeBusy[target.provider]?.contains(target.id) == true
-
-    private val sources = mutableStateMapOf<String, List<SideSession>>()
+    private var allSessions by mutableStateOf(emptyList<SideSession>())
     var teamRecords by mutableStateOf(emptyList<JSONObject>())
         private set
 
     var teamAccessRevision by mutableIntStateOf(0)
         private set
 
-    private var teamPayload: String? = null
-    private var teamDenied = false
     val warnings = mutableStateMapOf<String, String>()
     var projects by mutableStateOf(emptyList<SideProject>())
     var activity by mutableStateOf(JSONObject())
@@ -65,118 +97,50 @@ internal class SidebarInventory(private val api: NaroApi) {
 
     var loading by mutableStateOf(true)
     var memberIds by mutableStateOf(SideMemberIds(emptySet(), emptySet()))
-    val sessions by derivedStateOf {
-        sidebarProviders
-            .flatMap { sources[it].orEmpty() }
-            .distinctBy { it.key }
-            .filterNot(memberIds::contains)
-            .sortedByDescending { it.updated }
+    val sessions: List<SideSession>
+        get() = allSessions
+
+    fun session(provider: String, id: String): SideSession? {
+        val key = "conv:$id"
+        return allSessions.firstOrNull { it.key == key || it.target.id == id }
     }
 
-    suspend fun load(force: Boolean) = coroutineScope {
+    suspend fun load(force: Boolean) {
         loading = true
         try {
-            sidebarProviders
-                .map { provider ->
-                    async {
-                        try {
-                            val response =
-                                api.get(
-                                    "/api/sessions/" + provider + if (force) "?refresh=true" else ""
-                                )
-                            nativeBusy[provider] =
-                                response
-                                    .toolObjects("native_sessions")
-                                    .filter { it.toolString("status") == "busy" }
-                                    .map { it.toolString("sessionId") }
-                                    .toSet()
-                            sources[provider] =
-                                response.toolObjects("sessions").mapNotNull { session ->
-                                    val id = session.toolString("id")
-                                    if (id.isBlank()) return@mapNotNull null
-                                    val target =
-                                        ConversationTarget(
-                                            session.toolString("provider").ifBlank { provider },
-                                            id,
-                                            session.toolString("cwd"),
-                                            session.toolString("title"),
-                                            projectId = session.toolString("project_id"),
-                                            activeProvider = session.toolString("active_provider"),
-                                        )
-                                    val linked = session.toolStrings("linked_providers")
-                                    SideSession(
-                                        target,
-                                        session.optLong("updated"),
-                                        linked.ifEmpty {
-                                            listOf(
-                                                target.activeProvider.ifBlank { target.provider }
-                                            )
-                                        },
-                                    )
-                                }
-                            if (provider == "codex")
-                                projects =
-                                    response.toolObjects("projects").map {
-                                        SideProject(
-                                            it.toolString("id"),
-                                            it.toolString("name"),
-                                            it.toolStrings("roots"),
-                                        )
-                                    }
-                            warnings[provider] = response.toolString("warning")
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            if (e.toolAccessDenied) {
-                                sources.remove(provider)
-                                nativeBusy.remove(provider)
-                                if (provider == "codex") projects = emptyList()
-                            }
-                            warnings[provider] = e.localizedMessage.orEmpty()
-                        }
-                    }
+            val response = api.get("/api/workspace")
+            projects =
+                response.toolObjects("projects").map { item ->
+                    val primary = item.toolString("root_path")
+                    val extra = item.toolStrings("roots")
+                    val paths = (listOfNotNull(primary.takeIf { it.isNotBlank() }) + extra).distinct()
+                    SideProject(item.toolString("id"), item.toolString("name"), paths, item.optBoolean("pinned"))
                 }
-                .awaitAll()
+            allSessions =
+                response
+                    .toolObjects("conversations")
+                    .mapNotNull { SideSession.from(it) }
+                    .sortedWith(
+                        compareByDescending<SideSession> { it.pinned }
+                            .thenByDescending { it.updated }
+                    )
+                    .distinctBy { it.key }
+            warnings.clear()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (e.toolAccessDenied) {
+                allSessions = emptyList()
+                projects = emptyList()
+            }
+            warnings["workspace"] = e.localizedMessage.orEmpty()
         } finally {
             loading = false
         }
     }
 
     suspend fun loadMembers() {
-        try {
-            val response = api.get("/api/collaborations")
-            val payload = response.optJSONArray("value")?.toString() ?: return
-            teamDenied = false
-            if (teamPayload == payload) return
-            teamPayload = payload
-            val records = response.toolObjects("value")
-            teamRecords = records
-            val sessions = mutableSetOf<String>()
-            val runs = mutableSetOf<String>()
-            for (record in records) for (helper in record.toolObjects("helpers")) {
-                val provider = helper.optJSONObject("profile").toolString("provider")
-                for (attempt in listOf(helper) + helper.toolObjects("attempts")) {
-                    attempt
-                        .toolString("session_id")
-                        .takeIf { it.isNotBlank() }
-                        ?.let { sessions += "$provider:$it" }
-                    attempt.toolString("run_id").takeIf { it.isNotBlank() }?.let { runs += it }
-                    for (agent in attempt.optJSONObject("work").toolObjects("agents")) sessions +=
-                        "$provider:" + agent.toolString("id")
-                }
-            }
-            memberIds = SideMemberIds(sessions, runs)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            if (e.toolAccessDenied) {
-                if (!teamDenied) teamAccessRevision++
-                teamDenied = true
-                teamPayload = null
-                teamRecords = emptyList()
-                // Keep known helper IDs out of the regular history when access changes.
-            }
-        }
+        // Smart Teams / Orchestration UI hidden for this release.
     }
 
     suspend fun poll() {
@@ -194,22 +158,20 @@ internal class SidebarInventory(private val api: NaroApi) {
         }
     }
 
-    fun groups(provider: String, term: String): List<SideGroup> {
+    fun groups(provider: String, term: String, running: Collection<SideSession> = emptyList()): List<SideGroup> {
         val byId = projects.associateBy { it.id }
         val owners =
             projects
                 .flatMap { project -> project.paths.map { it to project } }
                 .groupBy({ it.first }, { it.second })
         val groups = linkedMapOf<String, SideGroup>()
-        for (row in sessions) {
+        val knownKeys = sessions.mapTo(mutableSetOf()) { it.key }
+        for (row in sessions + running.filter { it.key !in knownKeys }) {
             val t = row.target
-            if (provider != "all" && t.provider != provider && provider !in row.engines) continue
             val project =
                 when {
                     t.projectId.isNotEmpty() -> byId[t.projectId]
-                    t.provider == "codex" || provider == "all" ->
-                        owners[t.directory]?.singleOrNull()
-                    else -> null
+                    else -> owners[t.directory]?.singleOrNull()
                 }
             if (
                 term.isNotBlank() &&
@@ -222,41 +184,50 @@ internal class SidebarInventory(private val api: NaroApi) {
             val key = project?.let { "project:" + it.id } ?: "folder:$path"
             groups
                 .getOrPut(key) {
-                    SideGroup(key, project?.name ?: toolFolder(path), path, project?.id.orEmpty())
+                    SideGroup(key, project?.name ?: toolFolder(path), path, project?.id.orEmpty(),
+                        pinned = project?.pinned == true)
                 }
                 .rows += row
         }
-        if (provider == "all" || provider == "codex")
-            for (project in projects) {
-                if (project.paths.isNotEmpty() && project.name.contains(term, true)) {
-                    val key = "project:" + project.id
-                    groups.putIfAbsent(
-                        key,
-                        SideGroup(key, project.name, project.paths.first(), project.id),
-                    )
-                }
+        for (project in projects) {
+            if (project.paths.isNotEmpty() && project.name.contains(term, true)) {
+                val key = "project:" + project.id
+                groups.putIfAbsent(
+                    key,
+                    SideGroup(key, project.name, project.paths.first(), project.id, pinned = project.pinned),
+                )
             }
-        return groups.values.toList()
+        }
+        val projectOrder = projects.mapIndexed { index, project -> project.id to index }.toMap()
+        return groups.values.sortedWith(
+            compareByDescending<SideGroup> { it.pinned }
+                .thenBy { projectOrder[it.projectId] ?: Int.MAX_VALUE },
+        )
     }
 
     fun activityRow(item: JSONObject, running: Boolean): SideSession {
-        val provider = item.toolString("provider")
-        val id = item.toolString("session_id")
+        val provider = item.toolString("provider").ifBlank { "codex" }
+        val id = item.toolString("conversation_id").ifBlank { item.toolString("session_id") }
         val run = item.toolString(if (running) "id" else "run_id")
-        val known =
-            if (id.isEmpty()) null else sources[provider]?.firstOrNull { it.target.id == id }
-        val target = known?.target ?: ConversationTarget(provider, id)
+        val known = if (id.isEmpty()) null else session(provider, id)
+        val target = known?.target ?: ConversationTarget(
+            provider,
+            id,
+            directory = item.toolString("cwd"),
+            projectId = item.toolString("project_id"),
+            activeProvider = provider,
+        )
         val live =
             if (running || id.isEmpty()) run
             else item.optJSONObject("pending_approval").toolString("run_id")
-        return SideSession(
-            target.copy(
+        return (known ?: SideSession(target)).copy(
+            target = target.copy(
                 liveId = live,
-                title = item.toolString("title").ifEmpty { target.title },
-                activeProvider =
-                    item.toolString("active_provider").ifEmpty { target.activeProvider },
+                title =
+                    if (known != null && target.title.isNotEmpty()) target.title
+                    else item.toolString("title").ifEmpty { target.title },
+                activeProvider = provider,
             ),
-            engines = known?.engines ?: listOf(provider),
         )
     }
 }
@@ -279,16 +250,15 @@ internal fun SessionReadReceipt(api: NaroApi, state: ChatState, atLatest: Boolea
             return@LaunchedEffect
         val target = state.toTarget()
         val endpoint =
-            if (target.id.isNotEmpty()) "/api/sessions/${target.provider}/${Uri.encode(target.id)}"
+            if (target.id.isNotEmpty()) "/api/conversations/${Uri.encode(target.id)}"
             else "/api/runs/${Uri.encode(target.liveId)}"
         while (true) {
             try {
                 val item =
                     api.get("/api/activity").toolObjects("attention").firstOrNull {
-                        it.toolString("provider") == target.provider &&
-                            (target.id.isNotEmpty() && it.toolString("session_id") == target.id ||
-                                target.liveId.isNotEmpty() &&
-                                    it.toolString("run_id") == target.liveId)
+                        val cid = it.toolString("conversation_id").ifBlank { it.toolString("session_id") }
+                        (target.id.isNotEmpty() && cid == target.id) ||
+                            (target.liveId.isNotEmpty() && it.toolString("run_id") == target.liveId)
                     }
                 if (item != null) {
                     val failure = item.optJSONObject("unread_error")
@@ -326,21 +296,27 @@ private suspend fun displayFinishedReply(api: NaroApi, state: ChatState, id: Str
     if (current.toolString("id") == id && current.toolString("status") == "complete") return true
     try {
         val result = api.get("/api/runs/${Uri.encode(id)}")
+        val convId = result.toolString("conversation_id").ifBlank { result.toolString("session_id") }
         if (
             result.toolString("id") != id ||
                 result.toolString("status") != "complete" ||
-                result.toolString("provider") != state.baseProvider ||
-                result.toolString("session_id") != state.id ||
+                convId != state.id ||
                 state.sending ||
                 state.run.isNotEmpty() && state.run != id
         )
             return false
-        state.snapshot = result
+        if (state.run == id) state.accept(result) else state.snapshot = result
         return true
     } catch (e: NaroHttpError) {
-        if (e.status != 404 || state.id.isEmpty() || state.loading) return false
+        if (e.status !in listOf(404, 410)) return false
+        if (state.run == id) {
+            state.expireRun(id, e)
+            return false
+        }
+        if (state.run.isNotEmpty() || state.id.isEmpty() || state.loading) return false
         state.loadHistory(refresh = true)
-        return state.readError.isEmpty() &&
+        return state.readError.isEmpty() && state.run.isEmpty() &&
+            !(state.snapshot.s("id") == id && state.snapshot.s("status") == "running") &&
             state.history.toolObjects("messages").any { it.toolString("role") == "assistant" }
     }
 }

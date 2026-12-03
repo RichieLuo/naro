@@ -72,6 +72,7 @@ async function start() {
     const remoteGitAccess = path.join(state, "remote-git-access");
     const codexHome = path.join(deviceRoot, "codex");
     await Promise.all([mkdir(cwd, {recursive: true}), mkdir(state, {recursive: true}), mkdir(path.join(codexHome, "sessions"), {recursive: true}),
+      mkdir(path.join(deviceRoot, "claude", "projects", "workspace"), {recursive: true}),
       mkdir(path.join(deviceRoot, "shared workspace"), {recursive: true})]);
     const readme = path.join(cwd, "README.md");
     await Promise.all([
@@ -189,12 +190,104 @@ async function start() {
   let modelRequests = 0;
   let previewRequests = 0;
   let blockPreviews = false;
+  let linkedListFixture = false;
+  let rejectNextClaudeList = false;
+
+  let longWorkFixture = false;
+  let silentRun;
+
+  function serveSilentRun(endpoint, url, response) {
+    const {id, result, ended} = silentRun;
+    const sessionID = codexHistoryPath.split("/").at(-1);
+    const prompt = "Recover " + result;
+    const answer = "Recovered reply from " + result;
+    const summary = {id, provider: "codex", session_id: sessionID, title: prompt};
+    const snapshot = {
+      ...summary, prompt, status: ended ? "complete" : "running",
+      activity: "正在回复", replies: [{text: ended ? answer : "Working on " + result}],
+      follow_ups: result === "history" ? [{id: "follow", prompt, delivery: "sent", mode: "queue"}] : [],
+    };
+    let payload;
+    if (endpoint === "activity") {
+      payload = {running: ended ? [] : [summary], finished: [], attention: []};
+    } else if (endpoint === "runs/" + id + "/events") {
+      response.writeHead(200, {"Content-Type": "text/event-stream"});
+      response.write(`event: snapshot\ndata: ${JSON.stringify(snapshot)}\n\n`);
+      const heartbeat = setInterval(() => response.write(": heartbeat\n\n"), 500);
+      response.on("close", () => clearInterval(heartbeat));
+      return true;
+    } else if (endpoint === "runs/" + id) {
+      if (ended && result === "history") {
+        response.writeHead(404, {"Content-Type": "application/json"}).end(JSON.stringify({error: "任务已经结束或不存在"}));
+        return true;
+      }
+      payload = snapshot;
+    } else if (endpoint === "sessions/codex/" + sessionID) {
+      const messages = [{role: "user", text: "Previous turn"}, {role: "assistant", text: ended ? "Previous reply reloaded" : "Previous reply"},
+        {role: "user", text: prompt}];
+      if (result === "history") messages.push({role: "assistant", text: "Before the follow-up"}, {role: "user", text: prompt});
+      if (silentRun.published) messages.push({role: "assistant", text: answer});
+      payload = {session: {id: sessionID, provider: "codex", title: prompt, cwd: historyDevice.cwd},
+        active: ended ? null : summary, transcript: url.searchParams.get("since") === id + ended
+          ? null : {revision: id + ended, messages}};
+    } else { return false; }
+    response.writeHead(200, {"Content-Type": "application/json"}).end(JSON.stringify(payload));
+    return true;
+  }
+
+  function linkedListResponse(endpoint) {
+    const source = "d637f227-050d-484d-bfa7-d43678be869a";
+    const secondary = "native-claude-fixture";
+    const cwd = historyDevice.cwd;
+    switch (endpoint) {
+      case "sessions/codex":
+        return {sessions: [{
+          provider: "codex", id: source, title: "Original task", cwd, conversation_id: "fixture-group",
+          linked_providers: ["codex", "claude"], bindings: {codex: source, claude: secondary},
+        }]};
+      case "sessions/claude":
+        return {sessions: [
+          {provider: "claude", id: secondary, title: "Linked native session", cwd},
+          {provider: "claude", id: "independent-claude-fixture", title: "Independent Claude session", cwd},
+        ]};
+      case "sessions/antigravity":
+        return {sessions: []};
+      case "activity":
+        return {running: [{id: "active-fixture", provider: "claude", session_id: secondary}], finished: []};
+    }
+  }
 
   control = http.createServer(async (request, response) => {
     try {
       const url = new URL(request.url, upstreamAddress);
       if (url.origin === upstreamAddress.origin && url.pathname.startsWith(devicePath + "api/")) {
         const endpoint = url.pathname.slice((devicePath + "api/").length);
+        if (longWorkFixture && request.method === "GET" && url.pathname === codexHistoryPath) {
+          const steps = [
+            {id: "summary", kind: "reasoning", text: Array.from({length: 24}, (_, i) => "Reviewing item " + (i + 1)).join("\n\n")},
+            {id: "command", kind: "command", text: "echo review-complete"},
+          ].map(step => ({...step, status: "complete", text_offset: 0}));
+          const messages = [
+            {role: "user", text: "Review these items"},
+            {role: "assistant", text: "Review complete.", work: {steps}},
+          ];
+          const session = {id: codexHistoryPath.split("/").at(-1), provider: "codex", cwd: historyDevice.cwd};
+          response.writeHead(200, {"Content-Type": "application/json"}).end(JSON.stringify({
+            session, active: null, transcript: url.searchParams.get("since") === "long-work" ? null : {revision: "long-work", messages},
+          }));
+          return;
+        }
+        if (request.method === "GET" && silentRun && serveSilentRun(endpoint, url, response)) return;
+        const linkedList = request.method === "GET" && linkedListFixture && linkedListResponse(endpoint);
+        if (linkedList && endpoint === "sessions/claude" && rejectNextClaudeList) {
+          rejectNextClaudeList = false;
+          response.writeHead(503, {"Content-Type": "application/json"}).end(JSON.stringify({error: "该电脑请求较多，请稍后重试"}));
+          return;
+        }
+        if (linkedList) {
+          response.writeHead(200, {"Content-Type": "application/json"}).end(JSON.stringify(linkedList));
+          return;
+        }
         if (request.method === "GET" && usageGate && (endpoint === "usage" || endpoint.startsWith("quotas/"))) {
           heldUsage.push(endpoint);
           await usageGate;
@@ -272,8 +365,15 @@ async function start() {
         data = {};
       } else if (request.method === "GET" && request.url === "/history/replay") {
         data = Boolean(process.env.NARO_IOS_REPLAY_TRANSCRIPT);
+      } else if (request.method === "POST" && ["/history/work/enable", "/history/work/disable"].includes(request.url)) {
+        longWorkFixture = request.url.endsWith("/enable");
+        data = {};
       } else if (request.method === "GET" && request.url === "/history/fixture") {
         data = {address: "http://127.0.0.1:" + controlPort + devicePath, code: historyDevice.code()};
+      } else if (request.method === "POST" && ["/sessions/linked-fixture/enable", "/sessions/linked-fixture/disable"].includes(request.url)) {
+        linkedListFixture = request.url.endsWith("/enable");
+        rejectNextClaudeList = linkedListFixture;
+        data = {};
       } else if (request.method === "POST" && request.url === "/sessions/hold") {
         sessionListGate ??= new Promise(resolve => { releaseSessionList = resolve; });
         data = {};
@@ -361,6 +461,19 @@ async function start() {
         data = {};
       } else if (request.method === "POST" && request.url === "/history/external-final") {
         await writeFile(path.join(historyDevice.cwd, "mock-rollout.jsonl"), "history\nexternal update\nexternal final answer\n");
+        data = {};
+      } else if (request.method === "POST" && ["/silent-run/snapshot", "/silent-run/history"].includes(request.url)) {
+        const result = request.url.split("/").at(-1);
+        silentRun = {id: "silent-" + result, result, ended: false};
+        data = {id: silentRun.id};
+      } else if (request.method === "POST" && request.url === "/silent-run/finish") {
+        silentRun.ended = true;
+        data = {};
+      } else if (request.method === "POST" && request.url === "/silent-run/publish") {
+        silentRun.published = true;
+        data = {};
+      } else if (request.method === "POST" && request.url === "/silent-run/clear") {
+        silentRun = undefined;
         data = {};
       } else if (request.method === "POST" && request.url === "/run") {
         data = await startRun(devices[0]);

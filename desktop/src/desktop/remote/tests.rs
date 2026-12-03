@@ -42,6 +42,7 @@ fn invite_input_accepts_only_valid_v2_invite_links() {
 #[test]
 fn remote_wire_preserves_work_and_never_converts_host_files_into_local_paths() {
     let transcript: RemoteTranscript = serde_json::from_value(json!({
+        "model": "chosen", "reasoning_effort": "ultra",
         "agents": [{"id": "child", "name": "Runner", "status": "complete"}],
         "messages": [{
             "role": "user", "text": "Look at this", "turn_id": "turn-1",
@@ -61,6 +62,7 @@ fn remote_wire_preserves_work_and_never_converts_host_files_into_local_paths() {
     }))
     .unwrap();
     let transcript = Transcript::from(transcript);
+    assert_eq!(transcript.reasoning_effort.as_deref(), Some("ultra"));
     assert_eq!(transcript.agents.as_ref().unwrap()[0].name, "Runner");
     let older: RemoteTranscript = serde_json::from_value(json!({"messages": []})).unwrap();
     assert!(Transcript::from(older).agents.is_none());
@@ -144,17 +146,13 @@ fn remote_client_uses_v2_renewal_and_existing_control_endpoints() {
     .unwrap();
     assert_eq!(client.name(), "Test Mac");
     assert_eq!(client.address(), address);
-    assert!(
-        client
-            .inventory(Provider::Codex, true)
-            .unwrap()
-            .sessions
-            .is_empty()
-    );
+    let workspace_snap = client.workspace_snapshot(false).unwrap();
+    assert!(workspace_snap.projects.is_empty());
+    assert!(workspace_snap.conversations.is_empty());
     assert!(client.snapshot("missing").unwrap().is_none());
     assert!(client.snapshot("redirect").is_err());
     let active = client.snapshot("active").unwrap().unwrap();
-    assert_eq!(active.run.active_provider, Some(Provider::Claude));
+    assert_eq!(active.run.provider, Provider::Claude);
     assert_eq!(active.replies()[0].text, "Current reply");
     assert_eq!(client.image("active", 0).unwrap(), b"test png");
     let file = client.file_preview(FILE_KEY).unwrap();
@@ -188,57 +186,36 @@ fn remote_client_uses_v2_renewal_and_existing_control_endpoints() {
         "其他权限错误"
     );
     client.stop("active").unwrap();
-    let collaborations: Vec<super::super::collaboration::Collaboration> =
-        client.collaboration_get(&["collaborations"]).unwrap();
-    assert_eq!(
-        collaborations[0].parent_session_id.as_deref(),
-        Some("parent-native")
-    );
-    let catalog = client.collaboration_models("codex").unwrap();
-    assert_eq!(catalog.models[0].id, "real-cli-model");
+    let runs: Value = client.collaboration_get(&["collaborations"]).unwrap();
+    assert_eq!(runs[0]["parent_session_id"], "parent-native");
     let operation_id = uuid::Uuid::new_v4().to_string();
-    let run: super::super::collaboration::Collaboration = client
+    let run: Value = client
         .collaboration_post(
             &["collaborations", "c", "actions"],
-            &json!({"operation_id":operation_id,"action":"stop"}),
+            &json!({"operation_id": operation_id, "action": "stop"}),
         )
         .unwrap();
-    assert_eq!(run.status, "stopped");
-    let profile: super::super::collaboration::Profile = client
-        .collaboration_post(
-            &["helper-profiles"],
-            &json!({"operation_id":uuid::Uuid::new_v4(),
-            "profile":{"provider":"codex","read_only":true}}),
-        )
-        .unwrap();
-    assert_eq!(profile.provider, "codex");
+    assert_eq!(run["status"], "stopped");
     let error = client
         .collaboration_get::<Value>(&["collaborations-denied"])
         .unwrap_err();
     assert!(error.starts_with("403"));
     assert!(super::super::collaboration::is_access_denied(&error));
 
-    let (_, history, _) = client
-        .history(Provider::Codex, "history", false, None)
-        .unwrap();
+    let (_, history, _) = client.history("history", false, None).unwrap();
     let history = history.unwrap();
-    client.remember_history(Provider::Codex, "history", &history);
-    let cached = client.cached_transcript(Provider::Codex, "history").unwrap();
+    client.remember_history("history", &history);
+    let cached = client.cached_transcript("history").unwrap();
     assert_eq!(cached.messages[0].text, "Previously read");
-    assert!(client.cached_transcript(Provider::Claude, "history").is_none());
+    assert!(client.cached_transcript("other-history").is_none());
     let (_, revalidated, active) = client
-        .history(
-            Provider::Codex,
-            "history",
-            false,
-            cached.revision.as_deref(),
-        )
+        .history("history", false, cached.revision.as_deref())
         .unwrap();
     assert!(revalidated.is_none());
     assert_eq!(active.unwrap().id, "current-run");
-    let revoked = client.history(Provider::Codex, "revoked", false, None).unwrap_err();
+    let revoked = client.history("revoked", false, None).unwrap_err();
     assert!(revoked.discard_cached);
-    assert!(client.cached_transcript(Provider::Codex, "history").is_none());
+    assert!(client.cached_transcript("history").is_none());
 
     shutdown.send(()).unwrap();
     server.join().unwrap();
@@ -283,11 +260,10 @@ async fn device_api(request: Request) -> AxumResponse {
         "api/access" => {
             Json(json!({"paired": true, "online": true, "name": "Test Mac"})).into_response()
         }
-        "api/sessions/codex" => {
-            assert_eq!(request.uri().query(), Some("refresh=true"));
-            Json(json!({"sessions": [], "warning": null})).into_response()
+        "api/workspace" => {
+            Json(json!({"projects": [], "conversations": []})).into_response()
         }
-        "api/sessions/codex/history" => {
+        "api/conversations/history" => {
             let transcript = match request.uri().query() {
                 Some("refresh=false&since=rev-1") => Value::Null,
                 Some("refresh=false") => json!({
@@ -297,12 +273,31 @@ async fn device_api(request: Request) -> AxumResponse {
                 query => panic!("Unexpected history query: {query:?}"),
             };
             Json(json!({
-                "session": {"provider":"codex","id":"history","title":"History","cwd":"/workspace","updated":1},
+                "conversation": {
+                    "id": "history",
+                    "project_id": "proj-1",
+                    "title": "History",
+                    "named": true,
+                    "cwd": "/workspace",
+                    "last_provider": "codex",
+                    "linked_providers": ["codex"],
+                    "pinned": false,
+                    "archived": false,
+                    "turn_count": 1,
+                    "created_at": 1,
+                    "updated_at": 1
+                },
                 "transcript": transcript,
-                "active": {"provider":"codex","id":"current-run","session_id":"history","title":"History"},
+                "active": {
+                    "id": "current-run",
+                    "conversation_id": "history",
+                    "project_id": "proj-1",
+                    "provider": "codex",
+                    "title": "History"
+                },
             })).into_response()
         }
-        "api/sessions/codex/revoked" => {
+        "api/conversations/revoked" => {
             (StatusCode::UNAUTHORIZED, Json(json!({"error":"Pairing revoked"}))).into_response()
         }
         "api/collaborations" => {
@@ -339,8 +334,8 @@ async fn device_api(request: Request) -> AxumResponse {
         "api/runs/active" => AxumResponse::builder()
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
-                r#"{"id":"active","provider":"codex","active_provider":"codex",
-                "title":"History","active_provider":"claude","status":"running",
+                r#"{"id":"active","conversation_id":"history","project_id":"proj-1","provider":"claude",
+                "title":"History","status":"running",
                 "prompt":"Current prompt","output":"Current reply","images":[],"activity":"Working"}"#,
             ))
             .unwrap(),

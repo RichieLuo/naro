@@ -101,24 +101,52 @@ pub(super) struct StartupDraft {
 }
 
 #[derive(Default)]
-pub(super) struct NativeSearch {
+pub(super) struct ConversationSearch {
     pub(super) serial: u64,
     pub(super) query: String,
     pub(super) archived: bool,
     pub(super) pending: bool,
-    pub(super) hits: Vec<serde_json::Value>,
+    pub(super) hits: Vec<ConversationSearchHit>,
     pub(super) error: Option<String>,
 }
 
+pub(super) struct CliImportState {
+    pub(super) provider: Provider,
+    pub(super) scanning: bool,
+    pub(super) importing: bool,
+    pub(super) serial: u64,
+    pub(super) filter: String,
+    pub(super) candidates: Vec<CliImportCandidate>,
+    pub(super) selected: HashSet<String>,
+    pub(super) warning: Option<String>,
+    pub(super) error: Option<String>,
+    pub(super) report: Option<CliImportReport>,
+}
+
+impl Default for CliImportState {
+    fn default() -> Self {
+        Self {
+            provider: Provider::Codex,
+            scanning: false,
+            importing: false,
+            serial: 0,
+            filter: String::new(),
+            candidates: Vec::new(),
+            selected: HashSet::new(),
+            warning: None,
+            error: None,
+            report: None,
+        }
+    }
+}
+
 pub(super) struct HistoryRead {
-    pub(super) session: Session,
+    pub(super) conversation: NaroConversation,
     pub(super) transcript: Option<Transcript>,
     pub(super) active: Option<RunSummary>,
     pub(super) snapshot_serial: u64,
     pub(super) first_message: usize,
 }
-
-pub(super) const CLAUDE_HISTORY_MISSING: &str = "Claude Code 的原始会话文件已经移动或清理";
 
 #[derive(Debug)]
 pub(super) struct HistoryError {
@@ -128,10 +156,7 @@ pub(super) struct HistoryError {
 
 impl From<String> for HistoryError {
     fn from(message: String) -> Self {
-        let discard_cached = matches!(
-            message.as_str(),
-            "找不到这个原始会话，请刷新历史" | CLAUDE_HISTORY_MISSING
-        );
+        let discard_cached = message == "找不到该会话";
         Self {
             message,
             discard_cached,
@@ -139,77 +164,9 @@ impl From<String> for HistoryError {
     }
 }
 
-pub(super) struct UsageData<T> {
-    pub(super) value: Option<T>,
-    pub(super) error: Option<String>,
-    pub(super) updated: Option<Instant>,
-    pub(super) pending: bool,
-}
-
-impl<T> Default for UsageData<T> {
-    fn default() -> Self {
-        Self {
-            value: None,
-            error: None,
-            updated: None,
-            pending: false,
-        }
-    }
-}
-
-impl<T> UsageData<T> {
-    pub(super) fn start(&mut self, force: bool) -> bool {
-        if self.pending
-            || (!force
-                && self
-                    .updated
-                    .is_some_and(|at| at.elapsed() < Duration::from_secs(30)))
-        {
-            return false;
-        }
-        self.pending = true;
-        if self.value.is_none() {
-            self.error = None;
-        }
-        true
-    }
-
-    pub(super) fn finish(&mut self, result: Result<T, String>) {
-        self.pending = false;
-        match result {
-            Ok(value) => {
-                self.value = Some(value);
-                self.error = None;
-                self.updated = Some(Instant::now());
-            }
-            Err(error) => {
-                self.error = Some(error);
-            }
-        }
-    }
-}
-
-#[derive(Clone)]
-pub(super) struct NativeRequest {
-    pub(super) serial: u64,
-    pub(super) dialog: u64,
-    pub(super) epoch: u64,
-    pub(super) session: Session,
-    pub(super) action: engine::SessionAction,
-}
-
-impl NativeRequest {
-    pub(super) fn is_current(&self, view: &View, epoch: u64) -> bool {
-        epoch == self.epoch
-            && view.provider == self.session.provider
-            && view.id.as_deref() == Some(self.session.id.as_str())
-    }
-}
-
 pub(super) struct ActionDialog {
     pub(super) id: u64,
     pub(super) epoch: u64,
-    pub(super) session: Session,
     pub(super) body: ActionBody,
     pub(super) pending: bool,
     pub(super) error: Option<String>,
@@ -217,45 +174,36 @@ pub(super) struct ActionDialog {
 }
 
 pub(super) enum ActionBody {
-    Rename {
+    RenameConversation {
+        conversation_id: String,
         name: String,
     },
-    Goal {
-        objective: String,
-        budget: String,
-        loaded: bool,
+    DeleteConversation {
+        conversation_id: String,
+        title: String,
     },
-    Review {
-        branch_mode: bool,
-        branch: String,
+    RenameProject {
+        project_id: String,
+        name: String,
     },
-    Rewind {
-        selected: Option<String>,
-        preview: Option<(String, serde_json::Value)>,
+    DeleteProject {
+        project_id: String,
+        name: String,
+        conversation_count: usize,
     },
     Context,
     TurnSettings(StartupDraft),
-    Extensions {
-        result: Option<serde_json::Value>,
-        full: bool,
-    },
-    Confirm {
-        label: &'static str,
-        action: engine::SessionAction,
-    },
 }
 
 impl ActionBody {
     pub(super) fn title(&self) -> &'static str {
         match self {
-            Self::Rename { .. } => "重命名",
-            Self::Goal { .. } => "目标",
-            Self::Review { .. } => "Review",
-            Self::Rewind { .. } => "文件回退",
+            Self::RenameConversation { .. } => "重命名会话",
+            Self::DeleteConversation { .. } => "删除会话",
+            Self::RenameProject { .. } => "重命名项目",
+            Self::DeleteProject { .. } => "移除项目",
             Self::Context => "上下文用量",
             Self::TurnSettings(_) => "本轮设置",
-            Self::Extensions { .. } => "MCP／扩展",
-            Self::Confirm { label, .. } => label,
         }
     }
 }
@@ -263,9 +211,11 @@ impl ActionBody {
 pub(super) struct View {
     pub(super) provider: Provider,
     pub(super) target_provider: Provider,
+    pub(super) target_provider_explicit: bool,
+    pub(super) preview_model_change: bool,
     pub(super) needs_model_reselect: Option<String>,
     pub(super) project_id: Option<String>,
-    pub(super) session: Option<Session>,
+    pub(super) session: Option<NaroConversation>,
     pub(super) id: Option<String>,
     pub(super) run: Option<String>,
     pub(super) snapshot: Option<Snapshot>,
@@ -286,9 +236,9 @@ pub(super) struct View {
     pub(super) stopping: bool,
     pub(super) last_finished: Option<String>,
     pub(super) selection: ModelSelection,
+    pub(super) run_provider: Option<Provider>,
     pub(super) run_model: Option<String>,
     pub(super) permission_mode: Option<String>,
-    pub(super) collaboration_mode: Option<CollaborationMode>,
     pub(super) helper_authorization: collaboration::Draft,
     pub(super) helper_forms: ui::HelperForms,
     pub(super) question_form: Option<ui::QuestionForm>,
@@ -409,6 +359,8 @@ impl View {
         Self {
             provider,
             target_provider: provider,
+            target_provider_explicit: false,
+            preview_model_change: false,
             needs_model_reselect: None,
             project_id: None,
             session: None,
@@ -432,9 +384,9 @@ impl View {
             stopping: false,
             last_finished: None,
             selection: ModelSelection::default(),
+            run_provider: None,
             run_model: None,
             permission_mode: None,
-            collaboration_mode: None,
             helper_authorization: collaboration::Draft::default(),
             helper_forms: ui::HelperForms::default(),
             question_form: None,
@@ -477,6 +429,7 @@ impl View {
             && self.run.is_none()
             && self.snapshot.is_none()
             && self.attention_run.is_none()
+            && !self.pending()
     }
 
     pub(super) fn visible_attention_read(&self, entry: &SessionAttention) -> AttentionRead {
@@ -511,24 +464,35 @@ impl View {
         if let Some(model) = self.selection.model.as_deref() {
             return Some(model);
         }
-        let active_provider = self
-            .snapshot
+        let session_provider = self
+            .session
             .as_ref()
-            .and_then(|s| s.run.active_provider)
-            .or_else(|| self.session.as_ref().and_then(|s| s.active_provider))
+            .map(|session| session.last_provider)
             .unwrap_or(self.provider);
+        let run_provider = self
+            .run_provider
+            .filter(|_| self.run.is_some() || self.snapshot.is_some());
+        let active_provider = run_provider.unwrap_or(session_provider);
         let matches_active = self.target_provider == active_provider;
         if matches_active {
-            if let Some(model) = self
-                .run_model
-                .as_deref()
-                .or(self.transcript.model.as_deref())
-                .or_else(|| self.session.as_ref()?.model.as_deref())
-            {
+            if let Some(model) = self.run_model.as_deref().filter(|_| run_provider.is_some()) {
                 return Some(model);
             }
+            if self.target_provider == session_provider {
+                if let Some(model) = self
+                    .transcript
+                    .model
+                    .as_deref()
+                    .or_else(|| self.session.as_ref()?.last_model.as_deref())
+                {
+                    return Some(model);
+                }
+            }
         }
-        if self.id.is_none() && self.run.is_none() || !matches_active {
+        if self.id.is_none() && self.run.is_none()
+            || !matches_active
+            || active_provider != session_provider
+        {
             catalog?.default_model.as_deref()
         } else {
             None
@@ -536,33 +500,14 @@ impl View {
     }
 
     pub(super) fn permission_target(&self) -> PermissionTarget {
-        if let Some(bound) = self
-            .session
-            .as_ref()
-            .and_then(|session| session.bindings.get(&self.target_provider))
-        {
-            return PermissionTarget {
-                session_id: Some(bound.clone()),
-                run_id: None,
-            };
-        }
-        if self.target_provider != self.provider {
-            return PermissionTarget {
-                session_id: None,
-                run_id: None,
-            };
-        }
         PermissionTarget {
-            session_id: self.id.clone(),
+            conversation_id: self.id.clone(),
             run_id: self.run.clone(),
         }
     }
 
     pub(super) fn active_run_provider(&self) -> Provider {
-        self.snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.run.active_provider)
-            .unwrap_or(self.provider)
+        self.run_provider.unwrap_or(self.target_provider)
     }
 
     pub(super) fn selected_permission<'a>(&'a self, catalog: Option<&ModelCatalog>) -> Option<&'a str> {
@@ -580,10 +525,30 @@ impl View {
     }
 
     pub(super) fn matches_run(&self, run: &RunSummary) -> bool {
-        (run.provider == self.provider && self.id.is_some() && run.session_id == self.id)
-            || self.session.as_ref().is_some_and(|session| {
-                run.provider == session.provider && run.session_id.as_ref() == Some(&session.id)
-            })
+        !run.conversation_id.is_empty()
+            && self.id.as_deref() == Some(run.conversation_id.as_str())
+    }
+
+    pub(super) fn adopt_conversation(
+        &mut self,
+        conversation: &NaroConversation,
+        active: Option<&RunSummary>,
+    ) -> bool {
+        let changed_identity = self.id.as_deref() != Some(conversation.id.as_str());
+        if changed_identity {
+            self.id = Some(conversation.id.clone());
+        }
+        self.project_id = Some(conversation.project_id.clone());
+        self.provider = conversation.last_provider;
+        if !self.target_provider_explicit {
+            let live_provider = self
+                .run_provider
+                .filter(|_| self.run.is_some() && self.snapshot.is_some());
+            self.target_provider = live_provider
+                .or_else(|| active.map(|run| run.provider))
+                .unwrap_or(conversation.last_provider);
+        }
+        changed_identity
     }
 
     pub(super) fn activity_run<'a>(
@@ -610,7 +575,15 @@ impl View {
         if self.run.as_ref() == Some(&run.id) {
             return false;
         }
+        if self.id.is_none() && !run.conversation_id.is_empty() {
+            self.id = Some(run.conversation_id.clone());
+        }
+        if !run.project_id.is_empty() {
+            self.project_id = Some(run.project_id.clone());
+        }
+        self.provider = run.provider;
         self.run = Some(run.id.clone());
+        self.run_provider = Some(run.provider);
         self.run_model.clone_from(&run.model);
         if self
             .snapshot
@@ -654,6 +627,7 @@ impl View {
         };
         if let Some(provider) = draft.provider {
             self.target_provider = provider;
+            self.target_provider_explicit = true;
             if self.is_new() {
                 self.provider = provider;
             }

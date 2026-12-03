@@ -27,6 +27,38 @@ struct ModelCatalogCacheTests {
         precondition(initial == first && cache.catalogs["codex"] == first)
         let reused = try await cache.load("codex") { calls += 1; return second }
         precondition(reused == first && calls == 1, "Opening another conversation must not fetch again")
+        _ = try await cache.load("claude") {
+            ["models": [["id": "first", "label": "Claude First"], ["id": "blank", "label": " "]]]
+        }
+        precondition(cache.displayLabel(for: "first", provider: "codex") == "First")
+        precondition(cache.displayLabel(for: "first", provider: "claude") == "Claude First")
+        precondition(cache.displayLabel(for: "first", provider: "antigravity") == "first")
+        precondition(cache.displayLabel(for: "unlisted", provider: "codex") == "unlisted")
+        precondition(cache.displayLabel(for: "blank", provider: "claude") == "blank")
+
+        let cold = ModelCatalogCache(scope: nil, defaults: defaults)
+        precondition(cold.displayLabel(for: "claude-opus-5-5", provider: "claude") == "Opus 5.5")
+        precondition(cold.displayLabel(for: "claude-sonnet-4-6", provider: "claude") == "Sonnet 4.6")
+        precondition(cold.displayLabel(for: "claude-haiku-4-5-20251001", provider: "claude") == "Haiku 4.5")
+        precondition(cold.displayLabel(for: "claude-opus-4-20250514", provider: "claude") == "Opus 4")
+        for id in ["company/claude-opus-5-5", "claude-opus-5-5-custom", "my-model", "Opus 5.5", "opus", "default"] {
+            precondition(cold.displayLabel(for: id, provider: "claude") == id, "Never guess custom models or aliases")
+        }
+        precondition(cold.displayLabel(for: "claude-opus-5-5", provider: "codex") == "claude-opus-5-5")
+        _ = try await cold.load("claude") {
+            ["models": [
+                ["id": "claude-opus-5-5", "label": "claude-opus-5-5"],
+                ["id": "claude-sonnet-4-6", "label": " "],
+                ["id": "claude-haiku-4-5", "label": "  Custom Haiku deployment  "],
+                ["id": "company/claude-opus-5-5", "label": "Company Opus"],
+                ["id": "raw-only-custom", "label": "raw-only-custom"]
+            ]]
+        }
+        precondition(cold.displayLabel(for: "claude-opus-5-5", provider: "claude") == "Opus 5.5")
+        precondition(cold.displayLabel(for: "claude-sonnet-4-6", provider: "claude") == "Sonnet 4.6")
+        precondition(cold.displayLabel(for: "claude-haiku-4-5", provider: "claude") == "Custom Haiku deployment")
+        precondition(cold.displayLabel(for: "company/claude-opus-5-5", provider: "claude") == "Company Opus")
+        precondition(cold.displayLabel(for: "raw-only-custom", provider: "claude") == "raw-only-custom")
 
         let nextLaunch = ModelCatalogCache(scope: "device-pairing", defaults: defaults)
         precondition(nextLaunch.catalogs["codex"] == first, "Restore before any network request")

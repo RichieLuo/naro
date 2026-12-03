@@ -11,7 +11,7 @@ const port = 19745;
 const address = `http://127.0.0.1:${port}/`;
 const cwd = "/tmp/naro-conversation-helper-fixture";
 const build = path.join(root, "ios/build/conversation-helpers-ui");
-let requests, operations, privacyMode, collaborations, runRequests, helperActions, normalRuns, holdHelpers, heldHelpers, savedHelperProfiles;
+let requests, operations, privacyMode, collaborations, runRequests, helperActions, normalRuns, holdHelpers, heldHelpers, savedHelperProfiles, modelsUnavailable, pairingToken;
 
 function helperRecord() {
   const profile = {id: "profile-one", name: "", provider: "claude", model: null, reasoning_effort: null, fast_mode: null, permission_mode: null, read_only: true, purpose: ""};
@@ -35,10 +35,14 @@ const catalog = provider => ({models: [
   {id: `cli-${provider}-one`, label: "Catalog One", reasoning_efforts: [{id: "deep", label: "Deep"}, {id: "shared", label: "Shared"}], default_reasoning_effort: "shared", fast_mode: true, default_fast_mode: false},
   {id: `cli-${provider}-two`, label: "Catalog Two", reasoning_efforts: [{id: "shared", label: "Shared"}], fast_mode: false},
   {id: "default", label: "Default alias"},
+  ...(provider === "claude" ? [
+    {id: "claude-opus-5-5", label: "claude-opus-5-5"},
+    {id: "company/claude-opus-5-5", label: "Company Opus QA"},
+  ] : []),
 ], default_model: `cli-${provider}-two`, permission_modes: permissionModes(provider)});
 
 function reset() {
-  requests = []; operations = new Map(); privacyMode = "allowed";
+  requests = []; operations = new Map(); privacyMode = "allowed"; modelsUnavailable = false; pairingToken = "helper-fixture-" + randomUUID();
   collaborations = [helperRecord(), {...helperRecord(), id: "unrelated-collaboration", parent_session_id: "unrelated-session", helpers: [{...helperRecord().helpers[0], id: "unrelated-helper", output: "Unrelated session result must not appear"}]}];
   runRequests = []; helperActions = []; normalRuns = new Map(); holdHelpers = false; savedHelperProfiles = [];
   for (const held of heldHelpers ?? []) if (!held.response.destroyed) json(held.response, {error: "Fixture reset"}, 409);
@@ -64,6 +68,15 @@ const server = http.createServer(async (request, response) => {
     if (endpoint === "/fixture/reset") { reset(); return json(response, {}); }
     if (endpoint === "/fixture") return json(response, {address, code: "12345678", cwd});
     if (endpoint === "/fixture/record") return json(response, {requests, collaborations, runRequests, helperActions});
+    if (endpoint === "/fixture/helpers/model") {
+      const payload = await body(request);
+      const helper = collaborations[0].helpers[0];
+      helper.reported_model = payload.reported_model ?? null;
+      helper.profile.model = payload.model ?? null;
+      collaborations[0].revision++;
+      return json(response, {});
+    }
+    if (endpoint === "/fixture/models/unavailable") { modelsUnavailable = true; return json(response, {}); }
     if (endpoint === "/fixture/helpers/hold") { holdHelpers = true; return json(response, {}); }
     if (endpoint === "/fixture/helpers/held") return json(response, {count: heldHelpers.length});
     if (endpoint === "/fixture/helpers/release") { holdHelpers = false; for (const held of heldHelpers.splice(0)) if (!held.response.destroyed) json(held.response, held.data); return json(response, {}); }
@@ -78,7 +91,7 @@ const server = http.createServer(async (request, response) => {
     if (endpoint === "/api/pair") {
       const payload = await body(request);
       if (payload.code !== "12345678") return json(response, {error: "Bad fixture code"}, 403);
-      return json(response, {name: "Naro conversation helper fixture", local: true, online: true}, 200, {"Set-Cookie": "narolink=helper-fixture; Path=/; Max-Age=7200; HttpOnly; SameSite=Strict"});
+      return json(response, {name: "Naro conversation helper fixture", local: true, online: true}, 200, {"Set-Cookie": `narolink=${pairingToken}; Path=/; Max-Age=7200; HttpOnly; SameSite=Strict`});
     }
     if (endpoint === "/api/access") return json(response, {name: "Naro conversation helper fixture", local: true, online: true, paired: true});
     if (endpoint.startsWith("/api/")) requests.push({method, endpoint, query: url.search});
@@ -87,7 +100,7 @@ const server = http.createServer(async (request, response) => {
     const history = endpoint.match(/^\/api\/sessions\/(codex|claude|antigravity)\/([^/]+)$/);
     if (history) return json(response, {session: {id: history[2], provider: history[1], title: "Visible ordinary session", cwd}, transcript: {revision: "fixture-history", messages: [{role: "user", text: "Continue native conversation"}, {role: "assistant", text: "Normal native conversation remains the main path"}]}, active: null});
     const models = endpoint.match(/^\/api\/models\/(codex|claude|antigravity)$/);
-    if (models) return json(response, catalog(models[1]));
+    if (models) return modelsUnavailable ? json(response, {error: "Model catalog intentionally unavailable"}, 503) : json(response, catalog(models[1]));
     const sessions = endpoint.match(/^\/api\/sessions\/(codex|claude|antigravity)$/);
     if (sessions) {
       const provider = sessions[1];
@@ -183,8 +196,21 @@ if (process.env.NARO_HELPERS_FIXTURE_ONLY === "1") {
 } else {
   const destination = process.argv[2] ?? "platform=iOS Simulator,name=Naro Smart Teams QA,OS=27.2";
   const tests = (process.env.NARO_IOS_HELPER_TEST_SUITE ?? "NaroUITests/ConversationHelpersUITests").split(",");
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const artifacts = path.join(build, "artifacts", stamp);
+  const result = path.join(artifacts, "tests.xcresult");
+  await mkdir(artifacts, {recursive: true});
   const child = spawn("xcodebuild", ["-project", path.join(root, "ios/Naro.xcodeproj"), "-scheme", "Naro", "-destination", destination,
-    "-derivedDataPath", build, "-parallel-testing-enabled", "NO", ...tests.map(test => "-only-testing:" + test), "test"], {stdio: "inherit"});
-  try { process.exitCode = await new Promise((resolve, reject) => { child.once("error", reject); child.once("exit", code => resolve(code ?? 1)); }); }
-  finally { server.close(); }
+    "-derivedDataPath", build, ...(result ? ["-resultBundlePath", result] : []),
+    "-parallel-testing-enabled", "NO", ...tests.map(test => "-only-testing:" + test), "test"], {stdio: "inherit"});
+  try {
+    process.exitCode = await new Promise((resolve, reject) => { child.once("error", reject); child.once("exit", code => resolve(code ?? 1)); });
+    if (result) {
+      const output = path.resolve(artifacts, "attachments");
+      const exporter = spawn("xcrun", ["xcresulttool", "export", "attachments", "--path", result, "--output-path", output], {stdio: "inherit"});
+      const code = await new Promise((resolve, reject) => { exporter.once("error", reject); exporter.once("exit", code => resolve(code ?? 1)); });
+      if (code !== 0) process.exitCode ||= code;
+      console.log(`Naro UI result: ${result}\nNaro UI attachments: ${output}`);
+    }
+  } finally { server.close(); }
 }

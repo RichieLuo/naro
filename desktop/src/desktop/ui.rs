@@ -155,6 +155,7 @@ impl Desktop {
         };
         if self.settings_page.is_some() {
             self.settings(ctx, &header);
+            self.paint_cli_import_dialog(ctx);
             return;
         }
         // Keep both the chat and right panel readable on smaller windows. The session
@@ -209,7 +210,7 @@ impl Desktop {
         if self.view.run.is_none()
             && self.view.snapshot.is_none()
             && let Some(entry) = self.active_attention()
-            && entry.session_id.is_none()
+            && entry.conversation_id.is_empty()
             && let Some(reply) = &entry.unread_reply
             && self.view.attention_run.as_ref() == Some(reply)
             && self.view.last_finished.as_ref() == Some(reply)
@@ -244,7 +245,9 @@ impl Desktop {
                             centered(ui, 450., |ui| self.new_session_form(ui, ctx));
                             if !self.view.outgoing.is_empty() {
                                 ui.add_space(20.);
-                                centered(ui, COLUMN, |ui| self.render_outgoing(ui));
+                                centered(ui, COLUMN, |ui| {
+                                    self.render_outgoing(ui, &ConversationModels::default());
+                                });
                             }
                         } else {
                             ui.add_space(24.);
@@ -283,7 +286,7 @@ impl Desktop {
             self.questions(ctx);
         }
         self.paint_action_dialog(ctx);
-        self.paint_collaboration_modal(ctx);
+        self.paint_cli_import_dialog(ctx);
         if let Some(command) = self.git.show_diff_modal(ctx) {
             self.handle_git_command(ctx, command);
         }
@@ -471,10 +474,8 @@ impl Desktop {
                 .on_hover_text(title);
         });
         if let Some(session) = &self.view.session {
-            let name = session
-                .project_id
-                .as_deref()
-                .and_then(|id| self.codex_project(id))
+            let name = self
+                .project_by_id(&session.project_id)
                 .map(|project| project.name.as_str())
                 .or_else(|| session.cwd.file_name().and_then(|name| name.to_str()));
             let path = session.cwd.to_string_lossy();

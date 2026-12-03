@@ -17,7 +17,6 @@ struct ConversationModelPanel: View {
 
     private var contents: some View {
         let choices = modelChoices
-        let modes = model.catalog?["collaboration_modes"].array.map(\.string) ?? []
         let efforts = ConversationSettingOption.from(model.currentModel?["reasoning_efforts"] ?? .null)
         let missingModel: String? = model.needsModelReselect
             ?? (model.catalog != nil && !model.modelsLoading && !model.availableModels.isEmpty
@@ -62,15 +61,6 @@ struct ConversationModelPanel: View {
                     .font(.system(size: 13))
                     .foregroundStyle(palette.muted)
                     .padding(.horizontal, 7)
-            }
-            if !modes.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    sectionTitle(language("协作模式"))
-                    HStack(spacing: 4) {
-                        ForEach(modes, id: \.self, content: collaborationChoice)
-                    }
-                    .accessibilityIdentifier("conversation.collaboration")
-                }
             }
             if !efforts.isEmpty {
                 Rectangle().fill(palette.line).frame(height: 1)
@@ -213,30 +203,6 @@ struct ConversationModelPanel: View {
         .accessibilityLabel(language("模型"))
         .accessibilityValue(title)
         .accessibilityIdentifier("conversation.modelDropdown")
-    }
-
-    private func collaborationChoice(_ id: String) -> some View {
-        let selected = (model.collaboration ?? "default") == id
-        return Button {
-            model.collaboration = id
-        } label: {
-            Text(language(id == "plan" ? "计划模式" : "执行"))
-                .font(.system(size: 14, weight: selected ? .semibold : .medium))
-                .foregroundStyle(selected ? palette.ink : palette.muted)
-                .padding(.horizontal, 14)
-                .frame(minHeight: 40)
-                .background(
-                    selected
-                        ? palette.accent.opacity(colorScheme == .dark ? 0.24 : 0.15)
-                        : palette.ink.opacity(colorScheme == .dark ? 0.08 : 0.05),
-                    in: Capsule()
-                )
-                .frame(minHeight: 44)
-                .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(selected ? .isSelected : [])
-        .accessibilityIdentifier("conversation.collaboration.\(id)")
     }
 }
 
@@ -445,10 +411,14 @@ struct ConversationEffortControl: View {
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .updating($preview) { drag, value, _ in
-                        value = index(at: drag.location.x, width: width)
+                        let next = index(at: drag.location.x, width: width)
+                        if next != (value ?? selectedIndex) {
+                            UISelectionFeedbackGenerator().selectionChanged()
+                        }
+                        value = next
                     }
                     .onEnded { drag in
-                        choose(index(at: drag.location.x, width: width))
+                        onChoose(efforts[index(at: drag.location.x, width: width)].id)
                     }
             )
             .animation(positionAnimation, value: progress)
@@ -481,6 +451,9 @@ struct ConversationEffortControl: View {
     private func label(_ index: Int) -> String { language(efforts[index].label) }
 
     private func choose(_ index: Int) {
+        if index != selectedIndex {
+            UISelectionFeedbackGenerator().selectionChanged()
+        }
         onChoose(efforts[index].id)
     }
 

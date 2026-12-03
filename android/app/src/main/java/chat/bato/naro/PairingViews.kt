@@ -353,7 +353,7 @@ private fun DeviceRows(directory: DeviceDirectory, onSelected: () -> Unit) {
 }
 
 @Composable
-private fun PairActions(directory: DeviceDirectory, onSelected: () -> Unit) {
+private fun PairActions(directory: DeviceDirectory, showDevices: Boolean = true, onSelected: () -> Unit) {
     val c = NaroTheme.colors
     var manual by rememberSaveable { mutableStateOf(false) }
     var scanner by rememberSaveable { mutableStateOf(false) }
@@ -379,7 +379,7 @@ private fun PairActions(directory: DeviceDirectory, onSelected: () -> Unit) {
             TextButton(onClick = directory::cancelPairing) { Text(tr("取消")) }
         }
     } else {
-        DeviceRows(directory, onSelected)
+        if (showDevices) DeviceRows(directory, onSelected)
         Row(verticalAlignment = Alignment.CenterVertically) {
             TextButton(
                 enabled = !directory.connecting,
@@ -500,11 +500,11 @@ fun PairingHome(directory: DeviceDirectory, onSettings: () -> Unit) {
 }
 
 @Composable
-fun DeviceList(directory: DeviceDirectory, onClose: () -> Unit) {
+fun DeviceList(directory: DeviceDirectory, onClose: () -> Unit, adding: Boolean = false) {
     var confirm by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(directory.loggedIn) { directory.refresh() }
     AmbientPage {
-        PageHeader(tr("设备列表"), onClose)
+        PageHeader(if (adding) tr("添加设备", "Add device", "デバイスを追加") else tr("设备列表"), onClose)
         Column(
             Modifier.widthIn(max = 564.dp)
                 .fillMaxWidth()
@@ -513,10 +513,11 @@ fun DeviceList(directory: DeviceDirectory, onClose: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(24.dp),
         ) {
             if (!directory.loggedIn) LoginSection(directory)
-            PairActions(directory, onClose)
+            PairActions(directory, showDevices = !adding, onSelected = onClose)
             if (directory.client != null)
                 PairButton(
-                    tr("解除配对", "Unpair", "ペアリングを解除"),
+                    if (adding) tr("解除当前设备配对", "Unpair current device", "現在のデバイスのペアリングを解除")
+                    else tr("解除配对", "Unpair", "ペアリングを解除"),
                     { confirm = true },
                     enabled = !directory.connecting,
                     destructive = true,
@@ -776,7 +777,7 @@ fun AccountSettings(directory: DeviceDirectory) {
 }
 
 @Composable
-private fun pairingMessage(message: String): String =
+internal fun pairingMessage(message: String): String =
     when (message) {
         "登录校验失败。" -> tr(message, "Sign-in verification failed.", "ログインの検証に失敗しました。")
         "登录未完成，请重试。" ->

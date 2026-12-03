@@ -310,6 +310,7 @@ pub(super) fn transcript(session: &Session) -> Result<Transcript, String> {
         messages,
         agents: None,
         model: current_model(&config).map(str::to_owned),
+        reasoning_effort: None,
         warning: truncated.then(|| "历史较长，网页和桌面端显示部分消息。".into()),
         revision: None,
     })
@@ -815,7 +816,7 @@ pub(super) fn run(request: &TurnRequest, turn: &Turn<'_>) -> Result<(), String> 
     let helper_bridge = request
         .helper_tools
         .as_ref()
-        .map(crate::collaboration_bridge::McpBridge::new)
+        .map(crate::orchestration_bridge::McpBridge::new)
         .transpose()?;
     let mut rpc = connect_with_agent(
         &request.cwd,
@@ -939,7 +940,7 @@ pub(super) fn run(request: &TurnRequest, turn: &Turn<'_>) -> Result<(), String> 
         && helper_bridge.is_some()
     {
         format!(
-            "[Naro Smart Team]\n{}\n\n---\n\n{}",
+            "[Naro Orchestration]\n{}\n\n---\n\n{}",
             conn.instructions_text(),
             request.prompt
         )

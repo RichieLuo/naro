@@ -22,12 +22,15 @@ await Promise.all([
   mkdir(stateDir, {recursive: true}),
   mkdir(nativeDir, {recursive: true}),
 ]);
+await writeFile(path.join(nativeDir, "codex-rollout.jsonl"), JSON.stringify({
+  type: "turn_context", payload: {turn_id: "t0", model: "gpt-5.4"},
+}) + "\n");
 
 // Standalone mock CLI supporting Codex, Claude Code, and Antigravity native protocols.
 const mockCliPath = path.join(root, "mock-multi-cli.mjs");
 await writeFile(mockCliPath, `#!/usr/bin/env node
 import {createInterface} from 'node:readline';
-import {appendFileSync, existsSync, mkdirSync} from 'node:fs';
+import {appendFileSync, existsSync, mkdirSync, readFileSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
 const args = process.argv.slice(2);
 const provider = args.includes('app-server') ? 'codex' : args.includes('acp') ? 'antigravity' : 'claude';
@@ -43,6 +46,15 @@ if (args.includes('--version')) {
 }
 if (args.includes('agents')) { console.log('[]'); process.exit(0); }
 let sid = arg('--resume') || (provider === 'codex' ? 'codex-' + randomUUID() : provider === 'antigravity' ? 'agy-' + randomUUID() : randomUUID());
+const codexRollout = process.env.CODEX_HOME + '/codex-rollout.jsonl';
+const alternatePrompt = 'Continue this conversation with another model';
+const alternateReply = 'Codex used the alternate model.';
+let codexModel = 'gpt-5.4';
+const nativeAgyID = 'agy-native-models';
+const nativeAgyPath = process.env.CODEX_HOME + '/native-agy-models.jsonl';
+const nativeAgyTurns = () => existsSync(nativeAgyPath)
+  ? readFileSync(nativeAgyPath, 'utf8').split('\\n').filter(Boolean).map(line => JSON.parse(line)) : [];
+let agyModel = 'agy-pro';
 const finishWhenReleased = (prompt, finish) => {
   if (!prompt.includes('HOLD_LIVE_REPLY') || existsSync(process.env.CODEX_HOME + '/release-' + provider)) {
     finish();
@@ -101,14 +113,20 @@ rl.on('line', line => {
     if (frame.method === 'thread/list') {
       if (frame.params?.parentThreadId) return rpc(frame, {data: []});
       return rpc(frame, {data: [
-        {id: 'codex-hist-1', name: 'Existing Codex Task', cwd: process.env.NAROLINK_TEST_WORKSPACE, updatedAt: 1700000000, model: 'gpt-5.4', preview: 'Start auth fix'},
+        {id: 'codex-hist-1', name: 'Existing Codex Task', cwd: process.env.NAROLINK_TEST_WORKSPACE, path: codexRollout,
+          updatedAt: 1700000000, model: 'gpt-5.4', preview: 'Start auth fix'},
       ]});
     }
     if (frame.method === 'thread/turns/list') {
       return rpc(frame, {data: [{id: 't0', status: 'completed', startedAt: 1700000000, completedAt: 1700000004}]});
     }
     if (frame.method === 'thread/items/list') {
+      const usedAlternate = readFileSync(codexRollout, 'utf8').includes('"alternate-turn"');
       return rpc(frame, {data: [
+        ...(usedAlternate ? [
+          {turnId: 'alternate-turn', item: {type: 'agentMessage', id: 'a1', phase: 'final_answer', text: alternateReply}},
+          {turnId: 'alternate-turn', item: {type: 'userMessage', id: 'u1', content: [{type: 'text', text: alternatePrompt}]}},
+        ] : []),
         {turnId: 't0', item: {type: 'agentMessage', id: 'a0', phase: 'final_answer', text: 'Codex finished initial patch.'}},
         {turnId: 't0', item: {type: 'userMessage', id: 'u0', content: [{type: 'text', text: 'Start auth fix'}]}},
       ]});
@@ -129,10 +147,22 @@ rl.on('line', line => {
     if (frame.method === 'thread/start') return rpc(frame, {thread: {id: sid, model: 'gpt-5.4'}, model: 'gpt-5.4', approvalPolicy: frame.params?.approvalPolicy, sandbox: {type: 'workspaceWrite'}});
     if (frame.method === 'thread/resume') {
       sid = frame.params.threadId;
-      return rpc(frame, {thread: {id: sid, model: 'gpt-5.4'}, model: 'gpt-5.4', approvalPolicy: frame.params?.approvalPolicy, sandbox: {type: 'workspaceWrite'}});
+      codexModel = frame.params.model || 'gpt-5.4';
+      return rpc(frame, {thread: {id: sid, model: codexModel}, model: codexModel, approvalPolicy: frame.params?.approvalPolicy, sandbox: {type: 'workspaceWrite'}});
     }
     if (frame.method === 'turn/start') {
       const text = (frame.params?.input || []).filter(i => i.type === 'text').map(i => i.text).join('\\n');
+      if (text === alternatePrompt) {
+        const turnId = 'alternate-turn';
+        appendFileSync(codexRollout, JSON.stringify({
+          type: 'turn_context', payload: {turn_id: turnId, model: codexModel},
+        }) + '\\n');
+        rpc(frame, {turn: {id: turnId}});
+        notify('turn/started', {threadId: sid, turn: {id: turnId}});
+        notify('item/completed', {threadId: sid, item: {id: 'a1', type: 'agentMessage', text: alternateReply}});
+        notify('turn/completed', {threadId: sid, turn: {id: turnId, status: 'completed'}});
+        return;
+      }
       rpc(frame, {turn: {id: 'turn-1'}});
       notify('turn/started', {threadId: sid, turn: {id: 'turn-1'}});
       if (text.includes('NEED_APPROVAL')) {
@@ -156,27 +186,45 @@ rl.on('line', line => {
     return;
   }
   if (provider === 'antigravity') {
-    const agyOptions = [
-      {id: 'model', category: 'model', currentValue: 'agy-pro', options: [{value: 'agy-pro', name: 'Agy Pro'}]},
+    const agyOptions = () => [
+      {id: 'model', category: 'model', currentValue: agyModel,
+        options: [{value: 'agy-pro', name: 'Agy Pro'}, {value: 'agy-fast', name: 'Agy Fast'}]},
       {id: 'mode', category: 'mode', currentValue: 'default', options: [
         {value: 'default', name: '需要批准'}, {value: 'accept-edits', name: '允许编辑'}
       ]},
     ];
     if (frame.method === 'initialize') return rpc(frame, {protocolVersion: 1, agentCapabilities: {loadSession: true}});
-    if (frame.method === 'session/list') return rpc(frame, {sessions: []});
+    if (frame.method === 'session/list') return rpc(frame, {sessions: existsSync(nativeAgyPath)
+      ? [{sessionId: nativeAgyID, cwd: process.env.NAROLINK_TEST_WORKSPACE, title: 'Native model history'}] : []});
     if (frame.method === 'session/new') {
-      return rpc(frame, {sessionId: sid, configOptions: agyOptions});
+      return rpc(frame, {sessionId: sid, configOptions: agyOptions()});
     }
     if (frame.method === 'session/resume') {
       sid = frame.params.sessionId;
-      return rpc(frame, {sessionId: sid, configOptions: agyOptions});
+      if (sid === nativeAgyID) agyModel = nativeAgyTurns().at(-1).model;
+      return rpc(frame, {sessionId: sid, configOptions: agyOptions()});
+    }
+    if (frame.method === 'session/load' && frame.params.sessionId === nativeAgyID) {
+      const turns = nativeAgyTurns();
+      agyModel = turns.at(-1).model;
+      for (const {prompt, reply} of turns) {
+        for (const [sessionUpdate, text] of [['user_message_chunk', prompt], ['agent_message_chunk', reply]]) {
+          notify('session/update', {sessionId: nativeAgyID, update: {sessionUpdate, content: {type: 'text', text}}});
+        }
+      }
+      return rpc(frame, {configOptions: agyOptions()});
     }
     if (frame.method === 'session/set_config_option' || frame.method === 'session/set_model') {
-      return rpc(frame, {configOptions: agyOptions});
+      if (frame.params.configId === 'model') agyModel = frame.params.value;
+      return rpc(frame, {configOptions: agyOptions()});
     }
     if (frame.method === 'session/prompt') {
       const text = (frame.params?.prompt || []).filter(p => p.type === 'text').map(p => p.text).join('\\n');
-      notify('session/update', {sessionId: sid, update: {sessionUpdate: 'agent_message_chunk', content: {type: 'text', text: 'Antigravity replied: ' + text.slice(-30)}}});
+      const reply = sid === nativeAgyID ? 'Same answer' : 'Antigravity replied: ' + text.slice(-30);
+      if (sid === nativeAgyID) {
+        appendFileSync(nativeAgyPath, JSON.stringify({prompt: text, reply, model: agyModel}) + '\\n');
+      }
+      notify('session/update', {sessionId: sid, update: {sessionUpdate: 'agent_message_chunk', content: {type: 'text', text: reply}}});
       finishWhenReleased(text, () => rpc(frame, {stopReason: 'end_turn'}));
       return;
     }
@@ -301,6 +349,8 @@ try {
   const initialCodex = await clientA.get("/api/sessions/codex");
   assert.equal(initialCodex.sessions.length, 1);
   assert.equal(initialCodex.sessions[0].id, "codex-hist-1");
+  assert.equal(initialCodex.sessions[0].conversation_id, undefined,
+    "importing a native session leaves it ungrouped");
   const histDetail = await clientA.get("/api/sessions/codex/codex-hist-1");
   assert.equal(histDetail.transcript.messages.length, 2);
 
@@ -323,14 +373,21 @@ try {
     s => s.status !== "running", "same-engine model switch complete");
   assert.equal(modelSwitchDone.status, "complete", JSON.stringify(modelSwitchDone));
   assert.equal(modelSwitchDone.session_id, "codex-hist-1", "switching models must preserve the native session");
+  assert.equal(modelSwitchDone.replies[0].model, "gpt-5.4-mini");
   const modelSwitchLog = (await readLog()).slice(beforeModelSwitch);
   assert.ok(modelSwitchLog.some(row => row.frame?.method === "thread/resume"
     && row.frame.params.threadId === "codex-hist-1" && row.frame.params.model === "gpt-5.4-mini"),
   "the selected model must be applied while resuming the original thread");
   assert.ok(!modelSwitchLog.some(row => row.frame?.method === "thread/start"),
     "switching models must not start a new thread");
-  assert.equal((await clientA.get("/api/sessions/codex")).sessions.length, 1,
+  const sameEngineSessions = (await clientA.get("/api/sessions/codex")).sessions;
+  assert.equal(sameEngineSessions.length, 1,
     "switching models must not add a sidebar session");
+  assert.equal(sameEngineSessions[0].conversation_id, undefined,
+    "switching models within one engine leaves the session ungrouped");
+  const modelHistory = (await clientA.get("/api/sessions/codex/codex-hist-1?refresh=true")).transcript;
+  assert.deepEqual(modelHistory.messages.filter(message => message.role === "assistant").map(message => message.model),
+    ["gpt-5.4", "gpt-5.4-mini"]);
 
   // 2. Client A switches to Claude Code on the existing Codex session with an attached PNG image!
   const cmid1 = randomUUID();
@@ -369,20 +426,29 @@ try {
   const claudeList1 = await clientB.get("/api/sessions/claude");
   assert.equal(codexList1.sessions.length, 1);
   assert.deepEqual(codexList1.sessions[0].linked_providers, ["codex", "claude"]);
+  const conversationId = codexList1.sessions[0].conversation_id;
+  assert.ok(conversationId, "the first cross-engine send creates a Naro group");
   assert.equal(claudeList1.sessions.length, 0, "secondary Claude native session must be hidden from sidebar");
+  const reopenedCodex = await clientB.get(historyRoute + "?refresh=true");
+  assert.equal(reopenedCodex.session.conversation_id, conversationId);
+  assert.ok(reopenedCodex.transcript.messages.some(message => message.role === "user" && message.text === "Start auth fix"));
+  assert.ok(reopenedCodex.transcript.messages.some(message =>
+    message.role === "assistant" && message.provider === "claude" && message.text.includes("with screenshot")),
+  "reopening the original Codex row must retain the Claude reply");
 
   // 3. Cross-client continuation: Client B opens the SAME conversation and switches back to Codex (with approval) + queues Antigravity!
   const detailB = await clientB.get("/api/sessions/codex/codex-hist-1?refresh=true");
-  assert.equal(detailB.transcript.messages.filter(m => m.role === "assistant").length, 2);
-  assert.equal(detailB.transcript.messages.filter(m => m.role === "assistant")[1].provider, "claude");
+  assert.equal(detailB.transcript.messages.filter(m => m.role === "assistant").length, 3);
+  assert.equal(detailB.transcript.messages.filter(m => m.role === "assistant").at(-1).provider, "claude");
   assert.ok(detailB.transcript.revision);
   const revalidate = "/api/sessions/codex/codex-hist-1?since=" + encodeURIComponent(detailB.transcript.revision);
   assert.equal((await clientB.get(revalidate)).transcript, null);
 
+  const claudeSession = detailB.session.bindings.claude;
   const r2 = await clientB.post("/api/runs", {
     provider: "codex",
-    conversation_provider: "codex",
-    conversation_session_id: "codex-hist-1",
+    conversation_provider: "claude",
+    conversation_session_id: claudeSession,
     client_message_id: randomUUID(),
     cwd: workspace,
     model: "gpt-5.4",
@@ -394,9 +460,10 @@ try {
   const run2 = JSON.parse(r2.text);
   const waiting = await waitFor(() => clientB.get("/api/runs/" + run2.id), s => Boolean(s.approval), "codex approval");
   assert.equal((await clientA.get(revalidate)).active?.id, run2.id);
-  const claudeSession = detailB.session.bindings.claude;
   const linkedHistory = await clientA.get("/api/sessions/claude/" + encodeURIComponent(claudeSession));
   assert.equal(linkedHistory.session.id, "codex-hist-1");
+  assert.equal(linkedHistory.session.conversation_id, conversationId,
+    "a grouped native session resolves to its existing Naro group");
   assert.equal(linkedHistory.active?.id, run2.id, "linked history must find the current run using the canonical conversation");
   assert.equal(linkedHistory.active.active_provider, "codex");
 
@@ -431,7 +498,7 @@ try {
   const updated = await clientB.get(revalidate);
   assert.equal(updated.active, null);
   assert.notEqual(updated.transcript.revision, detailB.transcript.revision);
-  assert.equal(updated.transcript.messages.filter(m => m.role === "assistant").length, 4);
+  assert.equal(updated.transcript.messages.filter(m => m.role === "assistant").length, 5);
 
   // 4. Restart host cleanly! Verify persisted associations, unified transcript, and Antigravity resume!
   await stopHost();
@@ -440,12 +507,13 @@ try {
 
   const restoredSessions = await clientA.get("/api/sessions/codex");
   assert.equal(restoredSessions.sessions.length, 1);
+  assert.equal(restoredSessions.sessions[0].conversation_id, conversationId);
   assert.deepEqual(Object.keys(restoredSessions.sessions[0].bindings).sort(), ["antigravity", "claude", "codex"]);
   const agySid = restoredSessions.sessions[0].bindings.antigravity;
 
   const restoredDetail = await clientA.get("/api/sessions/codex/codex-hist-1?refresh=true");
   const asstProviders = restoredDetail.transcript.messages.filter(m => m.role === "assistant").map(m => m.provider);
-  assert.deepEqual(asstProviders, ["codex", "claude", "codex", "antigravity"]);
+  assert.deepEqual(asstProviders, ["codex", "codex", "claude", "codex", "antigravity"]);
 
   // Resume Antigravity after restart and verify session/resume used persisted agySid!
   const logBeforeResume = (await readLog()).length;
@@ -486,9 +554,12 @@ try {
       await page.locator("#session-list .session").first().waitFor();
       assert.equal(await page.locator("#session-list .session").count(), 1);
       await page.locator("#session-list .session").first().click();
-      await page.locator("#messages .message-meta").getByText("Codex · gpt-5.4").first().waitFor();
-      await page.locator("#messages .message-meta").getByText("Claude Code · claude-sonnet-4-6").waitFor();
-      await page.locator("#messages .message-meta").getByText("Antigravity · agy-pro").first().waitFor();
+      const changes = page.locator("#messages .model-change");
+      await changes.getByText("模型已从 GPT-5.4 切换为 gpt-5.4-mini", {exact: true}).waitFor();
+      await changes.getByText("模型已从 gpt-5.4-mini 切换为 Claude Sonnet 4.6", {exact: true}).waitFor();
+      await changes.getByText("模型已从 GPT-5.4 切换为 Agy Pro", {exact: true}).waitFor();
+      assert.equal(await changes.count(), 4);
+      assert.equal(await page.locator(".message-meta").count(), 0);
       await page.locator("#models").click();
       await page.locator('.model-engine-choice[data-engine="codex"]').waitFor();
       await page.locator('.model-engine-choice[data-engine="claude"]').waitFor();
@@ -504,6 +575,35 @@ try {
       await browser.close();
     }
   }
+
+  // ACP history only includes the current model. Naro recovers the model of each
+  // observed turn, including repeated prompts with an identical response.
+  const repeatedPrompt = "Repeat this exact request";
+  await writeFile(path.join(nativeDir, "native-agy-models.jsonl"),
+    JSON.stringify({prompt: repeatedPrompt, reply: "Same answer", model: "agy-pro"}) + "\n");
+  const nativeAgyHistory = "/api/sessions/antigravity/agy-native-models";
+  const nativeHistoryModels = async () => (await clientA.get(nativeAgyHistory + "?refresh=true"))
+    .transcript.messages.filter(message => message.role === "assistant").map(message => message.model);
+  await clientA.get("/api/sessions/antigravity?refresh=true");
+  assert.deepEqual(await nativeHistoryModels(), ["agy-pro"]);
+  const agySwitch = await clientA.post("/api/runs", {
+    provider: "antigravity",
+    conversation_provider: "antigravity",
+    conversation_session_id: "agy-native-models",
+    model: "agy-fast",
+    prompt: repeatedPrompt,
+    cwd: workspace,
+  });
+  assert.equal(agySwitch.status, 200, agySwitch.text);
+  const agySwitchId = JSON.parse(agySwitch.text).id;
+  const agySwitchDone = await waitFor(() => clientA.get("/api/runs/" + agySwitchId),
+    s => s.status !== "running", "Antigravity model switch");
+  assert.equal(agySwitchDone.status, "complete", JSON.stringify(agySwitchDone));
+  assert.deepEqual(await nativeHistoryModels(), ["agy-pro", "agy-fast"]);
+  await stopHost();
+  startHost();
+  await waitFor(() => fetch(origin + "/api/access").then(r => r.json()), v => v && "paired" in v, "restarted host ready");
+  assert.deepEqual(await nativeHistoryModels(), ["agy-pro", "agy-fast"]);
 
   const browserCheck = process.env.PLAYWRIGHT_MODULE ? ", Chrome UI" : "";
   console.log(`PASS: Multi-engine E2E (Naro host, simulated CLIs, active and queued turns, restart${browserCheck})`);

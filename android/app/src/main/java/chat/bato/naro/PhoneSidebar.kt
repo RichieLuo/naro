@@ -23,6 +23,7 @@ import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -30,6 +31,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 // Only a drag in the transcript may open the sidebar. Sliders, images, the composer and
 // selection gestures retain ownership of their own touch streams.
@@ -77,10 +79,12 @@ internal fun PhoneSidebar(
         }
     }
     BoxWithConstraints(Modifier.fillMaxSize().clipToBounds()) {
-        val width = minOf(maxWidth * .88f, 336.dp)
+        val phone = LocalConfiguration.current.smallestScreenWidthDp < 600
+        val drawerWidth = minOf(maxWidth * .88f, 336.dp)
+        val width = if (phone) maxWidth else drawerWidth
         val px = with(LocalDensity.current) { width.toPx() }
         val gesture =
-            if (!enabled) Modifier
+            if (!enabled || px <= 0f) Modifier
             else
                 Modifier.pointerInput(open, px) {
                     awaitEachGesture {
@@ -105,21 +109,25 @@ internal fun PhoneSidebar(
                                 tracker.addPosition(touch.uptimeMillis, touch.position)
                                 val dx = (touch.position.x - down.position.x) * sign
                                 val dy = abs(touch.position.y - down.position.y)
+                                val isHorizontal = dx >= dy * 1.5f
+                                if (!open && dy >= 12.dp.toPx() && !isHorizontal) break
                                 if (!touch.pressed) {
                                     if (claimed) {
                                         val velocity = tracker.calculateVelocity().x * sign
                                         val momentum = (velocity * .18f).coerceIn(-px / 2, px / 2)
                                         val threshold =
-                                            if (open) px / 2 else minOf(80.dp.toPx(), px * .28f)
-                                        commit = dx >= 24.dp.toPx() && dx + momentum >= threshold
+                                            if (open) drawerWidth.toPx() / 2
+                                            else minOf(80.dp.toPx(), drawerWidth.toPx() * .28f)
+                                        val minimumTravel = if (open) 24.dp else 36.dp
+                                        commit = dx >= minimumTravel.toPx() && dx + momentum >= threshold
                                         touch.consume()
                                     }
                                     break
                                 }
                                 if (!claimed) {
                                     if (dx < -12.dp.toPx() || (dy > 18.dp.toPx() && dy > dx)) break
-                                    val min = if (open) 12.dp else 10.dp
-                                    if (dx < min.toPx() || dx < dy * (if (open) 1.5f else 1.25f))
+                                    val minimumDistance = if (open) 12.dp else 16.dp
+                                    if (dx < minimumDistance.toPx() || !isHorizontal)
                                         continue
                                     claimed = true
                                     dragging = true
@@ -141,9 +149,11 @@ internal fun PhoneSidebar(
                 .then(gesture)
         ) {
             CompositionLocalProvider(LocalSwipeArea provides area) {
-                Box(if (open) Modifier.clearAndSetSemantics {} else Modifier) { content() }
+                Box(if (open) Modifier.clearAndSetSemantics {} else Modifier) {
+                    content()
+                }
             }
-            if (open || progress > 0f) {
+            if (!phone && (open || progress > 0f)) {
                 val closeLabel = tr("收起会话列表")
                 Box(
                     Modifier.fillMaxSize()
@@ -164,11 +174,13 @@ internal fun PhoneSidebar(
                     .layout { measurable, constraints ->
                         val child = measurable.measure(constraints)
                         layout(child.width, child.height) {
-                            if (open || progress > 0f) child.place(0, 0)
+                            val offset = (progress * child.width).roundToInt()
+                            if (offset > 0) child.place(offset - child.width, 0)
                         }
                     }
-                    .graphicsLayer { translationX = (progress - 1) * px }
+                    .then(if (!open) Modifier.clearAndSetSemantics {} else Modifier)
                     .background(colors.paper)
+                    .pointerInput(Unit) { awaitPointerEventScope { while (true) awaitPointerEvent() } }
             ) {
                 panel()
             }

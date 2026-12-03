@@ -1313,6 +1313,218 @@ fn format_git_error(prefix: &str, output: &GitOutput) -> String {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeInfo {
+    pub path: PathBuf,
+    pub branch: String,
+    pub base_commit: String,
+    pub repo_root: PathBuf,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeDiff {
+    pub files: Vec<String>,
+    pub added: usize,
+    pub removed: usize,
+    pub diff: String,
+    pub truncated: bool,
+}
+
+fn sanitize_worktree_slug(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if matches!(ch, '-' | '_' | ' ' | '/') && !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+        if out.len() >= 36 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_owned();
+    if trimmed.is_empty() {
+        "worker".into()
+    } else {
+        trimmed
+    }
+}
+
+/// Create an isolated Git worktree for a parallel orchestration worker.
+pub fn worktree_create(cwd: &Path, slug: &str, base_dir: &Path) -> Result<WorktreeInfo, String> {
+    let root_out = run_git(cwd, &["rev-parse", "--show-toplevel"], RunOptions::read_only())?;
+    if !root_out.success {
+        return Err("当前目录不是 Git 仓库，无法创建独立 Worktree".into());
+    }
+    let repo_root = PathBuf::from(String::from_utf8_lossy(&root_out.stdout).trim());
+    let head_out = run_git(&repo_root, &["rev-parse", "HEAD"], RunOptions::read_only())?;
+    if !head_out.success {
+        return Err(format_git_error("无法读取当前仓库 HEAD（请先完成至少一次提交）", &head_out));
+    }
+    let base_commit = String::from_utf8_lossy(&head_out.stdout).trim().to_owned();
+    let short_id = &uuid::Uuid::new_v4().simple().to_string()[..6];
+    let clean = sanitize_worktree_slug(slug);
+    let branch = format!("naro/{clean}-{short_id}");
+    let dir_name = format!("{clean}-{short_id}");
+    std::fs::create_dir_all(base_dir)
+        .map_err(|e| format!("无法创建 Worktree 目录：{e}"))?;
+    let path = base_dir.join(dir_name);
+    let path_str = path.to_string_lossy().into_owned();
+    let out = run_git(
+        &repo_root,
+        &["worktree", "add", "-b", &branch, &path_str, &base_commit],
+        RunOptions::local_write(),
+    )?;
+    if !out.success {
+        return Err(format_git_error("创建 Git Worktree 失败", &out));
+    }
+    Ok(WorktreeInfo {
+        path,
+        branch,
+        base_commit,
+        repo_root,
+    })
+}
+
+/// Summarize uncommitted + committed changes in a worker's worktree against `base_commit`.
+pub fn worktree_diff(worktree_path: &Path, base_commit: &str) -> Result<WorktreeDiff, String> {
+    if !worktree_path.is_dir() {
+        return Err("Worktree 目录已不存在".into());
+    }
+    let mut files = Vec::new();
+    let name_out = run_git(
+        worktree_path,
+        &["diff", "--name-only", base_commit],
+        RunOptions::read_only(),
+    )?;
+    if name_out.success {
+        for line in String::from_utf8_lossy(&name_out.stdout).lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                files.push(trimmed.to_owned());
+            }
+        }
+    }
+    let untracked_out = run_git(
+        worktree_path,
+        &["ls-files", "--others", "--exclude-standard"],
+        RunOptions::read_only(),
+    )?;
+    if untracked_out.success {
+        for line in String::from_utf8_lossy(&untracked_out.stdout).lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() && !files.iter().any(|f| f == trimmed) {
+                files.push(trimmed.to_owned());
+            }
+        }
+    }
+    let diff_out = run_git(
+        worktree_path,
+        &["diff", "--no-color", base_commit],
+        RunOptions::read_only(),
+    )?;
+    let raw_diff = String::from_utf8_lossy(&diff_out.stdout).into_owned();
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    for line in raw_diff.lines() {
+        if line.starts_with('+') && !line.starts_with("+++") {
+            added += 1;
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            removed += 1;
+        }
+    }
+    let truncated = raw_diff.len() > MAX_DIFF_BYTES;
+    let diff = if truncated {
+        let mut end = MAX_DIFF_BYTES;
+        while end > 0 && !raw_diff.is_char_boundary(end) {
+            end -= 1;
+        }
+        raw_diff[..end].to_owned()
+    } else {
+        raw_diff
+    };
+    Ok(WorktreeDiff {
+        files,
+        added,
+        removed,
+        diff,
+        truncated,
+    })
+}
+
+/// Commit any dirty files in the worker's worktree and merge its branch into the main repository.
+pub fn worktree_merge(
+    repo_root: &Path,
+    worktree_path: &Path,
+    branch: &str,
+    commit_message: &str,
+) -> Result<String, String> {
+    if worktree_path.is_dir() {
+        let status_out = run_git(
+            worktree_path,
+            &["status", "--porcelain"],
+            RunOptions::read_only(),
+        )?;
+        if status_out.success && !String::from_utf8_lossy(&status_out.stdout).trim().is_empty() {
+            let add = run_git(worktree_path, &["add", "-A"], RunOptions::local_write())?;
+            if !add.success {
+                return Err(format_git_error("暂存 Worktree 变更失败", &add));
+            }
+            let msg = if commit_message.trim().is_empty() {
+                format!("Naro worker changes ({branch})")
+            } else {
+                commit_message.trim().to_owned()
+            };
+            let commit = run_git(
+                worktree_path,
+                &["commit", "-m", &msg],
+                RunOptions::local_write(),
+            )?;
+            if !commit.success {
+                return Err(format_git_error("提交 Worktree 变更失败", &commit));
+            }
+        }
+    }
+    let merge = run_git(
+        repo_root,
+        &["merge", "--no-ff", branch, "-m", &format!("Merge {branch}")],
+        RunOptions::local_write(),
+    )?;
+    if !merge.success {
+        let _ = run_git(repo_root, &["merge", "--abort"], RunOptions::local_write());
+        return Err(format_git_error("合并分支存在冲突，已自动中止合并", &merge));
+    }
+    Ok(format!("已将分支 {branch} 合并到当前分支"))
+}
+
+/// Remove an isolated worker worktree and optionally delete its branch.
+pub fn worktree_remove(
+    repo_root: &Path,
+    worktree_path: &Path,
+    branch: Option<&str>,
+    delete_branch: bool,
+) -> Result<(), String> {
+    if worktree_path.exists() {
+        let path_str = worktree_path.to_string_lossy().into_owned();
+        let out = run_git(
+            repo_root,
+            &["worktree", "remove", "--force", &path_str],
+            RunOptions::local_write(),
+        )?;
+        if !out.success {
+            let _ = std::fs::remove_dir_all(worktree_path);
+            let _ = run_git(repo_root, &["worktree", "prune"], RunOptions::local_write());
+        }
+    }
+    if delete_branch
+        && let Some(branch) = branch
+        && !branch.is_empty()
+    {
+        let _ = run_git(repo_root, &["branch", "-D", branch], RunOptions::local_write());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

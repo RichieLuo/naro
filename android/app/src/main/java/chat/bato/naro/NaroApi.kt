@@ -6,7 +6,12 @@ import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -17,6 +22,15 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.json.JSONTokener
+
+internal data class UsageSnapshot(val report: JSONObject, val updated: Long) {
+    companion object {
+        val endpoints = listOf("/api/usage") + sidebarProviders.map { "/api/quotas/$it" }
+
+        fun valid(endpoint: String, report: JSONObject): Boolean =
+            report.optJSONArray(if (endpoint == "/api/usage") "windows" else "limits") != null
+    }
+}
 
 class NaroHttpError(
     val status: Int,
@@ -200,6 +214,50 @@ internal constructor(
 
     suspend fun post(path: String, body: JSONObject = JSONObject()): JSONObject =
         request("POST", path, body)
+
+    suspend fun patch(path: String, body: JSONObject = JSONObject()): JSONObject =
+        request("PATCH", path, body)
+
+    suspend fun delete(path: String): JSONObject = request("DELETE", path)
+
+    private val usageRequestScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val usageRequests = mutableMapOf<Pair<String, String>, Deferred<UsageSnapshot>>()
+
+    internal fun cachedUsageReports(scope: String) = vault.usageReports(address, scope)
+
+    internal suspend fun loadUsageReport(path: String, scope: String): UsageSnapshot {
+        currentCoroutineContext().ensureActive()
+        val key = scope to path
+        // A lifecycle change cancels the view's wait, not the shared one-shot request.
+        val pending = synchronized(usageRequests) {
+            usageRequests[key] ?: usageRequestScope.async(start = CoroutineStart.LAZY) {
+                val report = get(path)
+                if (!UsageSnapshot.valid(path, report))
+                    throw IOException("电脑端返回的数据无效，请更新目标电脑上的 Naro。")
+                val snapshot = UsageSnapshot(report, System.currentTimeMillis())
+                if (!vault.rememberUsageReport(address, scope, path, snapshot))
+                    throw CancellationException("Device session changed")
+                snapshot
+            }.also { task ->
+                usageRequests[key] = task
+                task.invokeOnCompletion {
+                    synchronized(usageRequests) {
+                        if (usageRequests[key] === task) usageRequests.remove(key)
+                    }
+                }
+            }
+        }
+        return pending.await()
+    }
+
+    internal fun forgetUsageReports(scope: String) = vault.forgetUsageReports(scope)
+
+    internal fun invalidateCodexQuota(scope: String): UsageSnapshot? {
+        synchronized(usageRequests) {
+            usageRequests.remove(scope to "/api/quotas/codex")?.cancel()
+        }
+        return vault.invalidateCodexQuota(address, scope)
+    }
 
     fun events(path: String): Flow<JSONObject> = callbackFlow {
         val used = credential

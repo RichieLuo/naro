@@ -1,12 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod collaboration;
-mod collaboration_bridge;
 mod desktop;
 mod engine;
 mod file_preview;
 mod fs_browse;
 mod git;
+mod orchestration;
+mod orchestration_bridge;
 mod service;
 mod settings;
 mod syntax;
@@ -15,9 +15,12 @@ mod web;
 
 fn main() {
     // Tool transport must never start updates, the UI, or the ordinary HTTP host.
-    if std::env::args().nth(1).as_deref() == Some("--collaboration-mcp") {
-        if let Err(problem) = collaboration_bridge::run_stdio() {
-            eprintln!("Naro helper bridge: {problem}");
+    if matches!(
+        std::env::args().nth(1).as_deref(),
+        Some("--orchestration-mcp" | "--collaboration-mcp")
+    ) {
+        if let Err(problem) = orchestration_bridge::run_stdio() {
+            eprintln!("Naro orchestration bridge: {problem}");
             std::process::exit(1);
         }
         return;

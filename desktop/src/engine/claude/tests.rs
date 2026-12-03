@@ -2,6 +2,23 @@ use super::*;
 use std::cell::RefCell;
 
 #[test]
+fn catalog_uses_concrete_display_names_for_resolved_aliases() {
+    let id = "claude-opus-5-5";
+    let mut row = json!({"value":"opus", "displayName":"Opus", "resolvedModel":id,
+        "description":"Opus 5.5 · Best for everyday, complex tasks · $4/$20 per Mtok"});
+    assert_eq!(model_label(&row, id), "Opus 5.5");
+    row["description"] = json!("Opus 5.5 is available");
+    assert_eq!(model_label(&row, id), "Opus");
+    row["displayName"] = json!("Enterprise model");
+    assert_eq!(model_label(&row, id), "Enterprise model");
+    row["displayName"] = json!(" ");
+    assert_eq!(model_label(&row, id), id);
+    row["value"] = json!("default");
+    row["displayName"] = json!("Default (recommended)");
+    assert_eq!(model_label(&row, id), id);
+}
+
+#[test]
 fn streams_thinking_and_tools_without_repeating_text_or_exposing_signatures() {
     let cancel = AtomicBool::new(false);
     let work = RefCell::new(Work::default());
@@ -407,16 +424,17 @@ fn helper_mcp_is_per_run_and_never_enabled_for_materials_only() {
     }))
     .unwrap();
     assert!(helper_bridge(&request).unwrap().is_none());
-    request.helper_tools = Some(crate::collaboration::ToolConnection {
+    request.helper_tools = Some(crate::orchestration::ToolConnection {
         endpoint: "http://127.0.0.1:9/tools".into(),
         token: "per-run-test-secret".into(),
+        role: crate::orchestration::ToolRole::Coordinator,
         instructions: String::new(),
     });
     let bridge = helper_bridge(&request).unwrap().unwrap();
     let config: Value = serde_json::from_str(&bridge.claude_config()).unwrap();
     assert_eq!(
-        config["mcpServers"][crate::collaboration_bridge::MCP_SERVER_NAME]["args"],
-        json!(["--collaboration-mcp"])
+        config["mcpServers"][crate::orchestration_bridge::MCP_SERVER_NAME]["args"],
+        json!(["--orchestration-mcp"])
     );
     assert!(!config.to_string().contains("per-run-test-secret"));
     assert!(
