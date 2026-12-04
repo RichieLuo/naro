@@ -47,7 +47,7 @@ let browser;
 before(async () => { browser = await chromium.launch({headless: true, channel: "chrome"}); });
 after(async () => { await browser?.close(); });
 
-test("Web separates chat from live routing flow across global, session and historical routing", async t => {
+test("Web moves and closes conversation tabs with shared chat and routing state", async t => {
   const requests = {routingGlobal: [], routingUpserts: [], routingDeletes: [], patches: [], runs: [], reads: []};
   const firstRun = Promise.withResolvers();
   let unreadReply = null;
@@ -263,6 +263,19 @@ test("Web separates chat from live routing flow across global, session and histo
   const chat = page.locator("#conversation");
   const chatTab = page.locator("#chat-tab");
   const routingTab = page.getByRole("tab", {name: "路由组"});
+  const panes = page.locator("#conversation-panes");
+  const layoutMenu = page.locator("#conversation-layout");
+  const paneSplit = axis => page.waitForFunction(value =>
+    (document.querySelector("#conversation-panes").dataset.split || "") === value, axis);
+  const dockRouting = async side => {
+    const bounds = await panes.boundingBox();
+    const point = side === "right" ? {x: bounds.width - 25, y: bounds.height / 2}
+      : {x: bounds.width / 2, y: bounds.height - 25};
+    await routingTab.dragTo(panes, {targetPosition: point});
+    await paneSplit(side === "right" ? "horizontal" : "vertical");
+  };
+  const routingPane = page.locator("#routing-view");
+  const divider = page.getByRole("separator", {name: "调整分屏大小"});
   const monitor = page.locator("#routing-monitor");
   const prompt = page.locator("#prompt");
 
@@ -272,6 +285,7 @@ test("Web separates chat from live routing flow across global, session and histo
   await sessionSelect.waitFor();
   assert.equal(await sessionSelect.inputValue(), "inherit");
   assert.equal(await routingTab.count(), 0);
+  assert.equal(await layoutMenu.isHidden(), true);
   assert.equal(await monitor.isHidden(), true);
 
   // Open routing groups dialog -> configure Group 1 ("难易分流-主组") + Group 2 ("轻量专线组") + set Global active!
@@ -321,6 +335,7 @@ test("Web separates chat from live routing flow across global, session and histo
   // With a global group, chat stays selected and the graph is a separate panel.
   await routingTab.waitFor();
   assert.equal(await chatTab.getAttribute("aria-selected"), "true");
+  assert.equal(await chatTab.locator("#chat-path").isHidden(), true);
   assert.equal(await monitor.isHidden(), true);
   assert.match(await page.locator("#model-summary").textContent(), /路由: 难易分流-主组.*GPT-5\.4/);
   await prompt.fill("Design multi-engine architecture");
@@ -335,16 +350,17 @@ test("Web separates chat from live routing flow across global, session and histo
   await monitor.locator(".rt-scope-pill").getByText("全局").waitFor();
   assert.equal(await monitor.locator(".rt-accts > li").count(), 4);
   assert.equal(await chat.isHidden(), true);
-  assert.equal(await prompt.isHidden(), true);
+  assert.equal(await prompt.isVisible(), true);
+  assert.equal(await prompt.inputValue(), "Design multi-engine architecture");
   assert.equal(await monitor.getByRole("button", {name: "收起"}).count(), 0);
   await routingTab.press("Home");
   assert.equal(await prompt.inputValue(), "Design multi-engine architecture");
   assert.equal(await chat.evaluate(node => node.scrollTop), 140);
   assert.equal(await monitor.isHidden(), true);
 
-  // Turn 1 stays on the routing tab from classification through completion.
-  await page.locator("#compose-action").click();
+  // The shared composer can send directly from the routing tab.
   await routingTab.click();
+  await page.locator("#compose-action").click();
   await page.locator('#routing-monitor[data-phase="classifying"]').waitFor();
   firstRun.resolve();
   await monitor.locator(".rt-accts > li.on").getByText("Claude Opus 4.6").waitFor();
@@ -358,12 +374,52 @@ test("Web separates chat from live routing flow across global, session and histo
   assert.deepEqual(requests.reads, [{unread_reply: "run-1"}]);
   assert.equal(requests.runs[0].routing_mode, "inherit");
 
-  // Turn 2 (fallback timeout) -> default row highlighted + report shows 已回退!
+  // Split mode keeps both panes live and uses the same draft and send action.
   await page.locator("#prompt").fill("trigger fallback timeout");
+  await routingTab.dragTo(chatTab);
+  assert.equal(await page.locator("#conversation-tabs .conversation-tab-item").first().getAttribute("id"), "routing-tab-item");
+  await dockRouting("right");
+  assert.equal(await page.locator("#conversation-routing-tabs #routing-tab").count(), 1);
+  assert.equal(await page.locator("#chat-group-tabs #chat-tab").count(), 1);
+  assert.equal(await prompt.inputValue(), "trigger fallback timeout");
+  await chat.waitFor();
+  await monitor.waitFor();
+  const [leftBefore, rightBefore, handle] = await Promise.all(
+    [chat, routingPane, divider].map(locator => locator.boundingBox()));
+  assert.ok(leftBefore.x + leftBefore.width <= handle.x + 1);
+  assert.ok(handle.x + handle.width <= rightBefore.x + 1);
+  const handleX = handle.x + handle.width / 2;
+  const handleY = handle.y + handle.height / 2;
+  await page.mouse.move(handleX, handleY);
+  await page.mouse.down();
+  await page.mouse.move(handleX - 155, handleY, {steps: 5});
+  await page.mouse.up();
+  await page.waitForFunction(() => Number(localStorage.getItem("narolink.conversation-split")) < 0.49
+    && Number(localStorage.getItem("narolink.conversation-split")) > 0);
+  const [leftAfter, rightAfter] = await Promise.all([chat.boundingBox(), routingPane.boundingBox()]);
+  assert.ok(leftAfter.width < leftBefore.width - 120 && rightAfter.width > rightBefore.width + 120);
+  await divider.focus();
+  await divider.press("Home");
+  assert.ok(Math.abs((await chat.boundingBox()).width - 220) <= 1);
+  await divider.press("End");
+  assert.ok(Math.abs((await routingPane.boundingBox()).width - 220) <= 1);
+  assert.ok(await routingPane.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+  await divider.press("ArrowLeft");
+  assert.ok((await routingPane.boundingBox()).width >= 238);
+
+  await dockRouting("bottom");
+  const [upper, lower] = await Promise.all([chat.boundingBox(), routingPane.boundingBox()]);
+  assert.ok(upper.y + upper.height < lower.y);
+  await divider.focus();
+  await divider.press("ArrowUp");
+  assert.ok((await routingPane.boundingBox()).height > lower.height);
+
   await page.locator("#compose-action").click();
   await page.locator(".routing-meta.is-fallback").getByText(/\[难易分流-主组\] 路由回退（分类超时）.*Codex.*GPT-5\.4/).waitFor();
-  await routingTab.click();
   await monitor.locator(".rt-report").getByText("已回退").waitFor();
+  await routingTab.dragTo(chatTab);
+  await paneSplit("");
+  assert.equal(await chat.isHidden(), true);
   await chatTab.click();
 
   // Switch this session to dedicated Group 2 ("轻量专线组") via model panel!
@@ -387,12 +443,21 @@ test("Web separates chat from live routing flow across global, session and histo
   assert.equal(requests.runs[2].routing_mode, "group");
   assert.equal(requests.runs[2].routing_group_id, group2Id);
 
-  await routingTab.click();
+  await dockRouting("right");
   await monitor.locator(".rt-report-item").getByText(/Antigravity · Agy Flash/).waitFor();
+  assert.ok(Math.abs((await routingPane.boundingBox()).width - 240) <= 2);
   await monitor.locator(".rt-wires path").first().waitFor({state: "attached"});
   const wireCount = await monitor.locator(".rt-wires path").count();
   assert.ok(wireCount >= 3, `Expected >= 3 SVG wires, got ${wireCount}`);
   assert.equal(await page.locator("#routing-monitor .rt-report-item").count(), 3);
+
+  await page.getByRole("button", {name: "关闭路由组标签"}).click();
+  assert.equal(await routingTab.count(), 0);
+  await paneSplit("");
+  await layoutMenu.locator("summary").click();
+  await layoutMenu.getByRole("button", {name: "打开路由组标签"}).click();
+  await monitor.waitFor();
+  await dockRouting("right");
 
   // Optional visual inspection screenshot if requested via env var
   if (process.env.ROUTING_SCREENSHOT_PATH) {
@@ -401,10 +466,19 @@ test("Web separates chat from live routing flow across global, session and histo
 
   // Both tabs stay usable on a narrow screen, and turning routing off retains the report.
   await page.setViewportSize({width: 320, height: 700});
+  await paneSplit("");
+  assert.equal(await routingTab.getAttribute("aria-selected"), "true");
+  assert.equal(await prompt.isVisible(), true);
   const [titleBounds, routeBounds, menuBounds] = await Promise.all(
     [chatTab, routingTab, page.locator("#session-more")].map(tab => tab.boundingBox()));
   assert.ok(titleBounds.width > 0 && titleBounds.x + titleBounds.width <= routeBounds.x);
   assert.ok(routeBounds.x + routeBounds.width <= menuBounds.x);
+  await layoutMenu.locator("summary").click();
+  await layoutMenu.getByRole("button", {name: "关闭当前标签"}).click();
+  assert.equal(await routingTab.count(), 0);
+  await layoutMenu.locator("summary").click();
+  await layoutMenu.getByRole("button", {name: "打开路由组标签"}).click();
+  await monitor.waitFor();
   await chatTab.click();
   await page.locator("#models").click();
   await Promise.all([routingSaved(), sessionSelect.selectOption("off")]);
