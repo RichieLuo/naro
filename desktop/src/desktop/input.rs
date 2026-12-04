@@ -18,6 +18,14 @@ use winit::{
     window::WindowId,
 };
 
+pub(super) fn retain_viewport_size_while_minimized(input: &mut egui::RawInput) {
+    // A minimized Windows window can report a small client area.
+    // Clearing screen_rect tells egui to reuse the last layout size and preserve panel widths.
+    if input.viewport().minimized == Some(true) {
+        input.screen_rect = None;
+    }
+}
+
 type ClipboardImage = Result<ImageAttachment, String>;
 pub(super) const CLIPBOARD_IMAGE_NAME: &str = "剪贴板图片.png";
 
@@ -292,6 +300,46 @@ pub(super) fn send_shortcut(events: &mut Vec<egui::Event>, composing: &mut bool)
 mod tests {
     use super::*;
     use egui::{Event, ImeEvent, Key, Modifiers};
+
+    #[test]
+    fn minimized_viewport_preserves_sidebar_width() {
+        use egui::{Pos2, Rect, containers::panel::PanelState, vec2};
+
+        let ctx = egui::Context::default();
+        let sidebar = Id::new("sidebar");
+        let window_size = vec2(1160., 792.);
+        let resized_width = 360.;
+        ctx.data_mut(|data| {
+            data.insert_persisted(
+                sidebar,
+                PanelState {
+                    rect: Rect::from_min_size(Pos2::ZERO, vec2(resized_width, window_size.y)),
+                },
+            );
+        });
+
+        let render = |size, minimized| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&input.viewport_id)
+                .unwrap()
+                .minimized = Some(minimized);
+            retain_viewport_size_while_minimized(&mut input);
+            let _ = ctx.run(input, |ctx| {
+                egui::SidePanel::left(sidebar).show(ctx, |ui| ui.take_available_width());
+            });
+            PanelState::load(&ctx, sidebar).unwrap().rect.width()
+        };
+
+        assert_eq!(render(window_size, false), resized_width);
+        render(vec2(160., 28.), true);
+        assert_eq!(render(window_size, false), resized_width);
+        assert_eq!(render(vec2(300., window_size.y), false), 300.);
+    }
 
     fn enter(modifiers: Modifiers, repeat: bool) -> Event {
         Event::Key {

@@ -500,6 +500,7 @@ impl eframe::App for Desktop {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        input::retain_viewport_size_while_minimized(input);
         self.chat_menu.filter_input(ctx, input);
     }
 
