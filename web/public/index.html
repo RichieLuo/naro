@@ -156,14 +156,35 @@
     <main class="main" id="chat-page">
       <header class="topbar">
         <button class="icon mobile-only" id="open-drawer" type="button" aria-label="打开会话列表" aria-controls="rail" aria-expanded="false" data-i18n-attrs="aria-label"><span class="menu-mark" aria-hidden="true"></span></button>
-        <div class="conversation-tabs" id="conversation-tabs" aria-label="会话视图" data-i18n-attrs="aria-label">
-          <div class="top-title" id="chat-tab">
-            <strong id="chat-title">Naro</strong>
-            <div class="top-details" id="chat-details" hidden>
-              <span id="active-provider"></span><span id="chat-path" hidden></span>
+        <div class="conversation-header-tabs">
+          <div class="conversation-tabs" id="conversation-tabs" aria-label="会话视图" data-i18n-attrs="aria-label">
+            <div class="conversation-tab-item" id="chat-tab-item">
+              <div class="top-title" id="chat-tab">
+                <strong id="chat-title">Naro</strong>
+                <div class="top-details" id="chat-details" hidden>
+                  <span id="active-provider"></span><span id="chat-path" hidden></span>
+                </div>
+              </div>
+              <button class="conversation-tab-close" id="chat-tab-close" type="button" aria-label="关闭聊天标签" title="关闭聊天标签" data-i18n-attrs="aria-label title" hidden>×</button>
+            </div>
+            <div class="conversation-tab-item" id="routing-tab-item" hidden>
+              <button class="routing-tab" id="routing-tab" type="button" role="tab" aria-controls="routing-view" aria-selected="false" tabindex="-1" data-i18n>路由组</button>
+              <button class="conversation-tab-close" id="routing-tab-close" type="button" aria-label="关闭路由组标签" title="关闭路由组标签" data-i18n-attrs="aria-label title" hidden>×</button>
             </div>
           </div>
-          <button class="routing-tab" id="routing-tab" type="button" role="tab" aria-controls="routing-view" aria-selected="false" tabindex="-1" hidden data-i18n>路由组</button>
+          <details class="conversation-layout" id="conversation-layout" hidden>
+            <summary aria-label="标签布局" title="标签布局" data-i18n-attrs="aria-label title">⋯</summary>
+            <div class="conversation-layout-menu">
+              <button type="button" data-tab-action="chat" data-i18n>打开聊天标签</button>
+              <button type="button" data-tab-action="routing" data-i18n>打开路由组标签</button>
+              <button type="button" data-tab-action="left" data-i18n>向左分屏</button>
+              <button type="button" data-tab-action="right" data-i18n>向右分屏</button>
+              <button type="button" data-tab-action="top" data-i18n>向上分屏</button>
+              <button type="button" data-tab-action="bottom" data-i18n>向下分屏</button>
+              <button type="button" data-tab-action="merge" data-i18n>合并标签</button>
+              <button type="button" data-tab-action="close" data-i18n>关闭当前标签</button>
+            </div>
+          </details>
         </div>
         <button class="git-trigger" id="git-toggle" type="button" aria-label="Git 管理" aria-controls="git-drawer" aria-expanded="false" hidden data-i18n-attrs="aria-label">
           <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -177,44 +198,53 @@
         <button class="icon session-more" id="session-more" type="button" aria-label="更多会话操作" aria-haspopup="dialog" aria-controls="session-menu" aria-expanded="false" hidden data-i18n-attrs="aria-label"><span class="more-mark" aria-hidden="true">⋯</span></button>
         <button class="icon mobile-only" id="quick-new" type="button" aria-label="新建会话" data-i18n-attrs="aria-label"><span class="plus-mark" aria-hidden="true"></span></button>
       </header>
-      <div class="conversation" id="conversation" tabindex="0" aria-label="聊天记录" data-i18n-attrs="aria-label">
-        <div id="history-loading" class="area-loading" role="status" hidden>
-          <span class="loading-spinner" aria-hidden="true"></span>
-          <span class="visually-hidden" data-i18n>正在读取原会话…</span>
-        </div>
-        <div class="column">
-          <section class="welcome" id="new-view">
-            <h1 data-i18n>新建会话</h1>
-            <label for="project-select" id="project-label" data-i18n>工作目录</label>
-            <button class="picker-trigger" id="project-select" type="button" data-label="project-label"
-              aria-haspopup="dialog" aria-controls="destination-picker" aria-expanded="false" aria-labelledby="project-label project-value">
-              <span class="folder-mark" aria-hidden="true"></span><span id="project-value" data-i18n>选择项目或文件夹</span>
-              <span class="chevron" aria-hidden="true"></span>
-            </button>
-            <div id="project-root-row" hidden>
-              <label for="project-root" id="root-label" data-i18n>项目文件夹</label>
-              <button class="picker-trigger" id="project-root" type="button" data-label="root-label"
-                aria-haspopup="dialog" aria-controls="destination-picker" aria-expanded="false" aria-labelledby="root-label root-value">
-                <span class="folder-mark" aria-hidden="true"></span><span id="root-value"></span>
-                <span class="chevron" aria-hidden="true"></span>
-              </button>
+      <div class="conversation-panes" id="conversation-panes">
+        <div class="conversation-group" id="chat-group">
+          <div class="conversation-tabs conversation-group-tabs" id="chat-group-tabs" role="tablist" aria-label="聊天记录" data-i18n-attrs="aria-label" hidden></div>
+          <div class="conversation" id="conversation" tabindex="0" aria-label="聊天记录" data-i18n-attrs="aria-label">
+            <div id="history-loading" class="area-loading" role="status" hidden>
+              <span class="loading-spinner" aria-hidden="true"></span>
+              <span class="visually-hidden" data-i18n>正在读取原会话…</span>
             </div>
-            <div id="custom-project" hidden>
-              <label for="directory" data-i18n>电脑上的文件夹路径</label>
-              <input id="directory" placeholder="输入文件夹路径" spellcheck="false" data-i18n-attrs="placeholder">
+            <div class="column">
+              <section class="welcome" id="new-view">
+                <h1 data-i18n>新建会话</h1>
+                <label for="project-select" id="project-label" data-i18n>工作目录</label>
+                <button class="picker-trigger" id="project-select" type="button" data-label="project-label"
+                  aria-haspopup="dialog" aria-controls="destination-picker" aria-expanded="false" aria-labelledby="project-label project-value">
+                  <span class="folder-mark" aria-hidden="true"></span><span id="project-value" data-i18n>选择项目或文件夹</span>
+                  <span class="chevron" aria-hidden="true"></span>
+                </button>
+                <div id="project-root-row" hidden>
+                  <label for="project-root" id="root-label" data-i18n>项目文件夹</label>
+                  <button class="picker-trigger" id="project-root" type="button" data-label="root-label"
+                    aria-haspopup="dialog" aria-controls="destination-picker" aria-expanded="false" aria-labelledby="root-label root-value">
+                    <span class="folder-mark" aria-hidden="true"></span><span id="root-value"></span>
+                    <span class="chevron" aria-hidden="true"></span>
+                  </button>
+                </div>
+                <div id="custom-project" hidden>
+                  <label for="directory" data-i18n>电脑上的文件夹路径</label>
+                  <input id="directory" placeholder="输入文件夹路径" spellcheck="false" data-i18n-attrs="placeholder">
+                </div>
+                <h2 id="engine-heading" data-i18n>引擎</h2>
+                <div class="engine-grid" id="new-engines" role="group" aria-labelledby="engine-heading"></div>
+              </section>
+              <p class="notice" id="history-notice" role="status" hidden></p>
+              <div class="messages" id="messages"></div>
+              <div class="live" id="live" hidden></div>
+              <section id="collaboration-activity" class="collaboration-activity" aria-label="会话帮手活动" hidden></section>
             </div>
-            <h2 id="engine-heading" data-i18n>引擎</h2>
-            <div class="engine-grid" id="new-engines" role="group" aria-labelledby="engine-heading"></div>
-          </section>
-          <p class="notice" id="history-notice" role="status" hidden></p>
-          <div class="messages" id="messages"></div>
-          <div class="live" id="live" hidden></div>
-          <section id="collaboration-activity" class="collaboration-activity" aria-label="会话帮手活动" hidden></section>
+          </div>
         </div>
-      </div>
-      <div class="routing-view" id="routing-view" role="tabpanel" aria-labelledby="routing-tab" tabindex="0" hidden>
-        <div class="column">
-          <div class="routing-monitor" id="routing-monitor"></div>
+        <div class="conversation-divider" id="conversation-divider" role="separator" aria-orientation="vertical" aria-controls="conversation" aria-label="调整分屏大小" aria-valuenow="50" tabindex="0" data-i18n-attrs="aria-label" hidden></div>
+        <div class="conversation-group" id="routing-group" hidden>
+          <div class="conversation-tabs conversation-group-tabs" id="conversation-routing-tabs" role="tablist" aria-label="路由组" data-i18n-attrs="aria-label" hidden></div>
+          <div class="routing-view" id="routing-view" role="tabpanel" aria-labelledby="routing-tab" tabindex="0" hidden>
+            <div class="column">
+              <div class="routing-monitor" id="routing-monitor"></div>
+            </div>
+          </div>
         </div>
       </div>
       <div class="composer-wrap" id="composer-wrap">

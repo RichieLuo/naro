@@ -28,7 +28,7 @@ const isNewView = view => !view.sessionId && !view.run && !view.snapshot && !vie
 const emptyView = provider => ({
   provider, targetProvider: provider, targetProviderSelected: false, needsModelReselect: null,
   previewModelChange: false, routingMode: "inherit", routingGroupId: null,
-  routingTabSelected: false, chatTabScroll: null,
+  openPanes: ["chat", "routing"], activePane: "chat", routingSide: null, chatTabScroll: null, routingTabScroll: 0,
   sessionId: null, data: null, messages: [], warning: "", run: null, busy: false, snapshot: null, lastFinished: null, files: [],
   earlierRuns: [], runEpoch: 0,
   model: null, runModel: null, runProvider: null, historyModel: null, effort: null, fast: null, fastModel: null,
@@ -440,10 +440,22 @@ let deviceName = savedDevices().get(deviceScope) || "";
 let questionForm = null;
 let promptComposing = false;
 const conversation = $("conversation");
+const conversationPanes = $("conversation-panes");
+const conversationDivider = $("conversation-divider");
 const conversationTabs = $("conversation-tabs");
 const chatTab = $("chat-tab");
-const routingTab = $("routing-tab");
 const routingView = $("routing-view");
+const conversationLayoutMenu = $("conversation-layout");
+const paneTabs = {
+  chat: {tab: chatTab, item: $("chat-tab-item"), bar: $("chat-group-tabs"), close: $("chat-tab-close"), group: $("chat-group")},
+  routing: {tab: $("routing-tab"), item: $("routing-tab-item"), bar: $("conversation-routing-tabs"), close: $("routing-tab-close"), group: $("routing-group")},
+};
+const oppositeConversationSide = {left: "right", right: "left", top: "bottom", bottom: "top"};
+const splitShareKeys = {horizontal: "narolink.conversation-split", vertical: "narolink.conversation-split-vertical"};
+const splitShares = Object.fromEntries(Object.entries(splitShareKeys).map(([axis, key]) =>
+  [axis, Number(localStorage.getItem(key)) || .5]));
+let lastConversationLayout = null;
+let draggedPane = null;
 const attentionList = $("attention-list");
 const runningSpinnerPeriod = 900;
 let runningSpinnerFrame = null;
@@ -1343,8 +1355,7 @@ function enableConversationSwipe() {
     if (event.touches.length !== 1 || !canSwipe()) return;
     const open = sidebarOpen();
     const target = event.target;
-    const surface = open ? rail : (conversation.hidden ? routingView : conversation);
-    if (!surface.contains(target)) return;
+    if (open ? !rail.contains(target) : !conversation.contains(target) && !routingView.contains(target)) return;
     if (target.closest("input, textarea, select, label, [contenteditable], pre, table") ||
         (!open && target.closest("button, a, summary"))) return;
     const {identifier, clientX, clientY} = event.touches[0];
@@ -4661,48 +4672,95 @@ async function initialize(token = takePairingCode()) {
 
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
 
+function conversationSideFits(side) {
+  return side === "left" || side === "right"
+    ? conversationPanes.clientWidth >= 460
+    : conversationPanes.clientHeight >= 240;
+}
+
 function renderRoutingView() {
   const target = view;
   const available = routingUI.hasRoutingMonitor(target);
-  const showRouting = available && target.routingTabSelected;
-  target.routingTabSelected = showRouting;
-  if (available === routingTab.hidden) {
-    routingTab.hidden = !available;
-    if (available) {
-      conversationTabs.setAttribute("role", "tablist");
-      chatTab.setAttribute("role", "tab");
-      chatTab.setAttribute("aria-controls", "conversation");
-      chatTab.setAttribute("aria-labelledby", "chat-title");
-      conversation.setAttribute("role", "tabpanel");
-      conversation.setAttribute("aria-labelledby", "chat-tab");
-    } else {
-      conversationTabs.removeAttribute("role");
-      for (const attr of ["role", "tabindex", "aria-controls", "aria-labelledby", "aria-selected"]) {
-        chatTab.removeAttribute(attr);
-      }
-      conversation.removeAttribute("role");
-      conversation.removeAttribute("aria-labelledby");
-    }
+  if (!available) {
+    if (!target.openPanes.includes("chat")) target.openPanes = ["chat", "routing"];
+    target.activePane = "chat";
+    target.routingSide = null;
   }
+  const open = available ? target.openPanes : ["chat"];
+  const side = target.routingSide;
+  const split = open.length === 2 && side && conversationSideFits(side);
+  const horizontal = split && (side === "left" || side === "right");
+  const hideChat = !split && target.activePane !== "chat";
+  const showRouting = Boolean(split || target.activePane === "routing");
+  conversationTabs.hidden = Boolean(split);
+
+  if (hideChat && !conversation.hidden) {
+    target.chatTabScroll = conversation.scrollTop;
+    target.followLatest &&= chatIsAtBottom();
+  }
+  if (!showRouting && !routingView.hidden && lastConversationLayout === target.draftId) {
+    target.routingTabScroll = routingView.scrollTop;
+  }
+  lastConversationLayout = target.draftId;
+
   if (available) {
-    chatTab.setAttribute("aria-selected", String(!showRouting));
-    routingTab.setAttribute("aria-selected", String(showRouting));
-    chatTab.tabIndex = showRouting ? -1 : 0;
-    routingTab.tabIndex = showRouting ? 0 : -1;
-  }
-  if (conversation.hidden !== showRouting) {
-    if (showRouting) {
-      target.chatTabScroll = conversation.scrollTop;
-      target.followLatest &&= chatIsAtBottom();
-      closeComposerSettings();
-      closeAgentOverview();
+    conversationTabs.setAttribute("role", "tablist");
+    chatTab.setAttribute("role", "tab");
+    chatTab.setAttribute("aria-controls", "conversation");
+    chatTab.setAttribute("aria-labelledby", "chat-title");
+    conversation.setAttribute("role", "tabpanel");
+    conversation.setAttribute("aria-labelledby", "chat-tab");
+  } else {
+    conversationTabs.removeAttribute("role");
+    for (const attr of ["role", "tabindex", "aria-controls", "aria-labelledby", "aria-selected"]) {
+      chatTab.removeAttribute(attr);
     }
-    conversation.hidden = showRouting;
-    $("composer-wrap").hidden = showRouting;
-    routingView.hidden = !showRouting;
-    if (showRouting) {
-      routingView.scrollTop = 0;
-    } else {
+    conversation.removeAttribute("role");
+    conversation.removeAttribute("aria-labelledby");
+  }
+  for (const [index, pane] of [...open, ...Object.keys(paneTabs).filter(pane => !open.includes(pane))].entries()) {
+    const {tab, item, bar, close} = paneTabs[pane];
+    const parent = split ? bar : conversationTabs;
+    const position = split ? 0 : index;
+    if (parent.children[position] !== item) {
+      parent.insertBefore(item, parent.children[position] || null);
+    }
+    item.hidden = !open.includes(pane);
+    close.hidden = !available || open.length < 2;
+    bar.hidden = !split;
+    tab.draggable = available && open.length > 1;
+    if (available) {
+      const selected = Boolean(split || target.activePane === pane);
+      tab.setAttribute("aria-selected", String(selected));
+      tab.tabIndex = selected ? 0 : -1;
+    }
+  }
+  const actions = Object.keys(paneTabs).filter(pane => !open.includes(pane));
+  if (open.length === 2) {
+    actions.push("close", ...Object.keys(oppositeConversationSide).filter(conversationSideFits));
+  }
+  if (side) actions.push("merge");
+  for (const action of conversationLayoutMenu.querySelectorAll("[data-tab-action]")) {
+    action.hidden = !actions.includes(action.dataset.tabAction);
+  }
+  conversationLayoutMenu.hidden = !available || !actions.length;
+
+  if (split) conversationPanes.dataset.split = horizontal ? "horizontal" : "vertical";
+  else delete conversationPanes.dataset.split;
+  conversationPanes.toggleAttribute("data-routing-first", !!split && (side === "left" || side === "top"));
+  conversationDivider.hidden = !split;
+  if (split) {
+    conversationDivider.setAttribute("aria-orientation", horizontal ? "vertical" : "horizontal");
+    updateConversationSplit(conversationDrag?.share ?? splitShares[horizontal ? "horizontal" : "vertical"]);
+  }
+  const enteringRouting = showRouting && routingView.hidden;
+  paneTabs.routing.group.hidden = !showRouting;
+  routingView.hidden = !showRouting;
+  if (enteringRouting) routingView.scrollTop = target.routingTabScroll;
+  if (conversation.hidden !== hideChat) {
+    paneTabs.chat.group.hidden = hideChat;
+    conversation.hidden = hideChat;
+    if (!hideChat) {
       if (target.followLatest) scrollToLatest();
       else if (target.chatTabScroll !== null) conversation.scrollTop = target.chatTabScroll;
       target.chatTabScroll = null;
@@ -4725,26 +4783,242 @@ function renderRoutingView() {
   });
 }
 
-function selectConversationTab(showRouting) {
-  if (routingTab.hidden || view.routingTabSelected === showRouting) return;
-  view.routingTabSelected = showRouting;
+function focusConversationTab(pane) {
+  view.activePane = pane;
   renderRoutingView();
-  (showRouting ? routingTab : chatTab).focus({preventScroll: true});
+  paneTabs[pane].tab.focus({preventScroll: true});
 }
 
-chatTab.addEventListener("click", () => selectConversationTab(false));
-routingTab.addEventListener("click", () => selectConversationTab(true));
-conversationTabs.addEventListener("keydown", event => {
-  if (routingTab.hidden) return;
-  if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
-    selectConversationTab(event.target === chatTab);
-  } else if (event.key === "Home" || event.key === "End") {
-    selectConversationTab(event.key === "End");
-  } else if (event.target === chatTab && (event.key === "Enter" || event.key === " ")) {
-    selectConversationTab(false);
-  } else return;
+function closeConversationTab(pane) {
+  if (view.openPanes.length < 2) return;
+  view.openPanes = view.openPanes.filter(open => open !== pane);
+  view.routingSide = null;
+  focusConversationTab(view.openPanes[0]);
+}
+
+function dockConversationTab(pane, side) {
+  if (!conversationSideFits(side) || view.openPanes.length < 2) return;
+  view.routingSide = pane === "routing" ? side : oppositeConversationSide[side];
+  focusConversationTab(pane);
+}
+
+function mergeConversationTabs(source, target) {
+  if (view.routingSide) view.openPanes = [target, source];
+  else view.openPanes.reverse();
+  view.routingSide = null;
+  focusConversationTab(source);
+}
+
+function clearConversationTabDrop() {
+  delete conversationPanes.dataset.drop;
+  for (const {item} of Object.values(paneTabs)) delete item.dataset.dropTarget;
+}
+
+function conversationDropAt(event) {
+  const bounds = conversationPanes.getBoundingClientRect();
+  const distances = [
+    ["left", event.clientX - bounds.left, bounds.width],
+    ["right", bounds.right - event.clientX, bounds.width],
+    ["top", event.clientY - bounds.top, bounds.height],
+    ["bottom", bounds.bottom - event.clientY, bounds.height],
+  ];
+  if (distances.some(([, distance]) => distance < 0)) return null;
+  const edge = distances.filter(([side, distance, length]) =>
+    conversationSideFits(side) && distance < Math.min(82, length * .22))
+    .sort((a, b) => a[1] - b[1])[0];
+  if (edge) return edge[0];
+  const other = draggedPane.pane === "chat" ? "routing" : "chat";
+  return conversationPanes.dataset.split && paneTabs[other].group.contains(event.target) ? "merge" : null;
+}
+
+for (const [pane, {item, tab, close, group}] of Object.entries(paneTabs)) {
+  tab.addEventListener("click", () => {
+    if (chatTab.getAttribute("role") === "tab" && view.activePane !== pane) focusConversationTab(pane);
+  });
+  group.addEventListener("pointerdown", () => {
+    if (conversationPanes.dataset.split) view.activePane = pane;
+  });
+  close.addEventListener("click", () => closeConversationTab(pane));
+  tab.addEventListener("dragstart", event => {
+    if (!tab.draggable) return;
+    draggedPane = {pane, view};
+    event.dataTransfer.setData("application/x-naro-conversation-tab", pane);
+    event.dataTransfer.effectAllowed = "move";
+  });
+  tab.addEventListener("dragend", () => {
+    draggedPane = null;
+    clearConversationTabDrop();
+  });
+  item.addEventListener("dragover", event => {
+    if (draggedPane?.view !== view || draggedPane.pane === pane) return;
+    event.preventDefault();
+    event.stopPropagation();
+    event.dataTransfer.dropEffect = "move";
+    clearConversationTabDrop();
+    item.dataset.dropTarget = "";
+  });
+  item.addEventListener("drop", event => {
+    if (draggedPane?.view !== view || draggedPane.pane === pane) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const source = draggedPane.pane;
+    draggedPane = null;
+    clearConversationTabDrop();
+    mergeConversationTabs(source, pane);
+  });
+  tab.addEventListener("keydown", event => {
+    if (chatTab.getAttribute("role") !== "tab") return;
+    const visible = conversationPanes.dataset.split ? [pane] : view.openPanes;
+    let index = visible.indexOf(pane);
+    if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+      const step = event.key === "ArrowRight" ? 1 : -1;
+      index = (index + step + visible.length) % visible.length;
+    } else if (event.key === "Home" || event.key === "End") {
+      index = event.key === "Home" ? 0 : visible.length - 1;
+    } else if (pane !== "chat" || !["Enter", " "].includes(event.key)) return;
+    event.preventDefault();
+    focusConversationTab(visible[index]);
+  });
+}
+
+conversationPanes.addEventListener("dragover", event => {
+  if (draggedPane?.view !== view) return;
+  const destination = conversationDropAt(event);
+  clearConversationTabDrop();
+  if (!destination) return;
+  event.preventDefault();
+  event.dataTransfer.dropEffect = "move";
+  conversationPanes.dataset.drop = destination;
+});
+conversationPanes.addEventListener("dragleave", event => {
+  if (!conversationPanes.contains(event.relatedTarget)) clearConversationTabDrop();
+});
+conversationPanes.addEventListener("drop", event => {
+  if (draggedPane?.view !== view) return;
+  const destination = conversationDropAt(event);
+  clearConversationTabDrop();
+  if (!destination) return;
+  event.preventDefault();
+  const source = draggedPane.pane;
+  draggedPane = null;
+  if (destination === "merge") {
+    mergeConversationTabs(source, source === "chat" ? "routing" : "chat");
+  } else {
+    dockConversationTab(source, destination);
+  }
+});
+
+conversationLayoutMenu.addEventListener("click", event => {
+  const action = event.target.closest("[data-tab-action]")?.dataset.tabAction;
+  if (!action) return;
+  conversationLayoutMenu.open = false;
+  if (action === "merge") {
+    view.routingSide = null;
+    focusConversationTab(view.activePane);
+  } else if (action === "close") {
+    closeConversationTab(view.activePane);
+  } else if (paneTabs[action]) {
+    if (!view.openPanes.includes(action)) view.openPanes.push(action);
+    focusConversationTab(action);
+  } else {
+    dockConversationTab(view.activePane, action);
+  }
+});
+document.addEventListener("pointerdown", event => {
+  if (!conversationLayoutMenu.contains(event.target)) conversationLayoutMenu.open = false;
+});
+conversationLayoutMenu.addEventListener("keydown", event => {
+  if (event.key !== "Escape" || !conversationLayoutMenu.open) return;
+  event.stopPropagation();
+  conversationLayoutMenu.open = false;
+  conversationLayoutMenu.querySelector("summary").focus();
+});
+
+function conversationSplitExtent(horizontal) {
+  return horizontal ? conversationPanes.clientWidth - conversationDivider.offsetWidth
+    : conversationPanes.clientHeight - conversationDivider.offsetHeight;
+}
+
+function updateConversationSplit(share, remember = false) {
+  const axis = conversationPanes.dataset.split;
+  if (!axis) return;
+  const extent = conversationSplitExtent(axis === "horizontal");
+  const min = Math.min(.45, (axis === "horizontal" ? 220 : 110) / extent);
+  const visibleShare = Math.max(min, Math.min(1 - min, share));
+  conversationPanes.style.setProperty("--first-share", visibleShare + "fr");
+  conversationPanes.style.setProperty("--second-share", (1 - visibleShare) + "fr");
+  conversationDivider.setAttribute("aria-valuemin", String(Math.round(min * 100)));
+  conversationDivider.setAttribute("aria-valuemax", String(Math.round((1 - min) * 100)));
+  conversationDivider.setAttribute("aria-valuenow", String(Math.round(visibleShare * 100)));
+  if (remember) {
+    splitShares[axis] = visibleShare;
+    localStorage.setItem(splitShareKeys[axis], String(visibleShare));
+  }
+}
+
+let conversationDrag = null;
+function startConversationResize(event) {
+  if (event.button !== 0 || conversationDrag) return;
+  const horizontal = conversationPanes.dataset.split === "horizontal";
+  const divider = conversationDivider.getBoundingClientRect();
+  const bounds = conversationPanes.getBoundingClientRect();
+  conversationDrag = {
+    id: event.pointerId, horizontal,
+    start: horizontal ? event.clientX : event.clientY,
+    size: horizontal ? divider.left - bounds.left : divider.top - bounds.top,
+    share: splitShares[horizontal ? "horizontal" : "vertical"],
+  };
+  if (event.pointerId !== undefined) conversationDivider.setPointerCapture(event.pointerId);
+  conversationDivider.dataset.dragging = "";
+  event.preventDefault();
+}
+conversationDivider.addEventListener("pointerdown", startConversationResize);
+// WebKit can dispatch only a mouse down immediately after an HTML tab drag.
+conversationDivider.addEventListener("mousedown", startConversationResize);
+
+function shareAtPointer({horizontal, start, size}, event) {
+  const coordinate = horizontal ? event.clientX : event.clientY;
+  return (size + coordinate - start) / conversationSplitExtent(horizontal);
+}
+
+function moveConversationResize(event) {
+  if (!conversationDrag || conversationDrag.id !== event.pointerId) return;
+  conversationDrag.share = shareAtPointer(conversationDrag, event);
+  updateConversationSplit(conversationDrag.share);
+}
+document.addEventListener("pointermove", moveConversationResize);
+document.addEventListener("mousemove", moveConversationResize);
+
+function finishConversationResize(event) {
+  if (!conversationDrag || conversationDrag.id !== event.pointerId) return;
+  const drag = conversationDrag;
+  conversationDrag = null;
+  delete conversationDivider.dataset.dragging;
+  if (!conversationDivider.hidden) {
+    const ended = event.type === "pointerup" || event.type === "mouseup";
+    updateConversationSplit(ended ? shareAtPointer(drag, event) : drag.share, true);
+  }
+}
+document.addEventListener("pointerup", finishConversationResize);
+document.addEventListener("mouseup", finishConversationResize);
+document.addEventListener("pointercancel", finishConversationResize);
+conversationDivider.addEventListener("lostpointercapture", finishConversationResize);
+conversationDivider.addEventListener("keydown", event => {
+  const horizontal = conversationPanes.dataset.split === "horizontal";
+  const steps = horizontal ? {ArrowLeft: -20, ArrowRight: 20} : {ArrowUp: -20, ArrowDown: 20};
+  const step = event.key === "Home" ? -Infinity : event.key === "End" ? Infinity : steps[event.key];
+  if (step === undefined) return;
+  const divider = conversationDivider.getBoundingClientRect();
+  const bounds = conversationPanes.getBoundingClientRect();
+  const size = horizontal ? divider.left - bounds.left : divider.top - bounds.top;
+  updateConversationSplit((size + step) / conversationSplitExtent(horizontal), true);
   event.preventDefault();
 });
+if ("ResizeObserver" in window) {
+  new ResizeObserver(() => {
+    if (chatPageVisible()) renderRoutingView();
+  }).observe(conversationPanes);
+}
 
 function setSessionRouting(mode, groupId) {
   const target = view;

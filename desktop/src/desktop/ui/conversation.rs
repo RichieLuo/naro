@@ -2068,14 +2068,16 @@ impl Desktop {
             });
         }
 
-        let avail_w = ui.available_width().max(320.);
+        let avail_w = ui.available_width().max(1.);
         let row_h = 34.;
         let row_gap = 6.;
         let total_rows_h =
             (rows.len() as f32) * row_h + (rows.len().saturating_sub(1) as f32) * row_gap;
         let stacked = avail_w < 560.;
+        let narrow = avail_w < 220.;
+        let rows_top = if narrow { 214. } else { 114. };
         let canvas_h = if stacked {
-            94. + 22. + total_rows_h + 12.
+            rows_top + total_rows_h + 12.
         } else {
             total_rows_h.max(108.) + 12.
         };
@@ -2086,23 +2088,32 @@ impl Desktop {
 
         let (src_rect, hub_rect, row_rects) = if stacked {
             let gap1 = 28.;
-            let top_y = canvas_rect.top() + 50.;
-            let node_w = ((avail_w - gap1) * 0.5).clamp(110., 160.);
-            let start_x = canvas_rect.center().x - (node_w * 2. + gap1) * 0.5;
-            let src = Rect::from_center_size(
-                egui::pos2(start_x + node_w * 0.5, top_y),
-                vec2(node_w, 82.),
-            );
-            let hub = Rect::from_center_size(
-                egui::pos2(start_x + node_w + gap1 + node_w * 0.5, top_y),
-                vec2(node_w, 92.),
-            );
-            let rows_top = canvas_rect.top() + 114.;
-            let right_x = canvas_rect.left() + 18.;
-            let right_w = (avail_w - 18.).max(120.);
+            let center_x = canvas_rect.center().x;
+            let top = canvas_rect.top();
+            let (node_w, source, hub) = if narrow {
+                let width = (avail_w - 8.).clamp(1., 160.);
+                (
+                    width,
+                    egui::pos2(center_x, top + 46.),
+                    egui::pos2(center_x, top + 148.),
+                )
+            } else {
+                let width = ((avail_w - gap1) * 0.5).min(160.);
+                let offset = (width + gap1) * 0.5;
+                (
+                    width,
+                    egui::pos2(center_x - offset, top + 50.),
+                    egui::pos2(center_x + offset, top + 50.),
+                )
+            };
+            let src = Rect::from_center_size(source, vec2(node_w, 82.));
+            let hub = Rect::from_center_size(hub, vec2(node_w, 92.));
+            let row_inset = (avail_w * 0.14).min(18.);
+            let right_x = canvas_rect.left() + row_inset;
+            let right_w = avail_w - row_inset;
             let rects: Vec<Rect> = (0..rows.len())
                 .map(|i| {
-                    let y = rows_top + (i as f32) * (row_h + row_gap);
+                    let y = top + rows_top + (i as f32) * (row_h + row_gap);
                     Rect::from_min_size(egui::pos2(right_x, y), vec2(right_w, row_h))
                 })
                 .collect();
@@ -2142,8 +2153,11 @@ impl Desktop {
         );
 
         // 1. Draw wire: Source -> Hub
-        let src_out = egui::pos2(src_rect.right(), src_rect.center().y);
-        let hub_in = egui::pos2(hub_rect.left(), hub_rect.center().y);
+        let (src_out, hub_in) = if narrow {
+            (src_rect.center_bottom(), hub_rect.center_top())
+        } else {
+            (src_rect.right_center(), hub_rect.left_center())
+        };
         let src_wire_live = is_live || phase == RoutingFlowPhase::Completed;
         paint_magpie_wire(
             &painter,
@@ -2324,15 +2338,15 @@ impl Desktop {
                 row.trigger_label.clone()
             };
             let text_color = if row.active { palette.ink } else { palette.muted };
-            let inner_w = (rect.width() - 38.).max(60.);
+            let inner_w = (rect.width() - 38.).max(1.);
             let left_galley = layout_single_line(
                 ui,
                 &left_label,
                 12.,
                 text_color,
-                (inner_w * 0.50).max(48.),
+                (inner_w * 0.50).max(1.),
             );
-            let right_max_w = (inner_w - left_galley.size().x - 10.).max(40.);
+            let right_max_w = (inner_w - left_galley.size().x - 6.).max(1.);
             let right_galley = layout_single_line(ui, &trigger, 11.5, text_color, right_max_w);
             let left_pos = egui::pos2(
                 rect.left() + 28.,
@@ -2511,7 +2525,7 @@ fn routing_rule_short_label(decision: &crate::routing::TurnRoutingDecision) -> S
     }
 }
 
-fn layout_single_line(
+pub(super) fn layout_single_line(
     ui: &Ui,
     text: &str,
     size: f32,

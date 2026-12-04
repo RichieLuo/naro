@@ -220,13 +220,101 @@ impl ActionBody {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ConversationTab {
+    Chat,
+    Routing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ConversationSide {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl ConversationSide {
+    pub(super) fn opposite(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+            Self::Top => Self::Bottom,
+            Self::Bottom => Self::Top,
+        }
+    }
+
+    pub(super) fn horizontal(self) -> bool {
+        matches!(self, Self::Left | Self::Right)
+    }
+
+    pub(super) fn at_start(self) -> bool {
+        matches!(self, Self::Left | Self::Top)
+    }
+}
+
+pub(super) struct ConversationTabs {
+    pub(super) open: Vec<ConversationTab>,
+    pub(super) active: ConversationTab,
+    pub(super) routing_side: Option<ConversationSide>,
+}
+
+impl Default for ConversationTabs {
+    fn default() -> Self {
+        Self {
+            open: vec![ConversationTab::Chat, ConversationTab::Routing],
+            active: ConversationTab::Chat,
+            routing_side: None,
+        }
+    }
+}
+
+impl ConversationTabs {
+    pub(super) fn dock(&mut self, tab: ConversationTab, side: ConversationSide) {
+        self.active = tab;
+        self.routing_side = Some(if tab == ConversationTab::Routing {
+            side
+        } else {
+            side.opposite()
+        });
+    }
+
+    pub(super) fn close(&mut self, tab: ConversationTab) {
+        if self.open.len() < 2 {
+            return;
+        }
+        self.open.retain(|open| *open != tab);
+        if self.active == tab {
+            self.active = self.open[0];
+        }
+        self.routing_side = None;
+    }
+
+    pub(super) fn reopen(&mut self, tab: ConversationTab) {
+        self.open.push(tab);
+        self.active = tab;
+    }
+
+    pub(super) fn move_to_tab(&mut self, source: ConversationTab, target: ConversationTab) {
+        if source == target {
+            return;
+        }
+        if self.routing_side.take().is_some() {
+            self.open = vec![target, source];
+        } else {
+            self.open.swap(0, 1);
+        }
+        self.active = source;
+    }
+}
+
 pub(super) struct View {
     pub(super) provider: Provider,
     pub(super) target_provider: Provider,
     pub(super) target_provider_explicit: bool,
     pub(super) routing_mode: crate::routing::SessionRoutingMode,
     pub(super) routing_group_id: Option<String>,
-    pub(super) routing_tab_selected: bool,
+    pub(super) conversation_tabs: ConversationTabs,
     pub(super) preview_model_change: bool,
     pub(super) needs_model_reselect: Option<String>,
     pub(super) project_id: Option<String>,
@@ -377,7 +465,7 @@ impl View {
             target_provider_explicit: false,
             routing_mode: crate::routing::SessionRoutingMode::Inherit,
             routing_group_id: None,
-            routing_tab_selected: false,
+            conversation_tabs: ConversationTabs::default(),
             preview_model_change: false,
             needs_model_reselect: None,
             project_id: None,

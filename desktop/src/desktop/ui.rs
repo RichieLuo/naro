@@ -24,6 +24,7 @@ mod collaboration;
 mod action_dialog;
 mod composer;
 mod conversation;
+mod conversation_tabs;
 mod devices;
 mod quota;
 mod settings;
@@ -178,47 +179,6 @@ fn header_action(
     button.response.on_hover_text(tooltip)
 }
 
-fn header_tab(
-    ui: &mut Ui,
-    label: impl Into<egui::WidgetText>,
-    name: &str,
-    selected: bool,
-) -> egui::Response {
-    let response = ui
-        .add(
-            Button::new(label.into())
-                .frame(false)
-                .truncate()
-                .min_size(vec2(0., TITLE_BAR_HEIGHT - 6.)),
-        )
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    response.widget_info(|| {
-        WidgetInfo::selected(
-            WidgetType::SelectableLabel,
-            response.enabled(),
-            selected,
-            name,
-        )
-    });
-    let accent = Palette::of(ui).accent;
-    if selected {
-        ui.painter().hline(
-            response.rect.x_range(),
-            response.rect.bottom() - 0.5,
-            Stroke::new(2., accent),
-        );
-    }
-    if response.has_focus() {
-        ui.painter().rect_stroke(
-            response.rect.expand(2.),
-            4.,
-            Stroke::new(1., accent),
-            StrokeKind::Inside,
-        );
-    }
-    response
-}
-
 #[cfg(test)]
 #[test]
 fn git_header_limits_long_branch_width() {
@@ -321,7 +281,12 @@ impl Desktop {
         }
         let has_routing_tab = self.has_routing_monitor();
         if !has_routing_tab {
-            self.view.routing_tab_selected = false;
+            let tabs = &mut self.view.conversation_tabs;
+            if !tabs.open.contains(&ConversationTab::Chat) {
+                *tabs = ConversationTabs::default();
+            }
+            tabs.active = ConversationTab::Chat;
+            tabs.routing_side = None;
         }
         self.conversation_header(ctx, show_sidebar, &header, has_routing_tab);
         if self.files.show(ctx) {
@@ -339,22 +304,20 @@ impl Desktop {
             self.handle_git_command(ctx, command);
         }
 
-        if !self.view.routing_tab_selected {
-            let chat_bounds = ctx.available_rect();
-            let editor_max_height = (chat_bounds.height() * 0.3).min(COMPOSER_MAX_EDITOR_HEIGHT);
-            let composer = egui::TopBottomPanel::bottom("composer")
-                .show_separator_line(false)
-                .frame(
-                    egui::Frame::new()
-                        .fill(palette.conversation)
-                        .inner_margin(Margin::symmetric(20, 16)),
-                )
-                .show(ctx, |ui| {
-                    centered(ui, COLUMN, |ui| self.composer(ui, ctx, editor_max_height));
-                });
-            if (composer.response.rect.bottom() - chat_bounds.bottom()).abs() > 0.5 {
-                ctx.request_repaint();
-            }
+        let chat_bounds = ctx.available_rect();
+        let editor_max_height = (chat_bounds.height() * 0.3).min(COMPOSER_MAX_EDITOR_HEIGHT);
+        let composer = egui::TopBottomPanel::bottom("composer")
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(palette.conversation)
+                    .inner_margin(Margin::symmetric(20, 16)),
+            )
+            .show(ctx, |ui| {
+                centered(ui, COLUMN, |ui| self.composer(ui, ctx, editor_max_height));
+            });
+        if (composer.response.rect.bottom() - chat_bounds.bottom()).abs() > 0.5 {
+            ctx.request_repaint();
         }
         if let Some(error) = self
             .active_attention()
@@ -372,71 +335,7 @@ impl Desktop {
         {
             self.view.unavailable_attention_reply = Some(reply.clone());
         }
-        let conversation_visible = egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(palette.conversation)
-                    .inner_margin(Margin::symmetric(20, 0)),
-            )
-            .show(ctx, |ui| {
-                if self.view.routing_tab_selected {
-                    self.chat_menu.hide(ctx);
-                    egui::ScrollArea::vertical()
-                        .id_salt(("routing", self.epoch))
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.add_space(24.);
-                            centered(ui, COLUMN, |ui| self.render_routing_monitor(ui));
-                        });
-                    return false;
-                }
-                if self.view.history_loading
-                    && !self.view.history_loaded
-                    && self.view.run.is_none()
-                    && self.view.snapshot.is_none()
-                    && self.view.outgoing.is_empty()
-                {
-                    self.chat_menu.hide(ctx);
-                    centered_loading(ui, "正在读取原会话…");
-                    return false;
-                }
-                let empty = self.view.is_new();
-                self.chat_menu.begin(ui);
-                let chat = egui::ScrollArea::vertical()
-                    .id_salt(("chat", self.epoch))
-                    .stick_to_bottom(!empty || !self.view.outgoing.is_empty())
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if empty {
-                            ui.add_space((ui.available_height() * 0.19).clamp(24., 104.));
-                            centered(ui, 450., |ui| self.new_session_form(ui, ctx));
-                            if !self.view.outgoing.is_empty() {
-                                ui.add_space(20.);
-                                centered(ui, COLUMN, |ui| {
-                                    self.render_outgoing(ui, &ConversationModels::default());
-                                });
-                            }
-                        } else {
-                            ui.add_space(24.);
-                            centered(ui, COLUMN, |ui| self.conversation(ui));
-                        }
-                        ui.add_space(20.);
-                        if std::mem::take(&mut self.view.reveal_outgoing) {
-                            ui.scroll_to_cursor(Some(Align::Max));
-                        }
-                    });
-                if let Some(path) = self.chat_menu.show(ui) {
-                    let cwd = self
-                        .view
-                        .session
-                        .as_ref()
-                        .map_or_else(|| self.folder.clone(), |session| session.cwd.clone());
-                    self.files.open(ctx, path, &cwd);
-                }
-                !empty
-                    && chat.content_size.y - chat.state.offset.y - chat.inner_rect.height() <= 24.
-            })
-            .inner;
+        let conversation_visible = self.paint_conversation_panes(ctx, has_routing_tab);
         let snapshot = self.view.snapshot.as_ref();
         show_approval_details(
             ctx,
@@ -477,6 +376,67 @@ impl Desktop {
         if conversation_visible {
             self.acknowledge_visible_attention(ctx);
         }
+    }
+
+    fn chat_pane(&mut self, ui: &mut Ui, ctx: &egui::Context) -> bool {
+        if self.view.history_loading
+            && !self.view.history_loaded
+            && self.view.run.is_none()
+            && self.view.snapshot.is_none()
+            && self.view.outgoing.is_empty()
+        {
+            self.chat_menu.hide(ctx);
+            centered_loading(ui, "正在读取原会话…");
+            return false;
+        }
+        let empty = self.view.is_new();
+        self.chat_menu.begin(ui);
+        let chat = egui::ScrollArea::vertical()
+            .id_salt(("chat", self.epoch))
+            .stick_to_bottom(!empty || !self.view.outgoing.is_empty())
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if empty {
+                    ui.add_space((ui.available_height() * 0.19).clamp(24., 104.));
+                    centered(ui, 450., |ui| self.new_session_form(ui, ctx));
+                    if !self.view.outgoing.is_empty() {
+                        ui.add_space(20.);
+                        centered(ui, COLUMN, |ui| {
+                            self.render_outgoing(ui, &ConversationModels::default());
+                        });
+                    }
+                } else {
+                    ui.add_space(24.);
+                    centered(ui, COLUMN, |ui| self.conversation(ui));
+                }
+                ui.add_space(20.);
+                if std::mem::take(&mut self.view.reveal_outgoing) {
+                    ui.scroll_to_cursor(Some(Align::Max));
+                }
+            });
+        if let Some(path) = self.chat_menu.show(ui) {
+            let cwd = self
+                .view
+                .session
+                .as_ref()
+                .map_or_else(|| self.folder.clone(), |session| session.cwd.clone());
+            self.files.open(ctx, path, &cwd);
+        }
+        !empty
+            && chat.content_size.y - chat.state.offset.y - chat.inner_rect.height() <= 24.
+    }
+
+    fn routing_pane(&self, ui: &mut Ui) {
+        ui.scope_builder(egui::UiBuilder::new().id(("routing pane", self.epoch)), |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("routing scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.add_space(24.);
+                    centered(ui, COLUMN, |ui| self.render_routing_monitor(ui));
+                    ui.add_space(20.);
+                });
+        });
     }
 
     fn header_drag_area(&self, ui: &Ui) {
@@ -520,7 +480,7 @@ impl Desktop {
                 let device_text = engine::cut(&device_label, 32);
                 let compact = has_routing_tab
                     && ui.available_width()
-                        < 540.
+                        < 610.
                             + ui.painter()
                                 .layout_no_wrap(
                                     device_text.to_owned(),
@@ -596,6 +556,12 @@ impl Desktop {
 
 
     fn conversation_title(&mut self, ui: &mut Ui, has_routing_tab: bool) {
+        if has_routing_tab {
+            if self.view.conversation_tabs.routing_side.is_none() {
+                self.conversation_tabs(ui, None);
+            }
+            return;
+        }
         let palette = Palette::of(ui);
         let title = self
             .view
@@ -609,64 +575,6 @@ impl Desktop {
                 .or_else(|| session.cwd.file_name().and_then(|name| name.to_str()));
             (name, session.cwd.to_string_lossy())
         });
-        if has_routing_tab {
-            let routing_selected = self.view.routing_tab_selected;
-            let routing_label = self.language.text("路由组");
-            let routing_text = RichText::new(routing_label)
-                .size(12.5)
-                .color(if routing_selected {
-                    palette.ink
-                } else {
-                    palette.muted
-                });
-            let routing_width = ui
-                .painter()
-                .layout_no_wrap(
-                    routing_label.to_owned(),
-                    FontId::proportional(12.5),
-                    palette.ink,
-                )
-                .size()
-                .x;
-            let title_width = (ui.available_width() - routing_width - 24.).clamp(1., 420.);
-            let mut label = egui::text::LayoutJob::default();
-            label.append(
-                title,
-                0.,
-                egui::TextFormat {
-                    font_id: FontId::proportional(13.),
-                    color: if routing_selected {
-                        palette.muted
-                    } else {
-                        palette.ink
-                    },
-                    ..Default::default()
-                },
-            );
-            if let Some((name, path)) = &project {
-                label.append(
-                    name.unwrap_or(path),
-                    7.,
-                    egui::TextFormat {
-                        font_id: FontId::proportional(11.5),
-                        color: palette.muted,
-                        ..Default::default()
-                    },
-                );
-            }
-            let chat_tab = ui
-                .scope(|ui| {
-                    ui.set_max_width(title_width);
-                    header_tab(ui, label, title, !routing_selected).on_hover_text(title)
-                })
-                .inner;
-            ui.add_space(8.);
-            let routing_tab = header_tab(ui, routing_text, routing_label, routing_selected);
-            if chat_tab.clicked() || routing_tab.clicked() {
-                self.view.routing_tab_selected = routing_tab.clicked();
-            }
-            return;
-        }
         let text_width = (ui.available_width() - 24.).max(0.);
         let project_width = if project.is_some() {
             (text_width * 0.34).min(220.)
