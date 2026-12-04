@@ -47,8 +47,10 @@ let browser;
 before(async () => { browser = await chromium.launch({headless: true, channel: "chrome"}); });
 after(async () => { await browser?.close(); });
 
-test("Web configures multiple routing groups, global vs session override, and renders Magpie-style live flow & report", async t => {
-  const requests = {routingGlobal: [], routingUpserts: [], routingDeletes: [], patches: [], runs: []};
+test("Web separates chat from live routing flow across global, session and historical routing", async t => {
+  const requests = {routingGlobal: [], routingUpserts: [], routingDeletes: [], patches: [], runs: [], reads: []};
+  const firstRun = Promise.withResolvers();
+  let unreadReply = null;
   let routingConfig = {
     active_group_id: null,
     groups: [],
@@ -76,6 +78,10 @@ test("Web configures multiple routing groups, global vs session override, and re
     updated_at: 1700000000,
   };
   let transcriptMessages = [
+    ...Array.from({length: 12}, (_, index) => [
+      {role: "user", text: `Previous request ${index + 1}`},
+      {role: "assistant", text: `Previous reply ${index + 1}`},
+    ]).flat(),
     {role: "user", text: "Hello", provider: "codex", model: "gpt-5.4"},
     {role: "assistant", text: "Hi there!", provider: "codex", model: "gpt-5.4"},
   ];
@@ -94,7 +100,8 @@ test("Web configures multiple routing groups, global vs session override, and re
     };
 
     if (route === "/api/access") return send({paired: true, local: true, remote: false});
-    if (route === "/api/activity") return send({running: [], finished: [], title_revision: 1, attention: [], remote_file_access: true});
+    if (route === "/api/activity") return send({running: [], finished: [], title_revision: 1,
+      attention: unreadReply ? [unreadReply] : [], remote_file_access: true});
     if (route === "/api/workspace") return send({projects: [project], conversations: [conversation]});
     if (route.startsWith("/api/models/")) return send(catalogs[route.split("/")[3]]);
     if (route.startsWith("/api/permissions/")) return send("request-approval");
@@ -140,8 +147,15 @@ test("Web configures multiple routing groups, global vs session override, and re
         active: null,
       });
     }
+    if (route === "/api/conversations/conv-route-1/attention" && req.method === "POST") {
+      requests.reads.push(body);
+      if (body.unread_reply === unreadReply?.unread_reply) unreadReply = null;
+      return send({});
+    }
     if (route === "/api/runs" && req.method === "POST") {
       requests.runs.push(body);
+      const first = requests.runs.length === 1;
+      if (first) await firstRun.promise;
       const mode = body.routing_mode || "inherit";
       const activeGroup = mode === "off"
         ? null
@@ -200,6 +214,10 @@ test("Web configures multiple routing groups, global vs session override, and re
         replies: [{after: null, text: `Reply from ${execProvider}/${execModel}`, work: {}, rendered: {}, provider: execProvider, model: execModel, routing}],
       };
       runsById.set(snap.id, snap);
+      if (first) {
+        unreadReply = {provider: execProvider, run_id: snap.id, conversation_id: conversation.id,
+          title: conversation.title, unread_reply: snap.id};
+      }
       return send(snap);
     }
     const eventsMatch = route.match(/^\/api\/runs\/([^/]+)\/events$/);
@@ -231,6 +249,7 @@ test("Web configures multiple routing groups, global vs session override, and re
   page.setDefaultTimeout(5000);
   page.on("pageerror", err => errors.push(err.message));
   t.after(async () => {
+    firstRun.resolve();
     await context.close();
     server.closeAllConnections?.();
     await new Promise(resolve => server.close(resolve));
@@ -241,13 +260,19 @@ test("Web configures multiple routing groups, global vs session override, and re
   await page.locator("#workspace").waitFor({state: "visible"});
   await page.locator(".session").first().click();
   await page.locator("#messages").getByText("Hi there!").waitFor();
+  const chat = page.locator("#conversation");
+  const chatTab = page.locator("#chat-tab");
+  const routingTab = page.getByRole("tab", {name: "路由组"});
+  const monitor = page.locator("#routing-monitor");
+  const prompt = page.locator("#prompt");
 
   // Open model panel -> default is inherit (global off), routing monitor hidden.
   await page.locator("#models").click();
   const sessionSelect = page.locator("#model-options .routing-session-select");
   await sessionSelect.waitFor();
   assert.equal(await sessionSelect.inputValue(), "inherit");
-  assert.equal(await page.locator("#routing-monitor").isHidden(), true);
+  assert.equal(await routingTab.count(), 0);
+  assert.equal(await monitor.isHidden(), true);
 
   // Open routing groups dialog -> configure Group 1 ("难易分流-主组") + Group 2 ("轻量专线组") + set Global active!
   await page.locator("#model-options .routing-configure").click();
@@ -293,52 +318,109 @@ test("Web configures multiple routing groups, global vs session override, and re
   assert.equal(routingConfig.groups[1].name, "轻量专线组");
   assert.equal(routingConfig.custom_intents[0].label, "前端样式审查");
 
-  // Because Group 1 is globally enabled and session is `inherit`, Magpie-style monitor appears automatically!
-  await page.locator("#routing-monitor").waitFor({state: "visible"});
-  await page.locator("#routing-monitor").getByText("路由组：难易分流-主组").waitFor();
-  await page.locator("#routing-monitor .rt-scope-pill").getByText("全局启用").waitFor();
-  assert.equal(await page.locator("#routing-monitor .rt-accts > li").count(), 4); // default + 3 rules
+  // With a global group, chat stays selected and the graph is a separate panel.
+  await routingTab.waitFor();
+  assert.equal(await chatTab.getAttribute("aria-selected"), "true");
+  assert.equal(await monitor.isHidden(), true);
   assert.match(await page.locator("#model-summary").textContent(), /路由: 难易分流-主组.*GPT-5\.4/);
+  await prompt.fill("Design multi-engine architecture");
+  await chat.evaluate(node => new Promise(resolve => {
+    node.addEventListener("scroll", () => requestAnimationFrame(resolve), {once: true});
+    node.scrollTop = 140;
+  }));
+  assert.equal(await chat.evaluate(node => node.scrollTop), 140);
+  await chatTab.focus();
+  await chatTab.press("ArrowRight");
+  await monitor.locator(".rt-monitor-title").getByText("难易分流-主组").waitFor();
+  await monitor.locator(".rt-scope-pill").getByText("全局").waitFor();
+  assert.equal(await monitor.locator(".rt-accts > li").count(), 4);
+  assert.equal(await chat.isHidden(), true);
+  assert.equal(await prompt.isHidden(), true);
+  assert.equal(await monitor.getByRole("button", {name: "收起"}).count(), 0);
+  await routingTab.press("Home");
+  assert.equal(await prompt.inputValue(), "Design multi-engine architecture");
+  assert.equal(await chat.evaluate(node => node.scrollTop), 140);
+  assert.equal(await monitor.isHidden(), true);
 
-  // Turn 1 (via Global group) -> matches 难题 -> Claude Opus 4.6, updates live flow diagram + report!
-  await page.locator("#prompt").fill("Design multi-engine architecture");
+  // Turn 1 stays on the routing tab from classification through completion.
   await page.locator("#compose-action").click();
+  await routingTab.click();
+  await page.locator('#routing-monitor[data-phase="classifying"]').waitFor();
+  firstRun.resolve();
+  await monitor.locator(".rt-accts > li.on").getByText("Claude Opus 4.6").waitFor();
+  await monitor.locator(".rt-report").getByText("已完成").waitFor();
+  const unread = page.locator('.session [data-attention="unread_reply"]');
+  await unread.waitFor();
+  assert.deepEqual(requests.reads, []);
+  await chatTab.click();
   await page.locator(".routing-meta").getByText(/\[难易分流-主组\] 路由命中：难题.*Claude Code.*Claude Opus 4\.6/).waitFor();
-  await page.locator("#routing-monitor .rt-accts > li.on").getByText("Claude Opus 4.6").waitFor();
-  await page.locator("#routing-monitor .rt-report").getByText("已完成").waitFor();
+  await unread.waitFor({state: "detached"});
+  assert.deepEqual(requests.reads, [{unread_reply: "run-1"}]);
   assert.equal(requests.runs[0].routing_mode, "inherit");
 
   // Turn 2 (fallback timeout) -> default row highlighted + report shows 已回退!
   await page.locator("#prompt").fill("trigger fallback timeout");
   await page.locator("#compose-action").click();
   await page.locator(".routing-meta.is-fallback").getByText(/\[难易分流-主组\] 路由回退（分类超时）.*Codex.*GPT-5\.4/).waitFor();
-  await page.locator("#routing-monitor .rt-report").getByText("已回退").waitFor();
+  await routingTab.click();
+  await monitor.locator(".rt-report").getByText("已回退").waitFor();
+  await chatTab.click();
 
   // Switch this session to dedicated Group 2 ("轻量专线组") via model panel!
   const group2Id = routingConfig.groups[1].id;
   await page.locator("#models").click();
-  await page.locator("#model-options .routing-session-select").selectOption(`group:${group2Id}`);
+  const routingSaved = () => page.waitForResponse(response =>
+    response.url() === `${origin}/api/conversations/${conversation.id}` && response.request().method() === "PATCH" && response.ok());
+  await Promise.all([routingSaved(), sessionSelect.selectOption(`group:${group2Id}`)]);
   assert.equal(requests.patches.length, 1);
   assert.equal(requests.patches[0].routing_mode, "group");
   assert.equal(requests.patches[0].routing_group_id, group2Id);
-  await page.locator("#routing-monitor").getByText("路由组：轻量专线组").waitFor();
-  await page.locator("#routing-monitor .rt-scope-pill").getByText("本会话专属").waitFor();
+  await routingTab.click();
+  await monitor.locator(".rt-monitor-title").getByText("轻量专线组").waitFor();
+  await monitor.locator(".rt-scope-pill").getByText("本会话").waitFor();
+  await chatTab.click();
 
   // Turn 3 (via dedicated Group 2) -> routes to Antigravity Agy Flash!
-  await page.locator("#models").click(); // close model panel
   await page.locator("#prompt").fill("Route with dedicated group 2");
   await page.locator("#compose-action").click();
   await page.locator(".routing-meta").getByText(/\[轻量专线组\] 路由命中：难题.*Antigravity.*Agy Flash/).waitFor();
   assert.equal(requests.runs[2].routing_mode, "group");
   assert.equal(requests.runs[2].routing_group_id, group2Id);
 
-  // Verify SVG wires were laid out cleanly in Magpie-style flow stage!
-  const wireCount = await page.locator("#routing-monitor .rt-wires path").count();
+  await routingTab.click();
+  await monitor.locator(".rt-report-item").getByText(/Antigravity · Agy Flash/).waitFor();
+  await monitor.locator(".rt-wires path").first().waitFor({state: "attached"});
+  const wireCount = await monitor.locator(".rt-wires path").count();
   assert.ok(wireCount >= 3, `Expected >= 3 SVG wires, got ${wireCount}`);
   assert.equal(await page.locator("#routing-monitor .rt-report-item").count(), 3);
 
   // Optional visual inspection screenshot if requested via env var
   if (process.env.ROUTING_SCREENSHOT_PATH) {
-    await page.locator("#routing-monitor").screenshot({path: process.env.ROUTING_SCREENSHOT_PATH});
+    await page.screenshot({path: process.env.ROUTING_SCREENSHOT_PATH});
   }
+
+  // Both tabs stay usable on a narrow screen, and turning routing off retains the report.
+  await page.setViewportSize({width: 320, height: 700});
+  const [titleBounds, routeBounds, menuBounds] = await Promise.all(
+    [chatTab, routingTab, page.locator("#session-more")].map(tab => tab.boundingBox()));
+  assert.ok(titleBounds.width > 0 && titleBounds.x + titleBounds.width <= routeBounds.x);
+  assert.ok(routeBounds.x + routeBounds.width <= menuBounds.x);
+  await chatTab.click();
+  await page.locator("#models").click();
+  await Promise.all([routingSaved(), sessionSelect.selectOption("off")]);
+  await routingTab.click();
+  await monitor.locator(".rt-scope-pill").getByText("已关闭").waitFor();
+  assert.equal(await monitor.locator(".rt-report-item").count(), 3);
+  await page.locator("#quick-new").click();
+  await page.locator("#new-view").waitFor();
+  assert.equal(await monitor.isHidden(), true);
+  await routingTab.click();
+  await monitor.locator(".rt-scope-pill").getByText("全局").waitFor();
+  assert.equal(await monitor.locator(".rt-report-item").count(), 0);
+  await monitor.getByRole("button", {name: "配置"}).click();
+  await page.locator("#routing-global-group").selectOption("");
+  await routingTab.waitFor({state: "hidden"});
+  await page.locator("#routing-done").click();
+  await chat.waitFor();
+  assert.equal(await monitor.isHidden(), true);
 });

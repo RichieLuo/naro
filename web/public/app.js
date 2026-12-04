@@ -28,6 +28,7 @@ const isNewView = view => !view.sessionId && !view.run && !view.snapshot && !vie
 const emptyView = provider => ({
   provider, targetProvider: provider, targetProviderSelected: false, needsModelReselect: null,
   previewModelChange: false, routingMode: "inherit", routingGroupId: null,
+  routingTabSelected: false, chatTabScroll: null,
   sessionId: null, data: null, messages: [], warning: "", run: null, busy: false, snapshot: null, lastFinished: null, files: [],
   earlierRuns: [], runEpoch: 0,
   model: null, runModel: null, runProvider: null, historyModel: null, effort: null, fast: null, fastModel: null,
@@ -439,6 +440,10 @@ let deviceName = savedDevices().get(deviceScope) || "";
 let questionForm = null;
 let promptComposing = false;
 const conversation = $("conversation");
+const conversationTabs = $("conversation-tabs");
+const chatTab = $("chat-tab");
+const routingTab = $("routing-tab");
+const routingView = $("routing-view");
 const attentionList = $("attention-list");
 const runningSpinnerPeriod = 900;
 let runningSpinnerFrame = null;
@@ -501,8 +506,12 @@ function setText(node, text) {
   if (node.textContent !== text) node.textContent = text;
 }
 
+function chatIsAtBottom() {
+  return conversation.scrollHeight - conversation.clientHeight - conversation.scrollTop < 16;
+}
+
 function scrollToLatest() {
-  if ((isNewView(view) && $("live").hidden) || !view.followLatest || !chatPageVisible()) return;
+  if ((isNewView(view) && $("live").hidden) || !view.followLatest || !chatHistoryVisible()) return;
   const bottom = Math.max(0, conversation.scrollHeight - conversation.clientHeight);
   if (Math.abs(conversation.scrollTop - bottom) > 0.5) conversation.scrollTop = bottom;
 }
@@ -957,8 +966,12 @@ function chatPageVisible() {
   return paired && quotaPage.hidden && settingsPage.hidden;
 }
 
+function chatHistoryVisible() {
+  return chatPageVisible() && !conversation.hidden;
+}
+
 function saveChatPage() {
-  if (chatPageVisible()) chatScroll = {view, top: conversation.scrollTop};
+  if (chatHistoryVisible()) chatScroll = {view, top: conversation.scrollTop};
   if (questionDialog.open) {
     questionDialog.close();
     if (questionForm) questionForm.deferred = true;
@@ -968,7 +981,7 @@ function saveChatPage() {
 function restoreChatPage() {
   if (!chatPageVisible()) return;
   if (view.followLatest) scrollToLatest();
-  else if (view === chatScroll?.view) conversation.scrollTop = chatScroll.top;
+  else if (chatHistoryVisible() && view === chatScroll?.view) conversation.scrollTop = chatScroll.top;
   chatScroll = null;
   if (questionForm?.deferred) {
     questionForm.deferred = false;
@@ -1120,7 +1133,7 @@ async function loadAttentionReply(target, token) {
 }
 
 async function readVisibleAttention() {
-  if (!chatPageVisible() || document.hidden || !document.hasFocus() || sidebarOpen() ||
+  if (!chatHistoryVisible() || document.hidden || !document.hasFocus() || sidebarOpen() ||
       document.querySelector("dialog[open]")) return;
   const target = view;
   const runId = target.run || target.lastFinished || target.attentionRun;
@@ -1142,7 +1155,7 @@ async function readVisibleAttention() {
     scheduleAttentionRead();
     return;
   }
-  if (!target.followLatest || conversation.scrollHeight - conversation.clientHeight - conversation.scrollTop >= 16) return;
+  if (!target.followLatest || !chatIsAtBottom()) return;
   const read = {};
   if (reply && target.readableReply === reply) read.unread_reply = reply;
   else if (reply) void loadAttentionReply(target, reply);
@@ -1330,7 +1343,8 @@ function enableConversationSwipe() {
     if (event.touches.length !== 1 || !canSwipe()) return;
     const open = sidebarOpen();
     const target = event.target;
-    if (open ? !rail.contains(target) : !conversation.contains(target)) return;
+    const surface = open ? rail : (conversation.hidden ? routingView : conversation);
+    if (!surface.contains(target)) return;
     if (target.closest("input, textarea, select, label, [contenteditable], pre, table") ||
         (!open && target.closest("button, a, summary"))) return;
     const {identifier, clientX, clientY} = event.touches[0];
@@ -2540,11 +2554,10 @@ function renderMessages() {
   view.historyTailModel = timeline.last;
   if (preview) rows.push([session + ":preview", preview, () => message("user", preview)]);
   renderList(area, rows);
-  renderRoutingMonitor();
 }
 
 function renderRun() {
-  renderRoutingMonitor();
+  renderRoutingView();
   const snap = view.snapshot;
   const approvalDialog = $("approval-details");
   if (approvalDialog.open && approvalDialog.dataset.approval !== snap?.approval?.id) approvalDialog.close();
@@ -3265,7 +3278,6 @@ function paint() {
   renderDraftFiles();
   renderRun();
   renderControls();
-  renderRoutingMonitor();
   scrollToLatest();
 }
 
@@ -4428,8 +4440,8 @@ async function stop() {
 }
 setInterval(syncRunning, 2000);
 conversation.addEventListener("scroll", () => {
-  if (isNewView(view) || !chatPageVisible()) return;
-  view.followLatest = conversation.scrollHeight - conversation.clientHeight - conversation.scrollTop < 16;
+  if (isNewView(view) || !chatHistoryVisible()) return;
+  view.followLatest = chatIsAtBottom();
   if (view.followLatest) scheduleAttentionRead();
 }, {passive: true});
 if ("ResizeObserver" in window) {
@@ -4649,17 +4661,60 @@ async function initialize(token = takePairingCode()) {
 
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
 
-// Git workspace drawer
-
-function renderRoutingMonitor() {
-  const container = $("routing-monitor");
-  if (!container || typeof routingUI === "undefined") return;
+function renderRoutingView() {
   const target = view;
+  const available = routingUI.hasRoutingMonitor(target);
+  const showRouting = available && target.routingTabSelected;
+  target.routingTabSelected = showRouting;
+  if (available === routingTab.hidden) {
+    routingTab.hidden = !available;
+    if (available) {
+      conversationTabs.setAttribute("role", "tablist");
+      chatTab.setAttribute("role", "tab");
+      chatTab.setAttribute("aria-controls", "conversation");
+      chatTab.setAttribute("aria-labelledby", "chat-title");
+      conversation.setAttribute("role", "tabpanel");
+      conversation.setAttribute("aria-labelledby", "chat-tab");
+    } else {
+      conversationTabs.removeAttribute("role");
+      for (const attr of ["role", "tabindex", "aria-controls", "aria-labelledby", "aria-selected"]) {
+        chatTab.removeAttribute(attr);
+      }
+      conversation.removeAttribute("role");
+      conversation.removeAttribute("aria-labelledby");
+    }
+  }
+  if (available) {
+    chatTab.setAttribute("aria-selected", String(!showRouting));
+    routingTab.setAttribute("aria-selected", String(showRouting));
+    chatTab.tabIndex = showRouting ? -1 : 0;
+    routingTab.tabIndex = showRouting ? 0 : -1;
+  }
+  if (conversation.hidden !== showRouting) {
+    if (showRouting) {
+      target.chatTabScroll = conversation.scrollTop;
+      target.followLatest &&= chatIsAtBottom();
+      closeComposerSettings();
+      closeAgentOverview();
+    }
+    conversation.hidden = showRouting;
+    $("composer-wrap").hidden = showRouting;
+    routingView.hidden = !showRouting;
+    if (showRouting) {
+      routingView.scrollTop = 0;
+    } else {
+      if (target.followLatest) scrollToLatest();
+      else if (target.chatTabScroll !== null) conversation.scrollTop = target.chatTabScroll;
+      target.chatTabScroll = null;
+      scheduleAttentionRead();
+    }
+  }
+  if (!showRouting) return;
   const defProvider = target.data?.default_provider || activeTargetProvider(target);
   const defCatalog = models.get(defProvider);
   const defModel = target.model || target.data?.default_model || selectedModel(target, defCatalog) || null;
   const pendingOut = outgoingFor(target).at(-1);
-  routingUI.renderRoutingMonitor(container, {
+  routingUI.renderRoutingMonitor($("routing-monitor"), {
     view: target,
     defaultProvider: defProvider,
     defaultModel: defModel,
@@ -4669,6 +4724,27 @@ function renderRoutingMonitor() {
     },
   });
 }
+
+function selectConversationTab(showRouting) {
+  if (routingTab.hidden || view.routingTabSelected === showRouting) return;
+  view.routingTabSelected = showRouting;
+  renderRoutingView();
+  (showRouting ? routingTab : chatTab).focus({preventScroll: true});
+}
+
+chatTab.addEventListener("click", () => selectConversationTab(false));
+routingTab.addEventListener("click", () => selectConversationTab(true));
+conversationTabs.addEventListener("keydown", event => {
+  if (routingTab.hidden) return;
+  if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+    selectConversationTab(event.target === chatTab);
+  } else if (event.key === "Home" || event.key === "End") {
+    selectConversationTab(event.key === "End");
+  } else if (event.target === chatTab && (event.key === "Enter" || event.key === " ")) {
+    selectConversationTab(false);
+  } else return;
+  event.preventDefault();
+});
 
 function setSessionRouting(mode, groupId) {
   const target = view;
@@ -4682,7 +4758,7 @@ function setSessionRouting(mode, groupId) {
     target.data.routing_enabled = nextMode === "group";
   }
   renderModels();
-  renderRoutingMonitor();
+  renderRoutingView();
   if (target.sessionId && paired) {
     api("/conversations/" + encodeURIComponent(target.sessionId), {
       routing_mode: nextMode,
@@ -4741,9 +4817,9 @@ const {
   onCatalogChanged() {
     view.renderedHistory = null;
     liveKey = "";
+    routingUI?.onCatalogChanged();
     renderMessages();
     renderRun();
-    routingUI?.onCatalogChanged();
   },
   onOpenRouting(groupId) {
     routingUI?.openRoutingDialog(groupId);
@@ -4778,7 +4854,7 @@ const routingUI = createRoutingModule({
   getPaired: () => paired,
   onConfigChanged() {
     renderModels();
-    renderRoutingMonitor();
+    renderRoutingView();
   },
 });
 routingUI.bindEvents();

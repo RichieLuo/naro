@@ -156,11 +156,14 @@
     <main class="main" id="chat-page">
       <header class="topbar">
         <button class="icon mobile-only" id="open-drawer" type="button" aria-label="打开会话列表" aria-controls="rail" aria-expanded="false" data-i18n-attrs="aria-label"><span class="menu-mark" aria-hidden="true"></span></button>
-        <div class="top-title">
-          <strong id="chat-title">Naro</strong>
-          <div class="top-details" id="chat-details" hidden>
-            <span id="active-provider"></span><span id="chat-path" hidden></span>
+        <div class="conversation-tabs" id="conversation-tabs" aria-label="会话视图" data-i18n-attrs="aria-label">
+          <div class="top-title" id="chat-tab">
+            <strong id="chat-title">Naro</strong>
+            <div class="top-details" id="chat-details" hidden>
+              <span id="active-provider"></span><span id="chat-path" hidden></span>
+            </div>
           </div>
+          <button class="routing-tab" id="routing-tab" type="button" role="tab" aria-controls="routing-view" aria-selected="false" tabindex="-1" hidden data-i18n>路由组</button>
         </div>
         <button class="git-trigger" id="git-toggle" type="button" aria-label="Git 管理" aria-controls="git-drawer" aria-expanded="false" hidden data-i18n-attrs="aria-label">
           <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -204,13 +207,17 @@
             <div class="engine-grid" id="new-engines" role="group" aria-labelledby="engine-heading"></div>
           </section>
           <p class="notice" id="history-notice" role="status" hidden></p>
-          <section class="routing-monitor" id="routing-monitor" aria-label="任务路由视图" hidden></section>
           <div class="messages" id="messages"></div>
           <div class="live" id="live" hidden></div>
           <section id="collaboration-activity" class="collaboration-activity" aria-label="会话帮手活动" hidden></section>
         </div>
       </div>
-      <div class="composer-wrap">
+      <div class="routing-view" id="routing-view" role="tabpanel" aria-labelledby="routing-tab" tabindex="0" hidden>
+        <div class="column">
+          <div class="routing-monitor" id="routing-monitor"></div>
+        </div>
+      </div>
+      <div class="composer-wrap" id="composer-wrap">
         <section class="message-queue" id="message-queue" aria-labelledby="message-queue-title" hidden>
           <h2 id="message-queue-title" data-i18n>发送队列</h2>
           <ul id="pending-messages"></ul>

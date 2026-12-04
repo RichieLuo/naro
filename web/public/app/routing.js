@@ -51,7 +51,6 @@ export function createRoutingModule({
     draft: null,
     selectedGroupId: null,
     editingCustomRuleIndex: null,
-    monitorExpanded: true,
     monitorKey: "",
     monitorResizeObserver: null,
   };
@@ -798,10 +797,13 @@ export function createRoutingModule({
     return clean.slice(0, max - 1) + "…";
   }
 
-  function collectReportRows(view) {
-    const rows = [];
+  function hasRoutingMonitor(view) {
+    return Boolean(resolveSessionRouting(view.routingMode, view.routingGroupId).group)
+      || !routingTurns(view).next().done;
+  }
+
+  function* routingTurns(view) {
     const savedSeqs = new Set(view.snapshot?.saved_turn_seqs || []);
-    let turnIndex = 0;
     for (let i = 0; i < (view.messages || []).length; i++) {
       const entry = view.messages[i];
       if (entry.turn_seq && savedSeqs.has(entry.turn_seq)) continue;
@@ -809,46 +811,38 @@ export function createRoutingModule({
       const next = view.messages[i + 1]?.role === "assistant" ? view.messages[i + 1] : null;
       const decision = next?.routing || entry.routing;
       if (!decision?.enabled) continue;
-      turnIndex += 1;
-      rows.push({
-        turnIndex,
+      yield {
         task: entry.text || "",
         decision,
         running: false,
         failed: false,
-      });
+      };
     }
     const snap = view.snapshot;
-    if (snap) {
-      const liveRunning = snap.status === "running";
-      const liveFailed = snap.status === "failed";
-      const followUps = snap.follow_ups || [];
-      const sentCount = followUps.filter(f => f.delivery === "sent").length;
-      const initDecision = snap.initial_routing || (sentCount === 0 ? snap.routing : null);
-      if (initDecision?.enabled) {
-        turnIndex += 1;
-        rows.push({
-          turnIndex,
-          task: snap.prompt || "",
-          decision: initDecision,
-          running: liveRunning && sentCount === 0,
-          failed: liveFailed && sentCount === 0,
-        });
-      }
-      followUps.forEach((fu, fi) => {
-        if (!fu.routing?.enabled) return;
-        turnIndex += 1;
-        const isLastSent = fu.delivery === "sent" && fi + 1 === followUps.length;
-        rows.push({
-          turnIndex,
-          task: fu.prompt || "",
-          decision: fu.routing,
-          running: liveRunning && isLastSent,
-          failed: liveFailed && isLastSent,
-        });
-      });
+    if (!snap) return;
+    const liveRunning = snap.status === "running";
+    const liveFailed = snap.status === "failed";
+    const followUps = snap.follow_ups || [];
+    const hasSentFollowUps = followUps.some(f => f.delivery === "sent");
+    const initDecision = snap.initial_routing || (!hasSentFollowUps ? snap.routing : null);
+    if (initDecision?.enabled) {
+      yield {
+        task: snap.prompt || "",
+        decision: initDecision,
+        running: liveRunning && !hasSentFollowUps,
+        failed: liveFailed && !hasSentFollowUps,
+      };
     }
-    return rows;
+    for (const [index, followUp] of followUps.entries()) {
+      if (!followUp.routing?.enabled) continue;
+      const isLastSent = followUp.delivery === "sent" && index + 1 === followUps.length;
+      yield {
+        task: followUp.prompt || "",
+        decision: followUp.routing,
+        running: liveRunning && isLastSent,
+        failed: liveFailed && isLastSent,
+      };
+    }
   }
 
   function layoutStageWires(stage, activeRowIndex, isLive, isCompleted) {
@@ -925,16 +919,9 @@ export function createRoutingModule({
     }
   }
 
-  function renderRoutingMonitor(container, {view, defaultProvider, defaultModel, pendingPrompt = "", onConfigure} = {}) {
-    if (!container || !view) return;
+  function renderRoutingMonitor(container, {view, defaultProvider, defaultModel, pendingPrompt = "", onConfigure}) {
     const resolved = resolveSessionRouting(view.routingMode, view.routingGroupId);
-    const reportRows = collectReportRows(view);
-    if (!resolved.active && !reportRows.length) {
-      container.hidden = true;
-      state.monitorKey = "";
-      return;
-    }
-    container.hidden = false;
+    const reportRows = Array.from(routingTurns(view), (row, index) => ({...row, turnIndex: index + 1}));
 
     const snap = view.snapshot;
     const isClassifying = resolved.active && (
@@ -958,16 +945,18 @@ export function createRoutingModule({
 
     const group = resolved.group;
     const groupName = group?.name || latestTurn?.decision?.group_name || t("路由组");
+    const scope = t(group ? (resolved.mode === "group" ? "本会话" : "全局")
+      : (resolved.mode === "off" ? "已关闭" : "历史"));
     const activeTask = isClassifying
       ? (pendingPrompt || snap?.follow_ups?.at(-1)?.prompt || snap?.prompt || "")
       : (currentTurn?.task || "");
 
     const signature = JSON.stringify([
-      state.monitorExpanded,
+      view.sessionId,
       phase,
       group?.id,
       groupName,
-      resolved.scopeLabel,
+      scope,
       defaultProvider,
       defaultModel,
       activeTask,
@@ -980,47 +969,18 @@ export function createRoutingModule({
     container.replaceChildren();
     container.dataset.phase = phase;
 
-    // Header bar
+    // Minimal header bar
     const header = element("div", "", "rt-monitor-head");
     const headLeft = element("div", "", "rt-monitor-title");
     const dot = element("span", "", `rt-status-dot is-${phase}`);
-    const titleText = element("strong", `${t("路由组")}：${groupName}`);
-    const scopePill = element("span", t(resolved.scopeLabel), "rt-scope-pill");
-    let statusSummary = "";
-    if (phase === "classifying") {
-      statusSummary = t("分类中…");
-    } else if (phase === "running" || phase === "tool") {
-      const target = `${engines[currentTurn.decision.selected_provider]?.label || currentTurn.decision.selected_provider} · ${modelDisplay(currentTurn.decision.selected_provider, currentTurn.decision.selected_model)}`;
-      statusSummary = `${phase === "tool" ? t("工具续跑 · 同轮") : t("执行中")} · ${ruleShortLabel(currentTurn.decision)} → ${target}`;
-    } else if (phase === "completed") {
-      const matched = reportRows.filter(r => r.decision.outcome === "matched" || r.decision.outcome === "direct_event").length;
-      const fallbacks = reportRows.length - matched;
-      statusSummary = fallbacks > 0
-        ? `已完成 · 共 ${reportRows.length} 轮（命中 ${matched} / 回退 ${fallbacks}）`
-        : `已完成 · 共 ${reportRows.length} 轮（命中 ${matched}）`;
-    } else {
-      const enabledCount = (group?.rules || []).filter(r => r.enabled !== false).length;
-      statusSummary = `待机 · ${enabledCount} 条启用规则`;
-    }
-    const statusEl = element("span", statusSummary, "rt-monitor-status");
-    headLeft.append(dot, titleText, scopePill, statusEl);
-
-    const headRight = element("div", "", "rt-monitor-actions");
+    const titleText = element("strong", groupName);
+    const scopePill = element("span", scope, "rt-scope-pill");
+    headLeft.append(dot, titleText, scopePill);
+    header.append(headLeft);
     if (onConfigure) {
-      const cfgBtn = button(t("配置"), "rt-mini-btn", () => onConfigure(group?.id || null));
-      headRight.append(cfgBtn);
+      header.append(button(t("配置"), "rt-mini-btn", () => onConfigure(group?.id || null)));
     }
-    const toggleBtn = button(state.monitorExpanded ? t("收起 ▴") : t("展开路由视图 ▾"), "rt-mini-btn rt-toggle-btn", () => {
-      state.monitorExpanded = !state.monitorExpanded;
-      state.monitorKey = "";
-      renderRoutingMonitor(container, {view, defaultProvider, defaultModel, pendingPrompt, onConfigure});
-    });
-    toggleBtn.setAttribute("aria-expanded", String(state.monitorExpanded));
-    headRight.append(toggleBtn);
-    header.append(headLeft, headRight);
     container.append(header);
-
-    if (!state.monitorExpanded) return;
 
     // Build rows (Row 0 = Default fallback, Rows 1.. = enabled rules)
     const rows = [];
@@ -1165,37 +1125,9 @@ export function createRoutingModule({
     stage.append(wiresSvg, srcNode, hubNode, listEl, skySvg);
     container.append(stage);
 
-    // Caption line
-    let captionText = "";
-    const taskPart = activeTask ? `「${excerpt(activeTask, 28)}」` : "";
-    if (phase === "idle") {
-      captionText = `路由组「${groupName}」已就绪，发送消息后将按规则自动选择执行引擎与模型。`;
-    } else if (phase === "classifying") {
-      const clsP = group?.classifier?.provider;
-      const clsM = group?.classifier?.model;
-      const clsLabel = clsP ? `${engines[clsP]?.label || clsP} · ${modelDisplay(clsP, clsM)}` : t("意图判断模型");
-      captionText = `正在使用 ${clsLabel} 分类本轮任务${taskPart}…`;
-    } else if (phase === "tool" && currentTurn) {
-      const target = `${engines[currentTurn.decision.selected_provider]?.label || currentTurn.decision.selected_provider} · ${modelDisplay(currentTurn.decision.selected_provider, currentTurn.decision.selected_model)}`;
-      captionText = `本轮工具调用继续由 ${target} 处理，不重复判断意图。`;
-    } else if (phase === "running" && currentTurn) {
-      const target = `${engines[currentTurn.decision.selected_provider]?.label || currentTurn.decision.selected_provider} · ${modelDisplay(currentTurn.decision.selected_provider, currentTurn.decision.selected_model)}`;
-      captionText = `任务${taskPart}已路由到「${ruleShortLabel(currentTurn.decision)}」→ ${target}，正在执行…`;
-    } else if (currentTurn) {
-      const target = `${engines[currentTurn.decision.selected_provider]?.label || currentTurn.decision.selected_provider} · ${modelDisplay(currentTurn.decision.selected_provider, currentTurn.decision.selected_model)}`;
-      const timing = currentTurn.decision.classifier_duration_ms != null
-        ? `，分类耗时 ${(currentTurn.decision.classifier_duration_ms / 1000).toFixed(1)}s`
-        : "";
-      captionText = currentTurn.decision.fallback_reason
-        ? `任务${taskPart}已回退执行：${currentTurn.decision.fallback_reason}（${target}${timing}）。`
-        : `「${ruleShortLabel(currentTurn.decision)}」执行完成（${target}${timing}），已返回结果。`;
-    }
-    container.append(element("p", captionText, "rt-cap"));
-
-    // Execution Report
+    // Compact execution report
     if (reportRows.length) {
       const report = element("div", "", "rt-report");
-      report.append(element("h4", t("本会话路由报告"), "rt-report-title"));
       const ul = element("ul", "", "rt-report-list");
       for (const row of reportRows.slice(-8)) {
         const isMatched = row.decision.outcome === "matched" || row.decision.outcome === "direct_event";
@@ -1209,7 +1141,6 @@ export function createRoutingModule({
         li.append(
           element("span", `#${row.turnIndex}`, "rt-rep-idx"),
           element("span", stateText, `rt-rep-badge ${stateClass}`),
-          element("span", excerpt(row.task, 26), "rt-rep-task"),
           element("span", `${ruleShortLabel(row.decision)} → ${target}`, "rt-rep-route"),
         );
         if (timing) li.append(element("span", timing, "rt-rep-time"));
@@ -1240,6 +1171,7 @@ export function createRoutingModule({
     loadRoutingSettings,
     openRoutingDialog,
     formatRoutingBadge,
+    hasRoutingMonitor,
     renderRoutingMonitor,
     onCatalogChanged() {
       renderDialog();
