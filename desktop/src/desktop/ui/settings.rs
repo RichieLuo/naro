@@ -77,6 +77,8 @@ impl Desktop {
         };
         let mut save = false;
         let mut save_paths = false;
+        let mut save_routing = false;
+        let mut refresh_routing_models = false;
         let mut restart = false;
         let mut refresh_account = false;
         let mut open_privacy = false;
@@ -285,6 +287,274 @@ impl Desktop {
                                                         },
                                                     );
                                                 });
+                                                ui.add_space(16.);
+                                                let all_models = aggregated_models(&self.models);
+                                                settings_section(
+                                                    ui,
+                                                    language.text("任务模型路由"),
+                                                    Some(language.text(
+                                                        "按任务或意图在 Codex、Claude Code 和 Antigravity 之间自动选择执行模型。规则修改保存后从下一轮生效，历史保留当时的执行结果。",
+                                                    )),
+                                                    |ui| {
+                                                        settings_row(
+                                                            ui,
+                                                            language.text("意图判断模型"),
+                                                            Some(language.text(
+                                                                "独立于会话引擎，可与执行模型来自不同引擎。",
+                                                            )),
+                                                            |ui| {
+                                                                let current_label = format_target_label(
+                                                                    page.routing_config.classifier.provider,
+                                                                    page.routing_config.classifier.model.as_deref(),
+                                                                    &all_models,
+                                                                    language.text("未配置（回退默认）"),
+                                                                );
+                                                                egui::ComboBox::from_id_salt("routing-classifier-model")
+                                                                    .width(240.)
+                                                                    .selected_text(current_label)
+                                                                    .show_ui(ui, |ui| {
+                                                                        if ui
+                                                                            .selectable_label(
+                                                                                page.routing_config.classifier.provider.is_none(),
+                                                                                language.text("未配置（回退默认）"),
+                                                                            )
+                                                                            .clicked()
+                                                                        {
+                                                                            page.routing_config.classifier.provider = None;
+                                                                            page.routing_config.classifier.model = None;
+                                                                        }
+                                                                        for item in &all_models {
+                                                                            let selected = page.routing_config.classifier.provider == Some(item.provider)
+                                                                                && page.routing_config.classifier.model.as_deref() == Some(item.id.as_str());
+                                                                            if ui.selectable_label(selected, &item.display).clicked() {
+                                                                                page.routing_config.classifier.provider = Some(item.provider);
+                                                                                page.routing_config.classifier.model = Some(item.id.clone());
+                                                                            }
+                                                                        }
+                                                                    });
+                                                            },
+                                                        );
+                                                        settings_divider(ui);
+                                                        settings_row(
+                                                            ui,
+                                                            language.text("分类超时（毫秒）"),
+                                                            Some(language.text("超时后自动回退到会话默认引擎和模型。")),
+                                                            |ui| {
+                                                                ui.add(
+                                                                    TextEdit::singleline(&mut page.routing_timeout_text)
+                                                                        .desired_width(110.),
+                                                                );
+                                                            },
+                                                        );
+                                                        settings_divider(ui);
+                                                        egui::Frame::new()
+                                                            .inner_margin(Margin::symmetric(0, 10))
+                                                            .show(ui, |ui| {
+                                                                ui.set_width(ui.available_width());
+                                                                ui.horizontal(|ui| {
+                                                                    ui.label(
+                                                                        RichText::new(language.text("路由规则（任务或意图 → 模型）"))
+                                                                            .size(13.)
+                                                                            .strong()
+                                                                            .color(palette.ink),
+                                                                    );
+                                                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                                        if ui.button(language.text("+ 添加规则")).clicked() {
+                                                                            let default_preset = page
+                                                                                .routing_presets
+                                                                                .iter()
+                                                                                .find(|preset| {
+                                                                                    !page.routing_config.rules.iter().any(|r| r.preset_id.as_deref() == Some(preset.id.as_str()))
+                                                                                })
+                                                                                .or_else(|| page.routing_presets.get(1))
+                                                                                .or_else(|| page.routing_presets.first())
+                                                                                .cloned();
+                                                                            let (provider, model) = all_models
+                                                                                .first()
+                                                                                .map(|m| (m.provider, m.id.clone()))
+                                                                                .unwrap_or((Provider::Codex, String::new()));
+                                                                            let rule = if let Some(preset) = default_preset {
+                                                                                crate::routing::RoutingRule {
+                                                                                    id: format!("rule-{}", uuid::Uuid::new_v4().simple()),
+                                                                                    kind: preset.kind,
+                                                                                    event: preset.event,
+                                                                                    preset_id: Some(preset.id),
+                                                                                    label: preset.label,
+                                                                                    description: preset.description,
+                                                                                    provider,
+                                                                                    model,
+                                                                                    enabled: true,
+                                                                                }
+                                                                            } else {
+                                                                                crate::routing::RoutingRule {
+                                                                                    id: format!("rule-{}", uuid::Uuid::new_v4().simple()),
+                                                                                    kind: crate::routing::RoutingRuleKind::Intent,
+                                                                                    event: None,
+                                                                                    preset_id: None,
+                                                                                    label: "简单任务".into(),
+                                                                                    description: String::new(),
+                                                                                    provider,
+                                                                                    model,
+                                                                                    enabled: true,
+                                                                                }
+                                                                            };
+                                                                            page.routing_config.rules.push(rule);
+                                                                        }
+                                                                        if ui.button(language.text("刷新可用模型")).clicked() {
+                                                                            refresh_routing_models = true;
+                                                                        }
+                                                                    });
+                                                                });
+                                                                ui.add_space(8.);
+                                                                if page.routing_config.rules.is_empty() {
+                                                                    ui.label(
+                                                                        RichText::new(language.text("尚未添加路由规则。"))
+                                                                            .size(12.)
+                                                                            .color(palette.muted),
+                                                                    );
+                                                                }
+                                                                let mut delete_index = None;
+                                                                let presets_snapshot = page.routing_presets.clone();
+                                                                let custom_snapshot = page.routing_config.custom_intents.clone();
+                                                                for (index, rule) in page.routing_config.rules.iter_mut().enumerate() {
+                                                                    ui.push_id(("routing-rule", index), |ui| {
+                                                                        ui.horizontal(|ui| {
+                                                                            ui.checkbox(&mut rule.enabled, "");
+                                                                            egui::ComboBox::from_id_salt(("intent", index))
+                                                                                .width(175.)
+                                                                                .selected_text(rule.label.as_str())
+                                                                                .show_ui(ui, |ui| {
+                                                                                    for preset in &presets_snapshot {
+                                                                                        let active = rule.preset_id.as_deref() == Some(preset.id.as_str());
+                                                                                        if ui.selectable_label(active, language.text(&preset.label)).clicked() {
+                                                                                            rule.preset_id = Some(preset.id.clone());
+                                                                                            rule.kind = preset.kind;
+                                                                                            rule.event = preset.event;
+                                                                                            rule.label = preset.label.clone();
+                                                                                            rule.description = preset.description.clone();
+                                                                                        }
+                                                                                    }
+                                                                                    for custom in &custom_snapshot {
+                                                                                        let active = rule.preset_id.as_deref() == Some(custom.id.as_str());
+                                                                                        if ui.selectable_label(active, &custom.label).clicked() {
+                                                                                            rule.preset_id = Some(custom.id.clone());
+                                                                                            rule.kind = crate::routing::RoutingRuleKind::Intent;
+                                                                                            rule.event = None;
+                                                                                            rule.label = custom.label.clone();
+                                                                                            rule.description = if custom.description.is_empty() {
+                                                                                                custom.label.clone()
+                                                                                            } else {
+                                                                                                custom.description.clone()
+                                                                                            };
+                                                                                        }
+                                                                                    }
+                                                                                    if ui.selectable_label(false, language.text("+ 自定义意图…")).clicked() {
+                                                                                        page.routing_editing_custom_rule = Some(index);
+                                                                                        page.routing_custom_label.clear();
+                                                                                        page.routing_custom_desc.clear();
+                                                                                    }
+                                                                                });
+                                                                            ui.label(RichText::new("→").color(palette.muted));
+                                                                            let target_label = format_target_label(
+                                                                                Some(rule.provider),
+                                                                                (!rule.model.is_empty()).then_some(rule.model.as_str()),
+                                                                                &all_models,
+                                                                                language.text("选择模型"),
+                                                                            );
+                                                                            egui::ComboBox::from_id_salt(("model", index))
+                                                                                .width(225.)
+                                                                                .selected_text(target_label)
+                                                                                .show_ui(ui, |ui| {
+                                                                                    for item in &all_models {
+                                                                                        let active = rule.provider == item.provider && rule.model == item.id;
+                                                                                        if ui.selectable_label(active, &item.display).clicked() {
+                                                                                            rule.provider = item.provider;
+                                                                                            rule.model = item.id.clone();
+                                                                                        }
+                                                                                    }
+                                                                                });
+                                                                            if ui.button("×").on_hover_text(language.text("删除规则")).clicked() {
+                                                                                delete_index = Some(index);
+                                                                            }
+                                                                        });
+                                                                        if page.routing_editing_custom_rule == Some(index) {
+                                                                            ui.add_space(4.);
+                                                                            ui.horizontal(|ui| {
+                                                                                ui.add(
+                                                                                    TextEdit::singleline(&mut page.routing_custom_label)
+                                                                                        .hint_text(language.text("自定义意图名称"))
+                                                                                        .desired_width(160.),
+                                                                                );
+                                                                                ui.add(
+                                                                                    TextEdit::singleline(&mut page.routing_custom_desc)
+                                                                                        .hint_text(language.text("可选：补充判断条件"))
+                                                                                        .desired_width(190.),
+                                                                                );
+                                                                                if ui.button(language.text("保存意图")).clicked() {
+                                                                                    let label = page.routing_custom_label.trim().to_owned();
+                                                                                    let desc = page.routing_custom_desc.trim().to_owned();
+                                                                                    if !label.is_empty() {
+                                                                                        let id = format!("custom-{}", uuid::Uuid::new_v4().simple());
+                                                                                        page.routing_config.custom_intents.push(crate::routing::CustomIntent {
+                                                                                            id: id.clone(),
+                                                                                            label: label.clone(),
+                                                                                            description: desc.clone(),
+                                                                                        });
+                                                                                        rule.preset_id = Some(id);
+                                                                                        rule.kind = crate::routing::RoutingRuleKind::Intent;
+                                                                                        rule.event = None;
+                                                                                        rule.label = label.clone();
+                                                                                        rule.description = if desc.is_empty() { label } else { desc };
+                                                                                        page.routing_editing_custom_rule = None;
+                                                                                    }
+                                                                                }
+                                                                                if ui.button(language.text("取消")).clicked() {
+                                                                                    page.routing_editing_custom_rule = None;
+                                                                                }
+                                                                            });
+                                                                        }
+                                                                        ui.add_space(6.);
+                                                                    });
+                                                                }
+                                                                if let Some(index) = delete_index {
+                                                                    page.routing_config.rules.remove(index);
+                                                                    if page.routing_editing_custom_rule == Some(index) {
+                                                                        page.routing_editing_custom_rule = None;
+                                                                    }
+                                                                }
+                                                                ui.add_space(6.);
+                                                                ui.horizontal(|ui| {
+                                                                    if ui
+                                                                        .add_enabled(
+                                                                            !page.routing_saving,
+                                                                            Button::new(language.text("保存路由规则")),
+                                                                        )
+                                                                        .clicked()
+                                                                    {
+                                                                        save_routing = true;
+                                                                    }
+                                                                    if let Some(result) = &page.routing_result {
+                                                                        match result {
+                                                                            Ok(()) => {
+                                                                                ui.label(
+                                                                                    RichText::new(language.text("已保存，将从下一轮生效。"))
+                                                                                        .size(12.)
+                                                                                        .color(palette.online),
+                                                                                );
+                                                                            }
+                                                                            Err(error) => {
+                                                                                ui.label(
+                                                                                    RichText::new(error)
+                                                                                        .size(12.)
+                                                                                        .color(palette.warn),
+                                                                                );
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                });
+                                                            });
+                                                    },
+                                                );
                                             }
                                             SettingsTab::Privacy => {
                                                 let acct = self.gateway.remote_account();
@@ -717,10 +987,17 @@ impl Desktop {
             self.settings_page = None;
         } else if restart {
             self.restart_for_update(ctx);
+        } else if save_routing {
+            self.save_routing_settings(ctx);
         } else if save_paths {
             self.save_cli_path_settings(ctx);
         } else if save {
             self.save_proxy_settings(ctx);
+        }
+        if refresh_routing_models {
+            for provider in Provider::ALL {
+                self.load_models(ctx, provider, true);
+            }
         }
         if refresh_account {
             self.refresh_account_info(ctx);
@@ -742,6 +1019,55 @@ impl Desktop {
 }
 
 pub(super) const SETTINGS_FIELD_LABEL_WIDTH: f32 = 104.;
+
+struct AggregatedModelItem {
+    provider: Provider,
+    id: String,
+    display: String,
+}
+
+fn aggregated_models(catalogs: &HashMap<Provider, ModelCatalog>) -> Vec<AggregatedModelItem> {
+    let mut items = Vec::new();
+    for provider in Provider::ALL {
+        let Some(catalog) = catalogs.get(&provider) else {
+            continue;
+        };
+        for model in &catalog.models {
+            if model.id.trim().is_empty() || model.id.eq_ignore_ascii_case("default") {
+                continue;
+            }
+            let name = if model.label.trim().is_empty() {
+                model.id.as_str()
+            } else {
+                model.label.as_str()
+            };
+            items.push(AggregatedModelItem {
+                provider,
+                id: model.id.clone(),
+                display: format!("{} · {name}", provider.label()),
+            });
+        }
+    }
+    items
+}
+
+fn format_target_label(
+    provider: Option<Provider>,
+    model: Option<&str>,
+    items: &[AggregatedModelItem],
+    empty: &str,
+) -> String {
+    let (Some(provider), Some(model)) = (provider, model.filter(|m| !m.trim().is_empty())) else {
+        return empty.to_owned();
+    };
+    if let Some(found) = items
+        .iter()
+        .find(|item| item.provider == provider && item.id == model)
+    {
+        return found.display.clone();
+    }
+    format!("{} · {model} (当前不可用)", provider.label())
+}
 
 pub(super) fn settings_page_header(ui: &mut Ui, title: &str) {
     let palette = Palette::of(ui);

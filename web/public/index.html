@@ -94,8 +94,8 @@
       <div class="brand">
         <img src="/icons/192.png" width="34" height="34" alt="">
         <div>Naro</div>
-        <button class="icon mobile-only" id="close-drawer" type="button" aria-label="返回会话" data-i18n-attrs="aria-label"><span class="sidebar-back" aria-hidden="true">←</span></button>
         <button class="icon mobile-only" id="open-session-search" type="button" aria-label="搜索会话" aria-controls="session-search" aria-expanded="false" data-i18n-attrs="aria-label"><span class="search-mark" aria-hidden="true"></span></button>
+        <button class="icon mobile-only" id="close-drawer" type="button" aria-label="返回会话" data-i18n-attrs="aria-label"><span class="sidebar-back" aria-hidden="true">←</span></button>
       </div>
       <button id="new-chat" class="new-chat" type="button"><span class="plus-mark" aria-hidden="true"></span><span data-i18n>新建会话</span></button>
       <div class="rail-search-row">
@@ -124,7 +124,7 @@
       </div>
       <div class="rail-list">
         <section id="search-results" aria-label="Codex 全文搜索结果" hidden data-i18n-attrs="aria-label"></section>
-        <div id="running-list"></div>
+        <div id="attention-list"></div>
         <p id="inventory-notice" class="rail-notice" role="status" hidden></p>
         <div id="inventory-loading" class="area-loading" role="status" hidden>
           <span class="loading-spinner" aria-hidden="true"></span>
@@ -440,6 +440,11 @@
           </div>
           <p id="send-mode-help" data-i18n>加入队列会在当前回复结束后发送。引导会话会把消息送入正在回复的当前轮。</p>
         </div>
+        <div class="settings-field">
+          <label data-i18n>任务模型路由</label>
+          <button class="secondary account-action" id="settings-routing" type="button" aria-haspopup="dialog" aria-controls="routing-dialog" data-i18n>配置路由规则</button>
+          <p data-i18n>按意图或事件在 Codex、Claude Code 和 Antigravity 之间自动选择本轮执行模型。可在会话模型面板单独开关。</p>
+        </div>
       </section>
       <section class="settings-group" id="account-settings-group" aria-labelledby="privacy-settings-heading">
         <h3 id="privacy-settings-heading" data-i18n>登录与隐私</h3>
@@ -466,6 +471,42 @@
         </div>
       </section>
     </div>
+  </dialog>
+  <dialog class="app-dialog routing-dialog" id="routing-dialog" aria-labelledby="routing-heading">
+    <form class="routing-form" id="routing-form">
+      <header class="picker-header">
+        <h2 id="routing-heading" data-i18n>任务模型路由</h2>
+        <button class="icon" id="routing-close" type="button" aria-label="关闭" data-i18n-attrs="aria-label"><span class="close-mark" aria-hidden="true"></span></button>
+      </header>
+      <div class="routing-body">
+        <section class="routing-section">
+          <div class="routing-classifier-grid">
+            <div class="settings-field">
+              <label for="routing-classifier-model" data-i18n>意图判断模型</label>
+              <select id="routing-classifier-model" class="model-select" aria-label="意图判断模型"></select>
+              <p class="model-hint" data-i18n>独立于当前会话引擎，只根据最新消息、近期上下文和候选规则返回规则 ID 或无匹配。</p>
+            </div>
+            <div class="settings-field routing-timeout-field">
+              <label for="routing-timeout" data-i18n>分类超时 (ms)</label>
+              <input id="routing-timeout" type="number" min="100" max="60000" step="100" value="12000">
+            </div>
+          </div>
+        </section>
+        <section class="routing-section">
+          <div class="routing-rules-header">
+            <h3 data-i18n>路由规则（任务或意图 → 模型）</h3>
+            <button class="secondary" id="routing-add-rule" type="button" data-i18n>+ 添加规则</button>
+          </div>
+          <div class="routing-rules-list" id="routing-rules-list"></div>
+          <p class="model-hint" data-i18n>压缩上下文（/compact）按已知事件直接匹配。规则修改保存后从下一轮生效，历史记录保持当时的执行结果。</p>
+        </section>
+        <p class="notice" id="routing-notice" role="status" hidden></p>
+      </div>
+      <footer class="routing-footer">
+        <button class="secondary" id="routing-cancel" type="button" data-i18n>取消</button>
+        <button class="primary" id="routing-save" type="submit" data-i18n>保存规则</button>
+      </footer>
+    </form>
   </dialog>
   <dialog class="app-dialog" id="privacy-dialog" aria-labelledby="privacy-heading">
     <header class="picker-header">

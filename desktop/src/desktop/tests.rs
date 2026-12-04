@@ -622,6 +622,7 @@ fn conversation_speed_moves_to_the_assigned_session_and_keeps_standard() {
         provider: Provider::Codex,
         title: "Conversation".into(),
         model: Some("chosen".into()),
+        routing: None,
     };
     let run_key = OutgoingConversation::for_run(scope.clone(), &run);
     let mut prefs = ConversationPreferences::default();
@@ -661,6 +662,7 @@ fn conversation_effort_survives_reopen_restart_and_model_changes() {
         provider,
         title: "Conversation".into(),
         model: Some("chosen".into()),
+        routing: None,
     };
     let scope = ModelCatalogScope::Local;
     let run_key = OutgoingConversation::for_run(scope.clone(), &run);
@@ -853,6 +855,7 @@ fn pending_first_turn_keeps_its_anchor_and_tracks_its_actual_engine() {
         provider: Provider::Antigravity,
         title: "One conversation".into(),
         model: Some("gemini".into()),
+        routing: None,
     };
     assert!(view.track_run(&run));
     assert_eq!(view.id.as_deref(), Some("codex-anchor"));

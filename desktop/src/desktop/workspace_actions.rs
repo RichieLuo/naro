@@ -38,20 +38,19 @@ impl Desktop {
     }
 
     pub(super) fn refresh_account_info(&mut self, ctx: &egui::Context) {
+        self.last_account_refresh = Some(Instant::now());
         let Some(acct) = self.gateway.remote_account() else {
             self.account_info = None;
             return;
         };
-        if self.account_loading {
+        if self.account_loading.as_ref() == Some(&acct.session_token) {
             return;
         }
-        self.account_loading = true;
+        self.account_loading = Some(acct.session_token.clone());
         self.account_error = None;
         self.background(ctx, move |_| {
-            Update::AccountLoaded(account::fetch_account_info(
-                &acct.relay_url,
-                &acct.session_token,
-            ))
+            let result = account::fetch_account_info(&acct.relay_url, &acct.session_token);
+            Update::AccountLoaded(acct.session_token, result)
         });
     }
 
@@ -98,6 +97,7 @@ impl Desktop {
         self.gateway.unbind_remote_account();
         self.usage_cache.forget_remote();
         self.account_info = None;
+        self.account_loading = None;
         self.account_error = None;
         self.providers_relay_url = None;
         self.configured_providers = None;
@@ -105,10 +105,13 @@ impl Desktop {
         self.providers_error = None;
         self.login_pending = None;
         self.pending_remote_pairing = None;
+        self.target_device_pending = false;
+        self.target_device_error = None;
         self.pairing_qr = None;
         if self.remote.is_some() {
             self.return_to_local(ctx);
         }
+        self.inactive_devices.clear();
     }
 
     pub(super) fn delete_cloud_account(&mut self, ctx: &egui::Context) {
@@ -143,7 +146,8 @@ impl Desktop {
         let client_name = self.gateway.device_name().to_owned();
         let token = acct.session_token;
         self.background(ctx, move |_| {
-            Update::PairingStarted(RemoteClient::start_pairing(&invite, &token, &client_name))
+            let result = RemoteClient::start_pairing(&invite, &token, &client_name);
+            Update::PairingStarted(token, result)
         });
     }
 
@@ -155,25 +159,30 @@ impl Desktop {
             self.target_device_error = Some("请先登录 Naro 账号".into());
             return;
         };
+        let device_url = match crate::web::device_url(&device_url) {
+            Ok(url) => url.to_string(),
+            Err(error) => {
+                self.target_device_error = Some(error);
+                return;
+            }
+        };
+        if let Some((remote, _)) = self.inactive_devices.get(&device_url) {
+            self.finish_device_connection(ctx, remote.clone());
+            return;
+        }
         let token = acct.session_token;
         self.target_device_pending = true;
         self.target_device_error = None;
         if let Some(client_id) = account::saved_client_id(&device_url) {
             self.background(ctx, move |_| {
-                Update::Connected(RemoteClient::reconnect_authorized(
-                    &device_url,
-                    &token,
-                    &client_id,
-                ))
+                let result = RemoteClient::reconnect_authorized(&device_url, &token, &client_id);
+                Update::Connected(token, result)
             });
         } else {
             let client_name = self.gateway.device_name().to_owned();
             self.background(ctx, move |_| {
-                Update::PairingStarted(RemoteClient::start_direct_pairing(
-                    &device_url,
-                    &token,
-                    &client_name,
-                ))
+                let result = RemoteClient::start_direct_pairing(&device_url, &token, &client_name);
+                Update::PairingStarted(token, result)
             });
         }
     }
@@ -185,13 +194,18 @@ impl Desktop {
         if let Some(saved) = self.local_view.take()
             && let Some(remote) = self.remote.take()
         {
-            self.recent_device = Some((remote, self.replace_view(saved)));
+            let inactive = self.replace_view(saved);
+            self.inactive_devices
+                .insert(remote.address().to_owned(), (remote, inactive));
+            self.target_device_error = None;
             self.reload_workspace(ctx);
         }
     }
 
     pub(super) fn can_switch_workspace(&self) -> bool {
         !self.target_device_pending
+            && self.pending_remote_pairing.is_none()
+            && !self.delete_account_pending
             && !self.view.pending()
             && !self.run_command_pending
             && !self.action_pending
@@ -203,34 +217,36 @@ impl Desktop {
         self.remote.is_none() || (!self.view.pending() && !self.run_command_pending)
     }
 
-    pub(super) fn reopen_device(&mut self, ctx: &egui::Context) {
-        if self.can_switch_workspace()
-            && let Some((remote, saved)) = self.recent_device.take()
-        {
-            self.open_device(ctx, remote, saved);
-        }
-    }
-
     pub(super) fn finish_device_connection(&mut self, ctx: &egui::Context, remote: RemoteClient) {
         self.target_device_url.clear();
         self.target_device_error = None;
-        let saved = SavedView {
+        let address = remote.address().to_owned();
+        let new_view = || SavedView {
             view: View::new(Provider::Codex),
             folder: PathBuf::new(),
             model_preferences: HashMap::new(),
         };
         if self.can_switch_workspace() {
-            self.recent_device = None;
-            self.open_device(ctx, remote, saved);
+            let saved = self
+                .inactive_devices
+                .remove(&address)
+                .map_or_else(new_view, |(_, saved)| saved);
+            let inactive = self.replace_view(saved);
+            if let Some(previous) = self.remote.replace(remote) {
+                self.inactive_devices.insert(
+                    previous.address().to_owned(),
+                    (previous, inactive),
+                );
+            } else {
+                self.local_view = Some(inactive);
+            }
+            self.reload_workspace(ctx);
         } else {
-            self.recent_device = Some((remote, saved));
+            // Pairing can finish while the current workspace is handling a new action.
+            self.inactive_devices
+                .entry(address)
+                .or_insert_with(|| (remote, new_view()));
         }
-    }
-
-    pub(super) fn open_device(&mut self, ctx: &egui::Context, remote: RemoteClient, saved: SavedView) {
-        self.local_view = Some(self.replace_view(saved));
-        self.remote = Some(remote);
-        self.reload_workspace(ctx);
     }
 
     pub(super) fn replace_view(&mut self, mut saved: SavedView) -> SavedView {
@@ -302,10 +318,11 @@ impl Desktop {
         }
     }
 
-    pub(super) fn refresh_inventory(&mut self, ctx: &egui::Context, _force: bool) {
-        if self.workspace_loading {
+    pub(super) fn refresh_inventory(&mut self, ctx: &egui::Context, force: bool) {
+        if self.workspace_loading && !force {
             return;
         }
+        self.catalog_epoch += 1;
         let epoch = self.catalog_epoch;
         self.workspace_loading = true;
         self.background(ctx, move |workspace| {
@@ -485,8 +502,14 @@ impl Desktop {
         let mut page = SettingsPage {
             remote_file_access: settings::remote_file_access(),
             remote_git_access: settings::remote_git_access(),
+            routing_presets: crate::routing::preset_intents(),
+            routing_timeout_text: crate::routing::DEFAULT_CLASSIFIER_TIMEOUT_MS.to_string(),
             ..SettingsPage::default()
         };
+        if let Ok(config) = settings::task_routing_config() {
+            page.routing_timeout_text = config.classifier.timeout_ms.to_string();
+            page.routing_config = config;
+        }
         match settings::cli_proxy() {
             Ok(Some(proxy)) => page.proxy_address = proxy.to_string(),
             Ok(None) => {}
@@ -505,6 +528,37 @@ impl Desktop {
             }
         }
         self.settings_page = Some(page);
+    }
+
+    pub(super) fn open_routing_settings(&mut self, ctx: &egui::Context) {
+        self.open_settings();
+        if let Some(page) = &mut self.settings_page {
+            page.tab = ui::SettingsTab::Session;
+        }
+        for provider in Provider::ALL {
+            self.load_models(ctx, provider, false);
+        }
+        self.background(ctx, |workspace| {
+            Update::RoutingSettings(workspace.routing_settings())
+        });
+    }
+
+    pub(super) fn save_routing_settings(&mut self, ctx: &egui::Context) {
+        let Some(page) = &mut self.settings_page else {
+            return;
+        };
+        if page.routing_saving {
+            return;
+        }
+        if let Ok(ms) = page.routing_timeout_text.trim().parse::<u64>() {
+            page.routing_config.classifier.timeout_ms = ms;
+        }
+        let config = page.routing_config.clone();
+        page.routing_saving = true;
+        page.routing_result = None;
+        self.background(ctx, move |workspace| {
+            Update::RoutingSaved(workspace.save_routing_config(config))
+        });
     }
 
     pub(super) fn save_proxy_settings(&mut self, ctx: &egui::Context) {
@@ -807,7 +861,9 @@ impl Desktop {
     pub(super) fn sync_git_cwd(&mut self, ctx: &egui::Context) {
         let cwd = self.current_git_cwd();
         self.tree.set_root(cwd.clone());
-        if self.git.set_cwd(cwd) && (self.git.is_open() || self.tree.is_open()) {
+        let changed = self.git.set_cwd(cwd);
+        let focused = ctx.input(|input| input.events.contains(&egui::Event::WindowFocused(true)));
+        if changed || focused {
             self.refresh_git(ctx);
         }
     }
@@ -857,6 +913,9 @@ impl Desktop {
     }
 
     pub(super) fn refresh_git(&mut self, ctx: &egui::Context) {
+        if self.git.action_pending || self.git.loading {
+            return;
+        }
         let Some(cwd) = self.current_git_cwd() else {
             self.git.loading = false;
             return;
@@ -865,7 +924,6 @@ impl Desktop {
         self.git.serial += 1;
         let serial = self.git.serial;
         self.git.loading = true;
-        self.git.error = None;
         self.background(ctx, move |workspace| {
             Update::GitStatus(serial, workspace.git_status(&cwd))
         });
@@ -894,6 +952,7 @@ impl Desktop {
         self.git.serial += 1;
         let serial = self.git.serial;
         self.git.action_pending = true;
+        self.git.loading = false;
         self.git.error = None;
         self.git.notice = None;
         let action_for_update = action.clone();
@@ -935,7 +994,18 @@ impl Desktop {
 
     pub(super) fn handle_git_command(&mut self, ctx: &egui::Context, command: git::GitCommand) {
         match command {
-            git::GitCommand::Refresh => self.refresh_git(ctx),
+            git::GitCommand::Refresh => {
+                if self.git.action_pending {
+                    return;
+                }
+                self.git.error = None;
+                self.refresh_git(ctx);
+                if let Some(selected) = &self.git.selected_diff
+                    && !matches!(selected, git::SelectedDiff::Conflict(_))
+                {
+                    self.load_git_diff(ctx, selected.to_request(self.git.diff_modal.open && !self.git.diff_modal.hunk_mode));
+                }
+            }
             git::GitCommand::LoadDiff(request) => self.load_git_diff(ctx, request),
             git::GitCommand::RunAction(action) => self.run_git_action(ctx, action),
             git::GitCommand::GenerateCommitMessage { amend } => {

@@ -734,7 +734,7 @@ struct ConversationView: View {
                 language("消息", "Message", "メッセージ"),
                 text: $model.draft.text,
                 prompt: Text(language("输入消息…", "Enter a message…", "メッセージを入力…"))
-                    .foregroundColor(palette.muted),
+                    .foregroundColor(palette.placeholder),
                 axis: .vertical
             )
                 .font(.system(size: 16))

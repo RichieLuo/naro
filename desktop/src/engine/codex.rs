@@ -1772,9 +1772,35 @@ pub(super) fn generate_structured(
     timeout: Duration,
     cancel: &AtomicBool,
 ) -> Result<Value, String> {
+    generate_structured_with_usage(model, instructions, schema, prompt, timeout, cancel)
+        .map(|output| output.value)
+}
+
+pub(super) fn generate_structured_with_usage(
+    model: Option<&str>,
+    instructions: &str,
+    schema: Value,
+    prompt: &str,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<classify::StructuredOutput, String> {
+    let deadline = Instant::now() + timeout;
+    let remaining = || -> Result<Duration, String> {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| "等待 CLI 响应超时".into())
+    };
     let cwd = current_workspace();
-    let mut rpc = connect(&cwd, cancel, Some("read-only"), HANDSHAKE)?;
-    let config = rpc.control("config/read", json!({"cwd":cwd}), cancel)?;
+    let mut rpc = connect(&cwd, cancel, Some("read-only"), remaining()?.min(HANDSHAKE))?;
+    let config_frame = rpc.request(
+        "config/read",
+        json!({"cwd":cwd}),
+        cancel,
+        Some(remaining()?),
+        Rpc::reject,
+    )?;
+    let config = rpc_result(config_frame, "config/read")?;
     // The CLI merges configuration layers. Disable each configured MCP server explicitly.
     let servers = config["config"]["mcp_servers"]
         .as_object()
@@ -1800,7 +1826,14 @@ pub(super) fn generate_structured(
     if let Some(model) = model {
         params["model"] = json!(model);
     }
-    let opened = rpc.control("thread/start", params, cancel)?;
+    let opened_frame = rpc.request(
+        "thread/start",
+        params,
+        cancel,
+        Some(remaining()?),
+        Rpc::reject,
+    )?;
+    let opened = rpc_result(opened_frame, "thread/start")?;
     let id = opened["thread"]["id"]
         .as_str()
         .ok_or("Codex 未返回临时会话 ID")?;
@@ -1808,10 +1841,10 @@ pub(super) fn generate_structured(
         "turn/start",
         json!({"threadId":id,"input":user_input(prompt, &[]),"outputSchema":schema}),
     )?;
-    let deadline = Instant::now() + timeout;
     let mut accepted = false;
     let mut complete = false;
     let mut text = None;
+    let mut usage = crate::routing::ClassifierUsage::default();
     while !accepted || !complete {
         let frame = receive(&rpc.process, cancel, Some(deadline))?;
         if frame["id"] == request_id && frame.get("method").is_none() {
@@ -1826,6 +1859,18 @@ pub(super) fn generate_structured(
         {
             Some("turn/completed") if params["turn"]["status"] == "completed" => complete = true,
             Some("turn/completed") => return Err("Codex 生成失败".into()),
+            Some("thread/tokenUsage/updated") => {
+                let last = &params["tokenUsage"]["last"];
+                if let Some(input) = last["inputTokens"].as_u64() {
+                    usage.input_tokens = Some(input);
+                }
+                if let Some(output) = last["outputTokens"].as_u64() {
+                    usage.output_tokens = Some(output);
+                }
+                if let Some(total) = last["totalTokens"].as_u64() {
+                    usage.total_tokens = Some(total);
+                }
+            }
             Some("item/completed") if params["item"]["type"] == "agentMessage" => {
                 let item = &params["item"];
                 if item["phase"].is_null() || item["phase"] == "final_answer" {
@@ -1838,8 +1883,15 @@ pub(super) fn generate_structured(
             _ => rpc.reject(frame)?,
         }
     }
-    serde_json::from_str(&text.ok_or("Codex 未返回生成结果")?)
-        .map_err(|_| "Codex 返回格式无效".into())
+    let raw = text.ok_or("Codex 未返回生成结果")?;
+    let value = serde_json::from_str(&raw)
+        .ok()
+        .or_else(|| classify::parse_json_object_text(&raw))
+        .ok_or("Codex 返回格式无效")?;
+    Ok(classify::StructuredOutput {
+        value,
+        usage: (!usage.is_empty()).then_some(usage),
+    })
 }
 
 fn apply_config_resume_permissions(
@@ -2137,12 +2189,29 @@ pub(super) fn run(request: &TurnRequest, turn: &Turn<'_>) -> Result<(), String> 
         materials_only: request.materials_only,
         ..Default::default()
     };
-    if !request.materials_only && request.prompt.trim() == "/compact" {
+    if !request.materials_only
+        && crate::routing::detect_known_event(&request.prompt)
+            == Some(crate::routing::RoutingEvent::CompactContext)
+    {
         turn.send(Event::Session {
             id: id.into(),
             project_id: project_id.map(str::to_owned),
             rollout: rollout_path(&opened["thread"]),
         });
+        if let Some(model) =
+            reported_model(&opened["model"]).or_else(|| reported_model(&opened["thread"]["model"]))
+        {
+            turn.send(Event::Model(model.to_owned()));
+            turn.send(Event::ReportedModel {
+                model: model.to_owned(),
+                source: if reported_model(&opened["model"]).is_some() {
+                    "codex.thread.open.model"
+                } else {
+                    "codex.thread.open.thread.model"
+                }
+                .into(),
+            });
+        }
         let response = rpc.request(
             "thread/compact/start",
             json!({"threadId":id}),
@@ -2162,6 +2231,9 @@ pub(super) fn run(request: &TurnRequest, turn: &Turn<'_>) -> Result<(), String> 
                 return Ok(());
             }
             if let Some(result) = output.complete.take() {
+                if result.is_ok() {
+                    turn.send(Event::Text("Context compaction completed".into()));
+                }
                 return result;
             }
         }

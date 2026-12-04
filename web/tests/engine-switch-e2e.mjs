@@ -362,7 +362,7 @@ test("Web switches engines, queues and retries turns, and reopens one conversati
   assert.equal(requests.runs[1].client_message_id, failedCmid, "retry must reuse client_message_id for host dedup");
   assert.equal(requests.runs[1].images.length, 1, "retry must preserve attached image");
   await page.locator("#session-list .session.running").getByText(session.title).waitFor();
-  assert.equal(await page.locator("#running-list .session").count(), 0, "the original sidebar row already shows the run");
+  assert.equal(await page.locator("#attention-list .session").count(), 0, "the original sidebar row already shows the run");
 
   // While running (and waiting on Claude approval), switch engine in model panel to Antigravity and send -> queues!
   await page.locator("#models").click();
@@ -400,7 +400,7 @@ test("Web switches engines, queues and retries turns, and reopens one conversati
   const parentRow = sidebarSessions.filter({hasText: session.title});
   await parentRow.locator(".running-spinner").waitFor();
   await parentRow.locator('[data-attention="pending_approval"]').waitFor();
-  assert.equal(await page.locator("#running-list .session").count(), 0);
+  assert.equal(await page.locator("#attention-list .session").count(), 0);
   assert.equal(await page.getByText(legacyAlias.title, {exact: true}).count(), 0);
   staleActivity = false;
   await page.reload();

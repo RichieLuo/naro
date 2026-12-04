@@ -1,4 +1,6 @@
 //! Desktop Git management right-hand split panel.
+mod conflict;
+
 use super::{
     Language,
     git_diff::{DiffModalContext, DiffModalOutcome, DiffModalState, show_diff_modal},
@@ -27,6 +29,7 @@ pub(super) enum SelectedDiff {
     Unstaged(String),
     Untracked(String),
     Commit(String),
+    Conflict(String),
 }
 
 impl SelectedDiff {
@@ -56,6 +59,12 @@ impl SelectedDiff {
                 commit: Some(hash.clone()),
                 full_context: false,
             },
+            Self::Conflict(path) => GitDiffRequest {
+                scope: GitDiffScope::Conflict,
+                path: Some(path.clone()),
+                commit: None,
+                full_context: false,
+            },
         }
     }
 }
@@ -66,6 +75,12 @@ pub(super) enum GitCommand {
     RunAction(GitAction),
     GenerateCommitMessage { amend: bool },
     Close,
+}
+
+enum BranchDialog {
+    Rename { branch: String, name: String },
+    Merge { branch: String, into: String },
+    AbortMerge,
 }
 
 #[derive(Default)]
@@ -91,6 +106,8 @@ pub(super) struct GitPanel {
     pub diff_error: Option<String>,
     pub confirm_discard: Option<(String, bool)>,
     pub diff_modal: DiffModalState,
+    branch_dialog: Option<BranchDialog>,
+    conflict_text: Option<String>,
 }
 
 impl GitPanel {
@@ -101,6 +118,15 @@ impl GitPanel {
     pub(super) fn close(&mut self) {
         self.open = false;
         self.confirm_discard = None;
+        self.branch_dialog = None;
+        self.conflict_text = None;
+        if matches!(self.selected_diff, Some(SelectedDiff::Conflict(_))) {
+            self.selected_diff = None;
+            self.diff = None;
+            self.diff_error = None;
+            self.diff_loading = false;
+            self.diff_serial += 1;
+        }
         self.diff_modal.close();
     }
 
@@ -123,6 +149,10 @@ impl GitPanel {
         self.diff_modal.close();
         self.diff_modal.clear_diff();
         self.confirm_discard = None;
+        self.branch_dialog = None;
+        self.conflict_text = None;
+        self.action_pending = false;
+        self.loading = false;
         self.generating_message = false;
         self.serial += 1;
         self.diff_serial += 1;
@@ -155,7 +185,14 @@ impl GitPanel {
         self.loading = false;
         match result {
             Ok(status) => {
-                self.error = None;
+                if !status.conflicted.is_empty()
+                    && self
+                        .status
+                        .as_ref()
+                        .is_none_or(|previous| previous.conflicted.is_empty())
+                {
+                    self.tab = GitTab::Changes;
+                }
                 self.prune_selected_diff(&status);
                 self.status = Some(status);
             }
@@ -173,7 +210,11 @@ impl GitPanel {
         match result {
             Ok(diff) => {
                 self.diff_error = None;
-                self.diff_modal.on_diff_loaded(serial, &diff);
+                if let Some(conflict) = &diff.conflict {
+                    self.conflict_text = conflict.working.clone();
+                } else {
+                    self.diff_modal.on_diff_loaded(serial, &diff);
+                }
                 self.diff = Some(diff);
             }
             Err(error) => {
@@ -194,6 +235,7 @@ impl GitPanel {
             return None;
         }
         self.action_pending = false;
+        self.loading = false;
         self.confirm_discard = None;
         match result {
             Ok(outcome) => {
@@ -206,11 +248,14 @@ impl GitPanel {
                 if matches!(action, GitAction::CreateBranch { .. }) {
                     self.new_branch.clear();
                 }
+                if matches!(action, GitAction::MergeBranch { .. }) && outcome.status.merging {
+                    self.tab = GitTab::Changes;
+                }
                 // Follow the file across staged/unstaged transitions while reviewing in diff view.
                 self.follow_selected_after_action(action, &outcome.status);
                 self.prune_selected_diff(&outcome.status);
                 self.status = Some(outcome.status);
-                let full_context = self.diff_modal.open;
+                let full_context = self.diff_modal.open && !self.diff_modal.hunk_mode;
                 self.selected_diff
                     .as_ref()
                     .map(|sel| sel.to_request(full_context))
@@ -228,6 +273,16 @@ impl GitPanel {
             return;
         };
         match (action, selected) {
+            (GitAction::ApplyHunk { path: changed, .. }, SelectedDiff::Unstaged(path))
+                if *changed == path && !status.unstaged.iter().any(|item| item.path == path) =>
+            {
+                self.selected_diff = Some(SelectedDiff::Staged(path));
+            }
+            (GitAction::ApplyHunk { path: changed, .. }, SelectedDiff::Staged(path))
+                if *changed == path && !status.staged.iter().any(|item| item.path == path) =>
+            {
+                self.selected_diff = Some(SelectedDiff::Unstaged(path));
+            }
             (
                 GitAction::Stage { .. },
                 SelectedDiff::Unstaged(path) | SelectedDiff::Untracked(path),
@@ -259,6 +314,9 @@ impl GitPanel {
             Some(SelectedDiff::Commit(hash)) => {
                 status.commits.iter().any(|item| &item.hash == hash)
             }
+            Some(SelectedDiff::Conflict(path)) => {
+                status.conflicted.iter().any(|item| &item.path == path)
+            }
         };
         if !keep {
             self.selected_diff = None;
@@ -267,6 +325,8 @@ impl GitPanel {
             self.diff_loading = false;
             self.diff_modal.close();
             self.diff_modal.clear_diff();
+            self.conflict_text = None;
+            self.diff_serial += 1;
         }
     }
 
@@ -280,10 +340,13 @@ impl GitPanel {
         }
         self.diff_modal
             .open_for_current(self.diff_serial, self.diff.as_ref());
-        GitCommand::LoadDiff(selection.to_request(true))
+        GitCommand::LoadDiff(selection.to_request(!self.diff_modal.hunk_mode))
     }
 
     pub(super) fn show_diff_modal(&mut self, ctx: &egui::Context) -> Option<GitCommand> {
+        if self.open && matches!(self.selected_diff, Some(SelectedDiff::Conflict(_))) {
+            return self.show_conflict(ctx);
+        }
         if !self.open || !self.diff_modal.open {
             return None;
         }
@@ -297,13 +360,17 @@ impl GitPanel {
                 diff_serial: self.diff_serial,
                 diff_loading: self.diff_loading,
                 diff_error: self.diff_error.as_deref(),
+                action_error: self.error.as_deref(),
                 action_pending: self.action_pending,
                 snapshot: false,
             },
         );
         match outcome {
             DiffModalOutcome::None => None,
-            DiffModalOutcome::SelectAndLoad(next) => Some(self.open_diff_comparison(next)),
+            DiffModalOutcome::SelectAndLoad(next) => {
+                self.error = None;
+                Some(self.open_diff_comparison(next))
+            }
             DiffModalOutcome::Command(cmd) => Some(cmd),
         }
     }
@@ -625,6 +692,11 @@ impl GitPanel {
                         egui::ScrollArea::vertical()
                             .id_salt(("git panel scroll", self.tab as u8))
                             .auto_shrink([false, false])
+                            .max_height(if self.has_preview() {
+                                (ui.available_height() * 0.54).max(90.)
+                            } else {
+                                ui.available_height()
+                            })
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 match self.tab {
@@ -650,31 +722,117 @@ impl GitPanel {
                                         }
                                     }
                                 }
-                                if self.selected_diff.is_some()
-                                    && matches!(self.tab, GitTab::Changes | GitTab::History)
-                                {
-                                    ui.add_space(8.);
-                                    if let Some(cmd) = self.show_diff_viewer(ui, palette, language)
-                                    {
-                                        command = Some(cmd);
-                                    }
-                                }
                             });
+                        if self.has_preview() {
+                            ui.add_space(8.);
+                            if let Some(cmd) = self.show_diff_viewer(ui, palette, language) {
+                                command = Some(cmd);
+                            }
+                        }
                     });
             },
         );
+
+        if let Some(cmd) = self.show_branch_dialog(ctx, palette) {
+            command = Some(cmd);
+        }
 
         // Cmd/Ctrl+D opens the Rider-style diff comparison modal for the selected item.
         if command.is_none()
             && !self.diff_modal.open
             && !ctx.wants_keyboard_input()
             && let Some(selected) = self.selected_diff.clone()
+            && self.has_preview()
             && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::D))
         {
             command = Some(self.open_diff_comparison(selected));
         }
 
         command
+    }
+
+    fn has_preview(&self) -> bool {
+        match self.selected_diff {
+            Some(SelectedDiff::Commit(_)) => self.tab == GitTab::History,
+            Some(
+                SelectedDiff::Staged(_) | SelectedDiff::Unstaged(_) | SelectedDiff::Untracked(_),
+            ) => self.tab == GitTab::Changes,
+            _ => false,
+        }
+    }
+
+    fn show_branch_dialog(&mut self, ctx: &egui::Context, palette: Palette) -> Option<GitCommand> {
+        let dialog = self.branch_dialog.as_mut()?;
+        let mut cancelled = false;
+        let mut action = None;
+        let modal = egui::Modal::new(egui::Id::new("git branch operation"))
+            .frame(super::style::popup(palette, Margin::same(16)))
+            .show(ctx, |ui| {
+                ui.set_width(360.);
+                let language = Language::in_ui(ui);
+                let (title, confirm) = match dialog {
+                    BranchDialog::Rename { .. } => ("重命名分支", "重命名"),
+                    BranchDialog::Merge { .. } => ("合并到当前分支", "合并"),
+                    BranchDialog::AbortMerge => ("中止合并", "中止合并"),
+                };
+                ui.heading(language.text(title));
+                ui.add_space(6.);
+                match dialog {
+                    BranchDialog::Rename { branch, name } => {
+                        ui.add(Label::new(branch.as_str()).wrap());
+                        ui.add(
+                            TextEdit::singleline(name)
+                                .desired_width(f32::INFINITY)
+                                .hint_text(language.text("输入新分支名称")),
+                        );
+                    }
+                    BranchDialog::Merge { branch, into } => {
+                        ui.add(
+                            Label::new(language.format(
+                                "将 {source} 合并到 {target}？",
+                                &[("source", branch), ("target", into)],
+                            ))
+                            .wrap(),
+                        );
+                    }
+                    BranchDialog::AbortMerge => {
+                        ui.label(language.text("中止后，本次合并的修改和冲突解决结果将被丢弃。"));
+                    }
+                }
+                ui.add_space(6.);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let valid = match dialog {
+                        BranchDialog::Rename { branch, name } => {
+                            !name.trim().is_empty() && branch != name.trim()
+                        }
+                        _ => true,
+                    };
+                    if ui
+                        .add_enabled(
+                            valid && !self.action_pending,
+                            Button::new(language.text(confirm)),
+                        )
+                        .clicked()
+                    {
+                        action = Some(match dialog {
+                            BranchDialog::Rename { branch, name } => GitAction::RenameBranch {
+                                branch: branch.clone(),
+                                name: name.trim().to_owned(),
+                            },
+                            BranchDialog::Merge { branch, into } => GitAction::MergeBranch {
+                                branch: branch.clone(),
+                                into: into.clone(),
+                            },
+                            BranchDialog::AbortMerge => GitAction::AbortMerge,
+                        });
+                    }
+                    cancelled = ui.button(language.text("取消")).clicked();
+                });
+            });
+        if cancelled || action.is_some() || modal.should_close() {
+            self.branch_dialog = None;
+        }
+        action.map(GitCommand::RunAction)
     }
 
     fn show_changes(
@@ -686,11 +844,34 @@ impl GitPanel {
     ) -> Option<GitCommand> {
         let mut command = None;
 
+        if status.merging {
+            surface(palette, palette.notice, Margin::same(10)).show(ui, |ui| {
+                ui.label(language.text("合并进行中"));
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            !self.action_pending && status.conflicted.is_empty(),
+                            Button::new(language.text("继续合并")),
+                        )
+                        .clicked()
+                    {
+                        command = Some(GitCommand::RunAction(GitAction::ContinueMerge));
+                    }
+                    if ui
+                        .add_enabled(!self.action_pending, Button::new(language.text("中止合并")))
+                        .clicked()
+                    {
+                        self.branch_dialog = Some(BranchDialog::AbortMerge);
+                    }
+                });
+            });
+        }
+
         // Commit box
         surface(palette, palette.canvas, Margin::same(10)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 6.;
-            let busy = self.action_pending || self.generating_message;
+            let busy = self.action_pending || self.generating_message || status.merging;
             ui.add_enabled(
                 !busy,
                 TextEdit::multiline(&mut self.commit_message)
@@ -712,6 +893,7 @@ impl GitPanel {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.;
                     let can_commit = !busy
+                        && status.conflicted.is_empty()
                         && (self.amend || !self.commit_message.trim().is_empty())
                         && (!status.staged.is_empty() || self.amend);
                     let fill = if can_commit {
@@ -933,9 +1115,8 @@ impl GitPanel {
         for file in files {
             let selection = match kind {
                 FileGroupKind::Staged => SelectedDiff::Staged(file.path.clone()),
-                FileGroupKind::Unstaged | FileGroupKind::Conflicted => {
-                    SelectedDiff::Unstaged(file.path.clone())
-                }
+                FileGroupKind::Unstaged => SelectedDiff::Unstaged(file.path.clone()),
+                FileGroupKind::Conflicted => SelectedDiff::Conflict(file.path.clone()),
                 FileGroupKind::Untracked => SelectedDiff::Untracked(file.path.clone()),
             };
             let is_selected = self.selected_diff.as_ref() == Some(&selection);
@@ -1065,21 +1246,20 @@ impl GitPanel {
                                                     if ui
                                                         .add(
                                                             Button::new(
-                                                                RichText::new("+")
-                                                                    .size(13.)
-                                                                    .color(palette.added),
+                                                                RichText::new(
+                                                                    language.text("解决冲突"),
+                                                                )
+                                                                .size(11.5)
+                                                                .color(palette.accent),
                                                             )
                                                             .small()
                                                             .frame_when_inactive(false),
                                                         )
-                                                        .on_hover_text(language.text("暂存"))
                                                         .clicked()
                                                     {
-                                                        command = Some(GitCommand::RunAction(
-                                                            GitAction::Stage {
-                                                                paths: vec![file.path.clone()],
-                                                            },
-                                                        ));
+                                                        command = Some(
+                                                            self.open_conflict(selection.clone()),
+                                                        );
                                                     }
                                                 }
                                             }
@@ -1116,25 +1296,31 @@ impl GitPanel {
                             });
                         },
                     );
-                    let tip = match &file.orig_path {
-                        Some(orig) => format!(
+                    let tip = match (&file.orig_path, kind) {
+                        (_, FileGroupKind::Conflicted) => file.path.clone(),
+                        (Some(orig), _) => format!(
                             "{orig} → {}\n{}",
                             file.path,
                             language.text("双击打开并排差异对比")
                         ),
-                        None => format!("{}\n{}", file.path, language.text("双击打开并排差异对比")),
+                        (None, _) => {
+                            format!("{}\n{}", file.path, language.text("双击打开并排差异对比"))
+                        }
                     };
                     let row = row
                         .response
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .on_hover_text(tip);
-                    if row.double_clicked() {
+                    if kind == FileGroupKind::Conflicted && row.clicked() {
+                        command = Some(self.open_conflict(selection));
+                    } else if row.double_clicked() {
                         command = Some(self.open_diff_comparison(selection));
                     } else if row.clicked() {
                         let already_loaded = self.selected_diff.as_ref() == Some(&selection)
                             && (self.diff.is_some() || self.diff_loading);
                         self.selected_diff = Some(selection.clone());
                         if !already_loaded {
+                            self.diff = None;
                             command = Some(GitCommand::LoadDiff(selection.to_request(false)));
                         }
                     }
@@ -1166,7 +1352,8 @@ impl GitPanel {
                 vec2(ui.available_width(), ui.spacing().interact_size.y),
                 Layout::right_to_left(Align::Center),
                 |ui| {
-                    let can_create = !self.action_pending && !self.new_branch.trim().is_empty();
+                    let can_edit = !self.action_pending && !status.merging;
+                    let can_create = can_edit && !self.new_branch.trim().is_empty();
                     let clicked = ui
                         .add_enabled(
                             can_create,
@@ -1175,7 +1362,7 @@ impl GitPanel {
                         )
                         .clicked();
                     let resp = ui.add_enabled(
-                        !self.action_pending,
+                        can_edit,
                         TextEdit::singleline(&mut self.new_branch)
                             .desired_width(f32::INFINITY)
                             .hint_text(language.text("输入新分支名称")),
@@ -1183,7 +1370,7 @@ impl GitPanel {
                     let enter =
                         resp.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
                     let name = self.new_branch.trim();
-                    if (clicked || enter) && !self.action_pending && !name.is_empty() {
+                    if (clicked || enter) && can_create {
                         command = Some(GitCommand::RunAction(GitAction::CreateBranch {
                             name: name.to_owned(),
                             checkout: true,
@@ -1236,6 +1423,29 @@ impl GitPanel {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let actions =
+                                Icon::More.button(ui, language.text("分支操作"), palette.muted);
+                            egui::Popup::menu(&actions).show(|ui| {
+                                ui.add_enabled_ui(!self.action_pending && !status.merging, |ui| {
+                                    if ui.button(language.text("重命名分支")).clicked() {
+                                        self.branch_dialog = Some(BranchDialog::Rename {
+                                            branch: branch.name.clone(),
+                                            name: branch.name.clone(),
+                                        });
+                                        ui.close();
+                                    }
+                                    if !branch.current
+                                        && let Some(into) = &status.branch
+                                        && ui.button(language.text("合并到当前分支")).clicked()
+                                    {
+                                        self.branch_dialog = Some(BranchDialog::Merge {
+                                            branch: branch.name.clone(),
+                                            into: into.clone(),
+                                        });
+                                        ui.close();
+                                    }
+                                });
+                            });
                             if branch.current {
                                 ui.label(
                                     RichText::new(language.text("当前分支"))
@@ -1245,7 +1455,7 @@ impl GitPanel {
                                 );
                             } else if ui
                                 .add_enabled(
-                                    !self.action_pending,
+                                    !self.action_pending && !status.merging,
                                     Button::new(RichText::new(language.text("切换")).size(11.5))
                                         .small(),
                                 )
@@ -1264,7 +1474,8 @@ impl GitPanel {
                                             .strong(),
                                     )
                                     .truncate(),
-                                );
+                                )
+                                .on_hover_text(&branch.name);
                                 if let Some(short) = &branch.commit_short {
                                     ui.add(
                                         Label::new(
@@ -1404,6 +1615,7 @@ impl GitPanel {
                     && (self.diff.is_some() || self.diff_loading);
                 self.selected_diff = Some(selection.clone());
                 if !already_loaded {
+                    self.diff = None;
                     command = Some(GitCommand::LoadDiff(selection.to_request(false)));
                 }
             }
@@ -1428,7 +1640,8 @@ impl GitPanel {
                     .or_else(|| match &self.selected_diff {
                         Some(SelectedDiff::Staged(p))
                         | Some(SelectedDiff::Unstaged(p))
-                        | Some(SelectedDiff::Untracked(p)) => Some(p.clone()),
+                        | Some(SelectedDiff::Untracked(p))
+                        | Some(SelectedDiff::Conflict(p)) => Some(p.clone()),
                         Some(SelectedDiff::Commit(h)) => Some(h.clone()),
                         None => None,
                     })
@@ -1495,6 +1708,7 @@ impl GitPanel {
                     self.diff = None;
                     self.diff_error = None;
                     self.diff_loading = false;
+                    self.diff_serial += 1;
                     self.diff_modal.close();
                     self.diff_modal.clear_diff();
                 }
@@ -1537,7 +1751,8 @@ impl GitPanel {
             }
             egui::ScrollArea::both()
                 .id_salt(("git diff scroll", &diff.title))
-                .max_height(320.)
+                .max_height((ui.available_height() - 8.).max(38.))
+                .min_scrolled_height(0.)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     let mut job = super::syntax::highlight_diff_job(
@@ -1726,15 +1941,21 @@ fn git_panel_keeps_its_width_after_switching_tabs_and_dragging() {
 #[test]
 fn double_clicking_file_opens_side_by_side_diff_modal() {
     use super::git_diff::DiffViewMode;
+    use crate::git::{ConflictResolution, ConflictSide, GitConflict};
     use egui::{Event, Modifiers, PointerButton, Pos2, Rect};
 
     let ctx = egui::Context::default();
     super::style::setup(&ctx);
     Language::Chinese.apply(&ctx);
-    let status = GitStatus {
+    let mut status = GitStatus {
         is_repo: true,
         repo_name: Some("naro-link".into()),
         branch: Some("main".into()),
+        conflicted: vec![GitFileChange {
+            path: "conflict.txt".into(),
+            orig_path: None,
+            status: "UU".into(),
+        }],
         unstaged: vec![
             GitFileChange {
                 path: "src/desktop/git.rs".into(),
@@ -1749,6 +1970,11 @@ fn double_clicking_file_opens_side_by_side_diff_modal() {
         ],
         ..Default::default()
     };
+    status.unstaged.extend((0..60).map(|index| GitFileChange {
+        path: format!("other/{index}.rs"),
+        orig_path: None,
+        status: "M".into(),
+    }));
     let mut panel = GitPanel {
         open: true,
         cwd: Some("/tmp/naro-link".into()),
@@ -1819,6 +2045,8 @@ fn double_clicking_file_opens_side_by_side_diff_modal() {
         Some(GitCommand::LoadDiff(ref req)) if !req.full_context && req.path.as_deref() == Some("src/desktop/git.rs")
     ));
     assert!(!panel.diff_modal.open);
+    let (preview, _) = render(&mut panel, vec![], 0.016);
+    text_center(&preview, "并排对比");
 
     // Second click within the double-click window opens the Rider-style comparison modal.
     let (_, second_cmd) = render(&mut panel, click_events(file_pos), 0.05);
@@ -1851,12 +2079,31 @@ diff --git a/src/desktop/git.rs b/src/desktop/git.rs
             removed: 1,
             truncated: false,
             binary: false,
+            conflict: None,
+            hunks: Vec::new(),
         }),
     );
     let (modal_out, _) = render(&mut panel, vec![], 0.05);
     let unified_btn = text_center(&modal_out, "统一视图");
     render(&mut panel, click_events(unified_btn), 0.05);
     assert!(panel.diff_modal.mode == DiffViewMode::Unified);
+
+    let (modal_out, _) = render(&mut panel, vec![], 0.016);
+    let hunk_mode = text_center(&modal_out, "按区块暂存");
+    let (_, request) = render(&mut panel, click_events(hunk_mode), 0.05);
+    assert!(matches!(request, Some(GitCommand::LoadDiff(ref req)) if !req.full_context));
+    panel.diff_serial += 1;
+    let mut diff = panel.diff.clone().unwrap();
+    diff.hunks = vec!["reviewed-hunk".into()];
+    panel.apply_diff(panel.diff_serial, Ok(diff));
+    let (modal_out, _) = render(&mut panel, vec![], 0.05);
+    let hunk_button = text_center(&modal_out, "暂存此区块");
+    let (_, command) = render(&mut panel, click_events(hunk_button), 0.05);
+    assert!(matches!(
+        command,
+        Some(GitCommand::RunAction(GitAction::ApplyHunk { scope: GitDiffScope::Unstaged, hunk, .. }))
+            if hunk == "reviewed-hunk"
+    ));
 
     // Pressing Escape closes the comparison modal.
     render(
@@ -1871,4 +2118,47 @@ diff --git a/src/desktop/git.rs b/src/desktop/git.rs
         0.05,
     );
     assert!(!panel.diff_modal.open);
+
+    let (changes, _) = render(&mut panel, vec![], 0.05);
+    let (_, command) = render(
+        &mut panel,
+        click_events(text_center(&changes, "解决冲突")),
+        0.05,
+    );
+    assert!(matches!(
+        command,
+        Some(GitCommand::LoadDiff(ref req)) if req.scope == GitDiffScope::Conflict
+            && req.path.as_deref() == Some("conflict.txt")
+    ));
+    panel.diff_serial += 1;
+    panel.apply_diff(
+        panel.diff_serial,
+        Ok(GitDiff {
+            title: "conflict.txt".into(),
+            conflict: Some(GitConflict {
+                revision: "reviewed-conflict".into(),
+                ours: Some(ConflictSide {
+                    text: Some("ours".into()),
+                    selectable: true,
+                }),
+                theirs: Some(ConflictSide {
+                    text: Some("theirs".into()),
+                    selectable: true,
+                }),
+                working: Some("<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> feature\n".into()),
+            }),
+            ..Default::default()
+        }),
+    );
+    let (editor, _) = render(&mut panel, vec![], 0.05);
+    let (_, command) = render(
+        &mut panel,
+        click_events(text_center(&editor, "采用传入版本")),
+        0.05,
+    );
+    assert!(matches!(
+        command,
+        Some(GitCommand::RunAction(GitAction::ResolveConflict { path, revision, resolution: ConflictResolution::Theirs }))
+            if path == "conflict.txt" && revision == "reviewed-conflict"
+    ));
 }

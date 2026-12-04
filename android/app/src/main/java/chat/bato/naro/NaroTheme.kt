@@ -36,6 +36,7 @@ data class WorkspaceColors(val dark: Boolean) {
 
     val ink = color(0x11161d, 0xf2f2f2)
     val muted = color(0x4a5565, 0xababab)
+    val placeholder = color(0x696969, 0xafafaf)
     val paper = color(0xffffff, 0x121212)
     val canvas = color(0xf3f6fb, 0x000000)
     val soft = color(0xeef3f9, 0x202020)

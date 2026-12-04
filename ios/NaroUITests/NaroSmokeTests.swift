@@ -21,6 +21,32 @@ final class NaroSmokeTests: XCTestCase {
 
     override func setUp() { continueAfterFailure = false }
 
+    func testSessionListSearchAndBackButtonOrder() async throws {
+        let device: PairingProxy
+        do { device = try await control("history/fixture") }
+        catch { throw XCTSkip("Start the local fixture with ios/tests/run-smoke.mjs") }
+        guard URL(string: device.address)?.path == "/" else {
+            throw XCTSkip("Run the loopback fixture with NARO_IOS_SMOKE_LOCAL=1")
+        }
+        let app = XCUIApplication()
+        app.launchArguments = ["-naro.ios.language", "zh-CN", "-naro.ios.selected-device", "unpaired"]
+        app.launchEnvironment["NARO_UI_TEST_LOOPBACK_PAIRING"] = device.address + "#pair=" + device.code
+        app.launch()
+
+        let open = app.buttons["home.sessions"]
+        XCTAssertTrue(open.waitForExistence(timeout: 10))
+        open.tap()
+        let search = app.buttons["sessions.openSearch"]
+        let back = app.buttons["sessions.close"]
+        XCTAssertLessThan(app.buttons["sessions.new"].frame.midX, search.frame.midX)
+        XCTAssertLessThan(search.frame.midX, back.frame.midX)
+        search.tap()
+        XCTAssertTrue(app.textFields["sessions.search"].isHittable)
+        app.buttons["sessions.cancelSearch"].tap()
+        back.tap()
+        await expectSidebar(open, visible: true)
+    }
+
     func testSessionListPagesWithHorizontalDrags() async throws {
         let device: PairingProxy
         do { device = try await control("history/fixture") }

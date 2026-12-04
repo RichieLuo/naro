@@ -207,7 +207,7 @@ pub(super) fn setup(ctx: &egui::Context) {
         };
         visuals.text_alpha_from_coverage = egui::epaint::AlphaFromCoverage::Gamma(0.78);
         visuals.override_text_color = Some(palette.ink);
-        visuals.weak_text_color = Some(palette.muted);
+        visuals.weak_text_color = Some(palette.placeholder);
         visuals.panel_fill = palette.canvas;
         visuals.window_fill = palette.paper;
         visuals.window_stroke = Stroke::new(1., palette.line);

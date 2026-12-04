@@ -22,6 +22,12 @@ impl DeviceTab {
     }
 }
 
+pub(super) struct DeviceChoice<'a> {
+    pub(super) name: &'a str,
+    pub(super) address: String,
+    pub(super) online: Option<bool>,
+}
+
 impl PairingQr {
     pub(super) fn new(ctx: &egui::Context, link: String) -> Self {
         let texture = qrcode::QrCode::new(&link).ok().map(|code| {
@@ -169,6 +175,65 @@ impl QuestionDraft {
 
 
 impl Desktop {
+    pub(super) fn remote_device_choices(&self) -> Vec<DeviceChoice<'_>> {
+        let Some(account) = self.gateway.remote_account() else {
+            return Vec::new();
+        };
+        let current = self.remote.as_ref().map(RemoteClient::address);
+        let mut seen_ids = HashSet::new();
+        let mut seen_addresses = HashSet::new();
+        let mut choices = Vec::new();
+        for device in self
+            .account_info
+            .iter()
+            .filter(|info| info.user_id == account.user_id)
+            .flat_map(|info| &info.devices)
+        {
+            if device.id == account.device_id
+                || !seen_ids.insert(device.id.as_str())
+                || device.device_url == account.device_url
+            {
+                continue;
+            }
+            let Ok(address) = crate::web::device_url(&device.device_url) else {
+                continue;
+            };
+            let address = address.to_string();
+            if seen_addresses.insert(address.clone()) {
+                let online = if current == Some(address.as_str()) {
+                    self.remote_error.is_none()
+                } else {
+                    device.online
+                };
+                choices.push(DeviceChoice {
+                    name: &device.name,
+                    address,
+                    online: Some(online),
+                });
+            }
+        }
+        if let Some(device) = &self.remote
+            && seen_addresses.insert(device.address().to_owned())
+        {
+            choices.push(DeviceChoice {
+                name: device.name(),
+                address: device.address().to_owned(),
+                online: Some(self.remote_error.is_none()),
+            });
+        }
+        for (address, (remote, _)) in &self.inactive_devices {
+            if seen_addresses.insert(address.clone()) {
+                choices.push(DeviceChoice {
+                    name: remote.name(),
+                    address: address.clone(),
+                    online: None,
+                });
+            }
+        }
+        choices.sort_by(|a, b| a.name.cmp(b.name).then_with(|| a.address.cmp(&b.address)));
+        choices
+    }
+
     pub(super) fn questions(&mut self, ctx: &egui::Context) {
         let palette = Palette::from_context(ctx);
         let language = self.language;
@@ -725,42 +790,6 @@ impl Desktop {
         let language = self.language;
         let can_switch = self.can_switch_workspace();
 
-        if let Some(device) = &self.remote {
-            let mut return_to_local = false;
-            surface(palette, palette.canvas, Margin::same(16)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                device_status(ui, true, "已连接", "离线");
-                ui.add_space(4.);
-                ui.add(Label::new(RichText::new(device.name()).size(20.).strong()).wrap());
-                ui.add(
-                    Label::new(
-                        RichText::new(device.address())
-                            .size(12.)
-                            .color(palette.muted),
-                    )
-                    .wrap(),
-                );
-                ui.add_space(8.);
-                return_to_local = action_dialog_primary(ui, language.text("返回本机"), can_switch);
-                if !can_switch {
-                    ui.label(
-                        RichText::new(language.text("有操作正在进行，请等待完成后切换设备。"))
-                            .size(12.5)
-                            .color(palette.muted),
-                    );
-                }
-            });
-            if return_to_local {
-                self.return_to_local(ui.ctx());
-            }
-            return;
-        }
-
-        if self.gateway.remote_account().is_none() {
-            self.render_login_gate(ui, "连接前请登录 Naro");
-            return;
-        }
-
         if let Some(pairing) = &self.pending_remote_pairing {
             if pairing_wait_card(ui, &pairing.verification_code) {
                 self.pending_remote_pairing = None;
@@ -791,6 +820,36 @@ impl Desktop {
                 });
             ui.add_space(8.);
         }
+        if let Some(device) = &self.remote {
+            let mut return_to_local = false;
+            surface(palette, palette.canvas, Margin::same(16)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                device_status(ui, self.remote_error.is_none(), "已连接", "离线");
+                ui.add_space(4.);
+                ui.add(Label::new(RichText::new(device.name()).size(20.).strong()).wrap());
+                ui.add(
+                    Label::new(RichText::new(device.address()).size(12.).color(palette.muted))
+                        .wrap(),
+                );
+                ui.add_space(8.);
+                return_to_local = action_dialog_primary(ui, language.text("返回本机"), can_switch);
+                if !can_switch {
+                    ui.label(
+                        RichText::new(language.text("有操作正在进行，请等待完成后切换设备。"))
+                            .size(12.5)
+                            .color(palette.muted),
+                    );
+                }
+            });
+            if return_to_local {
+                self.return_to_local(ui.ctx());
+            }
+            return;
+        }
+        if self.gateway.remote_account().is_none() {
+            self.render_login_gate(ui, "连接前请登录 Naro");
+            return;
+        }
         if !can_switch {
             ui.label(
                 RichText::new(language.text("有操作正在进行，请等待完成后切换设备。"))
@@ -805,44 +864,14 @@ impl Desktop {
         }
         let mut refresh = false;
         let mut clicked_device_url = None;
-        let mut reopen = false;
-        let recent = self.recent_device.as_ref().map(|(device, _)| device);
-        let recent_url = recent.and_then(|device| crate::web::device_url(device.address()).ok());
-        let recent_id = recent_url.as_ref().and_then(|url| {
-            url.path()
-                .strip_prefix("/devices/")
-                .and_then(|path| path.strip_suffix('/'))
-        });
-        let my_device_id = self.gateway.device_id();
-        let mut seen = std::collections::HashSet::new();
-        let mut devices = self
-            .account_info
-            .iter()
-            .flat_map(|info| &info.devices)
-            .filter(|device| device.id != my_device_id && seen.insert(device.id.as_str()))
-            .map(|device| {
-                let is_recent = recent_id == Some(device.id.as_str());
-                (
-                    device.name.as_str(),
-                    device.device_url.as_str(),
-                    Some(device.online),
-                    is_recent,
-                )
-            })
-            .collect::<Vec<_>>();
-        if let Some(device) = recent
-            && recent_id != Some(my_device_id.as_str())
-            && !devices.iter().any(|(_, _, _, is_recent)| *is_recent)
-        {
-            devices.push((device.name(), device.address(), None, true));
-        }
+        let devices = self.remote_device_choices();
         surface(palette, palette.canvas, Margin::same(16)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(RichText::new(language.text("设备列表")).size(16.).strong());
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     refresh = ui
-                        .add_enabled(!self.account_loading, Button::new(language.text("刷新")))
+                        .add_enabled(self.account_loading.is_none(), Button::new(language.text("刷新")))
                         .clicked();
                 });
             });
@@ -865,7 +894,7 @@ impl Desktop {
                             .color(palette.muted),
                         );
                     }
-                } else if self.account_loading {
+                } else if self.account_loading.is_some() {
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.label(
@@ -874,31 +903,29 @@ impl Desktop {
                     });
                 }
             } else {
-                for (name, url, online, is_recent) in devices {
+                for device in devices {
                     ui.add_space(3.);
                     ui.separator();
                     ui.horizontal(|ui| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui
                                 .add_enabled(
-                                    can_switch && online.unwrap_or(is_recent),
+                                    can_switch && device.online.unwrap_or(true),
                                     Button::new(language.text("连接")).min_size(vec2(64., 32.)),
                                 )
                                 .clicked()
                             {
-                                if is_recent {
-                                    reopen = true;
-                                } else {
-                                    clicked_device_url = Some(url.to_owned());
-                                }
+                                clicked_device_url = Some(device.address.clone());
                             }
-                            device_status(ui, online.unwrap_or(false), "在线", "离线");
+                            if let Some(online) = device.online {
+                                device_status(ui, online, "在线", "离线");
+                            }
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                 let (icon, _) =
                                     ui.allocate_exact_size(vec2(18., 22.), egui::Sense::hover());
                                 Icon::Devices.paint(ui.painter(), icon.center(), palette.muted);
-                                ui.add(Label::new(RichText::new(name).strong()).truncate())
-                                    .on_hover_text(name);
+                                ui.add(Label::new(RichText::new(device.name).strong()).truncate())
+                                    .on_hover_text(&device.address);
                             });
                         });
                     });
@@ -912,11 +939,6 @@ impl Desktop {
             self.connect_known_device(ui.ctx(), url);
             return;
         }
-        if reopen {
-            self.reopen_device(ui.ctx());
-            return;
-        }
-
         ui.add_space(8.);
         let (submit, changed) = invite_connection_form(ui, &mut self.target_device_url, can_switch);
         if changed {

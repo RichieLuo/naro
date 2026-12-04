@@ -461,6 +461,7 @@ impl RemoteClient {
             crate::git::GitDiffScope::Unstaged => "unstaged",
             crate::git::GitDiffScope::Untracked => "untracked",
             crate::git::GitDiffScope::Commit => "commit",
+            crate::git::GitDiffScope::Conflict => "conflict",
         };
         let mut builder = self
             .get(&["git", "diff"])
@@ -701,6 +702,17 @@ impl RemoteClient {
         Ok(Some(result.into()))
     }
 
+    pub fn routing_settings(&self) -> Result<crate::routing::RoutingSettingsPayload, String> {
+        read_json(send(self.get(&["routing"]))?)
+    }
+
+    pub fn save_routing_config(
+        &self,
+        config: &crate::routing::RoutingConfig,
+    ) -> Result<crate::routing::RoutingSettingsPayload, String> {
+        read_json(self.post(&["routing"], config)?)
+    }
+
     pub fn start_with_images(
         &self,
         mut request: TurnRequest,
@@ -711,6 +723,7 @@ impl RemoteClient {
             .map_err(SendFailure::unconfirmed)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn follow_up(
         &self,
         id: &str,
@@ -719,6 +732,7 @@ impl RemoteClient {
         prompt: String,
         images: Vec<ImageAttachment>,
         options: Option<ModelOptions>,
+        routing_enabled: Option<bool>,
         client_message_id: Option<uuid::Uuid>,
     ) -> Result<(), SendFailure> {
         let request = FollowUpRequest {
@@ -727,6 +741,7 @@ impl RemoteClient {
             provider,
             prompt,
             options,
+            routing_enabled,
             images: image_uploads(images),
         };
         self.post_message(

@@ -316,9 +316,11 @@ fn snapshot() -> Snapshot {
             provider: Provider::Claude,
             title: "Test".into(),
             model: None,
+            routing: None,
         },
         initial_provider: None,
         initial_model: None,
+        initial_routing: None,
         status: Status::Running,
         prompt: "Original prompt".into(),
         output: "Original reply".into(),
@@ -372,6 +374,7 @@ fn follow_up(id: &str, mode: SendMode) -> FollowUp {
         client_message_id: None,
         provider: None,
         model: None,
+        routing: None,
         mode,
         delivery: Delivery::Sent,
         prompt: id.into(),
@@ -381,6 +384,9 @@ fn follow_up(id: &str, mode: SendMode) -> FollowUp {
         local_files: vec![],
         image_start: 0,
         options: None,
+        routing_enabled: None,
+        default_provider: None,
+        default_options: None,
         origin_client_id: None,
         error: None,
     }
@@ -466,6 +472,11 @@ fn conversation_attention_survives_restart_and_only_clears_observed_results() {
             None,
             "Test",
             true,
+            Provider::Claude,
+            None,
+            None,
+            None,
+            false,
             Provider::Claude,
             None,
             None,
@@ -998,6 +1009,7 @@ fn helper_run_cannot_use_ordinary_followups_or_persistent_approval_options() {
                 client_message_id: None,
                 prompt: "bypass".into(),
                 options: None,
+                routing_enabled: None,
                 images: vec![]
             })
             .is_err()
@@ -1462,6 +1474,7 @@ fn run_multi_engine_acceptance(root: &Path) {
                 approval_policy: None,
                 collaboration_mode: None,
             }),
+            routing_enabled: None,
             images: vec![],
         })
         .unwrap();
@@ -1473,6 +1486,7 @@ fn run_multi_engine_acceptance(root: &Path) {
             client_message_id: Some(agy_cmid),
             prompt: "Review with Antigravity".into(),
             options: None,
+            routing_enabled: None,
             images: vec![],
         })
         .unwrap();
@@ -1491,6 +1505,7 @@ fn run_multi_engine_acceptance(root: &Path) {
                 approval_policy: None,
                 collaboration_mode: None,
             }),
+            routing_enabled: None,
             images: vec![],
         })
         .unwrap();
@@ -1808,6 +1823,7 @@ fn run_multi_engine_acceptance(root: &Path) {
                 client_message_id: Some(review_id),
                 prompt: review.clone(),
                 options: None,
+                routing_enabled: None,
                 images: Vec::new(),
             })
             .unwrap();
@@ -1962,6 +1978,7 @@ fn run_multi_engine_acceptance(root: &Path) {
             client_message_id: Some(uuid::Uuid::new_v4()),
             prompt: "Continue the previous work".into(),
             options: None,
+            routing_enabled: None,
             images: Vec::new(),
         })
         .unwrap();
@@ -2048,6 +2065,11 @@ fn naro_store_resolves_git_worktree_to_main_project_root_and_supports_crud() {
             Some("gpt-5.4"),
             None,
             None,
+            false,
+            Provider::Codex,
+            Some("gpt-5.4"),
+            None,
+            None,
             None,
         )
         .unwrap()
@@ -2061,6 +2083,7 @@ fn naro_store_resolves_git_worktree_to_main_project_root_and_supports_crud() {
                 archived: None,
                 cwd: None,
                 worktree: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2095,6 +2118,11 @@ fn naro_store_supports_chinese_english_full_text_search_occurrences_and_cascade_
             None,
             None,
             None,
+            false,
+            Provider::Codex,
+            None,
+            None,
+            None,
             None,
         )
         .unwrap()
@@ -2108,6 +2136,11 @@ fn naro_store_supports_chinese_english_full_text_search_occurrences_and_cascade_
                 model: Some("gpt-5.4"),
                 reasoning_effort: None,
                 fast_mode: None,
+                default_provider: Provider::Codex,
+                default_model: Some("gpt-5.4"),
+                default_reasoning_effort: None,
+                default_fast_mode: None,
+                routing: None,
                 client_message_id: Some(uuid::Uuid::new_v4()),
                 user_text: "请帮我排查登录态刷新失败的原因",
                 local_files: &[],
@@ -2187,4 +2220,1015 @@ fn naro_store_supports_chinese_english_full_text_search_occurrences_and_cascade_
         )
         .unwrap();
     assert_eq!(perm_rows, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn task_model_routing_end_to_end_cross_engine_fallbacks_tools_compact_and_live_edits() {
+    use std::os::unix::fs::PermissionsExt;
+    const PROBE: &str = "NAROLINK_TASK_ROUTING_PROBE";
+    if let Some(root) = std::env::var_os(PROBE) {
+        run_task_routing_acceptance(Path::new(&root));
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let native = root.join("native");
+    let source = root.join("source");
+    std::fs::create_dir_all(&native).unwrap();
+    std::fs::create_dir_all(&source).unwrap();
+    for name in ["claude.mjs", "codex.mjs", "antigravity.mjs"] {
+        let script = root.join(name);
+        std::fs::write(&script, TASK_ROUTING_TEST_CLI).unwrap();
+        let mut perms = std::fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&script, perms).unwrap();
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "service::tests::task_model_routing_end_to_end_cross_engine_fallbacks_tools_compact_and_live_edits",
+            "--nocapture",
+        ])
+        .env(PROBE, root)
+        .env("HOME", root)
+        .env("NAROLINK_STATE_DIR", root.join("state"))
+        .env("CLAUDE_CONFIG_DIR", &native)
+        .env("CODEX_HOME", &native)
+        .env("ANTIGRAVITY_DATA_DIR", &native)
+        .env("NAROLINK_CLAUDE_CLI", root.join("claude.mjs"))
+        .env("NAROLINK_CODEX_CLI", root.join("codex.mjs"))
+        .env("NAROLINK_AGY_CLI", root.join("antigravity.mjs"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
+const TASK_ROUTING_TEST_CLI: &str = r#"#!/usr/bin/env node
+import {createInterface} from 'node:readline';
+import {appendFileSync, mkdirSync} from 'node:fs';
+import {randomUUID} from 'node:crypto';
+
+const args = process.argv.slice(2);
+const provider = args.includes('app-server') ? 'codex' : args.includes('acp') ? 'antigravity' : 'claude';
+const log = value => appendFileSync(process.env.CODEX_HOME + '/routing.jsonl', JSON.stringify({provider, ...value}) + '\n');
+const send = value => process.stdout.write(JSON.stringify(value) + '\n');
+const rpc = (frame, result) => send({id: frame.id, result});
+const notify = (method, params) => send({method, params});
+const arg = name => {
+  const i = args.indexOf(name);
+  return i >= 0 ? args[i + 1] : null;
+};
+
+log({args, cwd: process.cwd()});
+if (args.includes('--version')) {
+  console.log(provider === 'codex' ? 'codex-cli 0.169.0 (MOCK)' : '2.1.325 (MOCK)');
+  process.exit(0);
+}
+if (args.includes('agents')) { console.log('[]'); process.exit(0); }
+
+let sid = arg('--resume') || (provider === 'codex' ? 'codex-' + randomUUID() : provider === 'antigravity' ? 'agy-' + randomUUID() : randomUUID());
+let ephemeral = false;
+let pendingPrompt = '';
+let activeModel = arg('--model') || (provider === 'codex' ? 'gpt-5.4' : provider === 'claude' ? 'claude-sonnet-4-6' : 'agy-pro');
+
+const agyConfigOptions = [
+  {id: 'model', category: 'model', currentValue: 'agy-pro', options: [
+    {value: 'agy-pro', name: 'Agy Pro'},
+    {value: 'agy-flash', name: 'Agy Flash'},
+  ]},
+  {id: 'mode', category: 'mode', currentValue: 'default', options: [
+    {value: 'default', name: 'Default'},
+    {value: 'accept-edits', name: 'Accept edits'},
+  ]},
+];
+
+const finishCodexTurn = (prompt) => {
+  notify('item/completed', {threadId: sid, item: {id: 'cmd-1', type: 'commandExecution', command: 'echo routed', status: 'completed', exitCode: 0}});
+  notify('item/completed', {threadId: sid, item: {id: 'answer', type: 'agentMessage', text: `codex(${activeModel}): ${prompt.slice(-60)}`}});
+  notify('turn/completed', {threadId: sid, turn: {id: 'turn-1', status: 'completed'}});
+};
+
+for await (const line of createInterface({input: process.stdin})) {
+  const frame = JSON.parse(line), p = frame.params || {};
+  log({frame});
+
+  if (provider === 'claude') {
+    if (frame.type === 'control_request') {
+      const sub = frame.request?.subtype;
+      if (sub === 'initialize') {
+        send({
+          type: 'control_response',
+          response: {
+            subtype: 'success',
+            request_id: frame.request_id,
+            response: {
+              models: [
+                {value: 'claude-sonnet-4-6', displayName: 'Claude Sonnet 4.6'},
+                {value: 'claude-opus-4-6', displayName: 'Claude Opus 4.6'},
+              ],
+            },
+          },
+        });
+      } else {
+        send({type: 'control_response', response: {subtype: 'success', request_id: frame.request_id, response: {}}});
+      }
+      continue;
+    }
+    if (frame.type === 'user') {
+      const text = frame.message.content.find(c => c.type === 'text')?.text || '';
+      send({type: 'system', subtype: 'init', session_id: sid, model: activeModel, tools: [], permissionMode: arg('--permission-mode')});
+      const projDir = process.env.CLAUDE_CONFIG_DIR + '/projects/test';
+      mkdirSync(projDir, {recursive: true});
+      appendFileSync(projDir + '/' + sid + '.jsonl', JSON.stringify({
+        uuid: randomUUID(), type: 'user', cwd: process.cwd(), message: {role: 'user', content: text}
+      }) + '\n');
+      send({type: 'result', subtype: 'success', result: `claude(${activeModel}): ${text.slice(-60)}`, session_id: sid});
+    }
+    continue;
+  }
+
+  if (!frame.method && frame.id === 'routing-approval') {
+    finishCodexTurn(pendingPrompt);
+    continue;
+  }
+
+  switch (frame.method) {
+    case 'initialize': rpc(frame, {protocolVersion: 1}); break;
+    case 'config/read': rpc(frame, {config: {}}); break;
+    case 'project/list': rpc(frame, {data: []}); break;
+    case 'model/list':
+      rpc(frame, {
+        data: [
+          {model: 'gpt-5.4', displayName: 'GPT-5.4', isDefault: true},
+          {model: 'gpt-5.4-mini', displayName: 'GPT-5.4 Mini', isDefault: false},
+        ],
+      });
+      break;
+    case 'thread/start':
+      ephemeral = Boolean(p.ephemeral);
+      activeModel = p.model || 'gpt-5.4';
+      sid = 'codex-' + randomUUID();
+      rpc(frame, {thread: {id: sid, model: activeModel}, model: activeModel, approvalPolicy: p.approvalPolicy, sandbox: {type: 'workspaceWrite'}});
+      break;
+    case 'thread/resume':
+      ephemeral = false;
+      sid = p.threadId;
+      activeModel = p.model || 'gpt-5.4';
+      rpc(frame, {thread: {id: sid, model: activeModel}, model: activeModel, approvalPolicy: p.approvalPolicy, sandbox: {type: 'workspaceWrite'}});
+      break;
+    case 'thread/compact/start':
+      log({event: 'codex_compact', threadId: p.threadId, model: activeModel});
+      rpc(frame, {});
+      notify('thread/compacted', {threadId: p.threadId});
+      break;
+    case 'turn/start': {
+      pendingPrompt = (p.input || []).map(x => x.text || '').join('\n');
+      if (p.model) activeModel = p.model;
+      rpc(frame, {turn: {id: 'turn-1'}});
+      if (ephemeral && p.outputSchema) {
+        if (p.outputSchema?.properties?.title) {
+          notify('item/completed', {threadId: sid, item: {id: 't1', type: 'agentMessage', text: JSON.stringify({title: 'Routed test'})}});
+          notify('turn/completed', {threadId: sid, turn: {id: 'turn-1', status: 'completed'}});
+          break;
+        }
+        log({event: 'classify_call', model: activeModel, payload: JSON.parse(pendingPrompt)});
+        const parsed = JSON.parse(pendingPrompt);
+        const msg = parsed.user_message || '';
+        if (msg.includes('CLASSIFY_TIMEOUT')) {
+          setTimeout(() => {
+            notify('item/completed', {threadId: sid, item: {id: 'c1', type: 'agentMessage', text: JSON.stringify({rule_id: 'simple'})}});
+            notify('turn/completed', {threadId: sid, turn: {id: 'turn-1', status: 'completed'}});
+          }, 900);
+          break;
+        }
+        if (msg.includes('CLASSIFY_ERROR')) {
+          notify('turn/completed', {threadId: sid, turn: {id: 'turn-1', status: 'failed'}});
+          break;
+        }
+        let ruleId = 'none';
+        if (msg.includes('NO_MATCH')) ruleId = 'none';
+        else if (msg.includes('UNAVAILABLE_RULE')) ruleId = 'broken';
+        else if (msg.includes('HARD_TASK')) ruleId = 'hard';
+        else if (msg.includes('DESIGN_CUSTOM')) ruleId = 'custom_design';
+        else if (msg.includes('SIMPLE_TASK')) ruleId = 'simple';
+        notify('thread/tokenUsage/updated', {threadId: sid, tokenUsage: {last: {inputTokens: 120, outputTokens: 8, totalTokens: 128}}});
+        notify('item/completed', {threadId: sid, item: {id: 'c1', type: 'agentMessage', text: JSON.stringify({rule_id: ruleId})}});
+        notify('turn/completed', {threadId: sid, turn: {id: 'turn-1', status: 'completed'}});
+        break;
+      }
+      if (pendingPrompt.includes('WAIT_APPROVAL')) {
+        send({
+          id: 'routing-approval',
+          method: 'item/commandExecution/requestApproval',
+          params: {threadId: sid, turnId: 'turn-1', command: 'echo routed', availableDecisions: ['accept', 'decline']},
+        });
+      } else {
+        finishCodexTurn(pendingPrompt);
+      }
+      break;
+    }
+    case 'session/new':
+      sid = 'agy-' + randomUUID();
+      rpc(frame, {sessionId: sid, configOptions: agyConfigOptions});
+      break;
+    case 'session/resume':
+      sid = p.sessionId;
+      rpc(frame, {sessionId: sid, configOptions: agyConfigOptions});
+      break;
+    case 'session/set_config_option': {
+      const opt = agyConfigOptions.find(x => x.id === p.configId);
+      if (opt) opt.currentValue = p.value;
+      if (p.configId === 'model') activeModel = p.value;
+      rpc(frame, {configOptions: agyConfigOptions});
+      break;
+    }
+    case 'session/prompt': {
+      const text = (p.prompt || []).map(x => x.text || '').join('\n');
+      notify('session/update', {sessionId: sid, update: {sessionUpdate: 'agent_message_chunk', content: {type: 'text', text: `agy(${activeModel}): ${text.slice(-60)}`}}});
+      rpc(frame, {stopReason: 'end_turn'});
+      break;
+    }
+    default:
+      if (frame.id !== undefined) rpc(frame, {});
+  }
+}
+"#;
+
+#[cfg(unix)]
+fn run_task_routing_acceptance(root: &Path) {
+    use crate::routing::{
+        ClassifierConfig, CustomIntent, RoutingConfig, RoutingEvent, RoutingOutcome, RoutingRule,
+        RoutingRuleKind,
+    };
+
+    let cwd = root.join("source");
+    let log_path = root.join("native/routing.jsonl");
+    let read_log = || -> Vec<Value> {
+        std::fs::read_to_string(&log_path)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    let classify_calls = || -> Vec<Value> {
+        read_log()
+            .into_iter()
+            .filter(|row| row["event"] == "classify_call")
+            .collect()
+    };
+
+    let service = Service::default();
+    // Distinct per-engine permissions to verify target engine permissions are applied.
+    service
+        .save_permission_mode(Provider::Codex, &PermissionTarget::default(), Some("request-approval"))
+        .unwrap();
+    service
+        .save_permission_mode(Provider::Claude, &PermissionTarget::default(), Some("acceptEdits"))
+        .unwrap();
+    service
+        .save_permission_mode(Provider::Antigravity, &PermissionTarget::default(), Some("accept-edits"))
+        .unwrap();
+
+    // Configure routing rules covering presets + custom intent + unavailable target + compact event.
+    let base_config = RoutingConfig {
+        classifier: ClassifierConfig {
+            provider: Some(Provider::Codex),
+            model: Some("gpt-5.4-mini".into()),
+            timeout_ms: 300,
+        },
+        rules: vec![
+            RoutingRule {
+                id: "compact".into(),
+                kind: RoutingRuleKind::Event,
+                event: Some(RoutingEvent::CompactContext),
+                preset_id: Some("compact_context".into()),
+                label: "压缩上下文".into(),
+                description: "压缩当前会话上下文".into(),
+                provider: Provider::Codex,
+                model: "gpt-5.4-mini".into(),
+                enabled: true,
+            },
+            RoutingRule {
+                id: "hard".into(),
+                kind: RoutingRuleKind::Intent,
+                event: None,
+                preset_id: Some("hard_task".into()),
+                label: "难题".into(),
+                description: "方案设计与根因排查".into(),
+                provider: Provider::Claude,
+                model: "claude-opus-4-6".into(),
+                enabled: true,
+            },
+            RoutingRule {
+                id: "simple".into(),
+                kind: RoutingRuleKind::Intent,
+                event: None,
+                preset_id: Some("simple_task".into()),
+                label: "简单任务".into(),
+                description: "快问快答和小改动".into(),
+                provider: Provider::Codex,
+                model: "gpt-5.4-mini".into(),
+                enabled: true,
+            },
+            RoutingRule {
+                id: "custom_design".into(),
+                kind: RoutingRuleKind::Intent,
+                event: None,
+                preset_id: Some("custom-ui".into()),
+                label: "前端样式审查".into(),
+                description: "检查前端布局和样式".into(),
+                provider: Provider::Antigravity,
+                model: "agy-pro".into(),
+                enabled: true,
+            },
+            RoutingRule {
+                id: "broken".into(),
+                kind: RoutingRuleKind::Intent,
+                event: None,
+                preset_id: None,
+                label: "已下线模型规则".into(),
+                description: "指向不存在模型".into(),
+                provider: Provider::Claude,
+                model: "claude-retired-99".into(),
+                enabled: true,
+            },
+        ],
+        custom_intents: vec![CustomIntent {
+            id: "custom-ui".into(),
+            label: "前端样式审查".into(),
+            description: "检查前端布局和样式".into(),
+        }],
+    };
+    service.save_routing_config(base_config.clone()).unwrap();
+
+    // 1. Turn 1: New conversation with default Codex gpt-5.4 + routing ON -> routes to Codex gpt-5.4-mini!
+    let turn1_req: TurnRequest = serde_json::from_value(serde_json::json!({
+        "provider": "codex",
+        "cwd": cwd,
+        "model": "gpt-5.4",
+        "routing_enabled": true,
+        "prompt": "SIMPLE_TASK generate token ALPHA-77",
+        "images": []
+    }))
+    .unwrap();
+    let s1 = service.start(turn1_req).unwrap();
+    assert_eq!(s1.provider, Provider::Codex);
+    assert_eq!(s1.model.as_deref(), Some("gpt-5.4-mini"));
+    assert_eq!(s1.routing.as_ref().unwrap().outcome, RoutingOutcome::Matched);
+    assert_eq!(s1.routing.as_ref().unwrap().rule_id.as_deref(), Some("simple"));
+    let conv_id = s1.conversation_id.clone();
+    wait_for_fixture_turn(&service.run(&s1.id).unwrap(), false);
+    assert_eq!(classify_calls().len(), 1);
+    let conv_after_1 = service.conversation(&conv_id).unwrap().unwrap();
+    assert!(conv_after_1.routing_enabled);
+    assert_eq!(conv_after_1.default_provider, Some(Provider::Codex));
+    assert_eq!(conv_after_1.default_model.as_deref(), Some("gpt-5.4"));
+
+    // 2. Turn 2: Routes to Claude Code (claude-opus-4-6), receives handoff + Claude's own permission mode!
+    let turn2_req: TurnRequest = serde_json::from_value(serde_json::json!({
+        "provider": "codex",
+        "conversation_id": conv_id,
+        "cwd": cwd,
+        "model": "gpt-5.4",
+        "prompt": "HARD_TASK design architecture using ALPHA-77",
+        "images": []
+    }))
+    .unwrap();
+    let s2 = service.start(turn2_req).unwrap();
+    assert_eq!(s2.provider, Provider::Claude);
+    assert_eq!(s2.model.as_deref(), Some("claude-opus-4-6"));
+    assert_eq!(s2.routing.as_ref().unwrap().rule_label.as_deref(), Some("难题"));
+    wait_for_fixture_turn(&service.run(&s2.id).unwrap(), false);
+    assert_eq!(classify_calls().len(), 2);
+    // Classifier received recent context from Turn 1!
+    assert_eq!(classify_calls()[1]["payload"]["recent_context"].as_array().unwrap().len(), 1);
+    let claude_entry = read_log()
+        .into_iter()
+        .find(|row| row["provider"] == "claude" && row["args"].as_array().is_some_and(|a| a.iter().any(|v| v == "--permission-mode")))
+        .unwrap();
+    let claude_args = claude_entry["args"].as_array().unwrap();
+    let perm_pos = claude_args.iter().position(|v| v == "--permission-mode").unwrap();
+    assert_eq!(claude_args[perm_pos + 1], "acceptEdits");
+
+    // 3. Turn 3: Routes to Antigravity (agy-pro) via saved custom intent!
+    let turn3_req: TurnRequest = serde_json::from_value(serde_json::json!({
+        "provider": "codex",
+        "conversation_id": conv_id,
+        "cwd": cwd,
+        "model": "gpt-5.4",
+        "prompt": "DESIGN_CUSTOM review layout for ALPHA-77",
+        "images": []
+    }))
+    .unwrap();
+    let s3 = service.start(turn3_req).unwrap();
+    assert_eq!(s3.provider, Provider::Antigravity);
+    assert_eq!(s3.model.as_deref(), Some("agy-pro"));
+    assert_eq!(s3.routing.as_ref().unwrap().rule_label.as_deref(), Some("前端样式审查"));
+    wait_for_fixture_turn(&service.run(&s3.id).unwrap(), false);
+    assert_eq!(classify_calls().len(), 3);
+    assert!(read_log().iter().any(|row| {
+        row["provider"] == "antigravity"
+            && row["frame"]["method"] == "session/set_config_option"
+            && row["frame"]["params"]["value"] == "accept-edits"
+    }));
+
+    // 4. Turn 4: Routes back to Codex with tool approval (WAIT_APPROVAL) + queued Turn 5 with MID-RUN RULE EDIT!
+    let calls_before_t4 = classify_calls().len();
+    let turn4_req: TurnRequest = serde_json::from_value(serde_json::json!({
+        "provider": "codex",
+        "conversation_id": conv_id,
+        "cwd": cwd,
+        "model": "gpt-5.4",
+        "prompt": "SIMPLE_TASK WAIT_APPROVAL verify tool continuity",
+        "images": []
+    }))
+    .unwrap();
+    let s4 = service.start(turn4_req).unwrap();
+    assert_eq!(s4.provider, Provider::Codex);
+    assert_eq!(s4.model.as_deref(), Some("gpt-5.4-mini"));
+    let run4 = service.run(&s4.id).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let approval_id = loop {
+        if let Some(approval) = run4.snapshot().approval {
+            break approval.id;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for routed Codex approval");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    // Queue Turn 5 while Turn 4 is paused on approval, then EDIT `simple` rule to Claude Sonnet 4.6 mid-run!
+    run4.follow_up(FollowUpRequest {
+        mode: SendMode::Steer, // routing enabled -> host forces Queue!
+        provider: Some(Provider::Codex),
+        client_message_id: Some(uuid::Uuid::new_v4()),
+        prompt: "SIMPLE_TASK next turn uses edited rule".into(),
+        options: Some(ModelOptions {
+            model: Some("gpt-5.4".into()),
+            reasoning_effort: None,
+            fast_mode: None,
+            permission_mode: None,
+            approval_policy: None,
+            collaboration_mode: None,
+        }),
+        routing_enabled: Some(true),
+        images: vec![],
+    })
+    .unwrap();
+    assert_eq!(run4.snapshot().follow_ups[0].mode, SendMode::Queue);
+
+    // Edit rule `simple` while Turn 4 is still running!
+    let mut edited_config = base_config.clone();
+    edited_config.rules[2].provider = Provider::Claude;
+    edited_config.rules[2].model = "claude-sonnet-4-6".into();
+    service.save_routing_config(edited_config).unwrap();
+
+    // Approve Turn 4 -> Turn 4 finishes on Codex gpt-5.4-mini (ONLY 1 classify call for Turn 4!),
+    // then Turn 5 starts and routes via edited rule to Claude claude-sonnet-4-6!
+    run4.approve_option(&approval_id, "accept").unwrap();
+    wait_for_fixture_turn(&run4, false);
+    assert_eq!(
+        classify_calls().len(),
+        calls_before_t4 + 2,
+        "Turn 4 (with tool approval) and queued Turn 5 must each classify at most once"
+    );
+
+    // Restore original config for fallback tests.
+    service.save_routing_config(base_config.clone()).unwrap();
+
+    // 5. Fallback tests: NoMatch, ClassifierTimeout, ClassifierError, TargetUnavailable, and Routing OFF!
+    for (prompt, expected_outcome) in [
+        ("NO_MATCH ambiguous question", RoutingOutcome::NoMatch),
+        ("CLASSIFY_TIMEOUT slow classifier", RoutingOutcome::ClassifierTimeout),
+        ("CLASSIFY_ERROR broken classifier", RoutingOutcome::ClassifierError),
+        ("UNAVAILABLE_RULE retired model", RoutingOutcome::TargetUnavailable),
+    ] {
+        let req: TurnRequest = serde_json::from_value(serde_json::json!({
+            "provider": "codex",
+            "conversation_id": conv_id,
+            "cwd": cwd,
+            "model": "gpt-5.4",
+            "prompt": prompt,
+            "images": []
+        }))
+        .unwrap();
+        let summary = service.start(req).unwrap();
+        assert_eq!(summary.provider, Provider::Codex, "fallback must return to user default provider for {prompt}");
+        assert_eq!(summary.model.as_deref(), Some("gpt-5.4"), "fallback must return to user default model for {prompt}");
+        assert_eq!(summary.routing.as_ref().unwrap().outcome, expected_outcome);
+        wait_for_fixture_turn(&service.run(&summary.id).unwrap(), false);
+    }
+
+    // 6. Known event `/compact`: direct match WITHOUT invoking classifier!
+    let calls_before_compact = classify_calls().len();
+    let compact_req: TurnRequest = serde_json::from_value(serde_json::json!({
+        "provider": "codex",
+        "conversation_id": conv_id,
+        "cwd": cwd,
+        "model": "gpt-5.4",
+        "prompt": "/compact",
+        "images": []
+    }))
+    .unwrap();
+    let s_compact = service.start(compact_req).unwrap();
+    assert_eq!(s_compact.provider, Provider::Codex);
+    assert_eq!(s_compact.model.as_deref(), Some("gpt-5.4-mini"));
+    assert_eq!(s_compact.routing.as_ref().unwrap().outcome, RoutingOutcome::DirectEvent);
+    assert_eq!(s_compact.routing.as_ref().unwrap().event, Some(RoutingEvent::CompactContext));
+    wait_for_fixture_turn(&service.run(&s_compact.id).unwrap(), false);
+    assert_eq!(classify_calls().len(), calls_before_compact, "/compact must not invoke classifier");
+    assert!(read_log().iter().any(|row| {
+        row["event"] == "codex_compact" && row["model"] == "gpt-5.4-mini"
+    }));
+
+    // 7. Routing OFF: classifier not called, executes directly on user default, routing metadata is None!
+    let calls_before_off = classify_calls().len();
+    let off_req: TurnRequest = serde_json::from_value(serde_json::json!({
+        "provider": "codex",
+        "conversation_id": conv_id,
+        "cwd": cwd,
+        "model": "gpt-5.4",
+        "routing_enabled": false,
+        "prompt": "HARD_TASK but routing is off",
+        "images": []
+    }))
+    .unwrap();
+    let s_off = service.start(off_req).unwrap();
+    assert_eq!(s_off.provider, Provider::Codex);
+    assert_eq!(s_off.model.as_deref(), Some("gpt-5.4"));
+    assert!(s_off.routing.is_none());
+    wait_for_fixture_turn(&service.run(&s_off.id).unwrap(), false);
+    assert_eq!(classify_calls().len(), calls_before_off, "disabled routing must not call classifier");
+
+    // 8. Verify historical transcript preserves exact rule & execution metadata for every turn after restart!
+    drop(service);
+    let restarted = Service::default();
+    let transcript = restarted.transcript(&conv_id, true).unwrap();
+    let assistant_turns: Vec<&Message> = transcript
+        .messages
+        .iter()
+        .filter(|m| m.role == Role::Assistant)
+        .collect();
+    assert_eq!(assistant_turns.len(), 11);
+    // Turn 1: Codex gpt-5.4-mini (simple)
+    assert_eq!(assistant_turns[0].provider, Some(Provider::Codex));
+    assert_eq!(assistant_turns[0].model.as_deref(), Some("gpt-5.4-mini"));
+    assert_eq!(assistant_turns[0].routing.as_ref().unwrap().rule_id.as_deref(), Some("simple"));
+    // Turn 2: Claude claude-opus-4-6 (hard)
+    assert_eq!(assistant_turns[1].provider, Some(Provider::Claude));
+    assert_eq!(assistant_turns[1].model.as_deref(), Some("claude-opus-4-6"));
+    // Turn 3: Antigravity agy-pro (custom_design)
+    assert_eq!(assistant_turns[2].provider, Some(Provider::Antigravity));
+    assert_eq!(assistant_turns[2].model.as_deref(), Some("agy-pro"));
+    // Turn 4: Codex gpt-5.4-mini (old simple rule before mid-run edit)
+    assert_eq!(assistant_turns[3].provider, Some(Provider::Codex));
+    assert_eq!(assistant_turns[3].model.as_deref(), Some("gpt-5.4-mini"));
+    // Turn 5: Claude claude-sonnet-4-6 (new simple rule after mid-run edit!)
+    assert_eq!(assistant_turns[4].provider, Some(Provider::Claude));
+    assert_eq!(assistant_turns[4].model.as_deref(), Some("claude-sonnet-4-6"));
+    // Turns 6-9: Fallbacks to Codex gpt-5.4
+    for idx in 5..=8 {
+        assert_eq!(assistant_turns[idx].provider, Some(Provider::Codex));
+        assert_eq!(assistant_turns[idx].model.as_deref(), Some("gpt-5.4"));
+    }
+    // Turn 10: /compact direct event on Codex gpt-5.4-mini
+    assert_eq!(assistant_turns[9].provider, Some(Provider::Codex));
+    assert_eq!(assistant_turns[9].model.as_deref(), Some("gpt-5.4-mini"));
+    assert_eq!(assistant_turns[9].routing.as_ref().unwrap().outcome, RoutingOutcome::DirectEvent);
+    // Turn 11: Routing OFF -> Codex gpt-5.4, no routing metadata
+    assert_eq!(assistant_turns[10].provider, Some(Provider::Codex));
+    assert_eq!(assistant_turns[10].model.as_deref(), Some("gpt-5.4"));
+    assert!(assistant_turns[10].routing.is_none());
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "calls real Codex, Claude Code, and Antigravity CLIs"]
+fn real_engine_task_routing_acceptance() {
+    use crate::routing::{
+        ClassifierConfig, CustomIntent, RoutingConfig, RoutingEvent, RoutingOutcome, RoutingRule,
+        RoutingRuleKind,
+    };
+
+    const PROBE: &str = "NAROLINK_REAL_ROUTING_PROBE";
+    if std::env::var_os(PROBE).is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let state = root.join("state");
+        let work = root.join("work");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "service::tests::real_engine_task_routing_acceptance",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(PROBE, &work)
+            .env("NAROLINK_STATE_DIR", &state)
+            .output()
+            .unwrap();
+        println!("{}", String::from_utf8_lossy(&output.stdout));
+        eprintln!("{}", String::from_utf8_lossy(&output.stderr));
+        assert!(output.status.success(), "real_engine_task_routing_acceptance failed");
+        return;
+    }
+
+    let cwd = PathBuf::from(std::env::var_os(PROBE).unwrap());
+    let service = Service::default();
+
+    // Warm model catalogs for all 3 real engines.
+    let codex_models = service.models(Provider::Codex, true).unwrap();
+    let claude_models = service.models(Provider::Claude, true).unwrap();
+    let agy_models = service.models(Provider::Antigravity, true).unwrap();
+    println!(
+        "CATALOGS: codex={} claude={} agy={}",
+        codex_models.models.len(),
+        claude_models.models.len(),
+        agy_models.models.len()
+    );
+    assert!(codex_models.models.iter().any(|m| m.id == "gpt-6.1-terra"));
+    assert!(codex_models.models.iter().any(|m| m.id == "gpt-6.2-sol"));
+    assert!(claude_models.models.iter().any(|m| m.id == "claude-sonnet-5-5"));
+    assert!(claude_models.models.iter().any(|m| m.id == "claude-haiku-5-5"));
+    assert!(agy_models.models.iter().any(|m| m.id == "gemini-4-hydrogen"));
+
+    // Distinct permissions per engine.
+    service
+        .save_permission_mode(Provider::Codex, &PermissionTarget::default(), Some("request-approval"))
+        .unwrap();
+    service
+        .save_permission_mode(Provider::Claude, &PermissionTarget::default(), Some("acceptEdits"))
+        .unwrap();
+    service
+        .save_permission_mode(Provider::Antigravity, &PermissionTarget::default(), Some("accept-edits"))
+        .unwrap();
+
+    let base_config = RoutingConfig {
+        classifier: ClassifierConfig {
+            provider: Some(Provider::Codex),
+            model: Some("gpt-6.1-terra".into()),
+            timeout_ms: 20_000,
+        },
+        rules: vec![
+            RoutingRule {
+                id: "compact".into(),
+                kind: RoutingRuleKind::Event,
+                event: Some(RoutingEvent::CompactContext),
+                preset_id: Some("compact_context".into()),
+                label: "压缩上下文".into(),
+                description: "压缩当前会话上下文".into(),
+                provider: Provider::Codex,
+                model: "gpt-6.1-terra".into(),
+                enabled: true,
+            },
+            RoutingRule {
+                id: "hard".into(),
+                kind: RoutingRuleKind::Intent,
+                event: None,
+                preset_id: Some("hard_task".into()),
+                label: "难题".into(),
+                description: "方案设计、排查根因、需要协调多个文件的改动、架构重构或制定复杂计划；症状虽短但需要定位根因也归入难题".into(),
+                provider: Provider::Claude,
+                model: "claude-sonnet-5-5".into(),
+                enabled: true,
+            },
+            RoutingRule {
+                id: "ui_review".into(),
+                kind: RoutingRuleKind::Intent,
+                event: None,
+                preset_id: Some("custom-ui-review".into()),
+                label: "前端 UI 与视觉审查".into(),
+                description: "涉及前端界面设计、UI 文案建议、布局或视觉审查的任务".into(),
+                provider: Provider::Antigravity,
+                model: "gemini-4-hydrogen".into(),
+                enabled: true,
+            },
+            RoutingRule {
+                id: "simple".into(),
+                kind: RoutingRuleKind::Intent,
+                event: None,
+                preset_id: Some("simple_task".into()),
+                label: "简单任务".into(),
+                description: "快问快答、简单计算、范围明确的小改动或运行指定 shell 命令".into(),
+                provider: Provider::Codex,
+                model: "gpt-6.1-terra".into(),
+                enabled: true,
+            },
+        ],
+        custom_intents: vec![CustomIntent {
+            id: "custom-ui-review".into(),
+            label: "前端 UI 与视觉审查".into(),
+            description: "涉及前端界面设计、UI 文案建议、布局或视觉审查的任务".into(),
+        }],
+    };
+    service.save_routing_config(base_config.clone()).unwrap();
+
+    let wait_real_turn = |run: &Arc<Run>, approve_all: bool| -> (Snapshot, usize) {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let mut approvals_handled = 0usize;
+        let mut seen_approvals = HashSet::new();
+        loop {
+            let snap = run.snapshot();
+            if approve_all
+                && let Some(approval) = snap.approval.as_ref()
+                && seen_approvals.insert(approval.id.clone())
+            {
+                println!("APPROVAL REQUESTED: title={} details={}", approval.title, engine::short(&approval.details, 160));
+                if let Some(opt) = approval
+                    .options
+                    .iter()
+                    .find(|o| o.kind == "allow_once" || o.id == "accept" || o.id == "allow")
+                {
+                    let _ = run.approve_option(&approval.id, &opt.id);
+                } else {
+                    let _ = run.approve(&approval.id, true);
+                }
+                approvals_handled += 1;
+            }
+            if snap.status != Status::Running {
+                return (snap, approvals_handled);
+            }
+            assert!(Instant::now() < deadline, "real engine turn timed out: activity={}", snap.activity);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+
+    // === ACCEPTANCE 1: Codex -> Claude Code -> Antigravity -> Codex (with tool + approval) ===
+    // Turn 1 -> Codex (gpt-6.1-terra)
+    let t1_req: TurnRequest = serde_json::from_value(serde_json::json!({
+        "provider": "codex",
+        "cwd": cwd,
+        "model": "gpt-6.2-sol",
+        "routing_enabled": true,
+        "prompt": "简单算一下 17 * 23 等于多少，并按格式 NARO-CODE-<结果> 输出这个代号。只需一行回答。",
+        "images": []
+    }))
+    .unwrap();
+    let s1 = service.start(t1_req).unwrap();
+    println!("TURN1 SUMMARY: provider={:?} model={:?} routing={:?}", s1.provider, s1.model, s1.routing);
+    assert_eq!(s1.provider, Provider::Codex);
+    assert_eq!(s1.model.as_deref(), Some("gpt-6.1-terra"));
+    assert_eq!(s1.routing.as_ref().unwrap().outcome, RoutingOutcome::Matched);
+    let conv_id = s1.conversation_id.clone();
+    let (snap1, _) = wait_real_turn(&service.run(&s1.id).unwrap(), true);
+    assert_eq!(snap1.status, Status::Complete, "Turn 1 error: {:?}", snap1.error);
+    println!("TURN1 OUTPUT: {}", snap1.output.trim());
+    assert!(snap1.output.contains("391"), "Turn 1 should compute 17*23=391");
+
+    // Turn 2 -> Claude Code (claude-sonnet-5-5): hard multi-file design depending on Turn 1!
+    let t2_req: TurnRequest = serde_json::from_value(serde_json::json!({
+        "provider": "codex",
+        "conversation_id": conv_id,
+        "cwd": cwd,
+        "model": "gpt-6.2-sol",
+        "prompt": "基于上一轮生成的代号，帮我做一份跨 auth.rs、store.rs、router.rs 三个模块的故障排查与重构方案设计（分两步），标题里必须带上上一轮的完整代号。只需简明输出方案，不要修改文件。",
+        "images": []
+    }))
+    .unwrap();
+    let s2 = service.start(t2_req).unwrap();
+    println!("TURN2 SUMMARY: provider={:?} model={:?} routing={:?}", s2.provider, s2.model, s2.routing);
+    assert_eq!(s2.provider, Provider::Claude);
+    assert_eq!(s2.model.as_deref(), Some("claude-sonnet-5-5"));
+    assert_eq!(s2.routing.as_ref().unwrap().outcome, RoutingOutcome::Matched);
+    let (snap2, _) = wait_real_turn(&service.run(&s2.id).unwrap(), true);
+    assert_eq!(snap2.status, Status::Complete, "Turn 2 error: {:?}", snap2.error);
+    println!("TURN2 OUTPUT: {}", engine::short(&snap2.output, 220));
+    assert!(snap2.output.contains("NARO-CODE-391"), "Claude turn must preserve Turn 1 codename");
+
+    // Turn 3 -> Antigravity (gemini-4-hydrogen): custom UI review intent depending on Turn 1 & 2!
+    let t3_req: TurnRequest = serde_json::from_value(serde_json::json!({
+        "provider": "codex",
+        "conversation_id": conv_id,
+        "cwd": cwd,
+        "model": "gpt-6.2-sol",
+        "prompt": "请从前端 UI 与视觉审查角度，为上一轮的两步重构方案给出 2 条简短的界面提示文案与排版审查建议，并在第一行明确复述我们前面定好的代号。",
+        "images": []
+    }))
+    .unwrap();
+    let s3 = service.start(t3_req).unwrap();
+    println!("TURN3 SUMMARY: provider={:?} model={:?} routing={:?}", s3.provider, s3.model, s3.routing);
+    assert_eq!(s3.provider, Provider::Antigravity);
+    assert_eq!(s3.model.as_deref(), Some("gemini-4-hydrogen"));
+    assert_eq!(s3.routing.as_ref().unwrap().outcome, RoutingOutcome::Matched);
+    let (snap3, _) = wait_real_turn(&service.run(&s3.id).unwrap(), true);
+    assert_eq!(snap3.status, Status::Complete, "Turn 3 error: {:?}", snap3.error);
+    println!("TURN3 OUTPUT: {}", engine::short(&snap3.output, 220));
+    assert!(snap3.output.contains("NARO-CODE-391"), "Antigravity turn must preserve codename");
+
+    // Turn 4 -> Codex (gpt-6.1-terra) WITH TOOL CALL + APPROVAL!
+    let t4_req: TurnRequest = serde_json::from_value(serde_json::json!({
+        "provider": "codex",
+        "conversation_id": conv_id,
+        "cwd": cwd,
+        "model": "gpt-6.2-sol",
+        "prompt": "请立即在当前工作目录运行这条 shell 命令把前面定好的完整代号写入 token.txt 并读取确认：printf 'NARO-CODE-391\\n' > token.txt && cat token.txt",
+        "images": []
+    }))
+    .unwrap();
+    let s4 = service.start(t4_req).unwrap();
+    println!("TURN4 SUMMARY: provider={:?} model={:?} routing={:?}", s4.provider, s4.model, s4.routing);
+    assert_eq!(s4.provider, Provider::Codex);
+    assert_eq!(s4.model.as_deref(), Some("gpt-6.1-terra"));
+    assert_eq!(s4.routing.as_ref().unwrap().outcome, RoutingOutcome::Matched);
+    let (snap4, approvals4) = wait_real_turn(&service.run(&s4.id).unwrap(), true);
+    assert_eq!(snap4.status, Status::Complete, "Turn 4 error: {:?}", snap4.error);
+    println!("TURN4 OUTPUT: {} | approvals={} | steps={}", engine::short(&snap4.output, 200), approvals4, snap4.work.steps.len());
+    assert!(cwd.join("token.txt").is_file(), "Codex tool execution should create token.txt");
+    let token_content = std::fs::read_to_string(cwd.join("token.txt")).unwrap();
+    assert!(token_content.contains("NARO-CODE-391"));
+
+    // === ACCEPTANCE 3: Timeout, NoMatch, TargetUnavailable, Routing OFF, Mid-run Rule Edit ===
+    // 3a. Classifier Timeout (timeout_ms = 100ms) -> fallback to Codex gpt-6.2-sol
+    let mut timeout_cfg = base_config.clone();
+    timeout_cfg.classifier.timeout_ms = 100;
+    service.save_routing_config(timeout_cfg).unwrap();
+    let t5_req: TurnRequest = serde_json::from_value(serde_json::json!({
+        "provider": "codex",
+        "conversation_id": conv_id,
+        "cwd": cwd,
+        "model": "gpt-6.2-sol",
+        "prompt": "简单回答：1+1等于几？只答数字。",
+        "images": []
+    }))
+    .unwrap();
+    let s5 = service.start(t5_req).unwrap();
+    println!("TURN5 (TIMEOUT) SUMMARY: provider={:?} model={:?} routing={:?}", s5.provider, s5.model, s5.routing);
+    assert_eq!(s5.provider, Provider::Codex);
+    assert_eq!(s5.model.as_deref(), Some("gpt-6.2-sol"));
+    assert_eq!(s5.routing.as_ref().unwrap().outcome, RoutingOutcome::ClassifierTimeout);
+    let (snap5, _) = wait_real_turn(&service.run(&s5.id).unwrap(), true);
+    assert_eq!(snap5.status, Status::Complete);
+
+    // 3b. NoMatch -> fallback to Codex gpt-6.2-sol
+    let nomatch_cfg = RoutingConfig {
+        classifier: base_config.classifier.clone(),
+        rules: vec![RoutingRule {
+            id: "quantum_only".into(),
+            kind: RoutingRuleKind::Intent,
+            event: None,
+            preset_id: None,
+            label: "量子力学公式推导".into(),
+            description: "仅当用户明确要求推导量子力学薛定谔方程或量子场论公式时匹配".into(),
+            provider: Provider::Claude,
+            model: "claude-sonnet-5-5".into(),
+            enabled: true,
+        }],
+        custom_intents: vec![],
+    };
+    service.save_routing_config(nomatch_cfg).unwrap();
+    let t6_req: TurnRequest = serde_json::from_value(serde_json::json!({
+        "provider": "codex",
+        "conversation_id": conv_id,
+        "cwd": cwd,
+        "model": "gpt-6.2-sol",
+        "prompt": "用三个字打个招呼。",
+        "images": []
+    }))
+    .unwrap();
+    let s6 = service.start(t6_req).unwrap();
+    println!("TURN6 (NO_MATCH) SUMMARY: provider={:?} model={:?} routing={:?}", s6.provider, s6.model, s6.routing);
+    assert_eq!(s6.provider, Provider::Codex);
+    assert_eq!(s6.model.as_deref(), Some("gpt-6.2-sol"));
+    assert_eq!(s6.routing.as_ref().unwrap().outcome, RoutingOutcome::NoMatch);
+    let (snap6, _) = wait_real_turn(&service.run(&s6.id).unwrap(), true);
+    assert_eq!(snap6.status, Status::Complete);
+
+    // 3c. TargetUnavailable -> fallback to Codex gpt-6.2-sol
+    let unavail_cfg = RoutingConfig {
+        classifier: base_config.classifier.clone(),
+        rules: vec![RoutingRule {
+            id: "simple_broken".into(),
+            kind: RoutingRuleKind::Intent,
+            event: None,
+            preset_id: Some("simple_task".into()),
+            label: "简单任务".into(),
+            description: "快问快答或简单算术".into(),
+            provider: Provider::Claude,
+            model: "claude-retired-999".into(),
+            enabled: true,
+        }],
+        custom_intents: vec![],
+    };
+    service.save_routing_config(unavail_cfg).unwrap();
+    let t7_req: TurnRequest = serde_json::from_value(serde_json::json!({
+        "provider": "codex",
+        "conversation_id": conv_id,
+        "cwd": cwd,
+        "model": "gpt-6.2-sol",
+        "prompt": "2+2等于几？只答数字。",
+        "images": []
+    }))
+    .unwrap();
+    let s7 = service.start(t7_req).unwrap();
+    println!("TURN7 (UNAVAILABLE) SUMMARY: provider={:?} model={:?} routing={:?}", s7.provider, s7.model, s7.routing);
+    assert_eq!(s7.provider, Provider::Codex);
+    assert_eq!(s7.model.as_deref(), Some("gpt-6.2-sol"));
+    assert_eq!(s7.routing.as_ref().unwrap().outcome, RoutingOutcome::TargetUnavailable);
+    let (snap7, _) = wait_real_turn(&service.run(&s7.id).unwrap(), true);
+    assert_eq!(snap7.status, Status::Complete);
+
+    // 3d. Mid-run rule edit: start Turn 8 on Codex (gpt-6.1-terra), queue Turn 9, edit rule to Claude Haiku 5.5 mid-run!
+    service.save_routing_config(base_config.clone()).unwrap();
+    let t8_req: TurnRequest = serde_json::from_value(serde_json::json!({
+        "provider": "codex",
+        "conversation_id": conv_id,
+        "cwd": cwd,
+        "model": "gpt-6.2-sol",
+        "prompt": "运行指定 shell 命令：printf 'step8\\n' > step8.txt && cat step8.txt",
+        "images": []
+    }))
+    .unwrap();
+    let s8 = service.start(t8_req).unwrap();
+    assert_eq!(s8.provider, Provider::Codex);
+    assert_eq!(s8.model.as_deref(), Some("gpt-6.1-terra"));
+    let run8 = service.run(&s8.id).unwrap();
+    // Queue Turn 9 right away while Turn 8 is running, then edit `simple` rule to Claude Haiku 5.5!
+    run8.follow_up(FollowUpRequest {
+        mode: SendMode::Queue,
+        provider: Some(Provider::Codex),
+        client_message_id: Some(uuid::Uuid::new_v4()),
+        prompt: "简单算一下 3 + 5 等于几？只答数字。".into(),
+        options: Some(ModelOptions {
+            model: Some("gpt-6.2-sol".into()),
+            reasoning_effort: None,
+            fast_mode: None,
+            permission_mode: None,
+            approval_policy: None,
+            collaboration_mode: None,
+        }),
+        routing_enabled: Some(true),
+        images: vec![],
+    })
+    .unwrap();
+    let mut edited_cfg = base_config.clone();
+    edited_cfg.rules[3].provider = Provider::Claude;
+    edited_cfg.rules[3].model = "claude-haiku-5-5".into();
+    service.save_routing_config(edited_cfg).unwrap();
+    let (snap8, _) = wait_real_turn(&run8, true);
+    assert_eq!(snap8.status, Status::Complete, "Turn 8/9 error: {:?}", snap8.error);
+    println!(
+        "TURN8+9: initial={:?}/{:?} followup={:?}/{:?} routing={:?}",
+        snap8.initial_provider,
+        snap8.initial_model,
+        snap8.follow_ups[0].provider,
+        snap8.follow_ups[0].model,
+        snap8.follow_ups[0].routing
+    );
+    assert_eq!(snap8.initial_provider, Some(Provider::Codex));
+    assert_eq!(snap8.follow_ups[0].provider, Some(Provider::Claude));
+    assert_eq!(snap8.follow_ups[0].model.as_deref(), Some("claude-haiku-5-5"));
+
+    // 3e. Routing OFF -> runs on default Codex gpt-6.2-sol without classifier
+    let t10_req: TurnRequest = serde_json::from_value(serde_json::json!({
+        "provider": "codex",
+        "conversation_id": conv_id,
+        "cwd": cwd,
+        "model": "gpt-6.2-sol",
+        "routing_enabled": false,
+        "prompt": "用一句话复述我们最初定好的代号。",
+        "images": []
+    }))
+    .unwrap();
+    let s10 = service.start(t10_req).unwrap();
+    println!("TURN10 (OFF) SUMMARY: provider={:?} model={:?} routing={:?}", s10.provider, s10.model, s10.routing);
+    assert_eq!(s10.provider, Provider::Codex);
+    assert_eq!(s10.model.as_deref(), Some("gpt-6.2-sol"));
+    assert!(s10.routing.is_none());
+    let (snap10, _) = wait_real_turn(&service.run(&s10.id).unwrap(), true);
+    assert_eq!(snap10.status, Status::Complete);
+    assert!(snap10.output.contains("NARO-CODE-391"));
+
+    // Final transcript audit
+    let transcript = service.transcript(&conv_id, true).unwrap();
+    let assistants: Vec<&Message> = transcript.messages.iter().filter(|m| m.role == Role::Assistant).collect();
+    println!("FINAL TRANSCRIPT ASSISTANT TURNS: {}", assistants.len());
+    for (idx, msg) in assistants.iter().enumerate() {
+        println!(
+            "  Turn {}: provider={:?} model={:?} outcome={:?} rule={:?} classify_ms={:?} usage={:?}",
+            idx + 1,
+            msg.provider,
+            msg.model,
+            msg.routing.as_ref().map(|r| r.outcome),
+            msg.routing.as_ref().and_then(|r| r.rule_label.as_deref()),
+            msg.routing.as_ref().and_then(|r| r.classifier_duration_ms),
+            msg.routing.as_ref().and_then(|r| r.classifier_usage.as_ref()),
+        );
+    }
+    assert_eq!(assistants.len(), 10);
+    assert_eq!(assistants[0].provider, Some(Provider::Codex));
+    assert_eq!(assistants[1].provider, Some(Provider::Claude));
+    assert_eq!(assistants[2].provider, Some(Provider::Antigravity));
+    assert_eq!(assistants[3].provider, Some(Provider::Codex));
+    assert_eq!(assistants[7].provider, Some(Provider::Codex));
+    assert_eq!(assistants[8].provider, Some(Provider::Claude));
+    assert_eq!(assistants[9].provider, Some(Provider::Codex));
+    assert!(assistants[9].routing.is_none());
 }

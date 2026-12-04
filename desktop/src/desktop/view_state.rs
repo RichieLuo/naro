@@ -63,6 +63,14 @@ pub(super) struct SettingsPage {
     pub(super) proxy_result: Option<Result<(), String>>,
     pub(super) cli_paths: CliPaths,
     pub(super) cli_path_result: Option<Result<(), CliPathError>>,
+    pub(super) routing_config: crate::routing::RoutingConfig,
+    pub(super) routing_presets: Vec<crate::routing::PresetIntent>,
+    pub(super) routing_timeout_text: String,
+    pub(super) routing_result: Option<Result<(), String>>,
+    pub(super) routing_saving: bool,
+    pub(super) routing_editing_custom_rule: Option<usize>,
+    pub(super) routing_custom_label: String,
+    pub(super) routing_custom_desc: String,
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -212,6 +220,7 @@ pub(super) struct View {
     pub(super) provider: Provider,
     pub(super) target_provider: Provider,
     pub(super) target_provider_explicit: bool,
+    pub(super) routing_enabled: bool,
     pub(super) preview_model_change: bool,
     pub(super) needs_model_reselect: Option<String>,
     pub(super) project_id: Option<String>,
@@ -360,6 +369,7 @@ impl View {
             provider,
             target_provider: provider,
             target_provider_explicit: false,
+            routing_enabled: false,
             preview_model_change: false,
             needs_model_reselect: None,
             project_id: None,
@@ -469,6 +479,16 @@ impl View {
             .as_ref()
             .map(|session| session.last_provider)
             .unwrap_or(self.provider);
+        if self.routing_enabled
+            && let Some(session) = self.session.as_ref()
+        {
+            let default_provider = session.default_provider.unwrap_or(session.last_provider);
+            if self.target_provider == default_provider
+                && let Some(model) = session.default_model.as_deref()
+            {
+                return Some(model);
+            }
+        }
         let run_provider = self
             .run_provider
             .filter(|_| self.run.is_some() || self.snapshot.is_some());

@@ -1,4 +1,9 @@
 //! Git repository inspection and workspace actions.
+mod conflict;
+mod hunk;
+
+pub use conflict::{ConflictResolution, ConflictSide, GitConflict};
+
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::{OsStr, OsString},
@@ -31,6 +36,8 @@ pub struct GitStatus {
     pub branch: Option<String>,
     #[serde(default)]
     pub detached: bool,
+    #[serde(default)]
+    pub merging: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_short: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -103,6 +110,7 @@ pub enum GitDiffScope {
     Unstaged,
     Untracked,
     Commit,
+    Conflict,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,6 +132,10 @@ pub struct GitDiff {
     pub removed: usize,
     pub truncated: bool,
     pub binary: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<GitConflict>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hunks: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -136,6 +148,11 @@ pub enum GitAction {
     Unstage {
         #[serde(default)]
         paths: Vec<String>,
+    },
+    ApplyHunk {
+        path: String,
+        scope: GitDiffScope,
+        hunk: String,
     },
     Discard {
         paths: Vec<String>,
@@ -154,6 +171,21 @@ pub enum GitAction {
         name: String,
         #[serde(default = "default_true")]
         checkout: bool,
+    },
+    RenameBranch {
+        branch: String,
+        name: String,
+    },
+    MergeBranch {
+        branch: String,
+        into: String,
+    },
+    ContinueMerge,
+    AbortMerge,
+    ResolveConflict {
+        path: String,
+        revision: String,
+        resolution: ConflictResolution,
     },
     Fetch,
     Pull,
@@ -316,6 +348,14 @@ pub fn diff(cwd: &Path, request: &GitDiffRequest) -> Result<GitDiff, String> {
             let path = validate_rel_path(request.path.as_deref().unwrap_or_default())?;
             untracked_file_diff(&root, &path)
         }
+        GitDiffScope::Conflict => {
+            let path = validate_rel_path(request.path.as_deref().unwrap_or_default())?;
+            Ok(GitDiff {
+                conflict: Some(conflict::read(&root, &path)?),
+                title: path,
+                ..GitDiff::default()
+            })
+        }
         GitDiffScope::Commit => {
             let commit = validate_commit_hash(request.commit.as_deref().unwrap_or_default())?;
             let output = run_git(
@@ -347,36 +387,41 @@ fn diff_file(root: &Path, path: &str, cached: bool, full_context: bool) -> Resul
     } else {
         "无法读取文件差异"
     };
-    if full_context {
-        let mut args = vec!["diff", "--no-color", "--no-ext-diff", "-U99999"];
+    let read = |context| {
+        let mut args = vec![
+            "--literal-pathspecs",
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-relative",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--inter-hunk-context=0",
+            context,
+        ];
         if cached {
-            args.insert(1, "--cached");
+            args.push("--cached");
         }
-        args.push("--");
-        args.push(path);
+        args.extend(["--", path]);
         let output = run_git(root, &args, RunOptions::read_only())?;
         if !output.success {
             return Err(format_git_error(err_prefix, &output));
         }
+        Ok(output)
+    };
+    if full_context {
+        let output = read("-U99999")?;
         if !output.stdout_truncated && output.stdout.len() <= MAX_DIFF_BYTES {
             return Ok(build_diff(path.to_owned(), &output.stdout, false));
         }
     }
-    let mut args = vec!["diff", "--no-color", "--no-ext-diff"];
-    if cached {
-        args.insert(1, "--cached");
+    let output = read("-U3")?;
+    let mut diff = build_diff(path.to_owned(), &output.stdout, output.stdout_truncated);
+    if !diff.truncated && !diff.binary && std::str::from_utf8(&output.stdout).is_ok() {
+        diff.hunks = hunk::ids(&diff.diff);
     }
-    args.push("--");
-    args.push(path);
-    let output = run_git(root, &args, RunOptions::read_only())?;
-    if !output.success {
-        return Err(format_git_error(err_prefix, &output));
-    }
-    Ok(build_diff(
-        path.to_owned(),
-        &output.stdout,
-        output.stdout_truncated,
-    ))
+    Ok(diff)
 }
 
 pub fn run_action(cwd: &Path, action: &GitAction) -> Result<GitActionResult, String> {
@@ -442,6 +487,18 @@ pub fn run_action(cwd: &Path, action: &GitAction) -> Result<GitActionResult, Str
                 "已取消暂存所选更改".to_owned()
             };
             (summary, combined_output(&output))
+        }
+        GitAction::ApplyHunk { path, scope, hunk } => {
+            let output = hunk::apply(&root, path, *scope, hunk)?;
+            if !output.success {
+                return Err(format_git_error("无法应用此差异区块", &output));
+            }
+            let summary = if *scope == GitDiffScope::Staged {
+                "已取消暂存此区块"
+            } else {
+                "已暂存此区块"
+            };
+            (summary.to_owned(), combined_output(&output))
         }
         GitAction::Discard { paths, untracked } => {
             if paths.is_empty() {
@@ -530,6 +587,83 @@ pub fn run_action(cwd: &Path, action: &GitAction) -> Result<GitActionResult, Str
             };
             (summary, combined_output(&output))
         }
+        GitAction::RenameBranch { branch, name } => {
+            let branch = validate_branch_name(branch)?;
+            let name = validate_branch_name(name)?;
+            for candidate in [&branch, &name] {
+                let reference = format!("refs/heads/{candidate}");
+                let check = run_git(
+                    &root,
+                    &["check-ref-format", &reference],
+                    RunOptions::read_only(),
+                )?;
+                if !check.success {
+                    return Err("分支名称无效。".to_owned());
+                }
+            }
+            let output = run_git(
+                &root,
+                &["branch", "--move", "--", &branch, &name],
+                RunOptions::local_write(),
+            )?;
+            if !output.success {
+                return Err(format_git_error("重命名分支失败", &output));
+            }
+            ("分支已重命名".to_owned(), combined_output(&output))
+        }
+        GitAction::MergeBranch { branch, into } => {
+            let branch = validate_branch_name(branch)?;
+            let into = validate_branch_name(into)?;
+            let current = status_for_root(&root)?;
+            if current.branch.as_deref() != Some(&into) || branch == into {
+                return Err("当前分支已变化，请刷新后重新选择合并目标。".to_owned());
+            }
+            if current.merging || !current.conflicted.is_empty() {
+                return Err("请先处理当前合并或冲突。".to_owned());
+            }
+            let source = format!("refs/heads/{branch}");
+            let output = run_git(
+                &root,
+                &["merge", "--no-edit", "--no-autostash", "--", &source],
+                RunOptions::local_write(),
+            )?;
+            if output.success {
+                ("合并完成".to_owned(), combined_output(&output))
+            } else {
+                let status = status_for_root(&root)?;
+                if !status.merging || status.conflicted.is_empty() {
+                    return Err(format_git_error("合并失败", &output));
+                }
+                return Ok(GitActionResult {
+                    summary: "合并遇到冲突，请逐个解决。".to_owned(),
+                    output: combined_output(&output),
+                    status,
+                });
+            }
+        }
+        GitAction::ContinueMerge | GitAction::AbortMerge => {
+            let continuing = matches!(action, GitAction::ContinueMerge);
+            let flag = if continuing { "--continue" } else { "--abort" };
+            let output = run_git(&root, &["merge", flag], RunOptions::local_write())?;
+            if !output.success {
+                return Err(format_git_error("无法更新合并状态", &output));
+            }
+            let summary = if continuing {
+                "合并完成"
+            } else {
+                "已中止合并"
+            };
+            (summary.to_owned(), combined_output(&output))
+        }
+        GitAction::ResolveConflict {
+            path,
+            revision,
+            resolution,
+        } => {
+            let path = validate_rel_path(path)?;
+            conflict::resolve(&root, &path, revision, resolution)?;
+            ("已解决冲突".to_owned(), String::new())
+        }
         GitAction::Fetch => {
             let output = run_git(&root, &["fetch", "--prune"], RunOptions::network())?;
             if !output.success {
@@ -604,6 +738,12 @@ fn status_for_root(root: &Path) -> Result<GitStatus, String> {
         return Err(format_git_error("无法读取 Git 状态", &porcelain));
     }
     parse_porcelain_v2_z(&porcelain.stdout, &mut status);
+    status.merging = run_git(
+        root,
+        &["rev-parse", "--verify", "-q", "MERGE_HEAD"],
+        RunOptions::read_only(),
+    )?
+    .success;
 
     let branches_out = run_git(
         root,
@@ -871,18 +1011,13 @@ fn untracked_file_diff(root: &Path, rel_path: &str) -> Result<GitDiff, String> {
             diff,
             added: 1,
             removed: 0,
-            truncated: false,
-            binary: false,
+            ..GitDiff::default()
         });
     }
     if metadata.is_dir() {
         return Ok(GitDiff {
             title: rel_path.to_owned(),
-            diff: String::new(),
-            added: 0,
-            removed: 0,
-            truncated: false,
-            binary: false,
+            ..GitDiff::default()
         });
     }
     let canonical_root = root
@@ -907,11 +1042,8 @@ fn untracked_file_diff(root: &Path, rel_path: &str) -> Result<GitDiff, String> {
     if raw[..sample_len].contains(&0) {
         return Ok(GitDiff {
             title: rel_path.to_owned(),
-            diff: String::new(),
-            added: 0,
-            removed: 0,
-            truncated: false,
             binary: true,
+            ..GitDiff::default()
         });
     }
     let text = String::from_utf8_lossy(&raw);
@@ -930,7 +1062,7 @@ fn untracked_file_diff(root: &Path, rel_path: &str) -> Result<GitDiff, String> {
         added: line_count,
         removed: 0,
         truncated,
-        binary: false,
+        ..GitDiff::default()
     })
 }
 
@@ -960,6 +1092,8 @@ fn build_diff(title: String, bytes: &[u8], stream_truncated: bool) -> GitDiff {
         removed,
         truncated,
         binary,
+        conflict: None,
+        hunks: Vec::new(),
     }
 }
 
@@ -1352,22 +1486,28 @@ fn sanitize_worktree_slug(raw: &str) -> String {
 
 /// Create an isolated Git worktree for a parallel orchestration worker.
 pub fn worktree_create(cwd: &Path, slug: &str, base_dir: &Path) -> Result<WorktreeInfo, String> {
-    let root_out = run_git(cwd, &["rev-parse", "--show-toplevel"], RunOptions::read_only())?;
+    let root_out = run_git(
+        cwd,
+        &["rev-parse", "--show-toplevel"],
+        RunOptions::read_only(),
+    )?;
     if !root_out.success {
         return Err("当前目录不是 Git 仓库，无法创建独立 Worktree".into());
     }
     let repo_root = PathBuf::from(String::from_utf8_lossy(&root_out.stdout).trim());
     let head_out = run_git(&repo_root, &["rev-parse", "HEAD"], RunOptions::read_only())?;
     if !head_out.success {
-        return Err(format_git_error("无法读取当前仓库 HEAD（请先完成至少一次提交）", &head_out));
+        return Err(format_git_error(
+            "无法读取当前仓库 HEAD（请先完成至少一次提交）",
+            &head_out,
+        ));
     }
     let base_commit = String::from_utf8_lossy(&head_out.stdout).trim().to_owned();
     let short_id = &uuid::Uuid::new_v4().simple().to_string()[..6];
     let clean = sanitize_worktree_slug(slug);
     let branch = format!("naro/{clean}-{short_id}");
     let dir_name = format!("{clean}-{short_id}");
-    std::fs::create_dir_all(base_dir)
-        .map_err(|e| format!("无法创建 Worktree 目录：{e}"))?;
+    std::fs::create_dir_all(base_dir).map_err(|e| format!("无法创建 Worktree 目录：{e}"))?;
     let path = base_dir.join(dir_name);
     let path_str = path.to_string_lossy().into_owned();
     let out = run_git(
@@ -1465,7 +1605,11 @@ pub fn worktree_merge(
             &["status", "--porcelain"],
             RunOptions::read_only(),
         )?;
-        if status_out.success && !String::from_utf8_lossy(&status_out.stdout).trim().is_empty() {
+        if status_out.success
+            && !String::from_utf8_lossy(&status_out.stdout)
+                .trim()
+                .is_empty()
+        {
             let add = run_git(worktree_path, &["add", "-A"], RunOptions::local_write())?;
             if !add.success {
                 return Err(format_git_error("暂存 Worktree 变更失败", &add));
@@ -1520,7 +1664,11 @@ pub fn worktree_remove(
         && let Some(branch) = branch
         && !branch.is_empty()
     {
-        let _ = run_git(repo_root, &["branch", "-D", branch], RunOptions::local_write());
+        let _ = run_git(
+            repo_root,
+            &["branch", "-D", branch],
+            RunOptions::local_write(),
+        );
     }
     Ok(())
 }
@@ -1570,6 +1718,165 @@ mod tests {
         let st = status(&dir.0).expect("status non-repo");
         assert!(!st.is_repo);
         assert!(st.root.is_none());
+    }
+
+    #[test]
+    fn stages_and_unstages_only_one_reviewed_hunk() {
+        let dir = TempDir::new("hunk");
+        let root = &dir.0;
+        init_repo(root);
+        let path = "delta [1].txt";
+        let original: String = (1..=45).map(|line| format!("line {line}\n")).collect();
+        fs::write(root.join(path), &original).unwrap();
+        git_ok(root, &["add", "-A"]);
+        git_ok(root, &["commit", "-m", "base"]);
+        let first = original.replace("line 2\n", "first change\nextra line\n");
+        let both = first.replace("line 40\n", "last change\n");
+        fs::write(root.join(path), &both).unwrap();
+        let load = |scope| {
+            diff(
+                root,
+                &GitDiffRequest {
+                    scope,
+                    path: Some(path.into()),
+                    commit: None,
+                    full_context: false,
+                },
+            )
+            .unwrap()
+        };
+        let apply = |scope, hunk| {
+            run_action(
+                root,
+                &GitAction::ApplyHunk {
+                    path: path.into(),
+                    scope,
+                    hunk,
+                },
+            )
+        };
+        let unstaged = load(GitDiffScope::Unstaged);
+        assert_eq!(unstaged.hunks.len(), 2);
+        apply(GitDiffScope::Unstaged, unstaged.hunks[0].clone()).unwrap();
+        assert!(apply(GitDiffScope::Unstaged, unstaged.hunks[1].clone()).is_err());
+        assert!(load(GitDiffScope::Unstaged).diff.contains("+last change"));
+        let staged = load(GitDiffScope::Staged);
+        assert_eq!(staged.hunks.len(), 1);
+        assert!(staged.diff.contains("+first change"));
+        assert!(!staged.diff.contains("+last change"));
+        apply(GitDiffScope::Staged, staged.hunks[0].clone()).unwrap();
+        assert!(load(GitDiffScope::Staged).diff.is_empty());
+        assert_eq!(load(GitDiffScope::Unstaged).hunks.len(), 2);
+        assert_eq!(fs::read_to_string(root.join(path)).unwrap(), both);
+    }
+
+    #[test]
+    fn renames_merges_resolves_and_aborts_real_branches() {
+        let dir = TempDir::new("merge");
+        let root = &dir.0;
+        init_repo(root);
+        let path = "冲突 [file].txt";
+        let removed = "removed.txt";
+        for file in [path, removed] {
+            fs::write(root.join(file), "base\n").unwrap();
+        }
+        git_ok(root, &["add", "--all"]);
+        git_ok(root, &["commit", "-m", "base"]);
+        git_ok(root, &["branch", "feature"]);
+        for file in [path, removed] {
+            fs::write(root.join(file), "ours\n").unwrap();
+        }
+        git_ok(root, &["commit", "-am", "ours"]);
+        git_ok(root, &["checkout", "feature"]);
+        fs::write(root.join(path), "theirs\n").unwrap();
+        fs::remove_file(root.join(removed)).unwrap();
+        git_ok(root, &["commit", "-am", "theirs"]);
+        let action = |action| run_action(root, &action).unwrap().status;
+        let renamed = action(GitAction::RenameBranch {
+            branch: "feature".into(),
+            name: "feature/renamed".into(),
+        });
+        assert_eq!(renamed.branch.as_deref(), Some("feature/renamed"));
+        git_ok(root, &["checkout", "main"]);
+        let merge = || {
+            action(GitAction::MergeBranch {
+                branch: "feature/renamed".into(),
+                into: "main".into(),
+            })
+        };
+        assert_eq!(merge().conflicted.len(), 2);
+        assert!(run_action(root, &GitAction::ContinueMerge).is_err());
+        assert!(!action(GitAction::AbortMerge).merging);
+        assert_eq!(fs::read_to_string(root.join(path)).unwrap(), "ours\n");
+        assert!(merge().merging);
+
+        let conflict = |path: &str| {
+            diff(
+                root,
+                &GitDiffRequest {
+                    scope: GitDiffScope::Conflict,
+                    path: Some(path.into()),
+                    commit: None,
+                    full_context: false,
+                },
+            )
+            .unwrap()
+            .conflict
+            .unwrap()
+        };
+        let versions = conflict(path);
+        assert_eq!(versions.ours.unwrap().text.as_deref(), Some("ours\n"));
+        assert_eq!(versions.theirs.unwrap().text.as_deref(), Some("theirs\n"));
+        assert!(versions.working.unwrap().contains("<<<<<<<"));
+        let resolve = |path: &str, revision, resolution| GitAction::ResolveConflict {
+            path: path.into(),
+            revision,
+            resolution,
+        };
+        fs::write(root.join(path), "external edit\n").unwrap();
+        assert!(
+            run_action(
+                root,
+                &resolve(path, versions.revision, ConflictResolution::Ours)
+            )
+            .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(root.join(path)).unwrap(),
+            "external edit\n"
+        );
+        action(resolve(
+            path,
+            conflict(path).revision,
+            ConflictResolution::Edited {
+                text: "combined\n".into(),
+            },
+        ));
+        let deletion = conflict(removed);
+        assert!(deletion.theirs.is_none());
+        let resolved = action(resolve(
+            removed,
+            deletion.revision,
+            ConflictResolution::Theirs,
+        ));
+        assert!(resolved.conflicted.is_empty());
+        assert!(resolved.merging);
+        assert!(!action(GitAction::ContinueMerge).merging);
+        assert_eq!(fs::read_to_string(root.join(path)).unwrap(), "combined\n");
+        assert!(!root.join(removed).exists());
+        let parents = run_git(
+            root,
+            &["show", "-s", "--format=%P", "HEAD"],
+            RunOptions::read_only(),
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(parents.stdout)
+                .unwrap()
+                .split_whitespace()
+                .count(),
+            2
+        );
     }
 
     #[test]

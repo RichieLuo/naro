@@ -465,7 +465,7 @@ private fun TeamMember(
                     profile.s(key),
                     { change(key, it) },
                     Modifier.fillMaxWidth(),
-                    placeholder = { Text(label, fontSize = 14.sp) },
+                    placeholder = { Text(label, fontSize = 14.sp, color = p.placeholder) },
                     singleLine = key == "name",
                 )
             }

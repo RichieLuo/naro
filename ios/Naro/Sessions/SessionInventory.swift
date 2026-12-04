@@ -377,7 +377,7 @@ final class SessionInventory {
         if completed != finished { finished = completed }
         let newest = completed.first?["id"].optionalString
         let titles = activity["title_revision"].int
-        if !loading && (hasNewConversation || newest != lastCompletion || titles != titleRevision) {
+        if hasNewConversation || (!loading && (newest != lastCompletion || titles != titleRevision)) {
             lastCompletion = newest
             titleRevision = titles
             Task { await refresh() }

@@ -109,6 +109,92 @@ fn window_header(
         });
 }
 
+fn git_header_button(
+    ui: &mut Ui,
+    panel: &git::GitPanel,
+    language: Language,
+    palette: Palette,
+) -> egui::Response {
+    let status = panel.status.as_ref().filter(|status| status.is_repo);
+    let label = match status {
+        Some(status) => match (&status.branch, &status.head_short) {
+            (Some(branch), _) => branch.clone(),
+            (None, Some(head)) => format!("HEAD · {head}"),
+            _ => "Git".to_owned(),
+        },
+        None => "Git".to_owned(),
+    };
+    let mut tooltip = format!("{}\n{label}", language.text("Git 管理"));
+    if let Some(status) = status
+        && status.total_changes() > 0
+    {
+        tooltip.push_str(&format!(
+            "\n{} ({})",
+            language.text("变更"),
+            status.total_changes()
+        ));
+    }
+    let bounds = ui.available_rect_before_wrap();
+    let max_width = (ui.ctx().content_rect().width() * 0.17).clamp(60., 156.);
+    let bounds = Rect::from_x_y_ranges(
+        (bounds.right() - max_width).max(bounds.left())..=bounds.right(),
+        bounds.y_range(),
+    );
+    ui.scope_builder(egui::UiBuilder::new().max_rect(bounds), |ui| {
+        let button = Icon::GitBranch
+            .label(RichText::new(label).size(12.))
+            .selected(panel.is_open())
+            .atom_ui(ui);
+        let color = if panel.is_open() {
+            palette.accent
+        } else {
+            palette.muted
+        };
+        Icon::GitBranch.paint_in(ui, &button, color);
+        button.response.on_hover_text(tooltip)
+    })
+    .inner
+}
+
+#[cfg(test)]
+#[test]
+fn git_header_limits_long_branch_width() {
+    let ctx = egui::Context::default();
+    let header = WindowHeader::default();
+    let mut panel = git::GitPanel::default();
+    panel.status = Some(crate::git::GitStatus {
+        is_repo: true,
+        branch: Some(format!("feature/{}", "W".repeat(160))),
+        ..Default::default()
+    });
+    for (width, bound) in [(680., 115.6), (1200., 156.)] {
+        let mut rect = Rect::NOTHING;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 600.))),
+                ..Default::default()
+            },
+            |ctx| {
+                let palette = Palette::from_context(ctx);
+                window_header(
+                    ctx,
+                    "git header test",
+                    20,
+                    &header,
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        rect = git_header_button(ui, &panel, Language::English, palette).rect;
+                    },
+                );
+            },
+        );
+        assert!(
+            rect.width() <= bound + 0.5 && rect.width() > 60.,
+            "{rect:?}"
+        );
+    }
+}
+
 fn window_drag_area(ui: &Ui, rect: Rect) {
     if cfg!(target_os = "macos") && rect.is_positive() {
         let area = ui.interact(rect, ui.id().with("window drag area"), egui::Sense::drag());
@@ -371,40 +457,7 @@ impl Desktop {
                     self.pair_dialog = true;
                 }
                 if self.current_git_cwd().is_some() {
-                    let git_label = match self.git.status.as_ref().filter(|st| st.is_repo) {
-                        Some(st) => {
-                            let name = st
-                                .branch
-                                .as_deref()
-                                .or(st.head_short.as_deref())
-                                .unwrap_or("Git");
-                            let changes = st.total_changes();
-                            if changes > 0 {
-                                format!("{} · {changes}", engine::cut(name, 16))
-                            } else {
-                                engine::cut(name, 18).to_owned()
-                            }
-                        }
-                        None => "Git".to_owned(),
-                    };
-                    let git_btn = Icon::GitBranch
-                        .label(RichText::new(&git_label).size(12.))
-                        .selected(self.git.is_open())
-                        .atom_ui(ui);
-                    Icon::GitBranch.paint_in(
-                        ui,
-                        &git_btn,
-                        if self.git.is_open() {
-                            palette.accent
-                        } else {
-                            palette.muted
-                        },
-                    );
-                    if git_btn
-                        .response
-                        .on_hover_text(language.text("Git 管理"))
-                        .clicked()
-                    {
+                    if git_header_button(ui, &self.git, language, palette).clicked() {
                         self.toggle_git_panel(ctx);
                     }
                     // File previews read from this machine, so remote workspaces have no tree.

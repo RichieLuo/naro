@@ -144,10 +144,10 @@ struct SessionSidebar: View {
             Spacer()
             newSessionButton
             let phone = UIDevice.current.userInterfaceIdiom == .phone
-            headerButton(phone ? "arrow.left" : "xmark", language(phone ? "返回会话" : "收起会话列表"), "sessions.close", onClose)
             if phone {
                 headerButton("magnifyingglass", language("搜索会话"), "sessions.openSearch") { searchExpanded = true }
             }
+            headerButton(phone ? "arrow.left" : "xmark", language(phone ? "返回会话" : "收起会话列表"), "sessions.close", onClose)
         }
     }
 
@@ -294,11 +294,11 @@ struct SessionSidebar: View {
                                             .accessibilityHidden(true)
                                     }
                                 }
-                                    .font(.footnote.weight(selected ? .semibold : .medium))
+                                    .font(.footnote.weight(selected ? .bold : .medium))
                                     .lineLimit(1)
                                     .padding(.horizontal, 12)
                                     .frame(height: 34)
-                                    .background(selected ? palette.accent.opacity(0.14) : palette.soft, in: Capsule())
+                                    .background(selected ? palette.accent.opacity(0.30) : palette.soft, in: Capsule())
                                     .foregroundStyle(selected ? palette.ink : palette.muted)
                                     .frame(minHeight: 44)
                             }
@@ -535,6 +535,7 @@ struct SessionSidebar: View {
             }
             if !group.path.isEmpty {
                 Button {
+                    expanded[group.id] = true
                     let engine = current.provider
                     onNew(group.destination(provider: engine))
                 } label: {

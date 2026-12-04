@@ -973,6 +973,19 @@ pub(super) fn generate_structured(
     timeout: Duration,
     cancel: &AtomicBool,
 ) -> Result<Value, String> {
+    generate_structured_with_usage(model, instructions, schema, prompt, timeout, cancel)
+        .map(|output| output.value)
+}
+
+pub(super) fn generate_structured_with_usage(
+    model: Option<&str>,
+    instructions: &str,
+    schema: Value,
+    prompt: &str,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<classify::StructuredOutput, String> {
+    let deadline = Instant::now() + timeout;
     let schema = schema.to_string();
     let mut args = vec![
         "--safe-mode",
@@ -988,21 +1001,54 @@ pub(super) fn generate_structured(
         args.extend(["--model", model]);
     }
     let process = command(&current_workspace(), &args, None)?;
-    initialize(&process, cancel)?;
+    control(
+        &process,
+        cancel,
+        deadline,
+        "narolink-init",
+        json!({"subtype":"initialize","hooks":{}}),
+    )?;
     process.send(
         json!({"type":"user","session_id":"","parent_tool_use_id":null,
         "message":{"role":"user","content":[{"type":"text","text":prompt}]}}),
     )?;
-    let deadline = Instant::now() + timeout;
     loop {
         let mut frame = receive(&process, cancel, Some(deadline))?;
         if frame["type"] == "result" {
             if frame["subtype"] != "success" || frame["is_error"] == true {
                 return Err("Claude Code 生成失败".into());
             }
-            return Ok(frame["structured_output"].take());
+            let usage = extract_claude_usage(&frame["usage"]);
+            let structured = frame["structured_output"].take();
+            let value = if structured.is_object() {
+                structured
+            } else if let Some(text) = frame["result"].as_str() {
+                classify::parse_json_object_text(text)
+                    .ok_or("Claude Code 返回格式无效")?
+            } else {
+                return Err("Claude Code 未返回生成结果".into());
+            };
+            return Ok(classify::StructuredOutput { value, usage });
         }
     }
+}
+
+fn extract_claude_usage(usage: &Value) -> Option<crate::routing::ClassifierUsage> {
+    let input = usage["input_tokens"].as_u64();
+    let cache_read = usage["cache_read_input_tokens"].as_u64().unwrap_or(0);
+    let cache_creation = usage["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+    let input_tokens = input.map(|v| v + cache_read + cache_creation);
+    let output_tokens = usage["output_tokens"].as_u64();
+    let total_tokens = match (input_tokens, output_tokens) {
+        (Some(i), Some(o)) => Some(i + o),
+        _ => None,
+    };
+    let parsed = crate::routing::ClassifierUsage {
+        input_tokens,
+        output_tokens,
+        total_tokens,
+    };
+    (!parsed.is_empty()).then_some(parsed)
 }
 
 const STEERING_TIMEOUT: Duration = Duration::from_secs(20);

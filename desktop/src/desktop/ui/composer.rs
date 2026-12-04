@@ -152,7 +152,7 @@ impl Desktop {
         let language = Language::in_ui(ui);
         let mut pasted_image = None;
         let editor = TextEdit::multiline(&mut self.view.draft)
-            .hint_text(RichText::new(language.text("输入消息…")).color(palette.placeholder))
+            .hint_text(language.text("输入消息…"))
             .text_color(palette.composer_text)
             .desired_rows(COMPOSER_MIN_EDITOR_ROWS)
             .desired_width(f32::INFINITY)
@@ -341,7 +341,11 @@ impl Desktop {
                 .flatten()
         });
         let speed_button_width = 36.;
-        let mut summary = vec![selected
+        let mut summary = Vec::new();
+        if self.view.routing_enabled {
+            summary.push(language.text("路由"));
+        }
+        summary.push(selected
             .map(|model| model.label.as_str())
             .or(model_id.as_deref())
             .unwrap_or(if pending && catalog.is_none() {
@@ -350,7 +354,7 @@ impl Desktop {
                 language.text("请重新选择模型")
             } else {
                 language.text("选择模型")
-            })];
+            }));
         let selected_effort = selected.and_then(|model| {
             let effort = self.conversation_preferences.selected_effort(
                 &conversation, &self.view, &model.id, catalog,
@@ -391,6 +395,8 @@ impl Desktop {
         let mut updated_speed = None;
         let mut updated_effort = None;
         let mut next_provider = None;
+        let mut toggled_routing = None;
+        let mut open_routing = false;
         if let Some(model) = fast_model {
             let fast = model
                 .speed_choice(self.selected_fast_mode(catalog))
@@ -585,6 +591,38 @@ impl Desktop {
                         }
                     }
                 }
+                ui.add_space(6.);
+                ui.separator();
+                ui.add_space(4.);
+                ui.horizontal(|ui| {
+                    let mut routing_on = self.view.routing_enabled;
+                    if ui
+                        .checkbox(&mut routing_on, language.text("任务模型路由"))
+                        .changed()
+                    {
+                        toggled_routing = Some(routing_on);
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(Button::new(RichText::new(language.text("配置规则")).size(12.)).small())
+                            .clicked()
+                        {
+                            open_routing = true;
+                        }
+                    });
+                });
+                if self.view.routing_enabled {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(language.text(
+                                "按任务自动选模型；未匹配、失败或不可用时回到上方默认模型。",
+                            ))
+                            .color(palette.muted)
+                            .size(11.5),
+                        )
+                        .wrap(),
+                    );
+                }
             });
         if let Some(option) = next_provider {
             ui.data_mut(|d| d.insert_temp(dropdown_id, false));
@@ -615,6 +653,12 @@ impl Desktop {
         }
         if opening || refresh {
             self.load_models(ctx, provider, refresh);
+        }
+        if let Some(enabled) = toggled_routing {
+            self.set_session_routing_enabled(ctx, enabled);
+        }
+        if open_routing {
+            self.open_routing_settings(ctx);
         }
     }
 

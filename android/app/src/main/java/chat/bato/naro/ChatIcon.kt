@@ -50,6 +50,9 @@ internal fun ChatIcon(name: String, color: Color, dimension: Dp = 18.dp) {
                 line(3, 10, 17, 10)
                 line(10, 3, 10, 17)
             }
+            "more" -> listOf(3f, 10f, 17f).forEach {
+                drawCircle(color, 1.5f * u, Offset(it * u, 10 * u))
+            }
             "close" -> {
                 line(5, 5, 15, 15)
                 line(15, 5, 5, 15)

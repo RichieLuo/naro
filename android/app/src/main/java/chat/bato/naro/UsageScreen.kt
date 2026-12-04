@@ -216,6 +216,7 @@ internal fun UsageScreen(api: NaroApi, initial: String, onBack: () -> Unit) {
                                 },
                                 modifier = Modifier.fillMaxWidth(),
                                 color = color,
+                                drawStopIndicator = {},
                             )
                         TokenMetrics(counts)
                     }
@@ -247,6 +248,7 @@ internal fun UsageScreen(api: NaroApi, initial: String, onBack: () -> Unit) {
                                     progress = { percent.coerceIn(0, 100) / 100f },
                                     modifier = Modifier.fillMaxWidth(),
                                     color = p.green,
+                                    drawStopIndicator = {},
                                 )
                             if (!window.isNull("resets_at"))
                                 ToolLabel(

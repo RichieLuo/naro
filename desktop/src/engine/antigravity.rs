@@ -812,6 +812,102 @@ pub(super) fn models() -> Result<ModelCatalog, String> {
     result
 }
 
+pub(super) fn generate_structured_with_usage(
+    model: Option<&str>,
+    instructions: &str,
+    schema: Value,
+    prompt: &str,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<classify::StructuredOutput, String> {
+    let cwd = std::env::temp_dir();
+    let deadline = Instant::now() + timeout;
+    let combined_prompt = format!("{instructions}\n\n{prompt}");
+    let schema_json = schema.to_string();
+    let mut command = process::cli_command(Provider::Antigravity)?;
+    command.args([
+        "--print",
+        &combined_prompt,
+        "--output-format",
+        "stream-json",
+        "--json-schema",
+        &schema_json,
+        "--disable-slash-commands",
+        "--sandbox",
+    ]);
+    if let Some(model) = model {
+        command.args(["--model", model]);
+    }
+    let process = Process::spawn(&mut command, &cwd)?;
+    let mut accumulated = String::new();
+    let mut usage = crate::routing::ClassifierUsage::default();
+    loop {
+        let mut frame = receive(&process, cancel, Some(deadline))?;
+        if let Some(u) = frame.get("usage").or_else(|| frame.get("token_usage")) {
+            if let Some(input) = u["input_tokens"]
+                .as_u64()
+                .or_else(|| u["inputTokens"].as_u64())
+                .or_else(|| u["prompt_tokens"].as_u64())
+            {
+                usage.input_tokens = Some(input);
+            }
+            if let Some(output) = u["output_tokens"]
+                .as_u64()
+                .or_else(|| u["outputTokens"].as_u64())
+                .or_else(|| u["completion_tokens"].as_u64())
+            {
+                usage.output_tokens = Some(output);
+            }
+            if let Some(total) = u["total_tokens"]
+                .as_u64()
+                .or_else(|| u["totalTokens"].as_u64())
+            {
+                usage.total_tokens = Some(total);
+            }
+        }
+        if let Some(text) = frame["delta"].as_str()
+            .or_else(|| frame["text"].as_str())
+            .or_else(|| frame["content"]["text"].as_str())
+        {
+            if accumulated.len() < 16 * 1024 {
+                accumulated.push_str(text);
+            }
+        }
+        let is_result = frame["event"] == "result" || frame["type"] == "result";
+        if is_result {
+            if frame["is_error"] == true || frame["error"].is_string() || frame["error"].is_object()
+            {
+                return Err("Antigravity 生成失败".into());
+            }
+            let structured = frame["structured_output"].take();
+            let value = if structured.is_object() {
+                structured
+            } else if let Some(text) = frame["result"]
+                .as_str()
+                .or_else(|| frame["response"].as_str())
+                .or_else(|| frame["output"].as_str())
+            {
+                classify::parse_json_object_text(text)
+                    .or_else(|| classify::parse_json_object_text(&accumulated))
+                    .ok_or("Antigravity 返回格式无效")?
+            } else if let Some(parsed) = classify::parse_json_object_text(&accumulated) {
+                parsed
+            } else {
+                return Err("Antigravity 未返回生成结果".into());
+            };
+            if usage.total_tokens.is_none()
+                && let (Some(i), Some(o)) = (usage.input_tokens, usage.output_tokens)
+            {
+                usage.total_tokens = Some(i + o);
+            }
+            return Ok(classify::StructuredOutput {
+                value,
+                usage: (!usage.is_empty()).then_some(usage),
+            });
+        }
+    }
+}
+
 pub(super) fn run(request: &TurnRequest, turn: &Turn<'_>) -> Result<(), String> {
     let helper_bridge = request
         .helper_tools

@@ -295,9 +295,9 @@ impl Desktop {
                 .as_ref()
                 .is_some_and(|saved| has_drafts(&saved.view))
             || self
-                .recent_device
-                .as_ref()
-                .is_some_and(|(_, saved)| has_drafts(&saved.view))
+                .inactive_devices
+                .values()
+                .any(|(_, saved)| has_drafts(&saved.view))
         {
             self.updates.notice = Some("请先处理未发送的草稿，再重启更新。");
             return;

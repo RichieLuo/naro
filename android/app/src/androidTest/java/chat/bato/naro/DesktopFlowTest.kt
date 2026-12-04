@@ -69,7 +69,10 @@ class DesktopFlowTest {
         screen.waitForIdle()
         val right = screen.onRoot().getUnclippedBoundsInRoot().right
         val close = screen.onNodeWithContentDescription("返回会话")
-        assertTrue(screen.onNodeWithContentDescription("搜索会话").getUnclippedBoundsInRoot().right >= right - 32.dp)
+        val searchBounds = screen.onNodeWithContentDescription("搜索会话").getUnclippedBoundsInRoot()
+        val closeBounds = close.getUnclippedBoundsInRoot()
+        assertTrue(searchBounds.right <= closeBounds.left)
+        assertTrue(closeBounds.right >= right - 32.dp)
         screen.onNodeWithContentDescription("打开会话列表").assertDoesNotExist()
         screen.onNodeWithText("Android A").assertExists()
         capture("android-sidebar")

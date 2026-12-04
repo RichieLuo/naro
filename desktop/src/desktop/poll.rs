@@ -10,6 +10,27 @@ impl Desktop {
                 Update::Models(scope, provider, id, result) => {
                     self.finish_models(scope, provider, id, result);
                 }
+                Update::AccountLoaded(token, result) => {
+                    // The account directory is shared by all workspaces.
+                    if self.account_loading.as_ref() != Some(&token) {
+                        continue;
+                    }
+                    self.account_loading = None;
+                    if self
+                        .gateway
+                        .remote_account()
+                        .is_none_or(|account| account.session_token != token)
+                    {
+                        continue;
+                    }
+                    match result {
+                        Ok(info) => {
+                            self.account_info = Some(info);
+                            self.account_error = None;
+                        }
+                        Err(err) => self.account_error = Some(err),
+                    }
+                }
                 Update::PairingPolled(request_id, result) => {
                     self.pairing_poll_in_flight = false;
                     let Some(pending) = self
@@ -34,7 +55,12 @@ impl Desktop {
                     }
                 }
                 _ if workspace != self.workspace_epoch => {}
-                Update::Connected(result) => {
+                Update::Connected(token, _) | Update::PairingStarted(token, _)
+                    if self
+                        .gateway
+                        .remote_account()
+                        .is_none_or(|account| account.session_token != token) => {}
+                Update::Connected(_, result) => {
                     self.target_device_pending = false;
                     self.pending_remote_pairing = None;
                     match result {
@@ -42,13 +68,15 @@ impl Desktop {
                         Err(error) => self.target_device_error = Some(error),
                     }
                 }
-                Update::PairingStarted(result) => {
+                Update::PairingStarted(_, result) => {
                     self.target_device_pending = false;
                     match result {
                         Ok(pending) => {
                             self.pending_remote_pairing = Some(pending);
                             self.last_pairing_poll = Instant::now();
                             self.target_device_error = None;
+                            self.device_tab = ui::DeviceTab::Connect;
+                            self.pair_dialog = true;
                         }
                         Err(error) => self.target_device_error = Some(error),
                     }
@@ -123,16 +151,6 @@ impl Desktop {
                     }
                     Err(err) => self.relay_note = Some(err),
                 },
-                Update::AccountLoaded(result) => {
-                    self.account_loading = false;
-                    match result {
-                        Ok(info) => {
-                            self.account_info = Some(info);
-                            self.account_error = None;
-                        }
-                        Err(err) => self.account_error = Some(err),
-                    }
-                }
                 Update::ProvidersLoaded(url, result) => {
                     if self.providers_relay_url.as_deref() != Some(url.as_str()) {
                         continue;
@@ -170,10 +188,15 @@ impl Desktop {
                             self.gateway.unbind_remote_account();
                             self.usage_cache.forget_remote();
                             self.account_info = None;
+                            self.account_loading = None;
+                            self.pending_remote_pairing = None;
+                            self.target_device_pending = false;
+                            self.target_device_error = None;
                             self.pairing_qr = None;
                             if self.remote.is_some() {
                                 self.return_to_local(ctx);
                             }
+                            self.inactive_devices.clear();
                             self.note = Some("已删除 Naro 账号及云端数据，并切断远程接入。本机项目与 CLI 历史保持不变。".into());
                         }
                         Err(err) => self.delete_account_error = Some(err),
@@ -302,12 +325,49 @@ impl Desktop {
                     self.git.apply_diff(serial, result);
                 }
                 Update::GitAction(serial, action, result) => {
+                    let refresh = serial == self.git.serial && result.is_err();
                     if let Some(request) = self.git.apply_action(serial, &action, result) {
                         self.load_git_diff(ctx, request);
+                    }
+                    if refresh {
+                        self.refresh_git(ctx);
                     }
                 }
                 Update::GitCommitMessage(serial, result) => {
                     self.git.apply_generated_message(serial, result);
+                }
+                Update::RoutingSettings(result) => {
+                    if let Some(page) = &mut self.settings_page {
+                        match result {
+                            Ok(payload) => {
+                                page.routing_timeout_text =
+                                    payload.config.classifier.timeout_ms.to_string();
+                                page.routing_config = payload.config;
+                                page.routing_presets = payload.presets;
+                                page.routing_result = None;
+                            }
+                            Err(error) => {
+                                page.routing_result = Some(Err(error));
+                            }
+                        }
+                    }
+                }
+                Update::RoutingSaved(result) => {
+                    if let Some(page) = &mut self.settings_page {
+                        page.routing_saving = false;
+                        match result {
+                            Ok(payload) => {
+                                page.routing_timeout_text =
+                                    payload.config.classifier.timeout_ms.to_string();
+                                page.routing_config = payload.config;
+                                page.routing_presets = payload.presets;
+                                page.routing_result = Some(Ok(()));
+                            }
+                            Err(error) => {
+                                page.routing_result = Some(Err(error));
+                            }
+                        }
+                    }
                 }
                 Update::Workspace(epoch, result) if epoch == self.catalog_epoch => {
                     self.workspace_loading = false;
@@ -686,6 +746,12 @@ impl Desktop {
                 Update::PairingPolled(pending.request_id, result)
             });
         }
+        if self
+            .last_account_refresh
+            .is_none_or(|last| last.elapsed() >= Duration::from_secs(30))
+        {
+            self.refresh_account_info(ctx);
+        }
         let interval = if self.view.busy()
             || self.pair_dialog
             || self.login_pending.is_some()
@@ -744,15 +810,19 @@ impl Desktop {
             })
             .flatten()
             .cloned();
+        let has_new_conversation = activity.running.iter().any(|run| {
+            !run.conversation_id.is_empty()
+                && !self.running.iter().any(|previous| previous.id == run.id)
+                && !self.conversations.iter().any(|conv| conv.id == run.conversation_id)
+        });
         self.running = activity.running;
         let latest = activity.finished.first().map(|run| run.id.clone());
-        if !self.workspace_loading
-            && ((latest.is_some() && self.recent_run != latest)
-                || self.title_revision != activity.title_revision)
-        {
+        let inventory_changed = (latest.is_some() && self.recent_run != latest)
+            || self.title_revision != activity.title_revision;
+        if has_new_conversation || (!self.workspace_loading && inventory_changed) {
             self.recent_run = latest;
             self.title_revision = activity.title_revision;
-            self.refresh_inventory(ctx, false);
+            self.refresh_inventory(ctx, has_new_conversation);
         }
         if let Some(run) = active.or(recovered) {
             let previous_snapshot = self.view.snapshot.is_some();

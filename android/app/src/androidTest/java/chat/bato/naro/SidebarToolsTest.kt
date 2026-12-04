@@ -7,10 +7,13 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -19,6 +22,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.lifecycle.ViewModelProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
@@ -38,6 +42,98 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class SidebarToolsTest {
     @get:Rule val app = createAndroidComposeRule<MainActivity>()
+
+    @Test
+    fun sessionToolbarKeepsMoreBetweenGitAndNewAndOpensTheSessionActions() {
+        SidebarServer().use { server ->
+            val activity = app.activity
+            val api = NaroApi(requireNotNull(PairingLink.parse(server.origin)), PairingVault(activity), { null }, false)
+            var target by mutableStateOf(ConversationTarget("codex", "linked", "/fixture/code", "会话工具对齐"))
+            val prefs = Preferences(activity)
+            val previousLanguage = prefs.language
+            val previousAppearance = prefs.appearance
+            lateinit var state: ChatState
+            try {
+                app.activityRule.scenario.onActivity { host ->
+                    prefs.change("language", "zh-CN")
+                    prefs.change("appearance", "light")
+                    state = ViewModelProvider(host)[ChatSessionsViewModel::class.java].conversation(api, host, target, 0)
+                    host.setContent {
+                        NaroAppearance(prefs) {
+                            var tool by remember { mutableStateOf("") }
+                            Box(Modifier.fillMaxSize().background(NaroTheme.colors.background).safeDrawingPadding()) {
+                                if (tool.isBlank())
+                                    ConversationScreen(api, target, {}, { tool = it }, { target = it }, "queue")
+                                else ToolScreen(tool, api, target) { tool = "" }
+                            }
+                        }
+                    }
+                }
+                awaitText("已对齐按钮位置和会话操作。")
+                val more = app.onNodeWithContentDescription("更多会话操作")
+                val toolbar = listOf("打开会话列表", "Git 管理", "更多会话操作", "新建会话").map {
+                    app.onNodeWithContentDescription(it).getUnclippedBoundsInRoot()
+                }
+                for (bounds in toolbar) {
+                    assertEquals(44f, (bounds.right - bounds.left).value, .6f)
+                    assertEquals(44f, (bounds.bottom - bounds.top).value, .6f)
+                    assertEquals(toolbar.first().top, bounds.top)
+                }
+                assertTrue(toolbar.zipWithNext().all { (left, right) -> left.right < right.left })
+                assertEquals(8f, (toolbar[2].left - toolbar[1].right).value, 1f)
+                assertEquals(8f, (toolbar[3].left - toolbar[2].right).value, 1f)
+
+                val idleOnly = listOf("重命名", "归档", "删除会话", "本轮设置")
+                val rows = listOf("上下文用量") + idleOnly + "工作目录"
+                more.performClick()
+                val bounds = rows.map { app.onNodeWithText(it).assertIsEnabled().getUnclippedBoundsInRoot() }
+                assertTrue(bounds.zipWithNext().all { (first, next) -> first.bottom <= next.top })
+                app.onNodeWithText("重命名").performClick()
+                val name = "Updated conversation"
+                app.onNodeWithContentDescription("会话名称").performTextReplacement(name)
+                app.onNodeWithText("保存").performClick()
+                app.waitUntil(8000) {
+                    app.onAllNodesWithContentDescription("会话名称").fetchSemanticsNodes().isEmpty()
+                }
+                awaitText(name)
+                val rename = JSONObject(server.bodies.getValue("/api/conversations/linked"))
+                assertEquals(name, rename.getString("title"))
+
+                more.performClick()
+                app.onNodeWithText("本轮设置").performClick()
+                app.onNodeWithText("会话配置").assertIsDisplayed()
+                app.onNodeWithText("完成").performClick()
+
+                app.runOnIdle {
+                    prefs.change("appearance", "dark")
+                    state.sending = true
+                }
+                more.performClick()
+                for (title in idleOnly) app.onNodeWithText(title).assertIsNotEnabled()
+                app.onNodeWithText("工作目录").assertIsEnabled()
+                app.onNodeWithText("运行结束后可用").assertIsDisplayed()
+                app.onNodeWithText("上下文用量").assertIsEnabled().performClick()
+                app.onNodeWithText("24000").assertIsDisplayed()
+                app.onNodeWithText("压缩上下文").assertDoesNotExist()
+                app.onNodeWithContentDescription("关闭").performClick()
+
+                app.runOnIdle { state.sending = false }
+                more.performClick()
+                app.onNodeWithText("工作目录").performClick()
+                app.onNodeWithText("工作目录").assertIsDisplayed()
+                app.onNodeWithContentDescription("返回").performClick()
+                app.runOnIdle { target = target.copy(archived = true) }
+                more.performClick()
+                app.onNodeWithText("恢复归档").assertIsEnabled()
+                app.onNodeWithText("归档").assertDoesNotExist()
+            } finally {
+                app.runOnUiThread {
+                    prefs.change("language", previousLanguage)
+                    prefs.change("appearance", previousAppearance)
+                }
+            }
+        }
+    }
 
     @Test
     fun conversationScrollWithRightwardDriftKeepsSidebarClosed() {
@@ -162,7 +258,8 @@ class SidebarToolsTest {
             app.onNodeWithText("New running chat").assertDoesNotExist()
             running.assertCountEquals(1)
             app.onNodeWithText("运行中").assertDoesNotExist()
-            project.performClick()
+            app.onNodeWithContentDescription("新建会话 · Mock Project").performClick()
+            app.runOnIdle { assertEquals("proj", opened?.projectId) }
             app.onNodeWithText("New running chat").performClick()
             app.runOnIdle { assertEquals("new-run", opened?.liveId) }
             server.activeChats = false
@@ -555,6 +652,8 @@ private class SidebarServer : Closeable {
 
     private fun response(path: String): String =
         when (path) {
+            "/api/conversations/linked" ->
+                """{"transcript":{"messages":[{"role":"user","text":"请核对会话顶部按钮与菜单。"},{"role":"assistant","text":"已对齐按钮位置和会话操作。","work":{"context":{"used":24000,"limit":100000,"remaining":76000}}}]}}"""
             "/api/workspace" ->
                 """{"conversations":[{"last_provider":"claude","id":"linked","title":"Seed chat","cwd":"/fixture/code","project_id":"proj","linked_providers":["codex","claude"],"updated":100}],"projects":[{"id":"proj","name":"Mock Project","roots":["/fixture/code"]}]}"""
             "/api/sessions/codex" ->

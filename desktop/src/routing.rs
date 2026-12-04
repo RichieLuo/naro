@@ -1,0 +1,500 @@
+use crate::engine::{Provider, cut};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+
+pub const DEFAULT_CLASSIFIER_TIMEOUT_MS: u64 = 12_000;
+pub const MIN_CLASSIFIER_TIMEOUT_MS: u64 = 100;
+pub const MAX_CLASSIFIER_TIMEOUT_MS: u64 = 60_000;
+pub const MAX_RULES: usize = 64;
+pub const MAX_CUSTOM_INTENTS: usize = 64;
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_classifier_timeout_ms() -> u64 {
+    DEFAULT_CLASSIFIER_TIMEOUT_MS
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutingRuleKind {
+    Event,
+    Intent,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutingEvent {
+    CompactContext,
+}
+
+impl RoutingEvent {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CompactContext => "压缩上下文",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct PresetIntent {
+    pub id: String,
+    pub kind: RoutingRuleKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<RoutingEvent>,
+    pub label: String,
+    pub description: String,
+}
+
+pub fn preset_intents() -> Vec<PresetIntent> {
+    vec![
+        PresetIntent {
+            id: "compact_context".into(),
+            kind: RoutingRuleKind::Event,
+            event: Some(RoutingEvent::CompactContext),
+            label: "压缩上下文".into(),
+            description: "压缩当前会话上下文（/compact），按已知事件直接匹配".into(),
+        },
+        PresetIntent {
+            id: "hard_task".into(),
+            kind: RoutingRuleKind::Intent,
+            event: None,
+            label: "难题".into(),
+            description: "方案设计、排查根因、需要协调多个文件的改动、架构重构或制定计划；症状虽短但需要定位根因也归入难题".into(),
+        },
+        PresetIntent {
+            id: "simple_task".into(),
+            kind: RoutingRuleKind::Intent,
+            event: None,
+            label: "简单任务".into(),
+            description: "快问快答、范围明确且位置清楚的小改动、查资料或运行指定命令".into(),
+        },
+    ]
+}
+
+pub fn find_preset(id: &str) -> Option<PresetIntent> {
+    preset_intents().into_iter().find(|preset| preset.id == id)
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct CustomIntent {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct RoutingRule {
+    pub id: String,
+    pub kind: RoutingRuleKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<RoutingEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_id: Option<String>,
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    pub provider: Provider,
+    pub model: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct ClassifierConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<Provider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default = "default_classifier_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+impl Default for ClassifierConfig {
+    fn default() -> Self {
+        Self {
+            provider: None,
+            model: None,
+            timeout_ms: DEFAULT_CLASSIFIER_TIMEOUT_MS,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct RoutingConfig {
+    #[serde(default)]
+    pub classifier: ClassifierConfig,
+    #[serde(default)]
+    pub rules: Vec<RoutingRule>,
+    #[serde(default)]
+    pub custom_intents: Vec<CustomIntent>,
+}
+
+impl RoutingConfig {
+    pub fn validate_and_normalize(&mut self) -> Result<(), String> {
+        self.classifier.model = self
+            .classifier
+            .model
+            .take()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        if let Some(model) = &self.classifier.model {
+            validate_model_id(model, "意图判断模型")?;
+            if self.classifier.provider.is_none() {
+                return Err("请为意图判断模型选择所属引擎。".into());
+            }
+        }
+        if self.classifier.timeout_ms < MIN_CLASSIFIER_TIMEOUT_MS
+            || self.classifier.timeout_ms > MAX_CLASSIFIER_TIMEOUT_MS
+        {
+            return Err(format!(
+                "分类超时需在 {MIN_CLASSIFIER_TIMEOUT_MS} 到 {MAX_CLASSIFIER_TIMEOUT_MS} 毫秒之间。"
+            ));
+        }
+
+        if self.custom_intents.len() > MAX_CUSTOM_INTENTS {
+            return Err(format!("自定义意图最多支持 {MAX_CUSTOM_INTENTS} 条。"));
+        }
+        let mut custom_ids = HashSet::new();
+        for intent in &mut self.custom_intents {
+            intent.id = intent.id.trim().to_owned();
+            if intent.id.is_empty() {
+                intent.id = format!("custom-{}", uuid::Uuid::new_v4().simple());
+            }
+            if intent.id.len() > 128 || intent.id.chars().any(char::is_control) {
+                return Err("自定义意图 ID 格式无效。".into());
+            }
+            if !custom_ids.insert(intent.id.clone()) {
+                return Err("自定义意图 ID 不能重复。".into());
+            }
+            intent.label = clean_text(&intent.label, 120);
+            if intent.label.is_empty() {
+                return Err("自定义意图名称不能为空。".into());
+            }
+            intent.description = clean_text(&intent.description, 400);
+        }
+
+        if self.rules.len() > MAX_RULES {
+            return Err(format!("路由规则最多支持 {MAX_RULES} 条。"));
+        }
+        let mut rule_ids = HashSet::new();
+        for rule in &mut self.rules {
+            rule.id = rule.id.trim().to_owned();
+            if rule.id.is_empty() {
+                rule.id = format!("rule-{}", uuid::Uuid::new_v4().simple());
+            }
+            if rule.id.len() > 128
+                || rule.id.eq_ignore_ascii_case("none")
+                || rule.id.chars().any(char::is_control)
+            {
+                return Err("路由规则 ID 格式无效。".into());
+            }
+            if !rule_ids.insert(rule.id.clone()) {
+                return Err("路由规则 ID 不能重复。".into());
+            }
+
+            if let Some(preset_id) = rule
+                .preset_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                && let Some(preset) = find_preset(preset_id)
+            {
+                rule.preset_id = Some(preset.id);
+                rule.kind = preset.kind;
+                rule.event = preset.event;
+                if rule.label.trim().is_empty() {
+                    rule.label = preset.label;
+                }
+                if rule.description.trim().is_empty() {
+                    rule.description = preset.description;
+                }
+            } else {
+                rule.preset_id = rule
+                    .preset_id
+                    .take()
+                    .map(|id| id.trim().to_owned())
+                    .filter(|id| !id.is_empty());
+            }
+
+            if rule.kind == RoutingRuleKind::Event {
+                let Some(event) = rule.event else {
+                    return Err("事件类路由规则必须指定事件类型。".into());
+                };
+                if rule.label.trim().is_empty() {
+                    rule.label = event.label().to_owned();
+                }
+            } else {
+                rule.event = None;
+            }
+
+            rule.label = clean_text(&rule.label, 120);
+            if rule.label.is_empty() {
+                return Err("每条路由规则都需要填写任务或意图。".into());
+            }
+            rule.description = clean_text(&rule.description, 400);
+
+            rule.model = rule.model.trim().to_owned();
+            validate_model_id(&rule.model, "路由规则模型")?;
+        }
+        Ok(())
+    }
+
+    pub fn enabled_event_rule(&self, event: RoutingEvent) -> Option<&RoutingRule> {
+        self.rules
+            .iter()
+            .find(|rule| rule.enabled && rule.kind == RoutingRuleKind::Event && rule.event == Some(event))
+    }
+
+    pub fn enabled_intent_rules(&self) -> Vec<&RoutingRule> {
+        self.rules
+            .iter()
+            .filter(|rule| rule.enabled && rule.kind == RoutingRuleKind::Intent)
+            .collect()
+    }
+}
+
+fn clean_text(text: &str, max_chars: usize) -> String {
+    text.trim()
+        .chars()
+        .filter(|c| !c.is_control() || *c == ' ')
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+fn validate_model_id(model: &str, label: &str) -> Result<(), String> {
+    if model.is_empty() {
+        return Err(format!("请为{label}选择有效的模型。"));
+    }
+    if model.len() > 256 || model.starts_with('-') || model.chars().any(char::is_control) {
+        return Err(format!("{label} ID 格式无效。"));
+    }
+    Ok(())
+}
+
+pub fn detect_known_event(prompt: &str) -> Option<RoutingEvent> {
+    let trimmed = prompt.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "/compact"
+        || lower
+            .strip_prefix("/compact")
+            .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+    {
+        return Some(RoutingEvent::CompactContext);
+    }
+    None
+}
+
+pub fn validate_classifier_choice<'a>(
+    raw_rule_id: Option<&str>,
+    candidates: &[&'a RoutingRule],
+) -> Option<&'a RoutingRule> {
+    let raw = raw_rule_id?.trim();
+    if raw.is_empty()
+        || raw.eq_ignore_ascii_case("none")
+        || raw.eq_ignore_ascii_case("null")
+        || raw.eq_ignore_ascii_case("no_match")
+        || raw == "无法确定"
+        || raw == "无匹配"
+    {
+        return None;
+    }
+    candidates.iter().copied().find(|rule| rule.id == raw)
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutingOutcome {
+    Matched,
+    DirectEvent,
+    NoMatch,
+    ClassifierTimeout,
+    ClassifierError,
+    TargetUnavailable,
+    NoCandidateRules,
+    ClassifierNotConfigured,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ClassifierUsage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_tokens: Option<u64>,
+}
+
+impl ClassifierUsage {
+    pub fn is_empty(&self) -> bool {
+        self.input_tokens.is_none()
+            && self.output_tokens.is_none()
+            && self.total_tokens.is_none()
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TurnRoutingDecision {
+    pub enabled: bool,
+    pub outcome: RoutingOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<RoutingEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_label: Option<String>,
+    pub selected_provider: Provider,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_model: Option<String>,
+    pub default_provider: Provider,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classifier_provider: Option<Provider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classifier_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classifier_duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classifier_usage: Option<ClassifierUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ClassifierContextTurn {
+    pub user: String,
+    pub assistant: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ClassifierRuleCandidate {
+    pub id: String,
+    pub label: String,
+    pub description: String,
+}
+
+pub fn build_classifier_context(
+    turns: &[(String, String)],
+    max_turns: usize,
+    max_total_bytes: usize,
+) -> Vec<ClassifierContextTurn> {
+    let start = turns.len().saturating_sub(max_turns);
+    let mut selected = Vec::new();
+    let mut used = 0usize;
+    for (user, assistant) in &turns[start..] {
+        if used >= max_total_bytes {
+            break;
+        }
+        let remaining = max_total_bytes - used;
+        let user_limit = (remaining / 2).clamp(120, 600);
+        let user_text = cut(user.trim(), user_limit).to_owned();
+        used += user_text.len();
+        let remaining = max_total_bytes.saturating_sub(used);
+        let assistant_limit = remaining.min(600);
+        let assistant_text = cut(assistant.trim(), assistant_limit).to_owned();
+        used += assistant_text.len();
+        if !user_text.is_empty() || !assistant_text.is_empty() {
+            selected.push(ClassifierContextTurn {
+                user: user_text,
+                assistant: assistant_text,
+            });
+        }
+    }
+    selected
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RoutingSettingsPayload {
+    pub config: RoutingConfig,
+    pub presets: Vec<PresetIntent>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_compact_known_event() {
+        assert_eq!(detect_known_event("/compact"), Some(RoutingEvent::CompactContext));
+        assert_eq!(detect_known_event("  /COMPACT focus on auth  "), Some(RoutingEvent::CompactContext));
+        assert_eq!(detect_known_event("/compactor"), None);
+        assert_eq!(detect_known_event("please compact this"), None);
+    }
+
+    #[test]
+    fn validates_classifier_choice_strictly() {
+        let rules = vec![
+            RoutingRule {
+                id: "hard".into(),
+                kind: RoutingRuleKind::Intent,
+                event: None,
+                preset_id: Some("hard_task".into()),
+                label: "难题".into(),
+                description: "复杂问题".into(),
+                provider: Provider::Claude,
+                model: "claude-opus-4-6".into(),
+                enabled: true,
+            },
+            RoutingRule {
+                id: "simple".into(),
+                kind: RoutingRuleKind::Intent,
+                event: None,
+                preset_id: Some("simple_task".into()),
+                label: "简单任务".into(),
+                description: "简单问答".into(),
+                provider: Provider::Codex,
+                model: "gpt-5.4-mini".into(),
+                enabled: true,
+            },
+        ];
+        let candidates: Vec<&RoutingRule> = rules.iter().collect();
+        assert_eq!(validate_classifier_choice(Some("hard"), &candidates).map(|r| r.id.as_str()), Some("hard"));
+        assert_eq!(validate_classifier_choice(Some(" none "), &candidates), None);
+        assert_eq!(validate_classifier_choice(Some("无法确定"), &candidates), None);
+        assert_eq!(validate_classifier_choice(Some("hallucinated-id"), &candidates), None);
+        assert_eq!(validate_classifier_choice(None, &candidates), None);
+    }
+
+    #[test]
+    fn config_validation_normalizes_presets_and_rejects_invalid_rules() {
+        let mut cfg = RoutingConfig {
+            classifier: ClassifierConfig {
+                provider: Some(Provider::Codex),
+                model: Some(" gpt-5.4-mini ".into()),
+                timeout_ms: 8_000,
+            },
+            rules: vec![RoutingRule {
+                id: "".into(),
+                kind: RoutingRuleKind::Intent,
+                event: None,
+                preset_id: Some("compact_context".into()),
+                label: "".into(),
+                description: "".into(),
+                provider: Provider::Codex,
+                model: "gpt-5.4-mini".into(),
+                enabled: true,
+            }],
+            custom_intents: vec![CustomIntent {
+                id: "".into(),
+                label: "前端样式审查".into(),
+                description: "检查 CSS 与排版细节".into(),
+            }],
+        };
+        cfg.validate_and_normalize().unwrap();
+        assert_eq!(cfg.classifier.model.as_deref(), Some("gpt-5.4-mini"));
+        assert_eq!(cfg.rules[0].kind, RoutingRuleKind::Event);
+        assert_eq!(cfg.rules[0].event, Some(RoutingEvent::CompactContext));
+        assert_eq!(cfg.rules[0].label, "压缩上下文");
+        assert!(!cfg.rules[0].id.is_empty());
+        assert!(!cfg.custom_intents[0].id.is_empty());
+
+        let mut bad = cfg.clone();
+        bad.rules[0].model.clear();
+        assert!(bad.validate_and_normalize().is_err());
+    }
+}

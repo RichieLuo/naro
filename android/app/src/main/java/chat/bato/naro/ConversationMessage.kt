@@ -187,25 +187,7 @@ internal fun ChatMessage(
                 )
             }
             val changes = work.rows("changes")
-            if (changes.isNotEmpty()) {
-                var expanded by remember { mutableStateOf(true) }
-                Column(
-                    Modifier.fillMaxWidth()
-                        .border(1.dp, p.line, RoundedCornerShape(12.dp))
-                        .padding(10.dp)
-                ) {
-                    ChatChoice(tr("文件变更") + " · ${changes.size}") { expanded = !expanded }
-                    if (expanded)
-                        changes.forEach { item ->
-                            ChatDisclosure(
-                                item.s("path") +
-                                    "   +${item.optInt("added")}  −${item.optInt("removed")}",
-                                item.s("diff"),
-                                true,
-                            )
-                        }
-                }
-            }
+            if (changes.isNotEmpty()) ChatFileChanges(changes)
             if (turn.images.isNotEmpty()) ChatImageStrip(s, turn.images, onImage)
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -331,7 +313,7 @@ private fun ChatWorkStep(
 }
 
 @Composable
-private fun ChatDisclosure(title: String, body: String, code: Boolean = false) {
+private fun ChatDisclosure(title: String, body: String) {
     var open by remember(title) { mutableStateOf(false) }
     val p = NaroTheme.colors
     Column(
@@ -343,7 +325,6 @@ private fun ChatDisclosure(title: String, body: String, code: Boolean = false) {
                 Text(
                     body,
                     Modifier.padding(start = 11.dp, end = 11.dp, bottom = 9.dp),
-                    fontFamily = if (code) FontFamily.Monospace else FontFamily.Default,
                     fontSize = 13.sp,
                     lineHeight = 19.sp,
                     color = p.ink,

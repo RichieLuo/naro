@@ -9,20 +9,22 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.*
-import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
-private enum class SessionCommand(val title: String) {
-    Context("上下文用量"),
-    Rename("重命名"),
-    Archive("归档"),
-    Unarchive("恢复归档"),
-    Delete("删除会话"),
+private enum class SessionCommand(val title: String, val icon: String) {
+    Context("上下文用量", "gauge"),
+    Rename("重命名", "pencil"),
+    Archive("归档", "archive"),
+    Unarchive("恢复归档", "unarchive"),
+    Delete("删除会话", "trash"),
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -38,93 +40,134 @@ fun SessionActionMenu(
     contextUsage: JSONObject? = null,
 ) {
     val p = NaroTheme.colors
+    val focus = LocalFocusManager.current
     val unavailable = busy || LocalSessionInventory.current?.isNativeBusy(target) == true
     var open by remember(api, target.id) { mutableStateOf(false) }
     var action by remember(api, target.id) { mutableStateOf<SessionCommand?>(null) }
+    val close = {
+        open = false
+        action = null
+    }
+    ConversationToolbarButton("more", tr("更多会话操作"), active = open) {
+        focus.clearFocus()
+        open = true
+    }
+    if (open) {
+        ModalBottomSheet(
+            onDismissRequest = close,
+            containerColor = p.paper,
+            contentColor = p.ink,
+            scrimColor = p.backdrop,
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        ) {
+            val kind = action
+            if (kind == null) {
+                SessionMenuContent(
+                    archived = target.archived,
+                    unavailable = unavailable,
+                    onAction = { action = it },
+                    onSetup = {
+                        close()
+                        onSetup()
+                    },
+                    onWorkspace = {
+                        close()
+                        onWorkspace()
+                    },
+                    close = close,
+                )
+            } else {
+                SessionActionSheet(
+                    api, target, kind, unavailable, onSelect, onCommand, close, contextUsage,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SessionMenuContent(
+    archived: Boolean,
+    unavailable: Boolean,
+    onAction: (SessionCommand) -> Unit,
+    onSetup: () -> Unit,
+    onWorkspace: () -> Unit,
+    close: () -> Unit,
+) {
+    val p = NaroTheme.colors
     val items = listOf(
         SessionCommand.Context,
         SessionCommand.Rename,
-        if (target.archived) SessionCommand.Unarchive else SessionCommand.Archive,
+        if (archived) SessionCommand.Unarchive else SessionCommand.Archive,
         SessionCommand.Delete,
     )
-    ToolButton("more", tr("更多会话操作"), { open = true }, filled = true)
-    if (open)
-        ModalBottomSheet(
-            onDismissRequest = { open = false },
-            containerColor = p.paper,
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        ) {
-            Column(
-                Modifier.fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 20.dp)
-                    .padding(bottom = 16.dp)
-            ) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        tr("会话操作"),
-                        Modifier.weight(1f),
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    ToolButton("close", tr("关闭"), { open = false }, filled = true)
-                }
-                for (item in items) SessionActionRow(
-                    tr(item.title),
-                    !unavailable || item == SessionCommand.Context,
-                ) {
-                    open = false
-                    action = item
-                }
-                SessionActionRow(tr("会话设置"), !unavailable) {
-                    open = false
-                    onSetup()
-                }
-                HorizontalDivider(color = p.line)
-                ToolLabel(tr("高级操作"))
-                SessionActionRow(tr("工作目录"), true) {
-                    open = false
-                    onWorkspace()
-                }
-                if (unavailable) ToolLabel(tr("运行结束后可用"))
-            }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(bottom = 12.dp)) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                tr("会话"),
+                Modifier.weight(1f).padding(start = 12.dp).semantics { heading() },
+                color = p.muted,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            ToolButton("close", tr("关闭"), close, filled = true)
         }
-    action?.let { kind ->
-        ModalBottomSheet(
-            onDismissRequest = { action = null },
-            containerColor = p.paper,
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        Column(
+            Modifier.verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            SessionActionSheet(
-                api,
-                target,
-                kind,
-                unavailable,
-                onSelect,
-                onCommand,
-                { action = null },
-                contextUsage,
+            for (item in items) SessionActionRow(
+                tr(item.title),
+                item.icon,
+                !unavailable || item == SessionCommand.Context,
+            ) { onAction(item) }
+            SessionActionRow(tr("本轮设置"), "settings", !unavailable, onSetup)
+            Column(
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(top = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                HorizontalDivider(color = p.line)
+                Text(
+                    tr("高级操作"),
+                    Modifier.semantics { heading() },
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = p.muted,
+                )
+            }
+            SessionActionRow(tr("工作目录"), "folder", true, onWorkspace)
+            if (unavailable) Text(
+                tr("运行结束后可用"),
+                Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                color = p.muted,
+                fontSize = 13.sp,
             )
         }
     }
 }
 
 @Composable
-private fun SessionActionRow(title: String, enabled: Boolean, onClick: () -> Unit) {
+private fun SessionActionRow(title: String, icon: String, enabled: Boolean, onClick: () -> Unit) {
+    val p = NaroTheme.colors
     Row(
         Modifier.fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .clickable(enabled = enabled, onClick = onClick)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .heightIn(min = 48.dp)
-            .padding(horizontal = 8.dp),
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        Box(Modifier.width(22.dp), contentAlignment = Alignment.Center) {
+            ToolIcon(icon, if (enabled) p.accent else p.muted, 18.dp)
+        }
         Text(
             title,
             Modifier.weight(1f),
-            color = if (enabled) NaroTheme.colors.ink else NaroTheme.colors.muted,
+            color = if (enabled) p.ink else p.muted,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.Medium,
         )
-        ToolIcon("right", NaroTheme.colors.muted, 12.dp)
     }
 }
 
@@ -222,7 +265,7 @@ private fun SessionActionSheet(
                         Text(context.toolString(field).ifBlank { tr("引擎未报告") })
                     }
                 }
-                if (target.provider != "antigravity")
+                if (!busy && target.provider != "antigravity")
                     ToolAction(tr("压缩上下文"), canAct) {
                         close()
                         onCommand("/compact")

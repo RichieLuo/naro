@@ -5,6 +5,7 @@ import {createMarkdownPreview} from "/app/markdown-preview.js";
 import {createAgentsModule} from "/app/agents.js";
 import {createGitModule} from "/app/git.js";
 import {createModelsModule} from "/app/models.js";
+import {createRoutingModule} from "/app/routing.js";
 import {createSessionSurfaces} from "/app/session-surfaces.js";
 import {createUsageModule} from "/app/usage.js";
 import {createCryptoHelpers} from "/app/crypto.js";
@@ -26,7 +27,7 @@ const bySession = (session, view) => Boolean(session?.id && session.id === view.
 const isNewView = view => !view.sessionId && !view.run && !view.snapshot && !view.attentionRun;
 const emptyView = provider => ({
   provider, targetProvider: provider, targetProviderSelected: false, needsModelReselect: null,
-  previewModelChange: false,
+  previewModelChange: false, routingEnabled: false,
   sessionId: null, data: null, messages: [], warning: "", run: null, busy: false, snapshot: null, lastFinished: null, files: [],
   earlierRuns: [], runEpoch: 0,
   model: null, runModel: null, runProvider: null, historyModel: null, effort: null, fast: null, fastModel: null,
@@ -430,7 +431,7 @@ let deviceName = savedDevices().get(deviceScope) || "";
 let questionForm = null;
 let promptComposing = false;
 const conversation = $("conversation");
-const runningList = $("running-list");
+const attentionList = $("attention-list");
 const runningSpinnerPeriod = 900;
 let runningSpinnerFrame = null;
 const destinationOptions = new Map();
@@ -1076,7 +1077,7 @@ function rotateRunningSpinners(now) {
 
 function syncRunningSpinners() {
   const spinner = $("rail").querySelector(
-    "#running-list .running-spinner, .project-heading[aria-expanded=false] .running-spinner, .project-sessions:not([hidden]) .running-spinner");
+    ".project-heading[aria-expanded=false] .running-spinner, .project-sessions:not([hidden]) .running-spinner");
   const visible = spinner && chatPageVisible() && !document.hidden &&
     (!narrowLayout.matches || $("rail").classList.contains("open"));
   if (visible && !reducedMotion.matches) {
@@ -1278,9 +1279,6 @@ function selectTargetProvider(next, {closePanel = false} = {}) {
   if (isNewView(view) && !view.busy) {
     provider = next;
     view.provider = next;
-    if (next !== "codex" && view.location.startsWith("project:")) {
-      view.location = view.cwd ? "folder:" + view.cwd : "";
-    }
   }
   if (next !== "codex") view.collaborationMode = null;
   restoreModelPreference(view, true);
@@ -1316,6 +1314,9 @@ function normalizeConversation(conv) {
     provider: prov,
     active_provider: prov,
     model: conv.last_model ?? conv.model ?? null,
+    routing_enabled: Boolean(conv.routing_enabled),
+    default_provider: conv.default_provider || prov,
+    default_model: conv.default_model ?? conv.last_model ?? conv.model ?? null,
     updated: conv.updated_at ?? conv.updated ?? 0,
   };
 }
@@ -1499,7 +1500,6 @@ function renderSidebar() {
     const key = attentionKey(task.provider, convIdOf(task), task.id);
     runningBySession.set(key, task);
   }
-  const runningTasks = [...runningBySession.values()];
   const inventoryKeys = new Set(sessions.map(sessionKey));
   const sidebarAttention = new Map(attention);
   const otherAttention = [...attention].filter(([key, item]) =>
@@ -1513,12 +1513,10 @@ function renderSidebar() {
     const key = "project:" + project.id;
     projects.set(key, {project, path: project.roots[0] || "", rows: []});
   }
-  if (mobile) {
-    for (const [key, task] of runningBySession) {
-      if (!inventoryKeys.has(key)) {
-        sessions.push(normalizeConversation({id: convIdOf(task), provider: task.provider,
-          title: task.title, project_id: task.project_id, cwd: task.cwd || "", pendingRun: task}));
-      }
+  for (const [key, task] of runningBySession) {
+    if (!inventoryKeys.has(key)) {
+      sessions.push(normalizeConversation({id: convIdOf(task), provider: task.provider,
+        title: task.title, project_id: task.project_id, cwd: task.cwd || "", pendingRun: task}));
     }
   }
   for (const session of sessions) {
@@ -1538,7 +1536,7 @@ function renderSidebar() {
       }
     }
   }
-  const empty = !projects.size && !otherAttention.length && (mobile || !runningTasks.length);
+  const empty = !projects.size && !otherAttention.length;
   $("inventory-loading").hidden = !historyLoading || !empty || errors.length > 0;
   notice($("inventory-notice"), errors[0] || (empty && !historyLoading &&
     (query ? "没有匹配的项目或会话" : "暂无本机项目或会话")));
@@ -1549,7 +1547,6 @@ function renderSidebar() {
     const paths = names.get(name);
     paths.set(path, (paths.get(path) || 0) + 1);
   }
-  const visibleRuns = new Set();
   const projectEntries = [...projects];
   const pinnedProjects = projectEntries.filter(([, group]) => group.project?.pinned);
   const otherProjects = projectEntries.filter(([, group]) => !group.project?.pinned);
@@ -1562,7 +1559,7 @@ function renderSidebar() {
     const active = rows.some(current);
     const expanded = projectsOpen.get(key) ?? (index === 0 || project?.pinned || active || Boolean(query));
     const statuses = [...new Set(rows.flatMap(session => attentionMarksFor(sidebarAttention.get(sessionKey(session)))))];
-    const hasRunning = mobile && !expanded && rows.some(session => runningBySession.has(sessionKey(session)));
+    const hasRunning = !expanded && rows.some(session => runningBySession.has(sessionKey(session)));
     const group = element("section", "", "project");
     const list = element("div", "", "project-sessions");
     list.id = "project-sessions-" + index;
@@ -1595,7 +1592,6 @@ function renderSidebar() {
     const otherRows = rows.filter(session => !session.pinned);
     list.append(...[...pinnedRows, ...otherRows].flatMap((session, rowIndex) => {
       const task = runningBySession.get(sessionKey(session));
-      if (task && expanded) visibleRuns.add(task.id);
       const row = button("", task ? "session running" : "session", () => {
         projectsOpen.set(key, true);
         if (session.pendingRun) openRunning(session.pendingRun);
@@ -1671,33 +1667,10 @@ function renderSidebar() {
     return [group];
   });
   $("session-list").replaceChildren(...groups);
-  const tasks = (mobile ? [] : runningTasks.filter(task => !visibleRuns.has(task.id))).map(task => {
-    const current = view.run === task.id;
-    const status = sidebarAttention.get(attentionKey(task.provider, convIdOf(task), task.id));
-    return [task.id, [task, current, status], row => {
-      if (!row) {
-        row = button("", "session running");
-        const copy = element("span", "", "session-copy");
-        copy.append(element("strong"), element("small"));
-        const meta = element("span", "", "session-meta");
-        meta.append(attentionMarks([]), runningSpinner());
-        row.append(copy, meta);
-      }
-      const engine = engines[task.active_provider || task.provider]?.label || engines[task.provider].label;
-      row.onclick = () => openRunning(task);
-      row.setAttribute("aria-current", String(current));
-      updateSessionRowStatus(row, task.title, engine, status, true);
-      const copy = row.firstElementChild;
-      setText(copy.firstElementChild, task.title);
-      copy.lastElementChild.hidden = !engine;
-      setText(copy.lastElementChild, engine);
-      return row;
-    }];
-  });
-  for (const [key, item] of otherAttention) {
+  const attentionRows = otherAttention.map(([key, item]) => {
     const itemConv = convIdOf(item);
     const current = itemConv ? itemConv === view.sessionId : item.run_id === view.attentionRun;
-    tasks.push(["attention:" + key, [item, current, mobile], () => {
+    return [key, [item, current, mobile], () => {
       const row = button("", "session", () => openAttention(item));
       const copy = element("span", "", "session-copy");
       const engine = mobile ? "" : engines[item.provider].label;
@@ -1709,9 +1682,9 @@ function renderSidebar() {
       row.setAttribute("aria-current", String(current));
       updateSessionRowStatus(row, item.title, engine, item, false);
       return row;
-    }]);
-  }
-  renderList(runningList, tasks);
+    }];
+  });
+  renderList(attentionList, attentionRows);
   syncRunningSpinners();
   if (!view.sessionId && !view.run) {
     renderDestinations();
@@ -1762,7 +1735,7 @@ function startNew(engine, path = null, projectId = null) {
   restoreModelPreference(view);
   restorePermissionMode(view);
   view.cwd = path ?? (localStorage.getItem(folderKey) || "");
-  const lastProject = path === null && engine === "codex" ? localStorage.getItem(projectKey) : null;
+  const lastProject = path === null ? localStorage.getItem(projectKey) : null;
   if (projectId || lastProject) view.location = "project:" + (projectId || lastProject);
   $("directory").value = "";
   $("prompt").value = "";
@@ -1785,8 +1758,11 @@ async function openSession(session, task = null) {
   provider = session.provider;
   clearFiles(view);
   if (finishedRuns.has(task?.id)) task = null;
-  const initialTarget = task?.active_provider || session.active_provider || provider;
-  view = {...emptyView(provider), targetProvider: initialTarget, sessionId: session.id, data: session, historyOpening: true,
+  const routingEnabled = Boolean(session.routing_enabled);
+  const initialTarget = routingEnabled
+    ? (session.default_provider || provider)
+    : (task?.active_provider || session.active_provider || provider);
+  view = {...emptyView(provider), targetProvider: initialTarget, routingEnabled, sessionId: session.id, data: session, historyOpening: true,
     run: task?.id || null, runModel: task?.model ?? null, runProvider: task?.active_provider ?? null, busy: Boolean(task)};
   const target = view;
   restoreRecentHistory(target);
@@ -1879,8 +1855,11 @@ async function openHistory(target, refresh = false) {
     target.provider = session.provider;
     provider = session.provider;
     target.data = session;
+    target.routingEnabled = Boolean(session.routing_enabled);
     if (target.historyOpening && !target.targetProviderSelected) {
-      target.targetProvider = result.active?.provider || session.provider;
+      target.targetProvider = target.routingEnabled
+        ? (session.default_provider || session.provider)
+        : (result.active?.provider || session.provider);
     }
     if (previousEngine !== activeTargetProvider(target)) {
       if (!target.targetProviderSelected) restoreSessionSpeed(target);
@@ -2392,6 +2371,18 @@ function modelChangeRow(key, label) {
   }];
 }
 
+function routingMetaRow(key, routing) {
+  const badge = routingUI?.formatRoutingBadge(routing);
+  if (!badge) return null;
+  return [key + ":routing", [badge.text, badge.title, badge.isFallback], () => {
+    const row = element("div", "", "routing-meta" + (badge.isFallback ? " is-fallback" : ""));
+    const label = element("span", badge.text, "routing-meta-label");
+    if (badge.title) label.title = badge.title;
+    row.append(label);
+    return row;
+  }];
+}
+
 function renderMessages() {
   const area = $("messages");
   const opening = view.historyOpening && !view.historyLoaded && !view.snapshot;
@@ -2417,6 +2408,8 @@ function renderMessages() {
       const reply = entry.role === "user" && next?.role === "assistant" ? next : null;
       recordModelChange(timeline, rows, key, reply?.provider || entry.provider || view.provider,
         concreteModel(reply?.model) ?? entry.model);
+      const routingRow = routingMetaRow(key, reply?.routing || entry.routing);
+      if (routingRow) rows.push(routingRow);
     }
     const relatedAgents = agentsIn([entry], catalog);
     rows.push([key, [entry, relatedAgents], row => message(entry.role, entry.text,
@@ -2445,8 +2438,8 @@ function renderRun() {
   const undelivered = followUps.filter(entry => entry.delivery === "unsent" || entry.mode === "steer" && entry.delivery === "pending");
   const timing = snap?.status === "running" ? Number.isFinite(snap.turn_elapsed_ms) : snap?.turn_elapsed_ms;
   const key = snap ? JSON.stringify([snap.id, convIdOf(snap), snap.output, snap.activity, snap.status, timing, snap.approval?.id, snap.error,
-    snap.active_permission_mode?.id, snap.initial_provider, snap.initial_model, snap.active_provider, snap.model, snap.reported_model,
-    sent.map(entry => [entry.id, entry.output, entry.provider, entry.model]), snap.replies, view.replyReveal?.end]) : "";
+    snap.active_permission_mode?.id, snap.initial_provider, snap.initial_model, snap.initial_routing, snap.active_provider, snap.model, snap.reported_model,
+    sent.map(entry => [entry.id, entry.output, entry.provider, entry.model, entry.routing]), snap.replies, view.replyReveal?.end]) : "";
   const referencedAgents = snap?.replies ? agentsIn(snap.replies, catalog) : [];
   const preview = view.previewModelChange ? {provider: activeTargetProvider(view), model: concreteModel(selectedModel(view))} : null;
   const deliveryKey = JSON.stringify([language, key, earlier.map(run => run.id), starting, recovered?.token, failure,
@@ -2599,6 +2592,8 @@ function liveReplyRows(snap, sent, outgoing, catalog, timeline) {
       const initialModel = snap.initial_model ?? (!sent.length ? snap.reported_model ?? snap.model : null);
       recordModelChange(timeline, rows, key, reply?.provider || engine || snap.provider || view.provider,
         concreteModel(reply?.model) ?? (id ? entry.model : initialModel));
+      const routingRow = routingMetaRow(key, reply?.routing || (id ? entry.routing : snap.initial_routing));
+      if (routingRow) rows.push(routingRow);
     }
     const local = !id && failedStart ? outgoingPrompt(failedStart) : null;
     rows.push([runPromptKey(snap.id, entry), [entry.prompt, entry.images, entry.image_start, entry.local_files, local], row =>
@@ -2844,13 +2839,13 @@ async function retryOutgoing(id) {
   const activeRun = target.run;
   const targetProvider = entry.targetProvider || activeTargetProvider(target);
   const activeRunProvider = activeRunProviderOf(target);
-  const mode = activeRun && targetProvider === activeRunProvider && engines[targetProvider]?.steering && !entry.draft.withdrawn
+  const mode = activeRun && !target.routingEnabled && targetProvider === activeRunProvider && engines[targetProvider]?.steering && !entry.draft.withdrawn
     ? sendMode : "queue";
   const catalog = models.get(targetProvider);
   const options = {...(entry.options || {})};
   if (targetProvider !== "codex") options.collaboration_mode = null;
   const directory = (target.data?.cwd || target.cwd).trim();
-  const projectId = !target.sessionId && targetProvider === "codex" && target.location.startsWith("project:")
+  const projectId = !target.sessionId && target.location.startsWith("project:")
     ? target.location.slice(8) : null;
   const targetSessionId = targetProvider === target.provider
     ? target.sessionId : (target.data?.bindings?.[targetProvider] ?? null);
@@ -2884,11 +2879,13 @@ async function retryOutgoing(id) {
       ? await api("/runs/" + activeRun + "/messages", {
         mode, provider: targetProvider, prompt: entry.prompt, images,
         client_message_id: entry.id, options: mode === "queue" ? options : undefined,
+        routing_enabled: Boolean(target.routingEnabled),
       })
       : await api("/runs", {
         provider: targetProvider,
         conversation_id: entry.sessionId || undefined,
         client_message_id: entry.id,
+        routing_enabled: Boolean(target.routingEnabled),
         ...options,
         cwd: directory, project_id: projectId, prompt: entry.prompt, images,
         ...(entry.turnConfiguration || {}),
@@ -2898,9 +2895,7 @@ async function retryOutgoing(id) {
     if (activeRun && view.snapshot?.id === activeRun) reconcileOutgoing(view, view.snapshot);
     if (!activeRun && !run?.id) throw new Error();
     if (!activeRun && paired && outgoingMessages.has(entry.id)) {
-      if (!running.some(task => task.id === run.id)) running.push(run);
-      renderSidebar();
-      followSubmittedRun(entry, run, options.model);
+      showSubmittedRun(entry, run, options.model);
     }
   } catch (problem) {
     if (outgoingMessages.has(entry.id) && !entry.serverId && (!entry.runId || activeRun)) {
@@ -3166,7 +3161,7 @@ async function send() {
   const prompt = editor.value.trim();
   const activeRun = target.run;
   const activeRunProvider = activeRunProviderOf(target);
-  const mode = activeRun && targetProvider === activeRunProvider && engines[targetProvider].steering && !target.editingWithdrawn
+  const mode = activeRun && !target.routingEnabled && targetProvider === activeRunProvider && engines[targetProvider].steering && !target.editingWithdrawn
     ? sendMode : "queue";
   const catalog = models.get(targetProvider);
   const defaultPermission = targetProvider === "codex" ? catalog?.default_permission_mode : null;
@@ -3176,7 +3171,7 @@ async function send() {
     collaboration_mode: null,
   };
   const directory = (target.data?.cwd || target.cwd).trim();
-  const projectId = !target.sessionId && targetProvider === "codex" && target.location.startsWith("project:")
+  const projectId = !target.sessionId && target.location.startsWith("project:")
     ? target.location.slice(8) : null;
   const targetSessionId = targetProvider === target.provider
     ? target.sessionId : (target.data?.bindings?.[targetProvider] ?? null);
@@ -3225,11 +3220,14 @@ async function send() {
       ? await api("/runs/" + activeRun + "/messages", {
         mode, provider: targetProvider, prompt, images,
         client_message_id: entry.id, options: mode === "queue" ? options : undefined,
+        routing_enabled: Boolean(target.routingEnabled),
       })
       : await api("/runs", {
         provider: targetProvider,
         conversation_id: entry.sessionId || undefined,
-        client_message_id: entry.id, ...options,
+        client_message_id: entry.id,
+        routing_enabled: Boolean(target.routingEnabled),
+        ...options,
         cwd: directory, project_id: projectId, prompt, images,
         ...turnConfiguration,
       });
@@ -3240,13 +3238,11 @@ async function send() {
     if (!activeRun && paired && outgoingMessages.has(entry.id)) helperUI.authorizationSent(target, run.id);
     if (!activeRun && !entry.sessionId) {
       localStorage.setItem(folderKey, directory);
-      if (projectId) localStorage.setItem(projectKey, projectId);
+      if (run.project_id || projectId) localStorage.setItem(projectKey, run.project_id || projectId);
       else localStorage.removeItem(projectKey);
     }
     if (!activeRun && paired && outgoingMessages.has(entry.id)) {
-      if (!running.some(task => task.id === run.id)) running.push(run);
-      renderSidebar();
-      followSubmittedRun(entry, run, options.model);
+      showSubmittedRun(entry, run, options.model);
     }
     if (view === target && !editor.value.trim() && target.otherDrafts.length) showDraft(target.otherDrafts.shift());
   } catch (problem) {
@@ -3265,6 +3261,17 @@ async function send() {
       renderRun();
       renderControls();
     }
+  }
+}
+
+function showSubmittedRun(entry, run, model) {
+  if (!finishedRuns.has(run.id) && !running.some(task => task.id === run.id)) running.push(run);
+  followSubmittedRun(entry, run, model);
+  const id = convIdOf(run);
+  if (id && !workspaceData.conversations.some(session => session.id === id)) {
+    void refreshHistories();
+  } else {
+    renderSidebar();
   }
 }
 
@@ -3594,6 +3601,7 @@ async function syncRunning() {
   const requests = attentionReads;
   const observed = view;
   const runEpoch = view.runEpoch;
+  const runningAtRequest = new Set(running.map(run => run.id));
   try {
     const activity = await api("/activity");
     if (!paired || requests !== attentionReads) return;
@@ -3602,7 +3610,8 @@ async function syncRunning() {
     const order = new Map(running.map(({id}, index) => [id, index]));
     const activeIds = new Set(activity.running.map(run => run.id));
     for (const task of activity.finished) if (!activeIds.has(task.id)) rememberFinishedRun(task.id);
-    const list = activity.running.filter(run => !finishedRuns.has(run.id))
+    const submittedDuringRequest = running.filter(run => !runningAtRequest.has(run.id) && !activeIds.has(run.id));
+    const list = [...activity.running, ...submittedDuringRequest].filter(run => !finishedRuns.has(run.id))
       .sort((a, b) => (order.get(a.id) ?? order.size) - (order.get(b.id) ?? order.size));
     let changed = JSON.stringify(list) !== JSON.stringify(running);
     running = list;
@@ -3642,11 +3651,11 @@ async function syncRunning() {
       if (submissions.length) void recoverFinishedDelivery(view, task, submissions, !view.sessionId || task.id === finished?.id);
     }
     const titleRevision = activity.title_revision ?? 0;
-    const hasNewConversation = narrowLayout.matches && list.some(task => {
+    const hasNewConversation = list.some(task => {
       const id = convIdOf(task);
       return id && !order.has(task.id) && !workspaceData.conversations.some(session => session.id === id);
     });
-    if (!historyLoading && (hasNewConversation || (latest && lastCompleted !== latest) || lastTitleRevision !== titleRevision)) {
+    if (hasNewConversation || (!historyLoading && ((latest && lastCompleted !== latest) || lastTitleRevision !== titleRevision))) {
       lastCompleted = latest;
       lastTitleRevision = titleRevision;
       refreshHistories(false);
@@ -4505,6 +4514,24 @@ if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").cat
 
 // Git workspace drawer
 
+function setSessionRoutingEnabled(enabled) {
+  const target = view;
+  const next = Boolean(enabled);
+  target.routingEnabled = next;
+  if (target.data) target.data.routing_enabled = next;
+  renderModels();
+  if (target.sessionId && paired) {
+    api("/conversations/" + encodeURIComponent(target.sessionId), {routing_enabled: next}, {method: "PATCH", quiet: true})
+      .then(updated => {
+        if (updated && target.data) {
+          Object.assign(target.data, normalizeConversation(updated));
+        }
+      })
+      .catch(problem => {
+        if (view === target) notice(composerNotice, problem.message);
+      });
+  }
+}
 
 const {
   models,
@@ -4550,7 +4577,12 @@ const {
     liveKey = "";
     renderMessages();
     renderRun();
+    routingUI?.onCatalogChanged();
   },
+  onOpenRouting() {
+    routingUI?.openRoutingDialog();
+  },
+  onToggleRouting: setSessionRoutingEnabled,
   renderControls,
   renderRun,
   selectTargetProvider,
@@ -4561,6 +4593,26 @@ const {
   getView: () => view,
   getPaired: () => paired,
   getLanguage: () => language,
+});
+
+const routingUI = createRoutingModule({
+  $,
+  api,
+  button,
+  element,
+  engines,
+  loadModels,
+  models,
+  notice,
+  providers,
+  setText,
+  t,
+  getPaired: () => paired,
+});
+routingUI.bindEvents();
+$("settings-routing")?.addEventListener("click", () => {
+  settingsDialog?.close();
+  routingUI.openRoutingDialog();
 });
 
 const usageUI = createUsageModule({

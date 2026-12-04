@@ -33,7 +33,12 @@ impl Desktop {
         self.begin_navigation();
         self.note = None;
         self.view = View::new(conversation.last_provider);
-        self.view.target_provider = conversation.last_provider;
+        self.view.routing_enabled = conversation.routing_enabled;
+        self.view.target_provider = if conversation.routing_enabled {
+            conversation.default_provider.unwrap_or(conversation.last_provider)
+        } else {
+            conversation.last_provider
+        };
         self.view.id = Some(conversation.id.clone());
         self.view.project_id = Some(conversation.project_id.clone());
         self.view.title = Some(conversation.title.clone());
@@ -47,7 +52,9 @@ impl Desktop {
         };
         if let Some(run) = active_run {
             self.view.track_run(&run);
-            self.view.target_provider = run.provider;
+            if !self.view.routing_enabled {
+                self.view.target_provider = run.provider;
+            }
         }
         self.view.session = Some(conversation);
         self.restore_conversation(ctx);
@@ -93,6 +100,7 @@ impl Desktop {
                 provider: attention.provider,
                 title: attention.title,
                 model: None,
+                routing: None,
             });
         self.open_run(ctx, run);
         if attention.conversation_id.is_empty() {
@@ -407,6 +415,7 @@ impl Desktop {
                 "materials_only": false,
                 "client_message_id": message_id,
                 "project_id": self.view.project_id,
+                "routing_enabled": self.view.routing_enabled,
                 "additional_directories": self.view.startup.additional_directories.lines()
                     .map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from).collect::<Vec<_>>(),
                 "context_files": self.view.startup.context_files.lines()
@@ -433,6 +442,7 @@ impl Desktop {
         let run = self.view.run.clone();
         let active_run_provider = self.view.active_run_provider();
         let mode = if run.is_some()
+            && !self.view.routing_enabled
             && target_provider == active_run_provider
             && target_provider.supports_steering()
             && !self.view.editing_withdrawn
@@ -512,6 +522,7 @@ impl Desktop {
                 "materials_only": false,
                 "client_message_id": message_id,
                 "project_id": self.view.project_id,
+                "routing_enabled": self.view.routing_enabled,
                 "additional_directories": draft.startup.additional_directories.lines()
                     .map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from).collect::<Vec<_>>(),
                 "context_files": draft.startup.context_files.lines()
@@ -536,6 +547,7 @@ impl Desktop {
             }
         };
         let mode = if run.is_some()
+            && !self.view.routing_enabled
             && target_provider == active_run_provider
             && target_provider.supports_steering()
             && !draft.withdrawn
@@ -672,6 +684,22 @@ impl Desktop {
         self.action_pending
     }
 
+    pub(super) fn set_session_routing_enabled(&mut self, ctx: &egui::Context, enabled: bool) {
+        self.view.routing_enabled = enabled;
+        if let Some(session) = &mut self.view.session {
+            session.routing_enabled = enabled;
+        }
+        if let Some(id) = self.view.id.clone() {
+            let patch = ConversationPatch {
+                routing_enabled: Some(enabled),
+                ..Default::default()
+            };
+            self.background(ctx, move |workspace| {
+                Update::ConversationUpdated(0, workspace.update_conversation(&id, &patch))
+            });
+        }
+    }
+
     pub(super) fn open_action(&mut self, body: ActionBody) {
         self.action_serial += 1;
         self.action_dialog = Some(ActionDialog {
@@ -800,6 +828,7 @@ impl Desktop {
         OutgoingMessage::record_result(&mut self.view.outgoing, message_id, &result);
         if let Ok(run) = result {
             if let Some(run) = run {
+                self.last_runs = Instant::now() - Duration::from_secs(2);
                 if self.view.is_new()
                     && let Some(message) =
                         self.view.outgoing.iter().find(|item| item.id == message_id)

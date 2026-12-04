@@ -113,6 +113,26 @@ impl Workspace {
         }
     }
 
+    pub fn routing_settings(&self) -> Result<crate::routing::RoutingSettingsPayload, String> {
+        match self {
+            Self::Local(service) => service.routing_settings(),
+            Self::Remote(remote) => remote.routing_settings(),
+        }
+    }
+
+    pub fn save_routing_config(
+        &self,
+        config: crate::routing::RoutingConfig,
+    ) -> Result<crate::routing::RoutingSettingsPayload, String> {
+        match self {
+            Self::Local(service) => Ok(crate::routing::RoutingSettingsPayload {
+                config: service.save_routing_config(config)?,
+                presets: crate::routing::preset_intents(),
+            }),
+            Self::Remote(remote) => remote.save_routing_config(&config),
+        }
+    }
+
     pub fn quota(&self, provider: Provider) -> Result<Quota, String> {
         match self {
             Self::Local(_) => engine::quota(provider),
@@ -286,6 +306,7 @@ impl Workspace {
                     images,
                     request.local_files,
                     Some(request.options),
+                    request.routing_enabled,
                     request.client_message_id,
                 )
                 .map(|()| None)
@@ -298,6 +319,7 @@ impl Workspace {
                     request.prompt,
                     images,
                     Some(request.options),
+                    request.routing_enabled,
                     request.client_message_id,
                 )
                 .map(|()| None),

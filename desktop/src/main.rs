@@ -7,6 +7,7 @@ mod fs_browse;
 mod git;
 mod orchestration;
 mod orchestration_bridge;
+mod routing;
 mod service;
 mod settings;
 mod syntax;

@@ -36,6 +36,7 @@ pub fn codex_agent_detail(
 ) -> Result<work::AgentDetail, String> {
     codex::agent_detail(parent_id, id, known)
 }
+pub mod classify;
 pub mod title;
 pub mod usage;
 pub mod work;
@@ -313,6 +314,8 @@ pub struct Message {
     pub provider: Option<Provider>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing: Option<crate::routing::TurnRoutingDecision>,
     #[serde(default, skip_serializing_if = "work::Work::is_empty")]
     pub work: work::Work,
 }
@@ -338,6 +341,7 @@ impl Message {
             turn_id: None,
             provider: None,
             model: None,
+            routing: None,
             work: work::Work::default(),
         };
         message.restore_local_files();
@@ -407,6 +411,8 @@ pub struct TurnRequest {
     pub worktree: Option<String>,
     #[serde(default)]
     pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_enabled: Option<bool>,
     #[serde(flatten)]
     pub options: ModelOptions,
     pub prompt: String,

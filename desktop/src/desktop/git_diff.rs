@@ -6,7 +6,7 @@ use super::{
     syntax as desktop_syntax,
 };
 use crate::{
-    git::{GitAction, GitDiff, GitStatus},
+    git::{GitAction, GitDiff, GitDiffScope, GitStatus},
     syntax as core_syntax,
 };
 use eframe::egui::{
@@ -47,6 +47,7 @@ enum DiffRow {
     },
     HunkHeader {
         header: String,
+        index: usize,
     },
     CommitMeta {
         text: String,
@@ -92,6 +93,7 @@ enum UnifiedDisplayItem {
     },
     HunkHeader {
         header: String,
+        index: usize,
     },
     CommitMeta {
         text: String,
@@ -173,6 +175,7 @@ impl DiffColors {
 #[derive(Default)]
 pub(super) struct DiffModalState {
     pub open: bool,
+    pub hunk_mode: bool,
     pub mode: DiffViewMode,
     pub collapse_unchanged: bool,
     expanded_folds: HashSet<usize>,
@@ -235,7 +238,11 @@ impl DiffModalState {
         if self.cached_key.as_ref() == Some(&key) && self.parsed.is_some() {
             return;
         }
-        self.parsed = Some(parse_unified_diff(&diff.diff, &diff.title));
+        self.parsed = Some(parse_unified_diff(
+            &diff.diff,
+            &diff.title,
+            !diff.hunks.is_empty(),
+        ));
         self.cached_key = Some(key);
         self.content_max_width = 0.0;
     }
@@ -266,6 +273,7 @@ pub(super) struct DiffModalContext<'a> {
     pub diff_serial: u64,
     pub diff_loading: bool,
     pub diff_error: Option<&'a str>,
+    pub action_error: Option<&'a str>,
     pub action_pending: bool,
     /// An immutable team delivery: no working-tree reload or staging controls.
     pub snapshot: bool,
@@ -275,6 +283,13 @@ pub(super) enum DiffModalOutcome {
     None,
     SelectAndLoad(SelectedDiff),
     Command(GitCommand),
+}
+
+struct HunkActions<'a> {
+    ids: &'a [String],
+    stage: bool,
+    enabled: bool,
+    clicked: Option<String>,
 }
 
 /// Build the navigable sequence of entries matching the currently open diff kind.
@@ -290,9 +305,6 @@ fn build_nav_list(
             .collect(),
         _ => {
             let mut list = Vec::new();
-            for f in &status.conflicted {
-                list.push(SelectedDiff::Unstaged(f.path.clone()));
-            }
             for f in &status.staged {
                 list.push(SelectedDiff::Staged(f.path.clone()));
             }
@@ -455,6 +467,9 @@ pub(super) fn show_diff_modal(
                                         SelectedDiff::Commit(_) => {
                                             (language.text("提交"), palette.accent)
                                         }
+                                        SelectedDiff::Conflict(_) => {
+                                            (language.text("合并冲突"), palette.danger)
+                                        }
                                     }
                                 };
                                 egui::Frame::new()
@@ -473,7 +488,8 @@ pub(super) fn show_diff_modal(
                                 let raw_title = match &selected {
                                     SelectedDiff::Staged(p)
                                     | SelectedDiff::Unstaged(p)
-                                    | SelectedDiff::Untracked(p) => p.as_str(),
+                                    | SelectedDiff::Untracked(p)
+                                    | SelectedDiff::Conflict(p) => p.as_str(),
                                     SelectedDiff::Commit(h) => info
                                         .status
                                         .and_then(|st| {
@@ -633,7 +649,7 @@ pub(super) fn show_diff_modal(
                                             );
                                         }
                                     }
-                                    SelectedDiff::Commit(_) => {}
+                                    SelectedDiff::Commit(_) | SelectedDiff::Conflict(_) => {}
                                 }
                             });
 
@@ -769,6 +785,44 @@ pub(super) fn show_diff_modal(
                 Stroke::new(1.0, palette.line),
             );
 
+            let hunk_target = match &selected {
+                SelectedDiff::Staged(path) => Some((path, GitDiffScope::Staged)),
+                SelectedDiff::Unstaged(path) => Some((path, GitDiffScope::Unstaged)),
+                _ => None,
+            };
+            if !info.snapshot && hunk_target.is_some() {
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !info.action_pending && !info.diff_loading,
+                            Button::new(language.text("按区块暂存"))
+                                .small()
+                                .selected(state.hunk_mode),
+                        )
+                        .clicked()
+                    {
+                        state.hunk_mode = !state.hunk_mode;
+                        outcome = DiffModalOutcome::SelectAndLoad(selected.clone());
+                    }
+                    if state.hunk_mode
+                        && let Some(diff) = info.diff
+                        && diff.hunks.is_empty()
+                        && !info.diff_loading
+                    {
+                        ui.label(
+                            RichText::new(language.text("此差异不支持按区块暂存。"))
+                                .color(palette.muted)
+                                .size(11.5),
+                        );
+                    }
+                });
+            }
+            if let Some(error) = info.action_error {
+                ui.add(
+                    Label::new(RichText::new(language.text(error)).color(palette.danger)).wrap(),
+                );
+            }
+
             // ── Status states: loading / error / binary / empty ──
             if info.diff_loading {
                 ui.centered_and_justified(|ui| {
@@ -803,6 +857,14 @@ pub(super) fn show_diff_modal(
                 });
                 return;
             };
+            let mut hunk_actions = hunk_target
+                .filter(|_| state.hunk_mode && !info.snapshot)
+                .map(|(_, scope)| HunkActions {
+                    ids: &diff.hunks,
+                    stage: scope == GitDiffScope::Unstaged,
+                    enabled: !info.action_pending,
+                    clicked: None,
+                });
             if diff.binary {
                 ui.centered_and_justified(|ui| {
                     ui.label(
@@ -840,6 +902,9 @@ pub(super) fn show_diff_modal(
                         ),
                         SelectedDiff::Commit(_) => {
                             (language.text("提交前"), language.text("提交后"))
+                        }
+                        SelectedDiff::Conflict(_) => {
+                            (language.text("当前版本"), language.text("传入版本"))
                         }
                     }
                 };
@@ -940,6 +1005,7 @@ pub(super) fn show_diff_modal(
                                         dark_mode,
                                         language,
                                         code_area_w,
+                                        &mut hunk_actions,
                                     );
                                 }
                                 DiffViewMode::Unified => {
@@ -951,6 +1017,7 @@ pub(super) fn show_diff_modal(
                                         dark_mode,
                                         language,
                                         code_area_w,
+                                        &mut hunk_actions,
                                     );
                                 }
                             }
@@ -980,6 +1047,16 @@ pub(super) fn show_diff_modal(
                     hbar_height,
                     palette,
                 );
+            }
+            if let (Some((path, scope)), Some(hunk)) = (
+                hunk_target,
+                hunk_actions.and_then(|actions| actions.clicked),
+            ) {
+                outcome = DiffModalOutcome::Command(GitCommand::RunAction(GitAction::ApplyHunk {
+                    path: path.clone(),
+                    scope,
+                    hunk,
+                }));
             }
         });
 
@@ -1098,9 +1175,10 @@ fn build_unified_items(
                     out.push(UnifiedDisplayItem::FileHeader { path: path.clone() });
                     i += 1;
                 }
-                DiffRow::HunkHeader { header } => {
+                DiffRow::HunkHeader { header, index } => {
                     out.push(UnifiedDisplayItem::HunkHeader {
                         header: header.clone(),
+                        index: *index,
                     });
                     i += 1;
                 }
@@ -1192,6 +1270,68 @@ fn build_unified_items(
     out
 }
 
+fn show_hunk_header(
+    ui: &mut Ui,
+    rect: Rect,
+    header: &str,
+    index: usize,
+    language: Language,
+    palette: Palette,
+    colors: DiffColors,
+    actions: Option<&mut HunkActions<'_>>,
+) {
+    ui.painter().rect_filled(rect, 0., colors.hunk_bg);
+    for y in [rect.top(), rect.bottom()] {
+        ui.painter()
+            .hline(rect.x_range(), y, Stroke::new(1., palette.line));
+    }
+    let mut title_rect = rect.shrink2(vec2(10., 2.));
+    if let Some(actions) = actions
+        && let Some(id) = actions.ids.get(index)
+    {
+        let label = language.text(if actions.stage {
+            "暂存此区块"
+        } else {
+            "取消暂存此区块"
+        });
+        let font = FontId::proportional(11.5);
+        let width = ui
+            .painter()
+            .layout_no_wrap(label.to_owned(), font.clone(), palette.accent)
+            .size()
+            .x
+            + 18.;
+        let button_rect = Rect::from_min_max(
+            pos2(title_rect.right() - width, title_rect.top()),
+            title_rect.max,
+        );
+        let mut child = egui::UiBuilder::new()
+            .id_salt(("git hunk action", index))
+            .max_rect(button_rect);
+        if !actions.enabled {
+            child = child.disabled();
+        }
+        if ui
+            .new_child(child)
+            .put(
+                button_rect,
+                Button::new(RichText::new(label).font(font)).small(),
+            )
+            .clicked()
+        {
+            actions.clicked = Some(id.clone());
+        }
+        title_rect.max.x = button_rect.left() - 8.;
+    }
+    ui.painter().with_clip_rect(title_rect).text(
+        title_rect.left_center(),
+        Align2::LEFT_CENTER,
+        header,
+        FontId::monospace(11.5),
+        palette.accent,
+    );
+}
+
 fn render_side_by_side(
     ui: &mut Ui,
     state: &mut DiffModalState,
@@ -1200,6 +1340,7 @@ fn render_side_by_side(
     dark_mode: bool,
     language: Language,
     total_w: f32,
+    hunk_actions: &mut Option<HunkActions<'_>>,
 ) -> f32 {
     let Some(parsed) = state.parsed.as_ref() else {
         return total_w;
@@ -1276,7 +1417,7 @@ fn render_side_by_side(
                 Rect::from_x_y_ranges(right_code_x..=canvas_rect.right(), clip.y_range())
                     .intersect(clip);
 
-            let painter = ui.painter();
+            let painter = ui.painter().clone();
 
             // Base gutter backgrounds & center divider track across the visible clip.
             painter.rect_filled(
@@ -1371,24 +1512,16 @@ fn render_side_by_side(
                                 palette.ink,
                             );
                         }
-                        DiffRow::HunkHeader { header } => {
-                            painter.rect_filled(row_rect, 0.0, colors.hunk_bg);
-                            painter.hline(
-                                row_rect.x_range(),
-                                row_rect.top(),
-                                Stroke::new(1.0, palette.line),
-                            );
-                            painter.hline(
-                                row_rect.x_range(),
-                                row_rect.bottom(),
-                                Stroke::new(1.0, palette.line),
-                            );
-                            painter.text(
-                                pos2(row_rect.left() + 12.0, row_rect.center().y),
-                                Align2::LEFT_CENTER,
+                        DiffRow::HunkHeader { header, index } => {
+                            show_hunk_header(
+                                ui,
+                                row_rect,
                                 header,
-                                FontId::monospace(11.5),
-                                palette.accent,
+                                *index,
+                                language,
+                                palette,
+                                colors,
+                                hunk_actions.as_mut(),
                             );
                         }
                         DiffRow::CommitMeta { text } => {
@@ -1629,6 +1762,7 @@ fn render_unified(
     dark_mode: bool,
     language: Language,
     total_w: f32,
+    hunk_actions: &mut Option<HunkActions<'_>>,
 ) -> f32 {
     let Some(parsed) = state.parsed.as_ref() else {
         return total_w;
@@ -1699,7 +1833,7 @@ fn render_unified(
             let code_x = sign_x + sign_w;
             let code_clip =
                 Rect::from_x_y_ranges(code_x..=canvas_rect.right(), clip.y_range()).intersect(clip);
-            let painter = ui.painter();
+            let painter = ui.painter().clone();
 
             painter.rect_filled(
                 Rect::from_x_y_ranges(old_x..=sign_x, clip.y_range()),
@@ -1781,24 +1915,16 @@ fn render_unified(
                             palette.ink,
                         );
                     }
-                    UnifiedDisplayItem::HunkHeader { header } => {
-                        painter.rect_filled(row_rect, 0.0, colors.hunk_bg);
-                        painter.hline(
-                            row_rect.x_range(),
-                            row_rect.top(),
-                            Stroke::new(1.0, palette.line),
-                        );
-                        painter.hline(
-                            row_rect.x_range(),
-                            row_rect.bottom(),
-                            Stroke::new(1.0, palette.line),
-                        );
-                        painter.text(
-                            pos2(row_rect.left() + 12.0, row_rect.center().y),
-                            Align2::LEFT_CENTER,
+                    UnifiedDisplayItem::HunkHeader { header, index } => {
+                        show_hunk_header(
+                            ui,
+                            row_rect,
                             header,
-                            FontId::monospace(11.5),
-                            palette.accent,
+                            *index,
+                            language,
+                            palette,
+                            colors,
+                            hunk_actions.as_mut(),
                         );
                     }
                     UnifiedDisplayItem::CommitMeta { text } => {
@@ -2064,7 +2190,7 @@ fn render_horizontal_scrollbar(
 }
 
 /// Parse a unified diff into paired side-by-side rows with inline word diffs.
-fn parse_unified_diff(diff: &str, default_path: &str) -> ParsedDiff {
+fn parse_unified_diff(diff: &str, default_path: &str, keep_hunk_header: bool) -> ParsedDiff {
     let mut rows: Vec<DiffRow> = Vec::new();
     let mut current_lang = core_syntax::detect_syntax_from_path(Path::new(default_path));
     let mut old_line: usize = 0;
@@ -2148,7 +2274,7 @@ fn parse_unified_diff(diff: &str, default_path: &str) -> ParsedDiff {
             }
             continue;
         }
-        if let Some(rest) = line.strip_prefix("+++ ") {
+        if !in_hunk && let Some(rest) = line.strip_prefix("+++ ") {
             flush_pending(
                 &mut rows,
                 &mut pending_removed,
@@ -2164,15 +2290,16 @@ fn parse_unified_diff(diff: &str, default_path: &str) -> ParsedDiff {
             }
             continue;
         }
-        if line.starts_with("--- ")
-            || line.starts_with("index ")
-            || line.starts_with("old mode ")
-            || line.starts_with("new mode ")
-            || line.starts_with("new file mode ")
-            || line.starts_with("deleted file mode ")
-            || line.starts_with("similarity index ")
-            || line.starts_with("rename from ")
-            || line.starts_with("rename to ")
+        if !in_hunk
+            && (line.starts_with("--- ")
+                || line.starts_with("index ")
+                || line.starts_with("old mode ")
+                || line.starts_with("new mode ")
+                || line.starts_with("new file mode ")
+                || line.starts_with("deleted file mode ")
+                || line.starts_with("similarity index ")
+                || line.starts_with("rename from ")
+                || line.starts_with("rename to "))
         {
             flush_pending(
                 &mut rows,
@@ -2193,10 +2320,11 @@ fn parse_unified_diff(diff: &str, default_path: &str) -> ParsedDiff {
                 old_line = o_start;
                 new_line = n_start;
                 in_hunk = true;
-                hunk_count += 1;
                 rows.push(DiffRow::HunkHeader {
                     header: line.to_owned(),
+                    index: hunk_count,
                 });
+                hunk_count += 1;
                 continue;
             }
         }
@@ -2261,8 +2389,9 @@ fn parse_unified_diff(diff: &str, default_path: &str) -> ParsedDiff {
         if matches!(rows.first(), Some(DiffRow::FileHeader { .. })) {
             rows.remove(0);
         }
-        if hunk_count == 1
-            && let Some(DiffRow::HunkHeader { header }) = rows.first()
+        if !keep_hunk_header
+            && hunk_count == 1
+            && let Some(DiffRow::HunkHeader { header, .. }) = rows.first()
             && (header.starts_with("@@ -1,")
                 || header.starts_with("@@ -0,0 +1,")
                 || header.starts_with("@@ -1 +"))
@@ -2520,7 +2649,7 @@ index 1111111..2222222 100644
 +    let count = 1;
  }
 ";
-        let parsed = parse_unified_diff(diff, "src/lib.rs");
+        let parsed = parse_unified_diff(diff, "src/lib.rs", false);
         assert!(!parsed.multi_file);
         assert_eq!(parsed.change_blocks.len(), 1);
         assert_eq!(parsed.rows.len(), 4);
@@ -2567,7 +2696,7 @@ index 1111111..2222222 100644
         }
         diff.push_str("-old_last();\n+new_last();\n");
 
-        let parsed = parse_unified_diff(&diff, "demo.rs");
+        let parsed = parse_unified_diff(&diff, "demo.rs", false);
         assert!(parsed.has_collapsible_context);
         assert_eq!(parsed.change_blocks.len(), 2);
 

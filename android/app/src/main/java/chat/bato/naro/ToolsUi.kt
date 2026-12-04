@@ -130,6 +130,40 @@ internal fun ToolIcon(type: String, color: Color, size: Dp = 19.dp) {
                     line(12, 20, 12, 4)
                     line(19, 20, 19, 9)
                 }
+                "gauge" -> {
+                    drawArc(
+                        color,
+                        180f,
+                        180f,
+                        false,
+                        Offset(3f, 6f),
+                        Size(18f, 18f),
+                        style = Stroke(1.9f),
+                    )
+                    line(3, 15, 21, 15)
+                    line(12, 15, 16, 10)
+                }
+                "pencil" -> {
+                    poly(4, 20, 5, 15, 16, 4, 20, 8, 9, 19, 4, 20)
+                    line(13, 7, 17, 11)
+                }
+                "archive" -> {
+                    poly(3, 4, 21, 4, 21, 9, 3, 9, 3, 4)
+                    poly(5, 9, 5, 20, 19, 20, 19, 9)
+                    line(10, 13, 14, 13)
+                }
+                "unarchive" -> {
+                    poly(3, 14, 3, 20, 21, 20, 21, 14)
+                    line(12, 16, 12, 4)
+                    poly(7, 9, 12, 4, 17, 9)
+                }
+                "trash" -> {
+                    line(3, 6, 21, 6)
+                    poly(9, 6, 9, 3, 15, 3, 15, 6)
+                    poly(5, 6, 6, 20, 18, 20, 19, 6)
+                    line(10, 10, 10, 16)
+                    line(14, 10, 14, 16)
+                }
                 "refresh" -> {
                     drawArc(
                         color,
@@ -327,7 +361,7 @@ internal fun ToolInput(
                 .padding(12.dp),
         decorationBox = { field ->
             Box {
-                if (value.isEmpty()) Text(hint, fontSize = 16.sp, color = p.muted)
+                if (value.isEmpty()) Text(hint, fontSize = 16.sp, color = p.placeholder)
                 field()
             }
         },

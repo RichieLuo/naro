@@ -1,6 +1,5 @@
 package chat.bato.naro
 
-import android.view.HapticFeedbackConstants
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -11,7 +10,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
@@ -102,51 +100,11 @@ internal fun ChatModels(s: ChatState) {
             }
         }
     }
-    val efforts = s.choice.rows("reasoning_efforts")
+    val efforts =
+        s.choice.rows("reasoning_efforts").filter { it.s("id").isNotEmpty() }.distinctBy { it.s("id") }
     if (efforts.isNotEmpty()) {
-        val view = LocalView.current
         HorizontalDivider(color = p.line)
-        Row {
-            ChatLabel(tr("思考强度"), 13, true, p.muted, Modifier.weight(1f))
-            ChatLabel(
-                tr(efforts.firstOrNull { it.s("id") == s.effectiveEffort }.s("label")),
-                13,
-                true,
-                p.accent,
-            )
-        }
-        fun chooseEffort(i: Int) {
-            val next = efforts[i].s("id")
-            if (next != s.effectiveEffort)
-                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-            s.chooseEffort(next)
-        }
-        if (efforts.size > 1)
-            Slider(
-                value =
-                    efforts
-                        .indexOfFirst { it.s("id") == s.effectiveEffort }
-                        .coerceAtLeast(0)
-                        .toFloat(),
-                onValueChange = { chooseEffort(kotlin.math.round(it).toInt()) },
-                valueRange = 0f..efforts.lastIndex.toFloat(),
-                steps = (efforts.size - 2).coerceAtLeast(0),
-            )
-        Row {
-            efforts.forEachIndexed { i, it ->
-                Box(
-                    Modifier.weight(1f).clickable { chooseEffort(i) }.padding(vertical = 4.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    ChatLabel(
-                        tr(it.s("label").ifBlank { it.s("id") }),
-                        12,
-                        s.effectiveEffort == it.s("id"),
-                        lines = 1,
-                    )
-                }
-            }
-        }
+        ChatEffortControl(efforts, s.effectiveEffort, s::chooseEffort)
     }
 }
 

@@ -102,7 +102,7 @@ fun SessionSidebar(
             val changed =
                 inventory.activity.optInt("title_revision").toString() +
                     inventory.activity.toolObjects("finished").firstOrNull().toolString("id")
-            if (hasNewConversation && !inventory.loading || revision != null && changed != revision) refresh++
+            if (hasNewConversation || revision != null && changed != revision) refresh++
             revision = changed
             delay(2200)
         }
@@ -223,8 +223,8 @@ fun SessionSidebar(
                 },
                 tinted = true,
             )
-            ToolButton("arrow-left", tr("返回会话", "Back to chat", "チャットに戻る"), onClose, filled = true)
             if (phone) ToolButton("search", tr("搜索会话", "Search chats", "会話を検索"), { searchExpanded = true }, filled = true)
+            ToolButton("arrow-left", tr("返回会话", "Back to chat", "チャットに戻る"), onClose, filled = true)
         }
         val hint = tr("搜索会话或目录", "Search chats or folders", "会話やフォルダーを検索")
         if (!phone || searchExpanded) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -258,7 +258,7 @@ fun SessionSidebar(
                         ),
                     decorationBox = { field ->
                         Box {
-                            if (query.isEmpty()) Text(hint, color = p.muted, fontSize = 15.sp)
+                            if (query.isEmpty()) Text(hint, color = p.placeholder, fontSize = 15.sp)
                             field()
                         }
                     },
@@ -298,7 +298,7 @@ fun SessionSidebar(
                         Modifier.heightIn(min = 44.dp)
                             .wrapContentHeight()
                             .clip(CircleShape)
-                            .background(if (active) p.softGreen else p.ink.copy(alpha = .05f))
+                            .background(if (active) p.accent.copy(alpha = .30f) else p.ink.copy(alpha = .05f))
                             .clickable(enabled = !directory.connecting, role = Role.Tab) {
                                 if (!active) {
                                     focus.clearFocus()
@@ -320,7 +320,11 @@ fun SessionSidebar(
                             if (device.name == android.net.Uri.parse(device.address).host || device.name.isBlank()) detail
                             else "${device.name} · $detail"
                         } else device.name.ifBlank { device.address }
-                        Text(label, maxLines = 1, fontSize = 13.sp, color = if (active) p.ink else p.muted)
+                        Text(
+                            label, maxLines = 1, fontSize = 13.sp,
+                            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                            color = if (active) p.ink else p.muted,
+                        )
                     }
                 }
             }
@@ -541,6 +545,7 @@ fun SessionSidebar(
                                     "plus",
                                     tr("新建会话", "New chat", "新しい会話") + " · " + group.title,
                                     {
+                                        expanded[group.key] = true
                                         val engine =
                                             selected?.activeProvider?.ifBlank { selected.provider } ?: "codex"
                                         onSelect(

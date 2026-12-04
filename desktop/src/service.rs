@@ -296,6 +296,8 @@ pub struct FollowUpRequest {
     pub client_message_id: Option<uuid::Uuid>,
     pub prompt: String,
     pub options: Option<ModelOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_enabled: Option<bool>,
     #[serde(default)]
     pub images: Vec<attachments::ImageUpload>,
 }
@@ -317,6 +319,8 @@ pub struct FollowUp {
     pub provider: Option<Provider>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing: Option<crate::routing::TurnRoutingDecision>,
     pub mode: SendMode,
     pub delivery: Delivery,
     pub prompt: String,
@@ -334,6 +338,12 @@ pub struct FollowUp {
     #[serde(skip)]
     options: Option<ModelOptions>,
     #[serde(skip)]
+    routing_enabled: Option<bool>,
+    #[serde(skip)]
+    default_provider: Option<Provider>,
+    #[serde(skip)]
+    default_options: Option<ModelOptions>,
+    #[serde(skip)]
     origin_client_id: Option<String>,
     pub error: Option<String>,
 }
@@ -346,6 +356,8 @@ pub struct Snapshot {
     pub initial_provider: Option<Provider>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_routing: Option<crate::routing::TurnRoutingDecision>,
     pub status: Status,
     pub prompt: String,
     pub output: String,
@@ -385,6 +397,7 @@ pub struct RunReply<'a> {
     pub work: &'a Work,
     pub provider: Option<Provider>,
     pub model: Option<String>,
+    pub routing: Option<crate::routing::TurnRoutingDecision>,
 }
 
 impl RunReply<'_> {
@@ -429,6 +442,7 @@ impl Snapshot {
             work: &self.work,
             provider: self.initial_provider.or(Some(self.run.provider)),
             model: initial_model,
+            routing: self.initial_routing.clone(),
         };
         let mut replies = Vec::new();
         for entry in self
@@ -443,6 +457,7 @@ impl Snapshot {
                 work: &entry.work,
                 provider: entry.provider.or(Some(self.run.provider)),
                 model: entry.model.clone(),
+                routing: entry.routing.clone(),
             };
         }
         current.append_text(&self.draft);
@@ -511,6 +526,8 @@ pub struct RunSummary {
     pub title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing: Option<crate::routing::TurnRoutingDecision>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -561,6 +578,10 @@ struct TurnRunContext {
     clean_prompt: String,
     client_message_id: Option<uuid::Uuid>,
     worktree: Option<String>,
+    default_provider: Provider,
+    default_model: Option<String>,
+    default_reasoning_effort: Option<String>,
+    default_fast_mode: Option<bool>,
     initial_images: Vec<ImageAttachment>,
     initial_local_files: Vec<attachments::LocalAttachment>,
 }
@@ -570,6 +591,11 @@ struct TurnSegmentToPersist {
     model: Option<String>,
     reasoning_effort: Option<String>,
     fast_mode: Option<bool>,
+    default_provider: Provider,
+    default_model: Option<String>,
+    default_reasoning_effort: Option<String>,
+    default_fast_mode: Option<bool>,
+    routing: Option<crate::routing::TurnRoutingDecision>,
     client_message_id: Option<uuid::Uuid>,
     user_text: String,
     local_files: Vec<attachments::LocalAttachment>,
@@ -673,6 +699,348 @@ impl Service {
 
     pub fn models(&self, provider: Provider, refresh: bool) -> Result<ModelCatalog, String> {
         self.0.models.get(provider, refresh, engine::models)
+    }
+
+    pub fn routing_settings(&self) -> Result<crate::routing::RoutingSettingsPayload, String> {
+        Ok(crate::routing::RoutingSettingsPayload {
+            config: crate::settings::task_routing_config()?,
+            presets: crate::routing::preset_intents(),
+        })
+    }
+
+    pub fn save_routing_config(
+        &self,
+        mut config: crate::routing::RoutingConfig,
+    ) -> Result<crate::routing::RoutingConfig, String> {
+        crate::settings::save_task_routing_config(&mut config)?;
+        Ok(config)
+    }
+
+    fn check_routing_target_available(
+        &self,
+        provider: Provider,
+        model: &str,
+    ) -> Result<(), String> {
+        engine::ensure_cli_available(provider)?;
+        let catalog = self.models(provider, false).map_err(|error| {
+            format!("无法校验 {} 模型可用性：{error}", provider.label())
+        })?;
+        if catalog.models.iter().any(|entry| entry.id == model) {
+            Ok(())
+        } else {
+            Err(format!(
+                "模型「{model}」在 {} 中当前不可用",
+                provider.label()
+            ))
+        }
+    }
+
+    fn resolve_turn_routing(
+        &self,
+        routing_enabled: bool,
+        prompt: &str,
+        conversation_id: Option<&str>,
+        default_provider: Provider,
+        default_options: &ModelOptions,
+        cancel: &AtomicBool,
+    ) -> Option<crate::routing::TurnRoutingDecision> {
+        use crate::routing::{
+            ClassifierRuleCandidate, RoutingOutcome, TurnRoutingDecision,
+            build_classifier_context, detect_known_event, validate_classifier_choice,
+        };
+        if !routing_enabled {
+            return None;
+        }
+        let default_model = default_options
+            .model
+            .clone()
+            .filter(|id| !id.eq_ignore_ascii_case("default"));
+        let config = match crate::settings::task_routing_config() {
+            Ok(config) => config,
+            Err(error) => {
+                return Some(TurnRoutingDecision {
+                    enabled: true,
+                    outcome: RoutingOutcome::ClassifierError,
+                    event: None,
+                    rule_id: None,
+                    rule_label: None,
+                    selected_provider: default_provider,
+                    selected_model: default_model.clone(),
+                    default_provider,
+                    default_model,
+                    classifier_provider: None,
+                    classifier_model: None,
+                    classifier_duration_ms: None,
+                    classifier_usage: None,
+                    fallback_reason: Some(format!("读取路由配置失败（{error}），已回退到默认模型")),
+                });
+            }
+        };
+
+        if let Some(event) = detect_known_event(prompt) {
+            let Some(rule) = config.enabled_event_rule(event) else {
+                return Some(TurnRoutingDecision {
+                    enabled: true,
+                    outcome: RoutingOutcome::NoMatch,
+                    event: Some(event),
+                    rule_id: None,
+                    rule_label: None,
+                    selected_provider: default_provider,
+                    selected_model: default_model.clone(),
+                    default_provider,
+                    default_model,
+                    classifier_provider: None,
+                    classifier_model: None,
+                    classifier_duration_ms: None,
+                    classifier_usage: None,
+                    fallback_reason: Some("未配置对应的事件路由规则，已回退到默认模型".into()),
+                });
+            };
+            return Some(match self.check_routing_target_available(rule.provider, &rule.model) {
+                Ok(()) => TurnRoutingDecision {
+                    enabled: true,
+                    outcome: RoutingOutcome::DirectEvent,
+                    event: Some(event),
+                    rule_id: Some(rule.id.clone()),
+                    rule_label: Some(rule.label.clone()),
+                    selected_provider: rule.provider,
+                    selected_model: Some(rule.model.clone()),
+                    default_provider,
+                    default_model,
+                    classifier_provider: None,
+                    classifier_model: None,
+                    classifier_duration_ms: None,
+                    classifier_usage: None,
+                    fallback_reason: None,
+                },
+                Err(reason) => TurnRoutingDecision {
+                    enabled: true,
+                    outcome: RoutingOutcome::TargetUnavailable,
+                    event: Some(event),
+                    rule_id: Some(rule.id.clone()),
+                    rule_label: Some(rule.label.clone()),
+                    selected_provider: default_provider,
+                    selected_model: default_model.clone(),
+                    default_provider,
+                    default_model,
+                    classifier_provider: None,
+                    classifier_model: None,
+                    classifier_duration_ms: None,
+                    classifier_usage: None,
+                    fallback_reason: Some(format!("{reason}，已回退到默认模型")),
+                },
+            });
+        }
+
+        let candidates = config.enabled_intent_rules();
+        if candidates.is_empty() {
+            return Some(TurnRoutingDecision {
+                enabled: true,
+                outcome: RoutingOutcome::NoCandidateRules,
+                event: None,
+                rule_id: None,
+                rule_label: None,
+                selected_provider: default_provider,
+                selected_model: default_model.clone(),
+                default_provider,
+                default_model,
+                classifier_provider: config.classifier.provider,
+                classifier_model: config.classifier.model.clone(),
+                classifier_duration_ms: None,
+                classifier_usage: None,
+                fallback_reason: Some("未配置启用的意图路由规则，已回退到默认模型".into()),
+            });
+        }
+
+        let Some(classifier_provider) = config.classifier.provider else {
+            return Some(TurnRoutingDecision {
+                enabled: true,
+                outcome: RoutingOutcome::ClassifierNotConfigured,
+                event: None,
+                rule_id: None,
+                rule_label: None,
+                selected_provider: default_provider,
+                selected_model: default_model.clone(),
+                default_provider,
+                default_model,
+                classifier_provider: None,
+                classifier_model: config.classifier.model.clone(),
+                classifier_duration_ms: None,
+                classifier_usage: None,
+                fallback_reason: Some("未配置意图判断模型，已回退到默认模型".into()),
+            });
+        };
+        let classifier_model = config.classifier.model.clone();
+
+        if let Err(error) = engine::ensure_cli_available(classifier_provider) {
+            return Some(TurnRoutingDecision {
+                enabled: true,
+                outcome: RoutingOutcome::ClassifierError,
+                event: None,
+                rule_id: None,
+                rule_label: None,
+                selected_provider: default_provider,
+                selected_model: default_model.clone(),
+                default_provider,
+                default_model,
+                classifier_provider: Some(classifier_provider),
+                classifier_model,
+                classifier_duration_ms: Some(0),
+                classifier_usage: None,
+                fallback_reason: Some(format!("意图判断引擎不可用（{error}），已回退到默认模型")),
+            });
+        }
+
+        let recent_context = conversation_id
+            .and_then(|cid| self.recent_turns_for_classifier(cid).ok())
+            .map(|turns| build_classifier_context(&turns, 4, 3000))
+            .unwrap_or_default();
+        let candidate_payloads: Vec<ClassifierRuleCandidate> = candidates
+            .iter()
+            .map(|rule| ClassifierRuleCandidate {
+                id: rule.id.clone(),
+                label: rule.label.clone(),
+                description: if rule.description.trim().is_empty() {
+                    rule.label.clone()
+                } else {
+                    rule.description.clone()
+                },
+            })
+            .collect();
+        let timeout = Duration::from_millis(config.classifier.timeout_ms);
+        match engine::classify::classify_intent(
+            classifier_provider,
+            classifier_model.as_deref(),
+            prompt,
+            &recent_context,
+            &candidate_payloads,
+            timeout,
+            cancel,
+        ) {
+            Ok(result) => {
+                if let Some(rule) =
+                    validate_classifier_choice(result.raw_rule_id.as_deref(), &candidates)
+                {
+                    match self.check_routing_target_available(rule.provider, &rule.model) {
+                        Ok(()) => Some(TurnRoutingDecision {
+                            enabled: true,
+                            outcome: RoutingOutcome::Matched,
+                            event: None,
+                            rule_id: Some(rule.id.clone()),
+                            rule_label: Some(rule.label.clone()),
+                            selected_provider: rule.provider,
+                            selected_model: Some(rule.model.clone()),
+                            default_provider,
+                            default_model,
+                            classifier_provider: Some(classifier_provider),
+                            classifier_model,
+                            classifier_duration_ms: Some(result.duration_ms),
+                            classifier_usage: result.usage,
+                            fallback_reason: None,
+                        }),
+                        Err(reason) => Some(TurnRoutingDecision {
+                            enabled: true,
+                            outcome: RoutingOutcome::TargetUnavailable,
+                            event: None,
+                            rule_id: Some(rule.id.clone()),
+                            rule_label: Some(rule.label.clone()),
+                            selected_provider: default_provider,
+                            selected_model: default_model.clone(),
+                            default_provider,
+                            default_model,
+                            classifier_provider: Some(classifier_provider),
+                            classifier_model,
+                            classifier_duration_ms: Some(result.duration_ms),
+                            classifier_usage: result.usage,
+                            fallback_reason: Some(format!("{reason}，已回退到默认模型")),
+                        }),
+                    }
+                } else {
+                    Some(TurnRoutingDecision {
+                        enabled: true,
+                        outcome: RoutingOutcome::NoMatch,
+                        event: None,
+                        rule_id: None,
+                        rule_label: None,
+                        selected_provider: default_provider,
+                        selected_model: default_model.clone(),
+                        default_provider,
+                        default_model,
+                        classifier_provider: Some(classifier_provider),
+                        classifier_model,
+                        classifier_duration_ms: Some(result.duration_ms),
+                        classifier_usage: result.usage,
+                        fallback_reason: Some("未匹配到路由规则，已回退到默认模型".into()),
+                    })
+                }
+            }
+            Err(error) => {
+                let outcome = match error {
+                    engine::classify::ClassifyError::Timeout { .. } => {
+                        RoutingOutcome::ClassifierTimeout
+                    }
+                    engine::classify::ClassifyError::Failed { .. } => {
+                        RoutingOutcome::ClassifierError
+                    }
+                };
+                Some(TurnRoutingDecision {
+                    enabled: true,
+                    outcome,
+                    event: None,
+                    rule_id: None,
+                    rule_label: None,
+                    selected_provider: default_provider,
+                    selected_model: default_model.clone(),
+                    default_provider,
+                    default_model,
+                    classifier_provider: Some(classifier_provider),
+                    classifier_model,
+                    classifier_duration_ms: Some(error.duration_ms()),
+                    classifier_usage: None,
+                    fallback_reason: Some(format!("{}，已回退到默认模型", error.message())),
+                })
+            }
+        }
+    }
+
+    fn apply_routing_decision(
+        request: &mut TurnRequest,
+        decision: Option<&crate::routing::TurnRoutingDecision>,
+    ) {
+        let Some(decision) = decision else {
+            return;
+        };
+        if !matches!(
+            decision.outcome,
+            crate::routing::RoutingOutcome::Matched | crate::routing::RoutingOutcome::DirectEvent
+        ) {
+            return;
+        }
+        let switched_provider = decision.selected_provider != request.provider;
+        let current_model = request
+            .options
+            .model
+            .as_deref()
+            .filter(|id| !id.eq_ignore_ascii_case("default"));
+        let switched_model = decision.selected_model.as_deref() != current_model;
+        request.provider = decision.selected_provider;
+        request.options.model = decision.selected_model.clone();
+        if switched_provider {
+            request.options.permission_mode = None;
+            request.options.approval_policy = None;
+            request.options.collaboration_mode = None;
+            request.options.reasoning_effort = None;
+            request.options.fast_mode = None;
+            if request.provider == Provider::Codex {
+                request.agent = None;
+            }
+            if request.provider != Provider::Claude {
+                request.worktree = None;
+            }
+        } else if switched_model {
+            request.options.reasoning_effort = None;
+            request.options.fast_mode = None;
+        }
     }
 
     pub fn cached_transcript(&self, conversation_id: &str) -> Option<Transcript> {
@@ -838,7 +1206,13 @@ impl Service {
     ) -> Result<(), String> {
         let provider = request.provider;
         let binding = record.bindings.get(&provider);
-        let handoff = self.build_handoff_prompt(record, provider, binding)?;
+        let is_compact = crate::routing::detect_known_event(prompt)
+            == Some(crate::routing::RoutingEvent::CompactContext);
+        let handoff = if is_compact {
+            None
+        } else {
+            self.build_handoff_prompt(record, provider, binding)?
+        };
         request.session_id = binding.map(|b| b.session_id.clone());
         request.cwd.clone_from(&record.conversation.cwd);
         request.project_id = None;
@@ -890,6 +1264,7 @@ impl Service {
             provider: target_provider,
             title: conv.title.clone(),
             model: model.clone(),
+            routing: None,
         };
         let workspace = workspace::Workspace::resolve(&conv.cwd, &[])
             .unwrap_or_else(|_| workspace::Workspace::fallback(conv.cwd.clone()));
@@ -907,6 +1282,7 @@ impl Service {
                     run: summary.clone(),
                     initial_provider: Some(target_provider),
                     initial_model: model,
+                    initial_routing: None,
                     status: Status::Complete,
                     prompt: prompt.to_owned(),
                     output: String::new(),
@@ -988,45 +1364,20 @@ impl Service {
         }) {
             return Err("Invalid agent name".into());
         }
-        let target_provider = request.provider;
+        let default_provider = request.provider;
+        let default_options = request.options.clone();
+        let default_model = default_options
+            .model
+            .clone()
+            .filter(|id| !id.eq_ignore_ascii_case("default"));
         let requested_worktree = request.worktree.clone();
-        if let Some(name) = request.worktree.as_deref()
-            && (target_provider != Provider::Claude
-                || request.conversation_id.is_some()
-                || !engine::likely_id(name))
-        {
-            return Err(
-                "A worktree requires a new Claude Code session and a simple worktree name".into(),
-            );
-        }
-        if target_provider != Provider::Antigravity {
-            for path in std::mem::take(&mut request.context_files) {
-                request.local_files.push(attachments::LocalAttachment {
-                    path: path.to_string_lossy().into_owned(),
-                    directory: false,
-                });
-            }
-        }
-        if target_provider == Provider::Codex && request.agent.is_some() {
-            return Err("Codex does not expose a session agent selector in this protocol".into());
-        }
         let clean_prompt = request.prompt.trim().to_owned();
-        if target_provider != Provider::Codex {
-            request.options.collaboration_mode = None;
-        }
-        validate_model_options(target_provider, &request.options)?;
 
         if let Some(cmid) = request.client_message_id
             && let Some(existing) = self.find_dedup_run(cmid)
         {
             return Ok(existing);
         }
-
-        let configured_model = request
-            .options
-            .model
-            .clone()
-            .filter(|id| !id.eq_ignore_ascii_case("default"));
 
         // Guard against concurrent starts on the same Naro conversation.
         let _conv_guard = if let Some(cid) = request.conversation_id.as_deref() {
@@ -1049,6 +1400,7 @@ impl Service {
             leases.admit(&candidate, helper_lease_id.as_deref())?;
         }
         let mut created_fresh_conversation = false;
+        let mut initial_routing = None;
         let (conversation_id, project_id, title, conv_worktree) = if helper_run {
             request.project_id = None;
             (
@@ -1066,11 +1418,31 @@ impl Service {
             {
                 return Ok(self.completed_dedup_run(
                     &record.conversation,
-                    target_provider,
+                    default_provider,
                     (cmid, seq),
                     &clean_prompt,
-                    configured_model,
+                    default_model,
                 ));
+            }
+            let effective_routing = request
+                .routing_enabled
+                .unwrap_or(record.conversation.routing_enabled);
+            if let Some(explicit) = request.routing_enabled
+                && explicit != record.conversation.routing_enabled
+            {
+                let _ = self.update_conversation_routing_enabled(&cid, explicit);
+            }
+            if !request.materials_only {
+                let no_cancel = AtomicBool::new(false);
+                initial_routing = self.resolve_turn_routing(
+                    effective_routing,
+                    &clean_prompt,
+                    Some(&cid),
+                    default_provider,
+                    &default_options,
+                    &no_cancel,
+                );
+                Self::apply_routing_decision(&mut request, initial_routing.as_ref());
             }
             self.prepare_conversation_turn(&mut request, &record, &clean_prompt)?;
             (
@@ -1080,6 +1452,25 @@ impl Service {
                 record.conversation.worktree,
             )
         } else {
+            let effective_routing = request.routing_enabled.unwrap_or(false);
+            if !request.materials_only {
+                let no_cancel = AtomicBool::new(false);
+                initial_routing = self.resolve_turn_routing(
+                    effective_routing,
+                    &clean_prompt,
+                    None,
+                    default_provider,
+                    &default_options,
+                    &no_cancel,
+                );
+                Self::apply_routing_decision(&mut request, initial_routing.as_ref());
+            }
+            let target_provider = request.provider;
+            let configured_model = request
+                .options
+                .model
+                .clone()
+                .filter(|id| !id.eq_ignore_ascii_case("default"));
             let project = if let Some(pid) = request.project_id.as_deref() {
                 if let Some(existing) = self.project(pid)? {
                     if !request.cwd.is_absolute() || !request.cwd.is_dir() {
@@ -1103,13 +1494,18 @@ impl Service {
             let record = self.create_conversation(
                 &project.id,
                 &request.cwd,
-                requested_worktree.as_deref(),
+                request.worktree.as_deref(),
                 &initial_title,
                 false,
                 target_provider,
                 configured_model.as_deref(),
                 request.options.reasoning_effort.as_deref(),
                 request.options.fast_mode,
+                effective_routing,
+                default_provider,
+                default_model.as_deref(),
+                default_options.reasoning_effort.as_deref(),
+                default_options.fast_mode,
                 Some(&clean_prompt),
             )?;
             if let Some(mode) = request.options.permission_mode.as_deref() {
@@ -1126,7 +1522,52 @@ impl Service {
             )
         };
 
+        let target_provider = request.provider;
+        if let Some(name) = request.worktree.as_deref()
+            && (target_provider != Provider::Claude
+                || (!created_fresh_conversation && request.conversation_id.is_some())
+                || !engine::likely_id(name))
+        {
+            if created_fresh_conversation && !conversation_id.is_empty() {
+                let _ = self.delete_conversation(&conversation_id);
+            }
+            return Err(
+                "A worktree requires a new Claude Code session and a simple worktree name".into(),
+            );
+        }
+        if target_provider != Provider::Antigravity {
+            for path in std::mem::take(&mut request.context_files) {
+                request.local_files.push(attachments::LocalAttachment {
+                    path: path.to_string_lossy().into_owned(),
+                    directory: false,
+                });
+            }
+        }
+        if target_provider == Provider::Codex && request.agent.is_some() {
+            if created_fresh_conversation && !conversation_id.is_empty() {
+                let _ = self.delete_conversation(&conversation_id);
+            }
+            return Err("Codex does not expose a session agent selector in this protocol".into());
+        }
+        if target_provider != Provider::Codex {
+            request.options.collaboration_mode = None;
+        }
+        if let Err(error) = validate_model_options(target_provider, &request.options) {
+            if created_fresh_conversation && !conversation_id.is_empty() {
+                let _ = self.delete_conversation(&conversation_id);
+            }
+            return Err(error);
+        }
+        let configured_model = request
+            .options
+            .model
+            .clone()
+            .filter(|id| !id.eq_ignore_ascii_case("default"));
+
         if !request.cwd.is_absolute() || !request.cwd.is_dir() {
+            if created_fresh_conversation && !conversation_id.is_empty() {
+                let _ = self.delete_conversation(&conversation_id);
+            }
             return Err("在电脑上选择一个存在的工作目录".into());
         }
 
@@ -1137,6 +1578,7 @@ impl Service {
             project_id,
             provider: target_provider,
             model: configured_model.clone(),
+            routing: initial_routing.clone(),
             title,
         };
         let workspace =
@@ -1161,6 +1603,7 @@ impl Service {
                     run: summary.clone(),
                     initial_provider: Some(target_provider),
                     initial_model: configured_model.clone(),
+                    initial_routing,
                     status: Status::Running,
                     prompt: clean_prompt.clone(),
                     output: String::new(),
@@ -1251,6 +1694,10 @@ impl Service {
             clean_prompt,
             client_message_id: request.client_message_id,
             worktree: conv_worktree,
+            default_provider,
+            default_model,
+            default_reasoning_effort: default_options.reasoning_effort,
+            default_fast_mode: default_options.fast_mode,
             initial_images,
             initial_local_files,
         };
@@ -1608,6 +2055,11 @@ impl Service {
                             model,
                             reasoning_effort: request.options.reasoning_effort.clone(),
                             fast_mode: request.options.fast_mode,
+                            default_provider: ctx.default_provider,
+                            default_model: ctx.default_model.clone(),
+                            default_reasoning_effort: ctx.default_reasoning_effort.clone(),
+                            default_fast_mode: ctx.default_fast_mode,
+                            routing: state.info.initial_routing.clone(),
                             client_message_id: ctx.client_message_id,
                             user_text: ctx.clean_prompt.clone(),
                             local_files: ctx.initial_local_files.clone(),
@@ -1633,11 +2085,35 @@ impl Service {
                             .clone()
                             .or_else(|| state.info.reported_model.clone())
                             .or_else(|| state.info.run.model.clone());
+                        let entry_default_provider = entry
+                            .default_provider
+                            .unwrap_or(ctx.default_provider);
+                        let entry_default_model = entry
+                            .default_options
+                            .as_ref()
+                            .and_then(|o| o.model.clone())
+                            .filter(|id| !id.eq_ignore_ascii_case("default"))
+                            .or_else(|| ctx.default_model.clone());
+                        let entry_default_effort = entry
+                            .default_options
+                            .as_ref()
+                            .and_then(|o| o.reasoning_effort.clone())
+                            .or_else(|| ctx.default_reasoning_effort.clone());
+                        let entry_default_fast = entry
+                            .default_options
+                            .as_ref()
+                            .and_then(|o| o.fast_mode)
+                            .or(ctx.default_fast_mode);
                         segments.push(TurnSegmentToPersist {
                             provider: entry.provider.unwrap_or(request.provider),
                             model,
                             reasoning_effort: request.options.reasoning_effort.clone(),
                             fast_mode: request.options.fast_mode,
+                            default_provider: entry_default_provider,
+                            default_model: entry_default_model,
+                            default_reasoning_effort: entry_default_effort,
+                            default_fast_mode: entry_default_fast,
+                            routing: entry.routing.clone(),
                             client_message_id: entry.client_message_id,
                             user_text: entry.prompt.clone(),
                             local_files: entry.local_files.clone(),
@@ -1675,6 +2151,11 @@ impl Service {
                                 model: seg.model.as_deref(),
                                 reasoning_effort: seg.reasoning_effort.as_deref(),
                                 fast_mode: seg.fast_mode,
+                                default_provider: seg.default_provider,
+                                default_model: seg.default_model.as_deref(),
+                                default_reasoning_effort: seg.default_reasoning_effort.as_deref(),
+                                default_fast_mode: seg.default_fast_mode,
+                                routing: seg.routing.as_ref(),
                                 client_message_id: seg.client_message_id,
                                 user_text: &seg.user_text,
                                 local_files: &seg.local_files,
@@ -1721,10 +2202,12 @@ impl Service {
                     next_index.map(|index| {
                         let next = state.input(index);
                         let next_provider = state.info.follow_ups[index]
-                            .provider
-                            .unwrap_or(request.provider);
+                            .default_provider
+                            .or(state.info.follow_ups[index].provider)
+                            .unwrap_or(ctx.default_provider);
                         let next_client_message_id = state.info.follow_ups[index].client_message_id;
                         let next_options = state.info.follow_ups[index].options.take();
+                        let next_routing_enabled = state.info.follow_ups[index].routing_enabled;
                         let display_model = next_options
                             .as_ref()
                             .and_then(|o| o.model.clone())
@@ -1734,8 +2217,11 @@ impl Service {
                         state.info.follow_ups[index].model = display_model.clone();
                         state.info.run.provider = next_provider;
                         state.info.run.model = display_model;
+                        state.info.run.routing = None;
                         state.mark_sent(index);
-                        state.info.activity = if next_provider != request.provider {
+                        state.info.activity = if next_routing_enabled == Some(true) {
+                            "正在判断任务路由".into()
+                        } else if next_provider != request.provider {
                             format!("正在切换到 {}", next_provider.label())
                         } else {
                             "正在发送队列中的消息".into()
@@ -1744,18 +2230,37 @@ impl Service {
                         state.info.reported_model = None;
                         state.info.model_source = None;
                         state.info.draft.clear();
-                        (next, next_provider, next_options, next_client_message_id)
+                        (
+                            index,
+                            next,
+                            next_provider,
+                            next_options,
+                            next_routing_enabled,
+                            next_client_message_id,
+                        )
                     })
                 };
-                if let Some((next, next_provider, next_options, next_client_message_id)) = next_turn
+                if let Some((
+                    follow_up_idx,
+                    next,
+                    next_default_provider,
+                    next_options,
+                    next_routing_enabled,
+                    next_client_message_id,
+                )) = next_turn
                 {
-                    let prepare_result = (|| -> Result<(), String> {
-                        engine::ensure_cli_available(next_provider)?;
+                    let prepare_result = (|| -> Result<Option<crate::routing::TurnRoutingDecision>, String> {
                         let record = self
                             .conversation_record(&conv_id)?
                             .ok_or("找不到原 Naro 会话，已保留队列消息")?;
-                        request.provider = next_provider;
-                        request.options = next_options.unwrap_or(ModelOptions {
+                        let effective_routing =
+                            next_routing_enabled.unwrap_or(record.conversation.routing_enabled);
+                        if let Some(explicit) = next_routing_enabled
+                            && explicit != record.conversation.routing_enabled
+                        {
+                            let _ = self.update_conversation_routing_enabled(&conv_id, explicit);
+                        }
+                        let default_opts = next_options.unwrap_or(ModelOptions {
                             model: None,
                             reasoning_effort: None,
                             fast_mode: None,
@@ -1763,13 +2268,71 @@ impl Service {
                             approval_policy: None,
                             collaboration_mode: None,
                         });
+                        request.provider = next_default_provider;
+                        request.options = default_opts.clone();
+                        let decision = self.resolve_turn_routing(
+                            effective_routing,
+                            &next.prompt,
+                            Some(&conv_id),
+                            next_default_provider,
+                            &default_opts,
+                            &run.cancel,
+                        );
+                        Self::apply_routing_decision(&mut request, decision.as_ref());
+                        engine::ensure_cli_available(request.provider)?;
                         self.prepare_conversation_turn(&mut request, &record, &next.prompt)?;
-                        Ok(())
+                        Ok(decision)
                     })();
                     match prepare_result {
-                        Ok(()) => {
+                        Ok(decision) => {
+                            let chosen_provider = request.provider;
+                            let chosen_model = request
+                                .options
+                                .model
+                                .clone()
+                                .filter(|id| !id.eq_ignore_ascii_case("default"));
+                            {
+                                let mut state = run.edit(false);
+                                if let Some(entry) = state.info.follow_ups.get_mut(follow_up_idx) {
+                                    entry.provider = Some(chosen_provider);
+                                    entry.model = chosen_model.clone();
+                                    entry.routing = decision.clone();
+                                }
+                                state.info.run.provider = chosen_provider;
+                                state.info.run.model = chosen_model;
+                                state.info.run.routing = decision;
+                                state.info.activity = format!("正在切换到 {}", chosen_provider.label());
+                            }
+                            let (entry_default_model, entry_default_effort, entry_default_fast) = {
+                                let state = run.view.lock().unwrap();
+                                state
+                                    .info
+                                    .follow_ups
+                                    .get(follow_up_idx)
+                                    .and_then(|e| e.default_options.as_ref())
+                                    .map(|o| {
+                                        (
+                                            o.model
+                                                .clone()
+                                                .filter(|id| !id.eq_ignore_ascii_case("default")),
+                                            o.reasoning_effort.clone(),
+                                            o.fast_mode,
+                                        )
+                                    })
+                                    .unwrap_or((None, None, None))
+                            };
                             ctx.clean_prompt = next.prompt;
                             ctx.client_message_id = next_client_message_id;
+                            ctx.default_provider = next_default_provider;
+                            if entry_default_model.is_some() {
+                                ctx.default_model = entry_default_model;
+                            }
+                            if entry_default_effort.is_some() {
+                                ctx.default_reasoning_effort = entry_default_effort;
+                            }
+                            if entry_default_fast.is_some() {
+                                ctx.default_fast_mode = entry_default_fast;
+                            }
                             request.local_files = next.local_files;
                             images = next.images;
                             continue;
@@ -2037,6 +2600,7 @@ impl Run {
             images,
             Vec::new(),
             request.options,
+            request.routing_enabled,
             request.client_message_id,
             None,
         )
@@ -2056,11 +2620,13 @@ impl Run {
             images,
             Vec::new(),
             request.options,
+            request.routing_enabled,
             request.client_message_id,
             origin_client_id,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn follow_up_with_attachments(
         &self,
         mode: SendMode,
@@ -2069,6 +2635,7 @@ impl Run {
         images: Vec<ImageAttachment>,
         local_files: Vec<attachments::LocalAttachment>,
         options: Option<ModelOptions>,
+        routing_enabled: Option<bool>,
         client_message_id: Option<uuid::Uuid>,
     ) -> Result<(), String> {
         self.follow_up_with_attachments_for_client(
@@ -2078,6 +2645,7 @@ impl Run {
             images,
             local_files,
             options,
+            routing_enabled,
             client_message_id,
             None,
         )
@@ -2092,6 +2660,7 @@ impl Run {
         images: Vec<ImageAttachment>,
         local_files: Vec<attachments::LocalAttachment>,
         mut options: Option<ModelOptions>,
+        routing_enabled: Option<bool>,
         client_message_id: Option<uuid::Uuid>,
         origin_client_id: Option<String>,
     ) -> Result<(), String> {
@@ -2111,7 +2680,8 @@ impl Run {
         }
         let active_provider = state.info.run.provider;
         let target_provider = provider.unwrap_or(active_provider);
-        if target_provider != active_provider {
+        let force_queue = target_provider != active_provider || routing_enabled == Some(true);
+        if force_queue {
             mode = SendMode::Queue;
             if let Some(opts) = &mut options
                 && target_provider != Provider::Codex
@@ -2130,7 +2700,7 @@ impl Run {
         if mode == SendMode::Steer && !active_provider.supports_steering() {
             return Err("此引擎支持加入队列，请切换发送方式。".into());
         }
-        if target_provider != active_provider {
+        if target_provider != active_provider && routing_enabled != Some(true) {
             engine::ensure_cli_available(target_provider)?;
         }
         let entries = &state.info.follow_ups;
@@ -2156,11 +2726,13 @@ impl Run {
             .and_then(|o| o.model.clone())
             .filter(|id| !id.eq_ignore_ascii_case("default"));
         let image_start = state.next_image_index;
+        let saved_default_options = options.clone();
         state.info.follow_ups.push(FollowUp {
             id: uuid::Uuid::new_v4().to_string(),
             client_message_id,
             provider: Some(target_provider),
             model: display_model,
+            routing: None,
             mode,
             delivery: Delivery::Pending,
             prompt: prompt.to_owned(),
@@ -2170,6 +2742,9 @@ impl Run {
             output: String::new(),
             work: Work::default(),
             options,
+            routing_enabled,
+            default_provider: Some(target_provider),
+            default_options: saved_default_options,
             origin_client_id,
             error: None,
         });
@@ -2224,8 +2799,10 @@ impl Run {
             .iter()
             .position(|entry| entry.id == message_id)
             .ok_or("队列中找不到这条消息。")?;
-        if entries[index].provider.unwrap_or(active_provider) != active_provider {
-            return Err("发给其他引擎的消息需在当前轮结束后按队列执行。".into());
+        if entries[index].provider.unwrap_or(active_provider) != active_provider
+            || entries[index].routing_enabled == Some(true)
+        {
+            return Err("发给其他引擎或开启任务路由的消息需在当前轮结束后按队列执行。".into());
         }
         if entries[index].mode == SendMode::Steer {
             return Ok(());

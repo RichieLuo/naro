@@ -190,6 +190,11 @@ impl Desktop {
             if let Some(change) = change.filter(|_| index > shown) {
                 render_model_change(ui, &self.models, change);
             }
+            if entry.role == Role::User
+                && let Some(routing) = entry.routing.as_ref()
+            {
+                render_routing_decision(ui, &self.models, routing);
+            }
             ui.push_id(("message", index), |ui| match entry.role {
                 Role::User => {
                     self.thumbnails.show(
@@ -404,6 +409,9 @@ impl Desktop {
                 )
             {
                 render_model_change(ui, &self.models, change);
+            }
+            if let Some(routing) = reply.and_then(|r| r.routing.as_ref()) {
+                render_routing_decision(ui, &self.models, routing);
             }
             ui.push_id((&snapshot.run.id, after), |ui| {
                 let delivery_unconfirmed =
@@ -989,6 +997,66 @@ fn model_change_name<'a>(
         .map(|model| model.label.trim())
         .filter(|label| !label.is_empty())
         .unwrap_or(id)
+}
+
+fn render_routing_decision(
+    ui: &mut Ui,
+    catalogs: &HashMap<Provider, ModelCatalog>,
+    routing: &crate::routing::TurnRoutingDecision,
+) {
+    if !routing.enabled {
+        return;
+    }
+    let palette = Palette::of(ui);
+    let model_name = routing
+        .selected_model
+        .as_deref()
+        .map(|id| {
+            catalogs
+                .get(&routing.selected_provider)
+                .and_then(|catalog| catalog.models.iter().find(|model| model.id == id))
+                .map(|model| model.label.trim())
+                .filter(|label| !label.is_empty())
+                .unwrap_or(id)
+        })
+        .unwrap_or("");
+    let target = if model_name.is_empty() {
+        routing.selected_provider.label().to_owned()
+    } else {
+        format!("{} · {model_name}", routing.selected_provider.label())
+    };
+    let (text, is_fallback) = match routing.outcome {
+        crate::routing::RoutingOutcome::Matched => (
+            format!(
+                "路由命中：{} → {target}",
+                routing.rule_label.as_deref().unwrap_or("")
+            ),
+            false,
+        ),
+        crate::routing::RoutingOutcome::DirectEvent => (
+            format!(
+                "事件命中：{} → {target}",
+                routing.rule_label.as_deref().unwrap_or("压缩上下文")
+            ),
+            false,
+        ),
+        crate::routing::RoutingOutcome::NoMatch => (format!("路由回退（未匹配规则）→ {target}"), true),
+        crate::routing::RoutingOutcome::ClassifierTimeout => (format!("路由回退（分类超时）→ {target}"), true),
+        crate::routing::RoutingOutcome::ClassifierError => (format!("路由回退（分类失败）→ {target}"), true),
+        crate::routing::RoutingOutcome::TargetUnavailable => (format!("路由回退（目标不可用）→ {target}"), true),
+        crate::routing::RoutingOutcome::NoCandidateRules => (format!("路由回退（未配置规则）→ {target}"), true),
+        crate::routing::RoutingOutcome::ClassifierNotConfigured => {
+            (format!("路由回退（未配置判断模型）→ {target}"), true)
+        }
+    };
+    ui.vertical_centered(|ui| {
+        let color = if is_fallback { palette.muted } else { palette.accent };
+        let response = ui.label(RichText::new(text).color(color).size(11.5));
+        if let Some(reason) = routing.fallback_reason.as_deref() {
+            response.on_hover_text(reason);
+        }
+    });
+    ui.add_space(4.);
 }
 
 fn render_model_change(

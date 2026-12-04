@@ -10,6 +10,7 @@ use url::Url;
 // The existing ID keeps desktop preferences and pairing data in the same location.
 pub const STATE_APP_ID: &str = "NaroLink";
 const CLI_PATHS_FILE: &str = "cli-paths.json";
+const TASK_ROUTING_FILE: &str = "task-routing.json";
 const REMOTE_FILE_ACCESS_FILE: &str = "remote-file-access";
 const REMOTE_GIT_ACCESS_FILE: &str = "remote-git-access";
 
@@ -87,6 +88,34 @@ pub fn save_cli_proxy(address: &str) -> Result<(), String> {
         proxy.as_ref().map_or("", Url::as_str).as_bytes(),
     )
     .map_err(|_| "无法保存代理设置，请检查本机数据目录的权限".into())
+}
+
+pub fn task_routing_config() -> Result<crate::routing::RoutingConfig, String> {
+    match fs::read(state_dir()?.join(TASK_ROUTING_FILE)) {
+        Ok(bytes) => {
+            let mut config: crate::routing::RoutingConfig =
+                serde_json::from_slice(&bytes).map_err(|_| "无法读取任务路由设置。".to_owned())?;
+            if config.validate_and_normalize().is_err() {
+                return Ok(crate::routing::RoutingConfig::default());
+            }
+            Ok(config)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            Ok(crate::routing::RoutingConfig::default())
+        }
+        Err(_) => Err("无法读取任务路由设置。".into()),
+    }
+}
+
+pub fn save_task_routing_config(
+    config: &mut crate::routing::RoutingConfig,
+) -> Result<(), String> {
+    config.validate_and_normalize()?;
+    let directory = state_dir()?;
+    let bytes = serde_json::to_vec_pretty(config)
+        .map_err(|_| "无法序列化任务路由设置。".to_owned())?;
+    save_setting(&directory, TASK_ROUTING_FILE, &bytes)
+        .map_err(|_| "无法保存任务路由设置，请检查本机数据目录的权限。".into())
 }
 
 pub fn cli_paths() -> Result<CliPaths, String> {

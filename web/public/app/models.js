@@ -14,6 +14,8 @@ export function createModelsModule({
   modelPreferenceKey,
   notice,
   onCatalogChanged,
+  onOpenRouting,
+  onToggleRouting,
   providers,
   renderControls,
   renderRun,
@@ -130,6 +132,10 @@ export function createModelsModule({
     catalog = catalog ?? models.get(engine);
     if (target.needsModelReselect) return null;
     if (target.model && target.model.toLowerCase() !== "default") return target.model;
+    const defaultEngine = target.data?.default_provider || target.data?.active_provider || target.provider;
+    if (target.routingEnabled && engine === defaultEngine && target.data?.default_model && target.data.default_model.toLowerCase() !== "default") {
+      return target.data.default_model;
+    }
     const activeEngine = target.snapshot?.active_provider || target.data?.active_provider || target.provider;
     const matchesActive = engine === activeEngine;
     const initial = (!target.sessionId && !target.run) || !matchesActive ? catalog?.default_model : null;
@@ -573,9 +579,12 @@ export function createModelsModule({
     const label = selected?.label || id || t((loading && !catalog) || getView().historyPending
       ? "正在读取模型…"
       : (getView().needsModelReselect ? "请重新选择模型" : "选择模型"));
-    const summary = [label, effort && t(effort.label)]
+    const routingEnabled = Boolean(getView().routingEnabled);
+    const summary = [routingEnabled && t("路由"), label, effort && t(effort.label)]
       .filter(Boolean).join(" · ");
     setText($("model-summary"), summary);
+    const trigger = $("models");
+    trigger.dataset.routing = String(routingEnabled);
     const speedToggle = $("model-speed");
     speedToggle.hidden = !selected?.fast_mode;
     if (!speedToggle.hidden) {
@@ -583,7 +592,6 @@ export function createModelsModule({
       speedToggle.title = t(fast ? "快速模式" : "标准速度");
       speedToggle.setAttribute("aria-label", t("快速模式"));
     }
-    const trigger = $("models");
     const description = t("模型设置 · {summary}", {summary});
     if (trigger.title !== description) {
       trigger.title = description;
@@ -598,7 +606,7 @@ export function createModelsModule({
     const needsReselect = getView().needsModelReselect || (catalog && !loading && choices.length && id && !selected ? id : null);
     const options = $("model-options");
     const key = JSON.stringify([getLanguage(), engine, catalog, id, needsReselect,
-      problem, getView().busy]);
+      problem, getView().busy, routingEnabled]);
     if (modelPanelKey === key) {
       updateEffortSelection(options.querySelector(".model-effort"), effort?.id);
       return;
@@ -667,6 +675,30 @@ export function createModelsModule({
     }
     if (selected && !efforts.length && !selected.fast_mode) {
       options.append(element("p", t("此模型由引擎管理思考强度和速度。"), "model-hint"));
+    }
+    if (onToggleRouting || onOpenRouting) {
+      const routingSection = element("div", "", "model-section model-routing-section");
+      const routingRow = element("div", "", "model-routing-row");
+      const toggle = button(t(routingEnabled ? "任务路由：已开启" : "任务路由：已关闭"), "routing-toggle", () => {
+        onToggleRouting?.(!routingEnabled);
+      });
+      toggle.setAttribute("role", "switch");
+      toggle.setAttribute("aria-checked", String(routingEnabled));
+      toggle.dataset.choice = "routing-toggle";
+      routingRow.append(toggle);
+      if (onOpenRouting) {
+        const configure = button(t("配置规则"), "routing-configure", () => {
+          closeComposerSettings();
+          onOpenRouting();
+        });
+        configure.dataset.choice = "routing-configure";
+        routingRow.append(configure);
+      }
+      routingSection.append(routingRow);
+      if (routingEnabled) {
+        routingSection.append(element("p", t("按任务自动选模型；未匹配、失败或不可用时回到当前所选默认模型。"), "model-hint"));
+      }
+      options.append(routingSection);
     }
     if (restore) {
       const controls = [...options.querySelectorAll("button, select")];

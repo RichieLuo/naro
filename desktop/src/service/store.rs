@@ -72,6 +72,16 @@ pub struct NaroConversation {
     pub last_reasoning_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_fast_mode: Option<bool>,
+    #[serde(default)]
+    pub routing_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_provider: Option<Provider>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_fast_mode: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
     #[serde(default)]
@@ -104,6 +114,11 @@ pub struct ConversationPatch {
     pub archived: Option<bool>,
     pub cwd: Option<PathBuf>,
     pub worktree: Option<String>,
+    pub routing_enabled: Option<bool>,
+    pub default_provider: Option<Provider>,
+    pub default_model: Option<String>,
+    pub default_reasoning_effort: Option<String>,
+    pub default_fast_mode: Option<bool>,
 }
 
 #[derive(Clone, Debug)]
@@ -151,6 +166,7 @@ pub(crate) struct StoredTurn {
     user_attachments: Vec<StoredAttachment>,
     pub assistant_text: String,
     pub assistant_work: Work,
+    pub routing: Option<crate::routing::TurnRoutingDecision>,
     pub status: String,
     pub error: Option<String>,
     pub created_at: i64,
@@ -162,6 +178,11 @@ pub(crate) struct NewTurnRecord<'a> {
     pub model: Option<&'a str>,
     pub reasoning_effort: Option<&'a str>,
     pub fast_mode: Option<bool>,
+    pub default_provider: Provider,
+    pub default_model: Option<&'a str>,
+    pub default_reasoning_effort: Option<&'a str>,
+    pub default_fast_mode: Option<bool>,
+    pub routing: Option<&'a crate::routing::TurnRoutingDecision>,
     pub client_message_id: Option<uuid::Uuid>,
     pub user_text: &'a str,
     pub local_files: &'a [LocalAttachment],
@@ -360,6 +381,11 @@ pub(super) fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
              last_model TEXT,
              last_reasoning_effort TEXT,
              last_fast_mode INTEGER,
+             routing_enabled INTEGER NOT NULL DEFAULT 0,
+             default_provider TEXT,
+             default_model TEXT,
+             default_reasoning_effort TEXT,
+             default_fast_mode INTEGER,
              preview TEXT,
              pinned INTEGER NOT NULL DEFAULT 0,
              archived INTEGER NOT NULL DEFAULT 0,
@@ -396,6 +422,7 @@ pub(super) fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
              user_attachments_json TEXT NOT NULL DEFAULT '[]',
              assistant_text TEXT NOT NULL DEFAULT '',
              assistant_work_json TEXT NOT NULL DEFAULT '{}',
+             routing_json TEXT,
              status TEXT NOT NULL DEFAULT 'completed',
              error TEXT,
              created_at INTEGER NOT NULL,
@@ -421,7 +448,30 @@ pub(super) fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
              mode TEXT,
              PRIMARY KEY (scope, provider)
          );",
-    )
+    )?;
+    migrate_columns(conn)
+}
+
+fn ensure_column(conn: &Connection, table: &str, column: &str, definition: &str) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let exists = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .filter_map(Result::ok)
+        .any(|name| name == column);
+    if !exists {
+        conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"), [])?;
+    }
+    Ok(())
+}
+
+fn migrate_columns(conn: &Connection) -> rusqlite::Result<()> {
+    ensure_column(conn, "conversations", "routing_enabled", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(conn, "conversations", "default_provider", "TEXT")?;
+    ensure_column(conn, "conversations", "default_model", "TEXT")?;
+    ensure_column(conn, "conversations", "default_reasoning_effort", "TEXT")?;
+    ensure_column(conn, "conversations", "default_fast_mode", "INTEGER")?;
+    ensure_column(conn, "conversation_turns", "routing_json", "TEXT")?;
+    Ok(())
 }
 
 impl Service {
@@ -680,6 +730,7 @@ impl Service {
         Ok(map)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn create_conversation(
         &self,
         project_id: &str,
@@ -691,6 +742,11 @@ impl Service {
         model: Option<&str>,
         reasoning_effort: Option<&str>,
         fast_mode: Option<bool>,
+        routing_enabled: bool,
+        default_provider: Provider,
+        default_model: Option<&str>,
+        default_reasoning_effort: Option<&str>,
+        default_fast_mode: Option<bool>,
         preview: Option<&str>,
     ) -> Result<ConversationRecord, String> {
         let now = engine::unix_time(SystemTime::now());
@@ -702,8 +758,10 @@ impl Service {
         conn.execute(
             "INSERT INTO conversations
                 (id, project_id, title, named, cwd, worktree, last_provider, last_model,
-                 last_reasoning_effort, last_fast_mode, preview, pinned, archived, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, 0, ?12, ?12)",
+                 last_reasoning_effort, last_fast_mode, routing_enabled,
+                 default_provider, default_model, default_reasoning_effort, default_fast_mode,
+                 preview, pinned, archived, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 0, 0, ?17, ?17)",
             params![
                 &id,
                 project_id,
@@ -715,6 +773,11 @@ impl Service {
                 model,
                 reasoning_effort,
                 fast_mode.map(i64::from),
+                i64::from(routing_enabled),
+                provider_key(default_provider),
+                default_model,
+                default_reasoning_effort,
+                default_fast_mode.map(i64::from),
                 preview.as_deref(),
                 now,
             ],
@@ -760,10 +823,29 @@ impl Service {
         if let Some(worktree) = &patch.worktree {
             conv.worktree = (!worktree.trim().is_empty()).then(|| worktree.trim().to_owned());
         }
+        if let Some(routing_enabled) = patch.routing_enabled {
+            conv.routing_enabled = routing_enabled;
+        }
+        if let Some(default_provider) = patch.default_provider {
+            conv.default_provider = Some(default_provider);
+        }
+        if let Some(default_model) = &patch.default_model {
+            let trimmed = default_model.trim();
+            conv.default_model = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
+        if let Some(default_reasoning_effort) = &patch.default_reasoning_effort {
+            let trimmed = default_reasoning_effort.trim();
+            conv.default_reasoning_effort = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        }
+        if let Some(default_fast_mode) = patch.default_fast_mode {
+            conv.default_fast_mode = Some(default_fast_mode);
+        }
         conv.updated_at = engine::unix_time(SystemTime::now());
         conn.execute(
             "UPDATE conversations
-             SET title = ?2, named = ?3, pinned = ?4, archived = ?5, cwd = ?6, worktree = ?7, updated_at = ?8
+             SET title = ?2, named = ?3, pinned = ?4, archived = ?5, cwd = ?6, worktree = ?7,
+                 routing_enabled = ?8, default_provider = ?9, default_model = ?10,
+                 default_reasoning_effort = ?11, default_fast_mode = ?12, updated_at = ?13
              WHERE id = ?1",
             params![
                 &conv.id,
@@ -773,6 +855,11 @@ impl Service {
                 i64::from(conv.archived),
                 conv.cwd.to_string_lossy().as_ref(),
                 conv.worktree.as_deref(),
+                i64::from(conv.routing_enabled),
+                conv.default_provider.map(provider_key),
+                conv.default_model.as_deref(),
+                conv.default_reasoning_effort.as_deref(),
+                conv.default_fast_mode.map(i64::from),
                 conv.updated_at,
             ],
         )
@@ -940,13 +1027,16 @@ impl Service {
             serde_json::to_string(&stored_attachments).unwrap_or_else(|_| "[]".into());
         let work_json =
             serde_json::to_string(record.assistant_work).unwrap_or_else(|_| "{}".into());
+        let routing_json = record
+            .routing
+            .and_then(|decision| serde_json::to_string(decision).ok());
         let client_id_str = record.client_message_id.map(|id| id.to_string());
         tx.execute(
             "INSERT INTO conversation_turns
                 (conversation_id, turn_seq, provider, native_session_id, model, client_message_id,
                  user_text, user_local_files_json, user_attachments_json,
-                 assistant_text, assistant_work_json, status, error, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                 assistant_text, assistant_work_json, routing_json, status, error, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 conversation_id,
                 next_seq,
@@ -959,6 +1049,7 @@ impl Service {
                 attachments_json,
                 record.assistant_text,
                 work_json,
+                routing_json.as_deref(),
                 record.status,
                 record.error,
                 now,
@@ -974,8 +1065,12 @@ impl Service {
                  last_model = COALESCE(?3, last_model),
                  last_reasoning_effort = COALESCE(?4, last_reasoning_effort),
                  last_fast_mode = COALESCE(?5, last_fast_mode),
-                 preview = COALESCE(preview, ?6),
-                 updated_at = ?7
+                 default_provider = ?6,
+                 default_model = COALESCE(?7, default_model),
+                 default_reasoning_effort = COALESCE(?8, default_reasoning_effort),
+                 default_fast_mode = COALESCE(?9, default_fast_mode),
+                 preview = COALESCE(preview, ?10),
+                 updated_at = ?11
              WHERE id = ?1",
             params![
                 conversation_id,
@@ -983,6 +1078,10 @@ impl Service {
                 record.model,
                 record.reasoning_effort,
                 record.fast_mode.map(i64::from),
+                provider_key(record.default_provider),
+                record.default_model,
+                record.default_reasoning_effort,
+                record.default_fast_mode.map(i64::from),
                 preview.as_deref(),
                 now,
             ],
@@ -1219,6 +1318,7 @@ impl Service {
                     turn_id: Some(format!("turn-{}", turn.turn_seq)),
                     provider: Some(turn.provider),
                     model: turn.model.clone(),
+                    routing: turn.routing.clone(),
                     work: Work::default(),
                 });
             }
@@ -1233,6 +1333,7 @@ impl Service {
                     turn_id: Some(format!("turn-{}", turn.turn_seq)),
                     provider: Some(turn.provider),
                     model: turn.model.clone(),
+                    routing: turn.routing.clone(),
                     work,
                 });
             }
@@ -1362,6 +1463,33 @@ impl Service {
             }
         }
         Ok(ConversationOccurrencesResponse { occurrences })
+    }
+
+    pub(crate) fn update_conversation_routing_enabled(
+        &self,
+        conversation_id: &str,
+        enabled: bool,
+    ) -> Result<(), String> {
+        let db = self.db()?;
+        let conn = db.as_ref().unwrap();
+        conn.execute(
+            "UPDATE conversations SET routing_enabled = ?2 WHERE id = ?1",
+            params![conversation_id, i64::from(enabled)],
+        )
+        .map_err(|_| DB_ERROR)?;
+        Ok(())
+    }
+
+    pub(crate) fn recent_turns_for_classifier(
+        &self,
+        conversation_id: &str,
+    ) -> Result<Vec<(String, String)>, String> {
+        let db = self.db()?;
+        let turns = load_turns(db.as_ref().unwrap(), conversation_id)?;
+        Ok(turns
+            .into_iter()
+            .map(|turn| (turn.user_text, turn.assistant_text))
+            .collect())
     }
 
     pub(crate) fn build_handoff_prompt(
@@ -1741,7 +1869,8 @@ fn load_conversations(
             let mut stmt = conn
                 .prepare(
                     "SELECT id, project_id, title, named, cwd, worktree, last_provider, last_model,
-                            last_reasoning_effort, last_fast_mode, preview, pinned, archived, created_at, updated_at
+                            last_reasoning_effort, last_fast_mode, preview, pinned, archived, created_at, updated_at,
+                            routing_enabled, default_provider, default_model, default_reasoning_effort, default_fast_mode
                      FROM conversations WHERE project_id = ?1
                      ORDER BY pinned DESC, updated_at DESC",
                 )
@@ -1753,7 +1882,8 @@ fn load_conversations(
             let mut stmt = conn
                 .prepare(
                     "SELECT id, project_id, title, named, cwd, worktree, last_provider, last_model,
-                            last_reasoning_effort, last_fast_mode, preview, pinned, archived, created_at, updated_at
+                            last_reasoning_effort, last_fast_mode, preview, pinned, archived, created_at, updated_at,
+                            routing_enabled, default_provider, default_model, default_reasoning_effort, default_fast_mode
                      FROM conversations WHERE project_id = ?1 AND archived = 0
                      ORDER BY pinned DESC, updated_at DESC",
                 )
@@ -1765,7 +1895,8 @@ fn load_conversations(
             let mut stmt = conn
                 .prepare(
                     "SELECT id, project_id, title, named, cwd, worktree, last_provider, last_model,
-                            last_reasoning_effort, last_fast_mode, preview, pinned, archived, created_at, updated_at
+                            last_reasoning_effort, last_fast_mode, preview, pinned, archived, created_at, updated_at,
+                            routing_enabled, default_provider, default_model, default_reasoning_effort, default_fast_mode
                      FROM conversations
                      ORDER BY pinned DESC, updated_at DESC",
                 )
@@ -1777,7 +1908,8 @@ fn load_conversations(
             let mut stmt = conn
                 .prepare(
                     "SELECT id, project_id, title, named, cwd, worktree, last_provider, last_model,
-                            last_reasoning_effort, last_fast_mode, preview, pinned, archived, created_at, updated_at
+                            last_reasoning_effort, last_fast_mode, preview, pinned, archived, created_at, updated_at,
+                            routing_enabled, default_provider, default_model, default_reasoning_effort, default_fast_mode
                      FROM conversations WHERE archived = 0
                      ORDER BY pinned DESC, updated_at DESC",
                 )
@@ -1805,7 +1937,8 @@ fn load_conversation_record(
     let Some(mut conversation) = conn
         .query_row(
             "SELECT id, project_id, title, named, cwd, worktree, last_provider, last_model,
-                    last_reasoning_effort, last_fast_mode, preview, pinned, archived, created_at, updated_at
+                    last_reasoning_effort, last_fast_mode, preview, pinned, archived, created_at, updated_at,
+                    routing_enabled, default_provider, default_model, default_reasoning_effort, default_fast_mode
              FROM conversations WHERE id = ?1",
             [conversation_id],
             row_to_conversation,
@@ -1874,6 +2007,15 @@ fn row_to_conversation(row: &rusqlite::Row<'_>) -> rusqlite::Result<NaroConversa
     let provider_str: String = row.get(6)?;
     let last_provider = parse_provider(&provider_str).unwrap_or(Provider::Codex);
     let fast_mode: Option<i64> = row.get(9)?;
+    let routing_enabled = row.get::<_, i64>(15).unwrap_or(0) != 0;
+    let default_provider = row
+        .get::<_, Option<String>>(16)
+        .ok()
+        .flatten()
+        .and_then(|value| parse_provider(&value));
+    let default_model: Option<String> = row.get(17).ok().flatten();
+    let default_reasoning_effort: Option<String> = row.get(18).ok().flatten();
+    let default_fast_mode: Option<bool> = row.get::<_, Option<i64>>(19).ok().flatten().map(|v| v != 0);
     Ok(NaroConversation {
         id: row.get(0)?,
         project_id: row.get(1)?,
@@ -1886,6 +2028,11 @@ fn row_to_conversation(row: &rusqlite::Row<'_>) -> rusqlite::Result<NaroConversa
         last_model: row.get(7)?,
         last_reasoning_effort: row.get(8)?,
         last_fast_mode: fast_mode.map(|v| v != 0),
+        routing_enabled,
+        default_provider,
+        default_model,
+        default_reasoning_effort,
+        default_fast_mode,
         preview: row.get(10)?,
         pinned: row.get::<_, i64>(11)? != 0,
         archived: row.get::<_, i64>(12)? != 0,
@@ -1900,7 +2047,7 @@ fn load_turns(conn: &Connection, conversation_id: &str) -> Result<Vec<StoredTurn
         .prepare(
             "SELECT turn_seq, provider, native_session_id, model, client_message_id,
                     user_text, user_local_files_json, user_attachments_json,
-                    assistant_text, assistant_work_json, status, error, created_at
+                    assistant_text, assistant_work_json, routing_json, status, error, created_at
              FROM conversation_turns
              WHERE conversation_id = ?1
              ORDER BY turn_seq ASC",
@@ -1919,9 +2066,10 @@ fn load_turns(conn: &Connection, conversation_id: &str) -> Result<Vec<StoredTurn
                 row.get::<_, String>(7)?,
                 row.get::<_, String>(8)?,
                 row.get::<_, String>(9)?,
-                row.get::<_, String>(10)?,
-                row.get::<_, Option<String>>(11)?,
-                row.get::<_, i64>(12)?,
+                row.get::<_, Option<String>>(10)?,
+                row.get::<_, String>(11)?,
+                row.get::<_, Option<String>>(12)?,
+                row.get::<_, i64>(13)?,
             ))
         })
         .map_err(|_| DB_ERROR)?;
@@ -1930,6 +2078,10 @@ fn load_turns(conn: &Connection, conversation_id: &str) -> Result<Vec<StoredTurn
         let Some(provider) = parse_provider(&row.1) else {
             continue;
         };
+        let routing = row
+            .10
+            .as_deref()
+            .and_then(|json| serde_json::from_str(json).ok());
         turns.push(StoredTurn {
             turn_seq: row.0,
             provider,
@@ -1941,9 +2093,10 @@ fn load_turns(conn: &Connection, conversation_id: &str) -> Result<Vec<StoredTurn
             user_attachments: serde_json::from_str(&row.7).unwrap_or_default(),
             assistant_text: row.8,
             assistant_work: serde_json::from_str(&row.9).unwrap_or_default(),
-            status: row.10,
-            error: row.11,
-            created_at: row.12,
+            routing,
+            status: row.11,
+            error: row.12,
+            created_at: row.13,
         });
     }
     Ok(turns)
@@ -1990,6 +2143,7 @@ fn extract_baseline_turns(
                 user_attachments: saved_attachments,
                 assistant_text,
                 assistant_work,
+                routing: None,
                 status: "completed".into(),
                 error: None,
                 created_at: 0,
@@ -2006,6 +2160,7 @@ fn extract_baseline_turns(
                 user_attachments: Vec::new(),
                 assistant_text: current.text.clone(),
                 assistant_work: current.work.clone(),
+                routing: None,
                 status: "completed".into(),
                 error: None,
                 created_at: 0,

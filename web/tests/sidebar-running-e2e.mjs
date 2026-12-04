@@ -60,40 +60,89 @@ try {
         const summary = heading.locator(".running-spinner");
         const existingRow = project.locator(".session").filter({hasText: existing.title});
         const recentRow = project.locator(".session").filter({hasText: recent.title});
-        const shortcuts = page.locator("#running-list .session.running");
+        const shortcuts = page.locator("#attention-list .session.running");
 
-        if (mobile) await summary.waitFor();
-        else await shortcuts.filter({hasText: existing.title}).waitFor();
+        await summary.waitFor();
         assert.equal(await heading.getAttribute("aria-expanded"), "false");
         assert.equal(await existingRow.isVisible(), false);
-        assert.equal(await shortcuts.count(), mobile ? 0 : 2);
+        assert.equal(await shortcuts.count(), 0);
         await heading.click();
         await existingRow.locator(".running-spinner").waitFor();
         assert.equal(await summary.count(), 0);
+        await recentRow.locator(".running-spinner").waitFor();
         if (mobile) {
-          await recentRow.locator(".running-spinner").waitFor();
-          await page.locator("#open-session-search").click();
-          await page.locator("#session-search").fill(existing.title);
-          await recentRow.waitFor({state: "detached"});
+          const search = page.locator("#open-session-search");
+          const searchBounds = await search.boundingBox();
+          const backBounds = await page.locator("#close-drawer").boundingBox();
+          assert.ok(searchBounds.x + searchBounds.width <= backBounds.x, "Search sits to the left of Back");
+          await search.click();
+        }
+        await page.locator("#session-search").fill(existing.title);
+        await recentRow.waitFor({state: "detached"});
+        assert.equal(await shortcuts.count(), 0);
+        await page.locator("#session-search").fill("");
+        await recentRow.waitFor();
+        if (mobile) await page.locator("#cancel-session-search").click();
+
+        conversations = [existing, recent];
+        running = [];
+        await page.locator("#refresh").click();
+        await recentRow.locator(".running-spinner").waitFor({state: "detached"});
+        assert.equal(await recentRow.count(), 1);
+        assert.equal(await existingRow.locator(".running-spinner").count(), 0);
+
+        // Start in the selected project with another engine and hold the catalog
+        // response so the row must first be rendered from the accepted run.
+        const prompt = "Start in the selected project";
+        const submitted = {...newRun, id: "submitted-run", conversation_id: "submitted", title: prompt};
+        let snapshot = {...submitted, prompt, status: "running", replies: [], follow_ups: []};
+        await page.route("**/api/runs", route => route.fulfill({json: submitted}));
+        await page.route("**/api/runs/submitted-run*", route => route.fulfill({json: snapshot}));
+        await project.locator("button.project-new").click();
+        await page.locator("#models").click();
+        await page.locator('.model-engine-choice[data-engine="claude"]').click();
+        await page.locator("#models").click();
+        await page.locator("#prompt").fill(prompt);
+        const pendingCatalog = Promise.withResolvers();
+        const releaseCatalog = Promise.withResolvers();
+        await page.route("**/api/workspace", async route => {
+          pendingCatalog.resolve();
+          await releaseCatalog.promise;
+          await route.continue();
+        }, {times: 1});
+        try {
+          const request = page.waitForRequest(req => req.method() === "POST" && req.url().endsWith("/api/runs"));
+          await page.locator("#compose-action").click();
+          assert.equal((await request).postDataJSON().project_id, "second");
+          if (mobile) await page.locator("#open-drawer").click();
+          const submittedRow = project.locator(".session").filter({hasText: prompt});
+          await submittedRow.locator(".running-spinner").waitFor();
+          assert.equal(await submittedRow.getAttribute("aria-current"), "true");
           assert.equal(await shortcuts.count(), 0);
-          await page.locator("#session-search").fill("");
-          await recentRow.waitFor();
-          await page.locator("#cancel-session-search").click();
-
-          conversations = [existing, recent];
+          await Promise.race([pendingCatalog.promise, page.waitForTimeout(5000).then(() => {
+            throw new Error("Starting the run did not refresh the project catalog");
+          })]);
+          conversations = [...conversations, {...recent, id: submitted.conversation_id, title: prompt}];
+          running = [submitted];
+          releaseCatalog.resolve();
+          await page.waitForFunction(() => !document.getElementById("refresh").disabled);
+          assert.equal(await submittedRow.count(), 1);
+          await submittedRow.locator(".running-spinner").waitFor();
+          snapshot = {...snapshot, status: "complete"};
           running = [];
-          await page.locator("#refresh").click();
-          await recentRow.locator(".running-spinner").waitFor({state: "detached"});
-          assert.equal(await recentRow.count(), 1);
-          assert.equal(await existingRow.locator(".running-spinner").count(), 0);
+          await submittedRow.locator(".running-spinner").waitFor({state: "detached"});
+          assert.equal(await submittedRow.count(), 1);
+        } finally {
+          releaseCatalog.resolve();
+        }
 
-          catalog = [...projects, {id: "third", name: "New project", roots: ["/third"]}];
-          running = [{...newRun, id: "third-run", conversation_id: "third-chat", project_id: "third"}];
-          const newProject = page.locator(".project-heading").filter({hasText: "New project"});
-          await newProject.locator(".running-spinner").waitFor();
-        } else {
-          assert.equal(await shortcuts.count(), 1);
-          assert.equal(await recentRow.count(), 0);
+        catalog = [...projects, {id: "third", name: "New project", roots: ["/third"]}];
+        running = [{...newRun, id: "third-run", conversation_id: "third-chat", project_id: "third"}];
+        const newProject = page.locator(".project-heading").filter({hasText: "New project"});
+        await newProject.locator(".running-spinner").waitFor();
+        if (mobile) {
+          await page.locator("#close-drawer").click();
+          assert.equal(await page.locator("#open-drawer").getAttribute("aria-expanded"), "false");
         }
         console.log(`${name} ${width}px: running conversations stay discoverable within the sidebar`);
         await page.close();

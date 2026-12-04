@@ -374,6 +374,15 @@ fn routes(web: Web) -> Router {
             }),
         )
         .route(
+            "/app/routing.js",
+            get(|| async {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_bytes!("../../web/public/app/routing.js"),
+                )
+            }),
+        )
+        .route(
             "/app/scanner.js",
             get(|| async {
                 asset(
@@ -563,6 +572,7 @@ fn routes(web: Web) -> Router {
         )
         .route("/api/previews/{key}", get(preview))
         .route("/api/models/{provider}", get(models))
+        .route("/api/routing", get(routing_settings).post(save_routing_settings))
         .route(
             "/api/permissions/{provider}",
             get(permission_mode).post(save_permission_mode),
@@ -1513,6 +1523,26 @@ async fn models(
     .await
 }
 
+async fn routing_settings(
+    State(web): State<Web>,
+) -> Result<Json<crate::routing::RoutingSettingsPayload>, ApiError> {
+    blocking(move || web.service.routing_settings()).await
+}
+
+async fn save_routing_settings(
+    State(web): State<Web>,
+    Json(config): Json<crate::routing::RoutingConfig>,
+) -> Result<Json<crate::routing::RoutingSettingsPayload>, ApiError> {
+    blocking(move || {
+        let saved = web.service.save_routing_config(config)?;
+        Ok(crate::routing::RoutingSettingsPayload {
+            config: saved,
+            presets: crate::routing::preset_intents(),
+        })
+    })
+    .await
+}
+
 async fn permission_mode(
     State(web): State<Web>,
     Path(provider): Path<Provider>,
@@ -1704,6 +1734,8 @@ struct LiveReply {
     provider: Option<Provider>,
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    routing: Option<crate::routing::TurnRoutingDecision>,
 }
 
 async fn turn(
@@ -1737,6 +1769,7 @@ fn live_snapshot(web: &Web, cwd: &std::path::Path, snapshot: Snapshot) -> LiveSn
                 rendered,
                 provider: reply.provider,
                 model: reply.model,
+                routing: reply.routing,
             }
         })
         .collect();

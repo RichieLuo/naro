@@ -100,7 +100,7 @@ private fun PairField(value: String, change: (String) -> Unit, label: String, ta
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
         decorationBox = { inner ->
             Box {
-                if (value.isEmpty()) Text(label, color = c.muted, fontSize = 16.sp)
+                if (value.isEmpty()) Text(label, color = c.placeholder, fontSize = 16.sp)
                 inner()
             }
         },

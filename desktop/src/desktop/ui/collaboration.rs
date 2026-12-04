@@ -74,6 +74,7 @@ impl Desktop {
                     provider: d.provider,
                     title: d.title.clone(),
                     model: d.reported_model.clone().or_else(|| d.model.clone()),
+                    routing: None,
                 },
             );
         }

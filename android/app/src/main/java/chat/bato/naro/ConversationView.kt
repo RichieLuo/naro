@@ -35,6 +35,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
@@ -115,6 +116,28 @@ internal fun ChatGlyph(
         contentAlignment = Alignment.Center,
     ) {
         ChatIcon(icon, if (enabled) color else p.muted.copy(alpha = .6f))
+    }
+}
+
+@Composable
+internal fun ConversationToolbarButton(
+    icon: String,
+    label: String,
+    active: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val p = NaroTheme.colors
+    Box(
+        Modifier.minimumInteractiveComponentSize()
+            .size(44.dp)
+            .clip(CircleShape)
+            .background(if (active) p.tint else p.paper)
+            .border(1.dp, if (active) p.tintLine else p.line, CircleShape)
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = label },
+        contentAlignment = Alignment.Center,
+    ) {
+        ChatIcon(icon, if (active) p.accent else p.ink)
     }
 }
 
@@ -337,16 +360,16 @@ fun ConversationScreen(
             Row(
                 Modifier.fillMaxWidth()
                     .heightIn(min = 56.dp)
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                ChatGlyph("menu", tr("打开会话列表"), filled = true) {
+                ConversationToolbarButton("menu", tr("打开会话列表")) {
                     focus.clearFocus()
                     panel = ""
                     onOpenSidebar()
                 }
-                Column(Modifier.weight(1f).padding(horizontal = 5.dp)) {
+                Column(Modifier.weight(1f).padding(horizontal = 7.dp)) {
                     ChatLabel(
                         if (state.fresh) "Naro"
                         else
@@ -366,7 +389,7 @@ fun ConversationScreen(
                         )
                 }
                 if (state.cwd.isNotBlank())
-                    ChatGlyph("git", tr("Git 管理"), filled = true) { onOpenTools("git") }
+                    ConversationToolbarButton("git", tr("Git 管理")) { onOpenTools("git") }
                 if (state.id.isNotBlank())
                     SessionActionMenu(
                         api,
@@ -381,7 +404,7 @@ fun ConversationScreen(
                                 it.entry.optJSONObject("work")?.optJSONObject("context")
                             },
                     )
-                ChatGlyph("plus", tr("新建会话"), filled = true) { onOpenTools("new") }
+                ConversationToolbarButton("plus", tr("新建会话")) { onOpenTools("new") }
             }
             if (LocalSessionInventory.current?.offline == true) {
                 ChatLabel(
@@ -539,7 +562,7 @@ fun ConversationScreen(
                 ) {
                     val hint = tr("输入消息…", "Enter a message…", "メッセージを入力…")
                     val label = tr("消息", "Message", "メッセージ")
-                    if (state.draft.isEmpty()) ChatLabel(hint, 16, color = palette.muted)
+                    if (state.draft.isEmpty()) ChatLabel(hint, 16, color = palette.placeholder)
                     BasicTextField(
                         state.draft,
                         {
