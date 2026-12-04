@@ -204,6 +204,7 @@
             <div class="engine-grid" id="new-engines" role="group" aria-labelledby="engine-heading"></div>
           </section>
           <p class="notice" id="history-notice" role="status" hidden></p>
+          <section class="routing-monitor" id="routing-monitor" aria-label="任务路由视图" hidden></section>
           <div class="messages" id="messages"></div>
           <div class="live" id="live" hidden></div>
           <section id="collaboration-activity" class="collaboration-activity" aria-label="会话帮手活动" hidden></section>
@@ -442,7 +443,7 @@
         </div>
         <div class="settings-field">
           <label data-i18n>任务模型路由</label>
-          <button class="secondary account-action" id="settings-routing" type="button" aria-haspopup="dialog" aria-controls="routing-dialog" data-i18n>配置路由规则</button>
+          <button class="secondary account-action" id="settings-routing" type="button" aria-haspopup="dialog" aria-controls="routing-dialog" data-i18n>配置路由组</button>
           <p data-i18n>按意图或事件在 Codex、Claude Code 和 Antigravity 之间自动选择本轮执行模型。可在会话模型面板单独开关。</p>
         </div>
       </section>
@@ -475,10 +476,31 @@
   <dialog class="app-dialog routing-dialog" id="routing-dialog" aria-labelledby="routing-heading">
     <form class="routing-form" id="routing-form">
       <header class="picker-header">
-        <h2 id="routing-heading" data-i18n>任务模型路由</h2>
+        <h2 id="routing-heading" data-i18n>任务模型路由组</h2>
         <button class="icon" id="routing-close" type="button" aria-label="关闭" data-i18n-attrs="aria-label"><span class="close-mark" aria-hidden="true"></span></button>
       </header>
       <div class="routing-body">
+        <section class="routing-section">
+          <div class="settings-field">
+            <label for="routing-global-group" data-i18n>全局启用路由组</label>
+            <select id="routing-global-group" class="model-select" aria-label="全局启用路由组"></select>
+            <p class="model-hint" data-i18n>选择全局启用的路由组后，所有「跟随全局」的会话都会按此组自动分流；单个会话也可以选择专属路由组或关闭。</p>
+          </div>
+        </section>
+        <section class="routing-section">
+          <div class="routing-group-bar">
+            <div class="routing-group-tabs" id="routing-group-tabs" role="tablist" aria-label="路由组列表"></div>
+            <div class="routing-group-actions">
+              <button class="secondary" id="routing-add-group" type="button" data-i18n>+ 新建路由组</button>
+              <button class="secondary" id="routing-dup-group" type="button" data-i18n>复制</button>
+              <button class="secondary" id="routing-del-group" type="button" data-i18n>删除</button>
+            </div>
+          </div>
+          <div class="settings-field routing-group-name-field">
+            <label for="routing-group-name" data-i18n>当前路由组名称</label>
+            <input id="routing-group-name" type="text" maxlength="80" placeholder="例如：难易分流-GPT">
+          </div>
+        </section>
         <section class="routing-section">
           <div class="routing-classifier-grid">
             <div class="settings-field">
@@ -504,7 +526,7 @@
       </div>
       <footer class="routing-footer">
         <button class="secondary" id="routing-cancel" type="button" data-i18n>取消</button>
-        <button class="primary" id="routing-save" type="submit" data-i18n>保存规则</button>
+        <button class="primary" id="routing-save" type="submit" data-i18n>保存路由组</button>
       </footer>
     </form>
   </dialog>

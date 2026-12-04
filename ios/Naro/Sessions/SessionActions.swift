@@ -248,6 +248,8 @@ private struct SessionActionError: LocalizedError {
 
 private struct SessionActionSheet: View {
     @Environment(\.naroLanguage) private var language
+    @Environment(\.colorScheme) private var colorScheme
+    private var palette: NaroWorkspacePalette { NaroWorkspacePalette(colorScheme) }
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
 
@@ -332,7 +334,11 @@ private struct SessionActionSheet: View {
     private var renameContent: some View {
         Group {
             Section(language("会话名称")) {
-                TextField(language("会话名称"), text: $name)
+                TextField(
+                    language("会话名称"), text: $name,
+                    prompt: Text(language("会话名称")).foregroundColor(palette.placeholder)
+                )
+                    .foregroundStyle(palette.ink)
                     .textInputAutocapitalization(.sentences)
                     .submitLabel(.done)
                     .onChange(of: name) { _, value in

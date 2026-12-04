@@ -258,8 +258,17 @@ private struct ConversationHelperProfileEditor: View {
             ) { profile.selectModel($0.isEmpty ? nil : $0, catalog: catalog) }
 
             Group {
-                TextField(language("成员名称（可选）", "Name (optional)", "メンバー名（任意）"), text: $profile.name)
-                TextField(language("擅长 / 职责（可选）", "Specialty / role (optional)", "得意分野・役割（任意）"), text: $profile.purpose, axis: .vertical)
+                TextField(
+                    language("成员名称（可选）", "Name (optional)", "メンバー名（任意）"), text: $profile.name,
+                    prompt: Text(language("成员名称（可选）", "Name (optional)", "メンバー名（任意）")).foregroundColor(palette.placeholder)
+                )
+                    .foregroundStyle(palette.ink)
+                TextField(
+                    language("擅长 / 职责（可选）", "Specialty / role (optional)", "得意分野・役割（任意）"), text: $profile.purpose,
+                    prompt: Text(language("擅长 / 职责（可选）", "Specialty / role (optional)", "得意分野・役割（任意）")).foregroundColor(palette.placeholder),
+                    axis: .vertical
+                )
+                    .foregroundStyle(palette.ink)
             }
             .font(.subheadline)
             .padding(.horizontal, 10)

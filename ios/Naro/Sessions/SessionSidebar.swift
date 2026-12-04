@@ -196,7 +196,11 @@ struct SessionSidebar: View {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(palette.muted)
                 .accessibilityHidden(true)
-            TextField(language("搜索会话或目录"), text: $query)
+            TextField(
+                language("搜索会话或目录"), text: $query,
+                prompt: Text(language("搜索会话或目录")).foregroundColor(palette.placeholder)
+            )
+                .foregroundStyle(palette.ink)
                 .font(.subheadline)
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
@@ -376,15 +380,10 @@ struct SessionSidebar: View {
             }
         } else {
             let byName = Dictionary(grouping: groups, by: \.name)
-            let pinnedCount = groups.prefix { $0.project?.pinned == true }.count
             if let issue = inventory.issue(provider: "all") {
                 sidebarNote(issue)
             }
             ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
-                if pinnedCount > 0, index == 0 || index == pinnedCount {
-                    sidebarNote(language(index == 0 ? "已置顶项目" : "其他项目"))
-                        .accessibilityAddTraits(.isHeader)
-                }
                 let open = isOpen(group, index: index)
                 let namesakes = byName[group.name] ?? []
                 let path = namesakes.count > 1 ? group.path : ""
@@ -394,12 +393,7 @@ struct SessionSidebar: View {
                     if open {
                         let pinned = group.rows.filter(\.pinned)
                         let rows = pinned + group.rows.filter { !$0.pinned }
-                        ForEach(Array(rows.enumerated()), id: \.element.id) { rowIndex, row in
-                            if !pinned.isEmpty, rowIndex == 0 || rowIndex == pinned.count {
-                                sidebarNote(language(rowIndex == 0 ? "已置顶会话" : "其他会话"))
-                                    .padding(.leading, 16)
-                                    .accessibilityAddTraits(.isHeader)
-                            }
+                        ForEach(rows) { row in
                             let selected = isCurrent(row.choice.target)
                             let run = runningBySession[row.id]
                             let running = run != nil
@@ -408,14 +402,17 @@ struct SessionSidebar: View {
                                 expanded[group.id] = true
                                 onSelect(run ?? row.choice)
                             } label: {
-                                sessionLabel(row.choice.target, updated: row.updated, running: running, statuses: statuses)
+                                sessionLabel(row.choice.target, updated: row.updated, pinned: row.pinned, running: running, statuses: statuses)
                                     .padding(.horizontal, 8)
                                     .frame(minHeight: 44)
                                     .background { selectionFill(selected) }
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
-                            .accessibilityValue(statusDescription(statuses, running: running))
+                            .accessibilityValue([
+                                row.pinned ? language("已置顶") : "",
+                                statusDescription(statuses, running: running)
+                            ].filter { !$0.isEmpty }.joined(separator: " · "))
                             .accessibilityAddTraits(selected ? .isSelected : [])
                             .accessibilityIdentifier("sessions.row." + row.id)
                             .contextMenu {
@@ -499,6 +496,12 @@ struct SessionSidebar: View {
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(palette.muted)
                         .frame(width: 10)
+                    if group.project?.pinned == true {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(palette.muted)
+                            .accessibilityHidden(true)
+                    }
                     Image(systemName: "folder")
                         .font(.subheadline)
                         .foregroundStyle(palette.muted)
@@ -522,8 +525,11 @@ struct SessionSidebar: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityValue([state, statusDescription(statuses, running: running)]
-                .filter { !$0.isEmpty }.joined(separator: " · "))
+            .accessibilityValue([
+                state,
+                group.project?.pinned == true ? language("已置顶") : "",
+                statusDescription(statuses, running: running)
+            ].filter { !$0.isEmpty }.joined(separator: " · "))
             .accessibilityIdentifier("sessions.group." + group.id)
             .contextMenu {
                 if let project = group.project {
@@ -593,23 +599,72 @@ struct SessionSidebar: View {
     }
 
     private func sessionLabel(
-        _ target: ConversationTarget, updated: Date? = nil, running: Bool, statuses: Set<SessionAttentionStatus>
+        _ target: ConversationTarget, updated: Date? = nil, pinned: Bool = false,
+        running: Bool, statuses: Set<SessionAttentionStatus>
     ) -> some View {
-        HStack {
+        let providers = sessionProviders(target)
+        return HStack {
             VStack(alignment: .leading, spacing: 4) {
-                Text(target.title.isEmpty ? language("未命名会话") : target.title)
-                    .font(.subheadline.weight(.medium))
-                    .lineLimit(1)
-                if let updated {
-                    Text(updated, format: .dateTime.month(.abbreviated).day())
-                        .font(.caption)
-                        .foregroundStyle(palette.muted)
+                HStack(spacing: 4) {
+                    if pinned {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(palette.muted)
+                            .accessibilityHidden(true)
+                    }
+                    Text(target.title.isEmpty ? language("未命名会话") : target.title)
+                        .font(.subheadline.weight(.medium))
                         .lineLimit(1)
+                }
+                HStack(spacing: 6) {
+                    ForEach(providers, id: \.self) { provider in
+                        providerLogo(provider)
+                    }
+                    if let updated {
+                        Text(updated, format: .dateTime.month(.abbreviated).day())
+                            .font(.caption)
+                            .foregroundStyle(palette.muted)
+                            .lineLimit(1)
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             statusBadges(statuses)
             if running { runningIndicator }
+        }
+    }
+
+    private func sessionProviders(_ target: ConversationTarget) -> [String] {
+        let active = target.activeProvider.flatMap { $0.isEmpty ? nil : $0 } ?? target.provider
+        let providers = target.linkedProviders.count > 1 ? target.linkedProviders : [active]
+        var seen = Set<String>()
+        return providers.filter { !$0.isEmpty && seen.insert($0).inserted }
+    }
+
+    @ViewBuilder private func providerLogo(_ provider: String) -> some View {
+        let name = SessionInventory.providerName(provider)
+        let asset: String? = switch provider {
+        case "codex": "ProviderOpenAI"
+        case "claude": "ProviderClaude"
+        case "antigravity": "ProviderAntigravity"
+        default: nil
+        }
+        if let asset {
+            Image(asset)
+                .renderingMode(provider == "codex" ? .template : .original)
+                .resizable()
+                .scaledToFit()
+                .frame(width: 14, height: 14)
+                .foregroundStyle(palette.ink)
+                .help(name)
+                .accessibilityLabel(name)
+                .accessibilityIdentifier("sessions.provider." + provider)
+        } else {
+            Text(name)
+                .font(.caption)
+                .foregroundStyle(palette.muted)
+                .lineLimit(1)
+                .help(name)
         }
     }
 

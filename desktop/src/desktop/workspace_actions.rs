@@ -499,17 +499,29 @@ impl Desktop {
     }
 
     pub(super) fn open_settings(&mut self) {
+        let mut config = settings::task_routing_config()
+            .unwrap_or_else(|_| self.routing_config.clone());
+        if config.groups.is_empty() {
+            config.groups.push(crate::routing::RoutingGroup::default());
+        }
+        let selected_id = config
+            .active_group_id
+            .clone()
+            .or_else(|| config.groups.first().map(|g| g.id.clone()));
+        let timeout_ms = selected_id
+            .as_deref()
+            .and_then(|id| config.group(id))
+            .map(|g| g.classifier.timeout_ms)
+            .unwrap_or(crate::routing::DEFAULT_CLASSIFIER_TIMEOUT_MS);
         let mut page = SettingsPage {
             remote_file_access: settings::remote_file_access(),
             remote_git_access: settings::remote_git_access(),
             routing_presets: crate::routing::preset_intents(),
-            routing_timeout_text: crate::routing::DEFAULT_CLASSIFIER_TIMEOUT_MS.to_string(),
+            routing_selected_group_id: selected_id,
+            routing_timeout_text: timeout_ms.to_string(),
+            routing_config: config,
             ..SettingsPage::default()
         };
-        if let Ok(config) = settings::task_routing_config() {
-            page.routing_timeout_text = config.classifier.timeout_ms.to_string();
-            page.routing_config = config;
-        }
         match settings::cli_proxy() {
             Ok(Some(proxy)) => page.proxy_address = proxy.to_string(),
             Ok(None) => {}
@@ -530,17 +542,32 @@ impl Desktop {
         self.settings_page = Some(page);
     }
 
+    pub(super) fn load_routing_settings(&mut self, ctx: &egui::Context) {
+        self.background(ctx, |workspace| {
+            Update::RoutingSettings(workspace.routing_settings())
+        });
+    }
+
     pub(super) fn open_routing_settings(&mut self, ctx: &egui::Context) {
+        let current_effective_gid = self.effective_routing_group().map(|g| g.id.clone());
         self.open_settings();
         if let Some(page) = &mut self.settings_page {
             page.tab = ui::SettingsTab::Session;
+            // Pre-select the conversation's effective routing group if any.
+            let target_gid = current_effective_gid
+                .or_else(|| page.routing_config.active_group_id.clone())
+                .or_else(|| page.routing_config.groups.first().map(|g| g.id.clone()));
+            if let Some(gid) = target_gid {
+                page.routing_selected_group_id = Some(gid.clone());
+                if let Some(group) = page.routing_config.group(&gid) {
+                    page.routing_timeout_text = group.classifier.timeout_ms.to_string();
+                }
+            }
         }
         for provider in Provider::ALL {
             self.load_models(ctx, provider, false);
         }
-        self.background(ctx, |workspace| {
-            Update::RoutingSettings(workspace.routing_settings())
-        });
+        self.load_routing_settings(ctx);
     }
 
     pub(super) fn save_routing_settings(&mut self, ctx: &egui::Context) {
@@ -550,8 +577,15 @@ impl Desktop {
         if page.routing_saving {
             return;
         }
-        if let Ok(ms) = page.routing_timeout_text.trim().parse::<u64>() {
-            page.routing_config.classifier.timeout_ms = ms;
+        if let Some(gid) = page.routing_selected_group_id.as_deref()
+            && let Some(group) = page
+                .routing_config
+                .groups
+                .iter_mut()
+                .find(|g| g.id == gid)
+            && let Ok(ms) = page.routing_timeout_text.trim().parse::<u64>()
+        {
+            group.classifier.timeout_ms = ms;
         }
         let config = page.routing_config.clone();
         page.routing_saving = true;

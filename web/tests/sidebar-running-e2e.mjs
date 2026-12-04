@@ -31,7 +31,7 @@ const server = createServer(async (req, res) => {
   }
   try {
     const file = pathname === "/" ? "index.html" : pathname.slice(1);
-    const mime = {".html": "text/html", ".js": "text/javascript", ".json": "application/json", ".css": "text/css"};
+    const mime = {".html": "text/html", ".js": "text/javascript", ".json": "application/json", ".css": "text/css", ".png": "image/png"};
     res.setHeader("Content-Type", mime[path.extname(file)] ?? "application/octet-stream");
     res.end(await readFile(new URL(file, root)));
   } catch {
@@ -70,6 +70,22 @@ try {
         await existingRow.locator(".running-spinner").waitFor();
         assert.equal(await summary.count(), 0);
         await recentRow.locator(".running-spinner").waitFor();
+        for (const [row, provider, label] of [[existingRow, "codex", "Codex"], [recentRow, "claude", "Claude Code"]]) {
+          const logo = row.locator(`img.provider-logo[data-provider="${provider}"]`);
+          await logo.waitFor();
+          assert.equal(await logo.getAttribute("title"), label);
+          assert.match(await row.getAttribute("aria-label"), new RegExp(label));
+          assert.equal(await row.locator(".session-subtitle").textContent(), "", "Provider names are replaced by logos");
+          await logo.evaluate(image => image.decode());
+          const bounds = await logo.boundingBox();
+          assert.equal(bounds.width, 14);
+          assert.equal(bounds.height, 14);
+        }
+        await page.evaluate(() => window.naroAppearance.set("dark"));
+        assert.equal(await existingRow.locator(".provider-logo").evaluate(image => getComputedStyle(image).filter), "invert(1)");
+        assert.equal(await recentRow.locator(".provider-logo").evaluate(image => getComputedStyle(image).filter), "none");
+        await page.evaluate(() => window.naroAppearance.set("light"));
+        assert.equal(await existingRow.locator(".provider-logo").evaluate(image => getComputedStyle(image).filter), "none");
         if (mobile) {
           const search = page.locator("#open-session-search");
           const searchBounds = await search.boundingBox();

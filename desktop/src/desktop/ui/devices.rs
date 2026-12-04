@@ -146,7 +146,7 @@ impl QuestionDraft {
                 ui,
                 TextEdit::singleline(&mut self.custom)
                     .desired_width(f32::INFINITY)
-                    .hint_text(language.text("输入答案")),
+                    .hint_text(input::hint_text(language.text("输入答案"))),
                 question.secret,
             );
         }
@@ -769,7 +769,7 @@ impl Desktop {
                             ui,
                             language.text("中继服务器地址"),
                             TextEdit::singleline(&mut self.relay_url)
-                                .hint_text(account::DEFAULT_RELAY_URL),
+                                .hint_text(input::hint_text(account::DEFAULT_RELAY_URL)),
                         );
                         if let Err(error) = normalized {
                             ui.label(RichText::new(language.text(&error)).color(palette.danger));
@@ -1295,7 +1295,7 @@ pub(super) fn invite_connection_form(ui: &mut Ui, invite: &mut String, enabled: 
                 ui,
                 language.text("邀请链接"),
                 TextEdit::singleline(invite)
-                    .hint_text(language.text("粘贴目标电脑的邀请链接")),
+                    .hint_text(input::hint_text(language.text("粘贴目标电脑的邀请链接"))),
             );
             ui.add_space(6.);
             let can_submit = enabled && !invite.trim().is_empty();

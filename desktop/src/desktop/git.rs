@@ -4,6 +4,7 @@ mod conflict;
 use super::{
     Language,
     git_diff::{DiffModalContext, DiffModalOutcome, DiffModalState, show_diff_modal},
+    input,
     style::{Icon, Palette, show_side_panel, solid, surface},
 };
 use crate::git::{
@@ -783,7 +784,7 @@ impl GitPanel {
                         ui.add(
                             TextEdit::singleline(name)
                                 .desired_width(f32::INFINITY)
-                                .hint_text(language.text("输入新分支名称")),
+                                .hint_text(input::hint_text(language.text("输入新分支名称"))),
                         );
                     }
                     BranchDialog::Merge { branch, into } => {
@@ -878,7 +879,7 @@ impl GitPanel {
                     .desired_rows(2)
                     .desired_width(f32::INFINITY)
                     .font(FontId::proportional(13.))
-                    .hint_text(language.text("输入提交信息…")),
+                    .hint_text(input::hint_text(language.text("输入提交信息…"))),
             );
             ui.horizontal(|ui| {
                 ui.add_enabled(
@@ -1365,7 +1366,7 @@ impl GitPanel {
                         can_edit,
                         TextEdit::singleline(&mut self.new_branch)
                             .desired_width(f32::INFINITY)
-                            .hint_text(language.text("输入新分支名称")),
+                            .hint_text(input::hint_text(language.text("输入新分支名称"))),
                     );
                     let enter =
                         resp.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));

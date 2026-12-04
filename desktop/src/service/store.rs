@@ -74,6 +74,10 @@ pub struct NaroConversation {
     pub last_fast_mode: Option<bool>,
     #[serde(default)]
     pub routing_enabled: bool,
+    #[serde(default)]
+    pub routing_mode: crate::routing::SessionRoutingMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_group_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_provider: Option<Provider>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -115,6 +119,8 @@ pub struct ConversationPatch {
     pub cwd: Option<PathBuf>,
     pub worktree: Option<String>,
     pub routing_enabled: Option<bool>,
+    pub routing_mode: Option<crate::routing::SessionRoutingMode>,
+    pub routing_group_id: Option<String>,
     pub default_provider: Option<Provider>,
     pub default_model: Option<String>,
     pub default_reasoning_effort: Option<String>,
@@ -382,6 +388,8 @@ pub(super) fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
              last_reasoning_effort TEXT,
              last_fast_mode INTEGER,
              routing_enabled INTEGER NOT NULL DEFAULT 0,
+             routing_mode TEXT NOT NULL DEFAULT 'inherit',
+             routing_group_id TEXT,
              default_provider TEXT,
              default_model TEXT,
              default_reasoning_effort TEXT,
@@ -466,6 +474,8 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, definition: &str)
 
 fn migrate_columns(conn: &Connection) -> rusqlite::Result<()> {
     ensure_column(conn, "conversations", "routing_enabled", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(conn, "conversations", "routing_mode", "TEXT NOT NULL DEFAULT 'inherit'")?;
+    ensure_column(conn, "conversations", "routing_group_id", "TEXT")?;
     ensure_column(conn, "conversations", "default_provider", "TEXT")?;
     ensure_column(conn, "conversations", "default_model", "TEXT")?;
     ensure_column(conn, "conversations", "default_reasoning_effort", "TEXT")?;
@@ -742,7 +752,8 @@ impl Service {
         model: Option<&str>,
         reasoning_effort: Option<&str>,
         fast_mode: Option<bool>,
-        routing_enabled: bool,
+        routing_mode: crate::routing::SessionRoutingMode,
+        routing_group_id: Option<&str>,
         default_provider: Provider,
         default_model: Option<&str>,
         default_reasoning_effort: Option<&str>,
@@ -753,15 +764,21 @@ impl Service {
         let id = uuid::Uuid::new_v4().to_string();
         let title = engine::short(title, 150);
         let preview = preview.map(|text| engine::short(text, 300));
+        let routing_enabled = routing_mode == crate::routing::SessionRoutingMode::Group;
+        let group_id = (routing_mode == crate::routing::SessionRoutingMode::Group)
+            .then_some(routing_group_id)
+            .flatten()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let db = self.db()?;
         let conn = db.as_ref().unwrap();
         conn.execute(
             "INSERT INTO conversations
                 (id, project_id, title, named, cwd, worktree, last_provider, last_model,
-                 last_reasoning_effort, last_fast_mode, routing_enabled,
+                 last_reasoning_effort, last_fast_mode, routing_enabled, routing_mode, routing_group_id,
                  default_provider, default_model, default_reasoning_effort, default_fast_mode,
                  preview, pinned, archived, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, 0, 0, ?17, ?17)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, 0, 0, ?19, ?19)",
             params![
                 &id,
                 project_id,
@@ -774,6 +791,8 @@ impl Service {
                 reasoning_effort,
                 fast_mode.map(i64::from),
                 i64::from(routing_enabled),
+                routing_mode.as_str(),
+                group_id,
                 provider_key(default_provider),
                 default_model,
                 default_reasoning_effort,
@@ -823,8 +842,34 @@ impl Service {
         if let Some(worktree) = &patch.worktree {
             conv.worktree = (!worktree.trim().is_empty()).then(|| worktree.trim().to_owned());
         }
-        if let Some(routing_enabled) = patch.routing_enabled {
+        if let Some(routing_mode) = patch.routing_mode {
+            conv.routing_mode = routing_mode;
+            conv.routing_enabled = routing_mode == crate::routing::SessionRoutingMode::Group;
+            if routing_mode != crate::routing::SessionRoutingMode::Group {
+                conv.routing_group_id = None;
+            }
+        } else if let Some(routing_enabled) = patch.routing_enabled {
             conv.routing_enabled = routing_enabled;
+            conv.routing_mode = if routing_enabled {
+                crate::routing::SessionRoutingMode::Group
+            } else {
+                crate::routing::SessionRoutingMode::Off
+            };
+            if !routing_enabled {
+                conv.routing_group_id = None;
+            }
+        }
+        if let Some(group_id) = &patch.routing_group_id {
+            let trimmed = group_id.trim();
+            if trimmed.is_empty() {
+                conv.routing_group_id = None;
+            } else {
+                conv.routing_group_id = Some(trimmed.to_owned());
+                if patch.routing_mode.is_none() {
+                    conv.routing_mode = crate::routing::SessionRoutingMode::Group;
+                    conv.routing_enabled = true;
+                }
+            }
         }
         if let Some(default_provider) = patch.default_provider {
             conv.default_provider = Some(default_provider);
@@ -844,8 +889,9 @@ impl Service {
         conn.execute(
             "UPDATE conversations
              SET title = ?2, named = ?3, pinned = ?4, archived = ?5, cwd = ?6, worktree = ?7,
-                 routing_enabled = ?8, default_provider = ?9, default_model = ?10,
-                 default_reasoning_effort = ?11, default_fast_mode = ?12, updated_at = ?13
+                 routing_enabled = ?8, routing_mode = ?9, routing_group_id = ?10,
+                 default_provider = ?11, default_model = ?12,
+                 default_reasoning_effort = ?13, default_fast_mode = ?14, updated_at = ?15
              WHERE id = ?1",
             params![
                 &conv.id,
@@ -856,6 +902,8 @@ impl Service {
                 conv.cwd.to_string_lossy().as_ref(),
                 conv.worktree.as_deref(),
                 i64::from(conv.routing_enabled),
+                conv.routing_mode.as_str(),
+                conv.routing_group_id.as_deref(),
                 conv.default_provider.map(provider_key),
                 conv.default_model.as_deref(),
                 conv.default_reasoning_effort.as_deref(),
@@ -1465,16 +1513,23 @@ impl Service {
         Ok(ConversationOccurrencesResponse { occurrences })
     }
 
-    pub(crate) fn update_conversation_routing_enabled(
+    pub(crate) fn update_conversation_routing(
         &self,
         conversation_id: &str,
-        enabled: bool,
+        mode: crate::routing::SessionRoutingMode,
+        group_id: Option<&str>,
     ) -> Result<(), String> {
+        let enabled = mode == crate::routing::SessionRoutingMode::Group;
+        let group_id = enabled
+            .then_some(group_id)
+            .flatten()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let db = self.db()?;
         let conn = db.as_ref().unwrap();
         conn.execute(
-            "UPDATE conversations SET routing_enabled = ?2 WHERE id = ?1",
-            params![conversation_id, i64::from(enabled)],
+            "UPDATE conversations SET routing_enabled = ?2, routing_mode = ?3, routing_group_id = ?4 WHERE id = ?1",
+            params![conversation_id, i64::from(enabled), mode.as_str(), group_id],
         )
         .map_err(|_| DB_ERROR)?;
         Ok(())
@@ -1870,7 +1925,8 @@ fn load_conversations(
                 .prepare(
                     "SELECT id, project_id, title, named, cwd, worktree, last_provider, last_model,
                             last_reasoning_effort, last_fast_mode, preview, pinned, archived, created_at, updated_at,
-                            routing_enabled, default_provider, default_model, default_reasoning_effort, default_fast_mode
+                            routing_enabled, default_provider, default_model, default_reasoning_effort, default_fast_mode,
+                            routing_mode, routing_group_id
                      FROM conversations WHERE project_id = ?1
                      ORDER BY pinned DESC, updated_at DESC",
                 )
@@ -1883,7 +1939,8 @@ fn load_conversations(
                 .prepare(
                     "SELECT id, project_id, title, named, cwd, worktree, last_provider, last_model,
                             last_reasoning_effort, last_fast_mode, preview, pinned, archived, created_at, updated_at,
-                            routing_enabled, default_provider, default_model, default_reasoning_effort, default_fast_mode
+                            routing_enabled, default_provider, default_model, default_reasoning_effort, default_fast_mode,
+                            routing_mode, routing_group_id
                      FROM conversations WHERE project_id = ?1 AND archived = 0
                      ORDER BY pinned DESC, updated_at DESC",
                 )
@@ -1896,7 +1953,8 @@ fn load_conversations(
                 .prepare(
                     "SELECT id, project_id, title, named, cwd, worktree, last_provider, last_model,
                             last_reasoning_effort, last_fast_mode, preview, pinned, archived, created_at, updated_at,
-                            routing_enabled, default_provider, default_model, default_reasoning_effort, default_fast_mode
+                            routing_enabled, default_provider, default_model, default_reasoning_effort, default_fast_mode,
+                            routing_mode, routing_group_id
                      FROM conversations
                      ORDER BY pinned DESC, updated_at DESC",
                 )
@@ -1909,7 +1967,8 @@ fn load_conversations(
                 .prepare(
                     "SELECT id, project_id, title, named, cwd, worktree, last_provider, last_model,
                             last_reasoning_effort, last_fast_mode, preview, pinned, archived, created_at, updated_at,
-                            routing_enabled, default_provider, default_model, default_reasoning_effort, default_fast_mode
+                            routing_enabled, default_provider, default_model, default_reasoning_effort, default_fast_mode,
+                            routing_mode, routing_group_id
                      FROM conversations WHERE archived = 0
                      ORDER BY pinned DESC, updated_at DESC",
                 )
@@ -1938,7 +1997,8 @@ fn load_conversation_record(
         .query_row(
             "SELECT id, project_id, title, named, cwd, worktree, last_provider, last_model,
                     last_reasoning_effort, last_fast_mode, preview, pinned, archived, created_at, updated_at,
-                    routing_enabled, default_provider, default_model, default_reasoning_effort, default_fast_mode
+                    routing_enabled, default_provider, default_model, default_reasoning_effort, default_fast_mode,
+                    routing_mode, routing_group_id
              FROM conversations WHERE id = ?1",
             [conversation_id],
             row_to_conversation,
@@ -2016,6 +2076,21 @@ fn row_to_conversation(row: &rusqlite::Row<'_>) -> rusqlite::Result<NaroConversa
     let default_model: Option<String> = row.get(17).ok().flatten();
     let default_reasoning_effort: Option<String> = row.get(18).ok().flatten();
     let default_fast_mode: Option<bool> = row.get::<_, Option<i64>>(19).ok().flatten().map(|v| v != 0);
+    let raw_mode = row
+        .get::<_, Option<String>>(20)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "inherit".into());
+    let mut routing_mode = crate::routing::SessionRoutingMode::parse(&raw_mode);
+    let routing_group_id: Option<String> = row
+        .get::<_, Option<String>>(21)
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    if routing_mode == crate::routing::SessionRoutingMode::Inherit && routing_enabled {
+        routing_mode = crate::routing::SessionRoutingMode::Group;
+    }
     Ok(NaroConversation {
         id: row.get(0)?,
         project_id: row.get(1)?,
@@ -2029,6 +2104,8 @@ fn row_to_conversation(row: &rusqlite::Row<'_>) -> rusqlite::Result<NaroConversa
         last_reasoning_effort: row.get(8)?,
         last_fast_mode: fast_mode.map(|v| v != 0),
         routing_enabled,
+        routing_mode,
+        routing_group_id,
         default_provider,
         default_model,
         default_reasoning_effort,

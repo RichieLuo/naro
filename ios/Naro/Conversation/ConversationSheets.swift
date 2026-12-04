@@ -2,6 +2,8 @@ import SwiftUI
 
 struct ConversationSetupSheet: View {
     @Environment(\.naroLanguage) private var language
+    @Environment(\.colorScheme) private var colorScheme
+    private var palette: NaroWorkspacePalette { NaroWorkspacePalette(colorScheme) }
     @Environment(\.dismiss) private var dismiss
     let model: ConversationModel
     let inventory: SessionInventory?
@@ -131,7 +133,11 @@ struct ConversationSetupSheet: View {
                 }
                 if model.destination.provider == "claude", model.newConversation {
                     Section(language("独立 Worktree")) {
-                        TextField(language("可选，输入新 Worktree 名称"), text: $model.draft.setup.worktree)
+                        TextField(
+                            language("可选，输入新 Worktree 名称"), text: $model.draft.setup.worktree,
+                            prompt: Text(language("可选，输入新 Worktree 名称")).foregroundColor(palette.placeholder)
+                        )
+                            .foregroundStyle(palette.ink)
                             .autocorrectionDisabled()
                             .textInputAutocapitalization(.never)
                     }
@@ -194,6 +200,8 @@ struct ConversationQuestionDraft {
 
 struct ConversationQuestionSheet: View {
     @Environment(\.naroLanguage) private var language
+    @Environment(\.colorScheme) private var colorScheme
+    private var palette: NaroWorkspacePalette { NaroWorkspacePalette(colorScheme) }
     @Environment(\.dismiss) private var dismiss
     let id: String
     let request: JSON
@@ -271,9 +279,17 @@ struct ConversationQuestionSheet: View {
                         set: { draft.customText[key] = $0 }
                     )
                     if question["secret"].bool {
-                        SecureField(language("输入答案"), text: binding)
+                        SecureField(
+                            language("输入答案"), text: binding,
+                            prompt: Text(language("输入答案")).foregroundColor(palette.placeholder)
+                        )
+                            .foregroundStyle(palette.ink)
                     } else {
-                        TextField(language("输入答案"), text: binding)
+                        TextField(
+                            language("输入答案"), text: binding,
+                            prompt: Text(language("输入答案")).foregroundColor(palette.placeholder)
+                        )
+                            .foregroundStyle(palette.ink)
                     }
                 }
             }

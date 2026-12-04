@@ -5,6 +5,8 @@ struct WorkspaceView: View {
     let provider: String?
 
     @Environment(\.naroLanguage) private var language
+    @Environment(\.colorScheme) private var colorScheme
+    private var palette: NaroWorkspacePalette { NaroWorkspacePalette(colorScheme) }
     @State private var inventory: SessionInventory
     @State private var path: String
     @State private var search = ""
@@ -30,7 +32,11 @@ struct WorkspaceView: View {
     var body: some View {
         List {
             Section {
-                TextField(language("输入文件夹路径"), text: $path)
+                TextField(
+                    language("输入文件夹路径"), text: $path,
+                    prompt: Text(language("输入文件夹路径")).foregroundColor(palette.placeholder)
+                )
+                    .foregroundStyle(palette.ink)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .font(.body.monospaced())
@@ -75,7 +81,11 @@ struct WorkspaceView: View {
         }
         .navigationTitle(language("工作目录"))
         .navigationBarTitleDisplayMode(.inline)
-        .searchable(text: $search, prompt: Text(language("搜索项目和文件夹", "Search projects and folders", "プロジェクトとフォルダーを検索")))
+        .searchable(
+            text: $search,
+            prompt: Text(language("搜索项目和文件夹", "Search projects and folders", "プロジェクトとフォルダーを検索"))
+                .foregroundColor(palette.placeholder)
+        )
         .task(id: client.address) {
             if inventory.folders.isEmpty && inventory.projects.isEmpty && !inventory.loading {
                 await inventory.refresh()

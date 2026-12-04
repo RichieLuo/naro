@@ -2,6 +2,8 @@ import SwiftUI
 
 struct RemoteDirectoryPickerView: View {
     @Environment(\.naroLanguage) private var language
+    @Environment(\.colorScheme) private var colorScheme
+    private var palette: NaroWorkspacePalette { NaroWorkspacePalette(colorScheme) }
 
     let client: NaroClient
     let inventory: SessionInventory?
@@ -118,7 +120,7 @@ struct RemoteDirectoryPickerView: View {
         .searchable(
             text: $query,
             placement: .navigationBarDrawer(displayMode: .always),
-            prompt: Text(language("搜索已知项目和文件夹"))
+            prompt: Text(language("搜索已知项目和文件夹")).foregroundColor(palette.placeholder)
         )
     }
 
@@ -168,6 +170,8 @@ struct RemoteDirectoryPickerView: View {
 
 struct RemoteFilePickerView: View {
     @Environment(\.naroLanguage) private var language
+    @Environment(\.colorScheme) private var colorScheme
+    private var palette: NaroWorkspacePalette { NaroWorkspacePalette(colorScheme) }
 
     let client: NaroClient
     let roots: [String]
@@ -299,7 +303,7 @@ struct RemoteFilePickerView: View {
         .searchable(
             text: $query,
             placement: .navigationBarDrawer(displayMode: .always),
-            prompt: Text(language("搜索工作区中的文件名或路径"))
+            prompt: Text(language("搜索工作区中的文件名或路径")).foregroundColor(palette.placeholder)
         )
         .task(id: "\(validRoots.joined(separator: "\n"))|\(query)") {
             await performSearch(immediate: query.isEmpty)
@@ -420,6 +424,8 @@ enum RemoteBrowserMode {
 
 struct RemoteDirectoryBrowserView: View {
     @Environment(\.naroLanguage) private var language
+    @Environment(\.colorScheme) private var colorScheme
+    private var palette: NaroWorkspacePalette { NaroWorkspacePalette(colorScheme) }
     @Environment(\.dismiss) private var dismiss
 
     let client: NaroClient
@@ -558,7 +564,7 @@ struct RemoteDirectoryBrowserView: View {
         .searchable(
             text: $filter,
             placement: .navigationBarDrawer(displayMode: .always),
-            prompt: Text(language("筛选当前目录"))
+            prompt: Text(language("筛选当前目录")).foregroundColor(palette.placeholder)
         )
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -734,6 +740,8 @@ struct RemoteDirectoryBrowserView: View {
 
 struct RemoteAgentPickerView: View {
     @Environment(\.naroLanguage) private var language
+    @Environment(\.colorScheme) private var colorScheme
+    private var palette: NaroWorkspacePalette { NaroWorkspacePalette(colorScheme) }
     @Environment(\.dismiss) private var dismiss
 
     let client: NaroClient
@@ -827,7 +835,11 @@ struct RemoteAgentPickerView: View {
 
             Section(language("手动指定")) {
                 if customMode || (!selected.isEmpty && !agents.contains { $0["name"].string == selected }) {
-                    TextField(language("输入 CLI 中已配置的 Agent 名称"), text: $customText)
+                    TextField(
+                        language("输入 CLI 中已配置的 Agent 名称"), text: $customText,
+                        prompt: Text(language("输入 CLI 中已配置的 Agent 名称")).foregroundColor(palette.placeholder)
+                    )
+                        .foregroundStyle(palette.ink)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
                     Button(language("应用此名称")) {

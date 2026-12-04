@@ -14,6 +14,9 @@ func TestWorkspaceAssetsAreServedByProductionRelay(t *testing.T) {
 	assets := []assetSpec{
 		{"smart-teams.js", "text/javascript; charset=utf-8"},
 		{"smart-teams.css", "text/css; charset=utf-8"},
+		{"providers/claude.png", "image/png"},
+		{"providers/openai.png", "image/png"},
+		{"providers/antigravity.png", "image/png"},
 	}
 	modules, err := fs.Glob(r.assets, "app/*.js")
 	if err != nil || len(modules) == 0 {

@@ -24,8 +24,14 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
@@ -150,7 +156,6 @@ fun SessionSidebar(
         derivedStateOf { inventory.groups("all", term, runBySession.values) }
     }
     val byName = remember(groups) { groups.groupBy { it.title } }
-    val pinnedProjects = groups.count { it.pinned }
     val openGroups =
         groups.mapIndexedNotNull { index, group ->
             val open =
@@ -479,13 +484,10 @@ fun SessionSidebar(
                                     )
                             )
                     }
-                for ((index, group) in groups.withIndex()) {
-                    if (pinnedProjects > 0 && (index == 0 || index == pinnedProjects))
-                        item(key = "project-section:$index") {
-                            ToolLabel(tr(if (index == 0) "已置顶项目" else "其他项目"))
-                        }
+                for (group in groups) {
                     val open = group.key in openGroups
                     item(key = "heading:" + group.key) {
+                        val pinnedStatus = tr("已置顶")
                         val label = tr(if (group.pinned) "取消置顶" else "置顶项目")
                         val projectPin: (() -> Unit)? =
                             if (group.projectId.isEmpty() || pinPending) null
@@ -504,12 +506,17 @@ fun SessionSidebar(
                                         onLongClickLabel = label,
                                         onLongClick = projectPin,
                                     )
+                                    .testTag("sessions.group." + group.key)
+                                    .semantics { if (group.pinned) stateDescription = pinnedStatus }
                                     .heightIn(min = 44.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(7.dp),
                             ) {
                                 ToolIcon(if (open) "down" else "right", p.muted, 12.dp)
-                                ToolIcon("folder", p.muted, 17.dp)
+                                if (group.pinned) SidebarPinIcon(p.muted)
+                                Box(Modifier.testTag("sessions.folder")) {
+                                    ToolIcon("folder", p.muted, 17.dp)
+                                }
                                 Column(Modifier.weight(1f)) {
                                     Text(
                                         group.title.ifBlank { tr("会话", "Conversation", "会話") },
@@ -562,13 +569,7 @@ fun SessionSidebar(
                     }
                     if (open) {
                         val (pinnedRows, otherRows) = group.rows.partition { it.pinned }
-                        for ((rowIndex, row) in (pinnedRows + otherRows).withIndex()) {
-                            if (pinnedRows.isNotEmpty() && (rowIndex == 0 || rowIndex == pinnedRows.size))
-                                item(key = "session-section:${group.key}:$rowIndex") {
-                                    Box(Modifier.padding(start = 16.dp)) {
-                                        ToolLabel(tr(if (rowIndex == 0) "已置顶会话" else "其他会话"))
-                                    }
-                                }
+                        for (row in pinnedRows + otherRows) {
                             item(key = "row:" + row.key) {
                                 val label = tr(if (row.pinned) "取消置顶" else "置顶会话")
                                 val sessionPin: (() -> Unit)? =
@@ -692,6 +693,7 @@ private fun SideRow(
     onClick: () -> Unit,
 ) {
     val p = NaroTheme.colors
+    val pinnedStatus = tr("已置顶")
     val active =
         (selected?.id?.isNotEmpty() == true && selected.id == row.target.id) ||
             (selected?.liveId?.isNotEmpty() == true && selected.liveId == row.target.liveId)
@@ -700,21 +702,31 @@ private fun SideRow(
             .clip(RoundedCornerShape(12.dp))
             .background(if (active) p.softGreen else Color.Transparent)
             .combinedClickable(onClick = onClick, onLongClickLabel = longClickLabel, onLongClick = onLongClick)
-            .semantics { this.selected = active }
+            .testTag("sessions.row." + row.key)
+            .semantics {
+                this.selected = active
+                if (row.pinned) stateDescription = pinnedStatus
+            }
             .heightIn(min = 44.dp)
             .padding(horizontal = 8.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(
-                row.target.title.ifBlank { tr("未命名会话", "Untitled chat", "無題の会話") },
-                color = p.ink,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                if (row.pinned) SidebarPinIcon(p.muted)
+                Text(
+                    row.target.title.ifBlank { tr("未命名会话", "Untitled chat", "無題の会話") },
+                    color = p.ink,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
             val language = LocalPrefs.current.language
             val date =
                 remember(row.updated, language) {
@@ -724,15 +736,67 @@ private fun SideRow(
                         SimpleDateFormat(pattern, locale).format(Date(row.updated * 1000L))
                     } else ""
                 }
-            if (date.isNotEmpty()) Text(
-                date,
-                color = p.muted,
-                fontSize = 12.sp,
-                maxLines = 1,
-            )
+            val providers =
+                (if (row.engines.size > 1) row.engines
+                else listOf(row.target.activeProvider.ifBlank { row.target.provider }))
+                    .filter { it.isNotBlank() }.distinct()
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                for (provider in providers) SidebarProviderLogo(provider)
+                if (date.isNotEmpty()) Text(
+                    date,
+                    color = p.muted,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                )
+            }
         }
         AttentionBadges(listOfNotNull(attention))
         if (running) SidebarRunningIndicator()
+    }
+}
+
+@Composable
+private fun SidebarProviderLogo(provider: String) {
+    val p = NaroTheme.colors
+    val name = sidebarEngineName(provider)
+    val resource = when (provider) {
+        "codex" -> R.drawable.provider_openai
+        "claude" -> R.drawable.provider_claude
+        "antigravity" -> R.drawable.provider_antigravity
+        else -> null
+    }
+    if (resource != null) {
+        Icon(
+            painterResource(resource),
+            contentDescription = name,
+            modifier = Modifier.size(14.dp).testTag("sessions.provider.$provider"),
+            tint = if (provider == "codex") p.ink else Color.Unspecified,
+        )
+    } else {
+        Text(name, color = p.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
+private fun SidebarPinIcon(color: Color) {
+    Canvas(Modifier.size(13.dp).clearAndSetSemantics { testTag = "sessions.pin" }) {
+        val unit = size.width / 24f
+        withTransform({ scale(unit, unit, Offset.Zero) }) {
+            val outline = Path().apply {
+                moveTo(8f, 3f)
+                lineTo(16f, 3f)
+                lineTo(16f, 10f)
+                lineTo(20f, 14f)
+                lineTo(4f, 14f)
+                lineTo(8f, 10f)
+                close()
+            }
+            drawPath(outline, color, style = Stroke(1.9f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+            drawLine(color, Offset(12f, 14f), Offset(12f, 21f), 1.9f, StrokeCap.Round)
+        }
     }
 }
 

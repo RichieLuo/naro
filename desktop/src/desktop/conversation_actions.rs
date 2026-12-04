@@ -25,6 +25,26 @@ impl Desktop {
         self.load_models(ctx, self.view.target_provider, false);
     }
 
+    pub(super) fn effective_routing_group(&self) -> Option<&crate::routing::RoutingGroup> {
+        match self.routing_config.resolve_group(
+            self.view.routing_mode,
+            self.view.routing_group_id.as_deref(),
+        ) {
+            crate::routing::ResolvedSessionRouting::Active(group) => Some(group),
+            _ => None,
+        }
+    }
+
+    pub(super) fn is_routing_active(&self) -> bool {
+        !matches!(
+            self.routing_config.resolve_group(
+                self.view.routing_mode,
+                self.view.routing_group_id.as_deref(),
+            ),
+            crate::routing::ResolvedSessionRouting::Disabled
+        )
+    }
+
     pub(super) fn open(&mut self, ctx: &egui::Context, conversation: NaroConversation) {
         if !self.can_navigate_in_workspace() {
             return;
@@ -33,8 +53,10 @@ impl Desktop {
         self.begin_navigation();
         self.note = None;
         self.view = View::new(conversation.last_provider);
-        self.view.routing_enabled = conversation.routing_enabled;
-        self.view.target_provider = if conversation.routing_enabled {
+        self.view.routing_mode = conversation.routing_mode;
+        self.view.routing_group_id = conversation.routing_group_id.clone();
+        let routing_active = self.is_routing_active();
+        self.view.target_provider = if routing_active {
             conversation.default_provider.unwrap_or(conversation.last_provider)
         } else {
             conversation.last_provider
@@ -52,7 +74,7 @@ impl Desktop {
         };
         if let Some(run) = active_run {
             self.view.track_run(&run);
-            if !self.view.routing_enabled {
+            if !routing_active {
                 self.view.target_provider = run.provider;
             }
         }
@@ -408,6 +430,7 @@ impl Desktop {
             approval_policy: None,
             collaboration_mode: None,
         };
+        let routing_active = self.is_routing_active();
         let request: TurnRequest = match conversation_request(
             serde_json::json!({
                 "provider": target_provider,
@@ -415,7 +438,8 @@ impl Desktop {
                 "materials_only": false,
                 "client_message_id": message_id,
                 "project_id": self.view.project_id,
-                "routing_enabled": self.view.routing_enabled,
+                "routing_mode": self.view.routing_mode,
+                "routing_group_id": self.view.routing_group_id,
                 "additional_directories": self.view.startup.additional_directories.lines()
                     .map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from).collect::<Vec<_>>(),
                 "context_files": self.view.startup.context_files.lines()
@@ -442,7 +466,7 @@ impl Desktop {
         let run = self.view.run.clone();
         let active_run_provider = self.view.active_run_provider();
         let mode = if run.is_some()
-            && !self.view.routing_enabled
+            && !routing_active
             && target_provider == active_run_provider
             && target_provider.supports_steering()
             && !self.view.editing_withdrawn
@@ -515,6 +539,7 @@ impl Desktop {
         let target_provider = self.view.outgoing[index].provider;
         let options = self.view.outgoing[index].options.clone();
         let draft = self.view.outgoing[index].draft.clone();
+        let routing_active = self.is_routing_active();
         let request: TurnRequest = match conversation_request(
             serde_json::json!({
                 "provider": target_provider,
@@ -522,7 +547,8 @@ impl Desktop {
                 "materials_only": false,
                 "client_message_id": message_id,
                 "project_id": self.view.project_id,
-                "routing_enabled": self.view.routing_enabled,
+                "routing_mode": self.view.routing_mode,
+                "routing_group_id": self.view.routing_group_id,
                 "additional_directories": draft.startup.additional_directories.lines()
                     .map(str::trim).filter(|s| !s.is_empty()).map(PathBuf::from).collect::<Vec<_>>(),
                 "context_files": draft.startup.context_files.lines()
@@ -547,7 +573,7 @@ impl Desktop {
             }
         };
         let mode = if run.is_some()
-            && !self.view.routing_enabled
+            && !routing_active
             && target_provider == active_run_provider
             && target_provider.supports_steering()
             && !draft.withdrawn
@@ -684,14 +710,27 @@ impl Desktop {
         self.action_pending
     }
 
-    pub(super) fn set_session_routing_enabled(&mut self, ctx: &egui::Context, enabled: bool) {
-        self.view.routing_enabled = enabled;
+    pub(super) fn set_session_routing(
+        &mut self,
+        ctx: &egui::Context,
+        mode: crate::routing::SessionRoutingMode,
+        group_id: Option<String>,
+    ) {
+        let group_id = match mode {
+            crate::routing::SessionRoutingMode::Group => group_id,
+            _ => None,
+        };
+        self.view.routing_mode = mode;
+        self.view.routing_group_id = group_id.clone();
         if let Some(session) = &mut self.view.session {
-            session.routing_enabled = enabled;
+            session.routing_mode = mode;
+            session.routing_group_id = group_id.clone();
+            session.routing_enabled = mode == crate::routing::SessionRoutingMode::Group;
         }
         if let Some(id) = self.view.id.clone() {
             let patch = ConversationPatch {
-                routing_enabled: Some(enabled),
+                routing_mode: Some(mode),
+                routing_group_id: group_id,
                 ..Default::default()
             };
             self.background(ctx, move |workspace| {

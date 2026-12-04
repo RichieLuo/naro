@@ -3,7 +3,7 @@ use eframe::{
     EframeWinitApplication, UserEvent,
     egui::{
         self, Button, Id, Key as EguiKey, KeyboardShortcut, Modifiers, PointerButton, Response,
-        TextEdit, Ui, ViewportCommand, text_edit::TextEditOutput,
+        RichText, TextEdit, Ui, ViewportCommand, text_edit::TextEditOutput,
     },
 };
 use std::{
@@ -78,6 +78,12 @@ pub(super) fn read_clipboard_image() -> Option<ClipboardImage> {
                     .map_err(|error| error.to_string())
             }),
     )
+}
+
+/// Plain egui hints inherit `override_text_color` while being laid out, so the
+/// painter's weak fallback never takes effect. Mark hints as weak explicitly.
+pub(super) fn hint_text(text: impl Into<String>) -> RichText {
+    RichText::new(text).weak()
 }
 
 pub(super) fn text_edit(ui: &mut Ui, edit: TextEdit<'_>, password: bool) -> Response {
@@ -294,6 +300,110 @@ mod tests {
             pressed: true,
             repeat,
             modifiers,
+        }
+    }
+
+    #[test]
+    fn input_hints_stay_muted_and_entered_text_keeps_its_color() {
+        use super::super::style::{Palette, setup};
+        use egui::{Color32, Pos2, Rect, vec2};
+
+        let ctx = egui::Context::default();
+        setup(&ctx);
+        for theme in [egui::ThemePreference::Light, egui::ThemePreference::Dark] {
+            ctx.set_theme(theme);
+            let palette = Palette::from_context(&ctx);
+            for multiline in [false, true] {
+                for framed in [false, true] {
+                    for focused in [false, true] {
+                        for value in ["", "用户输入 User input"] {
+                            let hint = if multiline {
+                                "输入消息…"
+                            } else {
+                                "搜索会话或项目"
+                            };
+                            let entered_color = if multiline {
+                                palette.composer_text
+                            } else {
+                                palette.ink
+                            };
+                            let expected_text = if value.is_empty() { hint } else { value };
+                            let expected_color = if value.is_empty() {
+                                palette.placeholder
+                            } else {
+                                entered_color
+                            };
+                            let mut text = value.to_owned();
+                            let id = Id::new("placeholder color regression");
+                            if focused {
+                                ctx.memory_mut(|memory| memory.request_focus(id));
+                            } else {
+                                ctx.memory_mut(|memory| memory.surrender_focus(id));
+                            }
+                            let output = ctx.run(
+                                egui::RawInput {
+                                    screen_rect: Some(Rect::from_min_size(
+                                        Pos2::ZERO,
+                                        vec2(700., 400.),
+                                    )),
+                                    ..Default::default()
+                                },
+                                |ctx| {
+                                    egui::CentralPanel::default().show(ctx, |ui| {
+                                        // Keep the global override that used to force hints to ink.
+                                        assert_eq!(
+                                            ui.visuals().override_text_color,
+                                            Some(palette.ink)
+                                        );
+                                        let edit = if multiline {
+                                            TextEdit::multiline(&mut text)
+                                        } else {
+                                            TextEdit::singleline(&mut text)
+                                        };
+                                        text_edit_with_menu(
+                                            ui,
+                                            id,
+                                            edit.hint_text(hint_text(hint))
+                                                .text_color(entered_color)
+                                                .frame(framed),
+                                            false,
+                                            || false,
+                                        );
+                                    });
+                                },
+                            );
+                            let rendered = output
+                                .shapes
+                                .iter()
+                                .find_map(|clipped| match &clipped.shape {
+                                    egui::Shape::Text(shape)
+                                        if shape.galley.text() == expected_text =>
+                                    {
+                                        Some(shape)
+                                    }
+                                    _ => None,
+                                })
+                                .unwrap_or_else(|| {
+                                    panic!("missing rendered text {expected_text:?}")
+                                });
+                            for section in &rendered.galley.job.sections {
+                                let color = rendered.override_text_color.unwrap_or_else(|| {
+                                    if section.format.color == Color32::PLACEHOLDER {
+                                        rendered.fallback_color
+                                    } else {
+                                        section.format.color
+                                    }
+                                });
+                                assert_eq!(
+                                    color, expected_color,
+                                    "{theme:?}, multiline={multiline}, framed={framed}, focused={focused}, value={value:?}"
+                                );
+                            }
+                            assert_eq!(text, value, "rendering must not change the input value");
+                        }
+                    }
+                }
+            }
         }
     }
 

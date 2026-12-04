@@ -413,6 +413,10 @@ pub struct TurnRequest {
     pub project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_mode: Option<crate::routing::SessionRoutingMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_group_id: Option<String>,
     #[serde(flatten)]
     pub options: ModelOptions,
     pub prompt: String,

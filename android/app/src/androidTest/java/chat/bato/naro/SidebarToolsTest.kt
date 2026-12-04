@@ -226,6 +226,160 @@ class SidebarToolsTest {
     }
 
     @Test
+    fun sidebarProviderLogosKeepOrderDateAndAccessibleNamesInBothThemes() {
+        SidebarServer().use { server ->
+            server.brandedChats = true
+            val host = app.activity
+            val api = NaroApi(requireNotNull(PairingLink.parse(server.origin)), PairingVault(host), { null }, false)
+            val inventory = SidebarInventory(api)
+            runBlocking { inventory.load(false) }
+            val prefs = Preferences(host)
+            val previousLanguage = prefs.language
+            val previousAppearance = prefs.appearance
+            try {
+                app.activityRule.scenario.onActivity { activity ->
+                    prefs.change("language", "en")
+                    prefs.change("appearance", "light")
+                    activity.setContent {
+                        NaroAppearance(prefs) {
+                            CompositionLocalProvider(LocalSessionInventory provides inventory) {
+                                SessionSidebar(api, null, {}, {}, {}, {}, {},
+                                    (activity.application as NaroApplication).directory)
+                            }
+                        }
+                    }
+                }
+                awaitText("Multi-brand chat")
+                for (appearance in listOf("light", "dark")) {
+                    app.runOnIdle { prefs.change("appearance", appearance) }
+                    val multi = app.onNodeWithText("Multi-brand chat")
+                    val names = listOf("Claude Code", "Codex", "Antigravity")
+                    names.forEach { multi.assert(hasContentDescription(it)) }
+                    val row = hasAnyAncestor(hasTestTag("sessions.row.conv:brands"))
+                    val logos = listOf("claude", "codex", "antigravity").map { provider ->
+                        app.onAllNodes(hasTestTag("sessions.provider.$provider") and row, useUnmergedTree = true)
+                            .assertCountEquals(1)[0].assertIsDisplayed()
+                    }
+                    val bounds = logos.map { it.getUnclippedBoundsInRoot() }
+                    bounds.forEach {
+                        assertEquals(14f, (it.right - it.left).value, .6f)
+                        assertEquals(14f, (it.bottom - it.top).value, .6f)
+                    }
+                    assertTrue(bounds.zipWithNext().all { (left, right) -> left.right < right.left })
+                    val pattern = android.text.format.DateFormat.getBestDateTimePattern(java.util.Locale.ENGLISH, "MMMd")
+                    val date = java.text.SimpleDateFormat(pattern, java.util.Locale.ENGLISH).format(java.util.Date(100_000L))
+                    val dateBounds = app.onNode(hasText(date) and row, useUnmergedTree = true)
+                        .assertIsDisplayed().getUnclippedBoundsInRoot()
+                    assertTrue(dateBounds.left >= bounds.last().right)
+                    assertEquals(bounds.first().top.value + 7f,
+                        (dateBounds.top.value + dateBounds.bottom.value) / 2f, 1f)
+                    names.forEach { app.onNodeWithText(it, useUnmergedTree = true).assertDoesNotExist() }
+                    app.onNodeWithText("Active provider chat").assert(hasContentDescription("Antigravity"))
+                    app.onNodeWithText("No date chat").assert(hasContentDescription("Codex"))
+                    app.onNodeWithText("custom-provider", useUnmergedTree = true).assertIsDisplayed()
+                    val unknown = hasAnyAncestor(hasTestTag("sessions.row.conv:unknown"))
+                    listOf("claude", "codex", "antigravity").forEach {
+                        app.onNode(hasTestTag("sessions.provider.$it") and unknown, useUnmergedTree = true)
+                            .assertDoesNotExist()
+                    }
+                }
+            } finally {
+                app.runOnUiThread {
+                    prefs.change("language", previousLanguage)
+                    prefs.change("appearance", previousAppearance)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun pinnedSessionsStayFirstWithoutSubgroupsAndExposePinState() {
+        SidebarServer().use { server ->
+            server.pinnedChats = true
+            val host = app.activity
+            val api = NaroApi(requireNotNull(PairingLink.parse(server.origin)), PairingVault(host), { null }, false)
+            val inventory = SidebarInventory(api)
+            runBlocking { inventory.load(false) }
+            val prefs = Preferences(host)
+            val previousLanguage = prefs.language
+            var opened: ConversationTarget? = null
+            try {
+                app.activityRule.scenario.onActivity { activity ->
+                    prefs.change("language", "zh-CN")
+                    activity.setContent {
+                        NaroAppearance(prefs) {
+                            CompositionLocalProvider(LocalSessionInventory provides inventory) {
+                                SessionSidebar(api, null, { opened = it }, {}, {}, {}, {},
+                                    (activity.application as NaroApplication).directory)
+                            }
+                        }
+                    }
+                }
+                awaitText("Pinned newer chat")
+                val titles = listOf("Pinned newer chat", "Pinned older chat", "Regular chat")
+                val rows = titles.map { app.onNodeWithText(it).assertIsDisplayed() }
+                val bounds = rows.map { it.getUnclippedBoundsInRoot() }
+                assertTrue(bounds.zipWithNext().all { (first, next) -> first.bottom <= next.top })
+                val pinnedState = SemanticsMatcher.expectValue(
+                    androidx.compose.ui.semantics.SemanticsProperties.StateDescription, "已置顶"
+                )
+                rows.take(2).forEach { it.assert(pinnedState) }
+                rows.last().assert(SemanticsMatcher.keyNotDefined(
+                    androidx.compose.ui.semantics.SemanticsProperties.StateDescription
+                ))
+                val pins = app.onAllNodesWithTag("sessions.pin", useUnmergedTree = true)
+                pins.assertCountEquals(3)
+                for ((index, id) in listOf("pinned-newer", "pinned-older").withIndex()) {
+                    val pinBounds = app.onNode(
+                        hasTestTag("sessions.pin") and hasAnyAncestor(hasTestTag("sessions.row.conv:$id")),
+                        useUnmergedTree = true,
+                    ).getUnclippedBoundsInRoot()
+                    val titleBounds = app.onNodeWithText(titles[index], useUnmergedTree = true).getUnclippedBoundsInRoot()
+                    assertTrue(pinBounds.right <= titleBounds.left)
+                    assertTrue(pinBounds.top >= titleBounds.top && pinBounds.bottom <= titleBounds.bottom)
+                }
+                val project = app.onNodeWithTag("sessions.group.project:proj").assert(pinnedState)
+                val otherProject = app.onNodeWithTag("sessions.group.project:other").assert(
+                    SemanticsMatcher.keyNotDefined(androidx.compose.ui.semantics.SemanticsProperties.StateDescription)
+                )
+                assertTrue(project.getUnclippedBoundsInRoot().bottom <= otherProject.getUnclippedBoundsInRoot().top)
+                val projectPin = app.onNode(
+                    hasTestTag("sessions.pin") and hasAnyAncestor(hasTestTag("sessions.group.project:proj")),
+                    useUnmergedTree = true,
+                ).assertIsDisplayed()
+                val pinBounds = projectPin.getUnclippedBoundsInRoot()
+                val titleBounds = app.onNodeWithText("Mock Project", useUnmergedTree = true).getUnclippedBoundsInRoot()
+                val folderBounds = app.onNode(
+                    hasTestTag("sessions.folder") and hasAnyAncestor(hasTestTag("sessions.group.project:proj")),
+                    useUnmergedTree = true,
+                ).getUnclippedBoundsInRoot()
+                assertTrue(pinBounds.right <= folderBounds.left)
+                assertTrue(folderBounds.right <= titleBounds.left)
+                assertTrue(kotlin.math.abs(pinBounds.center.y.value - folderBounds.center.y.value) <= 1f)
+                app.onNodeWithText("已置顶会话").assertDoesNotExist()
+                app.onNodeWithText("其他会话").assertDoesNotExist()
+                app.onNodeWithText("已置顶项目").assertDoesNotExist()
+                app.onNodeWithText("其他项目").assertDoesNotExist()
+                rows.first().performClick()
+                app.runOnIdle {
+                    assertEquals("pinned-newer", opened?.id)
+                    assertEquals(titles.first(), opened?.title)
+                }
+                project.performClick()
+                titles.forEach { app.onNodeWithText(it).assertDoesNotExist() }
+                pins.assertCountEquals(1)
+                projectPin.assertIsDisplayed()
+                app.onNodeWithText("Other Project").assertIsDisplayed()
+                project.performClick()
+                titles.forEach { app.onNodeWithText(it).assertIsDisplayed() }
+                pins.assertCountEquals(3)
+            } finally {
+                app.runOnUiThread { prefs.change("language", previousLanguage) }
+            }
+        }
+    }
+
+    @Test
     fun runningChatStaysInItsProjectWhenCollapsed() {
         SidebarServer().use { server ->
             server.activeChats = true
@@ -592,6 +746,8 @@ private class SidebarServer : Closeable {
     val requests = java.util.concurrent.CopyOnWriteArrayList<String>()
     @Volatile var runSession = "other-session"
     @Volatile var activeChats = false
+    @Volatile var pinnedChats = false
+    @Volatile var brandedChats = false
     private val worker =
         thread(isDaemon = true, name = "Naro sidebar fixture") {
             while (!socket.isClosed) {
@@ -655,7 +811,12 @@ private class SidebarServer : Closeable {
             "/api/conversations/linked" ->
                 """{"transcript":{"messages":[{"role":"user","text":"请核对会话顶部按钮与菜单。"},{"role":"assistant","text":"已对齐按钮位置和会话操作。","work":{"context":{"used":24000,"limit":100000,"remaining":76000}}}]}}"""
             "/api/workspace" ->
-                """{"conversations":[{"last_provider":"claude","id":"linked","title":"Seed chat","cwd":"/fixture/code","project_id":"proj","linked_providers":["codex","claude"],"updated":100}],"projects":[{"id":"proj","name":"Mock Project","roots":["/fixture/code"]}]}"""
+                if (brandedChats)
+                    """{"conversations":[{"id":"brands","title":"Multi-brand chat","cwd":"/fixture/code","project_id":"proj","last_provider":"claude","linked_providers":["claude","codex","claude","antigravity"],"updated":100},{"id":"active","title":"Active provider chat","cwd":"/fixture/code","project_id":"proj","provider":"codex","last_provider":"antigravity","linked_providers":["claude"]},{"id":"no-date","title":"No date chat","cwd":"/fixture/code","project_id":"proj","last_provider":"codex"},{"id":"unknown","title":"Unknown provider chat","cwd":"/fixture/code","project_id":"proj","last_provider":"custom-provider"}],"projects":[{"id":"proj","name":"Mock Project","roots":["/fixture/code"]}]}"""
+                else if (pinnedChats)
+                    """{"conversations":[{"id":"regular","title":"Regular chat","cwd":"/fixture/code","project_id":"proj","updated":300},{"id":"pinned-older","title":"Pinned older chat","cwd":"/fixture/code","project_id":"proj","pinned":true,"updated":100},{"id":"pinned-newer","title":"Pinned newer chat","cwd":"/fixture/code","project_id":"proj","pinned":true,"updated":200}],"projects":[{"id":"proj","name":"Mock Project","roots":["/fixture/code"],"pinned":true},{"id":"other","name":"Other Project","roots":["/fixture/other"]}]}"""
+                else
+                    """{"conversations":[{"last_provider":"claude","id":"linked","title":"Seed chat","cwd":"/fixture/code","project_id":"proj","linked_providers":["codex","claude"],"updated":100}],"projects":[{"id":"proj","name":"Mock Project","roots":["/fixture/code"]}]}"""
             "/api/sessions/codex" ->
                 """{"sessions":[{"provider":"codex","id":"linked","title":"Seed chat","cwd":"/fixture/code","project_id":"proj","active_provider":"claude","linked_providers":["codex","claude"],"updated":100},{"provider":"codex","id":"helper","title":"Private helper","cwd":"/fixture/code"}],"projects":[{"id":"proj","name":"Mock Project","roots":["/fixture/code"]}]}"""
             "/api/collaborations" ->

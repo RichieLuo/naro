@@ -336,34 +336,68 @@ impl Desktop {
                 Update::GitCommitMessage(serial, result) => {
                     self.git.apply_generated_message(serial, result);
                 }
-                Update::RoutingSettings(result) => {
-                    if let Some(page) = &mut self.settings_page {
-                        match result {
-                            Ok(payload) => {
-                                page.routing_timeout_text =
-                                    payload.config.classifier.timeout_ms.to_string();
-                                page.routing_config = payload.config;
-                                page.routing_presets = payload.presets;
-                                page.routing_result = None;
+                Update::RoutingSettings(result) => match result {
+                    Ok(payload) => {
+                        self.routing_config = payload.config.clone();
+                        if let Some(page) = &mut self.settings_page {
+                            let mut config = payload.config;
+                            if config.groups.is_empty() {
+                                config.groups.push(crate::routing::RoutingGroup::default());
                             }
-                            Err(error) => {
-                                page.routing_result = Some(Err(error));
-                            }
+                            let selected = page
+                                .routing_selected_group_id
+                                .as_deref()
+                                .filter(|id| config.group(id).is_some())
+                                .map(str::to_owned)
+                                .or_else(|| config.active_group_id.clone())
+                                .or_else(|| config.groups.first().map(|g| g.id.clone()));
+                            let timeout_ms = selected
+                                .as_deref()
+                                .and_then(|id| config.group(id))
+                                .map(|g| g.classifier.timeout_ms)
+                                .unwrap_or(crate::routing::DEFAULT_CLASSIFIER_TIMEOUT_MS);
+                            page.routing_selected_group_id = selected;
+                            page.routing_timeout_text = timeout_ms.to_string();
+                            page.routing_config = config;
+                            page.routing_presets = payload.presets;
+                            page.routing_result = None;
                         }
                     }
-                }
+                    Err(error) => {
+                        if let Some(page) = &mut self.settings_page {
+                            page.routing_result = Some(Err(error));
+                        }
+                    }
+                },
                 Update::RoutingSaved(result) => {
                     if let Some(page) = &mut self.settings_page {
                         page.routing_saving = false;
-                        match result {
-                            Ok(payload) => {
-                                page.routing_timeout_text =
-                                    payload.config.classifier.timeout_ms.to_string();
+                    }
+                    match result {
+                        Ok(payload) => {
+                            self.routing_config = payload.config.clone();
+                            if let Some(page) = &mut self.settings_page {
+                                let selected = page
+                                    .routing_selected_group_id
+                                    .as_deref()
+                                    .filter(|id| payload.config.group(id).is_some())
+                                    .map(str::to_owned)
+                                    .or_else(|| payload.config.active_group_id.clone())
+                                    .or_else(|| payload.config.groups.first().map(|g| g.id.clone()));
+                                let timeout_ms = selected
+                                    .as_deref()
+                                    .and_then(|id| payload.config.group(id))
+                                    .map(|g| g.classifier.timeout_ms)
+                                    .unwrap_or(crate::routing::DEFAULT_CLASSIFIER_TIMEOUT_MS);
+                                page.routing_selected_group_id = selected;
+                                page.routing_timeout_text = timeout_ms.to_string();
                                 page.routing_config = payload.config;
                                 page.routing_presets = payload.presets;
                                 page.routing_result = Some(Ok(()));
                             }
-                            Err(error) => {
+                        }
+                        Err(error) => {
+                            if let Some(page) = &mut self.settings_page {
                                 page.routing_result = Some(Err(error));
                             }
                         }

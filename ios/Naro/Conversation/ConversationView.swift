@@ -737,6 +737,7 @@ struct ConversationView: View {
                     .foregroundColor(palette.placeholder),
                 axis: .vertical
             )
+                .foregroundStyle(palette.ink)
                 .font(.system(size: 16))
                 .lineLimit(2...5)
                 .focused($composing)

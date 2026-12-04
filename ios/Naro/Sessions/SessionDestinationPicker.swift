@@ -2,6 +2,8 @@ import SwiftUI
 
 struct SessionDestinationPicker: View {
     @Environment(\.naroLanguage) private var language
+    @Environment(\.colorScheme) private var colorScheme
+    private var palette: NaroWorkspacePalette { NaroWorkspacePalette(colorScheme) }
     @Environment(\.dismiss) private var dismiss
 
     let inventory: SessionInventory
@@ -53,7 +55,12 @@ struct SessionDestinationPicker: View {
                         .accessibilityIdentifier("destination.root")
                     }
                     if custom {
-                        TextField(language("电脑上的文件夹路径"), text: $working.cwd, axis: .vertical)
+                        TextField(
+                            language("电脑上的文件夹路径"), text: $working.cwd,
+                            prompt: Text(language("电脑上的文件夹路径")).foregroundColor(palette.placeholder),
+                            axis: .vertical
+                        )
+                            .foregroundStyle(palette.ink)
                             .textContentType(.URL)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
@@ -127,6 +134,8 @@ struct SessionDestinationPicker: View {
 
 private struct SessionLocationPicker: View {
     @Environment(\.naroLanguage) private var language
+    @Environment(\.colorScheme) private var colorScheme
+    private var palette: NaroWorkspacePalette { NaroWorkspacePalette(colorScheme) }
     @Environment(\.dismiss) private var dismiss
 
     let inventory: SessionInventory
@@ -208,7 +217,10 @@ private struct SessionLocationPicker: View {
         }
         .navigationTitle(language("选择项目或文件夹"))
         .navigationBarTitleDisplayMode(.inline)
-        .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always))
+        .searchable(
+            text: $query, placement: .navigationBarDrawer(displayMode: .always),
+            prompt: Text(language("搜索")).foregroundColor(palette.placeholder)
+        )
     }
 
     private func matches(_ value: String) -> Bool {

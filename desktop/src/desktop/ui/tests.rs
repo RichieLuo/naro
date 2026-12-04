@@ -1651,25 +1651,127 @@ mod sidebar_tests {
     use super::*;
 
     #[test]
-    fn sidebar_rows_keep_text_separated_and_inside_padding() {
+    fn project_pin_precedes_folder_and_aligns_with_title_without_extra_headings() {
+        for scale in [1., 1.25, 1.5, 2.] {
+            for title in ["项目置顶", "Pinned project", "プロジェクト", "gyp"] {
+                for pinned in [false, true] {
+                    let ctx = egui::Context::default();
+                    setup(&ctx);
+                    let mut input = egui::RawInput::default();
+                    input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap()
+                        .native_pixels_per_point = Some(scale);
+                    let mut pin_rect = None;
+                    let output = ctx.run(input, |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let header = Button::new(super::super::sidebar::sidebar_project_atoms(title, pinned))
+                                .min_size(vec2(240., 30.)).truncate().atom_ui(ui);
+                            pin_rect = header.rect(egui::Id::new(Icon::Pin));
+                            if let Some(pin) = pin_rect {
+                                let chevron = header.rect(egui::Id::new(Icon::Right)).unwrap();
+                                let folder = header.rect(egui::Id::new(Icon::Folder)).unwrap();
+                                assert!(chevron.right() <= pin.left());
+                                assert!(pin.right() <= folder.left(), "project pin must precede the folder");
+                            }
+                            super::super::sidebar::paint_project_pin(ui, &header, title);
+                        });
+                    });
+                    assert_eq!(pin_rect.is_some(), pinned);
+                    let texts = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) => Some(text),
+                        _ => None,
+                    }).collect::<Vec<_>>();
+                    assert_eq!(texts.len(), 1, "pinning must not add a heading");
+                    assert_eq!(texts[0].galley.text(), title);
+                    let title_bounds = texts[0].visual_bounding_rect();
+                    if pinned {
+                        let pin_bounds = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                            egui::Shape::Path(path) if path.points.len() == 7 =>
+                                Some(path.visual_bounding_rect()),
+                            egui::Shape::LineSegment { stroke, .. }
+                                if stroke.color == Palette::from_context(&ctx).muted =>
+                                Some(shape.shape.visual_bounding_rect()),
+                            _ => None,
+                        }).fold(Rect::NOTHING, |bounds, shape| bounds.union(shape));
+                        assert!(pin_bounds.is_finite());
+                        assert!(pin_bounds.right() < title_bounds.left());
+                        assert!((pin_bounds.center().y - title_bounds.center().y).abs() <= 0.5,
+                            "project pin alignment: title={title:?}, scale={scale}, pin={pin_bounds:?}, text={title_bounds:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sidebar_pin_aligns_with_visible_title_across_fonts_and_scales() {
+        for scale in [1., 1.25, 1.5, 2.] {
+            for title in ["推送到远端", "Pinned session", "セッションをピン留め", "gyp", ""] {
+                let ctx = egui::Context::default();
+                setup(&ctx);
+                let mut input = egui::RawInput::default();
+                input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap()
+                    .native_pixels_per_point = Some(scale);
+                let output = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        sidebar_row_response(
+                            ui, title, SidebarDetail::Text(""), false, 17., true, false,
+                            SidebarAttention::default(),
+                        );
+                    });
+                });
+                let title_bounds = output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some(text.visual_bounding_rect()),
+                    _ => None,
+                }).expect("title should be painted, including the untitled fallback");
+                let pin_bounds = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Path(path) if path.points.len() == 7 =>
+                        Some(path.visual_bounding_rect()),
+                    egui::Shape::LineSegment { stroke, .. }
+                        if stroke.color == Palette::from_context(&ctx).muted =>
+                        Some(shape.shape.visual_bounding_rect()),
+                    _ => None,
+                }).fold(Rect::NOTHING, |bounds, shape| bounds.union(shape));
+                assert!(pin_bounds.is_finite());
+                assert!(pin_bounds.right() < title_bounds.left());
+                assert!(
+                    (pin_bounds.center().y - title_bounds.center().y).abs() <= 0.5,
+                    "pin must align with visible glyphs: title={title:?}, scale={scale}, pin={pin_bounds:?}, text={title_bounds:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sidebar_rows_keep_logos_separated_and_inside_padding() {
         let title = "App内打开文件并支持MD渲染与源码切换";
-        let detail = "Claude Code";
+        let providers = &[Provider::Codex, Provider::Claude, Provider::Antigravity, Provider::Claude];
         let unmarked = SidebarAttention::default();
         let marked = SidebarAttention {
             reply: true,
             error: true,
             approval: true,
         };
-        for scale in [1., 2.] {
-            for (indent, running, attention) in [
-                (0., true, unmarked),
-                (17., true, unmarked),
-                (17., false, unmarked),
-                (17., true, marked),
-                (17., false, marked),
+        for (scale, theme) in [
+            (1., egui::ThemePreference::Light),
+            (2., egui::ThemePreference::Light),
+            (1., egui::ThemePreference::Dark),
+            (2., egui::ThemePreference::Dark),
+        ] {
+            for (indent, pinned, running, attention) in [
+                (0., false, true, unmarked),
+                (17., false, true, unmarked),
+                (17., false, false, unmarked),
+                (17., false, true, marked),
+                (17., false, false, marked),
+                (0., true, false, unmarked),
+                (17., true, false, unmarked),
+                (17., true, true, unmarked),
+                (17., true, true, marked),
+                (17., true, false, marked),
             ] {
                 let ctx = egui::Context::default();
                 setup(&ctx);
+                ctx.set_theme(theme);
                 let mut input = egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(240., 120.))),
                     time: Some(0.5),
@@ -1685,7 +1787,7 @@ mod sidebar_tests {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         row = ui
                             .scope(|ui| {
-                                sidebar_row_response(ui, title, detail, true, indent, running, attention);
+                                sidebar_row_response(ui, title, SidebarDetail::Providers(providers), true, indent, pinned, running, attention);
                             })
                             .response
                             .rect;
@@ -1702,9 +1804,30 @@ mod sidebar_tests {
                         .expect("sidebar text should be painted")
                 };
                 let title_shape = text_shape(title);
-                let detail_shape = text_shape(detail);
+                let logos = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Mesh(mesh) => Some(mesh),
+                    _ => None,
+                }).collect::<Vec<_>>();
+                assert_eq!(logos.len(), 3, "linked provider logos must be deduplicated");
+                for logo in &logos {
+                    let delta = output.textures_delta.set.iter()
+                        .find_map(|(id, delta)| (*id == logo.texture_id).then_some(delta))
+                        .expect("provider texture should be uploaded");
+                    assert_eq!(delta.options.minification, egui::TextureFilter::Linear);
+                    assert_eq!(delta.options.mipmap_mode, Some(egui::TextureFilter::Linear),
+                        "small brand marks need prefiltered mipmaps, not aliased bilinear downscaling");
+                }
+                assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Text(text) if Provider::ALL.iter().any(|provider| text.galley.text() == provider.label())
+                )), "provider names should not be painted as text");
                 let title_bounds = title_shape.visual_bounding_rect();
-                let detail_bounds = detail_shape.visual_bounding_rect();
+                let detail_bounds = logos.iter().fold(Rect::NOTHING, |bounds, logo| bounds.union(logo.calc_bounds()));
+                for (index, logo) in logos.iter().enumerate() {
+                    assert_eq!(logo.calc_bounds().size(), vec2(14., 14.));
+                    assert_eq!(logo.calc_bounds().left(), row.left() + indent + 9. + index as f32 * 20.);
+                    let tint = if index == 0 { Palette::from_context(&ctx).ink } else { Color32::WHITE };
+                    assert!(logo.vertices.iter().all(|vertex| vertex.color == tint));
+                }
                 assert_eq!(row.height(), 50.);
                 assert_eq!(title_shape.galley.rows.len(), 1);
                 assert!(
@@ -1723,6 +1846,35 @@ mod sidebar_tests {
                     // Glyph bearings can extend slightly past their layout box.
                     assert!(bounds.left() >= left - 1.);
                     assert!(bounds.right() <= right + 1.);
+                }
+                assert!(title_bounds.left() >= left + if pinned { 18. } else { -1. });
+                let pin = output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Path(path)
+                        if path.points.len() == 7
+                            && path.stroke.color
+                                == egui::epaint::ColorMode::Solid(Palette::from_context(&ctx).muted) =>
+                    {
+                        Some(path.visual_bounding_rect())
+                    }
+                    _ => None,
+                });
+                assert_eq!(pin.is_some(), pinned);
+                if let Some(mut pin) = pin {
+                    for shape in &output.shapes {
+                        if let egui::Shape::LineSegment { points, stroke } = &shape.shape
+                            && stroke.color == Palette::from_context(&ctx).muted
+                            && points.iter().all(|point| (point.x - pin.center().x).abs() < 0.01)
+                        {
+                            pin = pin.union(shape.shape.visual_bounding_rect());
+                        }
+                    }
+                    assert!(row.contains_rect(pin));
+                    assert!(pin.right() < title_bounds.left());
+                    assert!(pin.bottom() < detail_bounds.top());
+                    assert!(
+                        (pin.center().y - title_bounds.center().y).abs() <= 0.5,
+                        "pin must align with visible title glyphs: scale={scale}, pin={pin:?}, title={title_bounds:?}"
+                    );
                 }
                 let spinner = output.shapes.iter().find_map(|shape| match &shape.shape {
                     egui::Shape::Path(path) if path.stroke.width == 3. => {

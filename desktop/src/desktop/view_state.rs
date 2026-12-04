@@ -65,6 +65,7 @@ pub(super) struct SettingsPage {
     pub(super) cli_path_result: Option<Result<(), CliPathError>>,
     pub(super) routing_config: crate::routing::RoutingConfig,
     pub(super) routing_presets: Vec<crate::routing::PresetIntent>,
+    pub(super) routing_selected_group_id: Option<String>,
     pub(super) routing_timeout_text: String,
     pub(super) routing_result: Option<Result<(), String>>,
     pub(super) routing_saving: bool,
@@ -220,7 +221,9 @@ pub(super) struct View {
     pub(super) provider: Provider,
     pub(super) target_provider: Provider,
     pub(super) target_provider_explicit: bool,
-    pub(super) routing_enabled: bool,
+    pub(super) routing_mode: crate::routing::SessionRoutingMode,
+    pub(super) routing_group_id: Option<String>,
+    pub(super) routing_panel_open: bool,
     pub(super) preview_model_change: bool,
     pub(super) needs_model_reselect: Option<String>,
     pub(super) project_id: Option<String>,
@@ -369,7 +372,9 @@ impl View {
             provider,
             target_provider: provider,
             target_provider_explicit: false,
-            routing_enabled: false,
+            routing_mode: crate::routing::SessionRoutingMode::Inherit,
+            routing_group_id: None,
+            routing_panel_open: true,
             preview_model_change: false,
             needs_model_reselect: None,
             project_id: None,
@@ -479,7 +484,7 @@ impl View {
             .as_ref()
             .map(|session| session.last_provider)
             .unwrap_or(self.provider);
-        if self.routing_enabled
+        if self.routing_mode != crate::routing::SessionRoutingMode::Off
             && let Some(session) = self.session.as_ref()
         {
             let default_provider = session.default_provider.unwrap_or(session.last_provider);

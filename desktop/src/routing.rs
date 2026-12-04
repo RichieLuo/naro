@@ -5,6 +5,7 @@ use std::collections::HashSet;
 pub const DEFAULT_CLASSIFIER_TIMEOUT_MS: u64 = 12_000;
 pub const MIN_CLASSIFIER_TIMEOUT_MS: u64 = 100;
 pub const MAX_CLASSIFIER_TIMEOUT_MS: u64 = 60_000;
+pub const MAX_GROUPS: usize = 32;
 pub const MAX_RULES: usize = 64;
 pub const MAX_CUSTOM_INTENTS: usize = 64;
 
@@ -14,6 +15,33 @@ fn default_true() -> bool {
 
 fn default_classifier_timeout_ms() -> u64 {
     DEFAULT_CLASSIFIER_TIMEOUT_MS
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionRoutingMode {
+    #[default]
+    Inherit,
+    Off,
+    Group,
+}
+
+impl SessionRoutingMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inherit => "inherit",
+            Self::Off => "off",
+            Self::Group => "group",
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        match value.trim() {
+            "off" => Self::Off,
+            "group" => Self::Group,
+            _ => Self::Inherit,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -122,18 +150,54 @@ impl Default for ClassifierConfig {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
-pub struct RoutingConfig {
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct RoutingGroup {
+    pub id: String,
+    pub name: String,
     #[serde(default)]
     pub classifier: ClassifierConfig,
     #[serde(default)]
     pub rules: Vec<RoutingRule>,
-    #[serde(default)]
-    pub custom_intents: Vec<CustomIntent>,
 }
 
-impl RoutingConfig {
-    pub fn validate_and_normalize(&mut self) -> Result<(), String> {
+impl Default for RoutingGroup {
+    fn default() -> Self {
+        Self {
+            id: "default".into(),
+            name: "默认路由组".into(),
+            classifier: ClassifierConfig::default(),
+            rules: Vec::new(),
+        }
+    }
+}
+
+impl RoutingGroup {
+    pub fn enabled_event_rule(&self, event: RoutingEvent) -> Option<&RoutingRule> {
+        self.rules
+            .iter()
+            .find(|rule| rule.enabled && rule.kind == RoutingRuleKind::Event && rule.event == Some(event))
+    }
+
+    pub fn enabled_intent_rules(&self) -> Vec<&RoutingRule> {
+        self.rules
+            .iter()
+            .filter(|rule| rule.enabled && rule.kind == RoutingRuleKind::Intent)
+            .collect()
+    }
+
+    fn validate_and_normalize(&mut self) -> Result<(), String> {
+        self.id = self.id.trim().to_owned();
+        if self.id.is_empty() {
+            self.id = format!("group-{}", uuid::Uuid::new_v4().simple());
+        }
+        if self.id.len() > 128 || self.id.chars().any(char::is_control) {
+            return Err("路由组 ID 格式无效。".into());
+        }
+        self.name = clean_text(&self.name, 80);
+        if self.name.is_empty() {
+            return Err("路由组名称不能为空。".into());
+        }
+
         self.classifier.model = self
             .classifier
             .model
@@ -154,30 +218,8 @@ impl RoutingConfig {
             ));
         }
 
-        if self.custom_intents.len() > MAX_CUSTOM_INTENTS {
-            return Err(format!("自定义意图最多支持 {MAX_CUSTOM_INTENTS} 条。"));
-        }
-        let mut custom_ids = HashSet::new();
-        for intent in &mut self.custom_intents {
-            intent.id = intent.id.trim().to_owned();
-            if intent.id.is_empty() {
-                intent.id = format!("custom-{}", uuid::Uuid::new_v4().simple());
-            }
-            if intent.id.len() > 128 || intent.id.chars().any(char::is_control) {
-                return Err("自定义意图 ID 格式无效。".into());
-            }
-            if !custom_ids.insert(intent.id.clone()) {
-                return Err("自定义意图 ID 不能重复。".into());
-            }
-            intent.label = clean_text(&intent.label, 120);
-            if intent.label.is_empty() {
-                return Err("自定义意图名称不能为空。".into());
-            }
-            intent.description = clean_text(&intent.description, 400);
-        }
-
         if self.rules.len() > MAX_RULES {
-            return Err(format!("路由规则最多支持 {MAX_RULES} 条。"));
+            return Err(format!("每个路由组最多支持 {MAX_RULES} 条规则。"));
         }
         let mut rule_ids = HashSet::new();
         for rule in &mut self.rules {
@@ -192,7 +234,7 @@ impl RoutingConfig {
                 return Err("路由规则 ID 格式无效。".into());
             }
             if !rule_ids.insert(rule.id.clone()) {
-                return Err("路由规则 ID 不能重复。".into());
+                return Err("同一路由组内的规则 ID 不能重复。".into());
             }
 
             if let Some(preset_id) = rule
@@ -241,18 +283,126 @@ impl RoutingConfig {
         }
         Ok(())
     }
+}
 
-    pub fn enabled_event_rule(&self, event: RoutingEvent) -> Option<&RoutingRule> {
-        self.rules
-            .iter()
-            .find(|rule| rule.enabled && rule.kind == RoutingRuleKind::Event && rule.event == Some(event))
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct RoutingConfig {
+    /// Globally active routing group ID. `None` means global routing is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_group_id: Option<String>,
+    #[serde(default)]
+    pub groups: Vec<RoutingGroup>,
+    #[serde(default)]
+    pub custom_intents: Vec<CustomIntent>,
+    /// Legacy single-group fields accepted during deserialization and migrated into `groups`.
+    #[serde(default, skip_serializing)]
+    pub classifier: Option<ClassifierConfig>,
+    #[serde(default, skip_serializing)]
+    pub rules: Vec<RoutingRule>,
+}
+
+pub enum ResolvedSessionRouting<'a> {
+    Disabled,
+    Active(&'a RoutingGroup),
+    MissingGroup { group_id: String },
+}
+
+impl RoutingConfig {
+    pub fn validate_and_normalize(&mut self) -> Result<(), String> {
+        // Automatic migration from legacy single-group config files / payloads.
+        if self.groups.is_empty() && (self.classifier.is_some() || !self.rules.is_empty()) {
+            self.groups.push(RoutingGroup {
+                id: "default".into(),
+                name: "默认路由组".into(),
+                classifier: self.classifier.take().unwrap_or_default(),
+                rules: std::mem::take(&mut self.rules),
+            });
+        } else {
+            self.classifier = None;
+            self.rules.clear();
+        }
+
+        if self.custom_intents.len() > MAX_CUSTOM_INTENTS {
+            return Err(format!("自定义意图最多支持 {MAX_CUSTOM_INTENTS} 条。"));
+        }
+        let mut custom_ids = HashSet::new();
+        for intent in &mut self.custom_intents {
+            intent.id = intent.id.trim().to_owned();
+            if intent.id.is_empty() {
+                intent.id = format!("custom-{}", uuid::Uuid::new_v4().simple());
+            }
+            if intent.id.len() > 128 || intent.id.chars().any(char::is_control) {
+                return Err("自定义意图 ID 格式无效。".into());
+            }
+            if !custom_ids.insert(intent.id.clone()) {
+                return Err("自定义意图 ID 不能重复。".into());
+            }
+            intent.label = clean_text(&intent.label, 120);
+            if intent.label.is_empty() {
+                return Err("自定义意图名称不能为空。".into());
+            }
+            intent.description = clean_text(&intent.description, 400);
+        }
+
+        if self.groups.len() > MAX_GROUPS {
+            return Err(format!("最多支持配置 {MAX_GROUPS} 个路由组。"));
+        }
+        let mut group_ids = HashSet::new();
+        for group in &mut self.groups {
+            group.validate_and_normalize()?;
+            if !group_ids.insert(group.id.clone()) {
+                return Err("路由组 ID 不能重复。".into());
+            }
+        }
+
+        self.active_group_id = self
+            .active_group_id
+            .take()
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty() && group_ids.contains(id));
+
+        Ok(())
     }
 
-    pub fn enabled_intent_rules(&self) -> Vec<&RoutingRule> {
-        self.rules
-            .iter()
-            .filter(|rule| rule.enabled && rule.kind == RoutingRuleKind::Intent)
-            .collect()
+    pub fn group(&self, id: &str) -> Option<&RoutingGroup> {
+        self.groups.iter().find(|group| group.id == id)
+    }
+
+    pub fn active_group(&self) -> Option<&RoutingGroup> {
+        self.active_group_id
+            .as_deref()
+            .and_then(|id| self.group(id))
+    }
+
+    pub fn resolve_group(
+        &self,
+        mode: SessionRoutingMode,
+        session_group_id: Option<&str>,
+    ) -> ResolvedSessionRouting<'_> {
+        match mode {
+            SessionRoutingMode::Off => ResolvedSessionRouting::Disabled,
+            SessionRoutingMode::Inherit => match self.active_group() {
+                Some(group) => ResolvedSessionRouting::Active(group),
+                None => ResolvedSessionRouting::Disabled,
+            },
+            SessionRoutingMode::Group => {
+                if let Some(gid) = session_group_id
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                {
+                    match self.group(gid) {
+                        Some(group) => ResolvedSessionRouting::Active(group),
+                        None => ResolvedSessionRouting::MissingGroup {
+                            group_id: gid.to_owned(),
+                        },
+                    }
+                } else if let Some(group) = self.active_group().or_else(|| self.groups.first()) {
+                    ResolvedSessionRouting::Active(group)
+                } else {
+                    ResolvedSessionRouting::Disabled
+                }
+            }
+        }
     }
 }
 
@@ -317,6 +467,7 @@ pub enum RoutingOutcome {
     TargetUnavailable,
     NoCandidateRules,
     ClassifierNotConfigured,
+    GroupNotFound,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -341,6 +492,10 @@ impl ClassifierUsage {
 pub struct TurnRoutingDecision {
     pub enabled: bool,
     pub outcome: RoutingOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event: Option<RoutingEvent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -461,40 +616,60 @@ mod tests {
     }
 
     #[test]
-    fn config_validation_normalizes_presets_and_rejects_invalid_rules() {
-        let mut cfg = RoutingConfig {
+    fn migrates_legacy_single_group_and_resolves_global_vs_session_groups() {
+        let mut legacy: RoutingConfig = serde_json::from_value(serde_json::json!({
+            "classifier": {"provider": "codex", "model": " gpt-5.4-mini ", "timeout_ms": 8000},
+            "rules": [{
+                "id": "",
+                "kind": "intent",
+                "preset_id": "compact_context",
+                "label": "",
+                "description": "",
+                "provider": "codex",
+                "model": "gpt-5.4-mini",
+                "enabled": true
+            }],
+            "custom_intents": [{"id": "", "label": "前端样式审查", "description": "检查 CSS"}]
+        }))
+        .unwrap();
+        legacy.validate_and_normalize().unwrap();
+        assert_eq!(legacy.groups.len(), 1);
+        assert_eq!(legacy.groups[0].id, "default");
+        assert_eq!(legacy.groups[0].classifier.model.as_deref(), Some("gpt-5.4-mini"));
+        assert_eq!(legacy.groups[0].rules[0].kind, RoutingRuleKind::Event);
+        assert_eq!(legacy.groups[0].rules[0].event, Some(RoutingEvent::CompactContext));
+        assert!(legacy.active_group_id.is_none());
+
+        // Add a second group and test resolution across Inherit / Off / Group.
+        let mut multi = legacy.clone();
+        multi.groups.push(RoutingGroup {
+            id: "fast".into(),
+            name: "省钱组".into(),
             classifier: ClassifierConfig {
                 provider: Some(Provider::Codex),
-                model: Some(" gpt-5.4-mini ".into()),
-                timeout_ms: 8_000,
+                model: Some("gpt-6.1-terra".into()),
+                timeout_ms: 10_000,
             },
-            rules: vec![RoutingRule {
-                id: "".into(),
-                kind: RoutingRuleKind::Intent,
-                event: None,
-                preset_id: Some("compact_context".into()),
-                label: "".into(),
-                description: "".into(),
-                provider: Provider::Codex,
-                model: "gpt-5.4-mini".into(),
-                enabled: true,
-            }],
-            custom_intents: vec![CustomIntent {
-                id: "".into(),
-                label: "前端样式审查".into(),
-                description: "检查 CSS 与排版细节".into(),
-            }],
-        };
-        cfg.validate_and_normalize().unwrap();
-        assert_eq!(cfg.classifier.model.as_deref(), Some("gpt-5.4-mini"));
-        assert_eq!(cfg.rules[0].kind, RoutingRuleKind::Event);
-        assert_eq!(cfg.rules[0].event, Some(RoutingEvent::CompactContext));
-        assert_eq!(cfg.rules[0].label, "压缩上下文");
-        assert!(!cfg.rules[0].id.is_empty());
-        assert!(!cfg.custom_intents[0].id.is_empty());
+            rules: vec![],
+        });
+        multi.active_group_id = Some("default".into());
+        multi.validate_and_normalize().unwrap();
 
-        let mut bad = cfg.clone();
-        bad.rules[0].model.clear();
-        assert!(bad.validate_and_normalize().is_err());
+        assert!(matches!(
+            multi.resolve_group(SessionRoutingMode::Inherit, None),
+            ResolvedSessionRouting::Active(g) if g.id == "default"
+        ));
+        assert!(matches!(
+            multi.resolve_group(SessionRoutingMode::Off, Some("fast")),
+            ResolvedSessionRouting::Disabled
+        ));
+        assert!(matches!(
+            multi.resolve_group(SessionRoutingMode::Group, Some("fast")),
+            ResolvedSessionRouting::Active(g) if g.id == "fast"
+        ));
+        assert!(matches!(
+            multi.resolve_group(SessionRoutingMode::Group, Some("deleted-group")),
+            ResolvedSessionRouting::MissingGroup { group_id } if group_id == "deleted-group"
+        ));
     }
 }

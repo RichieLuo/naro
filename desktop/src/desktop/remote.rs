@@ -733,6 +733,8 @@ impl RemoteClient {
         images: Vec<ImageAttachment>,
         options: Option<ModelOptions>,
         routing_enabled: Option<bool>,
+        routing_mode: Option<crate::routing::SessionRoutingMode>,
+        routing_group_id: Option<String>,
         client_message_id: Option<uuid::Uuid>,
     ) -> Result<(), SendFailure> {
         let request = FollowUpRequest {
@@ -742,6 +744,8 @@ impl RemoteClient {
             prompt,
             options,
             routing_enabled,
+            routing_mode,
+            routing_group_id,
             images: image_uploads(images),
         };
         self.post_message(

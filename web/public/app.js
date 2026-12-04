@@ -27,7 +27,7 @@ const bySession = (session, view) => Boolean(session?.id && session.id === view.
 const isNewView = view => !view.sessionId && !view.run && !view.snapshot && !view.attentionRun;
 const emptyView = provider => ({
   provider, targetProvider: provider, targetProviderSelected: false, needsModelReselect: null,
-  previewModelChange: false, routingEnabled: false,
+  previewModelChange: false, routingMode: "inherit", routingGroupId: null,
   sessionId: null, data: null, messages: [], warning: "", run: null, busy: false, snapshot: null, lastFinished: null, files: [],
   earlierRuns: [], runEpoch: 0,
   model: null, runModel: null, runProvider: null, historyModel: null, effort: null, fast: null, fastModel: null,
@@ -842,6 +842,7 @@ function setPaired(value, name) {
     void restoreDeviceView();
     // Compare once per provider on startup, then reuse throughout this page's lifetime.
     for (const id of providers) if (id !== provider) void loadModels(id);
+    void routingUI.loadRoutingSettings();
     usageUI.onPairedChanged(true);
     helperUI.setPaired(true);
     refreshHistories(false);
@@ -937,6 +938,48 @@ function button(text, className, action) {
   return node;
 }
 
+function sessionProviders(session) {
+  return [...new Set(session.linked_providers?.length > 1
+    ? session.linked_providers : [session.active_provider || session.provider])];
+}
+
+function providerMarks(providers) {
+  const marks = element("span", "", "session-providers");
+  const logos = {codex: "openai", claude: "claude", antigravity: "antigravity"};
+  for (const provider of providers) {
+    const label = engines[provider]?.label || provider;
+    const logo = logos[provider];
+    const mark = element(logo ? "img" : "span", logo ? "" : label, "provider-logo");
+    mark.title = label;
+    mark.dataset.provider = provider;
+    if (logo) {
+      mark.src = `/providers/${logo}.png`;
+      mark.alt = "";
+      mark.width = mark.height = 14;
+      mark.setAttribute("aria-hidden", "true");
+    }
+    marks.append(mark);
+  }
+  return marks;
+}
+
+function sidebarPin(className) {
+  const pin = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  pin.classList.add(className);
+  pin.setAttribute("viewBox", "0 0 16 16");
+  pin.setAttribute("aria-hidden", "true");
+  pin.setAttribute("focusable", "false");
+  const shape = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  shape.setAttribute("d", "M5 2h6l-1 6 3 3H3l3-3-1-6ZM8 11v4");
+  shape.setAttribute("fill", "none");
+  shape.setAttribute("stroke", "currentColor");
+  shape.setAttribute("stroke-width", "1.45");
+  shape.setAttribute("stroke-linejoin", "round");
+  shape.setAttribute("stroke-linecap", "round");
+  pin.append(shape);
+  return pin;
+}
+
 function runningSpinner() {
   const spinner = element("span", "", "running-spinner");
   spinner.setAttribute("aria-hidden", "true");
@@ -968,12 +1011,12 @@ function attentionMarks(kinds) {
 function updateSessionRowStatus(row, title, subtitle, status, isRunning) {
   const kinds = attentionMarksFor(status);
   const labels = kinds.map(kind => t(attentionLabels[kind]));
+  if (row.querySelector(".session-pin")) labels.unshift(t("已置顶"));
   if (isRunning) labels.push(t("正在运行"));
   const meta = row.querySelector(".session-meta");
   meta.firstElementChild.replaceWith(attentionMarks(kinds));
-  meta.hidden = !labels.length;
-  if (labels.length) row.setAttribute("aria-label", [title, subtitle, ...labels].filter(Boolean).join(" · "));
-  else row.removeAttribute("aria-label");
+  meta.hidden = !kinds.length && !isRunning;
+  row.setAttribute("aria-label", [title, subtitle, ...labels].filter(Boolean).join(" · "));
 }
 
 function scheduleAttentionRead() {
@@ -1309,12 +1352,16 @@ let workspaceData = {projects: [], conversations: [], error: ""};
 function normalizeConversation(conv) {
   if (!conv) return conv;
   const prov = conv.last_provider || conv.provider || "codex";
+  const routingMode = conv.routing_mode || (conv.routing_enabled ? "group" : "inherit");
+  const routingGroupId = conv.routing_group_id ?? null;
   return {
     ...conv,
     provider: prov,
     active_provider: prov,
     model: conv.last_model ?? conv.model ?? null,
-    routing_enabled: Boolean(conv.routing_enabled),
+    routing_enabled: routingMode === "group",
+    routing_mode: routingMode,
+    routing_group_id: routingGroupId,
     default_provider: conv.default_provider || prov,
     default_model: conv.default_model ?? conv.last_model ?? conv.model ?? null,
     updated: conv.updated_at ?? conv.updated ?? 0,
@@ -1550,7 +1597,7 @@ function renderSidebar() {
   const projectEntries = [...projects];
   const pinnedProjects = projectEntries.filter(([, group]) => group.project?.pinned);
   const otherProjects = projectEntries.filter(([, group]) => !group.project?.pinned);
-  const groups = [...pinnedProjects, ...otherProjects].flatMap(([key, {project, path, rows}], index) => {
+  const groups = [...pinnedProjects, ...otherProjects].map(([key, {project, path, rows}], index) => {
     const name = project?.name || folderName(path);
     const paths = names.get(name);
     const kind = paths.get(path) > 1 ? t(project ? (mobile ? "项目" : "Codex 项目") : "目录会话") : "";
@@ -1573,13 +1620,16 @@ function renderSidebar() {
     header.title = path;
     header.setAttribute("aria-expanded", String(expanded));
     header.setAttribute("aria-controls", list.id);
-    if (!expanded && (statuses.length || hasRunning)) {
-      const labels = statuses.map(kind => t(attentionLabels[kind]));
+    if (project?.pinned || (!expanded && (statuses.length || hasRunning))) {
+      const labels = expanded ? [] : statuses.map(kind => t(attentionLabels[kind]));
+      if (project?.pinned) labels.unshift(t("已置顶"));
       if (hasRunning) labels.push(t("正在运行"));
       header.setAttribute("aria-label", [projectTitle, rows.length, ...labels].join(" · "));
     }
     const title = element("span", "", "project-title");
-    title.append(element("strong", projectTitle));
+    const projectName = element("strong");
+    projectName.append(element("span", projectTitle, "project-name"));
+    title.append(projectName);
     if (name && (paths.size > 1 || kind)) {
       title.append(element("small", description, "project-path"));
     }
@@ -1587,10 +1637,12 @@ function renderSidebar() {
     if (statuses.length) projectMeta.append(attentionMarks(statuses));
     if (hasRunning) projectMeta.append(runningSpinner());
     projectMeta.append(element("span", String(rows.length), "project-count"));
-    header.append(element("span", "", "chevron"), element("span", "", "folder-mark"), title, projectMeta);
+    header.append(element("span", "", "chevron"));
+    if (project?.pinned) header.append(sidebarPin("project-pin"));
+    header.append(element("span", "", "folder-mark"), title, projectMeta);
     const pinnedRows = rows.filter(session => session.pinned);
     const otherRows = rows.filter(session => !session.pinned);
-    list.append(...[...pinnedRows, ...otherRows].flatMap((session, rowIndex) => {
+    list.append(...[...pinnedRows, ...otherRows].map(session => {
       const task = runningBySession.get(sessionKey(session));
       const row = button("", task ? "session running" : "session", () => {
         projectsOpen.set(key, true);
@@ -1601,22 +1653,24 @@ function renderSidebar() {
       row.title = session.title + "\n" + session.cwd;
       const copy = element("span", "", "session-copy");
       const date = session.updated ? new Date(session.updated * 1000).toLocaleDateString(language, {month: "short", day: "numeric"}) : "";
-      const engineLabel = session.linked_providers?.length > 1
-        ? session.linked_providers.map(id => engines[id]?.label || id).join(" · ")
-        : (engines[session.active_provider || session.provider]?.label || engines[session.provider].label);
-      const subtitle = mobile ? date : [engineLabel, date].filter(Boolean).join(" · ");
-      copy.append(element("strong", session.title));
-      if (subtitle) copy.append(element("small", subtitle));
+      const providerIDs = sessionProviders(session);
+      const engineLabel = providerIDs.map(id => engines[id]?.label || id).join(" · ");
+      const subtitle = [engineLabel, date].filter(Boolean).join(" · ");
+      const sessionTitle = element("strong");
+      if (session.pinned) sessionTitle.append(sidebarPin("session-pin"));
+      sessionTitle.append(element("span", session.title, "session-title"));
+      copy.append(sessionTitle);
+      const details = element("small", "", "session-subtitle");
+      details.append(providerMarks(providerIDs));
+      if (date) details.append(element("span", date, "session-date"));
+      copy.append(details);
       const meta = element("span", "", "session-meta");
       meta.append(attentionMarks([]));
       if (task) meta.append(runningSpinner());
       row.append(copy, meta);
       const status = sidebarAttention.get(sessionKey(session));
       updateSessionRowStatus(row, session.title, subtitle, status, Boolean(task));
-      if (pinnedRows.length && (rowIndex === 0 || rowIndex === pinnedRows.length)) {
-        return [element("h3", t(rowIndex === 0 ? "已置顶会话" : "其他会话"), "pin-group-heading"), row];
-      }
-      return [row];
+      return row;
     }));
     const heading = element("div", "", "project-bar");
     heading.append(header);
@@ -1661,10 +1715,7 @@ function renderSidebar() {
       heading.append(actions);
     }
     group.append(heading, list);
-    if (pinnedProjects.length && (index === 0 || index === pinnedProjects.length)) {
-      return [element("h2", t(index === 0 ? "已置顶项目" : "其他项目"), "pin-group-heading"), group];
-    }
-    return [group];
+    return group;
   });
   $("session-list").replaceChildren(...groups);
   const attentionRows = otherAttention.map(([key, item]) => {
@@ -1673,9 +1724,11 @@ function renderSidebar() {
     return [key, [item, current, mobile], () => {
       const row = button("", "session", () => openAttention(item));
       const copy = element("span", "", "session-copy");
-      const engine = mobile ? "" : engines[item.provider].label;
+      const engine = engines[item.provider]?.label || item.provider;
       copy.append(element("strong", item.title));
-      if (engine) copy.append(element("small", engine));
+      const details = element("small", "", "session-subtitle");
+      details.append(providerMarks([item.provider]));
+      copy.append(details);
       const meta = element("span", "", "session-meta");
       meta.append(attentionMarks([]));
       row.append(copy, meta);
@@ -1758,11 +1811,13 @@ async function openSession(session, task = null) {
   provider = session.provider;
   clearFiles(view);
   if (finishedRuns.has(task?.id)) task = null;
-  const routingEnabled = Boolean(session.routing_enabled);
-  const initialTarget = routingEnabled
+  const routingMode = session.routing_mode || (session.routing_enabled ? "group" : "inherit");
+  const routingGroupId = session.routing_group_id ?? null;
+  const routingActive = routingUI?.resolveSessionRouting(routingMode, routingGroupId)?.active ?? false;
+  const initialTarget = routingActive
     ? (session.default_provider || provider)
     : (task?.active_provider || session.active_provider || provider);
-  view = {...emptyView(provider), targetProvider: initialTarget, routingEnabled, sessionId: session.id, data: session, historyOpening: true,
+  view = {...emptyView(provider), targetProvider: initialTarget, routingMode, routingGroupId, sessionId: session.id, data: session, historyOpening: true,
     run: task?.id || null, runModel: task?.model ?? null, runProvider: task?.active_provider ?? null, busy: Boolean(task)};
   const target = view;
   restoreRecentHistory(target);
@@ -1855,9 +1910,11 @@ async function openHistory(target, refresh = false) {
     target.provider = session.provider;
     provider = session.provider;
     target.data = session;
-    target.routingEnabled = Boolean(session.routing_enabled);
+    target.routingMode = session.routing_mode || (session.routing_enabled ? "group" : "inherit");
+    target.routingGroupId = session.routing_group_id ?? null;
+    const routingActive = routingUI?.resolveSessionRouting(target.routingMode, target.routingGroupId)?.active ?? false;
     if (target.historyOpening && !target.targetProviderSelected) {
-      target.targetProvider = target.routingEnabled
+      target.targetProvider = routingActive
         ? (session.default_provider || session.provider)
         : (result.active?.provider || session.provider);
     }
@@ -2418,9 +2475,11 @@ function renderMessages() {
   view.historyTailModel = timeline.last;
   if (preview) rows.push([session + ":preview", preview, () => message("user", preview)]);
   renderList(area, rows);
+  renderRoutingMonitor();
 }
 
 function renderRun() {
+  renderRoutingMonitor();
   const snap = view.snapshot;
   const approvalDialog = $("approval-details");
   if (approvalDialog.open && approvalDialog.dataset.approval !== snap?.approval?.id) approvalDialog.close();
@@ -2839,7 +2898,8 @@ async function retryOutgoing(id) {
   const activeRun = target.run;
   const targetProvider = entry.targetProvider || activeTargetProvider(target);
   const activeRunProvider = activeRunProviderOf(target);
-  const mode = activeRun && !target.routingEnabled && targetProvider === activeRunProvider && engines[targetProvider]?.steering && !entry.draft.withdrawn
+  const routingActive = routingUI?.resolveSessionRouting(target.routingMode, target.routingGroupId)?.active ?? false;
+  const mode = activeRun && !routingActive && targetProvider === activeRunProvider && engines[targetProvider]?.steering && !entry.draft.withdrawn
     ? sendMode : "queue";
   const catalog = models.get(targetProvider);
   const options = {...(entry.options || {})};
@@ -2879,13 +2939,15 @@ async function retryOutgoing(id) {
       ? await api("/runs/" + activeRun + "/messages", {
         mode, provider: targetProvider, prompt: entry.prompt, images,
         client_message_id: entry.id, options: mode === "queue" ? options : undefined,
-        routing_enabled: Boolean(target.routingEnabled),
+        routing_mode: target.routingMode || "inherit",
+        routing_group_id: target.routingGroupId || null,
       })
       : await api("/runs", {
         provider: targetProvider,
         conversation_id: entry.sessionId || undefined,
         client_message_id: entry.id,
-        routing_enabled: Boolean(target.routingEnabled),
+        routing_mode: target.routingMode || "inherit",
+        routing_group_id: target.routingGroupId || null,
         ...options,
         cwd: directory, project_id: projectId, prompt: entry.prompt, images,
         ...(entry.turnConfiguration || {}),
@@ -3138,6 +3200,7 @@ function paint() {
   renderDraftFiles();
   renderRun();
   renderControls();
+  renderRoutingMonitor();
   scrollToLatest();
 }
 
@@ -3161,7 +3224,8 @@ async function send() {
   const prompt = editor.value.trim();
   const activeRun = target.run;
   const activeRunProvider = activeRunProviderOf(target);
-  const mode = activeRun && !target.routingEnabled && targetProvider === activeRunProvider && engines[targetProvider].steering && !target.editingWithdrawn
+  const routingActive = routingUI?.resolveSessionRouting(target.routingMode, target.routingGroupId)?.active ?? false;
+  const mode = activeRun && !routingActive && targetProvider === activeRunProvider && engines[targetProvider].steering && !target.editingWithdrawn
     ? sendMode : "queue";
   const catalog = models.get(targetProvider);
   const defaultPermission = targetProvider === "codex" ? catalog?.default_permission_mode : null;
@@ -3220,13 +3284,15 @@ async function send() {
       ? await api("/runs/" + activeRun + "/messages", {
         mode, provider: targetProvider, prompt, images,
         client_message_id: entry.id, options: mode === "queue" ? options : undefined,
-        routing_enabled: Boolean(target.routingEnabled),
+        routing_mode: target.routingMode || "inherit",
+        routing_group_id: target.routingGroupId || null,
       })
       : await api("/runs", {
         provider: targetProvider,
         conversation_id: entry.sessionId || undefined,
         client_message_id: entry.id,
-        routing_enabled: Boolean(target.routingEnabled),
+        routing_mode: target.routingMode || "inherit",
+        routing_group_id: target.routingGroupId || null,
         ...options,
         cwd: directory, project_id: projectId, prompt, images,
         ...turnConfiguration,
@@ -4514,14 +4580,43 @@ if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").cat
 
 // Git workspace drawer
 
-function setSessionRoutingEnabled(enabled) {
+function renderRoutingMonitor() {
+  const container = $("routing-monitor");
+  if (!container || typeof routingUI === "undefined") return;
   const target = view;
-  const next = Boolean(enabled);
-  target.routingEnabled = next;
-  if (target.data) target.data.routing_enabled = next;
+  const defProvider = target.data?.default_provider || activeTargetProvider(target);
+  const defCatalog = models.get(defProvider);
+  const defModel = target.model || target.data?.default_model || selectedModel(target, defCatalog) || null;
+  const pendingOut = outgoingFor(target).at(-1);
+  routingUI.renderRoutingMonitor(container, {
+    view: target,
+    defaultProvider: defProvider,
+    defaultModel: defModel,
+    pendingPrompt: pendingOut?.prompt || "",
+    onConfigure(groupId) {
+      routingUI.openRoutingDialog(groupId);
+    },
+  });
+}
+
+function setSessionRouting(mode, groupId) {
+  const target = view;
+  const nextMode = mode === "off" || mode === "group" ? mode : "inherit";
+  const nextGroupId = nextMode === "group" ? (groupId || null) : null;
+  target.routingMode = nextMode;
+  target.routingGroupId = nextGroupId;
+  if (target.data) {
+    target.data.routing_mode = nextMode;
+    target.data.routing_group_id = nextGroupId;
+    target.data.routing_enabled = nextMode === "group";
+  }
   renderModels();
+  renderRoutingMonitor();
   if (target.sessionId && paired) {
-    api("/conversations/" + encodeURIComponent(target.sessionId), {routing_enabled: next}, {method: "PATCH", quiet: true})
+    api("/conversations/" + encodeURIComponent(target.sessionId), {
+      routing_mode: nextMode,
+      routing_group_id: nextGroupId,
+    }, {method: "PATCH", quiet: true})
       .then(updated => {
         if (updated && target.data) {
           Object.assign(target.data, normalizeConversation(updated));
@@ -4579,10 +4674,12 @@ const {
     renderRun();
     routingUI?.onCatalogChanged();
   },
-  onOpenRouting() {
-    routingUI?.openRoutingDialog();
+  onOpenRouting(groupId) {
+    routingUI?.openRoutingDialog(groupId);
   },
-  onToggleRouting: setSessionRoutingEnabled,
+  onChangeRouting: setSessionRouting,
+  getRoutingConfig: () => routingUI?.getConfig(),
+  resolveSessionRouting: (mode, gid) => routingUI?.resolveSessionRouting(mode, gid),
   renderControls,
   renderRun,
   selectTargetProvider,
@@ -4608,6 +4705,10 @@ const routingUI = createRoutingModule({
   setText,
   t,
   getPaired: () => paired,
+  onConfigChanged() {
+    renderModels();
+    renderRoutingMonitor();
+  },
 });
 routingUI.bindEvents();
 $("settings-routing")?.addEventListener("click", () => {

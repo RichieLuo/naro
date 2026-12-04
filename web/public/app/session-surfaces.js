@@ -564,7 +564,10 @@ export function createSessionSurfaces({
       body.append(sessionStatus("仅回退文件，不回退对话"));
       const messages = target.messages.filter(message => message.role === "user" && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(message.turn_id || ""));
       if (!messages.length) { body.append(sessionStatus("暂无可回退的用户消息")); sessionFooter(state,null); return; }
-      const choice = element("select"); choice.append(new Option(t("选择一条用户消息"),"")); choice.required = true;
+      const choice = element("select");
+      const placeholder = new Option(t("选择一条用户消息"), "");
+      placeholder.dataset.placeholder = "";
+      choice.append(placeholder); choice.required = true;
       for (const [index,message] of messages.entries()) choice.append(new Option(`${index+1}. ${message.text.replace(/\s+/g," ").slice(0,90) || t("图片消息")}`,message.turn_id));
       sessionField(body,"回退到",choice);
       const preview = element("section","","session-rewind-preview"); body.append(preview);

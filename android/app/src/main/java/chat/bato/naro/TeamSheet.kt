@@ -466,6 +466,7 @@ private fun TeamMember(
                     { change(key, it) },
                     Modifier.fillMaxWidth(),
                     placeholder = { Text(label, fontSize = 14.sp, color = p.placeholder) },
+                    colors = NaroTheme.outlinedTextFieldColors(),
                     singleLine = key == "name",
                 )
             }
@@ -929,6 +930,7 @@ private fun TeamRequestDialog(
                                         answers.remove(id)
                                 },
                                 label = { Text(tr("自定义答案")) },
+                                colors = NaroTheme.outlinedTextFieldColors(),
                             )
                     }
                 if (error.isNotBlank()) Text(error, color = NaroTheme.colors.danger)

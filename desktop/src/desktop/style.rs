@@ -113,7 +113,7 @@ impl Palette {
         online_bg: Color32::from_rgb(235, 247, 244),
         composer_text: Color32::from_gray(32),
         composer_border: Color32::from_gray(225),
-        placeholder: Color32::from_gray(105),
+        placeholder: Color32::from_gray(108),
         selection: Color32::from_gray(223),
         send_disabled: Color32::from_gray(241),
         send_disabled_text: Color32::from_gray(112),
@@ -148,7 +148,7 @@ impl Palette {
         online_bg: Color32::from_rgb(28, 52, 50),
         composer_text: Color32::from_gray(237),
         composer_border: Color32::from_gray(55),
-        placeholder: Color32::from_gray(175),
+        placeholder: Color32::from_gray(139),
         selection: Color32::from_gray(65),
         send_disabled: Color32::from_gray(34),
         send_disabled_text: Color32::from_gray(175),
@@ -367,6 +367,7 @@ pub(super) enum Icon {
     Plus,
     More,
     Search,
+    Pin,
     Folder,
     Devices,
     Agent,
@@ -590,6 +591,18 @@ impl Icon {
             Self::Search => {
                 painter.circle_stroke(point(-1., -1.), 4.25, stroke);
                 line((2.2, 2.2), (5.9, 5.9));
+            }
+            Self::Pin => {
+                path(&[
+                    (-3., -6.),
+                    (3., -6.),
+                    (2., 0.),
+                    (5., 3.),
+                    (-5., 3.),
+                    (-2., 0.),
+                    (-3., -6.),
+                ]);
+                line((0., 3.), (0., 7.));
             }
             Self::Folder => path(&[
                 (-6., 5.),
@@ -989,6 +1002,59 @@ mod tests {
                     pressed: false,
                     modifiers: Modifiers::NONE,
                 }]);
+            }
+        }
+    }
+
+    #[test]
+    fn placeholders_are_readable_but_visually_secondary_in_both_themes() {
+        fn luminance(color: Color32) -> f32 {
+            let linear = |channel| {
+                let value = f32::from(channel) / 255.;
+                if value <= 0.04045 {
+                    value / 12.92
+                } else {
+                    ((value + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            linear(color.r()) * 0.2126 + linear(color.g()) * 0.7152 + linear(color.b()) * 0.0722
+        }
+        for palette in [Palette::LIGHT, Palette::DARK] {
+            let hint = luminance(palette.placeholder);
+            for background in [palette.paper, palette.canvas, palette.soft] {
+                let bg = luminance(background);
+                let contrast = (hint.max(bg) + 0.05) / (hint.min(bg) + 0.05);
+                assert!(
+                    contrast >= 4.5,
+                    "placeholder contrast {contrast} on {background:?}"
+                );
+                for foreground in [palette.ink, palette.composer_text] {
+                    let entered = luminance(foreground);
+                    assert!(
+                        (hint - bg).abs() < (entered - bg).abs(),
+                        "placeholder must be subtler than entered text"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn all_desktop_hints_use_the_shared_placeholder_style() {
+        for (name, source) in [
+            ("git", include_str!("git.rs")),
+            ("action dialogs", include_str!("ui/action_dialog.rs")),
+            ("composer", include_str!("ui/composer.rs")),
+            ("conversation", include_str!("ui/conversation.rs")),
+            ("devices", include_str!("ui/devices.rs")),
+            ("settings", include_str!("ui/settings.rs")),
+            ("sidebar", include_str!("ui/sidebar.rs")),
+        ] {
+            for line in source.lines().filter(|line| line.contains(".hint_text(")) {
+                assert!(
+                    line.contains(".hint_text(input::hint_text("),
+                    "{name} has an unstyled placeholder: {line}"
+                );
             }
         }
     }

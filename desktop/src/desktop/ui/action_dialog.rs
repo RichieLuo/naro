@@ -487,7 +487,7 @@ pub(super) fn startup_path_list(
             TextEdit::multiline(raw)
                 .desired_rows(2)
                 .desired_width(f32::INFINITY)
-                .hint_text(language.text("每行一个绝对路径")),
+                .hint_text(input::hint_text(language.text("每行一个绝对路径"))),
         );
     }
 }
@@ -1070,7 +1070,7 @@ impl Desktop {
                 ui.horizontal(|ui| {
                     ui.add(
                         TextEdit::singleline(&mut state.filter)
-                            .hint_text(language.text("按标题或目录筛选"))
+                            .hint_text(input::hint_text(language.text("按标题或目录筛选")))
                             .desired_width((ui.available_width() - 160.).max(140.)),
                     );
                     let importable_ids: Vec<String> = state

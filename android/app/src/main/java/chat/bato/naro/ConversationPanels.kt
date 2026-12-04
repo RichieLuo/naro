@@ -223,6 +223,7 @@ internal fun ChatDestination(s: ChatState, dismiss: () -> Unit) {
             },
             modifier = Modifier.fillMaxWidth(),
             label = { Text(tr("电脑上的文件夹路径")) },
+            colors = NaroTheme.outlinedTextFieldColors(),
             singleLine = true,
         )
         ChatChoice(tr("浏览电脑文件夹…")) { browse = true }
@@ -232,6 +233,7 @@ internal fun ChatDestination(s: ChatState, dismiss: () -> Unit) {
             Modifier.fillMaxWidth(),
             singleLine = true,
             label = { Text(tr("搜索")) },
+            colors = NaroTheme.outlinedTextFieldColors(),
         )
         if (loading) CircularProgressIndicator(Modifier.size(20.dp))
         if (error.isNotBlank()) ChatLabel(tr(error), 13, color = p.danger)
@@ -321,6 +323,7 @@ private fun ChatBrowse(
             Modifier.fillMaxWidth(),
             singleLine = true,
             label = { Text(tr("搜索")) },
+            colors = NaroTheme.outlinedTextFieldColors(),
         )
         if (error.isNotBlank()) ChatLabel(tr(error), 13, color = p.danger)
         else if (res == null) CircularProgressIndicator(Modifier.size(20.dp))
@@ -387,6 +390,7 @@ internal fun ChatSetup(s: ChatState, dismiss: () -> Unit) {
                 Modifier.fillMaxWidth(),
                 singleLine = true,
                 label = { Text(tr("Agent")) },
+                colors = NaroTheme.outlinedTextFieldColors(),
             )
             availableAgents.forEach { a ->
                 val name = a.s("name")
@@ -401,6 +405,7 @@ internal fun ChatSetup(s: ChatState, dismiss: () -> Unit) {
                 Modifier.fillMaxWidth(),
                 singleLine = true,
                 label = { Text(tr("独立 Worktree")) },
+                colors = NaroTheme.outlinedTextFieldColors(),
             )
     }
 }
@@ -585,6 +590,7 @@ internal fun ChatQuestion(s: ChatState, dismiss: () -> Unit) {
                     },
                     Modifier.fillMaxWidth(),
                     label = { Text(tr("自定义答案")) },
+                    colors = NaroTheme.outlinedTextFieldColors(),
                     visualTransformation =
                         if (item.optBoolean("secret")) PasswordVisualTransformation()
                         else VisualTransformation.None,

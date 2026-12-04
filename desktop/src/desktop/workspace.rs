@@ -307,6 +307,8 @@ impl Workspace {
                     request.local_files,
                     Some(request.options),
                     request.routing_enabled,
+                    request.routing_mode,
+                    request.routing_group_id,
                     request.client_message_id,
                 )
                 .map(|()| None)
@@ -320,6 +322,8 @@ impl Workspace {
                     images,
                     Some(request.options),
                     request.routing_enabled,
+                    request.routing_mode,
+                    request.routing_group_id,
                     request.client_message_id,
                 )
                 .map(|()| None),

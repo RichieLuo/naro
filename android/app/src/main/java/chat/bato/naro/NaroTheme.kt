@@ -36,7 +36,7 @@ data class WorkspaceColors(val dark: Boolean) {
 
     val ink = color(0x11161d, 0xf2f2f2)
     val muted = color(0x4a5565, 0xababab)
-    val placeholder = color(0x696969, 0xafafaf)
+    val placeholder = color(0x6c6c6c, 0x8b8b8b)
     val paper = color(0xffffff, 0x121212)
     val canvas = color(0xf3f6fb, 0x000000)
     val soft = color(0xeef3f9, 0x202020)
@@ -85,6 +85,24 @@ private val LocalCatalog = staticCompositionLocalOf { JSONObject() }
 object NaroTheme {
     val colors: WorkspaceColors
         @Composable get() = LocalColors.current
+
+    @Composable
+    fun outlinedTextFieldColors(): TextFieldColors {
+        val p = colors
+        return OutlinedTextFieldDefaults.colors(
+            focusedTextColor = p.ink,
+            unfocusedTextColor = p.ink,
+            errorTextColor = p.ink,
+            cursorColor = p.accent,
+            focusedPlaceholderColor = p.placeholder,
+            unfocusedPlaceholderColor = p.placeholder,
+            disabledPlaceholderColor = p.placeholder,
+            errorPlaceholderColor = p.placeholder,
+            // Material labels also occupy the hint position in empty, unfocused fields.
+            focusedLabelColor = p.placeholder,
+            unfocusedLabelColor = p.placeholder,
+        )
+    }
 }
 
 @Composable

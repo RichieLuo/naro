@@ -21,6 +21,59 @@ final class NaroSmokeTests: XCTestCase {
 
     override func setUp() { continueAfterFailure = false }
 
+    func testSessionProviderLogosKeepOrderDateAndAccessibleNamesInBothThemes() async throws {
+        let device: PairingProxy
+        do { device = try await control("history/fixture") }
+        catch { throw XCTSkip("Start the local fixture with ios/tests/run-smoke.mjs") }
+        guard URL(string: device.address)?.path == "/" else {
+            throw XCTSkip("Run the loopback fixture with NARO_IOS_SMOKE_LOCAL=1")
+        }
+        let _: Empty = try await control("sessions/provider-logos/enable", method: "POST")
+        addTeardownBlock {
+            let _: Empty = try await self.control("sessions/provider-logos/disable", method: "POST")
+        }
+        let app = XCUIApplication()
+        for appearance in ["light", "dark"] {
+            app.launchArguments = ["-naro.ios.language", "en", "-naro.ios.selected-device", "unpaired",
+                                   "-naro.ios.appearance", appearance]
+            app.launchEnvironment["NARO_UI_TEST_LOOPBACK_PAIRING"] = device.address + "#pair=" + device.code
+            app.launch()
+            let open = app.buttons["home.sessions"]
+            XCTAssertTrue(open.waitForExistence(timeout: 10))
+            open.tap()
+            let multi = app.buttons["sessions.row.conv:brands"]
+            XCTAssertTrue(multi.waitForExistence(timeout: 10))
+            let names = ["Claude Code", "Codex", "Antigravity"]
+            var previous = multi.label.startIndex
+            for name in names {
+                XCTAssertEqual(multi.label.components(separatedBy: name).count - 1, 1,
+                               "Announce each linked provider once")
+                let range = try XCTUnwrap(multi.label.range(of: name))
+                XCTAssertGreaterThanOrEqual(range.lowerBound, previous)
+                previous = range.upperBound
+                XCTAssertFalse(multi.staticTexts[name].exists, "Known providers use logos, not subtitle text")
+            }
+            let date = Date(timeIntervalSince1970: 100).formatted(
+                .dateTime.month(.abbreviated).day().locale(Locale(identifier: "en"))
+            )
+            XCTAssertTrue(multi.label.contains(date), "The date remains beside the logos")
+            let active = app.buttons["sessions.row.conv:active"]
+            XCTAssertTrue(active.label.contains("Antigravity"))
+            XCTAssertFalse(active.label.contains("Claude"))
+            let noDate = app.buttons["sessions.row.conv:no-date"]
+            XCTAssertTrue(noDate.label.contains("Codex"), "Show a logo even without a date")
+            XCTAssertFalse(noDate.label.contains(date))
+            let unknown = app.buttons["sessions.row.conv:unknown"]
+            XCTAssertTrue(unknown.label.contains("custom-provider"))
+            XCTAssertTrue(unknown.staticTexts["custom-provider"].exists, "Unknown providers retain their name")
+            for provider in ["claude", "codex", "antigravity"] {
+                XCTAssertFalse(unknown.images["sessions.provider." + provider].exists)
+            }
+            capture("session-provider-logos-" + appearance, app)
+            app.terminate()
+        }
+    }
+
     func testSessionListSearchAndBackButtonOrder() async throws {
         let device: PairingProxy
         do { device = try await control("history/fixture") }

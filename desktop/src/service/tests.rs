@@ -385,6 +385,8 @@ fn follow_up(id: &str, mode: SendMode) -> FollowUp {
         image_start: 0,
         options: None,
         routing_enabled: None,
+        routing_mode: None,
+        routing_group_id: None,
         default_provider: None,
         default_options: None,
         origin_client_id: None,
@@ -476,7 +478,8 @@ fn conversation_attention_survives_restart_and_only_clears_observed_results() {
             None,
             None,
             None,
-            false,
+            crate::routing::SessionRoutingMode::Inherit,
+            None,
             Provider::Claude,
             None,
             None,
@@ -1010,6 +1013,8 @@ fn helper_run_cannot_use_ordinary_followups_or_persistent_approval_options() {
                 prompt: "bypass".into(),
                 options: None,
                 routing_enabled: None,
+                routing_mode: None,
+                routing_group_id: None,
                 images: vec![]
             })
             .is_err()
@@ -1475,6 +1480,8 @@ fn run_multi_engine_acceptance(root: &Path) {
                 collaboration_mode: None,
             }),
             routing_enabled: None,
+            routing_mode: None,
+            routing_group_id: None,
             images: vec![],
         })
         .unwrap();
@@ -1487,6 +1494,8 @@ fn run_multi_engine_acceptance(root: &Path) {
             prompt: "Review with Antigravity".into(),
             options: None,
             routing_enabled: None,
+            routing_mode: None,
+            routing_group_id: None,
             images: vec![],
         })
         .unwrap();
@@ -1506,6 +1515,8 @@ fn run_multi_engine_acceptance(root: &Path) {
                 collaboration_mode: None,
             }),
             routing_enabled: None,
+            routing_mode: None,
+            routing_group_id: None,
             images: vec![],
         })
         .unwrap();
@@ -1824,6 +1835,8 @@ fn run_multi_engine_acceptance(root: &Path) {
                 prompt: review.clone(),
                 options: None,
                 routing_enabled: None,
+                routing_mode: None,
+                routing_group_id: None,
                 images: Vec::new(),
             })
             .unwrap();
@@ -1979,6 +1992,8 @@ fn run_multi_engine_acceptance(root: &Path) {
             prompt: "Continue the previous work".into(),
             options: None,
             routing_enabled: None,
+            routing_mode: None,
+            routing_group_id: None,
             images: Vec::new(),
         })
         .unwrap();
@@ -2065,7 +2080,8 @@ fn naro_store_resolves_git_worktree_to_main_project_root_and_supports_crud() {
             Some("gpt-5.4"),
             None,
             None,
-            false,
+            crate::routing::SessionRoutingMode::Inherit,
+            None,
             Provider::Codex,
             Some("gpt-5.4"),
             None,
@@ -2118,7 +2134,8 @@ fn naro_store_supports_chinese_english_full_text_search_occurrences_and_cascade_
             None,
             None,
             None,
-            false,
+            crate::routing::SessionRoutingMode::Inherit,
+            None,
             Provider::Codex,
             None,
             None,
@@ -2464,8 +2481,8 @@ for await (const line of createInterface({input: process.stdin})) {
 #[cfg(unix)]
 fn run_task_routing_acceptance(root: &Path) {
     use crate::routing::{
-        ClassifierConfig, CustomIntent, RoutingConfig, RoutingEvent, RoutingOutcome, RoutingRule,
-        RoutingRuleKind,
+        ClassifierConfig, CustomIntent, RoutingConfig, RoutingEvent, RoutingGroup, RoutingOutcome,
+        RoutingRule, RoutingRuleKind, SessionRoutingMode,
     };
 
     let cwd = root.join("source");
@@ -2497,68 +2514,95 @@ fn run_task_routing_acceptance(root: &Path) {
         .save_permission_mode(Provider::Antigravity, &PermissionTarget::default(), Some("accept-edits"))
         .unwrap();
 
-    // Configure routing rules covering presets + custom intent + unavailable target + compact event.
+    // Configure multiple routing groups: main group + alternate dedicated group.
     let base_config = RoutingConfig {
-        classifier: ClassifierConfig {
-            provider: Some(Provider::Codex),
-            model: Some("gpt-5.4-mini".into()),
-            timeout_ms: 300,
-        },
-        rules: vec![
-            RoutingRule {
-                id: "compact".into(),
-                kind: RoutingRuleKind::Event,
-                event: Some(RoutingEvent::CompactContext),
-                preset_id: Some("compact_context".into()),
-                label: "压缩上下文".into(),
-                description: "压缩当前会话上下文".into(),
-                provider: Provider::Codex,
-                model: "gpt-5.4-mini".into(),
-                enabled: true,
+        active_group_id: None,
+        groups: vec![
+            RoutingGroup {
+                id: "g-main".into(),
+                name: "难易分流-主组".into(),
+                classifier: ClassifierConfig {
+                    provider: Some(Provider::Codex),
+                    model: Some("gpt-5.4-mini".into()),
+                    timeout_ms: 300,
+                },
+                rules: vec![
+                    RoutingRule {
+                        id: "compact".into(),
+                        kind: RoutingRuleKind::Event,
+                        event: Some(RoutingEvent::CompactContext),
+                        preset_id: Some("compact_context".into()),
+                        label: "压缩上下文".into(),
+                        description: "压缩当前会话上下文".into(),
+                        provider: Provider::Codex,
+                        model: "gpt-5.4-mini".into(),
+                        enabled: true,
+                    },
+                    RoutingRule {
+                        id: "hard".into(),
+                        kind: RoutingRuleKind::Intent,
+                        event: None,
+                        preset_id: Some("hard_task".into()),
+                        label: "难题".into(),
+                        description: "方案设计与根因排查".into(),
+                        provider: Provider::Claude,
+                        model: "claude-opus-4-6".into(),
+                        enabled: true,
+                    },
+                    RoutingRule {
+                        id: "simple".into(),
+                        kind: RoutingRuleKind::Intent,
+                        event: None,
+                        preset_id: Some("simple_task".into()),
+                        label: "简单任务".into(),
+                        description: "快问快答和小改动".into(),
+                        provider: Provider::Codex,
+                        model: "gpt-5.4-mini".into(),
+                        enabled: true,
+                    },
+                    RoutingRule {
+                        id: "custom_design".into(),
+                        kind: RoutingRuleKind::Intent,
+                        event: None,
+                        preset_id: Some("custom-ui".into()),
+                        label: "前端样式审查".into(),
+                        description: "检查前端布局和样式".into(),
+                        provider: Provider::Antigravity,
+                        model: "agy-pro".into(),
+                        enabled: true,
+                    },
+                    RoutingRule {
+                        id: "broken".into(),
+                        kind: RoutingRuleKind::Intent,
+                        event: None,
+                        preset_id: None,
+                        label: "已下线模型规则".into(),
+                        description: "指向不存在模型".into(),
+                        provider: Provider::Claude,
+                        model: "claude-retired-99".into(),
+                        enabled: true,
+                    },
+                ],
             },
-            RoutingRule {
-                id: "hard".into(),
-                kind: RoutingRuleKind::Intent,
-                event: None,
-                preset_id: Some("hard_task".into()),
-                label: "难题".into(),
-                description: "方案设计与根因排查".into(),
-                provider: Provider::Claude,
-                model: "claude-opus-4-6".into(),
-                enabled: true,
-            },
-            RoutingRule {
-                id: "simple".into(),
-                kind: RoutingRuleKind::Intent,
-                event: None,
-                preset_id: Some("simple_task".into()),
-                label: "简单任务".into(),
-                description: "快问快答和小改动".into(),
-                provider: Provider::Codex,
-                model: "gpt-5.4-mini".into(),
-                enabled: true,
-            },
-            RoutingRule {
-                id: "custom_design".into(),
-                kind: RoutingRuleKind::Intent,
-                event: None,
-                preset_id: Some("custom-ui".into()),
-                label: "前端样式审查".into(),
-                description: "检查前端布局和样式".into(),
-                provider: Provider::Antigravity,
-                model: "agy-pro".into(),
-                enabled: true,
-            },
-            RoutingRule {
-                id: "broken".into(),
-                kind: RoutingRuleKind::Intent,
-                event: None,
-                preset_id: None,
-                label: "已下线模型规则".into(),
-                description: "指向不存在模型".into(),
-                provider: Provider::Claude,
-                model: "claude-retired-99".into(),
-                enabled: true,
+            RoutingGroup {
+                id: "g-alt".into(),
+                name: "轻量专线组".into(),
+                classifier: ClassifierConfig {
+                    provider: Some(Provider::Codex),
+                    model: Some("gpt-5.4-mini".into()),
+                    timeout_ms: 300,
+                },
+                rules: vec![RoutingRule {
+                    id: "simple".into(),
+                    kind: RoutingRuleKind::Intent,
+                    event: None,
+                    preset_id: Some("simple_task".into()),
+                    label: "简单任务".into(),
+                    description: "快问快答和小改动".into(),
+                    provider: Provider::Antigravity,
+                    model: "agy-pro".into(),
+                    enabled: true,
+                }],
             },
         ],
         custom_intents: vec![CustomIntent {
@@ -2566,6 +2610,7 @@ fn run_task_routing_acceptance(root: &Path) {
             label: "前端样式审查".into(),
             description: "检查前端布局和样式".into(),
         }],
+        ..Default::default()
     };
     service.save_routing_config(base_config.clone()).unwrap();
 
@@ -2678,6 +2723,8 @@ fn run_task_routing_acceptance(root: &Path) {
             collaboration_mode: None,
         }),
         routing_enabled: Some(true),
+        routing_mode: None,
+        routing_group_id: None,
         images: vec![],
     })
     .unwrap();
@@ -2685,8 +2732,8 @@ fn run_task_routing_acceptance(root: &Path) {
 
     // Edit rule `simple` while Turn 4 is still running!
     let mut edited_config = base_config.clone();
-    edited_config.rules[2].provider = Provider::Claude;
-    edited_config.rules[2].model = "claude-sonnet-4-6".into();
+    edited_config.groups[0].rules[2].provider = Provider::Claude;
+    edited_config.groups[0].rules[2].model = "claude-sonnet-4-6".into();
     service.save_routing_config(edited_config).unwrap();
 
     // Approve Turn 4 -> Turn 4 finishes on Codex gpt-5.4-mini (ONLY 1 classify call for Turn 4!),
@@ -2766,6 +2813,87 @@ fn run_task_routing_acceptance(root: &Path) {
     wait_for_fixture_turn(&service.run(&s_off.id).unwrap(), false);
     assert_eq!(classify_calls().len(), calls_before_off, "disabled routing must not call classifier");
 
+    // 7b. Multi-group tests: Global active group vs Per-session dedicated group vs Session Off vs Missing group!
+    let mut global_on_config = base_config.clone();
+    global_on_config.active_group_id = Some("g-main".into());
+    service.save_routing_config(global_on_config).unwrap();
+
+    // New conversation with default Inherit mode automatically uses global active group `g-main`!
+    let global_req: TurnRequest = serde_json::from_value(serde_json::json!({
+        "provider": "codex",
+        "cwd": cwd,
+        "model": "gpt-5.4",
+        "prompt": "SIMPLE_TASK inherited from global group",
+        "images": []
+    }))
+    .unwrap();
+    let s_global = service.start(global_req).unwrap();
+    assert_eq!(s_global.provider, Provider::Codex);
+    assert_eq!(s_global.model.as_deref(), Some("gpt-5.4-mini"));
+    assert_eq!(s_global.routing.as_ref().unwrap().group_id.as_deref(), Some("g-main"));
+    assert_eq!(s_global.routing.as_ref().unwrap().group_name.as_deref(), Some("难易分流-主组"));
+    let gconv_id = s_global.conversation_id.clone();
+    wait_for_fixture_turn(&service.run(&s_global.id).unwrap(), false);
+
+    // Override that same conversation to dedicated group `g-alt` -> routes SIMPLE_TASK to Antigravity agy-pro!
+    let dedicated_req: TurnRequest = serde_json::from_value(serde_json::json!({
+        "provider": "codex",
+        "conversation_id": gconv_id,
+        "cwd": cwd,
+        "model": "gpt-5.4",
+        "routing_mode": "group",
+        "routing_group_id": "g-alt",
+        "prompt": "SIMPLE_TASK routed by dedicated group",
+        "images": []
+    }))
+    .unwrap();
+    let s_ded = service.start(dedicated_req).unwrap();
+    assert_eq!(s_ded.provider, Provider::Antigravity);
+    assert_eq!(s_ded.model.as_deref(), Some("agy-pro"));
+    assert_eq!(s_ded.routing.as_ref().unwrap().group_id.as_deref(), Some("g-alt"));
+    assert_eq!(s_ded.routing.as_ref().unwrap().group_name.as_deref(), Some("轻量专线组"));
+    wait_for_fixture_turn(&service.run(&s_ded.id).unwrap(), false);
+
+    // Explicit per-session Off overrides global active group!
+    let calls_before_sess_off = classify_calls().len();
+    let sess_off_req: TurnRequest = serde_json::from_value(serde_json::json!({
+        "provider": "codex",
+        "conversation_id": gconv_id,
+        "cwd": cwd,
+        "model": "gpt-5.4",
+        "routing_mode": "off",
+        "prompt": "SIMPLE_TASK session explicitly off",
+        "images": []
+    }))
+    .unwrap();
+    let s_soff = service.start(sess_off_req).unwrap();
+    assert_eq!(s_soff.provider, Provider::Codex);
+    assert_eq!(s_soff.model.as_deref(), Some("gpt-5.4"));
+    assert!(s_soff.routing.is_none());
+    wait_for_fixture_turn(&service.run(&s_soff.id).unwrap(), false);
+    assert_eq!(classify_calls().len(), calls_before_sess_off);
+
+    // Deleted / missing dedicated group falls back cleanly with GroupNotFound!
+    let missing_req: TurnRequest = serde_json::from_value(serde_json::json!({
+        "provider": "codex",
+        "conversation_id": gconv_id,
+        "cwd": cwd,
+        "model": "gpt-5.4",
+        "routing_mode": "group",
+        "routing_group_id": "g-deleted",
+        "prompt": "SIMPLE_TASK missing group",
+        "images": []
+    }))
+    .unwrap();
+    let s_miss = service.start(missing_req).unwrap();
+    assert_eq!(s_miss.provider, Provider::Codex);
+    assert_eq!(s_miss.model.as_deref(), Some("gpt-5.4"));
+    assert_eq!(s_miss.routing.as_ref().unwrap().outcome, RoutingOutcome::GroupNotFound);
+    wait_for_fixture_turn(&service.run(&s_miss.id).unwrap(), false);
+    let gconv = service.conversation(&gconv_id).unwrap().unwrap();
+    assert_eq!(gconv.routing_mode, SessionRoutingMode::Group);
+    assert_eq!(gconv.routing_group_id.as_deref(), Some("g-deleted"));
+
     // 8. Verify historical transcript preserves exact rule & execution metadata for every turn after restart!
     drop(service);
     let restarted = Service::default();
@@ -2812,8 +2940,8 @@ fn run_task_routing_acceptance(root: &Path) {
 #[ignore = "calls real Codex, Claude Code, and Antigravity CLIs"]
 fn real_engine_task_routing_acceptance() {
     use crate::routing::{
-        ClassifierConfig, CustomIntent, RoutingConfig, RoutingEvent, RoutingOutcome, RoutingRule,
-        RoutingRuleKind,
+        ClassifierConfig, CustomIntent, RoutingConfig, RoutingEvent, RoutingGroup, RoutingOutcome,
+        RoutingRule, RoutingRuleKind,
     };
 
     const PROBE: &str = "NAROLINK_REAL_ROUTING_PROBE";
@@ -2872,62 +3000,68 @@ fn real_engine_task_routing_acceptance() {
         .unwrap();
 
     let base_config = RoutingConfig {
-        classifier: ClassifierConfig {
-            provider: Some(Provider::Codex),
-            model: Some("gpt-6.1-terra".into()),
-            timeout_ms: 20_000,
-        },
-        rules: vec![
-            RoutingRule {
-                id: "compact".into(),
-                kind: RoutingRuleKind::Event,
-                event: Some(RoutingEvent::CompactContext),
-                preset_id: Some("compact_context".into()),
-                label: "压缩上下文".into(),
-                description: "压缩当前会话上下文".into(),
-                provider: Provider::Codex,
-                model: "gpt-6.1-terra".into(),
-                enabled: true,
+        active_group_id: Some("real-default".into()),
+        groups: vec![RoutingGroup {
+            id: "real-default".into(),
+            name: "实测默认路由组".into(),
+            classifier: ClassifierConfig {
+                provider: Some(Provider::Codex),
+                model: Some("gpt-6.1-terra".into()),
+                timeout_ms: 20_000,
             },
-            RoutingRule {
-                id: "hard".into(),
-                kind: RoutingRuleKind::Intent,
-                event: None,
-                preset_id: Some("hard_task".into()),
-                label: "难题".into(),
-                description: "方案设计、排查根因、需要协调多个文件的改动、架构重构或制定复杂计划；症状虽短但需要定位根因也归入难题".into(),
-                provider: Provider::Claude,
-                model: "claude-sonnet-5-5".into(),
-                enabled: true,
-            },
-            RoutingRule {
-                id: "ui_review".into(),
-                kind: RoutingRuleKind::Intent,
-                event: None,
-                preset_id: Some("custom-ui-review".into()),
-                label: "前端 UI 与视觉审查".into(),
-                description: "涉及前端界面设计、UI 文案建议、布局或视觉审查的任务".into(),
-                provider: Provider::Antigravity,
-                model: "gemini-4-hydrogen".into(),
-                enabled: true,
-            },
-            RoutingRule {
-                id: "simple".into(),
-                kind: RoutingRuleKind::Intent,
-                event: None,
-                preset_id: Some("simple_task".into()),
-                label: "简单任务".into(),
-                description: "快问快答、简单计算、范围明确的小改动或运行指定 shell 命令".into(),
-                provider: Provider::Codex,
-                model: "gpt-6.1-terra".into(),
-                enabled: true,
-            },
-        ],
+            rules: vec![
+                RoutingRule {
+                    id: "compact".into(),
+                    kind: RoutingRuleKind::Event,
+                    event: Some(RoutingEvent::CompactContext),
+                    preset_id: Some("compact_context".into()),
+                    label: "压缩上下文".into(),
+                    description: "压缩当前会话上下文".into(),
+                    provider: Provider::Codex,
+                    model: "gpt-6.1-terra".into(),
+                    enabled: true,
+                },
+                RoutingRule {
+                    id: "hard".into(),
+                    kind: RoutingRuleKind::Intent,
+                    event: None,
+                    preset_id: Some("hard_task".into()),
+                    label: "难题".into(),
+                    description: "方案设计、排查根因、需要协调多个文件的改动、架构重构或制定复杂计划；症状虽短但需要定位根因也归入难题".into(),
+                    provider: Provider::Claude,
+                    model: "claude-sonnet-5-5".into(),
+                    enabled: true,
+                },
+                RoutingRule {
+                    id: "ui_review".into(),
+                    kind: RoutingRuleKind::Intent,
+                    event: None,
+                    preset_id: Some("custom-ui-review".into()),
+                    label: "前端 UI 与视觉审查".into(),
+                    description: "涉及前端界面设计、UI 文案建议、布局或视觉审查的任务".into(),
+                    provider: Provider::Antigravity,
+                    model: "gemini-4-hydrogen".into(),
+                    enabled: true,
+                },
+                RoutingRule {
+                    id: "simple".into(),
+                    kind: RoutingRuleKind::Intent,
+                    event: None,
+                    preset_id: Some("simple_task".into()),
+                    label: "简单任务".into(),
+                    description: "快问快答、简单计算、范围明确的小改动或运行指定 shell 命令".into(),
+                    provider: Provider::Codex,
+                    model: "gpt-6.1-terra".into(),
+                    enabled: true,
+                },
+            ],
+        }],
         custom_intents: vec![CustomIntent {
             id: "custom-ui-review".into(),
             label: "前端 UI 与视觉审查".into(),
             description: "涉及前端界面设计、UI 文案建议、布局或视觉审查的任务".into(),
         }],
+        ..Default::default()
     };
     service.save_routing_config(base_config.clone()).unwrap();
 
@@ -3048,7 +3182,7 @@ fn real_engine_task_routing_acceptance() {
     // === ACCEPTANCE 3: Timeout, NoMatch, TargetUnavailable, Routing OFF, Mid-run Rule Edit ===
     // 3a. Classifier Timeout (timeout_ms = 100ms) -> fallback to Codex gpt-6.2-sol
     let mut timeout_cfg = base_config.clone();
-    timeout_cfg.classifier.timeout_ms = 100;
+    timeout_cfg.groups[0].classifier.timeout_ms = 100;
     service.save_routing_config(timeout_cfg).unwrap();
     let t5_req: TurnRequest = serde_json::from_value(serde_json::json!({
         "provider": "codex",
@@ -3069,19 +3203,25 @@ fn real_engine_task_routing_acceptance() {
 
     // 3b. NoMatch -> fallback to Codex gpt-6.2-sol
     let nomatch_cfg = RoutingConfig {
-        classifier: base_config.classifier.clone(),
-        rules: vec![RoutingRule {
-            id: "quantum_only".into(),
-            kind: RoutingRuleKind::Intent,
-            event: None,
-            preset_id: None,
-            label: "量子力学公式推导".into(),
-            description: "仅当用户明确要求推导量子力学薛定谔方程或量子场论公式时匹配".into(),
-            provider: Provider::Claude,
-            model: "claude-sonnet-5-5".into(),
-            enabled: true,
+        active_group_id: Some("real-default".into()),
+        groups: vec![RoutingGroup {
+            id: "real-default".into(),
+            name: "实测默认路由组".into(),
+            classifier: base_config.groups[0].classifier.clone(),
+            rules: vec![RoutingRule {
+                id: "quantum_only".into(),
+                kind: RoutingRuleKind::Intent,
+                event: None,
+                preset_id: None,
+                label: "量子力学公式推导".into(),
+                description: "仅当用户明确要求推导量子力学薛定谔方程或量子场论公式时匹配".into(),
+                provider: Provider::Claude,
+                model: "claude-sonnet-5-5".into(),
+                enabled: true,
+            }],
         }],
         custom_intents: vec![],
+        ..Default::default()
     };
     service.save_routing_config(nomatch_cfg).unwrap();
     let t6_req: TurnRequest = serde_json::from_value(serde_json::json!({
@@ -3103,19 +3243,25 @@ fn real_engine_task_routing_acceptance() {
 
     // 3c. TargetUnavailable -> fallback to Codex gpt-6.2-sol
     let unavail_cfg = RoutingConfig {
-        classifier: base_config.classifier.clone(),
-        rules: vec![RoutingRule {
-            id: "simple_broken".into(),
-            kind: RoutingRuleKind::Intent,
-            event: None,
-            preset_id: Some("simple_task".into()),
-            label: "简单任务".into(),
-            description: "快问快答或简单算术".into(),
-            provider: Provider::Claude,
-            model: "claude-retired-999".into(),
-            enabled: true,
+        active_group_id: Some("real-default".into()),
+        groups: vec![RoutingGroup {
+            id: "real-default".into(),
+            name: "实测默认路由组".into(),
+            classifier: base_config.groups[0].classifier.clone(),
+            rules: vec![RoutingRule {
+                id: "simple_broken".into(),
+                kind: RoutingRuleKind::Intent,
+                event: None,
+                preset_id: Some("simple_task".into()),
+                label: "简单任务".into(),
+                description: "快问快答或简单算术".into(),
+                provider: Provider::Claude,
+                model: "claude-retired-999".into(),
+                enabled: true,
+            }],
         }],
         custom_intents: vec![],
+        ..Default::default()
     };
     service.save_routing_config(unavail_cfg).unwrap();
     let t7_req: TurnRequest = serde_json::from_value(serde_json::json!({
@@ -3165,12 +3311,14 @@ fn real_engine_task_routing_acceptance() {
             collaboration_mode: None,
         }),
         routing_enabled: Some(true),
+        routing_mode: None,
+        routing_group_id: None,
         images: vec![],
     })
     .unwrap();
     let mut edited_cfg = base_config.clone();
-    edited_cfg.rules[3].provider = Provider::Claude;
-    edited_cfg.rules[3].model = "claude-haiku-5-5".into();
+    edited_cfg.groups[0].rules[3].provider = Provider::Claude;
+    edited_cfg.groups[0].rules[3].model = "claude-haiku-5-5".into();
     service.save_routing_config(edited_cfg).unwrap();
     let (snap8, _) = wait_real_turn(&run8, true);
     assert_eq!(snap8.status, Status::Complete, "Turn 8/9 error: {:?}", snap8.error);

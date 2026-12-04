@@ -858,6 +858,8 @@ impl Orchestrator {
             worktree: None,
             project_id: None,
             routing_enabled: None,
+            routing_mode: None,
+            routing_group_id: None,
             options: ModelOptions {
                 model: dispatch.model.clone(),
                 reasoning_effort: dispatch.reasoning_effort.clone(),
@@ -1451,6 +1453,8 @@ impl Orchestrator {
                 prompt: prompt.clone(),
                 options: None,
                 routing_enabled: None,
+                routing_mode: None,
+                routing_group_id: None,
                 client_message_id: None,
                 images: vec![],
             });
@@ -1829,6 +1833,8 @@ impl Orchestrator {
                     prompt: prompt.clone(),
                     options: None,
                     routing_enabled: None,
+                    routing_mode: None,
+                    routing_group_id: None,
                     client_message_id: None,
                     images: vec![],
                 })
@@ -1861,6 +1867,8 @@ impl Orchestrator {
             worktree: None,
             project_id: None,
             routing_enabled: None,
+            routing_mode: None,
+            routing_group_id: None,
             options: ModelOptions {
                 model: run.coordinator_model.clone(),
                 reasoning_effort: run.coordinator_reasoning_effort.clone(),

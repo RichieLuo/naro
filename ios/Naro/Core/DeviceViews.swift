@@ -136,13 +136,19 @@ struct PairingHome: View {
 
 struct RelayLoginSection: View {
     @Environment(\.naroLanguage) private var language
+    @Environment(\.colorScheme) private var colorScheme
+    private var palette: NaroWorkspacePalette { NaroWorkspacePalette(colorScheme) }
     let directory: DeviceDirectory
     let showPrivacy: () -> Void
     @Binding var issue: String
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            TextField(language("中继服务器地址"), text: Bindable(directory).relayURLString)
+            TextField(
+                language("中继服务器地址"), text: Bindable(directory).relayURLString,
+                prompt: Text(language("中继服务器地址")).foregroundColor(palette.placeholder)
+            )
+                .foregroundStyle(palette.ink)
                 .textContentType(.URL)
                 .keyboardType(.URL)
                 .textInputAutocapitalization(.never)
@@ -467,6 +473,8 @@ private struct CloudDeviceListHeader: View {
 
 private struct DeviceConnectForm: View {
     @Environment(\.naroLanguage) private var language
+    @Environment(\.colorScheme) private var colorScheme
+    private var palette: NaroWorkspacePalette { NaroWorkspacePalette(colorScheme) }
     let directory: DeviceDirectory
     let scan: () -> Void
     let onConnect: () -> Void
@@ -496,7 +504,11 @@ private struct DeviceConnectForm: View {
             .accessibilityIdentifier("pairing.scan")
 
             VStack(alignment: .leading, spacing: 0) {
-                TextField(language("完整邀请链接或本机地址"), text: $address)
+                TextField(
+                    language("完整邀请链接或本机地址"), text: $address,
+                    prompt: Text(language("完整邀请链接或本机地址")).foregroundColor(palette.placeholder)
+                )
+                    .foregroundStyle(palette.ink)
                     .textContentType(.URL)
                     .keyboardType(.URL)
                     .textInputAutocapitalization(.never)

@@ -83,7 +83,7 @@ pub(super) fn paint_line(
     size: f32,
     color: Color32,
     width: f32,
-) {
+) -> Rect {
     let mut job = egui::text::LayoutJob::simple_singleline(
         text.lines()
             .next()
@@ -97,30 +97,93 @@ pub(super) fn paint_line(
     job.wrap.max_width = width;
     job.wrap.max_rows = 1;
     let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+    let bounds = galley.mesh_bounds.translate(origin.to_vec2());
     ui.painter().galley(origin, galley, color);
+    bounds
+}
+
+fn provider_logo_texture(ctx: &egui::Context, provider: Provider) -> egui::TextureHandle {
+    let key = egui::Id::new(("provider logo", provider));
+    if let Some(texture) = ctx.data(|data| data.get_temp::<egui::TextureHandle>(key)) {
+        return texture;
+    }
+    let bytes: &[u8] = match provider {
+        Provider::Codex => include_bytes!("../../../../web/public/providers/openai.png"),
+        Provider::Claude => include_bytes!("../../../../web/public/providers/claude.png"),
+        Provider::Antigravity => include_bytes!("../../../../web/public/providers/antigravity.png"),
+    };
+    let mut image = image::load_from_memory(bytes)
+        .expect("bundled provider logo")
+        .into_rgba8();
+    if provider == Provider::Codex {
+        // White RGB preserves the template's alpha when tinted for either theme.
+        for pixel in image.pixels_mut() {
+            pixel.0[..3].fill(255);
+        }
+    }
+    let image = egui::ColorImage::from_rgba_unmultiplied(
+        [image.width() as usize, image.height() as usize],
+        image.as_raw(),
+    );
+    let texture = ctx.load_texture(
+        format!("provider logo {provider:?}"),
+        image,
+        // A 96px mark is displayed at 14pt. Bilinear filtering alone skips
+        // fine strokes at that reduction; trilinear mipmaps prefilter them.
+        egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
+    );
+    ctx.data_mut(|data| data.insert_temp(key, texture.clone()));
+    texture
+}
+
+pub(super) enum SidebarDetail<'a> {
+    Providers(&'a [Provider]),
+    Text(&'a str),
 }
 
 pub(super) fn sidebar_row_response(
     ui: &mut Ui,
     title: &str,
-    detail: &str,
+    detail: SidebarDetail<'_>,
     selected: bool,
     indent: f32,
+    pinned: bool,
     running: bool,
     attention: SidebarAttention,
 ) -> egui::Response {
     let palette = Palette::of(ui);
     let language = Language::in_ui(ui);
+    let mut unique_providers = Vec::new();
+    let text_detail = match detail {
+        SidebarDetail::Providers(providers) => {
+            for provider in providers {
+                if !unique_providers.contains(provider) {
+                    unique_providers.push(*provider);
+                }
+            }
+            None
+        }
+        SidebarDetail::Text(text) => Some(text),
+    };
+    let detail = text_detail.map(str::to_owned).unwrap_or_else(|| {
+        unique_providers.iter().map(|provider| provider.label()).collect::<Vec<_>>().join(" · ")
+    });
     let (outer, _) = ui.allocate_exact_size(vec2(ui.available_width(), 50.), egui::Sense::hover());
     let rect = Rect::from_min_max(outer.min + vec2(indent, 0.), outer.max);
     let response = ui.interact(rect, ui.next_auto_id(), egui::Sense::click());
     ui.skip_ahead_auto_ids(1);
     response.widget_info(|| {
-        let label = if running {
+        let mut label = if running {
             language.format("{title}，正在运行", &[("title", title)])
         } else {
             title.to_owned()
         };
+        label.push('\n');
+        label.push_str(&detail);
+        if pinned {
+            label.push('\n');
+            label.push_str(language.text("已置顶"));
+        }
         WidgetInfo::labeled(
             WidgetType::Button,
             response.enabled(),
@@ -171,23 +234,39 @@ pub(super) fn sidebar_row_response(
                 .paint_at(ui, spinner);
             right = spinner.left() - 7.;
         }
-        let w = (right - x).max(1.);
-        paint_line(
+        let title_x = x + if pinned { 19. } else { 0. };
+        let title_bounds = paint_line(
             ui,
-            egui::pos2(x, rect.top() + 6.),
+            egui::pos2(title_x, rect.top() + 6.),
             title,
             13.,
             palette.ink,
-            w,
+            (right - title_x).max(1.),
         );
-        paint_line(
-            ui,
-            egui::pos2(x, rect.top() + 28.),
-            detail,
-            11.,
-            palette.muted,
-            w,
-        );
+        if pinned {
+            // The pin spans -6..7 around its origin; align its visible center with the glyphs.
+            Icon::Pin.paint(
+                painter,
+                egui::pos2(x + 7., title_bounds.center().y - 0.5),
+                palette.muted,
+            );
+        }
+        if let Some(text) = text_detail {
+            paint_line(ui, egui::pos2(x, rect.top() + 28.), text, 11., palette.muted, (right - x).max(1.));
+        }
+        for (index, provider) in unique_providers.iter().enumerate() {
+            let logo_rect = Rect::from_min_size(
+                egui::pos2(x + index as f32 * 20., rect.top() + 29.),
+                vec2(14., 14.),
+            );
+            let texture = provider_logo_texture(ui.ctx(), *provider);
+            painter.image(
+                texture.id(),
+                logo_rect,
+                Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+                if *provider == Provider::Codex { palette.ink } else { Color32::WHITE },
+            );
+        }
     }
     response.on_hover_text(attention.description(language, &format!("{title}\n{detail}")))
 }
@@ -199,32 +278,27 @@ pub(super) fn sidebar_max_width(ctx: &egui::Context) -> f32 {
     (ctx.available_rect().width() - 480.).clamp(SIDEBAR_MIN_WIDTH, 420.)
 }
 
-fn sidebar_pin_heading(
-    ui: &mut Ui,
-    index: usize,
-    pinned_count: usize,
-    headings: [&str; 2],
-    indent: f32,
-) {
-    let heading = match index {
-        _ if pinned_count == 0 => return,
-        0 => headings[0],
-        index if index == pinned_count => {
-            ui.add_space(6.);
-            headings[1]
-        }
-        _ => return,
-    };
-    let language = Language::in_ui(ui);
-    let palette = Palette::of(ui);
-    ui.horizontal(|ui| {
-        ui.add_space(indent);
-        ui.label(
-            RichText::new(language.text(heading))
-                .size(11.5)
-                .color(palette.muted),
+pub(super) fn sidebar_project_atoms(title: &str, pinned: bool) -> Atoms<'_> {
+    let mut atoms = Atoms::new(Icon::Right.atom());
+    if pinned {
+        atoms.push_right(Icon::Pin.atom());
+    }
+    atoms.push_right(Icon::Folder.atom());
+    atoms.push_right(RichText::new(title).size(13.));
+    atoms.push_right(Atom::grow());
+    atoms
+}
+
+pub(super) fn paint_project_pin(ui: &Ui, header: &egui::AtomLayoutResponse, title: &str) {
+    if let Some(rect) = header.rect(egui::Id::new(Icon::Pin)) {
+        let palette = Palette::of(ui);
+        let galley = egui::WidgetText::from(RichText::new(title).size(13.)).into_galley(
+            ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::FontSelection::Default,
         );
-    });
+        // Atom layout centers line boxes; use the visible glyph center, as session pins do.
+        let y = rect.center().y + galley.mesh_bounds.center().y - galley.rect.center().y;
+        Icon::Pin.paint(ui.painter(), egui::pos2(rect.center().x, y - 0.5), palette.muted);
+    }
 }
 
 enum DeviceSwitch {
@@ -625,7 +699,7 @@ impl Desktop {
                                 search_id,
                                 TextEdit::singleline(&mut self.search)
                                     .font(FontId::proportional(12.5))
-                                    .hint_text(language.text("搜索会话或项目"))
+                                    .hint_text(input::hint_text(language.text("搜索会话或项目")))
                                     .frame(false)
                                     .desired_width(ui.available_width()),
                                 false,
@@ -836,9 +910,10 @@ impl Desktop {
                         let resp = sidebar_row_response(
                             ui,
                             &hit.conversation.title,
-                            &detail,
+                            SidebarDetail::Text(&detail),
                             self.view.id.as_deref() == Some(hit.conversation.id.as_str()),
                             0.,
+                            hit.conversation.pinned,
                             false,
                             SidebarAttention::default(),
                         );
@@ -978,9 +1053,10 @@ impl Desktop {
                         let resp = sidebar_row_response(
                             ui,
                             &entry.title,
-                            entry.provider.label(),
+                            SidebarDetail::Providers(&[entry.provider]),
                             selected,
                             0.,
+                            false,
                             false,
                             SidebarAttention::from(Some(entry)),
                         );
@@ -1005,7 +1081,6 @@ impl Desktop {
                 let (pinned_projects, other_projects): (Vec<_>, Vec<_>) = visible_projects
                     .into_iter()
                     .partition(|project| project.pinned);
-                let pinned_count = pinned_projects.len();
                 for (index, project) in pinned_projects
                     .into_iter()
                     .chain(other_projects)
@@ -1013,7 +1088,7 @@ impl Desktop {
                     .chain(show_ungrouped.then_some(None))
                     .enumerate()
                 {
-                    sidebar_pin_heading(ui, index, pinned_count, ["已置顶项目", "其他项目"], 6.);
+                    let pinned = project.as_ref().is_some_and(|project| project.pinned);
                     let project_id = project.as_ref().map_or("", |project| project.id.as_str());
                     let rows = convs_by_project.remove(project_id).unwrap_or_default();
                     let pending = pending_by_project.remove(project_id).unwrap_or_default();
@@ -1092,12 +1167,7 @@ impl Desktop {
                                         ),
                                     )
                                 });
-                                let mut atoms = Atoms::new((
-                                    Icon::Right.atom(),
-                                    Icon::Folder.atom(),
-                                    RichText::new(&project_label).size(13.),
-                                    Atom::grow(),
-                                ));
+                                let mut atoms = sidebar_project_atoms(&project_label, pinned);
                                 let running_id = egui::Id::new("project task spinner");
                                 if project_running {
                                     atoms.push_right(Atom::custom(running_id, vec2(16., 16.)));
@@ -1115,6 +1185,7 @@ impl Desktop {
                                     .atom_ui(ui);
                                 Icon::paint_chevron_in(ui, &header, openness, palette.muted);
                                 Icon::Folder.paint_in(ui, &header, palette.muted);
+                                paint_project_pin(ui, &header, &project_label);
                                 if project_running
                                     && let Some((_, rect)) =
                                         header.custom_rects().find(|(id, _)| *id == running_id)
@@ -1136,9 +1207,18 @@ impl Desktop {
                                     || project_label.clone(),
                                     |project| project.root_path.display().to_string(),
                                 );
-                                if project_running {
-                                    let accessible_label = language
-                                        .format("{title}，正在运行", &[("title", &project_label)]);
+                                if pinned || project_running {
+                                    let mut accessible_label = if project_running {
+                                        language.format("{title}，正在运行", &[("title", &project_label)])
+                                    } else {
+                                        project_label.clone()
+                                    };
+                                    if pinned {
+                                        accessible_label.push('\n');
+                                        accessible_label.push_str(language.text("已置顶"));
+                                        tooltip.push('\n');
+                                        tooltip.push_str(language.text("已置顶"));
+                                    }
                                     header.widget_info(|| {
                                         WidgetInfo::labeled(
                                             WidgetType::Button,
@@ -1147,8 +1227,10 @@ impl Desktop {
                                                 .description(language, &accessible_label),
                                         )
                                     });
-                                    tooltip.push('\n');
-                                    tooltip.push_str(language.text("正在运行"));
+                                    if project_running {
+                                        tooltip.push('\n');
+                                        tooltip.push_str(language.text("正在运行"));
+                                    }
                                 }
                                 let header = header.on_hover_text(
                                     project_attention.description(language, &tooltip),
@@ -1263,34 +1345,23 @@ impl Desktop {
                         }
                         let (pinned_rows, other_rows): (Vec<_>, Vec<_>) =
                             rows.into_iter().partition(|row| row.pinned);
-                        let pinned_count = pinned_rows.len();
-                        for (index, row) in pinned_rows.into_iter().chain(other_rows).enumerate() {
-                            sidebar_pin_heading(
-                                ui,
-                                index,
-                                pinned_count,
-                                ["已置顶会话", "其他会话"],
-                                26.,
-                            );
+                        for row in pinned_rows.into_iter().chain(other_rows) {
                             let selected = self.view.id.as_deref() == Some(row.id.as_str());
                             let is_running = running_ids.contains(row.id.as_str());
-                            let provider_label = if row.linked_providers.len() > 1 {
-                                row.linked_providers
-                                    .iter()
-                                    .map(|provider| provider.label())
-                                    .collect::<Vec<_>>()
-                                    .join(" · ")
+                            let providers = if row.linked_providers.len() > 1 {
+                                row.linked_providers.clone()
                             } else {
-                                row.last_provider.label().to_owned()
+                                vec![row.last_provider]
                             };
                             let resp = ui
                                 .push_id(&row.id, |ui| {
                                     sidebar_row_response(
                                         ui,
                                         &row.title,
-                                        &provider_label,
+                                        SidebarDetail::Providers(&providers),
                                         selected,
                                         17.,
+                                        row.pinned,
                                         is_running,
                                         SidebarAttention::from(
                                             self.conversation_attention(&row.id),
@@ -1369,9 +1440,10 @@ impl Desktop {
                                     sidebar_row_response(
                                         ui,
                                         &run.title,
-                                        run.provider.label(),
+                                        SidebarDetail::Providers(&[run.provider]),
                                         selected,
                                         17.,
+                                        false,
                                         true,
                                         SidebarAttention::from(run_attention(run)),
                                     )

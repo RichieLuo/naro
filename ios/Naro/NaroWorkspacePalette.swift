@@ -9,7 +9,7 @@ struct NaroWorkspacePalette {
 
     var ink: Color { color(0x11161d, 0xf2f2f2) }
     var muted: Color { color(0x4a5565, 0xababab) }
-    var placeholder: Color { color(0x696969, 0xafafaf) }
+    var placeholder: Color { color(0x6c6c6c, 0x8b8b8b) }
     var paper: Color { color(0xffffff, 0x121212) }
     var canvas: Color { color(0xf3f6fb, 0x000000) }
     var soft: Color { color(0xeef3f9, 0x202020) }

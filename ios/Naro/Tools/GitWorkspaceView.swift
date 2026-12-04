@@ -7,6 +7,8 @@ struct GitWorkspaceView: View {
     var model: String? = nil
 
     @Environment(\.naroLanguage) private var language
+    @Environment(\.colorScheme) private var colorScheme
+    private var palette: NaroWorkspacePalette { NaroWorkspacePalette(colorScheme) }
     @State private var status: JSON?
     @State private var error: String?
     @State private var notice: String?
@@ -174,7 +176,12 @@ struct GitWorkspaceView: View {
         let staged = status["staged"].array
         let hasHistory = !status["commits"].array.isEmpty
         Section {
-            TextField(language("输入提交信息…"), text: $message, axis: .vertical)
+            TextField(
+                language("输入提交信息…"), text: $message,
+                prompt: Text(language("输入提交信息…")).foregroundColor(palette.placeholder),
+                axis: .vertical
+            )
+                .foregroundStyle(palette.ink)
                 .lineLimit(2...7)
                 .accessibilityIdentifier("git.message")
                 .disabled(busy)
@@ -283,7 +290,11 @@ struct GitWorkspaceView: View {
     private func branches(_ status: JSON) -> some View {
         let branches = status["branches"].array
         Section(language("新建分支")) {
-            TextField(language("输入新分支名称"), text: $newBranch)
+            TextField(
+                language("输入新分支名称"), text: $newBranch,
+                prompt: Text(language("输入新分支名称")).foregroundColor(palette.placeholder)
+            )
+                .foregroundStyle(palette.ink)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .accessibilityIdentifier("git.branchName")

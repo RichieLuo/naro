@@ -152,7 +152,7 @@ impl Desktop {
         let language = Language::in_ui(ui);
         let mut pasted_image = None;
         let editor = TextEdit::multiline(&mut self.view.draft)
-            .hint_text(language.text("输入消息…"))
+            .hint_text(input::hint_text(language.text("输入消息…")))
             .text_color(palette.composer_text)
             .desired_rows(COMPOSER_MIN_EDITOR_ROWS)
             .desired_width(f32::INFINITY)
@@ -341,20 +341,24 @@ impl Desktop {
                 .flatten()
         });
         let speed_button_width = 36.;
-        let mut summary = Vec::new();
-        if self.view.routing_enabled {
-            summary.push(language.text("路由"));
+        let active_routing_group = self.effective_routing_group().map(|g| g.name.clone());
+        let mut summary: Vec<String> = Vec::new();
+        if let Some(group_name) = &active_routing_group {
+            summary.push(format!("{}: {group_name}", language.text("路由")));
         }
-        summary.push(selected
-            .map(|model| model.label.as_str())
-            .or(model_id.as_deref())
-            .unwrap_or(if pending && catalog.is_none() {
-                language.text("正在读取模型…")
-            } else if self.view.needs_model_reselect.is_some() {
-                language.text("请重新选择模型")
-            } else {
-                language.text("选择模型")
-            }));
+        summary.push(
+            selected
+                .map(|model| model.label.as_str())
+                .or(model_id.as_deref())
+                .unwrap_or(if pending && catalog.is_none() {
+                    language.text("正在读取模型…")
+                } else if self.view.needs_model_reselect.is_some() {
+                    language.text("请重新选择模型")
+                } else {
+                    language.text("选择模型")
+                })
+                .to_owned(),
+        );
         let selected_effort = selected.and_then(|model| {
             let effort = self.conversation_preferences.selected_effort(
                 &conversation, &self.view, &model.id, catalog,
@@ -362,7 +366,7 @@ impl Desktop {
             model.reasoning_choice(effort)
         });
         if let Some(effort) = selected_effort {
-            summary.push(language.text(&effort.label));
+            summary.push(language.text(&effort.label).to_owned());
         }
         let caption = summary.join(" · ");
         let description = language.format("模型设置 · {summary}", &[("summary", &caption)]);
@@ -395,7 +399,8 @@ impl Desktop {
         let mut updated_speed = None;
         let mut updated_effort = None;
         let mut next_provider = None;
-        let mut toggled_routing = None;
+        let mut updated_routing: Option<(crate::routing::SessionRoutingMode, Option<String>)> =
+            None;
         let mut open_routing = false;
         if let Some(model) = fast_model {
             let fast = model
@@ -595,34 +600,110 @@ impl Desktop {
                 ui.separator();
                 ui.add_space(4.);
                 ui.horizontal(|ui| {
-                    let mut routing_on = self.view.routing_enabled;
-                    if ui
-                        .checkbox(&mut routing_on, language.text("任务模型路由"))
-                        .changed()
-                    {
-                        toggled_routing = Some(routing_on);
-                    }
+                    ui.label(
+                        RichText::new(language.text("本会话路由组"))
+                            .size(12.5)
+                            .strong()
+                            .color(palette.ink),
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
-                            .add(Button::new(RichText::new(language.text("配置规则")).size(12.)).small())
+                            .add(Button::new(RichText::new(language.text("配置路由组")).size(12.)).small())
                             .clicked()
                         {
                             open_routing = true;
                         }
                     });
                 });
-                if self.view.routing_enabled {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(language.text(
-                                "按任务自动选模型；未匹配、失败或不可用时回到上方默认模型。",
-                            ))
-                            .color(palette.muted)
-                            .size(11.5),
-                        )
-                        .wrap(),
-                    );
-                }
+                ui.add_space(4.);
+                let global_label = self
+                    .routing_config
+                    .active_group()
+                    .map(|g| format!("跟随全局（{}）", g.name))
+                    .unwrap_or_else(|| "跟随全局（已关闭）".into());
+                let current_routing_label = match self.view.routing_mode {
+                    crate::routing::SessionRoutingMode::Inherit => global_label.clone(),
+                    crate::routing::SessionRoutingMode::Off => "关闭路由".into(),
+                    crate::routing::SessionRoutingMode::Group => self
+                        .view
+                        .routing_group_id
+                        .as_deref()
+                        .and_then(|id| self.routing_config.group(id))
+                        .map(|g| format!("专属：{}", g.name))
+                        .or_else(|| {
+                            self.routing_config
+                                .active_group()
+                                .or_else(|| self.routing_config.groups.first())
+                                .map(|g| format!("专属：{}", g.name))
+                        })
+                        .unwrap_or_else(|| "专属：未找到路由组".into()),
+                };
+                egui::ComboBox::from_id_salt("session-routing-group")
+                    .width(ui.available_width())
+                    .selected_text(current_routing_label)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(
+                                self.view.routing_mode
+                                    == crate::routing::SessionRoutingMode::Inherit,
+                                &global_label,
+                            )
+                            .clicked()
+                        {
+                            updated_routing =
+                                Some((crate::routing::SessionRoutingMode::Inherit, None));
+                        }
+                        if ui
+                            .selectable_label(
+                                self.view.routing_mode == crate::routing::SessionRoutingMode::Off,
+                                language.text("关闭路由（仅用上方默认模型）"),
+                            )
+                            .clicked()
+                        {
+                            updated_routing =
+                                Some((crate::routing::SessionRoutingMode::Off, None));
+                        }
+                        if !self.routing_config.groups.is_empty() {
+                            ui.separator();
+                            for group in &self.routing_config.groups {
+                                let selected = self.view.routing_mode
+                                    == crate::routing::SessionRoutingMode::Group
+                                    && self.view.routing_group_id.as_deref()
+                                        == Some(group.id.as_str());
+                                let label = format!(
+                                    "专属：{}（{} 条规则）",
+                                    group.name,
+                                    group.rules.iter().filter(|r| r.enabled).count()
+                                );
+                                if ui.selectable_label(selected, label).clicked() {
+                                    updated_routing = Some((
+                                        crate::routing::SessionRoutingMode::Group,
+                                        Some(group.id.clone()),
+                                    ));
+                                }
+                            }
+                        }
+                    });
+                ui.add_space(3.);
+                let hint = if let crate::routing::ResolvedSessionRouting::Active(group) =
+                    self.routing_config.resolve_group(
+                        self.view.routing_mode,
+                        self.view.routing_group_id.as_deref(),
+                    )
+                {
+                    format!(
+                        "当前生效「{}」（{} 条启用规则）；未匹配、失败或不可用时回到上方默认模型。",
+                        group.name,
+                        group.rules.iter().filter(|r| r.enabled).count()
+                    )
+                } else {
+                    language
+                        .text("当前未启用路由，直接使用上方默认引擎与模型。")
+                        .to_owned()
+                };
+                ui.add(
+                    egui::Label::new(RichText::new(hint).color(palette.muted).size(11.5)).wrap(),
+                );
             });
         if let Some(option) = next_provider {
             ui.data_mut(|d| d.insert_temp(dropdown_id, false));
@@ -654,8 +735,11 @@ impl Desktop {
         if opening || refresh {
             self.load_models(ctx, provider, refresh);
         }
-        if let Some(enabled) = toggled_routing {
-            self.set_session_routing_enabled(ctx, enabled);
+        if opening {
+            self.load_routing_settings(ctx);
+        }
+        if let Some((mode, group_id)) = updated_routing {
+            self.set_session_routing(ctx, mode, group_id);
         }
         if open_routing {
             self.open_routing_settings(ctx);

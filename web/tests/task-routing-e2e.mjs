@@ -47,11 +47,11 @@ let browser;
 before(async () => { browser = await chromium.launch({headless: true, channel: "chrome"}); });
 after(async () => { await browser?.close(); });
 
-test("Web configures task routing rules, toggles per-session routing, and renders routing history", async t => {
+test("Web configures multiple routing groups, global vs session override, and renders Magpie-style live flow & report", async t => {
   const requests = {routingSaves: [], patches: [], runs: []};
   let routingConfig = {
-    classifier: {provider: null, model: null, timeout_ms: 12000},
-    rules: [],
+    active_group_id: null,
+    groups: [],
     custom_intents: [],
   };
   const project = {id: "proj-1", name: "naro-link", root_path: "/work/repo", pinned: false, archived: false, created_at: 1, updated_at: 1};
@@ -65,6 +65,8 @@ test("Web configures task routing rules, toggles per-session routing, and render
     linked_providers: ["codex"],
     last_model: "gpt-5.4",
     routing_enabled: false,
+    routing_mode: "inherit",
+    routing_group_id: null,
     default_provider: "codex",
     default_model: "gpt-5.4",
     pinned: false,
@@ -106,6 +108,7 @@ test("Web configures task routing rules, toggles per-session routing, and render
     if (route === "/api/conversations/conv-route-1" && req.method === "PATCH") {
       requests.patches.push(body);
       Object.assign(conversation, body);
+      conversation.routing_enabled = conversation.routing_mode === "group";
       return send(conversation);
     }
     if (route === "/api/conversations/conv-route-1" && req.method === "GET") {
@@ -117,25 +120,36 @@ test("Web configures task routing rules, toggles per-session routing, and render
     }
     if (route === "/api/runs" && req.method === "POST") {
       requests.runs.push(body);
+      const mode = body.routing_mode || "inherit";
+      const activeGroup = mode === "off"
+        ? null
+        : mode === "group"
+          ? routingConfig.groups.find(g => g.id === body.routing_group_id) || routingConfig.groups[0]
+          : routingConfig.groups.find(g => g.id === routingConfig.active_group_id) || null;
       const isFallback = body.prompt.includes("fallback");
-      const routing = isFallback
-        ? {
-          enabled: true, outcome: "classifier_timeout",
-          selected_provider: "codex", selected_model: "gpt-5.4",
-          default_provider: "codex", default_model: "gpt-5.4",
-          classifier_provider: "codex", classifier_model: "gpt-5.4-mini",
-          classifier_duration_ms: 12000, fallback_reason: "意图判断超时，已回退到默认模型",
-        }
-        : {
-          enabled: true, outcome: "matched",
-          rule_id: "r-hard", rule_label: "难题",
-          selected_provider: "claude", selected_model: "claude-opus-4-6",
-          default_provider: "codex", default_model: "gpt-5.4",
-          classifier_provider: "codex", classifier_model: "gpt-5.4-mini",
-          classifier_duration_ms: 420,
-        };
-      const execProvider = routing.selected_provider;
-      const execModel = routing.selected_model;
+      const hardRule = activeGroup?.rules?.find(r => r.label === "难题") || activeGroup?.rules?.[0];
+      const routing = !activeGroup
+        ? null
+        : isFallback
+          ? {
+            enabled: true, outcome: "classifier_timeout",
+            group_id: activeGroup.id, group_name: activeGroup.name,
+            selected_provider: "codex", selected_model: "gpt-5.4",
+            default_provider: "codex", default_model: "gpt-5.4",
+            classifier_provider: "codex", classifier_model: "gpt-5.4-mini",
+            classifier_duration_ms: 12000, fallback_reason: "意图判断超时，已回退到默认模型",
+          }
+          : {
+            enabled: true, outcome: "matched",
+            group_id: activeGroup.id, group_name: activeGroup.name,
+            rule_id: hardRule?.id || "r-hard", rule_label: hardRule?.label || "难题",
+            selected_provider: hardRule?.provider || "claude", selected_model: hardRule?.model || "claude-opus-4-6",
+            default_provider: "codex", default_model: "gpt-5.4",
+            classifier_provider: "codex", classifier_model: "gpt-5.4-mini",
+            classifier_duration_ms: 420,
+          };
+      const execProvider = routing ? routing.selected_provider : "codex";
+      const execModel = routing ? routing.selected_model : "gpt-5.4";
       conversation.last_provider = execProvider;
       conversation.last_model = execModel;
       transcriptMessages = [
@@ -206,25 +220,27 @@ test("Web configures task routing rules, toggles per-session routing, and render
   await page.locator(".session").first().click();
   await page.locator("#messages").getByText("Hi there!").waitFor();
 
-  // Open model panel -> routing switch must be OFF by default.
+  // Open model panel -> default is inherit (global off), routing monitor hidden.
   await page.locator("#models").click();
-  const toggle = page.locator("#model-options .routing-toggle");
-  await toggle.waitFor();
-  assert.equal(await toggle.getAttribute("aria-checked"), "false");
+  const sessionSelect = page.locator("#model-options .routing-session-select");
+  await sessionSelect.waitFor();
+  assert.equal(await sessionSelect.inputValue(), "inherit");
+  assert.equal(await page.locator("#routing-monitor").isHidden(), true);
 
-  // Open routing configuration dialog -> aggregated models from all 3 engines!
+  // Open routing groups dialog -> configure Group 1 ("难易分流-主组") + Group 2 ("轻量专线组") + set Global active!
   await page.locator("#model-options .routing-configure").click();
   await page.locator("#routing-dialog").waitFor({state: "visible"});
   await page.locator('#routing-classifier-model option[value="codex::gpt-5.4-mini"]').waitFor({state: "attached"});
   await page.locator('#routing-classifier-model option[value="claude::claude-opus-4-6"]').waitFor({state: "attached"});
   await page.locator('#routing-classifier-model option[value="antigravity::agy-pro"]').waitFor({state: "attached"});
 
-  // Configure independent classifier model & add rules (preset + custom intent).
+  // Group 1: 难易分流-主组
+  await page.locator("#routing-group-name").fill("难易分流-主组");
   await page.locator("#routing-classifier-model").selectOption("codex::gpt-5.4-mini");
-  await page.locator("#routing-add-rule").click(); // adds compact_context first
-  await page.locator("#routing-add-rule").click(); // adds hard_task second
+  await page.locator("#routing-add-rule").click(); // compact_context
+  await page.locator("#routing-add-rule").click(); // hard_task
   await page.locator('#routing-rules-list .routing-rule-row').nth(1).locator('.routing-model-select').selectOption("claude::claude-opus-4-6");
-  await page.locator("#routing-add-rule").click(); // adds 3rd row, turn into custom intent
+  await page.locator("#routing-add-rule").click(); // custom intent
   const row3 = page.locator('#routing-rules-list .routing-rule-row').nth(2);
   await row3.locator(".routing-intent-select").selectOption("__new_custom__");
   await row3.locator(".routing-custom-label").fill("前端样式审查");
@@ -232,33 +248,73 @@ test("Web configures task routing rules, toggles per-session routing, and render
   await row3.locator(".routing-custom-save").click();
   await row3.locator(".routing-model-select").selectOption("antigravity::agy-pro");
 
+  // Create Group 2: 轻量专线组
+  await page.locator("#routing-add-group").click();
+  await page.locator("#routing-group-name").fill("轻量专线组");
+  await page.locator("#routing-classifier-model").selectOption("codex::gpt-5.4-mini");
+  await page.locator("#routing-add-rule").click(); // compact
+  await page.locator("#routing-add-rule").click(); // hard_task -> Antigravity Agy Flash
+  await page.locator('#routing-rules-list .routing-rule-row').nth(1).locator('.routing-model-select').selectOption("antigravity::agy-flash");
+
+  // Enable Group 1 ("default") globally!
+  await page.locator("#routing-global-group").selectOption("default");
   await page.locator("#routing-save").click();
   await page.locator("#routing-dialog").waitFor({state: "hidden"});
+
   assert.equal(requests.routingSaves.length, 1);
-  assert.equal(requests.routingSaves[0].classifier.provider, "codex");
-  assert.equal(requests.routingSaves[0].classifier.model, "gpt-5.4-mini");
-  assert.equal(requests.routingSaves[0].rules.length, 3);
-  assert.equal(requests.routingSaves[0].rules[1].provider, "claude");
-  assert.equal(requests.routingSaves[0].rules[1].model, "claude-opus-4-6");
+  assert.equal(requests.routingSaves[0].active_group_id, "default");
+  assert.equal(requests.routingSaves[0].groups.length, 2);
+  assert.equal(requests.routingSaves[0].groups[0].name, "难易分流-主组");
+  assert.equal(requests.routingSaves[0].groups[0].rules.length, 3);
+  assert.equal(requests.routingSaves[0].groups[1].name, "轻量专线组");
   assert.equal(requests.routingSaves[0].custom_intents[0].label, "前端样式审查");
-  assert.equal(requests.routingSaves[0].rules[2].provider, "antigravity");
-  assert.equal(requests.routingSaves[0].rules[2].model, "agy-pro");
 
-  // Enable routing in session model panel -> persists via PATCH and passes routing_enabled: true on send!
-  await page.locator("#models").click();
-  await page.locator("#model-options .routing-toggle").click();
-  assert.equal(await page.locator("#model-options .routing-toggle").getAttribute("aria-checked"), "true");
-  assert.equal(requests.patches.length, 1);
-  assert.equal(requests.patches[0].routing_enabled, true);
+  // Because Group 1 is globally enabled and session is `inherit`, Magpie-style monitor appears automatically!
+  await page.locator("#routing-monitor").waitFor({state: "visible"});
+  await page.locator("#routing-monitor").getByText("路由组：难易分流-主组").waitFor();
+  await page.locator("#routing-monitor .rt-scope-pill").getByText("全局启用").waitFor();
+  assert.equal(await page.locator("#routing-monitor .rt-accts > li").count(), 4); // default + 3 rules
+  assert.match(await page.locator("#model-summary").textContent(), /路由: 难易分流-主组.*GPT-5\.4/);
 
+  // Turn 1 (via Global group) -> matches 难题 -> Claude Opus 4.6, updates live flow diagram + report!
   await page.locator("#prompt").fill("Design multi-engine architecture");
   await page.locator("#compose-action").click();
-  await page.locator(".routing-meta").getByText(/路由命中：难题.*Claude Code.*Claude Opus 4\.6/).waitFor();
-  assert.equal(requests.runs[0].routing_enabled, true);
+  await page.locator(".routing-meta").getByText(/\[难易分流-主组\] 路由命中：难题.*Claude Code.*Claude Opus 4\.6/).waitFor();
+  await page.locator("#routing-monitor .rt-accts > li.on").getByText("Claude Opus 4.6").waitFor();
+  await page.locator("#routing-monitor .rt-report").getByText("已完成").waitFor();
+  assert.equal(requests.runs[0].routing_mode, "inherit");
 
-  // Fallback turn renders fallback badge cleanly and session default stays Codex / GPT-5.4!
+  // Turn 2 (fallback timeout) -> default row highlighted + report shows 已回退!
   await page.locator("#prompt").fill("trigger fallback timeout");
   await page.locator("#compose-action").click();
-  await page.locator(".routing-meta.is-fallback").getByText(/路由回退（分类超时）.*Codex.*GPT-5\.4/).waitFor();
-  assert.match(await page.locator("#model-summary").textContent(), /路由.*GPT-5\.4/);
+  await page.locator(".routing-meta.is-fallback").getByText(/\[难易分流-主组\] 路由回退（分类超时）.*Codex.*GPT-5\.4/).waitFor();
+  await page.locator("#routing-monitor .rt-report").getByText("已回退").waitFor();
+
+  // Switch this session to dedicated Group 2 ("轻量专线组") via model panel!
+  const group2Id = requests.routingSaves[0].groups[1].id;
+  await page.locator("#models").click();
+  await page.locator("#model-options .routing-session-select").selectOption(`group:${group2Id}`);
+  assert.equal(requests.patches.length, 1);
+  assert.equal(requests.patches[0].routing_mode, "group");
+  assert.equal(requests.patches[0].routing_group_id, group2Id);
+  await page.locator("#routing-monitor").getByText("路由组：轻量专线组").waitFor();
+  await page.locator("#routing-monitor .rt-scope-pill").getByText("本会话专属").waitFor();
+
+  // Turn 3 (via dedicated Group 2) -> routes to Antigravity Agy Flash!
+  await page.locator("#models").click(); // close model panel
+  await page.locator("#prompt").fill("Route with dedicated group 2");
+  await page.locator("#compose-action").click();
+  await page.locator(".routing-meta").getByText(/\[轻量专线组\] 路由命中：难题.*Antigravity.*Agy Flash/).waitFor();
+  assert.equal(requests.runs[2].routing_mode, "group");
+  assert.equal(requests.runs[2].routing_group_id, group2Id);
+
+  // Verify SVG wires were laid out cleanly in Magpie-style flow stage!
+  const wireCount = await page.locator("#routing-monitor .rt-wires path").count();
+  assert.ok(wireCount >= 3, `Expected >= 3 SVG wires, got ${wireCount}`);
+  assert.equal(await page.locator("#routing-monitor .rt-report-item").count(), 3);
+
+  // Optional visual inspection screenshot if requested via env var
+  if (process.env.ROUTING_SCREENSHOT_PATH) {
+    await page.locator("#routing-monitor").screenshot({path: process.env.ROUTING_SCREENSHOT_PATH});
+  }
 });

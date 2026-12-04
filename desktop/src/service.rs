@@ -298,6 +298,10 @@ pub struct FollowUpRequest {
     pub options: Option<ModelOptions>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routing_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_mode: Option<crate::routing::SessionRoutingMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_group_id: Option<String>,
     #[serde(default)]
     pub images: Vec<attachments::ImageUpload>,
 }
@@ -339,6 +343,10 @@ pub struct FollowUp {
     options: Option<ModelOptions>,
     #[serde(skip)]
     routing_enabled: Option<bool>,
+    #[serde(skip)]
+    routing_mode: Option<crate::routing::SessionRoutingMode>,
+    #[serde(skip)]
+    routing_group_id: Option<String>,
     #[serde(skip)]
     default_provider: Option<Provider>,
     #[serde(skip)]
@@ -735,9 +743,53 @@ impl Service {
         }
     }
 
+    fn resolve_routing_selection(
+        req_mode: Option<crate::routing::SessionRoutingMode>,
+        req_group_id: Option<&str>,
+        req_enabled: Option<bool>,
+        saved_mode: crate::routing::SessionRoutingMode,
+        saved_group_id: Option<&str>,
+    ) -> (crate::routing::SessionRoutingMode, Option<String>, bool) {
+        use crate::routing::SessionRoutingMode;
+        let clean_req_gid = req_group_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        let clean_saved_gid = saved_group_id
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        if let Some(mode) = req_mode {
+            let gid = match mode {
+                SessionRoutingMode::Group => clean_req_gid.or(clean_saved_gid.clone()),
+                SessionRoutingMode::Inherit | SessionRoutingMode::Off => None,
+            };
+            let changed = mode != saved_mode || gid != clean_saved_gid;
+            return (mode, gid, changed);
+        }
+        if let Some(gid) = clean_req_gid {
+            let changed = saved_mode != SessionRoutingMode::Group
+                || clean_saved_gid.as_deref() != Some(gid.as_str());
+            return (SessionRoutingMode::Group, Some(gid), changed);
+        }
+        if let Some(enabled) = req_enabled {
+            if enabled {
+                let mode = SessionRoutingMode::Group;
+                let gid = clean_saved_gid.clone();
+                let changed = saved_mode != mode;
+                return (mode, gid, changed);
+            } else {
+                let changed = saved_mode != SessionRoutingMode::Off || clean_saved_gid.is_some();
+                return (SessionRoutingMode::Off, None, changed);
+            }
+        }
+        (saved_mode, clean_saved_gid, false)
+    }
+
     fn resolve_turn_routing(
         &self,
-        routing_enabled: bool,
+        routing_mode: crate::routing::SessionRoutingMode,
+        routing_group_id: Option<&str>,
         prompt: &str,
         conversation_id: Option<&str>,
         default_provider: Provider,
@@ -745,10 +797,11 @@ impl Service {
         cancel: &AtomicBool,
     ) -> Option<crate::routing::TurnRoutingDecision> {
         use crate::routing::{
-            ClassifierRuleCandidate, RoutingOutcome, TurnRoutingDecision,
-            build_classifier_context, detect_known_event, validate_classifier_choice,
+            ClassifierRuleCandidate, ResolvedSessionRouting, RoutingOutcome, SessionRoutingMode,
+            TurnRoutingDecision, build_classifier_context, detect_known_event,
+            validate_classifier_choice,
         };
-        if !routing_enabled {
+        if routing_mode == SessionRoutingMode::Off {
             return None;
         }
         let default_model = default_options
@@ -761,6 +814,8 @@ impl Service {
                 return Some(TurnRoutingDecision {
                     enabled: true,
                     outcome: RoutingOutcome::ClassifierError,
+                    group_id: routing_group_id.map(str::to_owned),
+                    group_name: None,
                     event: None,
                     rule_id: None,
                     rule_label: None,
@@ -777,11 +832,42 @@ impl Service {
             }
         };
 
+        let group = match config.resolve_group(routing_mode, routing_group_id) {
+            ResolvedSessionRouting::Disabled => return None,
+            ResolvedSessionRouting::MissingGroup { group_id } => {
+                return Some(TurnRoutingDecision {
+                    enabled: true,
+                    outcome: RoutingOutcome::GroupNotFound,
+                    group_id: Some(group_id.clone()),
+                    group_name: None,
+                    event: None,
+                    rule_id: None,
+                    rule_label: None,
+                    selected_provider: default_provider,
+                    selected_model: default_model.clone(),
+                    default_provider,
+                    default_model,
+                    classifier_provider: None,
+                    classifier_model: None,
+                    classifier_duration_ms: None,
+                    classifier_usage: None,
+                    fallback_reason: Some(format!(
+                        "指定的路由组「{group_id}」不存在或已删除，已回退到默认模型"
+                    )),
+                });
+            }
+            ResolvedSessionRouting::Active(group) => group,
+        };
+        let group_id = Some(group.id.clone());
+        let group_name = Some(group.name.clone());
+
         if let Some(event) = detect_known_event(prompt) {
-            let Some(rule) = config.enabled_event_rule(event) else {
+            let Some(rule) = group.enabled_event_rule(event) else {
                 return Some(TurnRoutingDecision {
                     enabled: true,
                     outcome: RoutingOutcome::NoMatch,
+                    group_id,
+                    group_name,
                     event: Some(event),
                     rule_id: None,
                     rule_label: None,
@@ -800,6 +886,8 @@ impl Service {
                 Ok(()) => TurnRoutingDecision {
                     enabled: true,
                     outcome: RoutingOutcome::DirectEvent,
+                    group_id,
+                    group_name,
                     event: Some(event),
                     rule_id: Some(rule.id.clone()),
                     rule_label: Some(rule.label.clone()),
@@ -816,6 +904,8 @@ impl Service {
                 Err(reason) => TurnRoutingDecision {
                     enabled: true,
                     outcome: RoutingOutcome::TargetUnavailable,
+                    group_id,
+                    group_name,
                     event: Some(event),
                     rule_id: Some(rule.id.clone()),
                     rule_label: Some(rule.label.clone()),
@@ -832,11 +922,13 @@ impl Service {
             });
         }
 
-        let candidates = config.enabled_intent_rules();
+        let candidates = group.enabled_intent_rules();
         if candidates.is_empty() {
             return Some(TurnRoutingDecision {
                 enabled: true,
                 outcome: RoutingOutcome::NoCandidateRules,
+                group_id,
+                group_name,
                 event: None,
                 rule_id: None,
                 rule_label: None,
@@ -844,18 +936,20 @@ impl Service {
                 selected_model: default_model.clone(),
                 default_provider,
                 default_model,
-                classifier_provider: config.classifier.provider,
-                classifier_model: config.classifier.model.clone(),
+                classifier_provider: group.classifier.provider,
+                classifier_model: group.classifier.model.clone(),
                 classifier_duration_ms: None,
                 classifier_usage: None,
-                fallback_reason: Some("未配置启用的意图路由规则，已回退到默认模型".into()),
+                fallback_reason: Some("当前路由组未配置启用的意图规则，已回退到默认模型".into()),
             });
         }
 
-        let Some(classifier_provider) = config.classifier.provider else {
+        let Some(classifier_provider) = group.classifier.provider else {
             return Some(TurnRoutingDecision {
                 enabled: true,
                 outcome: RoutingOutcome::ClassifierNotConfigured,
+                group_id,
+                group_name,
                 event: None,
                 rule_id: None,
                 rule_label: None,
@@ -864,18 +958,20 @@ impl Service {
                 default_provider,
                 default_model,
                 classifier_provider: None,
-                classifier_model: config.classifier.model.clone(),
+                classifier_model: group.classifier.model.clone(),
                 classifier_duration_ms: None,
                 classifier_usage: None,
-                fallback_reason: Some("未配置意图判断模型，已回退到默认模型".into()),
+                fallback_reason: Some("当前路由组未配置意图判断模型，已回退到默认模型".into()),
             });
         };
-        let classifier_model = config.classifier.model.clone();
+        let classifier_model = group.classifier.model.clone();
 
         if let Err(error) = engine::ensure_cli_available(classifier_provider) {
             return Some(TurnRoutingDecision {
                 enabled: true,
                 outcome: RoutingOutcome::ClassifierError,
+                group_id,
+                group_name,
                 event: None,
                 rule_id: None,
                 rule_label: None,
@@ -907,7 +1003,7 @@ impl Service {
                 },
             })
             .collect();
-        let timeout = Duration::from_millis(config.classifier.timeout_ms);
+        let timeout = Duration::from_millis(group.classifier.timeout_ms);
         match engine::classify::classify_intent(
             classifier_provider,
             classifier_model.as_deref(),
@@ -925,6 +1021,8 @@ impl Service {
                         Ok(()) => Some(TurnRoutingDecision {
                             enabled: true,
                             outcome: RoutingOutcome::Matched,
+                            group_id,
+                            group_name,
                             event: None,
                             rule_id: Some(rule.id.clone()),
                             rule_label: Some(rule.label.clone()),
@@ -941,6 +1039,8 @@ impl Service {
                         Err(reason) => Some(TurnRoutingDecision {
                             enabled: true,
                             outcome: RoutingOutcome::TargetUnavailable,
+                            group_id,
+                            group_name,
                             event: None,
                             rule_id: Some(rule.id.clone()),
                             rule_label: Some(rule.label.clone()),
@@ -959,6 +1059,8 @@ impl Service {
                     Some(TurnRoutingDecision {
                         enabled: true,
                         outcome: RoutingOutcome::NoMatch,
+                        group_id,
+                        group_name,
                         event: None,
                         rule_id: None,
                         rule_label: None,
@@ -986,6 +1088,8 @@ impl Service {
                 Some(TurnRoutingDecision {
                     enabled: true,
                     outcome,
+                    group_id,
+                    group_name,
                     event: None,
                     rule_id: None,
                     rule_label: None,
@@ -1424,18 +1528,26 @@ impl Service {
                     default_model,
                 ));
             }
-            let effective_routing = request
-                .routing_enabled
-                .unwrap_or(record.conversation.routing_enabled);
-            if let Some(explicit) = request.routing_enabled
-                && explicit != record.conversation.routing_enabled
-            {
-                let _ = self.update_conversation_routing_enabled(&cid, explicit);
+            let (effective_mode, effective_group_id, routing_changed) =
+                Self::resolve_routing_selection(
+                    request.routing_mode,
+                    request.routing_group_id.as_deref(),
+                    request.routing_enabled,
+                    record.conversation.routing_mode,
+                    record.conversation.routing_group_id.as_deref(),
+                );
+            if routing_changed {
+                let _ = self.update_conversation_routing(
+                    &cid,
+                    effective_mode,
+                    effective_group_id.as_deref(),
+                );
             }
             if !request.materials_only {
                 let no_cancel = AtomicBool::new(false);
                 initial_routing = self.resolve_turn_routing(
-                    effective_routing,
+                    effective_mode,
+                    effective_group_id.as_deref(),
                     &clean_prompt,
                     Some(&cid),
                     default_provider,
@@ -1452,11 +1564,18 @@ impl Service {
                 record.conversation.worktree,
             )
         } else {
-            let effective_routing = request.routing_enabled.unwrap_or(false);
+            let (effective_mode, effective_group_id, _) = Self::resolve_routing_selection(
+                request.routing_mode,
+                request.routing_group_id.as_deref(),
+                request.routing_enabled,
+                crate::routing::SessionRoutingMode::Inherit,
+                None,
+            );
             if !request.materials_only {
                 let no_cancel = AtomicBool::new(false);
                 initial_routing = self.resolve_turn_routing(
-                    effective_routing,
+                    effective_mode,
+                    effective_group_id.as_deref(),
                     &clean_prompt,
                     None,
                     default_provider,
@@ -1501,7 +1620,8 @@ impl Service {
                 configured_model.as_deref(),
                 request.options.reasoning_effort.as_deref(),
                 request.options.fast_mode,
-                effective_routing,
+                effective_mode,
+                effective_group_id.as_deref(),
                 default_provider,
                 default_model.as_deref(),
                 default_options.reasoning_effort.as_deref(),
@@ -2208,6 +2328,15 @@ impl Service {
                         let next_client_message_id = state.info.follow_ups[index].client_message_id;
                         let next_options = state.info.follow_ups[index].options.take();
                         let next_routing_enabled = state.info.follow_ups[index].routing_enabled;
+                        let next_routing_mode = state.info.follow_ups[index].routing_mode;
+                        let next_routing_group_id =
+                            state.info.follow_ups[index].routing_group_id.clone();
+                        let routing_likely = next_routing_mode
+                            == Some(crate::routing::SessionRoutingMode::Group)
+                            || next_routing_enabled == Some(true)
+                            || (next_routing_mode != Some(crate::routing::SessionRoutingMode::Off)
+                                && next_routing_enabled != Some(false)
+                                && state.info.run.routing.is_some());
                         let display_model = next_options
                             .as_ref()
                             .and_then(|o| o.model.clone())
@@ -2219,7 +2348,7 @@ impl Service {
                         state.info.run.model = display_model;
                         state.info.run.routing = None;
                         state.mark_sent(index);
-                        state.info.activity = if next_routing_enabled == Some(true) {
+                        state.info.activity = if routing_likely {
                             "正在判断任务路由".into()
                         } else if next_provider != request.provider {
                             format!("正在切换到 {}", next_provider.label())
@@ -2236,6 +2365,8 @@ impl Service {
                             next_provider,
                             next_options,
                             next_routing_enabled,
+                            next_routing_mode,
+                            next_routing_group_id,
                             next_client_message_id,
                         )
                     })
@@ -2246,6 +2377,8 @@ impl Service {
                     next_default_provider,
                     next_options,
                     next_routing_enabled,
+                    next_routing_mode,
+                    next_routing_group_id,
                     next_client_message_id,
                 )) = next_turn
                 {
@@ -2253,12 +2386,20 @@ impl Service {
                         let record = self
                             .conversation_record(&conv_id)?
                             .ok_or("找不到原 Naro 会话，已保留队列消息")?;
-                        let effective_routing =
-                            next_routing_enabled.unwrap_or(record.conversation.routing_enabled);
-                        if let Some(explicit) = next_routing_enabled
-                            && explicit != record.conversation.routing_enabled
-                        {
-                            let _ = self.update_conversation_routing_enabled(&conv_id, explicit);
+                        let (effective_mode, effective_group_id, routing_changed) =
+                            Self::resolve_routing_selection(
+                                next_routing_mode,
+                                next_routing_group_id.as_deref(),
+                                next_routing_enabled,
+                                record.conversation.routing_mode,
+                                record.conversation.routing_group_id.as_deref(),
+                            );
+                        if routing_changed {
+                            let _ = self.update_conversation_routing(
+                                &conv_id,
+                                effective_mode,
+                                effective_group_id.as_deref(),
+                            );
                         }
                         let default_opts = next_options.unwrap_or(ModelOptions {
                             model: None,
@@ -2271,7 +2412,8 @@ impl Service {
                         request.provider = next_default_provider;
                         request.options = default_opts.clone();
                         let decision = self.resolve_turn_routing(
-                            effective_routing,
+                            effective_mode,
+                            effective_group_id.as_deref(),
                             &next.prompt,
                             Some(&conv_id),
                             next_default_provider,
@@ -2601,6 +2743,8 @@ impl Run {
             Vec::new(),
             request.options,
             request.routing_enabled,
+            request.routing_mode,
+            request.routing_group_id,
             request.client_message_id,
             None,
         )
@@ -2621,6 +2765,8 @@ impl Run {
             Vec::new(),
             request.options,
             request.routing_enabled,
+            request.routing_mode,
+            request.routing_group_id,
             request.client_message_id,
             origin_client_id,
         )
@@ -2636,6 +2782,8 @@ impl Run {
         local_files: Vec<attachments::LocalAttachment>,
         options: Option<ModelOptions>,
         routing_enabled: Option<bool>,
+        routing_mode: Option<crate::routing::SessionRoutingMode>,
+        routing_group_id: Option<String>,
         client_message_id: Option<uuid::Uuid>,
     ) -> Result<(), String> {
         self.follow_up_with_attachments_for_client(
@@ -2646,6 +2794,8 @@ impl Run {
             local_files,
             options,
             routing_enabled,
+            routing_mode,
+            routing_group_id,
             client_message_id,
             None,
         )
@@ -2661,6 +2811,8 @@ impl Run {
         local_files: Vec<attachments::LocalAttachment>,
         mut options: Option<ModelOptions>,
         routing_enabled: Option<bool>,
+        routing_mode: Option<crate::routing::SessionRoutingMode>,
+        routing_group_id: Option<String>,
         client_message_id: Option<uuid::Uuid>,
         origin_client_id: Option<String>,
     ) -> Result<(), String> {
@@ -2680,7 +2832,12 @@ impl Run {
         }
         let active_provider = state.info.run.provider;
         let target_provider = provider.unwrap_or(active_provider);
-        let force_queue = target_provider != active_provider || routing_enabled == Some(true);
+        let routing_on = routing_mode == Some(crate::routing::SessionRoutingMode::Group)
+            || routing_enabled == Some(true)
+            || (routing_mode != Some(crate::routing::SessionRoutingMode::Off)
+                && routing_enabled != Some(false)
+                && state.info.run.routing.is_some());
+        let force_queue = target_provider != active_provider || routing_on;
         if force_queue {
             mode = SendMode::Queue;
             if let Some(opts) = &mut options
@@ -2700,7 +2857,7 @@ impl Run {
         if mode == SendMode::Steer && !active_provider.supports_steering() {
             return Err("此引擎支持加入队列，请切换发送方式。".into());
         }
-        if target_provider != active_provider && routing_enabled != Some(true) {
+        if target_provider != active_provider && !routing_on {
             engine::ensure_cli_available(target_provider)?;
         }
         let entries = &state.info.follow_ups;
@@ -2743,6 +2900,8 @@ impl Run {
             work: Work::default(),
             options,
             routing_enabled,
+            routing_mode,
+            routing_group_id,
             default_provider: Some(target_provider),
             default_options: saved_default_options,
             origin_client_id,

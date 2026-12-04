@@ -997,6 +997,7 @@ func (r *relay) static(w http.ResponseWriter, req *http.Request, name string) {
 		"app/markdown-preview.js": "text/javascript; charset=utf-8",
 		"app/models.js":           "text/javascript; charset=utf-8",
 		"app/remote-picker.js":    "text/javascript; charset=utf-8",
+		"app/routing.js":          "text/javascript; charset=utf-8",
 		"app/scanner.js":          "text/javascript; charset=utf-8",
 		"app/session-surfaces.js": "text/javascript; charset=utf-8",
 		"app/usage.js":            "text/javascript; charset=utf-8",
@@ -1006,6 +1007,7 @@ func (r *relay) static(w http.ResponseWriter, req *http.Request, name string) {
 		"i18n.json":            "application/json; charset=utf-8",
 		"manifest.webmanifest": "application/manifest+json", "sw.js": "text/javascript; charset=utf-8",
 		"icons/180.png": "image/png", "icons/192.png": "image/png", "icons/512.png": "image/png",
+		"providers/claude.png": "image/png", "providers/openai.png": "image/png", "providers/antigravity.png": "image/png",
 	}
 	contentType, okay := contentTypes[name]
 	if !okay {

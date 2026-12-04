@@ -191,6 +191,7 @@ async function start() {
   let previewRequests = 0;
   let blockPreviews = false;
   let linkedListFixture = false;
+  let providerLogosFixture = false;
   let rejectNextClaudeList = false;
 
   let longWorkFixture = false;
@@ -262,6 +263,23 @@ async function start() {
       const url = new URL(request.url, upstreamAddress);
       if (url.origin === upstreamAddress.origin && url.pathname.startsWith(devicePath + "api/")) {
         const endpoint = url.pathname.slice((devicePath + "api/").length);
+        if (providerLogosFixture && request.method === "GET" && ["workspace", "activity"].includes(endpoint)) {
+          const cwd = historyDevice.cwd;
+          const project_id = "provider-logos";
+          const payload = endpoint === "activity" ? {running: [], finished: [], attention: []} : {
+            projects: [{id: project_id, name: "Provider logos", roots: [cwd]}],
+            conversations: [
+              {id: "brands", title: "Multi-brand chat", cwd, project_id, last_provider: "claude",
+                linked_providers: ["claude", "codex", "claude", "antigravity"], updated: 100},
+              {id: "active", title: "Active provider chat", cwd, project_id, last_provider: "antigravity",
+                provider: "codex", linked_providers: ["claude"]},
+              {id: "no-date", title: "No date chat", cwd, project_id, last_provider: "codex"},
+              {id: "unknown", title: "Unknown provider chat", cwd, project_id, last_provider: "custom-provider"},
+            ],
+          };
+          response.writeHead(200, {"Content-Type": "application/json"}).end(JSON.stringify(payload));
+          return;
+        }
         if (longWorkFixture && request.method === "GET" && url.pathname === codexHistoryPath) {
           const steps = [
             {id: "summary", kind: "reasoning", text: Array.from({length: 24}, (_, i) => "Reviewing item " + (i + 1)).join("\n\n")},
@@ -370,6 +388,9 @@ async function start() {
         data = {};
       } else if (request.method === "GET" && request.url === "/history/fixture") {
         data = {address: "http://127.0.0.1:" + controlPort + devicePath, code: historyDevice.code()};
+      } else if (request.method === "POST" && ["/sessions/provider-logos/enable", "/sessions/provider-logos/disable"].includes(request.url)) {
+        providerLogosFixture = request.url.endsWith("/enable");
+        data = {};
       } else if (request.method === "POST" && ["/sessions/linked-fixture/enable", "/sessions/linked-fixture/disable"].includes(request.url)) {
         linkedListFixture = request.url.endsWith("/enable");
         rejectNextClaudeList = linkedListFixture;

@@ -15,7 +15,9 @@ export function createModelsModule({
   notice,
   onCatalogChanged,
   onOpenRouting,
-  onToggleRouting,
+  onChangeRouting,
+  getRoutingConfig,
+  resolveSessionRouting,
   providers,
   renderControls,
   renderRun,
@@ -579,12 +581,18 @@ export function createModelsModule({
     const label = selected?.label || id || t((loading && !catalog) || getView().historyPending
       ? "正在读取模型…"
       : (getView().needsModelReselect ? "请重新选择模型" : "选择模型"));
-    const routingEnabled = Boolean(getView().routingEnabled);
-    const summary = [routingEnabled && t("路由"), label, effort && t(effort.label)]
+    const routingConfig = getRoutingConfig?.() || {active_group_id: null, groups: []};
+    const routingInfo = resolveSessionRouting
+      ? resolveSessionRouting(getView().routingMode, getView().routingGroupId)
+      : {active: false, mode: "inherit", group: null, globalGroup: null};
+    const routingChip = routingInfo.active
+      ? (routingInfo.group ? `${t("路由")}: ${routingInfo.group.name}` : t("路由"))
+      : "";
+    const summary = [routingChip, label, effort && t(effort.label)]
       .filter(Boolean).join(" · ");
     setText($("model-summary"), summary);
     const trigger = $("models");
-    trigger.dataset.routing = String(routingEnabled);
+    trigger.dataset.routing = String(Boolean(routingInfo.active));
     const speedToggle = $("model-speed");
     speedToggle.hidden = !selected?.fast_mode;
     if (!speedToggle.hidden) {
@@ -605,8 +613,14 @@ export function createModelsModule({
     const problem = modelErrors.get(engine);
     const needsReselect = getView().needsModelReselect || (catalog && !loading && choices.length && id && !selected ? id : null);
     const options = $("model-options");
+    const routingKey = [
+      getView().routingMode || "inherit",
+      getView().routingGroupId || "",
+      routingConfig.active_group_id || "",
+      (routingConfig.groups || []).map(g => `${g.id}:${g.name}:${(g.rules || []).filter(r => r.enabled !== false).length}`),
+    ];
     const key = JSON.stringify([getLanguage(), engine, catalog, id, needsReselect,
-      problem, getView().busy, routingEnabled]);
+      problem, getView().busy, routingKey]);
     if (modelPanelKey === key) {
       updateEffortSelection(options.querySelector(".model-effort"), effort?.id);
       return;
@@ -644,6 +658,7 @@ export function createModelsModule({
       if (!id) {
         const placeholder = element("option", t("选择模型"));
         placeholder.value = "";
+        placeholder.dataset.placeholder = "";
         placeholder.disabled = true;
         placeholder.selected = true;
         select.append(placeholder);
@@ -676,28 +691,64 @@ export function createModelsModule({
     if (selected && !efforts.length && !selected.fast_mode) {
       options.append(element("p", t("此模型由引擎管理思考强度和速度。"), "model-hint"));
     }
-    if (onToggleRouting || onOpenRouting) {
+    if (onChangeRouting || onOpenRouting) {
       const routingSection = element("div", "", "model-section model-routing-section");
       const routingRow = element("div", "", "model-routing-row");
-      const toggle = button(t(routingEnabled ? "任务路由：已开启" : "任务路由：已关闭"), "routing-toggle", () => {
-        onToggleRouting?.(!routingEnabled);
-      });
-      toggle.setAttribute("role", "switch");
-      toggle.setAttribute("aria-checked", String(routingEnabled));
-      toggle.dataset.choice = "routing-toggle";
-      routingRow.append(toggle);
+      routingRow.append(element("h3", t("本会话路由组")));
       if (onOpenRouting) {
-        const configure = button(t("配置规则"), "routing-configure", () => {
+        const configure = button(t("配置路由组"), "routing-configure", () => {
           closeComposerSettings();
-          onOpenRouting();
+          onOpenRouting(routingInfo.group?.id || null);
         });
         configure.dataset.choice = "routing-configure";
         routingRow.append(configure);
       }
       routingSection.append(routingRow);
-      if (routingEnabled) {
-        routingSection.append(element("p", t("按任务自动选模型；未匹配、失败或不可用时回到当前所选默认模型。"), "model-hint"));
+      if (onChangeRouting) {
+        const select = element("select", "", "model-select routing-session-select");
+        select.dataset.choice = "routing-session-select";
+        select.setAttribute("aria-label", t("本会话路由组"));
+        const globalText = routingInfo.globalGroup
+          ? `跟随全局（${routingInfo.globalGroup.name}）`
+          : t("跟随全局（已关闭）");
+        const inheritOpt = element("option", globalText);
+        inheritOpt.value = "inherit";
+        const offOpt = element("option", t("关闭路由（仅用上方默认模型）"));
+        offOpt.value = "off";
+        select.append(inheritOpt, offOpt);
+        const groups = routingConfig.groups || [];
+        if (groups.length) {
+          const optgroup = document.createElement("optgroup");
+          optgroup.label = t("本会话专属路由组");
+          for (const g of groups) {
+            const count = (g.rules || []).filter(r => r.enabled !== false).length;
+            const opt = element("option", `专属：${g.name}（${count} 条规则）`);
+            opt.value = `group:${g.id}`;
+            optgroup.append(opt);
+          }
+          select.append(optgroup);
+        }
+        const mode = getView().routingMode || "inherit";
+        const gid = getView().routingGroupId || "";
+        const currentValue = mode === "group" && gid ? `group:${gid}` : (mode === "off" ? "off" : "inherit");
+        if (mode === "group" && gid && !groups.some(g => g.id === gid)) {
+          const missingOpt = element("option", `专属：${gid}（已删除）`);
+          missingOpt.value = currentValue;
+          select.append(missingOpt);
+        }
+        select.value = currentValue;
+        select.addEventListener("change", () => {
+          const val = select.value;
+          if (val === "off") onChangeRouting("off", null);
+          else if (val.startsWith("group:")) onChangeRouting("group", val.slice(6));
+          else onChangeRouting("inherit", null);
+        });
+        routingSection.append(select);
       }
+      const hintText = routingInfo.active && routingInfo.group
+        ? `当前生效「${routingInfo.group.name}」（${(routingInfo.group.rules || []).filter(r => r.enabled !== false).length} 条启用规则）；未匹配、失败或不可用时回到上方默认模型。`
+        : t("当前未启用路由，直接使用上方默认引擎与模型。");
+      routingSection.append(element("p", hintText, "model-hint"));
       options.append(routingSection);
     }
     if (restore) {
