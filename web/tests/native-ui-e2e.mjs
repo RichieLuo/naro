@@ -55,7 +55,7 @@ const server = createServer(async (req,res) => {
     res.setHeader("Content-Type","application/json");res.end(JSON.stringify(data));return;
   }
   try {
-    const file=p==="/"?"index.html":p.slice(1);if(file.includes(".."))throw Error();
+    const file=p==="/"||/^\/devices\/[a-f0-9]{32}\/$/.test(p)?"index.html":p.slice(1);if(file.includes(".."))throw Error();
     const bytes=await readFile(path.join(root,file));res.setHeader("Content-Type",({".html":"text/html",".js":"text/javascript",".json":"application/json",".css":"text/css",".webmanifest":"application/manifest+json",".png":"image/png"})[path.extname(file)]||"application/octet-stream");res.end(bytes);
   }catch{res.writeHead(404).end();}
 });
@@ -79,6 +79,14 @@ async function checkDeviceList(browser) {
       {id:offlineId,name:"Offline computer",online:false},
       {id:accountId,name:"Duplicate",online:false},
     ]}}));
+    const busyMessage = "该电脑请求较多，请稍后重试";
+    let workspaceReads = 0;
+    await page.route("**" + devicePath(accountId) + "api/workspace", route => {
+      workspaceReads++;
+      if (workspaceReads === 1) return route.fulfill({status: 503, json: {error: busyMessage}});
+      if (workspaceReads === 2) return route.fulfill({status: 503, json: {code: "relay_busy", error: busyMessage}});
+      return route.fulfill({json: {projects: [{id: "target", name: "Target workspace", roots: ["/target"]}], conversations: []}});
+    });
     await page.goto(origin);
     await page.locator("#switch-device").click();
     const rows = page.locator("#saved-devices .saved-device");
@@ -87,6 +95,11 @@ async function checkDeviceList(browser) {
     assert.equal(await rows.first().getAttribute("href"), devicePath(accountId));
     assert.equal(await rows.nth(1).isDisabled(), true);
     assert.equal(await rows.last().getAttribute("aria-current"), "page");
+    await rows.first().click();
+    await page.waitForURL(origin + devicePath(accountId));
+    await page.locator(".project-title").getByText("Target workspace", {exact: true}).waitFor();
+    assert.equal(workspaceReads, 3);
+    assert.equal(await page.getByText(busyMessage, {exact: true}).count(), 0);
   } finally { await page.close(); }
 }
 async function checkDeviceWorkspaces(browser) {
@@ -109,6 +122,17 @@ async function checkDeviceWorkspaces(browser) {
       const task = tasks.get(scope);
       if (api === "/api/access") return route.fulfill({json: {remote: true, paired: true, online: true, name: devices[scopes.indexOf(scope)].name}});
       if (api === "/api/activity") return route.fulfill({json: {running: task ? [task] : [], finished: []}});
+      if (api === "/api/workspace") return route.fulfill({json: {
+        projects: [{id: "native", name: "Naro", roots: ["/workspace/naro"]}],
+        conversations: sessions.map(session => ({...session, project_id: "native", last_provider: session.provider})),
+      }});
+      if (api.startsWith("/api/conversations/")) {
+        const session = sessions.find(item => item.id === api.split("/").at(-1));
+        if (session) return route.fulfill({json: {
+          conversation: {...session, project_id: "native", last_provider: session.provider},
+          transcript: {messages: [], revision: "1"}, active: null,
+        }});
+      }
       if (api === "/api/runs" && route.request().method() === "POST") {
         const body = route.request().postDataJSON();
         sent.push([scope, body.prompt]);

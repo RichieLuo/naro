@@ -48,8 +48,6 @@ export function createRoutingModule({
     loading: false,
     saving: false,
     saveDirty: false,
-    saveStatusText: "",
-    saveStatusKind: "",
     draft: null,
     selectedGroupId: null,
     editingCustomRuleIndex: null,
@@ -264,7 +262,6 @@ export function createRoutingModule({
     const classifierSelect = $("routing-classifier-model");
     const timeoutInput = $("routing-timeout");
     const list = $("routing-rules-list");
-    const saveStatus = $("routing-save-status");
     const addBtn = $("routing-add-rule");
     if (!draft) {
       list.replaceChildren(element("p", t("正在加载路由配置…"), "model-hint"));
@@ -276,10 +273,6 @@ export function createRoutingModule({
     if (delGroupBtn) delGroupBtn.disabled = draft.groups.length <= 1;
     if (detailHeading) {
       setText(detailHeading, `${t("路由组配置")} · ${group.name || group.id}`);
-    }
-    if (saveStatus) {
-      setText(saveStatus, state.saving ? t("正在自动保存…") : state.saveStatusText);
-      saveStatus.dataset.kind = state.saving ? "pending" : state.saveStatusKind;
     }
 
     // Global active group selector
@@ -345,7 +338,7 @@ export function createRoutingModule({
       enableToggle.setAttribute("aria-label", t("启用此规则"));
       enableToggle.addEventListener("change", () => {
         rule.enabled = enableToggle.checked;
-        void autoSaveDraft();
+        void saveCurrentGroup();
       });
 
       const intentSelect = element("select", "", "routing-intent-select");
@@ -401,7 +394,7 @@ export function createRoutingModule({
           }
           if (state.editingCustomRuleIndex === index) state.editingCustomRuleIndex = null;
           renderDialog();
-          void autoSaveDraft();
+          void saveCurrentGroup();
           return;
         }
         if (val.startsWith("custom:")) {
@@ -415,7 +408,7 @@ export function createRoutingModule({
           }
           if (state.editingCustomRuleIndex === index) state.editingCustomRuleIndex = null;
           renderDialog();
-          void autoSaveDraft();
+          void saveCurrentGroup();
         }
       });
 
@@ -433,7 +426,7 @@ export function createRoutingModule({
         if (decoded.provider && decoded.model) {
           rule.provider = decoded.provider;
           rule.model = decoded.model;
-          void autoSaveDraft();
+          void saveCurrentGroup();
         }
       });
 
@@ -441,7 +434,7 @@ export function createRoutingModule({
         group.rules.splice(index, 1);
         if (state.editingCustomRuleIndex === index) state.editingCustomRuleIndex = null;
         renderDialog();
-        void autoSaveDraft();
+        void saveCurrentGroup();
       });
       removeBtn.setAttribute("aria-label", t("删除规则"));
       removeBtn.title = t("删除规则");
@@ -478,7 +471,7 @@ export function createRoutingModule({
           state.editingCustomRuleIndex = null;
           notice(noticeEl, "");
           renderDialog();
-          void autoSaveDraft();
+          void saveCurrentGroup();
         });
         const cancelCustomBtn = button(t("取消"), "secondary", () => {
           state.editingCustomRuleIndex = null;
@@ -510,38 +503,28 @@ export function createRoutingModule({
     }
   }
 
-  function updateSaveStatusUI() {
-    const saveStatus = $("routing-save-status");
-    if (!saveStatus) return;
-    setText(saveStatus, state.saving ? t("正在自动保存…") : state.saveStatusText);
-    saveStatus.dataset.kind = state.saving ? "pending" : state.saveStatusKind;
+  async function saveGlobalActiveGroup(activeGroupId) {
+    const noticeEl = $("routing-notice");
+    notice(noticeEl, "");
+    try {
+      const saved = await api("/routing/global", {active_group_id: activeGroupId || null}, {method: "PATCH"});
+      if (saved?.config) state.config = cloneConfig(saved.config);
+      if (Array.isArray(saved?.presets) && saved.presets.length) state.presets = saved.presets;
+      state.loaded = true;
+      onConfigChanged?.();
+    } catch (problem) {
+      notice(noticeEl, problem.message || "无法保存全局路由组设置。");
+    }
   }
 
-  async function autoSaveDraft() {
-    if (!state.draft) return;
+  async function saveGroup(group) {
+    if (!group || !state.draft) return;
     const noticeEl = $("routing-notice");
-    const group = currentDraftGroup();
-    if (group) {
-      const timeoutInput = $("routing-timeout");
-      if (timeoutInput) {
-        const timeoutVal = Number.parseInt(timeoutInput.value, 10);
-        if (!Number.isFinite(timeoutVal) || timeoutVal < 100 || timeoutVal > 60000) {
-          notice(noticeEl, "分类超时需在 100 到 60000 毫秒之间。");
-          return;
-        }
-        group.classifier.timeout_ms = timeoutVal;
-      }
-      const nameInput = $("routing-group-name");
-      if (nameInput && !nameInput.value.trim()) {
-        notice(noticeEl, "路由组名称不能为空。");
-        return;
-      }
-    }
-    if (state.draft.groups.some(g => !String(g.name || "").trim())) {
+    if (!String(group.name || "").trim()) {
       notice(noticeEl, "路由组名称不能为空。");
       return;
     }
-    if (state.draft.groups.some(g => (g.rules || []).some(r => !String(r.model || "").trim()))) {
+    if ((group.rules || []).some(r => !String(r.model || "").trim())) {
       notice(noticeEl, "请为每条规则选择目标模型。");
       return;
     }
@@ -552,28 +535,57 @@ export function createRoutingModule({
     notice(noticeEl, "");
     state.saving = true;
     state.saveDirty = false;
-    updateSaveStatusUI();
     try {
-      const payload = cloneConfig(state.draft);
-      const saved = await api("/routing", payload);
+      const saved = await api(
+        "/routing/groups/" + encodeURIComponent(group.id),
+        {group: cloneGroup(group), custom_intents: state.draft.custom_intents},
+        {method: "PUT"},
+      );
       if (saved?.config) state.config = cloneConfig(saved.config);
       if (Array.isArray(saved?.presets) && saved.presets.length) state.presets = saved.presets;
       state.loaded = true;
-      state.saveStatusText = t("已自动保存，将从下一轮生效。");
-      state.saveStatusKind = "ok";
       onConfigChanged?.();
     } catch (problem) {
-      state.saveStatusText = "";
-      state.saveStatusKind = "error";
-      notice(noticeEl, problem.message || "无法保存任务路由组。");
+      notice(noticeEl, problem.message || "无法保存路由组配置。");
     } finally {
       state.saving = false;
-      updateSaveStatusUI();
       if (state.saveDirty) {
         state.saveDirty = false;
-        void autoSaveDraft();
+        void saveCurrentGroup();
       }
     }
+  }
+
+  async function deleteGroupById(groupId) {
+    const noticeEl = $("routing-notice");
+    notice(noticeEl, "");
+    try {
+      const saved = await api("/routing/groups/" + encodeURIComponent(groupId), undefined, {method: "DELETE"});
+      if (saved?.config) state.config = cloneConfig(saved.config);
+      if (Array.isArray(saved?.presets) && saved.presets.length) state.presets = saved.presets;
+      state.loaded = true;
+      onConfigChanged?.();
+    } catch (problem) {
+      notice(noticeEl, problem.message || "无法删除路由组。");
+    }
+  }
+
+  async function saveCurrentGroup() {
+    const group = currentDraftGroup();
+    if (!group) return;
+    const noticeEl = $("routing-notice");
+    const timeoutInput = $("routing-timeout");
+    if (timeoutInput) {
+      const timeoutVal = Number.parseInt(timeoutInput.value, 10);
+      if (!Number.isFinite(timeoutVal) || timeoutVal < 100 || timeoutVal > 60000) {
+        notice(noticeEl, "分类超时需在 100 到 60000 毫秒之间。");
+        return;
+      }
+      group.classifier.timeout_ms = timeoutVal;
+    }
+    const nameInput = $("routing-group-name");
+    if (nameInput) group.name = nameInput.value;
+    await saveGroup(group);
   }
 
   async function openRoutingDialog(preferredGroupId = null) {
@@ -581,8 +593,6 @@ export function createRoutingModule({
     if (!dialog) return;
     notice($("routing-notice"), "");
     state.editingCustomRuleIndex = null;
-    state.saveStatusText = "";
-    state.saveStatusKind = "";
     state.selectedGroupId = preferredGroupId || state.config.active_group_id || state.config.groups[0]?.id || null;
     state.draft = state.loaded ? cloneConfig(state.config) : null;
     if (!dialog.open) dialog.showModal();
@@ -618,15 +628,12 @@ export function createRoutingModule({
     const dialog = $("routing-dialog");
     if (!dialog) return;
     $("routing-close")?.addEventListener("click", () => dialog.close());
-    $("routing-done")?.addEventListener("click", async () => {
-      if (state.draft) await autoSaveDraft();
-      dialog.close();
-    });
+    $("routing-done")?.addEventListener("click", () => dialog.close());
     $("routing-global-group")?.addEventListener("change", event => {
       if (!state.draft) return;
       state.draft.active_group_id = event.target.value || null;
       renderDialog();
-      void autoSaveDraft();
+      void saveGlobalActiveGroup(state.draft.active_group_id);
     });
     $("routing-group-name")?.addEventListener("input", event => {
       const group = currentDraftGroup();
@@ -643,7 +650,7 @@ export function createRoutingModule({
       if (detailHeading) setText(detailHeading, `${t("路由组配置")} · ${group.name || group.id}`);
     });
     $("routing-group-name")?.addEventListener("change", () => {
-      void autoSaveDraft();
+      void saveCurrentGroup();
     });
     $("routing-add-group")?.addEventListener("click", () => {
       if (!state.draft) return;
@@ -657,7 +664,7 @@ export function createRoutingModule({
       state.editingCustomRuleIndex = null;
       renderDialog();
       $("routing-group-name")?.focus();
-      void autoSaveDraft();
+      void saveGroup(newGroup);
     });
     $("routing-dup-group")?.addEventListener("click", () => {
       if (!state.draft) return;
@@ -674,7 +681,7 @@ export function createRoutingModule({
       state.selectedGroupId = copy.id;
       state.editingCustomRuleIndex = null;
       renderDialog();
-      void autoSaveDraft();
+      void saveGroup(copy);
     });
     $("routing-del-group")?.addEventListener("click", () => {
       if (!state.draft || state.draft.groups.length <= 1) return;
@@ -688,7 +695,7 @@ export function createRoutingModule({
       state.selectedGroupId = next?.id || null;
       state.editingCustomRuleIndex = null;
       renderDialog();
-      void autoSaveDraft();
+      void deleteGroupById(group.id);
     });
     $("routing-classifier-model")?.addEventListener("change", event => {
       const group = currentDraftGroup();
@@ -696,14 +703,14 @@ export function createRoutingModule({
       const decoded = decodeTarget(event.target.value);
       group.classifier.provider = decoded.provider;
       group.classifier.model = decoded.model;
-      void autoSaveDraft();
+      void saveCurrentGroup();
     });
     $("routing-timeout")?.addEventListener("change", event => {
       const group = currentDraftGroup();
       if (!group) return;
       const value = Number.parseInt(event.target.value, 10);
       if (Number.isFinite(value)) group.classifier.timeout_ms = value;
-      void autoSaveDraft();
+      void saveCurrentGroup();
     });
     $("routing-add-rule")?.addEventListener("click", () => {
       const group = currentDraftGroup();
@@ -723,11 +730,11 @@ export function createRoutingModule({
         enabled: true,
       });
       renderDialog();
-      if (target.model) void autoSaveDraft();
+      if (target.model) void saveCurrentGroup();
     });
     $("routing-form")?.addEventListener("submit", async event => {
       event.preventDefault();
-      if (state.draft) await autoSaveDraft();
+      await saveCurrentGroup();
     });
   }
 

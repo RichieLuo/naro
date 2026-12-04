@@ -12,7 +12,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use ws::{
     CloseReason, ConnectOutcome, OP_BINARY, OP_PING, OP_PONG, OP_TEXT, WsMessage, WsReader,
     WsWriter,
@@ -29,13 +29,25 @@ const WS_BIN_RES_CHUNK: u8 = 2;
 const WS_BIN_STREAM_CHUNK: u8 = 3;
 const WS_BIN_FLAG_EOF: u8 = 0x01;
 
-const DEVICE_MAX_REQUESTS: usize = 8;
-const DEVICE_MAX_STREAMS: usize = 8;
+// Keep the negotiated capacities in sync with requestLimits in relay/request_pools.go.
+const DEVICE_REQUEST_LIMITS: &[(&str, usize)] = &[
+    ("inventory", 4),
+    ("history", 4),
+    ("settings", 3),
+    ("message", 6),
+    ("upload", 2),
+    ("control", 3),
+    ("files", 2),
+    ("other", 2),
+    ("stream", 8),
+    ("legacy", 8),
+];
 const SEEN_ID_CAP: usize = 512;
 
 const DEFAULT_HEARTBEAT_SEC: u64 = 25;
 const PONG_TIMEOUT: Duration = Duration::from_secs(15);
 const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(65);
+const REQUEST_BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(35);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const WINDOW_WAIT_TIMEOUT: Duration = Duration::from_secs(20);
 const REQUEST_WINDOW: usize = 256 * 1024;
@@ -118,6 +130,9 @@ struct WsInboundText {
     #[serde(default)]
     request_window: usize,
     #[serde(default)]
+    request_pools: bool,
+    request_pool: Option<String>,
+    #[serde(default)]
     response_window: usize,
     #[serde(default)]
     stream_window: usize,
@@ -155,6 +170,8 @@ struct WsWork {
 struct PendingReq {
     work: WsWork,
     expected_len: usize,
+    permit: OwnedSemaphorePermit,
+    last_chunk: Instant,
 }
 
 struct ActiveJob {
@@ -327,6 +344,7 @@ struct SessionParams {
     heartbeat_sec: u64,
     max_chunk_bytes: usize,
     request_window: usize,
+    request_pools: bool,
     response_window: usize,
     stream_window: usize,
 }
@@ -365,6 +383,7 @@ impl SessionParams {
             heartbeat_sec,
             max_chunk_bytes,
             request_window: ack.request_window,
+            request_pools: ack.request_pools,
             response_window,
             stream_window,
         })
@@ -656,6 +675,7 @@ impl Remote {
             "streaming": true,
             "protocol": 1,
             "request_window": REQUEST_WINDOW,
+            "request_pools": true,
         });
         let Ok(hello_bytes) = serde_json::to_vec(&hello) else {
             return false;
@@ -717,8 +737,10 @@ impl Remote {
             writer.close(reason).await;
         });
 
-        let request_sem = Arc::new(Semaphore::new(DEVICE_MAX_REQUESTS));
-        let stream_sem = Arc::new(Semaphore::new(DEVICE_MAX_STREAMS));
+        let request_slots: HashMap<_, _> = DEVICE_REQUEST_LIMITS
+            .iter()
+            .map(|&(pool, limit)| (pool, Arc::new(Semaphore::new(limit))))
+            .collect();
         let active_jobs: Arc<Mutex<HashMap<String, ActiveJob>>> =
             Arc::new(Mutex::new(HashMap::new()));
         {
@@ -773,6 +795,14 @@ impl Remote {
                     awaiting_pong_since = Some(Instant::now());
                 }
                 _ = liveness_check.tick() => {
+                    // Release reservations for incomplete bodies if a cancel frame was lost.
+                    assembling.retain(|_, pending| {
+                        let receiving = pending.last_chunk.elapsed() < REQUEST_BODY_IDLE_TIMEOUT;
+                        if !receiving {
+                            pending_bytes = pending_bytes.saturating_sub(pending.expected_len);
+                        }
+                        receiving
+                    });
                     if last_rx.elapsed() > READ_IDLE_TIMEOUT {
                         break CloseReason::ReadIdleTimeout;
                     }
@@ -813,8 +843,19 @@ impl Remote {
                                     if !seen_ids.insert(raw_id) {
                                         continue;
                                     }
-                                    if msg.body_len > MAX_REQ_BODY
-                                        || pending_bytes.saturating_add(msg.body_len) > MAX_PENDING_REQ_BYTES
+                                    let pool = if msg.stream {
+                                        "stream"
+                                    } else if params.request_pools {
+                                        msg.request_pool.as_deref()
+                                            .filter(|pool| !matches!(*pool, "stream" | "legacy") && request_slots.contains_key(pool))
+                                            .unwrap_or("other")
+                                    } else {
+                                        "legacy"
+                                    };
+                                    let oversized = msg.body_len > MAX_REQ_BODY
+                                        || (params.request_pools && pool != "upload" && msg.body_len > DEFAULT_MAX_CHUNK_BYTES);
+                                    if oversized || (!params.request_pools
+                                        && pending_bytes.saturating_add(msg.body_len) > MAX_PENDING_REQ_BYTES)
                                     {
                                         let out = outbound.clone();
                                         let id = msg.id;
@@ -823,6 +864,14 @@ impl Remote {
                                         });
                                         continue;
                                     }
+                                    let Ok(permit) = request_slots[pool].clone().try_acquire_owned() else {
+                                        let out = outbound.clone();
+                                        let id = msg.id;
+                                        tokio::spawn(async move {
+                                            send_error_response(&out, &id, 503, "电脑请求较多，请稍后重试").await;
+                                        });
+                                        continue;
+                                    };
                                     let work = WsWork {
                                         id: msg.id,
                                         raw_id,
@@ -844,8 +893,7 @@ impl Remote {
                                             stream_local.clone(),
                                             authority.to_owned(),
                                             outbound.clone(),
-                                            request_sem.clone(),
-                                            stream_sem.clone(),
+                                            permit,
                                             active_jobs.clone(),
                                             session_cancel_tx.subscribe(),
                                         );
@@ -856,6 +904,8 @@ impl Remote {
                                             PendingReq {
                                                 work,
                                                 expected_len: msg.body_len,
+                                                permit,
+                                                last_chunk: Instant::now(),
                                             },
                                         );
                                     }
@@ -905,6 +955,7 @@ impl Remote {
                                 continue;
                             }
                             pending.work.body.extend_from_slice(chunk);
+                            pending.last_chunk = Instant::now();
                             if params.request_window != 0 && !chunk.is_empty()
                                 && !outbound.try_ack_request_chunk(&pending.work.id, chunk.len())
                             {
@@ -928,8 +979,7 @@ impl Remote {
                                         stream_local.clone(),
                                         authority.to_owned(),
                                         outbound.clone(),
-                                        request_sem.clone(),
-                                        stream_sem.clone(),
+                                        completed.permit,
                                         active_jobs.clone(),
                                         session_cancel_tx.subscribe(),
                                     );
@@ -969,8 +1019,7 @@ impl Remote {
         stream_local: AsyncClient,
         authority: String,
         outbound: Arc<Outbound>,
-        request_sem: Arc<Semaphore>,
-        stream_sem: Arc<Semaphore>,
+        permit: OwnedSemaphorePermit,
         active_jobs: Arc<Mutex<HashMap<String, ActiveJob>>>,
         mut session_cancel: watch::Receiver<bool>,
     ) {
@@ -994,6 +1043,7 @@ impl Remote {
         );
 
         tokio::spawn(async move {
+            let _permit = permit;
             let id = work.id.clone();
             struct JobGuard {
                 id: String,
@@ -1007,16 +1057,6 @@ impl Remote {
             let _guard = JobGuard {
                 id: id.clone(),
                 map: active_jobs,
-            };
-
-            let permit = if work.stream {
-                stream_sem.try_acquire_owned()
-            } else {
-                request_sem.try_acquire_owned()
-            };
-            let Ok(_permit) = permit else {
-                send_error_response(&outbound, &id, 503, "电脑请求较多，请稍后重试").await;
-                return;
             };
 
             let client = if work.stream {
@@ -1483,10 +1523,12 @@ mod tests {
         let legacy = parse(r#"{"type":"hello_ack"}"#).ok().unwrap();
         assert_eq!(legacy.request_window, 0);
         assert_eq!(legacy.max_chunk_bytes, DEFAULT_MAX_CHUNK_BYTES);
-        let negotiated = parse(r#"{"type":"hello_ack","request_window":262144}"#)
+        assert!(!legacy.request_pools);
+        let negotiated = parse(r#"{"type":"hello_ack","request_window":262144,"request_pools":true}"#)
             .ok()
             .unwrap();
         assert_eq!(negotiated.request_window, REQUEST_WINDOW);
+        assert!(negotiated.request_pools);
         assert!(parse(r#"{"type":"hello_ack","request_window":65535}"#).is_err());
         assert!(parse(r#"{"type":"hello_ack","request_window":524288}"#).is_err());
     }

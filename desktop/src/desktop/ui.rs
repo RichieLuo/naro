@@ -240,6 +240,7 @@ impl Desktop {
             title_bar: self.windows_title_bar.clone(),
         };
         if self.settings_page.is_some() {
+            self.chat_menu.hide(ctx);
             self.settings(ctx, &header);
             self.paint_cli_import_dialog(ctx);
             return;
@@ -316,11 +317,12 @@ impl Desktop {
                     && self.view.snapshot.is_none()
                     && self.view.outgoing.is_empty()
                 {
+                    self.chat_menu.hide(ctx);
                     centered_loading(ui, "正在读取原会话…");
                     return false;
                 }
                 let empty = self.view.is_new();
-                let menu_press = chat_menu::begin(ui, ui.max_rect());
+                self.chat_menu.begin(ui);
                 let chat = egui::ScrollArea::vertical()
                     .id_salt(("chat", self.epoch))
                     .stick_to_bottom(!empty || !self.view.outgoing.is_empty())
@@ -344,7 +346,7 @@ impl Desktop {
                             ui.scroll_to_cursor(Some(Align::Max));
                         }
                     });
-                if let Some(path) = chat_menu::show(ui, menu_press) {
+                if let Some(path) = self.chat_menu.show(ui) {
                     let cwd = self
                         .view
                         .session

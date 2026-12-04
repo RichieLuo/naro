@@ -120,16 +120,45 @@ impl Workspace {
         }
     }
 
-    pub fn save_routing_config(
+    pub fn set_active_routing_group(
         &self,
-        config: crate::routing::RoutingConfig,
+        active_group_id: Option<String>,
     ) -> Result<crate::routing::RoutingSettingsPayload, String> {
         match self {
             Self::Local(service) => Ok(crate::routing::RoutingSettingsPayload {
-                config: service.save_routing_config(config)?,
+                config: service.set_active_routing_group(active_group_id)?,
                 presets: crate::routing::preset_intents(),
             }),
-            Self::Remote(remote) => remote.save_routing_config(&config),
+            Self::Remote(remote) => remote.set_active_routing_group(active_group_id.as_deref()),
+        }
+    }
+
+    pub fn upsert_routing_group(
+        &self,
+        group: crate::routing::RoutingGroup,
+        custom_intents: Option<Vec<crate::routing::CustomIntent>>,
+    ) -> Result<crate::routing::RoutingSettingsPayload, String> {
+        match self {
+            Self::Local(service) => Ok(crate::routing::RoutingSettingsPayload {
+                config: service.upsert_routing_group(group, custom_intents)?,
+                presets: crate::routing::preset_intents(),
+            }),
+            Self::Remote(remote) => {
+                remote.upsert_routing_group(&group, custom_intents.as_deref())
+            }
+        }
+    }
+
+    pub fn delete_routing_group(
+        &self,
+        group_id: &str,
+    ) -> Result<crate::routing::RoutingSettingsPayload, String> {
+        match self {
+            Self::Local(service) => Ok(crate::routing::RoutingSettingsPayload {
+                config: service.delete_routing_group(group_id)?,
+                presets: crate::routing::preset_intents(),
+            }),
+            Self::Remote(remote) => remote.delete_routing_group(group_id),
         }
     }
 

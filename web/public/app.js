@@ -742,6 +742,10 @@ const OFFLINE_NOTICES = new Set([
   "无法连接电脑。请确认 Naro 和远程网络仍在运行。",
   "电脑连接已断开，请确认状态后再重试",
 ]);
+const RELAY_BUSY_NOTICES = new Set([
+  "该电脑请求较多，请稍后重试",
+  "电脑请求较多，请稍后重试",
+]);
 const REMOTE_FILE_ACCESS_NOTICE = "远程文件访问已关闭。请在被连接的电脑上打开 Naro，前往「设置 → 登录与隐私 → 允许远程访问文件」。";
 const REMOTE_GIT_ACCESS_NOTICE = "远程 Git 访问已关闭。请在被连接的电脑上打开 Naro，前往「设置 → 登录与隐私 → 允许远程访问 Git」。";
 const REMOTE_ACCESS_NOTICES = new Map([
@@ -772,7 +776,9 @@ async function api(path, body, {quiet = false, binary = false, method = undefine
       throw new Error("无法连接电脑。请确认 Naro 和远程网络仍在运行。");
     }
     const json = response.status === 204 || (binary && response.ok) ? null : await response.json().catch(() => ({}));
-    if (response.status === 503 && json?.online === false && attempt < retryDelays.length) {
+    const busyRead = httpMethod === "GET" &&
+      (json?.code === "relay_busy" || RELAY_BUSY_NOTICES.has(json?.error));
+    if (response.status === 503 && (json?.online === false || busyRead) && attempt < retryDelays.length) {
       const delay = retryDelays[attempt];
       attempt += 1;
       await new Promise((resolve) => setTimeout(resolve, delay));

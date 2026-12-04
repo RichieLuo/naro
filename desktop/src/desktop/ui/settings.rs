@@ -77,7 +77,10 @@ impl Desktop {
         };
         let mut save = false;
         let mut save_paths = false;
-        let mut save_routing = false;
+        let mut routing_save_global: Option<Option<String>> = None;
+        let mut routing_upsert_group: Option<crate::routing::RoutingGroup> = None;
+        let mut routing_delete_group: Option<String> = None;
+        let mut save_current_routing_group = false;
         let mut refresh_routing_models = false;
         let mut restart = false;
         let mut refresh_account = false;
@@ -317,7 +320,7 @@ impl Desktop {
                                                     ui,
                                                     language.text("任务模型路由组"),
                                                     Some(language.text(
-                                                        "可配置多个不同路由组，全局启用或按会话单独指定。所有修改均自动保存，从下一轮生效。",
+                                                        "可配置多个不同路由组，全局启用或按会话单独指定。规则修改从下一轮生效。",
                                                     )),
                                                     |ui| {
                                                         settings_row(
@@ -345,7 +348,7 @@ impl Desktop {
                                                                             && page.routing_config.active_group_id.is_some()
                                                                         {
                                                                             page.routing_config.active_group_id = None;
-                                                                            save_routing = true;
+                                                                            routing_save_global = Some(None);
                                                                         }
                                                                         let group_choices: Vec<(String, String)> = page
                                                                             .routing_config
@@ -356,8 +359,8 @@ impl Desktop {
                                                                         for (gid, gname) in group_choices {
                                                                             let is_active = page.routing_config.active_group_id.as_deref() == Some(gid.as_str());
                                                                             if ui.selectable_label(is_active, &gname).clicked() && !is_active {
-                                                                                page.routing_config.active_group_id = Some(gid);
-                                                                                save_routing = true;
+                                                                                page.routing_config.active_group_id = Some(gid.clone());
+                                                                                routing_save_global = Some(Some(gid));
                                                                             }
                                                                         }
                                                                     });
@@ -411,7 +414,6 @@ impl Desktop {
                                                                         delete_current_group = true;
                                                                     }
                                                                 });
-                                                                // Sync current timeout text back to current group before switching.
                                                                 if switch_to_group.is_some() || create_group || duplicate_group {
                                                                     if let Ok(ms) = page.routing_timeout_text.trim().parse::<u64>() {
                                                                         page.routing_config.groups[selected_group_idx].classifier.timeout_ms = ms;
@@ -423,6 +425,7 @@ impl Desktop {
                                                                     }
                                                                     page.routing_selected_group_id = Some(target_id);
                                                                     page.routing_editing_custom_rule = None;
+                                                                    page.routing_group_error = None;
                                                                 } else if create_group {
                                                                     let num = page.routing_config.groups.len() + 1;
                                                                     let new_group = crate::routing::RoutingGroup {
@@ -433,9 +436,9 @@ impl Desktop {
                                                                     };
                                                                     page.routing_selected_group_id = Some(new_group.id.clone());
                                                                     page.routing_timeout_text = new_group.classifier.timeout_ms.to_string();
-                                                                    page.routing_config.groups.push(new_group);
+                                                                    page.routing_config.groups.push(new_group.clone());
                                                                     page.routing_editing_custom_rule = None;
-                                                                    save_routing = true;
+                                                                    routing_upsert_group = Some(new_group);
                                                                 } else if duplicate_group {
                                                                     let mut cloned = page.routing_config.groups[selected_group_idx].clone();
                                                                     cloned.id = format!("group-{}", uuid::Uuid::new_v4().simple());
@@ -445,9 +448,9 @@ impl Desktop {
                                                                     }
                                                                     page.routing_selected_group_id = Some(cloned.id.clone());
                                                                     page.routing_timeout_text = cloned.classifier.timeout_ms.to_string();
-                                                                    page.routing_config.groups.push(cloned);
+                                                                    page.routing_config.groups.push(cloned.clone());
                                                                     page.routing_editing_custom_rule = None;
-                                                                    save_routing = true;
+                                                                    routing_upsert_group = Some(cloned);
                                                                 } else if delete_current_group && page.routing_config.groups.len() > 1 {
                                                                     let removed = page.routing_config.groups.remove(selected_group_idx);
                                                                     if page.routing_config.active_group_id.as_deref() == Some(removed.id.as_str()) {
@@ -458,7 +461,15 @@ impl Desktop {
                                                                     page.routing_selected_group_id = Some(next_group.id.clone());
                                                                     page.routing_timeout_text = next_group.classifier.timeout_ms.to_string();
                                                                     page.routing_editing_custom_rule = None;
-                                                                    save_routing = true;
+                                                                    routing_delete_group = Some(removed.id);
+                                                                }
+                                                                if let Some(error) = &page.routing_global_error {
+                                                                    ui.add_space(4.);
+                                                                    ui.label(
+                                                                        RichText::new(error)
+                                                                            .size(12.)
+                                                                            .color(palette.warn),
+                                                                    );
                                                                 }
                                                             });
                                                     },
@@ -496,7 +507,7 @@ impl Desktop {
                                                                 if resp.lost_focus()
                                                                     || (resp.changed() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                                                                 {
-                                                                    save_routing = true;
+                                                                    save_current_routing_group = true;
                                                                 }
                                                             },
                                                         );
@@ -529,7 +540,7 @@ impl Desktop {
                                                                         {
                                                                             group.classifier.provider = None;
                                                                             group.classifier.model = None;
-                                                                            save_routing = true;
+                                                                            save_current_routing_group = true;
                                                                         }
                                                                         for item in &all_models {
                                                                             let selected = group.classifier.provider == Some(item.provider)
@@ -537,7 +548,7 @@ impl Desktop {
                                                                             if ui.selectable_label(selected, &item.display).clicked() && !selected {
                                                                                 group.classifier.provider = Some(item.provider);
                                                                                 group.classifier.model = Some(item.id.clone());
-                                                                                save_routing = true;
+                                                                                save_current_routing_group = true;
                                                                             }
                                                                         }
                                                                     });
@@ -556,7 +567,7 @@ impl Desktop {
                                                                 if resp.lost_focus()
                                                                     || (resp.changed() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                                                                 {
-                                                                    save_routing = true;
+                                                                    save_current_routing_group = true;
                                                                 }
                                                             },
                                                         );
@@ -617,7 +628,7 @@ impl Desktop {
                                                                             };
                                                                             page.routing_config.groups[current_idx].rules.push(rule);
                                                                             if has_model {
-                                                                                save_routing = true;
+                                                                                save_current_routing_group = true;
                                                                             }
                                                                         }
                                                                         if ui.button(language.text("刷新可用模型")).clicked() {
@@ -641,7 +652,7 @@ impl Desktop {
                                                                     ui.push_id(("routing-rule", &group_id_salt, index), |ui| {
                                                                         ui.horizontal(|ui| {
                                                                             if ui.checkbox(&mut rule.enabled, "").changed() {
-                                                                                save_routing = true;
+                                                                                save_current_routing_group = true;
                                                                             }
                                                                             egui::ComboBox::from_id_salt(("intent", &group_id_salt, index))
                                                                                 .width(175.)
@@ -655,7 +666,7 @@ impl Desktop {
                                                                                             rule.event = preset.event;
                                                                                             rule.label = preset.label.clone();
                                                                                             rule.description = preset.description.clone();
-                                                                                            save_routing = true;
+                                                                                            save_current_routing_group = true;
                                                                                         }
                                                                                     }
                                                                                     for custom in &custom_snapshot {
@@ -670,7 +681,7 @@ impl Desktop {
                                                                                             } else {
                                                                                                 custom.description.clone()
                                                                                             };
-                                                                                            save_routing = true;
+                                                                                            save_current_routing_group = true;
                                                                                         }
                                                                                     }
                                                                                     if ui.selectable_label(false, language.text("+ 自定义意图…")).clicked() {
@@ -695,7 +706,7 @@ impl Desktop {
                                                                                         if ui.selectable_label(active, &item.display).clicked() && !active {
                                                                                             rule.provider = item.provider;
                                                                                             rule.model = item.id.clone();
-                                                                                            save_routing = true;
+                                                                                            save_current_routing_group = true;
                                                                                         }
                                                                                     }
                                                                                 });
@@ -732,7 +743,7 @@ impl Desktop {
                                                                                         rule.label = label.clone();
                                                                                         rule.description = if desc.is_empty() { label } else { desc };
                                                                                         page.routing_editing_custom_rule = None;
-                                                                                        save_routing = true;
+                                                                                        save_current_routing_group = true;
                                                                                     }
                                                                                 }
                                                                                 if ui.button(language.text("取消")).clicked() {
@@ -751,34 +762,15 @@ impl Desktop {
                                                                     if page.routing_editing_custom_rule == Some(index) {
                                                                         page.routing_editing_custom_rule = None;
                                                                     }
-                                                                    save_routing = true;
+                                                                    save_current_routing_group = true;
                                                                 }
-                                                                if page.routing_saving || page.routing_result.is_some() {
+                                                                if let Some(error) = &page.routing_group_error {
                                                                     ui.add_space(4.);
-                                                                    if page.routing_saving {
-                                                                        ui.label(
-                                                                            RichText::new(language.text("正在自动保存…"))
-                                                                                .size(12.)
-                                                                                .color(palette.muted),
-                                                                        );
-                                                                    } else if let Some(result) = &page.routing_result {
-                                                                        match result {
-                                                                            Ok(()) => {
-                                                                                ui.label(
-                                                                                    RichText::new(language.text("已自动保存，将从下一轮生效。"))
-                                                                                        .size(12.)
-                                                                                        .color(palette.online),
-                                                                                );
-                                                                            }
-                                                                            Err(error) => {
-                                                                                ui.label(
-                                                                                    RichText::new(error)
-                                                                                        .size(12.)
-                                                                                        .color(palette.warn),
-                                                                                );
-                                                                            }
-                                                                        }
-                                                                    }
+                                                                    ui.label(
+                                                                        RichText::new(error)
+                                                                            .size(12.)
+                                                                            .color(palette.warn),
+                                                                    );
                                                                 }
                                                             });
                                                     },
@@ -1215,8 +1207,14 @@ impl Desktop {
             self.settings_page = None;
         } else if restart {
             self.restart_for_update(ctx);
-        } else if save_routing {
-            self.save_routing_settings(ctx);
+        } else if let Some(active_id) = routing_save_global {
+            self.save_routing_global(ctx, active_id);
+        } else if let Some(group) = routing_upsert_group {
+            self.upsert_routing_group(ctx, group);
+        } else if let Some(group_id) = routing_delete_group {
+            self.delete_routing_group(ctx, group_id);
+        } else if save_current_routing_group {
+            self.save_current_routing_group(ctx);
         } else if save_paths {
             self.save_cli_path_settings(ctx);
         } else if save {

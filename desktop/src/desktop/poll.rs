@@ -360,16 +360,31 @@ impl Desktop {
                             page.routing_timeout_text = timeout_ms.to_string();
                             page.routing_config = config;
                             page.routing_presets = payload.presets;
-                            page.routing_result = None;
+                            page.routing_global_error = None;
+                            page.routing_group_error = None;
                         }
                     }
                     Err(error) => {
                         if let Some(page) = &mut self.settings_page {
-                            page.routing_result = Some(Err(error));
+                            page.routing_global_error = Some(error);
                         }
                     }
                 },
-                Update::RoutingSaved(serial, result) => {
+                Update::RoutingGlobalSaved(result) => match result {
+                    Ok(payload) => {
+                        self.routing_config = payload.config.clone();
+                        if let Some(page) = &mut self.settings_page {
+                            page.routing_config.active_group_id = payload.config.active_group_id;
+                            page.routing_global_error = None;
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(page) = &mut self.settings_page {
+                            page.routing_global_error = Some(error);
+                        }
+                    }
+                },
+                Update::RoutingGroupSaved(serial, result) => {
                     let mut retry_dirty = false;
                     if let Some(page) = &mut self.settings_page {
                         if serial == page.routing_save_serial {
@@ -385,19 +400,19 @@ impl Desktop {
                                 && !page.routing_save_dirty
                             {
                                 page.routing_presets = payload.presets;
-                                page.routing_result = Some(Ok(()));
+                                page.routing_group_error = None;
                             }
                         }
                         Err(error) => {
                             if let Some(page) = &mut self.settings_page
                                 && serial == page.routing_save_serial
                             {
-                                page.routing_result = Some(Err(error));
+                                page.routing_group_error = Some(error);
                             }
                         }
                     }
                     if retry_dirty {
-                        self.save_routing_settings(ctx);
+                        self.save_current_routing_group(ctx);
                     }
                 }
                 Update::Workspace(epoch, result) if epoch == self.catalog_epoch => {

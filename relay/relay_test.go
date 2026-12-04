@@ -29,6 +29,11 @@ type testWSClient struct {
 
 func dialTestWS(t *testing.T, serverURL, token, deviceID string, deviceKey [32]byte, name string, window ...int) (*testWSClient, wsTextMsg) {
 	t.Helper()
+	return dialTestWSWithPools(t, serverURL, token, deviceID, deviceKey, name, true, window...)
+}
+
+func dialTestWSWithPools(t *testing.T, serverURL, token, deviceID string, deviceKey [32]byte, name string, requestPools bool, window ...int) (*testWSClient, wsTextMsg) {
+	t.Helper()
 	u, err := url.Parse(serverURL)
 	if err != nil {
 		t.Fatal(err)
@@ -68,7 +73,7 @@ func dialTestWS(t *testing.T, serverURL, token, deviceID string, deviceKey [32]b
 		t.Fatalf("bad Sec-WebSocket-Accept: %q", resp.Header.Get("Sec-WebSocket-Accept"))
 	}
 	c := &testWSClient{conn: conn, br: br}
-	hello := wsTextMsg{Type: "hello", Name: name, Streaming: true, Protocol: 1}
+	hello := wsTextMsg{Type: "hello", Name: name, Streaming: true, Protocol: 1, RequestPools: requestPools}
 	if len(window) > 0 {
 		hello.RequestWindow = window[0]
 	}
@@ -676,8 +681,14 @@ func TestWSPerDeviceConcurrencyDoesNotStarveOtherDevices(t *testing.T) {
 
 	go func() {
 		for {
-			if _, _, err := wsA.readFrame(); err != nil {
+			op, payload, err := wsA.readFrame()
+			if err != nil {
 				return
+			}
+			var msg wsTextMsg
+			if op == wsOpText && json.Unmarshal(payload, &msg) == nil && msg.Type == "req_start" && msg.Path == "/api/workspace" {
+				wsA.writeJSON(t, wsTextMsg{Type: "res_start", ID: msg.ID, Status: 200, ContentType: "application/json"})
+				_ = wsA.writeBin(wsBinResChunk, wsBinFlagEOF, msg.ID, []byte(`{"conversations":[]}`))
 			}
 		}
 	}()
@@ -703,9 +714,18 @@ func TestWSPerDeviceConcurrencyDoesNotStarveOtherDevices(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	for range deviceSlotsLimit {
+	firstRequest, releaseFirst := context.WithCancel(ctx)
+	defer releaseFirst()
+	deviceA := r.findDevice(idA)
+	inventory := deviceA.pools[inventoryPool]
+	inventoryLimit := cap(inventory.active)
+	for i := range inventoryLimit {
+		requestContext := ctx
+		if i == 0 {
+			requestContext = firstRequest
+		}
 		go func() {
-			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/devices/"+idA+"/api/activity", nil)
+			req, _ := http.NewRequestWithContext(requestContext, http.MethodGet, srv.URL+"/devices/"+idA+"/api/activity", nil)
 			req.AddCookie(userCookie)
 			req.AddCookie(cookieA)
 			resp, err := http.DefaultClient.Do(req)
@@ -715,11 +735,11 @@ func TestWSPerDeviceConcurrencyDoesNotStarveOtherDevices(t *testing.T) {
 		}()
 	}
 	deadline := time.Now().Add(3 * time.Second)
-	for len(r.findDevice(idA).slots) < deviceSlotsLimit && time.Now().Before(deadline) {
+	for len(inventory.active) < inventoryLimit && time.Now().Before(deadline) {
 		time.Sleep(15 * time.Millisecond)
 	}
-	if len(r.findDevice(idA).slots) != deviceSlotsLimit {
-		t.Fatalf("expected Device A slots full (%d), got %d", deviceSlotsLimit, len(r.findDevice(idA).slots))
+	if len(inventory.active) != inventoryLimit {
+		t.Fatalf("expected Device A inventory slots full (%d), got %d", inventoryLimit, len(inventory.active))
 	}
 
 	reqA, _ := http.NewRequest(http.MethodGet, srv.URL+"/devices/"+idA+"/api/activity", nil)
@@ -729,7 +749,37 @@ func TestWSPerDeviceConcurrencyDoesNotStarveOtherDevices(t *testing.T) {
 	if err != nil || respA.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 when Device A slots full, got err=%v resp=%v", err, respA)
 	}
+	var problem struct {
+		Code string `json:"code"`
+	}
+	err = json.NewDecoder(respA.Body).Decode(&problem)
 	respA.Body.Close()
+	if err != nil || problem.Code != "relay_busy" {
+		t.Fatalf("expected a relay_busy response, got %+v (error %v)", problem, err)
+	}
+
+	waitingContext, cancelWaiting := context.WithTimeout(ctx, 3*time.Second)
+	defer cancelWaiting()
+	workspaceStatus := make(chan int, 1)
+	go func() {
+		req, _ := http.NewRequestWithContext(waitingContext, http.MethodGet, srv.URL+"/devices/"+idA+"/api/workspace", nil)
+		req.AddCookie(userCookie)
+		req.AddCookie(cookieA)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			workspaceStatus <- 0
+			return
+		}
+		resp.Body.Close()
+		workspaceStatus <- resp.StatusCode
+	}()
+	deadline = time.Now().Add(deviceReadWait)
+	for len(inventory.waiting) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if len(inventory.waiting) != 1 {
+		t.Fatal("workspace read did not wait for a device slot")
+	}
 
 	reqB, _ := http.NewRequest(http.MethodGet, srv.URL+"/devices/"+idB+"/api/activity", nil)
 	reqB.AddCookie(userCookie)
@@ -739,6 +789,11 @@ func TestWSPerDeviceConcurrencyDoesNotStarveOtherDevices(t *testing.T) {
 		t.Fatalf("Device B was starved by Device A: err=%v resp=%v", err, respB)
 	}
 	respB.Body.Close()
+
+	releaseFirst()
+	if status := <-workspaceStatus; status != http.StatusOK {
+		t.Fatalf("waiting workspace read did not reuse the released slot, got %d", status)
+	}
 }
 
 func TestWSSingleConnectionPerDeviceAndIdlePingPong(t *testing.T) {

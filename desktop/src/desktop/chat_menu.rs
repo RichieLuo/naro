@@ -2,8 +2,8 @@
 
 use super::{Language, markdown, style::context_menu_layout};
 use eframe::egui::{
-    self, Align, Button, Id, KeyboardShortcut, Layout, Modifiers, PointerButton, Popup,
-    PopupAnchor, PopupKind, Rect, SetOpenCommand, Ui, ViewportCommand,
+    self, Align, Button, Id, KeyboardShortcut, LayerId, Layout, Modifiers, Plugin, PointerButton,
+    Popup, PopupAnchor, PopupKind, Rect, SetOpenCommand, Ui, ViewportCommand,
     containers::menu::menu_style, text_selection::LabelSelectionState,
 };
 use std::path::{Path, PathBuf};
@@ -13,10 +13,150 @@ const HOVERED_LINK: &str = "egui_commonmark_backend hovered link";
 const HOVERED_FILE: &str = "chat menu hovered file";
 const MENU: &str = "chat context menu";
 
-#[derive(Clone)]
-struct Menu {
+#[derive(Default)]
+pub(super) struct ChatMenu {
+    // Use the last drawn area, just like egui's own hit testing.
+    target: Option<(Rect, LayerId)>,
+    right_down: bool,
+    pressed: bool,
+    released: bool,
     selection: LabelSelectionState,
+    copy_requested: bool,
     file: Option<PathBuf>,
+}
+
+impl ChatMenu {
+    pub(super) fn filter_input(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        if input.viewport_id != egui::ViewportId::ROOT {
+            return;
+        }
+        // egui starts a label selection on *any* pointer press over text and clears
+        // it on presses elsewhere. Route chat right-clicks to the menu instead.
+        let id = Id::new(MENU);
+        for event in &mut input.events {
+            match *event {
+                egui::Event::PointerButton {
+                    pos,
+                    button: PointerButton::Secondary,
+                    pressed: true,
+                    ..
+                } if self.target.is_some_and(|(rect, layer)| {
+                    rect.contains(pos) && ctx.layer_id_at(pos) == Some(layer)
+                }) =>
+                {
+                    self.right_down = true;
+                    self.pressed = true;
+                    Popup::close_id(ctx, id);
+                    // Preserve pointer position so the hovered link is still available.
+                    *event = egui::Event::PointerMoved(pos);
+                }
+                egui::Event::PointerButton {
+                    pos,
+                    button: PointerButton::Secondary,
+                    pressed: false,
+                    ..
+                } if self.right_down => {
+                    self.right_down = false;
+                    self.released = self.target.is_some();
+                    *event = egui::Event::PointerMoved(pos);
+                }
+                egui::Event::WindowFocused(false) => {
+                    self.right_down = false;
+                    self.pressed = false;
+                    self.released = false;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(super) fn hide(&mut self, ctx: &egui::Context) {
+        self.target = None;
+        self.pressed = false;
+        self.released = false;
+        self.copy_requested = false;
+        Popup::close_id(ctx, Id::new(MENU));
+    }
+
+    /// Call before drawing the conversation.
+    pub(super) fn begin(&mut self, ui: &Ui) {
+        let ctx = ui.ctx();
+        self.target = Some((ui.max_rect(), ui.layer_id()));
+        ctx.data_mut(|data| {
+            data.remove::<String>(Id::new(HOVERED_LINK));
+            data.remove::<PathBuf>(Id::new(HOVERED_FILE));
+        });
+        // egui may clear the live selection on a press on the menu. Restore it
+        // before the next paint, or when processing the menu's copy request.
+        if std::mem::take(&mut self.copy_requested) || Popup::is_id_open(ctx, Id::new(MENU)) {
+            let plugin = ctx.plugin::<LabelSelectionState>();
+            let mut live = plugin.lock();
+            if !live.has_selection() {
+                *live = self.selection.clone();
+                // Reset the snapshot's per-pass traversal and copy buffers so
+                // selection across multiple labels is rebuilt in paint order.
+                live.on_begin_pass(ctx);
+            }
+        }
+    }
+
+    /// Call after drawing the conversation. Returns a local file the user asked to open.
+    pub(super) fn show(&mut self, ui: &Ui) -> Option<PathBuf> {
+        let ctx = ui.ctx();
+        let id = Id::new(MENU);
+        if std::mem::take(&mut self.pressed) {
+            self.file = ctx.data(|data| data.get_temp::<PathBuf>(Id::new(HOVERED_FILE)));
+        }
+        let open = std::mem::take(&mut self.released).then_some(SetOpenCommand::Bool(true));
+        if open.is_some() {
+            self.selection = ctx.plugin::<LabelSelectionState>().lock().clone();
+        }
+        let mut action = None;
+        Popup::new(id, ctx.clone(), PopupAnchor::PointerFixed, ui.layer_id())
+            .kind(PopupKind::Menu)
+            .layout(Layout::top_down_justified(Align::Min))
+            .style(menu_style)
+            .gap(0.)
+            .open_memory(open)
+            .show(|ui| {
+                context_menu_layout(ui);
+                let language = Language::in_ui(ui);
+                let is_mac = ui.ctx().os().is_mac();
+                let modifiers = if is_mac {
+                    egui::ModifierNames::SYMBOLS
+                } else {
+                    egui::ModifierNames::NAMES
+                };
+                let shortcut = KeyboardShortcut::new(Modifiers::COMMAND, egui::Key::C);
+                let copy = Button::new(language.text("复制"))
+                    .shortcut_text(shortcut.format(&modifiers, is_mac));
+                if ui
+                    .add_enabled(self.selection.has_selection(), copy)
+                    .clicked()
+                {
+                    self.copy_requested = true;
+                    ui.ctx().send_viewport_cmd(ViewportCommand::RequestCopy);
+                    ui.close();
+                }
+                if let Some(path) = &self.file {
+                    ui.separator();
+                    if ui.button(language.text("打开文件")).clicked() {
+                        action = Some(path.clone());
+                        ui.close();
+                    }
+                    if ui.button(language.text("在文件夹中显示")).clicked() {
+                        let path = path.clone();
+                        std::thread::spawn(move || markdown::reveal_file(&path));
+                        ui.close();
+                    }
+                    if ui.button(language.text("复制路径")).clicked() {
+                        ui.ctx().copy_text(path.display().to_string());
+                        ui.close();
+                    }
+                }
+            });
+        action
+    }
 }
 
 /// Remember which local file link, if any, is under the pointer in this frame.
@@ -30,106 +170,6 @@ pub(super) fn publish_hovered_file<'a>(
     {
         ctx.data_mut(|data| data.insert_temp(Id::new(HOVERED_FILE), path.to_owned()));
     }
-}
-
-/// Call before drawing the conversation. Returns the label selection as it was before a
-/// right press, because pressing any button collapses egui's label selection.
-pub(super) fn begin(ui: &Ui, area: Rect) -> Option<LabelSelectionState> {
-    let ctx = ui.ctx();
-    let restore =
-        ctx.data_mut(|data| data.remove_temp::<LabelSelectionState>(Id::new(MENU).with("restore")));
-    if let Some(selection) = restore {
-        *ctx.plugin::<LabelSelectionState>().lock() = selection;
-    }
-    ctx.data_mut(|data| {
-        data.remove::<String>(Id::new(HOVERED_LINK));
-        data.remove::<PathBuf>(Id::new(HOVERED_FILE));
-    });
-    let pos = ctx.input(|input| {
-        input
-            .pointer
-            .button_pressed(PointerButton::Secondary)
-            .then(|| input.pointer.interact_pos())
-            .flatten()
-    })?;
-    (area.contains(pos) && ctx.layer_id_at(pos) == Some(ui.layer_id()))
-        .then(|| ctx.plugin::<LabelSelectionState>().lock().clone())
-}
-
-/// Call after drawing the conversation. Returns a local file the user asked to open.
-pub(super) fn show(ui: &Ui, press: Option<LabelSelectionState>) -> Option<PathBuf> {
-    let ctx = ui.ctx();
-    let id = Id::new(MENU);
-    let pending = id.with("pending");
-    if let Some(selection) = press {
-        // Keep the highlight and make the selection available to the menu.
-        *ctx.plugin::<LabelSelectionState>().lock() = selection.clone();
-        let file = ctx.data(|data| data.get_temp::<PathBuf>(Id::new(HOVERED_FILE)));
-        ctx.data_mut(|data| {
-            data.insert_temp(id.with("state"), Menu { selection, file });
-            data.insert_temp(pending, true);
-        });
-    }
-    // Open on release like egui's own context menus: the release of the opening click
-    // must not count as a click that dismisses the freshly opened menu.
-    let released = ctx.input(|input| input.pointer.button_released(PointerButton::Secondary));
-    let open = (released
-        && ctx
-            .data(|data| data.get_temp::<bool>(pending))
-            .unwrap_or(false))
-    .then(|| {
-        ctx.data_mut(|data| data.remove::<bool>(pending));
-        SetOpenCommand::Bool(true)
-    });
-    let menu = ctx.data(|data| data.get_temp::<Menu>(id.with("state")))?;
-    let mut action = None;
-    Popup::new(id, ctx.clone(), PopupAnchor::PointerFixed, ui.layer_id())
-        .kind(PopupKind::Menu)
-        .layout(Layout::top_down_justified(Align::Min))
-        .style(menu_style)
-        .gap(0.)
-        .open_memory(open)
-        .show(|ui| {
-            context_menu_layout(ui);
-            let language = Language::in_ui(ui);
-            let is_mac = ui.ctx().os().is_mac();
-            let modifiers = if is_mac {
-                egui::ModifierNames::SYMBOLS
-            } else {
-                egui::ModifierNames::NAMES
-            };
-            let shortcut = KeyboardShortcut::new(Modifiers::COMMAND, egui::Key::C);
-            let copy = Button::new(language.text("复制"))
-                .shortcut_text(shortcut.format(&modifiers, is_mac));
-            if ui
-                .add_enabled(menu.selection.has_selection(), copy)
-                .clicked()
-            {
-                // Pressing the menu item cleared the live selection at the end of this pass.
-                // Put it back before labels handle the copy request in the next frame.
-                ui.ctx()
-                    .data_mut(|data| data.insert_temp(id.with("restore"), menu.selection.clone()));
-                ui.ctx().send_viewport_cmd(ViewportCommand::RequestCopy);
-                ui.close();
-            }
-            if let Some(path) = &menu.file {
-                ui.separator();
-                if ui.button(language.text("打开文件")).clicked() {
-                    action = Some(path.clone());
-                    ui.close();
-                }
-                if ui.button(language.text("在文件夹中显示")).clicked() {
-                    let path = path.clone();
-                    std::thread::spawn(move || markdown::reveal_file(&path));
-                    ui.close();
-                }
-                if ui.button(language.text("复制路径")).clicked() {
-                    ui.ctx().copy_text(path.display().to_string());
-                    ui.close();
-                }
-            }
-        });
-    action
 }
 
 #[cfg(test)]
@@ -155,6 +195,7 @@ mod tests {
         let document = cwd.join("docs/readme.md");
         let ctx = egui::Context::default();
         let mut cache = CommonMarkCache::default();
+        let mut menu = ChatMenu::default();
         let mut opened = None;
         let mut frame = |events: Vec<egui::Event>| {
             let mut input = egui::RawInput {
@@ -166,16 +207,17 @@ mod tests {
                 ..Default::default()
             };
             input.focused = true;
+            menu.filter_input(&ctx, &mut input);
             ctx.run(input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    let press = begin(ui, ui.max_rect());
+                    menu.begin(ui);
                     markdown::render(
                         ui,
                         &mut cache,
-                        "Select this text and [open doc](docs/readme.md)",
+                        "Select this text\n\nand also this paragraph\n\n[open doc](docs/readme.md)",
                         cwd,
                     );
-                    if let Some(path) = show(ui, press) {
+                    if let Some(path) = menu.show(ui) {
                         opened = Some(path);
                     }
                 });
@@ -196,41 +238,76 @@ mod tests {
                 })
                 .unwrap_or_else(|| panic!("{needle} was not painted"))
         };
+        let selection_color = ctx.style().visuals.selection.bg_fill;
+        let selection_vertices = |output: &egui::FullOutput| {
+            output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some(text),
+                    _ => None,
+                })
+                .flat_map(|text| {
+                    text.galley.rows.iter().flat_map(move |row| {
+                        row.visuals
+                            .mesh
+                            .vertices
+                            .iter()
+                            .filter(move |vertex| {
+                                vertex.color == selection_color
+                                    && vertex.uv == egui::epaint::WHITE_UV
+                            })
+                            .map(move |vertex| text.pos + row.pos.to_vec2() + vertex.pos.to_vec2())
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
         let first = frame(Vec::new());
         let text = find(&first, "Select this");
         let link = find(&first, "open doc").center();
 
         // Select with the left button.
-        let start = text.left_center() + egui::vec2(2., 0.);
-        let end = start + egui::vec2(60., 0.);
+        let start = text.left_center() + egui::vec2(14., 0.);
+        let end = find(&first, "and also this paragraph").center();
         frame(vec![egui::Event::PointerMoved(start)]);
         frame(vec![button(start, PointerButton::Primary, true)]);
         frame(vec![egui::Event::PointerMoved(end)]);
         frame(vec![egui::Event::PointerMoved(end + egui::vec2(10., 0.))]);
-        frame(vec![button(end, PointerButton::Primary, false)]);
+        let selected = frame(vec![button(end, PointerButton::Primary, false)]);
+        let highlight = selection_vertices(&selected);
+        assert!(!highlight.is_empty());
+        let expected_copy = frame(vec![egui::Event::Copy]).platform_output.commands;
+        assert!(expected_copy.iter().any(|command| {
+            matches!(command, egui::OutputCommand::CopyText(text) if text.contains("this text\n") && text.contains("and also"))
+        }));
 
-        // Right click on the file link.
-        frame(vec![egui::Event::PointerMoved(link)]);
-        frame(vec![button(link, PointerButton::Secondary, true)]);
-        let menu = ctx
-            .data(|data| data.get_temp::<Menu>(Id::new(MENU).with("state")))
-            .expect("right press stores the menu state");
-        assert!(menu.selection.has_selection());
-        assert_eq!(menu.file.as_deref(), Some(document.as_path()));
-        frame(vec![button(link, PointerButton::Secondary, false)]);
-        assert!(Popup::is_id_open(&ctx, Id::new(MENU)));
-        let shown = frame(Vec::new());
+        // Right-click the selected label, a file link, and empty space. Neither
+        // pressing nor opening the menu should collapse or change the highlight.
+        let right_click = |frame: &mut dyn FnMut(Vec<egui::Event>) -> egui::FullOutput, pos| {
+            frame(vec![egui::Event::PointerMoved(pos)]);
+            let pressed = frame(vec![button(pos, PointerButton::Secondary, true)]);
+            assert_eq!(selection_vertices(&pressed), highlight, "right press");
+            let released = frame(vec![button(pos, PointerButton::Secondary, false)]);
+            assert_eq!(selection_vertices(&released), highlight, "right release");
+            assert!(Popup::is_id_open(&ctx, Id::new(MENU)));
+            let shown = frame(Vec::new());
+            assert_eq!(selection_vertices(&shown), highlight, "menu open");
+            shown
+        };
+        right_click(&mut frame, start + egui::vec2(20., 0.));
+        right_click(&mut frame, egui::pos2(350., 120.));
+        let shown = right_click(&mut frame, link);
         let copy = find(&shown, "复制").center();
         let open = find(&shown, "打开文件").center();
         find(&shown, "在文件夹中显示");
         find(&shown, "复制路径");
 
-        // Copy goes through the label selection captured before the right press.
+        // The highlight also survives pressing the copy button before releasing it.
         frame(vec![egui::Event::PointerMoved(copy)]);
-        let clicked = frame(vec![
-            button(copy, PointerButton::Primary, true),
-            button(copy, PointerButton::Primary, false),
-        ]);
+        let pressed = frame(vec![button(copy, PointerButton::Primary, true)]);
+        assert_eq!(selection_vertices(&pressed), highlight);
+        assert_eq!(selection_vertices(&frame(Vec::new())), highlight);
+        let clicked = frame(vec![button(copy, PointerButton::Primary, false)]);
         assert!(
             clicked
                 .viewport_output
@@ -238,9 +315,19 @@ mod tests {
                 .any(|viewport| viewport.commands.contains(&ViewportCommand::RequestCopy))
         );
         let copied = frame(vec![egui::Event::Copy]);
-        assert!(copied.platform_output.commands.iter().any(|command| {
-            matches!(command, egui::OutputCommand::CopyText(text) if !text.is_empty() && "Select this text and ".contains(text.as_str()))
-        }));
+        assert_eq!(copied.platform_output.commands, expected_copy);
+        assert_eq!(selection_vertices(&copied), highlight);
+
+        // An ordinary click outside the menu still closes it and deselects.
+        right_click(&mut frame, egui::pos2(250., 100.));
+        let outside = egui::pos2(500., 320.);
+        frame(vec![egui::Event::PointerMoved(outside)]);
+        frame(vec![
+            button(outside, PointerButton::Primary, true),
+            button(outside, PointerButton::Primary, false),
+        ]);
+        assert!(!Popup::is_id_open(&ctx, Id::new(MENU)));
+        assert!(selection_vertices(&frame(Vec::new())).is_empty());
 
         // Open the file from a fresh menu.
         frame(vec![egui::Event::PointerMoved(link)]);

@@ -37,7 +37,13 @@ class NaroHttpError(
     val code: String,
     message: String,
     val offline: Boolean = false,
-) : IOException(message)
+) : IOException(message) {
+    internal val relayBusy: Boolean
+        get() =
+            code == "relay_busy" ||
+                message == "该电脑请求较多，请稍后重试" ||
+                message == "电脑请求较多，请稍后重试"
+}
 
 private fun obj(bytes: ByteArray): JSONObject {
     if (bytes.isEmpty()) return JSONObject()
@@ -161,9 +167,10 @@ internal constructor(
                     try {
                         checked(status, data, endpoint, used)
                     } catch (e: NaroHttpError) {
+                        val busyRead = method == "GET" && e.relayBusy
                         if (
                             e.status != 503 ||
-                                !e.offline ||
+                                (!e.offline && !busyRead) ||
                                 retries >= 2 ||
                                 endpoint in setOf("/access", "/logout")
                         )

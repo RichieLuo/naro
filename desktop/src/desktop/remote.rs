@@ -713,6 +713,39 @@ impl RemoteClient {
         read_json(self.post(&["routing"], config)?)
     }
 
+    pub fn set_active_routing_group(
+        &self,
+        active_group_id: Option<&str>,
+    ) -> Result<crate::routing::RoutingSettingsPayload, String> {
+        let req = self
+            .request(Method::PATCH, &["routing", "global"])
+            .header(header::ORIGIN, self.0.origin.as_str())
+            .json(&json!({ "active_group_id": active_group_id }));
+        read_json(send(req)?)
+    }
+
+    pub fn upsert_routing_group(
+        &self,
+        group: &crate::routing::RoutingGroup,
+        custom_intents: Option<&[crate::routing::CustomIntent]>,
+    ) -> Result<crate::routing::RoutingSettingsPayload, String> {
+        let req = self
+            .request(Method::PUT, &["routing", "groups", &group.id])
+            .header(header::ORIGIN, self.0.origin.as_str())
+            .json(&json!({ "group": group, "custom_intents": custom_intents }));
+        read_json(send(req)?)
+    }
+
+    pub fn delete_routing_group(
+        &self,
+        group_id: &str,
+    ) -> Result<crate::routing::RoutingSettingsPayload, String> {
+        let req = self
+            .request(Method::DELETE, &["routing", "groups", group_id])
+            .header(header::ORIGIN, self.0.origin.as_str());
+        read_json(send(req)?)
+    }
+
     pub fn start_with_images(
         &self,
         mut request: TurnRequest,

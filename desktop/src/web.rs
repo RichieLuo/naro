@@ -585,6 +585,11 @@ fn routes(web: Web) -> Router {
         .route("/api/previews/{key}", get(preview))
         .route("/api/models/{provider}", get(models))
         .route("/api/routing", get(routing_settings).post(save_routing_settings))
+        .route("/api/routing/global", axum::routing::patch(set_active_routing_group))
+        .route(
+            "/api/routing/groups/{id}",
+            axum::routing::put(upsert_routing_group).delete(delete_routing_group),
+        )
         .route(
             "/api/permissions/{provider}",
             get(permission_mode).post(save_permission_mode),
@@ -1547,6 +1552,66 @@ async fn save_routing_settings(
 ) -> Result<Json<crate::routing::RoutingSettingsPayload>, ApiError> {
     blocking(move || {
         let saved = web.service.save_routing_config(config)?;
+        Ok(crate::routing::RoutingSettingsPayload {
+            config: saved,
+            presets: crate::routing::preset_intents(),
+        })
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct RoutingGlobalPatch {
+    active_group_id: Option<String>,
+}
+
+async fn set_active_routing_group(
+    State(web): State<Web>,
+    Json(patch): Json<RoutingGlobalPatch>,
+) -> Result<Json<crate::routing::RoutingSettingsPayload>, ApiError> {
+    blocking(move || {
+        let saved = web.service.set_active_routing_group(patch.active_group_id)?;
+        Ok(crate::routing::RoutingSettingsPayload {
+            config: saved,
+            presets: crate::routing::preset_intents(),
+        })
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct RoutingGroupUpsert {
+    group: crate::routing::RoutingGroup,
+    #[serde(default)]
+    custom_intents: Option<Vec<crate::routing::CustomIntent>>,
+}
+
+async fn upsert_routing_group(
+    State(web): State<Web>,
+    Path(id): Path<String>,
+    Json(mut payload): Json<RoutingGroupUpsert>,
+) -> Result<Json<crate::routing::RoutingSettingsPayload>, ApiError> {
+    blocking(move || {
+        if payload.group.id.trim().is_empty() {
+            payload.group.id = id;
+        }
+        let saved = web
+            .service
+            .upsert_routing_group(payload.group, payload.custom_intents)?;
+        Ok(crate::routing::RoutingSettingsPayload {
+            config: saved,
+            presets: crate::routing::preset_intents(),
+        })
+    })
+    .await
+}
+
+async fn delete_routing_group(
+    State(web): State<Web>,
+    Path(id): Path<String>,
+) -> Result<Json<crate::routing::RoutingSettingsPayload>, ApiError> {
+    blocking(move || {
+        let saved = web.service.delete_routing_group(&id)?;
         Ok(crate::routing::RoutingSettingsPayload {
             config: saved,
             presets: crate::routing::preset_intents(),

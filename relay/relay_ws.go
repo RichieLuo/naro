@@ -70,45 +70,48 @@ type wsResponseHead struct {
 }
 
 type wsTextMsg struct {
-	Type           string `json:"type"`
-	ID             string `json:"id,omitempty"`
-	Name           string `json:"name,omitempty"`
-	Streaming      bool   `json:"streaming,omitempty"`
-	Protocol       int    `json:"protocol,omitempty"`
-	HeartbeatSec   int    `json:"heartbeat_sec,omitempty"`
-	MaxChunkBytes  int    `json:"max_chunk_bytes,omitempty"`
-	RequestWindow  int    `json:"request_window,omitempty"`
-	ResponseWindow int    `json:"response_window,omitempty"`
-	StreamWindow   int    `json:"stream_window,omitempty"`
-	Method         string `json:"method,omitempty"`
-	Path           string `json:"path,omitempty"`
-	Origin         string `json:"origin,omitempty"`
-	ContentType    string `json:"content_type,omitempty"`
-	Cookie         string `json:"cookie,omitempty"`
-	UserID         string `json:"user_id,omitempty"`
-	UserProvider   string `json:"user_provider,omitempty"`
-	ClientID       string `json:"client_id,omitempty"`
-	Stream         bool   `json:"stream,omitempty"`
-	BodyLen        int    `json:"body_len,omitempty"`
-	Status         int    `json:"status,omitempty"`
-	SetCookie      string `json:"set_cookie,omitempty"`
-	EOF            bool   `json:"eof,omitempty"`
-	Bytes          int    `json:"bytes,omitempty"`
-	Error          string `json:"error,omitempty"`
+	Type           string      `json:"type"`
+	ID             string      `json:"id,omitempty"`
+	Name           string      `json:"name,omitempty"`
+	Streaming      bool        `json:"streaming,omitempty"`
+	Protocol       int         `json:"protocol,omitempty"`
+	HeartbeatSec   int         `json:"heartbeat_sec,omitempty"`
+	MaxChunkBytes  int         `json:"max_chunk_bytes,omitempty"`
+	RequestWindow  int         `json:"request_window,omitempty"`
+	RequestPools   bool        `json:"request_pools,omitempty"`
+	RequestPool    requestPool `json:"request_pool,omitempty"`
+	ResponseWindow int         `json:"response_window,omitempty"`
+	StreamWindow   int         `json:"stream_window,omitempty"`
+	Method         string      `json:"method,omitempty"`
+	Path           string      `json:"path,omitempty"`
+	Origin         string      `json:"origin,omitempty"`
+	ContentType    string      `json:"content_type,omitempty"`
+	Cookie         string      `json:"cookie,omitempty"`
+	UserID         string      `json:"user_id,omitempty"`
+	UserProvider   string      `json:"user_provider,omitempty"`
+	ClientID       string      `json:"client_id,omitempty"`
+	Stream         bool        `json:"stream,omitempty"`
+	BodyLen        int         `json:"body_len,omitempty"`
+	Status         int         `json:"status,omitempty"`
+	SetCookie      string      `json:"set_cookie,omitempty"`
+	EOF            bool        `json:"eof,omitempty"`
+	Bytes          int         `json:"bytes,omitempty"`
+	Error          string      `json:"error,omitempty"`
 }
 
 type wsSession struct {
-	conn    net.Conn
-	brw     *bufio.ReadWriter
-	target  *desktop
-	metrics *relayMetrics
-	logID   string
-	started time.Time
-	highCh  chan wsFrame
-	dataCh  chan wsFrame
-	uploads *wsUploadWindow
-	done    chan struct{}
-	once    sync.Once
+	conn         net.Conn
+	brw          *bufio.ReadWriter
+	target       *desktop
+	metrics      *relayMetrics
+	logID        string
+	started      time.Time
+	highCh       chan wsFrame
+	dataCh       chan wsFrame
+	uploads      *wsUploadWindow
+	requestPools bool
+	done         chan struct{}
+	once         sync.Once
 }
 
 func newWSSession(conn net.Conn, brw *bufio.ReadWriter, target *desktop, metrics *relayMetrics, requestWindow int) *wsSession {
@@ -258,6 +261,7 @@ func (s *wsSession) dispatch(ctx context.Context, job *waiting, rawID [16]byte) 
 		UserID:       job.work.UserID,
 		UserProvider: job.work.UserProvider,
 		Stream:       job.work.Stream,
+		RequestPool:  job.work.RequestPool,
 		BodyLen:      len(body),
 	}
 	if !s.sendJSON(ctx, start, true) {
@@ -397,12 +401,14 @@ func (r *relay) desktopWS(w http.ResponseWriter, req *http.Request, id string, d
 	target := r.registerDevice(id, deviceKey, ownerID)
 	requestWindow := negotiatedWSRequestWindow(hello.RequestWindow)
 	session := newWSSession(conn, brw, target, r.metrics, requestWindow)
+	session.requestPools = hello.RequestPools
 	ack := wsTextMsg{
 		Type:           "hello_ack",
 		Protocol:       wsProtocolVersion,
 		HeartbeatSec:   wsHeartbeatSec,
 		MaxChunkBytes:  wsMaxChunkBytes,
 		RequestWindow:  requestWindow,
+		RequestPools:   session.requestPools,
 		ResponseWindow: wsResponseWindow,
 		StreamWindow:   wsStreamWindow,
 	}

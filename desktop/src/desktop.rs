@@ -208,7 +208,8 @@ enum Update {
     ),
     GitCommitMessage(u64, Result<String, String>),
     RoutingSettings(Result<crate::routing::RoutingSettingsPayload, String>),
-    RoutingSaved(u64, Result<crate::routing::RoutingSettingsPayload, String>),
+    RoutingGlobalSaved(Result<crate::routing::RoutingSettingsPayload, String>),
+    RoutingGroupSaved(u64, Result<crate::routing::RoutingSettingsPayload, String>),
 }
 
 struct Desktop {
@@ -307,6 +308,7 @@ struct Desktop {
     restart: Rc<Cell<Option<update::Restart>>>,
     note: Option<String>,
     markdown: egui_commonmark::CommonMarkCache,
+    chat_menu: chat_menu::ChatMenu,
     files: files::FileViewer,
     tree: file_tree::FileTree,
     git: git::GitPanel,
@@ -464,6 +466,7 @@ impl Desktop {
             restart,
             note: None,
             markdown: Default::default(),
+            chat_menu: Default::default(),
             files: Default::default(),
             tree: Default::default(),
             git: Default::default(),
@@ -489,6 +492,10 @@ impl eframe::App for Desktop {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.service.shutdown();
+    }
+
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.chat_menu.filter_input(ctx, input);
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {

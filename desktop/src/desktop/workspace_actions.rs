@@ -570,28 +570,82 @@ impl Desktop {
         self.load_routing_settings(ctx);
     }
 
-    pub(super) fn save_routing_settings(&mut self, ctx: &egui::Context) {
+    pub(super) fn save_routing_global(
+        &mut self,
+        ctx: &egui::Context,
+        active_group_id: Option<String>,
+    ) {
+        if let Some(page) = &mut self.settings_page {
+            page.routing_global_error = None;
+        }
+        self.background(ctx, move |workspace| {
+            Update::RoutingGlobalSaved(workspace.set_active_routing_group(active_group_id))
+        });
+    }
+
+    pub(super) fn upsert_routing_group(
+        &mut self,
+        ctx: &egui::Context,
+        group: crate::routing::RoutingGroup,
+    ) {
         let Some(page) = &mut self.settings_page else {
             return;
         };
-        if let Some(gid) = page.routing_selected_group_id.as_deref()
-            && let Some(group) = page
-                .routing_config
-                .groups
-                .iter_mut()
-                .find(|g| g.id == gid)
-        {
-            match page.routing_timeout_text.trim().parse::<u64>() {
-                Ok(ms) => group.classifier.timeout_ms = ms,
-                Err(_) => {
-                    page.routing_result = Some(Err("分类超时请输入有效的毫秒整数。".into()));
-                    return;
-                }
+        page.routing_global_error = None;
+        page.routing_group_error = None;
+        let custom_intents = Some(page.routing_config.custom_intents.clone());
+        page.routing_save_serial = page.routing_save_serial.wrapping_add(1);
+        let serial = page.routing_save_serial;
+        page.routing_saving = true;
+        self.background(ctx, move |workspace| {
+            Update::RoutingGroupSaved(
+                serial,
+                workspace.upsert_routing_group(group, custom_intents),
+            )
+        });
+    }
+
+    pub(super) fn delete_routing_group(&mut self, ctx: &egui::Context, group_id: String) {
+        if let Some(page) = &mut self.settings_page {
+            page.routing_global_error = None;
+        }
+        self.background(ctx, move |workspace| {
+            Update::RoutingGlobalSaved(workspace.delete_routing_group(&group_id))
+        });
+    }
+
+    pub(super) fn save_current_routing_group(&mut self, ctx: &egui::Context) {
+        let Some(page) = &mut self.settings_page else {
+            return;
+        };
+        let Some(gid) = page.routing_selected_group_id.clone() else {
+            return;
+        };
+        let Some(group) = page
+            .routing_config
+            .groups
+            .iter_mut()
+            .find(|g| g.id == gid)
+        else {
+            return;
+        };
+        match page.routing_timeout_text.trim().parse::<u64>() {
+            Ok(ms) => group.classifier.timeout_ms = ms,
+            Err(_) => {
+                page.routing_group_error = Some("分类超时请输入有效的毫秒整数。".into());
+                return;
             }
         }
-        let mut config = page.routing_config.clone();
-        if let Err(error) = config.validate_and_normalize() {
-            page.routing_result = Some(Err(error));
+        let group_clone = group.clone();
+        // Validate ONLY this single group before saving.
+        let mut probe = crate::routing::RoutingConfig {
+            active_group_id: None,
+            groups: vec![group_clone.clone()],
+            custom_intents: page.routing_config.custom_intents.clone(),
+            ..Default::default()
+        };
+        if let Err(error) = probe.validate_and_normalize() {
+            page.routing_group_error = Some(error);
             return;
         }
         if page.routing_saving {
@@ -599,12 +653,16 @@ impl Desktop {
             return;
         }
         page.routing_save_dirty = false;
+        page.routing_group_error = None;
         page.routing_save_serial = page.routing_save_serial.wrapping_add(1);
         let serial = page.routing_save_serial;
         page.routing_saving = true;
-        page.routing_result = None;
+        let custom_intents = Some(page.routing_config.custom_intents.clone());
         self.background(ctx, move |workspace| {
-            Update::RoutingSaved(serial, workspace.save_routing_config(config))
+            Update::RoutingGroupSaved(
+                serial,
+                workspace.upsert_routing_group(group_clone, custom_intents),
+            )
         });
     }
 

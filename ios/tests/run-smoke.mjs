@@ -192,6 +192,7 @@ async function start() {
   let blockPreviews = false;
   let linkedListFixture = false;
   let providerLogosFixture = false;
+  let rejectNextWorkspace = false;
   let rejectNextClaudeList = false;
 
   let longWorkFixture = false;
@@ -263,6 +264,13 @@ async function start() {
       const url = new URL(request.url, upstreamAddress);
       if (url.origin === upstreamAddress.origin && url.pathname.startsWith(devicePath + "api/")) {
         const endpoint = url.pathname.slice((devicePath + "api/").length);
+        if (request.method === "GET" && endpoint === "workspace" && rejectNextWorkspace) {
+          rejectNextWorkspace = false;
+          response.writeHead(503, {"Content-Type": "application/json"}).end(JSON.stringify({
+            error: "该电脑请求较多，请稍后重试",
+          }));
+          return;
+        }
         if (providerLogosFixture && request.method === "GET" && ["workspace", "activity"].includes(endpoint)) {
           const cwd = historyDevice.cwd;
           const project_id = "provider-logos";
@@ -390,6 +398,7 @@ async function start() {
         data = {address: "http://127.0.0.1:" + controlPort + devicePath, code: historyDevice.code()};
       } else if (request.method === "POST" && ["/sessions/provider-logos/enable", "/sessions/provider-logos/disable"].includes(request.url)) {
         providerLogosFixture = request.url.endsWith("/enable");
+        rejectNextWorkspace = providerLogosFixture;
         data = {};
       } else if (request.method === "POST" && ["/sessions/linked-fixture/enable", "/sessions/linked-fixture/disable"].includes(request.url)) {
         linkedListFixture = request.url.endsWith("/enable");

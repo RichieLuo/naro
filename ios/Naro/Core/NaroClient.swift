@@ -265,12 +265,11 @@ final class NaroClient {
         var urlRequest = try makeRequest(path, method: method, body: body, query: query)
         let endpoint = path.hasPrefix("/api/") ? String(path.dropFirst(4)) : path
         let sendsMessage = endpoint == "/runs" || (endpoint.hasPrefix("/runs/") && endpoint.hasSuffix("/messages"))
-        let readsSessionList = body == nil && (method == nil || method == "GET") && (endpoint == "/workspace" || endpoint == "/conversations")
+        let isRead = urlRequest.httpMethod == "GET"
         let sendsAttachments = sendsMessage && body?["images"]?.array.isEmpty == false
         let requestSession = sendsAttachments ? attachmentSession : session
         if sendsAttachments { urlRequest.timeoutInterval = 260 }
-        // HTTP 503 with online=false from the relay is returned strictly before the request is
-        // dispatched to the desktop WebSocket, so a brief retry safely rides out WS reconnects.
+        // The relay reports offline before dispatch. Busy responses are retried only for reads.
         let retryDelays: [Duration] = endpoint == "/access" || endpoint == "/logout"
             ? []
             : [.milliseconds(700), .milliseconds(1200)]
@@ -292,7 +291,8 @@ final class NaroClient {
             if let http = response as? HTTPURLResponse,
                http.statusCode == 503,
                attempt < retryDelays.count,
-               (readsSessionList || (try? JSONDecoder().decode(JSON.self, from: data))?["online"].optionalBool == false) {
+               let problem = try? JSONDecoder().decode(JSON.self, from: data),
+               problem["online"].optionalBool == false || (isRead && Self.isRelayBusy(problem)) {
                 let delay = retryDelays[attempt]
                 attempt += 1
                 try await Task.sleep(for: delay)
@@ -302,6 +302,14 @@ final class NaroClient {
                 response, data: data, path: path, revision: revision, quiet: quiet, preservePairing: preservePairing
             )
             return (data, http)
+        }
+    }
+
+    private static func isRelayBusy(_ problem: JSON) -> Bool {
+        if problem["code"].optionalString == "relay_busy" { return true }
+        switch problem["error"].optionalString {
+        case "该电脑请求较多，请稍后重试", "电脑请求较多，请稍后重试": return true
+        default: return false
         }
     }
 

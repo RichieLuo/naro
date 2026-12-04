@@ -48,7 +48,7 @@ before(async () => { browser = await chromium.launch({headless: true, channel: "
 after(async () => { await browser?.close(); });
 
 test("Web configures multiple routing groups, global vs session override, and renders Magpie-style live flow & report", async t => {
-  const requests = {routingSaves: [], patches: [], runs: []};
+  const requests = {routingGlobal: [], routingUpserts: [], routingDeletes: [], patches: [], runs: []};
   let routingConfig = {
     active_group_id: null,
     groups: [],
@@ -100,9 +100,31 @@ test("Web configures multiple routing groups, global vs session override, and re
     if (route.startsWith("/api/permissions/")) return send("request-approval");
     if (route.startsWith("/api/agents/")) return send([]);
     if (route === "/api/routing" && req.method === "GET") return send({config: routingConfig, presets});
-    if (route === "/api/routing" && req.method === "POST") {
-      requests.routingSaves.push(body);
-      routingConfig = body;
+    if (route === "/api/routing/global" && req.method === "PATCH") {
+      requests.routingGlobal.push(body);
+      routingConfig.active_group_id = body.active_group_id || null;
+      return send({config: routingConfig, presets});
+    }
+    const groupMatch = route.match(/^\/api\/routing\/groups\/([^/]+)$/);
+    if (groupMatch && req.method === "PUT") {
+      requests.routingUpserts.push(body);
+      if (Array.isArray(body.custom_intents)) {
+        for (const item of body.custom_intents) {
+          if (!routingConfig.custom_intents.some(c => c.id === item.id)) {
+            routingConfig.custom_intents.push(item);
+          }
+        }
+      }
+      const idx = routingConfig.groups.findIndex(g => g.id === body.group.id);
+      if (idx >= 0) routingConfig.groups[idx] = body.group;
+      else routingConfig.groups.push(body.group);
+      return send({config: routingConfig, presets});
+    }
+    if (groupMatch && req.method === "DELETE") {
+      const id = decodeURIComponent(groupMatch[1]);
+      requests.routingDeletes.push(id);
+      routingConfig.groups = routingConfig.groups.filter(g => g.id !== id);
+      if (routingConfig.active_group_id === id) routingConfig.active_group_id = null;
       return send({config: routingConfig, presets});
     }
     if (route === "/api/conversations/conv-route-1" && req.method === "PATCH") {
@@ -256,20 +278,20 @@ test("Web configures multiple routing groups, global vs session override, and re
   await page.locator("#routing-add-rule").click(); // hard_task -> Antigravity Agy Flash
   await page.locator('#routing-rules-list .routing-rule-row').nth(1).locator('.routing-model-select').selectOption("antigravity::agy-flash");
 
-  // Enable Group 1 ("default") globally! Every edit auto-saves cleanly; click "完成" to close.
+  // Enable Group 1 ("default") globally via PATCH /api/routing/global (independent of group PUTs, no success toast!).
   await page.locator("#routing-global-group").selectOption("default");
-  await page.locator("#routing-save-status").getByText(/已自动保存/).waitFor();
   await page.locator("#routing-done").click();
   await page.locator("#routing-dialog").waitFor({state: "hidden"});
 
-  const latestSaved = requests.routingSaves[requests.routingSaves.length - 1];
-  assert.ok(requests.routingSaves.length >= 1);
-  assert.equal(latestSaved.active_group_id, "default");
-  assert.equal(latestSaved.groups.length, 2);
-  assert.equal(latestSaved.groups[0].name, "难易分流-主组");
-  assert.equal(latestSaved.groups[0].rules.length, 3);
-  assert.equal(latestSaved.groups[1].name, "轻量专线组");
-  assert.equal(latestSaved.custom_intents[0].label, "前端样式审查");
+  assert.equal(requests.routingGlobal.length, 1);
+  assert.equal(requests.routingGlobal[0].active_group_id, "default");
+  assert.ok(requests.routingUpserts.length >= 2);
+  assert.equal(routingConfig.active_group_id, "default");
+  assert.equal(routingConfig.groups.length, 2);
+  assert.equal(routingConfig.groups[0].name, "难易分流-主组");
+  assert.equal(routingConfig.groups[0].rules.length, 3);
+  assert.equal(routingConfig.groups[1].name, "轻量专线组");
+  assert.equal(routingConfig.custom_intents[0].label, "前端样式审查");
 
   // Because Group 1 is globally enabled and session is `inherit`, Magpie-style monitor appears automatically!
   await page.locator("#routing-monitor").waitFor({state: "visible"});
@@ -293,7 +315,7 @@ test("Web configures multiple routing groups, global vs session override, and re
   await page.locator("#routing-monitor .rt-report").getByText("已回退").waitFor();
 
   // Switch this session to dedicated Group 2 ("轻量专线组") via model panel!
-  const group2Id = latestSaved.groups[1].id;
+  const group2Id = routingConfig.groups[1].id;
   await page.locator("#models").click();
   await page.locator("#model-options .routing-session-select").selectOption(`group:${group2Id}`);
   assert.equal(requests.patches.length, 1);

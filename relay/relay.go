@@ -36,13 +36,8 @@ const (
 	relayWriteTimeout = 45 * time.Second
 	wsRequestTimeout  = 33 * time.Second
 
-	globalSlotsLimit   = 64
-	globalStreamsLimit = 64
-	globalUploadsLimit = 4
-	deviceSlotsLimit   = 8
-	deviceStreamsLimit = 8
-	deviceUploadsLimit = 2
-	maxTrackedDevices  = 4096
+	legacyDeviceSlotsLimit = 8
+	maxTrackedDevices      = 4096
 )
 
 type command struct {
@@ -56,6 +51,7 @@ type command struct {
 	UserProvider string          `json:"user_provider,omitempty"`
 	Body         json.RawMessage `json:"body,omitempty"`
 	Stream       bool            `json:"stream,omitempty"`
+	RequestPool  requestPool     `json:"request_pool,omitempty"`
 }
 
 type waiting struct {
@@ -104,9 +100,7 @@ type relay struct {
 	pairLimiter     *rateLimiter
 	wsLimiter       *rateLimiter
 
-	slots   chan struct{}
-	streams chan struct{}
-	uploads chan struct{}
+	pools map[requestPool]requestSlots
 
 	wsReadTimeout    time.Duration
 	wsRequestTimeout time.Duration
@@ -116,11 +110,10 @@ type relay struct {
 }
 
 type desktop struct {
-	key     [32]byte
-	ownerID string
-	slots   chan struct{}
-	streams chan struct{}
-	uploads chan struct{}
+	key         [32]byte
+	ownerID     string
+	pools       map[requestPool]requestSlots
+	legacySlots requestSlots
 
 	mu        sync.Mutex
 	name      string
@@ -132,13 +125,12 @@ type desktop struct {
 
 func newDesktop(key [32]byte, ownerID string) *desktop {
 	return &desktop{
-		key:      key,
-		ownerID:  ownerID,
-		slots:    make(chan struct{}, deviceSlotsLimit),
-		streams:  make(chan struct{}, deviceStreamsLimit),
-		uploads:  make(chan struct{}, deviceUploadsLimit),
-		lastSeen: time.Now(),
-		waiting:  make(map[string]*waiting),
+		key:         key,
+		ownerID:     ownerID,
+		pools:       newRequestPools(false),
+		legacySlots: newRequestSlots(legacyDeviceSlotsLimit),
+		lastSeen:    time.Now(),
+		waiting:     make(map[string]*waiting),
 	}
 }
 
@@ -256,9 +248,7 @@ func newRelayWithOptions(publicURL string, opts relayOptions) (*relay, error) {
 		registerLimiter: newRateLimiter(15, time.Minute),
 		pairLimiter:     newRateLimiter(20, time.Minute),
 		wsLimiter:       newRateLimiter(30, time.Minute),
-		slots:           make(chan struct{}, globalSlotsLimit),
-		streams:         make(chan struct{}, globalStreamsLimit),
-		uploads:         make(chan struct{}, globalUploadsLimit),
+		pools:           newRequestPools(true),
 		devices:         make(map[string]*desktop),
 
 		wsReadTimeout:    wsReadTimeout,
@@ -663,61 +653,72 @@ func (r *relay) browser(w http.ResponseWriter, req *http.Request, deviceID, scop
 		return
 	}
 
-	stream := req.Method == http.MethodGet && runEventPath(path)
-	deviceSlots := target.slots
-	globalSlots := r.slots
-	if stream {
-		if !streaming {
-			observation.result(http.StatusNotImplemented, "rejected")
-			fail(w, http.StatusNotImplemented, "电脑端需要更新才能推送实时回复")
+	ws := target.currentWS()
+	if ws == nil {
+		observation.result(http.StatusServiceUnavailable, "offline")
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"error": "电脑未连接。请打开 Naro。", "online": false,
+		})
+		return
+	}
+	kind := requestPoolFor(req.Method, path, req.ContentLength)
+	observation.pool = kind
+	stream := kind == streamPool
+	if stream && !streaming {
+		observation.result(http.StatusNotImplemented, "rejected")
+		fail(w, http.StatusNotImplemented, "电脑端需要更新才能推送实时回复")
+		return
+	}
+	deviceSlots := target.pools[kind]
+	globalSlots := r.pools[kind]
+	var waitBudget chan struct{}
+	if (req.Method == http.MethodGet || req.Method == http.MethodHead) && !stream {
+		waitBudget = globalSlots.waiting
+	}
+	deviceBusy := func() {
+		if req.Context().Err() != nil {
+			observation.result(0, "client_canceled")
 			return
 		}
-		deviceSlots = target.streams
-		globalSlots = r.streams
-	}
-	select {
-	case deviceSlots <- struct{}{}:
-		defer func() { <-deviceSlots }()
-	default:
 		observation.result(http.StatusServiceUnavailable, "rejected")
-		fail(w, http.StatusServiceUnavailable, "该电脑请求较多，请稍后重试")
+		failRelayBusy(w, kind, "device")
+	}
+	if !deviceSlots.acquire(req.Context(), waitBudget) {
+		deviceBusy()
 		return
 	}
-	select {
-	case globalSlots <- struct{}{}:
-		defer func() { <-globalSlots }()
-	default:
-		observation.result(http.StatusServiceUnavailable, "rejected")
-		fail(w, http.StatusServiceUnavailable, "电脑请求较多，请稍后重试")
+	defer deviceSlots.release()
+	if !stream && !ws.requestPools {
+		// Older desktops still enforce a shared cap for ordinary requests.
+		if !target.legacySlots.acquire(req.Context(), waitBudget) {
+			deviceBusy()
+			return
+		}
+		defer target.legacySlots.release()
+	}
+	if req.Context().Err() != nil {
+		observation.result(0, "client_canceled")
 		return
 	}
+	if !trySlot(globalSlots.active) {
+		observation.result(http.StatusServiceUnavailable, "rejected")
+		failRelayBusy(w, kind, "relay")
+		return
+	}
+	defer globalSlots.release()
 	limit := int64(4096)
 	if pairFlow {
 		limit = 16 * 1024
 	}
-	followUp := strings.HasPrefix(path, "/api/runs/") && strings.HasSuffix(path, "/messages")
 	if write && (strings.HasPrefix(path, "/api/runs/") && strings.HasSuffix(path, "/answer") ||
 		path == "/api/git/action" || path == "/api/git/commit-message") {
 		limit = 64 * 1024
 	}
-	if write && (path == "/api/runs" || followUp) {
+	switch kind {
+	case messagePool:
+		limit = wsMaxChunkBytes
+	case uploadPool:
 		limit = webLimit
-		select {
-		case target.uploads <- struct{}{}:
-			defer func() { <-target.uploads }()
-		default:
-			observation.result(http.StatusServiceUnavailable, "rejected")
-			fail(w, http.StatusServiceUnavailable, "该电脑有其他消息正在上传")
-			return
-		}
-		select {
-		case r.uploads <- struct{}{}:
-			defer func() { <-r.uploads }()
-		default:
-			observation.result(http.StatusServiceUnavailable, "rejected")
-			fail(w, http.StatusServiceUnavailable, "其他消息正在上传")
-			return
-		}
 	}
 	var body json.RawMessage
 	if write {
@@ -756,20 +757,15 @@ func (r *relay) browser(w http.ResponseWriter, req *http.Request, deviceID, scop
 		Body:         body,
 		Stream:       stream,
 	}
+	if ws.requestPools {
+		work.RequestPool = kind
+	}
 	clientID := ""
 	if paired {
 		work.Cookie = desktopCookieV2 + "=" + inner
 		clientID = extractClientIDFromInner(inner)
 	}
 
-	ws := target.currentWS()
-	if ws == nil {
-		observation.result(http.StatusServiceUnavailable, "offline")
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
-			"error": "电脑未连接。请打开 Naro。", "online": false,
-		})
-		return
-	}
 	observation.sessionID = ws.logID
 	r.browserWS(w, req, target, ws, scope, write && isCookieIssuingPath(path), clientID, id, work, &observation)
 }

@@ -724,6 +724,63 @@ impl Service {
         Ok(config)
     }
 
+    pub fn set_active_routing_group(
+        &self,
+        active_group_id: Option<String>,
+    ) -> Result<crate::routing::RoutingConfig, String> {
+        let mut config = crate::settings::task_routing_config()?;
+        let next = active_group_id
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty());
+        if let Some(ref gid) = next
+            && config.group(gid).is_none()
+        {
+            return Err(format!("找不到路由组「{gid}」。"));
+        }
+        config.active_group_id = next;
+        crate::settings::save_task_routing_config(&mut config)?;
+        Ok(config)
+    }
+
+    pub fn upsert_routing_group(
+        &self,
+        group: crate::routing::RoutingGroup,
+        custom_intents: Option<Vec<crate::routing::CustomIntent>>,
+    ) -> Result<crate::routing::RoutingConfig, String> {
+        let mut config = crate::settings::task_routing_config()?;
+        if let Some(intents) = custom_intents {
+            for intent in intents {
+                if !config.custom_intents.iter().any(|existing| existing.id == intent.id) {
+                    config.custom_intents.push(intent);
+                }
+            }
+        }
+        if let Some(existing) = config.groups.iter_mut().find(|g| g.id == group.id) {
+            *existing = group;
+        } else {
+            config.groups.push(group);
+        }
+        crate::settings::save_task_routing_config(&mut config)?;
+        Ok(config)
+    }
+
+    pub fn delete_routing_group(
+        &self,
+        group_id: &str,
+    ) -> Result<crate::routing::RoutingConfig, String> {
+        let mut config = crate::settings::task_routing_config()?;
+        let before = config.groups.len();
+        config.groups.retain(|g| g.id != group_id);
+        if config.groups.len() == before {
+            return Err("找不到要删除的路由组。".into());
+        }
+        if config.active_group_id.as_deref() == Some(group_id) {
+            config.active_group_id = None;
+        }
+        crate::settings::save_task_routing_config(&mut config)?;
+        Ok(config)
+    }
+
     fn check_routing_target_available(
         &self,
         provider: Provider,

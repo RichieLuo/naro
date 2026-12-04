@@ -47,6 +47,7 @@ func metricsListener(addr, token string, metrics http.Handler) (net.Listener, *h
 
 type requestObservation struct {
 	metrics                     *relayMetrics
+	pool                        requestPool
 	started                     time.Time
 	operation, outcome          string
 	edgeID, bridgeID, sessionID string
@@ -130,6 +131,7 @@ func (o *requestObservation) finish() {
 	}
 	slog.Info("relay_request",
 		"operation", o.operation, "outcome", o.outcome, "status", o.status,
+		"request_pool", o.pool,
 		"edge_id", o.edgeID, "bridge_id", o.bridgeID, "ws_session", o.sessionID,
 		"body_bytes", o.bodyBytes, "total_ms", time.Since(o.started).Milliseconds(),
 		"upload_ms", o.upload.Milliseconds(), "dispatch_ms", o.dispatch.Milliseconds(),
