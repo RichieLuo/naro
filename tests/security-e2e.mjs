@@ -421,7 +421,7 @@ async function makeLocalAdmin(localOrigin, stateDir) {
   ).padStart(8, "0");
 
   // Local Host/Origin/Auth sanity checks
-  const unauth = await fetch(`${localOrigin}/api/sessions/codex`);
+  const unauth = await fetch(`${localOrigin}/api/workspace`);
   assert.equal(unauth.status, 401, "local API must require local pairing cookie");
   const badOrigin = await fetch(`${localOrigin}/api/pair`, {
     method: "POST",
@@ -486,28 +486,34 @@ async function pairRemoteClient({relayOrigin, deviceScope, userJar, localAdmin, 
   const reqData = await reqRes.json();
   assert.match(reqData.verification_code, /^\d{3}-\d{3}$/, "verification code must be xxx-xxx");
 
-  // Approve locally on desktop
+  async function complete() {
+    const ts = Math.floor(Date.now() / 1000);
+    return fetch(`${relayOrigin}${deviceScope}/api/pair/complete`, {
+      method: "POST",
+      headers: {Origin: relayOrigin, "Content-Type": "application/json", Cookie: userJar.header()},
+      body: JSON.stringify({
+        request_id: reqData.request_id,
+        timestamp: ts,
+        signature: keypair.signPairComplete(reqData.request_id, ts),
+      }),
+    });
+  }
+  const pending = await complete();
+  assert.equal(pending.status, 200);
+  assert.equal((await pending.json()).status, "pending");
+  assert.equal(pending.headers.get("set-cookie"), null, "Pending pairing must not issue a cookie");
+
   const approveRes = await localAdmin.post("/api/local/pairing/approve", {request_id: reqData.request_id});
   assert.equal(approveRes.status, 200);
 
-  // Complete pairing on client
-  const ts = Math.floor(Date.now() / 1000);
-  const completeRes = await fetch(`${relayOrigin}${deviceScope}/api/pair/complete`, {
-    method: "POST",
-    headers: {Origin: relayOrigin, "Content-Type": "application/json", Cookie: userJar.header()},
-    body: JSON.stringify({
-      request_id: reqData.request_id,
-      timestamp: ts,
-      signature: keypair.signPairComplete(reqData.request_id, ts),
-    }),
-  });
+  const completeRes = await complete();
   assert.equal(completeRes.status, 200, `pair/complete failed: ${completeRes.status}`);
   const clientJar = makeJar();
   clientJar.set("naro_session", userJar.get("naro_session"));
   clientJar.capture(completeRes);
   assert.ok(clientJar.get("naro_device_v2"), "v2 pairing must set naro_device_v2 cookie");
   const completed = await completeRes.json();
-  return {clientId: completed.client_id, deviceId: ch.device_id, jar: clientJar, keypair};
+  return {clientId: completed.client_id, owned: completed.owned, deviceId: ch.device_id, jar: clientJar, keypair};
 }
 
 try {
@@ -741,10 +747,11 @@ try {
     "Desktop B online on relay",
   );
 
-  // Strict cross-user isolation: User A knows User B's exact device ID -> 404 everywhere (no online leak!)
+  // The device ID alone grants no access to another account's computer.
   for (const [method, route, body] of [
     ["GET", `${scopeB}/api/access`, null],
-    ["GET", `${scopeB}/api/sessions/codex`, null],
+    ["GET", `${scopeB}/api/activity`, null],
+    ["POST", `${scopeB}/api/pair/challenge`, {invite_id: "", invite_secret: ""}],
     ["POST", `${scopeB}/api/pair/request`, {invite_id: "x", invite_secret: "y"}],
     ["POST", `${scopeB}/api/runs`, {provider: "codex", cwd: wsB, prompt: "hi"}],
   ]) {
@@ -758,14 +765,56 @@ try {
     });
     assert.equal(r.status, 404, `User A accessing User B ${method} ${route} must return 404, got ${r.status}`);
   }
-  console.log("PASS [3/7]: Two users & two desktops strictly isolated (cross-user device ID returns 404 everywhere)");
+  {
+    const shared = await pairRemoteClient({
+      relayOrigin, deviceScope: scopeB, userJar: userA.jar, localAdmin: adminB,
+      clientName: "Alice’s Naro", clientType: "desktop",
+    });
+    assert.equal(shared.owned, false);
+    const get = (route, jar = shared.jar) => fetch(`${relayOrigin}${scopeB}/api${route}`, {
+      headers: {Cookie: jar.header()},
+    });
+    assert.equal((await (await get("/access")).json()).owned, false);
+    assert.equal((await get("/activity")).status, 200);
+    const unrelated = makeJar();
+    unrelated.set("naro_session", userApple.jar.get("naro_session"));
+    unrelated.set("naro_device_v2", shared.jar.get("naro_device_v2"));
+    assert.equal((await get("/access", unrelated)).status, 404);
+    const account = await fetch(`${relayOrigin}/api/account`, {headers: {Cookie: userA.jar.header()}});
+    assert.deepEqual((await account.json()).devices.map(device => device.id), [devA.device_id]);
+
+    const renew = (path, body, jar = userA.jar) => fetch(`${relayOrigin}${scopeB}/api/auth/renew${path}`, {
+      method: "POST",
+      headers: {Origin: relayOrigin, "Content-Type": "application/json", Cookie: jar.header()},
+      body: JSON.stringify(body),
+    });
+    const challenge = await renew("/challenge", {client_id: shared.clientId});
+    assert.equal(challenge.status, 200, "The approved account can renew without its old cookie");
+    const ch = await challenge.json();
+    const renewed = await renew("", {
+      client_id: shared.clientId,
+      challenge_id: ch.challenge_id,
+      signature: shared.keypair.signRenew(shared.deviceId, shared.clientId, ch.challenge_nonce),
+    });
+    assert.equal(renewed.status, 200);
+    shared.jar.capture(renewed);
+    assert.equal((await renewed.json()).owned, false);
+    assert.equal((await get("/activity")).status, 200);
+    assert.equal((await renew("/challenge", {client_id: shared.clientId}, unrelated)).status, 404);
+
+    const revoked = await adminB.post(`/api/local/clients/${shared.clientId}/revoke`, {});
+    assert.equal(revoked.status, 200);
+    assert.equal((await get("/activity")).status, 401);
+    assert.equal((await renew("/challenge", {client_id: shared.clientId})).status, 401);
+  }
+  console.log("PASS [3/7]: Cross-account invitation, local approval, scoped renewal and revocation");
 
   // =========================================================================
   // 4. Pairing Security: Unapproved Has Zero Control, Concurrency (<=1 Winner), Deny, Cancel, Restart, Remote Cannot Approve
   // =========================================================================
   // Logged-in User A without an approved client has ZERO control over Desktop A
   assert.equal(
-    (await fetch(`${relayOrigin}${scopeA}/api/sessions/codex`, {headers: {Cookie: userA.jar.header()}})).status,
+    (await fetch(`${relayOrigin}${scopeA}/api/activity`, {headers: {Cookie: userA.jar.header()}})).status,
     401,
     "Logged-in but unapproved client must not read sessions",
   );
@@ -1053,7 +1102,7 @@ try {
   assert.equal(closedInTime, true, "Phone A SSE stream must close immediately upon revocation");
 
   // Verify Phone A's new request & renewal both fail!
-  const phoneAAfter = await fetch(`${relayOrigin}${scopeA}/api/sessions/codex`, {
+  const phoneAAfter = await fetch(`${relayOrigin}${scopeA}/api/activity`, {
     headers: {Cookie: phoneA.jar.header()},
   });
   assert.equal(phoneAAfter.status, 401, "Revoked Phone A must be rejected with 401");
@@ -1065,10 +1114,10 @@ try {
   assert.equal(phoneARenew.status, 401, "Revoked Phone A renewal must be rejected");
 
   // Verify Phone B (second authorized client) is completely unaffected & sees the queued message cancelled!
-  const phoneBSessions = await fetch(`${relayOrigin}${scopeA}/api/sessions/codex`, {
+  const phoneBActivity = await fetch(`${relayOrigin}${scopeA}/api/activity`, {
     headers: {Cookie: phoneB.jar.header()},
   });
-  assert.equal(phoneBSessions.status, 200, "Phone B must remain working after Phone A is revoked");
+  assert.equal(phoneBActivity.status, 200, "Phone B must remain working after Phone A is revoked");
   const runSnap = await (
     await fetch(`${relayOrigin}${scopeA}/api/runs/${run.id}`, {headers: {Cookie: phoneB.jar.header()}})
   ).json();
@@ -1088,7 +1137,7 @@ try {
   });
   assert.equal(legacyPair.status, 426, "Remote legacy /api/pair must return 426 upgrade_required");
 
-  const legacyCookieRes = await fetch(`${relayOrigin}${scopeA}/api/sessions/codex`, {
+  const legacyCookieRes = await fetch(`${relayOrigin}${scopeA}/api/activity`, {
     headers: {Cookie: `${userA.jar.header()}; narolink_device=old-cookie-value`},
   });
   assert.equal(legacyCookieRes.status, 401, "Legacy narolink_device cookie must be rejected with 401");
@@ -1115,7 +1164,7 @@ try {
   assert.equal(legacyStatus.connected, false, "Legacy shared token must NOT auto-connect remote access");
   assert.ok(legacyStatus.migration_notice && legacyStatus.migration_notice.length > 0, "Must provide clear migration notice");
   // Local history/sessions still accessible on legacy desktop!
-  assert.equal((await legacyAdmin.get("/api/sessions/codex")).status, 200);
+  assert.equal((await legacyAdmin.get("/api/workspace")).status, 200);
   await stopChild(legacyChild);
   console.log("PASS [6/7]: Legacy 8-digit remote code (426), legacy cookie (401 reauth_required), and legacy shared token migration verified");
 

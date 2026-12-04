@@ -123,6 +123,7 @@ impl Desktop {
                                 relay_token: String::new(),
                                 acknowledged_relay_url: ack,
                             };
+                            self.shared_computers = account::saved_shared_computers(&partial);
                             let _ = self.gateway.bind_remote_account(partial);
                             self.relay_note = Some("登录成功，正在绑定本机到中继服务器…".into());
                             self.background(ctx, move |_| {
@@ -185,6 +186,10 @@ impl Desktop {
                         Ok(()) => {
                             self.delete_account_confirm = false;
                             self.delete_account_error = None;
+                            if let Some(account) = self.gateway.remote_account() {
+                                self.shared_computers.clear();
+                                account::save_shared_computers(&account, &self.shared_computers);
+                            }
                             self.gateway.unbind_remote_account();
                             self.usage_cache.forget_remote();
                             self.account_info = None;

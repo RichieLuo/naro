@@ -171,8 +171,11 @@ func TestPostgresRelayStoreIntegration(t *testing.T) {
 	if _, ok := store.AuthenticateDeviceWS(devID, strings.Repeat("0", 64)); ok {
 		t.Fatal("AuthenticateDeviceWS should reject invalid token")
 	}
-	if _, ok := store.GetDeviceOwnedBy(devID, userB); ok {
-		t.Fatal("userB must not own userA device")
+	if rec, ok := store.GetDevice(devID); !ok || rec.UserID != userA {
+		t.Fatal("device lookup must identify the registered owner")
+	}
+	if list := store.ListUserDevices(userB); len(list) != 0 {
+		t.Fatalf("userB must not list userA device: %+v", list)
 	}
 	if list := store.ListUserDevices(userA); len(list) != 1 || list[0].DeviceID != devID {
 		t.Fatalf("unexpected ListUserDevices: %+v", list)

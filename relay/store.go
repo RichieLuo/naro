@@ -78,7 +78,7 @@ type relayStore interface {
 	RegisterDevice(userID, deviceID, name string) (rawToken string, rec DeviceRecord, err error)
 	AuthenticateDeviceWS(deviceID, rawRelayToken string) (DeviceRecord, bool)
 	TouchDevice(deviceID, name string)
-	GetDeviceOwnedBy(deviceID, userID string) (DeviceRecord, bool)
+	GetDevice(deviceID string) (DeviceRecord, bool)
 	ListUserDevices(userID string) []DeviceRecord
 	RevokeDevice(userID, deviceID string) (bool, error)
 	DeleteAccount(userID string) (deviceIDs []string, err error)
@@ -391,11 +391,11 @@ func (s *memRelayStore) TouchDevice(deviceID, name string) {
 	}
 }
 
-func (s *memRelayStore) GetDeviceOwnedBy(deviceID, userID string) (DeviceRecord, bool) {
+func (s *memRelayStore) GetDevice(deviceID string) (DeviceRecord, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	rec, ok := s.devices[deviceID]
-	if !ok || rec.RevokedAt != 0 || rec.UserID != userID {
+	if !ok || rec.RevokedAt != 0 {
 		return DeviceRecord{}, false
 	}
 	return rec, true

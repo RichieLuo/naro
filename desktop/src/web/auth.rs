@@ -48,6 +48,7 @@ pub struct AuthorizedClient {
     pub client_type: String,
     pub public_key_alg: String,
     pub public_key: String,
+    // Account that paired the client. Kept under the original database and API field name.
     pub owner_user_id: String,
     pub authorized_at: u64,
     pub last_used_at: u64,
@@ -162,7 +163,7 @@ impl RemoteAuthError {
             Self::PairingRequired => "此设备尚未获得目标电脑授权，请先配对。",
             Self::ReauthRequired => "旧版配对凭证已失效，请升级客户端并重新配对。",
             Self::DeviceRevoked => "此设备已被目标电脑撤销授权。",
-            Self::OwnerMismatch => "当前登录账号与目标电脑归属不一致。",
+            Self::OwnerMismatch => "当前登录账号与配对授权不一致。",
         }
     }
 }
@@ -170,6 +171,7 @@ impl RemoteAuthError {
 struct ActiveInvite {
     invite_id: String,
     invite_secret: String,
+    host_user_id: Option<String>,
     expires_at_instant: Instant,
     expires_at_unix: u64,
     state: InviteState,
@@ -186,7 +188,7 @@ struct PendingPairing {
     request_id: String,
     #[allow(dead_code)]
     invite_id: String,
-    owner_user_id: String,
+    user_id: String,
     client_name: String,
     client_type: String,
     public_key_alg: String,
@@ -198,7 +200,7 @@ struct PendingPairing {
 
 struct PendingChallenge {
     invite_id: String,
-    owner_user_id: String,
+    user_id: String,
     client_name: String,
     client_type: String,
     public_key_alg: String,
@@ -209,7 +211,7 @@ struct PendingChallenge {
 }
 
 struct CompletedPairing {
-    owner_user_id: String,
+    user_id: String,
     public_key_alg: String,
     public_key_bytes: Vec<u8>,
     outcome: PairingOutcome,
@@ -227,7 +229,7 @@ enum PairingOutcome {
 
 struct RenewChallenge {
     client_id: String,
-    owner_user_id: String,
+    user_id: String,
     nonce: String,
     expires_at: Instant,
 }
@@ -456,15 +458,23 @@ impl Auth {
     ) -> Result<PairingWindowStatus, String> {
         let secs = duration_secs.clamp(15, 600);
         let invite_id = hex_lower(&self.random_bytes(16)?);
-        let invite_secret = URL_SAFE_NO_PAD.encode(self.random_bytes(32)?);
+        let host_user_id = self.owner_user_id();
         let expires_at_unix = now() + secs;
+        let tag = self.relay_pair_tag(
+            "invite",
+            host_user_id.as_deref().unwrap_or_default(),
+            "",
+            &format!("{invite_id}/{expires_at_unix}"),
+        );
+        let invite_secret = format!("{expires_at_unix}_{tag}");
         let expires_at_instant = Instant::now() + Duration::from_secs(secs);
 
         let mut state = self.pairing.lock().unwrap();
         state.challenges.clear();
         state.invite = Some(ActiveInvite {
             invite_id: invite_id.clone(),
-            invite_secret: invite_secret.clone(),
+            invite_secret,
+            host_user_id,
             expires_at_instant,
             expires_at_unix,
             state: InviteState::Open,
@@ -480,7 +490,7 @@ impl Auth {
             state.completed.insert(
                 pending.request_id.clone(),
                 CompletedPairing {
-                    owner_user_id: pending.owner_user_id,
+                    user_id: pending.user_id,
                     public_key_alg: pending.public_key_alg,
                     public_key_bytes: pending.public_key_bytes,
                     outcome: PairingOutcome::Denied,
@@ -581,23 +591,48 @@ impl Auth {
         Ok(())
     }
 
-    fn check_owner(&self, presented_user_id: &str) -> Result<(), (StatusCode, &'static str)> {
-        let bound = self.owner_user_id();
-        match bound {
-            Some(owner) if constant_time_eq(owner.as_bytes(), presented_user_id.as_bytes()) => {
-                Ok(())
-            }
-            _ => Err((StatusCode::FORBIDDEN, "当前登录账号与目标电脑归属不一致")),
+    // The relay can route an invite or an existing pairing by its tag without
+    // storing invitations or client authorizations. Only the host can approve
+    // a pairing, verify client signatures and mint the session credential.
+    fn relay_pair_tag(&self, kind: &str, host: &str, user: &str, nonce: &str) -> String {
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.relay_device_key())
+            .expect("HMAC accepts a 32-byte key");
+        mac.update(format!("naro-pair-route-v1\0{kind}\0{host}\0{user}\0{nonce}").as_bytes());
+        URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+    }
+
+    fn pair_id(&self, kind: &str, host: &str, user: &str, nonce: String) -> String {
+        if host == user {
+            nonce
+        } else {
+            let tag = self.relay_pair_tag(kind, host, user, &nonce);
+            format!("{nonce}~{tag}")
+        }
+    }
+
+    fn valid_pair_id(&self, kind: &str, host: &str, user: &str, id: &str) -> bool {
+        match id.split_once('~') {
+            Some((nonce, tag)) => constant_time_eq(
+                tag.as_bytes(),
+                self.relay_pair_tag(kind, host, user, nonce).as_bytes(),
+            ),
+            None => host == user,
         }
     }
 
     pub fn pair_challenge(
         &self,
-        owner_user_id: &str,
+        user_id: &str,
         req: PairChallengeRequest,
     ) -> Result<PairChallengeResponse, (StatusCode, &'static str)> {
         self.check_remote_rate_limit()?;
-        self.check_owner(owner_user_id)?;
+        let host = self
+            .owner_user_id()
+            .ok_or((StatusCode::FORBIDDEN, "目标电脑尚未绑定 Naro 账号"))?;
+        let direct = req.invite_id.is_empty() && req.invite_secret.is_empty();
+        if direct && host != user_id {
+            return Err((StatusCode::FORBIDDEN, "请使用目标电脑生成的一次性邀请链接"));
+        }
 
         let (alg, pub_bytes) = validate_public_key(&req.public_key_alg, &req.public_key)?;
         let client_name = sanitize_name(&req.client_name, "未知设备");
@@ -605,7 +640,6 @@ impl Auth {
 
         let mut state = self.pairing.lock().unwrap();
         self.cleanup_pairing_locked(&mut state);
-        let direct = req.invite_id.is_empty() && req.invite_secret.is_empty();
         let invite_id = if direct {
             if let Some(existing) = &state.invite
                 && matches!(existing.state, InviteState::PendingApproval(_))
@@ -617,7 +651,11 @@ impl Auth {
             }
             String::new()
         } else {
-            let Some(invite) = &state.invite else {
+            let Some(invite) = state
+                .invite
+                .as_ref()
+                .filter(|invite| invite.host_user_id.as_deref() == Some(host.as_str()))
+            else {
                 return Err((
                     StatusCode::FORBIDDEN,
                     "目标电脑当前未开启添加设备窗口，请先在目标电脑点击「添加设备」",
@@ -637,11 +675,12 @@ impl Auth {
             invite.invite_id.clone()
         };
 
-        let request_id = hex_lower(
+        let nonce = hex_lower(
             &self
                 .random_bytes(16)
                 .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "无法生成请求标识"))?,
         );
+        let request_id = self.pair_id("request", &host, user_id, nonce);
         let challenge_nonce = URL_SAFE_NO_PAD.encode(
             self.random_bytes(32)
                 .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "无法生成配对挑战"))?,
@@ -651,7 +690,7 @@ impl Auth {
             request_id.clone(),
             PendingChallenge {
                 invite_id,
-                owner_user_id: owner_user_id.to_owned(),
+                user_id: user_id.to_owned(),
                 client_name,
                 client_type,
                 public_key_alg: alg.to_owned(),
@@ -672,11 +711,14 @@ impl Auth {
 
     pub fn pair_submit(
         &self,
-        owner_user_id: &str,
+        user_id: &str,
         req: PairSubmitRequest,
     ) -> Result<PairSubmitResponse, (StatusCode, &'static str)> {
         self.check_remote_rate_limit()?;
-        self.check_owner(owner_user_id)?;
+        let host = self
+            .owner_user_id()
+            .filter(|host| self.valid_pair_id("request", host, user_id, &req.request_id))
+            .ok_or((StatusCode::FORBIDDEN, "账号与配对请求不匹配"))?;
 
         let sig_bytes = URL_SAFE_NO_PAD
             .decode(req.signature.trim())
@@ -689,7 +731,7 @@ impl Auth {
         let Some(challenge) = state.challenges.remove(&req.request_id) else {
             return Err((StatusCode::UNAUTHORIZED, "配对挑战已失效，请重试"));
         };
-        if challenge.owner_user_id != owner_user_id || challenge.invite_id != req.invite_id {
+        if challenge.user_id != user_id || challenge.invite_id != req.invite_id {
             return Err((StatusCode::FORBIDDEN, "配对请求与挑战不匹配"));
         }
 
@@ -715,7 +757,7 @@ impl Auth {
         let pending_pairing = PendingPairing {
             request_id: req.request_id.clone(),
             invite_id: challenge.invite_id.clone(),
-            owner_user_id: challenge.owner_user_id,
+            user_id: challenge.user_id,
             client_name: challenge.client_name,
             client_type: challenge.client_type,
             public_key_alg: challenge.public_key_alg,
@@ -738,6 +780,7 @@ impl Auth {
             state.invite = Some(ActiveInvite {
                 invite_id: String::new(),
                 invite_secret: String::new(),
+                host_user_id: Some(host),
                 expires_at_instant: Instant::now()
                     + Duration::from_secs(DEFAULT_PAIRING_WINDOW_SECS),
                 expires_at_unix: now() + DEFAULT_PAIRING_WINDOW_SECS,
@@ -745,7 +788,11 @@ impl Auth {
             });
         } else {
             // Invite-bound request: atomically transition Open -> PendingApproval so at most ONE concurrent client wins.
-            let Some(invite) = state.invite.as_mut() else {
+            let Some(invite) = state
+                .invite
+                .as_mut()
+                .filter(|invite| invite.host_user_id.as_deref() == Some(host.as_str()))
+            else {
                 return Err((StatusCode::GONE, "配对邀请已关闭或过期"));
             };
             if !constant_time_eq(invite.invite_id.as_bytes(), req.invite_id.as_bytes())
@@ -773,10 +820,15 @@ impl Auth {
 
     /// MUST ONLY be called from local target desktop UI (never exposed to remote clients).
     pub fn approve_pending_pairing(&self, request_id: &str) -> Result<AuthorizedClient, String> {
+        let host = self.owner_user_id().ok_or("目标电脑尚未绑定 Naro 账号")?;
         let pending = {
             let mut state = self.pairing.lock().unwrap();
             self.cleanup_pairing_locked(&mut state);
-            let Some(invite) = state.invite.as_mut() else {
+            let Some(invite) = state
+                .invite
+                .as_mut()
+                .filter(|invite| invite.host_user_id.as_deref() == Some(host.as_str()))
+            else {
                 return Err("当前没有待确认的配对请求或邀请已过期".into());
             };
             let matches = matches!(
@@ -796,12 +848,17 @@ impl Auth {
 
         let ts = now();
         let client = AuthorizedClient {
-            client_id: uuid::Uuid::new_v4().to_string(),
+            client_id: self.pair_id(
+                "client",
+                &host,
+                &pending.user_id,
+                uuid::Uuid::new_v4().to_string(),
+            ),
             name: pending.client_name.clone(),
             client_type: pending.client_type.clone(),
             public_key_alg: pending.public_key_alg.clone(),
             public_key: pending.public_key_b64.clone(),
-            owner_user_id: pending.owner_user_id.clone(),
+            owner_user_id: pending.user_id.clone(),
             authorized_at: ts,
             last_used_at: ts,
             status: "active".into(),
@@ -818,7 +875,7 @@ impl Auth {
         state.completed.insert(
             pending.request_id,
             CompletedPairing {
-                owner_user_id: pending.owner_user_id,
+                user_id: pending.user_id,
                 public_key_alg: pending.public_key_alg,
                 public_key_bytes: pending.public_key_bytes,
                 outcome: PairingOutcome::Approved {
@@ -844,7 +901,7 @@ impl Auth {
                 state.completed.insert(
                     p.request_id,
                     CompletedPairing {
-                        owner_user_id: p.owner_user_id,
+                        user_id: p.user_id,
                         public_key_alg: p.public_key_alg,
                         public_key_bytes: p.public_key_bytes,
                         outcome: PairingOutcome::Denied,
@@ -865,11 +922,16 @@ impl Auth {
 
     pub fn pair_complete(
         &self,
-        owner_user_id: &str,
+        user_id: &str,
         req: PairCompleteRequest,
         secure: bool,
     ) -> Result<PairCompleteOutcome, (StatusCode, &'static str)> {
-        self.check_owner(owner_user_id)?;
+        if self
+            .owner_user_id()
+            .is_none_or(|host| !self.valid_pair_id("request", &host, user_id, &req.request_id))
+        {
+            return Err((StatusCode::FORBIDDEN, "账号与配对请求不匹配"));
+        }
         let current = now();
         if req.timestamp.abs_diff(current) > 120 {
             return Err((StatusCode::UNAUTHORIZED, "请求时间戳偏差过大"));
@@ -887,7 +949,7 @@ impl Auth {
             && let InviteState::PendingApproval(p) = &invite.state
             && p.request_id == req.request_id
         {
-            if p.owner_user_id != owner_user_id {
+            if p.user_id != user_id {
                 return Err((StatusCode::FORBIDDEN, "账号不匹配"));
             }
             verify_signature(&p.public_key_alg, &p.public_key_bytes, &msg, &sig_bytes)
@@ -900,7 +962,7 @@ impl Auth {
         let Some(completed) = state.completed.get(&req.request_id) else {
             return Err((StatusCode::GONE, "配对请求已过期或已取消"));
         };
-        if completed.owner_user_id != owner_user_id {
+        if completed.user_id != user_id {
             return Err((StatusCode::FORBIDDEN, "账号不匹配"));
         }
         verify_signature(
@@ -940,13 +1002,12 @@ impl Auth {
 
     pub fn renew_challenge(
         &self,
-        owner_user_id: &str,
+        user_id: &str,
         req: RenewChallengeRequest,
     ) -> Result<RenewChallengeResponse, (StatusCode, &'static str, &'static str)> {
         self.check_remote_rate_limit()
             .map_err(|(s, m)| (s, "rate_limited", m))?;
-        self.check_owner(owner_user_id)
-            .map_err(|(s, m)| (s, "owner_mismatch", m))?;
+        self.check_client_account(user_id, &req.client_id)?;
 
         let client = {
             let store = self.clients.lock().unwrap();
@@ -966,7 +1027,7 @@ impl Auth {
                 "此设备已被目标电脑撤销授权",
             ));
         }
-        if client.owner_user_id != owner_user_id {
+        if client.owner_user_id != user_id {
             return Err((
                 StatusCode::FORBIDDEN,
                 "owner_mismatch",
@@ -995,7 +1056,7 @@ impl Auth {
             challenge_id.clone(),
             RenewChallenge {
                 client_id: client.client_id,
-                owner_user_id: owner_user_id.to_owned(),
+                user_id: user_id.to_owned(),
                 nonce: nonce.clone(),
                 expires_at: Instant::now() + Duration::from_secs(RENEW_CHALLENGE_TTL_SECS),
             },
@@ -1009,14 +1070,13 @@ impl Auth {
 
     pub fn renew_complete(
         &self,
-        owner_user_id: &str,
+        user_id: &str,
         req: RenewCompleteRequest,
         secure: bool,
     ) -> Result<(String, String, u64), (StatusCode, &'static str, &'static str)> {
         self.check_remote_rate_limit()
             .map_err(|(s, m)| (s, "rate_limited", m))?;
-        self.check_owner(owner_user_id)
-            .map_err(|(s, m)| (s, "owner_mismatch", m))?;
+        self.check_client_account(user_id, &req.client_id)?;
 
         let challenge = {
             let mut state = self.pairing.lock().unwrap();
@@ -1030,7 +1090,7 @@ impl Auth {
                 "续期挑战已过期，请重试",
             ));
         };
-        if challenge.client_id != req.client_id || challenge.owner_user_id != owner_user_id {
+        if challenge.client_id != req.client_id || challenge.user_id != user_id {
             return Err((
                 StatusCode::FORBIDDEN,
                 "invalid_challenge",
@@ -1056,7 +1116,7 @@ impl Auth {
                 "此设备已被目标电脑撤销授权",
             ));
         }
-        if client.owner_user_id != owner_user_id {
+        if client.owner_user_id != user_id {
             return Err((
                 StatusCode::FORBIDDEN,
                 "owner_mismatch",
@@ -1092,6 +1152,22 @@ impl Auth {
     // Remote per-request verification & authoritative client management
     // -------------------------------------------------------------------------
 
+    fn check_client_account(
+        &self,
+        user_id: &str,
+        client_id: &str,
+    ) -> Result<(), (StatusCode, &'static str, &'static str)> {
+        if self
+            .owner_user_id()
+            .is_some_and(|host| self.valid_pair_id("client", &host, user_id, client_id))
+        {
+            Ok(())
+        } else {
+            let error = RemoteAuthError::OwnerMismatch;
+            Err((StatusCode::FORBIDDEN, error.code(), error.message()))
+        }
+    }
+
     fn mint_remote_token(&self, client: &AuthorizedClient) -> (String, u64) {
         let expires = now() + LIFETIME;
         let nonce = uuid::Uuid::new_v4().simple();
@@ -1112,14 +1188,6 @@ impl Auth {
         headers: &HeaderMap,
         presented_user_id: &str,
     ) -> Result<String, RemoteAuthError> {
-        let bound_owner = self.owner_user_id();
-        if bound_owner
-            .as_deref()
-            .is_none_or(|owner| !constant_time_eq(owner.as_bytes(), presented_user_id.as_bytes()))
-        {
-            return Err(RemoteAuthError::OwnerMismatch);
-        }
-
         let Some(value) = extract_cookie(headers, REMOTE_COOKIE_V2) else {
             if extract_cookie(headers, LOCAL_COOKIE).is_some() {
                 return Err(RemoteAuthError::ReauthRequired);
@@ -1134,6 +1202,8 @@ impl Auth {
             return Err(RemoteAuthError::PairingRequired);
         }
         let client_id = parts[1];
+        self.check_client_account(presented_user_id, client_id)
+            .map_err(|_| RemoteAuthError::OwnerMismatch)?;
         let Ok(epoch) = parts[2].parse::<u64>() else {
             return Err(RemoteAuthError::PairingRequired);
         };

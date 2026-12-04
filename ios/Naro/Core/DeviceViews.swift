@@ -24,17 +24,9 @@ struct PairingHome: View {
                     Text(language("连接你的电脑", "Connect your computer", "コンピュータに接続"))
                         .font(.system(.largeTitle, design: .default, weight: .bold))
                         .accessibilityAddTraits(.isHeader)
-                    Text(directory.account == nil
-                         ? language(
-                            "登录你的 Naro 账号以访问名下远程电脑；首次控制新电脑时，需要在目标电脑本机点击确认。",
-                            "Sign in to your Naro account to reach your computers. First-time control requires local confirmation on the target computer.",
-                            "Naro アカウントにログインして自分の PC に接続します。初回接続時は対象 PC での承認が必要です。"
-                         )
-                         : language(
-                            "点击下方电脑即可连接；首次连接会在目标电脑弹出授权确认。",
-                            "Tap a computer below to connect. First-time access prompts for confirmation on that computer.",
-                            "下のコンピューターをタップして接続します。初回は接続先 PC で承認ダイアログが表示されます。"
-                         ))
+                    Text(language(directory.account == nil
+                        ? "登录 Naro 后，可以连接名下电脑或使用邀请链接添加其他电脑。"
+                        : "从列表选择电脑，或用邀请链接添加其他电脑。首次配对需在目标电脑确认。"))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 }
@@ -359,21 +351,27 @@ private struct DeviceRows: View {
             if directory.account != nil {
                 CloudDeviceListHeader(directory: directory, retryDevice: $retryDevice, issue: $issue)
             }
-            let rows = directory.listedDevices
-            if !rows.isEmpty {
-                VStack(spacing: 0) {
-                    ForEach(rows) { row in
-                        deviceRow(row)
-                        if row.id != rows.last?.id { Divider().padding(.leading, 44) }
+            let devices = directory.listedDevices
+            if !devices.isEmpty {
+                ForEach([true, false], id: \.self) { owned in
+                    let rows = devices.filter { $0.owned == owned }
+                    if !rows.isEmpty {
+                        if directory.account != nil {
+                            Text(owned ? language("我的电脑") : language("其他电脑"))
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                        VStack(spacing: 0) {
+                            ForEach(rows) { row in
+                                deviceRow(row)
+                                if row.id != rows.last?.id { Divider().padding(.leading, 44) }
+                            }
+                        }
+                        .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 20, style: .continuous))
                     }
                 }
-                .background(Color(uiColor: .secondarySystemGroupedBackground), in: .rect(cornerRadius: 20, style: .continuous))
             } else if directory.account != nil, !directory.cloudRefreshing, !directory.cloudRefreshFailed {
-                Text(language(
-                    "暂无已绑定电脑。请在目标电脑打开 Naro 并登录同一账号。",
-                    "No linked computers yet. Open Naro on your computer and sign in with the same account.",
-                    "紐付けられた PC がありません。接続先 PC で Naro を開き、同じアカウントでログインしてください。"
-                ))
+                Text(language("暂无可连接的电脑。可以用邀请链接添加。"))
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .padding(16)
@@ -408,9 +406,11 @@ private struct DeviceRows: View {
                 Image(systemName: "desktopcomputer").foregroundStyle(online ? Color.accentColor : .secondary)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(row.device.title(language)).font(.body.weight(.medium))
-                    Text(language(online ? "在线" : "离线"))
-                        .font(.caption)
-                        .foregroundStyle(online ? .green : .secondary)
+                    if row.owned || online {
+                        Text(language(online ? "在线" : "离线"))
+                            .font(.caption)
+                            .foregroundStyle(online ? .green : .secondary)
+                    }
                 }
                 Spacer()
                 if selected {

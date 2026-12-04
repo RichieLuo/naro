@@ -217,6 +217,7 @@ struct Desktop {
     remote: Option<RemoteClient>,
     local_view: Option<SavedView>,
     inactive_devices: HashMap<String, (RemoteClient, SavedView)>,
+    shared_computers: HashMap<String, account::SharedComputer>,
     workspace_epoch: u64,
     gateway: Gateway,
     collaborations: collaboration::Collaborations,
@@ -357,6 +358,10 @@ impl Desktop {
             remote: None,
             local_view: None,
             inactive_devices: Default::default(),
+            shared_computers: saved_account
+                .as_ref()
+                .map(account::saved_shared_computers)
+                .unwrap_or_default(),
             workspace_epoch: 0,
             gateway,
             collaborations: collaboration::Collaborations::default(),

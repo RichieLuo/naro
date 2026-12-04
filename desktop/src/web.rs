@@ -1019,6 +1019,7 @@ async fn pair_complete(
             Json(json!({
                 "status": "approved",
                 "paired": true,
+                "owned": web.auth.owner_user_id().as_deref() == Some(user_id),
                 "client_id": client_id,
                 "name": web.remote.device_name(),
                 "expires_at": expires_at,
@@ -1065,6 +1066,7 @@ async fn renew_complete(
         [(header::SET_COOKIE, set_cookie)],
         Json(json!({
             "paired": true,
+            "owned": web.auth.owner_user_id().as_deref() == Some(user_id),
             "client_id": client_id,
             "name": web.remote.device_name(),
             "expires_at": expires_at,

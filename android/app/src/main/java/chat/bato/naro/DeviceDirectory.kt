@@ -21,7 +21,7 @@ import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 
-data class DeviceRow(val address: String, val name: String, val online: Boolean = false)
+data class DeviceRow(val address: String, val name: String, val online: Boolean = false, val owned: Boolean = true)
 
 internal val providerNames =
     linkedMapOf("google" to "Google", "github" to "GitHub", "apple" to "Apple", "x" to "X")
@@ -114,13 +114,13 @@ class DeviceDirectory(context: Context) {
         return (0 until array.length()).mapNotNull { i ->
             val row = array.optJSONObject(i) ?: return@mapNotNull null
             val link = PairingLink.parse(row.optString("address")) ?: return@mapNotNull null
-            DeviceRow(link.address, row.optString("name"))
+            DeviceRow(link.address, row.optString("name"), owned = row.optBoolean("owned", true))
         }
     }
 
     private fun persist() {
         val array = JSONArray()
-        saved.forEach { array.put(json("address" to it.address, "name" to it.name)) }
+        saved.forEach { array.put(json("address" to it.address, "name" to it.name, "owned" to it.owned)) }
         prefs.edit().putString("devices", array.toString()).apply()
     }
 
@@ -435,14 +435,15 @@ class DeviceDirectory(context: Context) {
         }
     }
 
-    private fun choose(api: NaroApi, name: String, id: String? = null) {
+    private fun choose(api: NaroApi, name: String, id: String? = null, owned: Boolean = true) {
         require(api.paired) { "电脑没有完成配对" }
         val address = api.address
         val label =
             name.ifBlank {
                 devices.find { it.address == address }?.name ?: Uri.parse(address).host.orEmpty()
             }
-        val selected = DeviceRow(address, label, true)
+        val selected = DeviceRow(address, label, true, owned)
+        if (!owned) cloud = cloud.filterNot { it.address == address }
         saved = if (saved.any { it.address == address }) {
             saved.map { if (it.address == address) selected else it }
         } else saved + selected
@@ -491,19 +492,25 @@ class DeviceDirectory(context: Context) {
         }
         val session = account
         require(session?.optString("relay") == link.origin) { "请先登录目标电脑所属中继的 Naro 账号。" }
-        val name = devices.find { it.address == link.address }?.name.orEmpty()
+        val known = devices.find { it.address == link.address }
+        val name = known?.name.orEmpty()
         if (link.inviteId == null) {
-            val access = api.get("/access")
+            val access = try {
+                api.get("/access")
+            } catch (error: NaroHttpError) {
+                if (error.status != 404 || known?.owned != false) throw error
+                null // A saved shared computer may need renewal before /access is available.
+            }
             cloud =
                 cloud.map {
-                    if (it.address == link.address) it.copy(online = access.optBoolean("online"))
+                    if (it.address == link.address && access != null) it.copy(online = access.optBoolean("online"))
                     else it
                 }
-            require(access.optBoolean("online")) { "目标电脑未连接，请在目标电脑上打开 Naro。" }
-            if (api.paired && access.optBoolean("paired")) {
+            require(access?.optBoolean("online") != false) { "目标电脑未连接，请在目标电脑上打开 Naro。" }
+            if (api.paired && access != null && access.optBoolean("paired")) {
                 try {
                     api.get("/activity")
-                    choose(api, access.optString("name", name))
+                    choose(api, access.optString("name", name), owned = access.optBoolean("owned", known?.owned ?: true))
                     return
                 } catch (e: NaroHttpError) {
                     if (e.status != 401) throw e
@@ -527,7 +534,7 @@ class DeviceDirectory(context: Context) {
                                 "signature" to proof,
                             ),
                         )
-                    choose(api, res.optString("name", name), clientId)
+                    choose(api, res.optString("name", name), clientId, res.optBoolean("owned", known?.owned ?: true))
                     return
                 } catch (e: NaroHttpError) {
                     if (
@@ -539,6 +546,7 @@ class DeviceDirectory(context: Context) {
                     prefs.edit().remove("client:${link.address}").apply()
                 }
             }
+            require(known?.owned != false) { "请粘贴目标电脑「添加设备」生成的完整邀请链接。" }
         }
         val invite = link.inviteId.orEmpty()
         val secret = link.secret.orEmpty()
@@ -591,7 +599,7 @@ class DeviceDirectory(context: Context) {
             if (result.optString("status") == "pending") continue
             currentCoroutineContext().ensureActive()
             require(account === session) { "登录校验失败。" }
-            choose(api, result.optString("name", name), result.getString("client_id"))
+            choose(api, result.optString("name", name), result.getString("client_id"), result.optBoolean("owned", true))
             return
         }
         throw IOException("等待目标电脑确认超时，请重试。")
@@ -611,7 +619,7 @@ class DeviceDirectory(context: Context) {
                     try {
                         current.post("/logout")
                     } catch (e: NaroHttpError) {
-                        if (e.status != 401) throw e
+                        if (e.status != 401 && e.status != 404) throw e
                     }
                     current.forget()
                     prefs.edit().remove("client:${current.address}").remove("selected").apply()

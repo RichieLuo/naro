@@ -16,7 +16,7 @@ pub(in crate::desktop) enum DeviceTab {
 impl DeviceTab {
     pub(super) fn label(self) -> &'static str {
         match self {
-            Self::Connect => "连接其他电脑",
+            Self::Connect => "连接电脑",
             Self::PairThisComputer => "让其他设备连本机",
         }
     }
@@ -26,6 +26,7 @@ pub(super) struct DeviceChoice<'a> {
     pub(super) name: &'a str,
     pub(super) address: String,
     pub(super) online: Option<bool>,
+    pub(super) owned: bool,
 }
 
 impl PairingQr {
@@ -179,6 +180,9 @@ impl Desktop {
         let Some(account) = self.gateway.remote_account() else {
             return Vec::new();
         };
+        let Ok(relay_url) = crate::web::normalize_relay_url(&account.relay_url) else {
+            return Vec::new();
+        };
         let current = self.remote.as_ref().map(RemoteClient::address);
         let mut seen_ids = HashSet::new();
         let mut seen_addresses = HashSet::new();
@@ -198,6 +202,9 @@ impl Desktop {
             let Ok(address) = crate::web::device_url(&device.device_url) else {
                 continue;
             };
+            if address.origin().ascii_serialization() != relay_url {
+                continue;
+            }
             let address = address.to_string();
             if seen_addresses.insert(address.clone()) {
                 let online = if current == Some(address.as_str()) {
@@ -209,6 +216,7 @@ impl Desktop {
                     name: &device.name,
                     address,
                     online: Some(online),
+                    owned: true,
                 });
             }
         }
@@ -219,6 +227,7 @@ impl Desktop {
                 name: device.name(),
                 address: device.address().to_owned(),
                 online: Some(self.remote_error.is_none()),
+                owned: device.owned(),
             });
         }
         for (address, (remote, _)) in &self.inactive_devices {
@@ -227,6 +236,17 @@ impl Desktop {
                     name: remote.name(),
                     address: address.clone(),
                     online: None,
+                    owned: remote.owned(),
+                });
+            }
+        }
+        for (address, device) in &self.shared_computers {
+            if seen_addresses.insert(address.clone()) {
+                choices.push(DeviceChoice {
+                    name: &device.name,
+                    address: address.clone(),
+                    online: None,
+                    owned: false,
                 });
             }
         }
@@ -843,8 +863,9 @@ impl Desktop {
             });
             if return_to_local {
                 self.return_to_local(ui.ctx());
+                return;
             }
-            return;
+            ui.add_space(8.);
         }
         if self.gateway.remote_account().is_none() {
             self.render_login_gate(ui, "连接前请登录 Naro");
@@ -881,36 +902,45 @@ impl Desktop {
                     Label::new(RichText::new(language.text(error)).color(palette.danger)).wrap(),
                 );
             }
-            if devices.is_empty() {
-                if self.account_info.is_some() {
-                    if self.account_error.is_none() {
+            for (owned, title) in [(true, "我的电脑"), (false, "其他电脑")] {
+                let mut group = devices
+                    .iter()
+                    .filter(|device| device.owned == owned)
+                    .peekable();
+                if !owned && group.peek().is_none() {
+                    continue;
+                }
+                ui.add_space(8.);
+                ui.label(
+                    RichText::new(language.text(title))
+                        .size(13.)
+                        .color(palette.muted),
+                );
+                if group.peek().is_none() {
+                    if self.account_loading.is_some() && self.account_info.is_none() {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(language.text("正在加载电脑…"));
+                        });
+                    } else if self.account_info.is_some() && self.account_error.is_none() {
                         ui.label(
-                            RichText::new(
-                                language.text(
-                                    "在另一台电脑打开 Naro，登录同一账号后，它就会出现在这里。",
-                                ),
-                            )
-                            .size(13.)
-                            .color(palette.muted),
+                            language
+                                .text("在另一台电脑打开 Naro，登录同一账号后，它就会出现在这里。"),
                         );
                     }
-                } else if self.account_loading.is_some() {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(
-                            RichText::new(language.text("正在加载电脑…")).color(palette.muted),
-                        );
-                    });
                 }
-            } else {
-                for device in devices {
+                for device in group {
                     ui.add_space(3.);
                     ui.separator();
                     ui.horizontal(|ui| {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui
                                 .add_enabled(
-                                    can_switch && device.online.unwrap_or(true),
+                                    can_switch
+                                        && device.online.unwrap_or(true)
+                                        && self.remote.as_ref().is_none_or(|current| {
+                                            current.address() != device.address
+                                        }),
                                     Button::new(language.text("连接")).min_size(vec2(64., 32.)),
                                 )
                                 .clicked()
@@ -1141,7 +1171,7 @@ pub(super) fn invite_card(ui: &mut Ui, qr: Option<&egui::TextureHandle>, link: &
                 ui.add(
                     Label::new(
                         RichText::new(language.text(
-                            "在另一台设备登录同一账号，扫码或粘贴邀请链接，然后回到本机点击「允许」。",
+                            "对方登录自己的 Naro 账号，扫码或粘贴邀请链接。请在本机核对验证码并点击「允许」。",
                         ))
                         .size(13.)
                         .color(palette.muted),

@@ -340,6 +340,7 @@ button.primary, button.secondary, .account-link-providers a {
 }
 #device-form label { font-size: .875rem; font-weight: 620; }
 .saved-devices { display: grid; gap: .35rem; max-height: 12rem; overflow: auto; }
+.device-group-title { margin: .35rem 0 0; color: var(--muted); font-size: .8rem; font-weight: 600; }
 .saved-device {
   display: flex; align-items: center; justify-content: space-between; gap: .5rem; min-height: 44px;
   padding: .55rem .75rem; border-radius: 10px; color: var(--ink); background: var(--canvas);

@@ -457,7 +457,7 @@ func (s *pgRelayStore) TouchDevice(deviceID, name string) {
 	}
 }
 
-func (s *pgRelayStore) GetDeviceOwnedBy(deviceID, userID string) (DeviceRecord, bool) {
+func (s *pgRelayStore) GetDevice(deviceID string) (DeviceRecord, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), pgQueryTimeout)
 	defer cancel()
 
@@ -465,8 +465,8 @@ func (s *pgRelayStore) GetDeviceOwnedBy(deviceID, userID string) (DeviceRecord, 
 	err := s.pool.QueryRow(ctx, `
 		SELECT device_id, user_id, name, relay_token_hash, created_at, last_seen_at, revoked_at
 		FROM naro_devices
-		WHERE device_id = $1 AND user_id = $2 AND revoked_at = 0
-	`, deviceID, userID).Scan(
+		WHERE device_id = $1 AND revoked_at = 0
+	`, deviceID).Scan(
 		&rec.DeviceID,
 		&rec.UserID,
 		&rec.Name,

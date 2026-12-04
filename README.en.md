@@ -245,7 +245,7 @@ naro.example.com {
 
 1. **Enable remote access & link the host.** On the host computer, open **Device connection → Pair this computer**, review the relay server URL and plaintext forwarding notice, and sign in with **Google, GitHub, Apple, or X**. Once signed in, the host registers an independent, revocable per-device relay credential and opens a single outbound WSS connection. A pre-login **Data & privacy** link is shown next to the sign-in buttons.
 2. **Open a short-lived pairing window.** Pairing is closed by default. Click **Add device** on the host to create a single 2-minute high-entropy one-time invite (invalidated immediately when closed, cancelled, expired, or restarted), usable via QR code or copyable full invite link.
-3. **Approve the new client locally.** On your phone browser, iOS or Android app, or another computer's Naro desktop app, sign in with the same account and scan or paste the invite. Match the 6-digit verification code on the host and click **Allow** to bind the client's public key. Subsequent reconnects work seamlessly without re-approving. Account sign-in alone cannot control an already-linked computer.
+3. **Approve the new client locally.** The recipient signs in to their own Naro account on the same relay and scans or pastes the invite. Match the six-digit verification code on the host and click **Allow** to authorize the client. The client can reuse that approval when reconnecting. Computers under the signed-in account appear in **My computers**. Computers added by invite from another account appear in **Other computers** on the paired client.
 4. **Manage authorized devices & live revocation.** Under **Device connection → Pair this computer → Authorized devices**, inspect each client's name, authorization time, last-used time, and status, and **Revoke** one device or **Revoke all**. Revocation immediately blocks new requests, renewals, and reconnects, closes active SSE streams and in-flight requests, cancels pending queued messages and approvals, and requests stop on running tasks (already-written local files or completed Git actions cannot be rolled back). **Sign out** and **Revoke** are separate actions: signing out never affects the local workbench, and revoking a lost phone leaves other authorized devices working.
 
 > **Migrating from older versions:** Remote access no longer accepts shared `NARO_RELAY_TOKEN`, legacy 8-digit remote pairing codes, or legacy remote cookies. If `NAROLINK_RELAY_TOKEN` is still present in the environment, Naro disables remote access safely and prompts you to sign in and re-pair; local projects and session history remain intact. `NAROLINK_DEVICE_NAME` still overrides the displayed computer name.
@@ -254,7 +254,7 @@ naro.example.com {
 
 Naro for iOS uses SwiftUI and requires iOS 17 or later. Open `ios/Naro.xcodeproj` in Xcode and select the **Naro** scheme and a simulator. To install on a physical device, select your Apple Developer team in **Signing & Capabilities**.
 
-Sign in with the same account (Google, GitHub, Apple, or X) via the system authentication sheet, tap **Scan to connect** to scan the one-time QR code under **Device connection → Pair this computer → Add device** on the host (or paste the full invite link), then confirm the verification code on the host computer. The client keypair and account session are stored in the iOS Keychain, and **Settings → Sign-in & privacy** provides sign-out and cloud account deletion.
+Sign in to Naro (Google, GitHub, Apple, or X) via the system authentication sheet, tap **Scan to connect** to scan the one-time QR code under **Device connection → Pair this computer → Add device** on the host (or paste the full invite link), then confirm the verification code on the host computer. The client keypair and account session are stored in the iOS Keychain, and **Settings → Sign-in & privacy** provides sign-out and cloud account deletion.
 
 Run the iOS UI test with the project’s Go relay, Rust desktop service, and mock CLIs. Pass the ID of a dedicated simulator. The test creates temporary pairings there.
 
@@ -272,7 +272,7 @@ Naro for Android uses Kotlin and Jetpack Compose and supports Android 8.0 or lat
 (cd android && ./gradlew :app:assembleDebug)
 ```
 
-Install `android/app/build/outputs/apk/debug/app-debug.apk`, sign in to the same relay and account as the host, and approve the pairing request on that computer. Long-press the Naro launcher icon and choose **Devices** to scan or paste an invite.
+Install `android/app/build/outputs/apk/debug/app-debug.apk`, sign in to Naro on the host computer's relay, and approve the pairing request on that computer. Long-press the Naro launcher icon and choose **Devices** to scan or paste an invite.
 
 Run the pairing, sidebar gesture, appearance and message round-trip checks on a dedicated emulator.
 

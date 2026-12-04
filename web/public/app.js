@@ -103,6 +103,7 @@ const scanStatus = $("scan-status");
 const privacyDialog = $("privacy-dialog");
 const agentDialog = $("agent-detail");
 const clientIdsKey = "narolink.client-ids.v2";
+const pendingInviteKey = "narolink.pending-invite:" + deviceScope;
 let remoteRelayMode = false;
 let cloudAccount = null;
 let configuredProviders = null;
@@ -138,6 +139,7 @@ function updateGateMode() {
   const showRemotePair = remoteRelayMode && !!cloudAccount;
   loginSection.hidden = !showLogin;
   remoteSection.hidden = !showRemotePair;
+  $("remote-invite-controls").hidden = !showRemotePair;
   localSection.hidden = remoteRelayMode;
   if (gateActions) gateActions.hidden = showLogin;
   if (gateDevices) gateDevices.hidden = remoteRelayMode;
@@ -165,24 +167,24 @@ function renderAccountDevices(devices = []) {
   const empty = $("account-devices-empty");
   if (!wrap || !list) return;
   wrap.hidden = false;
-  const rows = deviceRows(devices);
+  const rows = deviceRows(devices, new Map(Array.from(sharedDevices(), ([path, device]) => [path, device.name])));
   if (!rows.size) {
     list.replaceChildren();
     if (empty) empty.hidden = false;
     return;
   }
   if (empty) empty.hidden = true;
-  list.replaceChildren(...Array.from(rows, ([targetScope, dev]) => {
+  list.replaceChildren(...groupDeviceRows(rows, (targetScope, dev) => {
     const btn = element("button", displayDeviceName(dev.name, targetScope), "saved-device");
     btn.type = "button";
-    btn.disabled = !dev.online;
-    btn.append(element("small", t(dev.online ? "在线" : "离线")));
+    btn.disabled = dev.online === false;
+    if (dev.online !== null) btn.append(element("small", t(dev.online ? "在线" : "离线")));
     btn.addEventListener("click", async () => {
       if (targetScope === deviceScope) {
         if (await tryRenewAuthorizedClient()) return;
-        await startRemoteInvitePairing({scope: deviceScope, invite_id: "", invite_secret: ""});
+        if (dev.owned) await startRemoteInvitePairing({scope: deviceScope, invite_id: "", invite_secret: ""});
       } else {
-        location.assign(`${targetScope}#connect`);
+        location.assign(dev.owned ? `${targetScope}#connect` : targetScope);
       }
     });
     return btn;
@@ -319,6 +321,7 @@ function cancelRemotePairing() {
   }
   $("pair-verify-card").hidden = true;
   if ($("account-devices-wrap")) $("account-devices-wrap").hidden = false;
+  $("remote-invite-controls").hidden = !remoteRelayMode || !cloudAccount;
 }
 
 async function startRemoteInvitePairing(parsed) {
@@ -332,6 +335,7 @@ async function startRemoteInvitePairing(parsed) {
     return true;
   }
   const encoder = new TextEncoder();
+  const userId = cloudAccount?.user_id;
   notice(pairNotice, "");
   try {
     const kp = await getOrCreateWebKeypair();
@@ -354,9 +358,11 @@ async function startRemoteInvitePairing(parsed) {
       invite_secret: parsed.invite_secret,
       signature,
     });
+    if (cloudAccount?.user_id !== userId) return false;
     setText($("pair-verify-code"), req.verification_code);
     $("pair-verify-card").hidden = false;
     if ($("account-devices-wrap")) $("account-devices-wrap").hidden = true;
+    $("remote-invite-controls").hidden = true;
 
     const session = {cancelled: false, timer: null};
     activePairingPoll = session;
@@ -370,16 +376,16 @@ async function startRemoteInvitePairing(parsed) {
           timestamp: ts,
           signature: compSig,
         });
-        if (session.cancelled) return;
+        if (session.cancelled || cloudAccount?.user_id !== userId) return;
         if (res.status === "pending") {
           session.timer = setTimeout(poll, 1200);
           return;
         }
         cancelRemotePairing();
-        if (res.client_id) rememberClientId(deviceScope, res.client_id);
+        if (res.owned !== false && res.client_id) rememberClientId(deviceScope, res.client_id);
         if (!paired) forgetHistory();
         forgetModelCatalogs();
-        setPaired(true, res.name);
+        setPaired(true, res.name, res.owned !== false, res.client_id);
       } catch (problem) {
         if (session.cancelled) return;
         cancelRemotePairing();
@@ -396,7 +402,8 @@ async function startRemoteInvitePairing(parsed) {
 }
 
 async function tryRenewAuthorizedClient() {
-  const clientId = savedClientIds().get(deviceScope);
+  const shared = sharedDevices().get(deviceScope);
+  const clientId = shared?.clientId || savedClientIds().get(deviceScope);
   if (!clientId || !devicePrefix) return false;
   const deviceId = deviceScope.slice(9, -1);
   const encoder = new TextEncoder();
@@ -409,12 +416,13 @@ async function tryRenewAuthorizedClient() {
       signature: sig,
     });
     if (res.paired) {
-      setPaired(true, res.name);
+      setPaired(true, res.name, res.owned ?? !shared, clientId);
       return true;
     }
   } catch (problem) {
-    if (problem.code === "device_revoked" || problem.status === 401) {
-      rememberClientId(deviceScope, null);
+    if (["device_revoked", "pairing_required", "invalid_signature"].includes(problem.code)) {
+      if (shared) rememberDevice(null);
+      else rememberClientId(deviceScope, null);
       if (problem.code === "device_revoked") notice(pairNotice, problem.message);
     }
   }
@@ -478,9 +486,9 @@ function applyLanguage(selected) {
 function renderPairInstructions() {
   let source;
   if (remoteRelayMode && !cloudAccount) {
-    source = "登录你的 Naro 账号以访问名下远程电脑。";
+    source = "登录 Naro 后，可以连接名下电脑或使用邀请链接添加其他电脑。";
   } else if (remoteRelayMode) {
-    source = "点击下方电脑即可连接；首次连接会在目标电脑弹出授权确认。";
+    source = "从列表选择电脑，或用邀请链接添加其他电脑。首次配对需在目标电脑确认。";
   } else if ($("pair-submit").hidden) {
     source = "扫描电脑「设备连接」中的二维码，或从设备列表选择已配对的电脑。";
   } else {
@@ -542,7 +550,22 @@ function renderList(parent, items) {
   renderedLists.set(parent, next);
 }
 
-function savedDevices() {
+function sharedDevicesKey() {
+  return cloudAccount?.user_id ? `narolink.shared-devices:${cloudAccount.user_id}` : null;
+}
+
+function sharedDevices() {
+  const key = sharedDevicesKey();
+  if (!key) return new Map();
+  try {
+    return new Map(Object.entries(JSON.parse(localStorage.getItem(key) || "{}"))
+      .filter(([path, device]) => devicePath.test(path) && typeof device?.name === "string"));
+  } catch {
+    return new Map();
+  }
+}
+
+function savedOwnedDevices() {
   try {
     return new Map(Object.entries(JSON.parse(localStorage.getItem(devicesKey) || "{}"))
       .filter(([path, name]) => (path === "/" || devicePath.test(path)) && typeof name === "string"));
@@ -551,11 +574,35 @@ function savedDevices() {
   }
 }
 
-function rememberDevice(name) {
-  const devices = savedDevices();
-  if (name === null) devices.delete(deviceScope);
+function savedDevices() {
+  const owned = savedOwnedDevices();
+  if (cloudAccount?.user_id) {
+    const accountPaths = new Set((cloudAccount.devices || []).map(dev => `/devices/${dev.id}/`));
+    for (const path of owned.keys()) {
+      if (path !== "/" && !accountPaths.has(path)) owned.delete(path);
+    }
+  }
+  for (const [path, device] of sharedDevices()) owned.set(path, device.name);
+  return owned;
+}
+
+function rememberDevice(name, owned = true, clientId) {
+  const devices = savedOwnedDevices();
+  if (name === null || !owned) devices.delete(deviceScope);
   else devices.set(deviceScope, name);
   localStorage.setItem(devicesKey, JSON.stringify(Object.fromEntries(devices)));
+
+  const key = sharedDevicesKey();
+  if (key && devicePrefix) {
+    const shared = sharedDevices();
+    if (name === null || owned) shared.delete(deviceScope);
+    else {
+      shared.set(deviceScope, {name, clientId: clientId ?? shared.get(deviceScope)?.clientId});
+      cloudAccount.devices = (cloudAccount.devices || []).filter(device => `/devices/${device.id}/` !== deviceScope);
+    }
+    if (shared.size) localStorage.setItem(key, JSON.stringify(Object.fromEntries(shared)));
+    else localStorage.removeItem(key);
+  }
 }
 
 function deviceRows(accountDevices, saved = new Map()) {
@@ -563,13 +610,25 @@ function deviceRows(accountDevices, saved = new Map()) {
   for (const dev of accountDevices) {
     const path = `/devices/${dev.id}/`;
     if (devicePath.test(path) && !rows.has(path)) {
-      rows.set(path, {name: dev.name || saved.get(path) || defaultDeviceName(path), online: dev.online});
+      rows.set(path, {name: dev.name || saved.get(path) || defaultDeviceName(path), online: dev.online, owned: true});
     }
   }
+  const shared = sharedDevices();
   for (const [path, name] of saved) {
-    if (!rows.has(path)) rows.set(path, {name: name || defaultDeviceName(path), online: false});
+    const owned = !shared.has(path);
+    if (!rows.has(path)) rows.set(path, {name: name || defaultDeviceName(path), online: owned ? false : null, owned});
   }
   return rows;
+}
+
+function groupDeviceRows(rows, render) {
+  if (!remoteRelayMode) return Array.from(rows, ([path, device]) => render(path, device));
+  return [true, false].flatMap(owned => {
+    const group = Array.from(rows).filter(([, device]) => device.owned === owned);
+    if (!group.length) return [];
+    return [element("h3", t(owned ? "我的电脑" : "其他电脑"), "device-group-title"),
+      ...group.map(([path, device]) => render(path, device))];
+  });
 }
 
 function renderDeviceTabs() {
@@ -696,7 +755,7 @@ function showDevices() {
   const render = () => {
     const saved = savedDevices();
     const rows = deviceRows(cloudAccount?.devices || [], saved);
-    const devices = Array.from(rows, ([path, dev]) => {
+    const devices = groupDeviceRows(rows, (path, dev) => {
       const current = paired && path === deviceScope;
       const online = current ? !$("network-status").classList.contains("offline") : dev.online;
       const row = element(saved.has(path) || online ? "a" : "button", displayDeviceName(dev.name, path), "saved-device");
@@ -708,7 +767,7 @@ function showDevices() {
         if (!current) void switchDevice(path, saved.has(path) ? "" : "#connect");
       };
       if (current) row.setAttribute("aria-current", "page");
-      row.append(element("small", t(online ? "在线" : "离线")));
+      if (online !== null) row.append(element("small", t(online ? "在线" : "离线")));
       return row;
     });
     $("saved-devices").replaceChildren(...devices);
@@ -833,14 +892,14 @@ function syncHomeVisibility() {
   $("workspace").hidden = !paired || !settingsPage.hidden;
 }
 
-function setPaired(value, name) {
+function setPaired(value, name, owned = true, clientId) {
   paired = value;
   syncHomeVisibility();
   if (value) {
     restoreModelCatalogs();
     void openHistoryDatabase();
-    deviceName = name || deviceName || defaultDeviceName(deviceScope);
-    rememberDevice(deviceName);
+    deviceName = name || savedDevices().get(deviceScope) || deviceName || defaultDeviceName(deviceScope);
+    rememberDevice(deviceName, owned, clientId);
     setConnection(!$("network-status").classList.contains("offline"));
     notice(pairNotice, "");
     $("pair-code").value = "";
@@ -4133,6 +4192,7 @@ $("settings-logout").addEventListener("click", async event => {
     const resp = await fetch("/api/auth/logout", {method: "POST", cache: "no-store", headers: {"Content-Type": "application/json"}, body: "{}"});
     if (!resp.ok && resp.status !== 401) throw new Error();
     cloudAccount = null;
+    cancelRemotePairing();
     pendingAccountLink = null;
     closeSettings();
     setPaired(false);
@@ -4161,7 +4221,10 @@ $("settings-delete-submit").addEventListener("click", async () => {
     });
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) throw new Error(data.error || "删除账号失败");
+    const sharedKey = sharedDevicesKey();
+    if (sharedKey) localStorage.removeItem(sharedKey);
     cloudAccount = null;
+    cancelRemotePairing();
     localStorage.removeItem(clientIdsKey);
     closeSettings();
     setPaired(false);
@@ -4179,7 +4242,7 @@ $("device-close").addEventListener("click", () => deviceDialog.close());
 $("device-form").addEventListener("submit", event => {
   event.preventDefault();
   const url = connectionAddress($("device-address").value);
-  if (url && !url.hash) {
+  if (url && (!url.hash || parseV2Invite(url.href))) {
     navigateDevice(url);
     return;
   }
@@ -4336,13 +4399,14 @@ $("disconnect").addEventListener("click", async () => {
   try { await api("/logout", {}); }
   catch (problem) { notice($("device-notice"), problem.message); return; }
   rememberDevice(null);
+  rememberClientId(deviceScope, null);
   usageUI.rememberQuotaReset(null);
   deviceName = "";
   deviceDialog.close();
   setPaired(false);
 });
 window.addEventListener("storage", event => {
-  if (event.key !== devicesKey || !paired) return;
+  if (!paired || (event.key !== devicesKey && event.key !== sharedDevicesKey())) return;
   if (!savedDevices().has(deviceScope)) setPaired(false);
   else renderDeviceTabs();
 });
@@ -4432,6 +4496,10 @@ function takePairingCode() {
     history.replaceState(null, "", location.pathname + location.search);
     return {type: "invite", value: parseV2Invite(location.origin + location.pathname + "#invite=" + invite)};
   }
+  try {
+    const saved = sessionStorage.getItem(pendingInviteKey);
+    if (saved) return {type: "invite", value: parseV2Invite(saved)};
+  } catch {}
   const code = params.get("pair");
   if (code === null) return null;
   history.replaceState(null, "", location.pathname + location.search);
@@ -4518,32 +4586,29 @@ async function initialize(token = takePairingCode()) {
       updateGateMode();
       if (!cloudAccount) {
         if (token?.type === "invite" && token.value) {
-          // Preserve invite across OAuth redirect via return_to hash
-          const ret = encodeURIComponent(`${token.value.scope}#invite=v2.${token.value.invite_id}.${token.value.invite_secret}`);
-          for (const id of Object.keys(accountProviderNames)) {
-            const link = $("login-" + id);
-            if (link) link.href = `/api/auth/login/${id}?return_to=${ret}`;
-          }
+          // Keep the fragment on the client during OAuth.
+          try { sessionStorage.setItem(pendingInviteKey, token.value.url.href); } catch {}
         }
         return;
       }
-      if (accessResp.status === 404) {
-        notice(pairNotice, access.error || "找不到这台电脑，请从设备列表中选择。");
+      try { sessionStorage.removeItem(pendingInviteKey); } catch {}
+      if (token?.type === "invite" && token.value) {
+        await startRemoteInvitePairing(token.value);
         return;
       }
       if (access.paired) {
         setConnection(access.online !== false);
-        setPaired(true, access.name);
+        setPaired(true, access.name, access.owned !== false);
         return;
       }
       if (access.reauth_required) {
         notice(pairNotice, "旧版配对凭证已失效，请在目标电脑点击「添加设备」重新确认配对。");
       }
-      if (token?.type === "invite" && token.value) {
-        await startRemoteInvitePairing(token.value);
+      if (devicePrefix && access.online !== false && await tryRenewAuthorizedClient()) {
         return;
       }
-      if (devicePrefix && access.online !== false && await tryRenewAuthorizedClient()) {
+      if (accessResp.status === 404) {
+        if (!notices.has(pairNotice)) notice(pairNotice, access.error || "找不到这台电脑，请从设备列表中选择。");
         return;
       }
       if (devicePrefix && access.online !== false && location.hash === "#connect") {

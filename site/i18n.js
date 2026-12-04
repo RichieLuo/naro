@@ -122,7 +122,7 @@ window.NARO_I18N = {
 
     featPairTitle: "本机确认配对与设备撤销",
     featPairDesc:
-      "平时关闭配对。在目标电脑点击「添加设备」开启 2 分钟一次性高熵邀请，新客户端登录同一账号后扫码或粘贴邀请，经目标电脑核对验证码并点击「允许」才获得独立密钥授权，可随时单台或全部撤销。",
+      "在目标电脑点击「添加设备」，生成有效期 2 分钟的一次性邀请。对方登录自己的 Naro 账号后扫码或粘贴链接，再由目标电脑核对验证码并点击「允许」。可随时撤销设备授权。",
     pairCodeLabel: "两端核对码",
     pairCodeSub: "目标电脑本机点击允许，绑定客户端公钥并随时可撤销",
 
@@ -332,7 +332,7 @@ window.NARO_I18N = {
 
     featPairTitle: "Host-Confirmed Pairing & Instant Revocation",
     featPairDesc:
-      "Pairing is closed by default. Click Add device on your host to open a 2-minute one-time invite, sign in with the same account on your client, match the verification code, and approve locally to bind the client's public key. Revoke one or all clients anytime.",
+      "Click Add device on the host to create a one-time invite that expires in two minutes. The recipient signs in to their own Naro account and scans the QR code or pastes the link. Verify the code on the host, then click Allow. You can revoke device access at any time.",
     pairCodeLabel: "Verification Code",
     pairCodeSub: "Approved locally on host · bound to client key · revocable anytime",
 
@@ -542,7 +542,7 @@ window.NARO_I18N = {
 
     featPairTitle: "ローカル承認ペアリングと即時失効",
     featPairDesc:
-      "ペアリングは通常オフ。接続先 PC で「デバイスを追加」を押して 2 分限定のワンタイム招待を発行し、同じアカウントでログインした端末から読み取り、確認コードを照合して PC 側で「許可」すると公開鍵に紐付けて認証。1 台ずつまたは全端末をいつでも失効できます。",
+      "接続先 PC で「デバイスを追加」をクリックすると、2 分間有効なワンタイム招待が発行されます。相手は自分の Naro アカウントでログインし、QR コードを読み取るかリンクを貼り付けます。接続先 PC で確認コードを照合して「許可」をクリックしてください。アクセス権はいつでも取り消せます。",
     pairCodeLabel: "照合コード",
     pairCodeSub: "接続先 PC でローカル承認 · 端末公開鍵に紐付け · いつでも失効可能",
 

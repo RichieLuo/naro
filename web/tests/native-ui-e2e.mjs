@@ -102,6 +102,76 @@ async function checkDeviceList(browser) {
     assert.equal(await page.getByText(busyMessage, {exact: true}).count(), 0);
   } finally { await page.close(); }
 }
+
+async function checkSharedInvite(browser) {
+  const deviceId = "c".repeat(32);
+  const scope = `/devices/${deviceId}/`;
+  const inviteId = "d".repeat(32);
+  const secret = "s".repeat(43);
+  const clientId = "shared-client";
+  const page = await browser.newPage({serviceWorkers: "block", viewport: {width: 1280, height: 874}});
+  let user = null;
+  let approved = false;
+  let renewals = 0;
+  try {
+    await page.route("**/api/account", route => user
+      ? route.fulfill({json: {user_id: user, provider: "github", devices: [{id: "a".repeat(32), name: "My workstation", online: true}]}})
+      : route.fulfill({status: 401, json: {code: "login_required"}}));
+    await page.route("**/api/auth/providers", route => route.fulfill({json: {providers: [{id: "github", configured: true}]}}));
+    await page.route("**/api/auth/login/github?*", route => {
+      assert.equal(new URL(route.request().url()).searchParams.get("return_to"), scope);
+      user = "recipient";
+      return route.fulfill({status: 302, headers: {location: scope}});
+    });
+    await page.route(`**${scope}api/**`, async route => {
+      const endpoint = new URL(route.request().url()).pathname.slice(scope.length);
+      if (endpoint === "api/access") return route.fulfill({
+        status: user ? 404 : 401,
+        json: {code: user ? "device_not_found" : "login_required", protocol_version: 2},
+      });
+      if (endpoint === "api/pair/challenge") {
+        const body = route.request().postDataJSON();
+        assert.equal(body.invite_id, inviteId);
+        assert.equal(body.invite_secret, secret);
+        return route.fulfill({json: {device_id: deviceId, request_id: "request", challenge_nonce: "nonce"}});
+      }
+      if (endpoint === "api/pair/request") return route.fulfill({json: {request_id: "request", verification_code: "123-456"}});
+      if (endpoint === "api/pair/complete") return route.fulfill({json: approved
+        ? {status: "approved", owned: false, client_id: clientId, name: "Shared workstation"}
+        : {status: "pending"}});
+      if (endpoint === "api/auth/renew/challenge") {
+        assert.equal(user, "recipient");
+        assert.equal(route.request().postDataJSON().client_id, clientId);
+        return route.fulfill({json: {challenge_id: "renew", challenge_nonce: "nonce"}});
+      }
+      if (endpoint === "api/auth/renew") {
+        renewals++;
+        return route.fulfill({json: {paired: true, owned: false, name: "Shared workstation"}});
+      }
+      return route.fulfill({response: await route.fetch({url: `${origin}/${endpoint}`})});
+    });
+
+    await page.goto(`${origin}${scope}#invite=v2.${inviteId}.${secret}`);
+    await page.locator("#login-github").click();
+    await page.locator("#pair-verify-code").getByText("123-456", {exact: true}).waitFor();
+    approved = true;
+    await page.locator("#workspace").waitFor();
+    await page.locator("#switch-device").click();
+    assert.deepEqual(await page.locator("#saved-devices h3").allTextContents(), ["我的电脑", "其他电脑"]);
+    assert.equal(await page.locator("#saved-devices .saved-device").last().getAttribute("href"), scope);
+
+    await page.reload();
+    await page.locator("#workspace").waitFor();
+    assert.equal(renewals, 1);
+
+    user = "another-account";
+    await page.reload();
+    await page.locator("#invite-input").waitFor();
+    assert.equal(await page.locator("#account-devices-list").getByText("Shared workstation").count(), 0);
+    assert.equal(renewals, 1);
+  } finally { await page.close(); }
+}
+
 async function checkDeviceWorkspaces(browser) {
   names.clear();
   const devices = ["a", "b"].map(letter => ({id: letter.repeat(32), name: "Computer " + letter.toUpperCase(), online: true}));
@@ -290,6 +360,7 @@ try {
         continue;
       }
       await checkDeviceList(browser);
+      await checkSharedInvite(browser);
       await checkDeviceWorkspaces(browser);
       console.log(`${engineName}: device deduplication, availability and navigation passed`);
       if (devicesOnly) continue;

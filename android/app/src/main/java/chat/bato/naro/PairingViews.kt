@@ -283,7 +283,16 @@ private fun DeviceRows(directory: DeviceDirectory, onSelected: () -> Unit) {
                 )
         }
         Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(c.paper)) {
-            directory.devices.forEachIndexed { index, device ->
+            val devices = directory.devices.sortedByDescending { it.owned }
+            devices.forEachIndexed { index, device ->
+                if (directory.loggedIn && (index == 0 || devices[index - 1].owned != device.owned)) {
+                    Text(
+                        tr(if (device.owned) "我的电脑" else "其他电脑"),
+                        Modifier.padding(start = 14.dp, top = 12.dp),
+                        color = c.muted,
+                        fontSize = 13.sp,
+                    )
+                }
                 val selected = directory.client?.address == device.address
                 Row(
                     Modifier.fillMaxWidth()
@@ -320,15 +329,17 @@ private fun DeviceRows(directory: DeviceDirectory, onSelected: () -> Unit) {
                     }
                     Column(Modifier.weight(1f)) {
                         Text(device.name, fontSize = 16.sp, fontWeight = FontWeight.Medium)
-                        Text(
-                            if (device.online) tr("在线") else tr("离线"),
-                            color = if (device.online) c.online else c.muted,
-                            fontSize = 12.sp,
-                        )
+                        if (device.owned || device.online) {
+                            Text(
+                                if (device.online) tr("在线") else tr("离线"),
+                                color = if (device.online) c.online else c.muted,
+                                fontSize = 12.sp,
+                            )
+                        }
                     }
                     Text(if (selected) "✓" else "›", color = if (selected) c.accent else c.muted)
                 }
-                if (index < directory.devices.lastIndex)
+                if (index < devices.lastIndex)
                     HorizontalDivider(Modifier.padding(start = 44.dp), color = c.line)
             }
             if (
@@ -338,11 +349,7 @@ private fun DeviceRows(directory: DeviceDirectory, onSelected: () -> Unit) {
                     !directory.refreshing
             ) {
                 Text(
-                    tr(
-                        "暂无已绑定电脑。请在目标电脑打开 Naro 并登录同一账号。",
-                        "No linked computers yet. Open Naro on your computer and sign in with the same account.",
-                        "紐付けられた PC がありません。接続先 PC で Naro を開き、同じアカウントでログインしてください。",
-                    ),
+                    tr("暂无可连接的电脑。可以用邀请链接添加。"),
                     Modifier.padding(16.dp),
                     color = c.muted,
                     fontSize = 14.sp,
@@ -467,18 +474,10 @@ fun PairingHome(directory: DeviceDirectory, onSettings: () -> Unit) {
                     fontWeight = FontWeight.Bold,
                 )
                 Text(
-                    if (directory.loggedIn)
-                        tr(
-                            "点击下方电脑即可连接；首次连接会在目标电脑弹出授权确认。",
-                            "Tap a computer below to connect. First-time access prompts for confirmation on that computer.",
-                            "下のコンピューターをタップして接続します。初回は接続先 PC で承認ダイアログが表示されます。",
-                        )
-                    else
-                        tr(
-                            "登录你的 Naro 账号以访问名下远程电脑；首次控制新电脑时，需要在目标电脑本机点击确认。",
-                            "Sign in to your Naro account to reach your computers. First-time control requires local confirmation on the target computer.",
-                            "Naro アカウントにログインして自分の PC に接続します。初回接続時は対象 PC での承認が必要です。",
-                        ),
+                    tr(
+                        if (directory.loggedIn) "从列表选择电脑，或用邀请链接添加其他电脑。首次配对需在目标电脑确认。"
+                        else "登录 Naro 后，可以连接名下电脑或使用邀请链接添加其他电脑。"
+                    ),
                     fontSize = 17.sp,
                     lineHeight = 23.sp,
                     color = NaroTheme.colors.muted,

@@ -54,6 +54,8 @@ struct Connection {
     address: Url,
     origin: String,
     name: String,
+    owned: bool,
+    client_id: Option<String>,
     session_token: Option<HeaderValue>,
     cookie: HeaderValue,
     history: Mutex<VecDeque<(String, Transcript)>>,
@@ -76,10 +78,14 @@ pub(super) enum PairingPollResult {
 impl RemoteClient {
     pub fn start_pairing(
         invite_text: &str,
+        relay_url: &str,
         session_token: &str,
         client_name: &str,
     ) -> Result<PendingRemotePairing, String> {
         let (address, invite_id, invite_secret) = parse_invite_input(invite_text)?;
+        if address.origin().ascii_serialization() != web::normalize_relay_url(relay_url)? {
+            return Err("请先登录目标电脑所属中继的 Naro 账号。".into());
+        }
         Self::start_pairing_with_params(
             address,
             invite_id,
@@ -179,7 +185,7 @@ impl RemoteClient {
                 })),
         )?;
         let cookie_opt = pairing_cookie(&response, &pending.address).ok();
-        let status: CompleteReply = read_json(response)?;
+        let status: PairStatus = read_json(response)?;
         if status.status.as_deref() == Some("pending") {
             return Ok(PairingPollResult::Pending(
                 status
@@ -188,16 +194,13 @@ impl RemoteClient {
             ));
         }
         let cookie = cookie_opt.ok_or_else(|| "电脑没有返回授权凭证".to_owned())?;
-        if let Some(cid) = &status.client_id {
-            super::account::save_client_id(pending.address.as_str(), cid);
-        }
         Self::finish_connection(
             http,
             pending.address.clone(),
             pending.origin.clone(),
             Some(pending.session_token.as_str()),
             cookie,
-            status.name,
+            status,
         )
         .map(PairingPollResult::Approved)
     }
@@ -252,18 +255,12 @@ impl RemoteClient {
                 })),
         )?;
         let cookie = pairing_cookie(&response, &address)?;
-        let status: PairStatus = read_json(response)?;
+        let mut status: PairStatus = read_json(response)?;
         if !status.paired {
             return Err("无法续期设备授权，请重新配对".into());
         }
-        Self::finish_connection(
-            http,
-            address,
-            origin,
-            Some(session_token),
-            cookie,
-            status.name,
-        )
+        status.client_id = Some(client_id.to_owned());
+        Self::finish_connection(http, address, origin, Some(session_token), cookie, status)
     }
 
     fn finish_connection(
@@ -272,7 +269,7 @@ impl RemoteClient {
         origin: String,
         session_token: Option<&str>,
         cookie: HeaderValue,
-        fallback_name: Option<String>,
+        status: PairStatus,
     ) -> Result<Self, String> {
         let auth_header = session_token
             .filter(|t| !t.is_empty())
@@ -284,13 +281,19 @@ impl RemoteClient {
             })
             .transpose()?;
 
-        let mut access_req = http
-            .get(endpoint(&address, &["access"]))
-            .header(header::COOKIE, cookie.clone());
-        if let Some(auth) = &auth_header {
-            access_req = access_req.header(header::AUTHORIZATION, auth.clone());
-        }
-        let access: PairStatus = read_json(send(access_req)?)?;
+        let access = if status.status.as_deref() == Some("approved") && status.owned.is_some() {
+            // The relay just delivered the approval and scoped cookie. Save the
+            // pairing even if the host disconnects before the next request.
+            status.clone()
+        } else {
+            let mut request = http
+                .get(endpoint(&address, &["access"]))
+                .header(header::COOKIE, cookie.clone());
+            if let Some(auth) = &auth_header {
+                request = request.header(header::AUTHORIZATION, auth.clone());
+            }
+            read_json(send(request)?)?
+        };
         if !access.paired {
             return Err("电脑没有完成授权".into());
         }
@@ -300,7 +303,7 @@ impl RemoteClient {
         let name = access
             .name
             .into_iter()
-            .chain(fallback_name)
+            .chain(status.name)
             .map(|name| {
                 name.trim()
                     .chars()
@@ -315,6 +318,8 @@ impl RemoteClient {
             address,
             origin,
             name,
+            owned: access.owned.or(status.owned).unwrap_or(true),
+            client_id: status.client_id,
             session_token: auth_header,
             cookie,
             history: Mutex::default(),
@@ -327,6 +332,14 @@ impl RemoteClient {
 
     pub fn address(&self) -> &str {
         self.0.address.as_str()
+    }
+
+    pub fn owned(&self) -> bool {
+        self.0.owned
+    }
+
+    pub fn client_id(&self) -> Option<&str> {
+        self.0.client_id.as_deref()
     }
 
     // Keep cached catalogs bound to both the device route and this authenticated pairing.
@@ -1149,11 +1162,16 @@ pub(super) struct RemoteFilePreview {
     pub(super) file_links: BTreeMap<String, String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct PairStatus {
+    #[serde(default)]
     paired: bool,
     online: Option<bool>,
     name: Option<String>,
+    owned: Option<bool>,
+    status: Option<String>,
+    verification_code: Option<String>,
+    client_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1167,14 +1185,6 @@ struct ChallengeReply {
 struct SubmitReply {
     request_id: String,
     verification_code: String,
-}
-
-#[derive(Deserialize)]
-struct CompleteReply {
-    status: Option<String>,
-    verification_code: Option<String>,
-    client_id: Option<String>,
-    name: Option<String>,
 }
 
 #[derive(Deserialize)]

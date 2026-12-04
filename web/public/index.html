@@ -55,7 +55,7 @@
       <div class="remote-pair-section" id="remote-pair-section" hidden>
         <div class="account-devices-wrap" id="account-devices-wrap">
           <div class="saved-devices" id="account-devices-list"></div>
-          <p class="auth-privacy-note" id="account-devices-empty" hidden data-i18n>暂无已绑定电脑。请在目标电脑打开 Naro 并登录同一账号。</p>
+          <p class="auth-privacy-note" id="account-devices-empty" hidden data-i18n>暂无可连接的电脑。可以用邀请链接添加。</p>
         </div>
         <div class="pair-verify-card" id="pair-verify-card" hidden>
           <strong data-i18n>等待目标电脑确认…</strong>
@@ -553,7 +553,7 @@
     <nav class="saved-devices" id="saved-devices" aria-label="设备列表" data-i18n-attrs="aria-label"></nav>
     <form id="device-form">
       <label for="device-address" data-i18n>连接另一台设备</label>
-      <input id="device-address" placeholder="粘贴目标电脑的设备地址" inputmode="url" autocomplete="off" spellcheck="false" required data-i18n-attrs="placeholder">
+        <input id="device-address" placeholder="粘贴邀请链接或设备地址" inputmode="url" autocomplete="off" spellcheck="false" required data-i18n-attrs="placeholder">
       <button class="secondary" type="submit" data-i18n>打开设备</button>
       <p class="notice" id="device-notice" role="status" hidden></p>
     </form>

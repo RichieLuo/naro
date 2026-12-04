@@ -98,6 +98,7 @@ type relay struct {
 	authLimiter     *rateLimiter
 	registerLimiter *rateLimiter
 	pairLimiter     *rateLimiter
+	pairPollLimiter *rateLimiter
 	wsLimiter       *rateLimiter
 
 	pools map[requestPool]requestSlots
@@ -247,6 +248,7 @@ func newRelayWithOptions(publicURL string, opts relayOptions) (*relay, error) {
 		authLimiter:     newRateLimiter(30, time.Minute),
 		registerLimiter: newRateLimiter(15, time.Minute),
 		pairLimiter:     newRateLimiter(20, time.Minute),
+		pairPollLimiter: newRateLimiter(90, time.Minute),
 		wsLimiter:       newRateLimiter(30, time.Minute),
 		pools:           newRequestPools(true),
 		devices:         make(map[string]*desktop),
@@ -516,6 +518,59 @@ func isCookieIssuingPath(path string) bool {
 	return path == "/api/pair/complete" || path == "/api/auth/renew"
 }
 
+func deviceNotFound(w http.ResponseWriter) {
+	writeJSON(w, http.StatusNotFound, map[string]any{
+		"code":  "device_not_found",
+		"error": "找不到这台电脑",
+	})
+}
+
+// These tags allow routing only. The desktop checks the active invitation,
+// client key and approval before issuing or accepting a pairing credential.
+func (d *desktop) pairRouteTag(kind, userID, nonce string) string {
+	mac := hmac.New(sha256.New, d.key[:])
+	mac.Write([]byte("naro-pair-route-v1\x00" + kind + "\x00" + d.ownerID + "\x00" + userID + "\x00" + nonce))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func (d *desktop) validPairRouteID(kind, userID, id string) bool {
+	nonce, tag, ok := strings.Cut(id, "~")
+	return ok && hmac.Equal([]byte(tag), []byte(d.pairRouteTag(kind, userID, nonce)))
+}
+
+func (d *desktop) validInvite(id, secret string) bool {
+	expires, tag, ok := strings.Cut(secret, "_")
+	if !ok || !validDeviceID(id) {
+		return false
+	}
+	deadline, err := strconv.ParseInt(expires, 10, 64)
+	return err == nil && deadline >= time.Now().Unix() &&
+		hmac.Equal([]byte(tag), []byte(d.pairRouteTag("invite", "", id+"/"+expires)))
+}
+
+func (d *desktop) canRouteSharedPairing(path, userID string, body json.RawMessage) bool {
+	var request struct {
+		InviteID     string `json:"invite_id"`
+		InviteSecret string `json:"invite_secret"`
+		RequestID    string `json:"request_id"`
+		ClientID     string `json:"client_id"`
+	}
+	if json.Unmarshal(body, &request) != nil {
+		return false
+	}
+	switch path {
+	case "/api/pair/challenge", "/api/pair/request":
+		return d.validInvite(request.InviteID, request.InviteSecret) &&
+			(path == "/api/pair/challenge" || d.validPairRouteID("request", userID, request.RequestID))
+	case "/api/pair/complete":
+		return d.validPairRouteID("request", userID, request.RequestID)
+	case "/api/auth/renew/challenge", "/api/auth/renew":
+		return d.validPairRouteID("client", userID, request.ClientID)
+	default:
+		return false
+	}
+}
+
 func (r *relay) browser(w http.ResponseWriter, req *http.Request, deviceID, scope string) {
 	write := req.Method == http.MethodPost
 	if !write && req.Method != http.MethodGet && req.Method != http.MethodHead {
@@ -550,15 +605,51 @@ func (r *relay) browser(w http.ResponseWriter, req *http.Request, deviceID, scop
 		return
 	}
 
-	// Strictly enforce device ownership in relay store.
-	// Return 404 without revealing whether another user's device exists or is online.
-	rec, owned := r.store.GetDeviceOwnedBy(deviceID, sess.UserID)
-	if !owned {
-		writeJSON(w, http.StatusNotFound, map[string]any{
-			"code":  "device_not_found",
-			"error": "找不到这台电脑",
-		})
+	rec, exists := r.store.GetDevice(deviceID)
+	if !exists {
+		deviceNotFound(w)
 		return
+	}
+	owned := rec.UserID == sess.UserID
+
+	// Reject legacy narolink_device cookie if no valid v2 cookie is present.
+	hasLegacyCookie := false
+	if legacy, err := req.Cookie(legacyCookieName); err == nil && legacy.Value != "" {
+		hasLegacyCookie = true
+	}
+
+	target := r.findDevice(deviceID)
+	var inner, name string
+	var paired, online, streaming bool
+	if target != nil && target.ownerID != rec.UserID {
+		target = nil
+	}
+	if target != nil {
+		inner, paired = target.unwrapV2(req, scopedCookieV2, scope)
+		if paired {
+			clientID := extractClientIDFromInner(inner)
+			if !owned || strings.Contains(clientID, "~") {
+				paired = target.validPairRouteID("client", sess.UserID, clientID)
+			}
+		}
+		online, name, streaming = target.info()
+	}
+
+	pairFlow := write && isPairingFlowPath(path)
+	const pairingBodyLimit = 16 * 1024
+	var body json.RawMessage
+	if !owned {
+		if pairFlow && target != nil {
+			data, err := io.ReadAll(http.MaxBytesReader(w, req.Body, pairingBodyLimit))
+			if err != nil || !target.canRouteSharedPairing(path, sess.UserID, data) {
+				deviceNotFound(w)
+				return
+			}
+			body = data
+		} else if !paired {
+			deviceNotFound(w)
+			return
+		}
 	}
 
 	// Reject legacy 8-digit pairing endpoint cleanly.
@@ -570,19 +661,6 @@ func (r *relay) browser(w http.ResponseWriter, req *http.Request, deviceID, scop
 		return
 	}
 
-	// Reject legacy narolink_device cookie if no valid v2 cookie is present.
-	hasLegacyCookie := false
-	if legacy, err := req.Cookie(legacyCookieName); err == nil && legacy.Value != "" {
-		hasLegacyCookie = true
-	}
-
-	target := r.findDevice(deviceID)
-	var inner, name string
-	var paired, online, streaming bool
-	if target != nil && target.ownerID == sess.UserID {
-		inner, paired = target.unwrapV2(req, scopedCookieV2, scope)
-		online, name, streaming = target.info()
-	}
 	if name == "" {
 		name = rec.Name
 	}
@@ -592,6 +670,7 @@ func (r *relay) browser(w http.ResponseWriter, req *http.Request, deviceID, scop
 			"authenticated":    true,
 			"user_id":          sess.UserID,
 			"provider":         sess.Provider,
+			"owned":            owned,
 			"paired":           paired,
 			"online":           online,
 			"protocol_version": 2,
@@ -613,9 +692,13 @@ func (r *relay) browser(w http.ResponseWriter, req *http.Request, deviceID, scop
 		return
 	}
 
-	pairFlow := write && isPairingFlowPath(path)
 	if pairFlow {
-		if !r.pairLimiter.allow(sess.UserID + ":" + deviceID) {
+		limiter := r.pairLimiter
+		if path == "/api/pair/complete" {
+			// Clients poll about once per second while the host checks the code.
+			limiter = r.pairPollLimiter
+		}
+		if !limiter.allow(sess.UserID + ":" + deviceID) {
 			fail(w, http.StatusTooManyRequests, "配对请求过于频繁，请稍后再试")
 			return
 		}
@@ -708,7 +791,7 @@ func (r *relay) browser(w http.ResponseWriter, req *http.Request, deviceID, scop
 	defer globalSlots.release()
 	limit := int64(4096)
 	if pairFlow {
-		limit = 16 * 1024
+		limit = pairingBodyLimit
 	}
 	if write && (strings.HasPrefix(path, "/api/runs/") && strings.HasSuffix(path, "/answer") ||
 		path == "/api/git/action" || path == "/api/git/commit-message") {
@@ -720,8 +803,7 @@ func (r *relay) browser(w http.ResponseWriter, req *http.Request, deviceID, scop
 	case uploadPool:
 		limit = webLimit
 	}
-	var body json.RawMessage
-	if write {
+	if write && body == nil {
 		start := time.Now()
 		data, err := io.ReadAll(http.MaxBytesReader(w, req.Body, limit))
 		observation.readBody(start, len(data), err)

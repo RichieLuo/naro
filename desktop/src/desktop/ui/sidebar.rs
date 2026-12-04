@@ -466,6 +466,7 @@ mod tests {
             name: "Office Mac",
             address: "https://office.example".into(),
             online: Some(true),
+            owned: true,
         }];
         let mut next = None;
         let mut draw = |devices: &[DeviceChoice<'_>], current, can_switch, events| {

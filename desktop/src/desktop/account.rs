@@ -350,67 +350,87 @@ impl DesktopClientIdentity {
 
 #[derive(Default, Serialize, Deserialize)]
 struct SavedRemoteClients {
-    by_device_url: HashMap<String, String>, // device_url -> client_id
+    by_device_url: HashMap<String, String>,
+    #[serde(default)]
+    shared_by_account: HashMap<String, HashMap<String, SharedComputer>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedComputer {
+    pub name: String,
+    pub client_id: String,
+}
+
+impl SavedRemoteClients {
+    fn load() -> Self {
+        crate::settings::state_dir()
+            .ok()
+            .and_then(|dir| fs::read(dir.join("remote-clients.json")).ok())
+            .and_then(|raw| serde_json::from_slice(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self) {
+        let Ok(dir) = crate::settings::state_dir() else {
+            return;
+        };
+        let Ok(bytes) = serde_json::to_vec_pretty(self) else {
+            return;
+        };
+        if fs::create_dir_all(&dir).is_ok()
+            && let Ok(mut tmp) = tempfile::NamedTempFile::new_in(&dir)
+            && tmp.write_all(&bytes).is_ok()
+            && tmp.as_file().sync_all().is_ok()
+        {
+            let _ = tmp.persist(dir.join("remote-clients.json"));
+        }
+    }
 }
 
 pub fn saved_client_id(device_url: &str) -> Option<String> {
-    let path = crate::settings::state_dir()
-        .ok()?
-        .join("remote-clients.json");
-    let raw = fs::read(path).ok()?;
-    let data: SavedRemoteClients = serde_json::from_slice(&raw).ok()?;
-    data.by_device_url.get(device_url).cloned()
+    SavedRemoteClients::load().by_device_url.remove(device_url)
 }
 
 pub fn save_client_id(device_url: &str, client_id: &str) {
-    let Ok(dir) = crate::settings::state_dir() else {
-        return;
-    };
-    let path = dir.join("remote-clients.json");
-    let mut data: SavedRemoteClients = fs::read(&path)
-        .ok()
-        .and_then(|raw| serde_json::from_slice(&raw).ok())
-        .unwrap_or_default();
-    data.by_device_url
-        .insert(device_url.to_owned(), client_id.to_owned());
-    if let Ok(bytes) = serde_json::to_vec_pretty(&data) {
-        let _ = fs::create_dir_all(&dir);
-        let tmp = path.with_extension(format!("tmp.{}", uuid::Uuid::new_v4()));
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        if let Ok(mut f) = opts.open(&tmp)
-            && f.write_all(&bytes).is_ok()
-            && f.sync_all().is_ok()
-        {
-            drop(f);
-            let _ = fs::rename(&tmp, &path);
-        } else {
-            let _ = fs::remove_file(&tmp);
-        }
+    let mut saved = SavedRemoteClients::load();
+    if saved
+        .by_device_url
+        .get(device_url)
+        .is_none_or(|id| id != client_id)
+    {
+        saved
+            .by_device_url
+            .insert(device_url.to_owned(), client_id.to_owned());
+        saved.save();
     }
 }
 
-pub fn remove_client_id(device_url: &str) {
-    let Ok(dir) = crate::settings::state_dir() else {
-        return;
-    };
-    let path = dir.join("remote-clients.json");
-    let Ok(raw) = fs::read(&path) else {
-        return;
-    };
-    let Ok(mut data) = serde_json::from_slice::<SavedRemoteClients>(&raw) else {
-        return;
-    };
-    if data.by_device_url.remove(device_url).is_some()
-        && let Ok(bytes) = serde_json::to_vec_pretty(&data)
-    {
-        let _ = fs::write(&path, bytes);
+fn shared_account_key(account: &crate::web::RemoteAccount) -> String {
+    format!("{}|{}", account.relay_url, account.user_id)
+}
+
+pub fn saved_shared_computers(
+    account: &crate::web::RemoteAccount,
+) -> HashMap<String, SharedComputer> {
+    SavedRemoteClients::load()
+        .shared_by_account
+        .remove(&shared_account_key(account))
+        .unwrap_or_default()
+}
+
+pub fn save_shared_computers(
+    account: &crate::web::RemoteAccount,
+    devices: &HashMap<String, SharedComputer>,
+) {
+    let mut saved = SavedRemoteClients::load();
+    if devices.is_empty() {
+        saved.shared_by_account.remove(&shared_account_key(account));
+    } else {
+        saved
+            .shared_by_account
+            .insert(shared_account_key(account), devices.clone());
     }
+    saved.save();
 }
 
 pub fn provider_display_name(provider: &str) -> &'static str {

@@ -112,6 +112,7 @@ impl Desktop {
             self.return_to_local(ctx);
         }
         self.inactive_devices.clear();
+        self.shared_computers.clear();
     }
 
     pub(super) fn delete_cloud_account(&mut self, ctx: &egui::Context) {
@@ -144,10 +145,14 @@ impl Desktop {
         self.pending_remote_pairing = None;
         let invite = self.target_device_url.clone();
         let client_name = self.gateway.device_name().to_owned();
-        let token = acct.session_token;
         self.background(ctx, move |_| {
-            let result = RemoteClient::start_pairing(&invite, &token, &client_name);
-            Update::PairingStarted(token, result)
+            let result = RemoteClient::start_pairing(
+                &invite,
+                &acct.relay_url,
+                &acct.session_token,
+                &client_name,
+            );
+            Update::PairingStarted(acct.session_token, result)
         });
     }
 
@@ -159,21 +164,35 @@ impl Desktop {
             self.target_device_error = Some("请先登录 Naro 账号".into());
             return;
         };
+        let relay_url = crate::web::normalize_relay_url(&acct.relay_url).ok();
         let device_url = match crate::web::device_url(&device_url) {
-            Ok(url) => url.to_string(),
+            Ok(url) if relay_url.as_deref() == Some(url.origin().ascii_serialization().as_str()) => {
+                url.to_string()
+            }
+            Ok(_) => {
+                self.target_device_error = Some("请先登录目标电脑所属中继的 Naro 账号。".into());
+                return;
+            }
             Err(error) => {
                 self.target_device_error = Some(error);
                 return;
             }
         };
-        if let Some((remote, _)) = self.inactive_devices.get(&device_url) {
+        if let Some((remote, _)) = self.inactive_devices.get(&device_url)
+            && remote.owned()
+        {
             self.finish_device_connection(ctx, remote.clone());
             return;
         }
         let token = acct.session_token;
         self.target_device_pending = true;
         self.target_device_error = None;
-        if let Some(client_id) = account::saved_client_id(&device_url) {
+        let client_id = self
+            .shared_computers
+            .get(&device_url)
+            .map(|device| device.client_id.clone())
+            .or_else(|| account::saved_client_id(&device_url));
+        if let Some(client_id) = client_id {
             self.background(ctx, move |_| {
                 let result = RemoteClient::reconnect_authorized(&device_url, &token, &client_id);
                 Update::Connected(token, result)
@@ -221,6 +240,28 @@ impl Desktop {
         self.target_device_url.clear();
         self.target_device_error = None;
         let address = remote.address().to_owned();
+        if let Some(acct) = self.gateway.remote_account()
+            && let Some(client_id) = remote.client_id()
+        {
+            if remote.owned() {
+                account::save_client_id(&address, client_id);
+                if self.shared_computers.remove(&address).is_some() {
+                    account::save_shared_computers(&acct, &self.shared_computers);
+                }
+            } else {
+                if let Some(info) = &mut self.account_info {
+                    info.devices.retain(|device| device.device_url != address);
+                }
+                let device = account::SharedComputer {
+                    name: remote.name().to_owned(),
+                    client_id: client_id.to_owned(),
+                };
+                if self.shared_computers.get(&address) != Some(&device) {
+                    self.shared_computers.insert(address.clone(), device);
+                    account::save_shared_computers(&acct, &self.shared_computers);
+                }
+            }
+        }
         let new_view = || SavedView {
             view: View::new(Provider::Codex),
             folder: PathBuf::new(),
