@@ -133,15 +133,12 @@ impl Desktop {
                     }
                 }
             });
-            ui.add_space(14.);
         });
-        self.render_routing_monitor(ui);
     }
 
     pub(super) fn conversation(&mut self, ui: &mut Ui) {
         let palette = Palette::of(ui);
         let language = Language::in_ui(ui);
-        self.render_routing_monitor(ui);
         let cwd = self
             .view
             .session
@@ -1729,11 +1726,9 @@ pub(super) fn render_file_change(ui: &mut Ui, file: &FileChange) {
     );
 }
 
-#[derive(Clone)]
-struct RoutingReportRow {
-    turn_index: usize,
-    task: String,
-    decision: crate::routing::TurnRoutingDecision,
+struct RoutingReportRow<'a> {
+    task: &'a str,
+    decision: &'a crate::routing::TurnRoutingDecision,
     running: bool,
     failed: bool,
 }
@@ -1748,20 +1743,23 @@ enum RoutingFlowPhase {
 }
 
 impl Desktop {
-    pub(super) fn render_routing_monitor(&mut self, ui: &mut Ui) {
-        let active_group = self.effective_routing_group().cloned();
-        let report_rows = self.collect_routing_report_rows();
+    pub(super) fn has_routing_monitor(&self) -> bool {
+        self.effective_routing_group().is_some() || self.routing_turns().next().is_some()
+    }
+
+    pub(super) fn render_routing_monitor(&self, ui: &mut Ui) {
+        let active_group = self.effective_routing_group();
+        let report_rows: Vec<_> = self.routing_turns().collect();
         if active_group.is_none() && report_rows.is_empty() {
             return;
         }
         let palette = Palette::of(ui);
+        let language = Language::in_ui(ui);
         let is_classifying = self.is_routing_active()
             && (self.view.submission.is_some()
-                || self
-                    .view
-                    .snapshot
-                    .as_ref()
-                    .is_some_and(|s| s.status == Status::Running && s.activity == "正在判断任务路由"));
+                || self.view.snapshot.as_ref().is_some_and(|s| {
+                    s.status == Status::Running && s.activity == "正在判断任务路由"
+                }));
         let active_running_turn = report_rows.iter().rev().find(|row| row.running);
         let latest_turn = report_rows.last();
         let has_active_tools = self.view.snapshot.as_ref().is_some_and(|s| {
@@ -1784,82 +1782,32 @@ impl Desktop {
         };
 
         let group_name = active_group
-            .as_ref()
-            .map(|g| g.name.clone())
-            .or_else(|| {
-                latest_turn
-                    .and_then(|t| t.decision.group_name.clone())
-            })
-            .unwrap_or_else(|| "路由组".into());
-        let scope_tag = match self.view.routing_mode {
-            crate::routing::SessionRoutingMode::Group => "本会话专属",
-            crate::routing::SessionRoutingMode::Inherit => {
-                if self.routing_config.active_group().is_some() {
-                    "全局启用"
-                } else {
-                    "历史记录"
-                }
-            }
-            crate::routing::SessionRoutingMode::Off => "当前已关闭",
-        };
+            .map(|group| group.name.as_str())
+            .or_else(|| latest_turn.and_then(|turn| turn.decision.group_name.as_deref()))
+            .unwrap_or(language.text("路由组"));
+        let scope_tag = language.text(match (self.view.routing_mode, active_group.is_some()) {
+            (crate::routing::SessionRoutingMode::Group, true) => "本会话",
+            (crate::routing::SessionRoutingMode::Inherit, true) => "全局",
+            (crate::routing::SessionRoutingMode::Off, _) => "已关闭",
+            _ => "历史",
+        });
         let active_task_text = if is_classifying {
             self.view
                 .outgoing
                 .last()
-                .map(|o| o.draft.text.clone())
+                .map(|outgoing| outgoing.draft.text.as_str())
                 .or_else(|| {
                     self.view.snapshot.as_ref().map(|s| {
                         s.follow_ups
                             .last()
-                            .map(|f| f.prompt.clone())
-                            .unwrap_or_else(|| s.prompt.clone())
+                            .map_or(s.prompt.as_str(), |follow_up| follow_up.prompt.as_str())
                     })
                 })
                 .unwrap_or_default()
         } else if let Some(row) = active_running_turn.or(latest_turn) {
-            row.task.clone()
+            row.task
         } else {
-            String::new()
-        };
-
-        let header_status = match phase {
-            RoutingFlowPhase::Classifying => "分类中…".to_owned(),
-            RoutingFlowPhase::Running | RoutingFlowPhase::ToolContinuing => {
-                let row = active_running_turn.unwrap();
-                let target = format_routing_target(&self.models, &row.decision);
-                let rule_desc = routing_rule_short_label(&row.decision);
-                if phase == RoutingFlowPhase::ToolContinuing {
-                    format!("工具续跑 · 同轮 · {rule_desc} → {target}")
-                } else {
-                    format!("执行中 · {rule_desc} → {target}")
-                }
-            }
-            RoutingFlowPhase::Completed => {
-                let total = report_rows.len();
-                let matched = report_rows
-                    .iter()
-                    .filter(|r| {
-                        matches!(
-                            r.decision.outcome,
-                            crate::routing::RoutingOutcome::Matched
-                                | crate::routing::RoutingOutcome::DirectEvent
-                        )
-                    })
-                    .count();
-                let fallbacks = total.saturating_sub(matched);
-                if fallbacks > 0 {
-                    format!("已完成 · 共 {total} 轮（命中 {matched} / 回退 {fallbacks}）")
-                } else {
-                    format!("已完成 · 共 {total} 轮（命中 {matched}）")
-                }
-            }
-            RoutingFlowPhase::Idle => {
-                let rule_count = active_group
-                    .as_ref()
-                    .map(|g| g.rules.iter().filter(|r| r.enabled).count())
-                    .unwrap_or(0);
-                format!("待机 · {rule_count} 条启用规则")
-            }
+            ""
         };
 
         if matches!(
@@ -1889,83 +1837,53 @@ impl Desktop {
                     let (dot_rect, _) =
                         ui.allocate_exact_size(vec2(10., 10.), egui::Sense::hover());
                     ui.painter().circle_filled(dot_rect.center(), 4., dot_color);
-                    ui.label(
-                        RichText::new(format!("路由组：{group_name}"))
-                            .size(12.5)
-                            .strong()
-                            .color(palette.ink),
+                    let scope_label = ui.painter().layout_no_wrap(
+                        scope_tag.to_owned(),
+                        FontId::proportional(10.5),
+                        palette.muted,
                     );
+                    let scope_width = scope_label.size().x + 14. + ui.spacing().item_spacing.x;
+                    ui.scope(|ui| {
+                        ui.set_max_width((ui.available_width() - scope_width).max(1.));
+                        ui.add(
+                            Label::new(
+                                RichText::new(group_name)
+                                    .size(12.5)
+                                    .strong()
+                                    .color(palette.ink),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(group_name);
+                    });
                     egui::Frame::new()
                         .fill(palette.soft)
                         .corner_radius(10)
                         .inner_margin(Margin::symmetric(7, 1))
-                        .show(ui, |ui| {
-                            ui.label(RichText::new(scope_tag).size(10.5).color(palette.muted));
-                        });
-                    ui.label(
-                        RichText::new(&header_status)
-                            .size(12.)
-                            .color(palette.muted),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let toggle_label = if self.view.routing_panel_open {
-                            "收起 ▴"
-                        } else {
-                            "展开路由视图 ▾"
-                        };
-                        if ui
-                            .add(
-                                Button::new(RichText::new(toggle_label).size(11.5).color(palette.muted))
-                                    .frame(false),
-                            )
-                            .clicked()
-                        {
-                            self.view.routing_panel_open = !self.view.routing_panel_open;
-                        }
-                    });
+                        .show(ui, |ui| ui.label(scope_label));
                 });
 
-                if !self.view.routing_panel_open {
-                    return;
-                }
-
-                ui.add_space(10.);
+                ui.add_space(8.);
                 self.render_magpie_flow_diagram(
                     ui,
-                    active_group.as_ref(),
-                    &group_name,
+                    active_group,
+                    group_name,
                     phase,
-                    &active_task_text,
+                    active_task_text,
                     active_running_turn.or(latest_turn),
                     &report_rows,
-                );
-
-                // Live caption (like Magpie .rt-cap)
-                let caption = build_routing_caption(
-                    &self.models,
-                    active_group.as_ref(),
-                    phase,
-                    &active_task_text,
-                    active_running_turn.or(latest_turn),
-                );
-                ui.add_space(8.);
-                ui.separator();
-                ui.add_space(6.);
-                ui.add(
-                    Label::new(RichText::new(caption).size(12.5).color(palette.ink)).wrap(),
                 );
 
                 // Per-turn routing report
                 if !report_rows.is_empty() {
                     ui.add_space(8.);
-                    ui.label(
-                        RichText::new("本会话路由报告")
-                            .size(11.5)
-                            .strong()
-                            .color(palette.muted),
-                    );
-                    ui.add_space(4.);
-                    for row in report_rows.iter().rev().take(6).rev() {
+                    ui.separator();
+                    ui.add_space(6.);
+                    for (index, row) in report_rows
+                        .iter()
+                        .enumerate()
+                        .skip(report_rows.len().saturating_sub(6))
+                    {
                         let is_matched = matches!(
                             row.decision.outcome,
                             crate::routing::RoutingOutcome::Matched
@@ -1980,17 +1898,16 @@ impl Desktop {
                         } else {
                             ("已回退", palette.muted)
                         };
-                        let rule_desc = routing_rule_short_label(&row.decision);
-                        let target = format_routing_target(&self.models, &row.decision);
+                        let rule_desc = routing_rule_short_label(row.decision);
+                        let target = format_routing_target(&self.models, row.decision);
                         let timing = row
                             .decision
                             .classifier_duration_ms
-                            .map(|ms| format!(" · 分类 {:.1}s", ms as f64 / 1000.0))
+                            .map(|ms| format!(" · {:.1}s", ms as f64 / 1000.0))
                             .unwrap_or_default();
-                        let task_preview = single_line_excerpt(&row.task, 34);
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
-                                RichText::new(format!("#{}", row.turn_index))
+                                RichText::new(format!("#{}", index + 1))
                                     .size(11.5)
                                     .color(palette.muted),
                             );
@@ -2000,15 +1917,8 @@ impl Desktop {
                                     .strong()
                                     .color(badge_color),
                             );
-                            if !task_preview.is_empty() {
-                                ui.label(
-                                    RichText::new(format!("「{task_preview}」"))
-                                        .size(11.5)
-                                        .color(palette.ink),
-                                );
-                            }
                             ui.label(
-                                RichText::new(format!("→ {rule_desc} → {target}{timing}"))
+                                RichText::new(format!("{rule_desc} → {target}{timing}"))
                                     .size(11.5)
                                     .color(palette.muted),
                             );
@@ -2027,8 +1937,8 @@ impl Desktop {
         group_name: &str,
         phase: RoutingFlowPhase,
         active_task: &str,
-        current_turn: Option<&RoutingReportRow>,
-        report_rows: &[RoutingReportRow],
+        current_turn: Option<&RoutingReportRow<'_>>,
+        report_rows: &[RoutingReportRow<'_>],
     ) {
         let palette = Palette::of(ui);
         let default_provider = self
@@ -2161,37 +2071,67 @@ impl Desktop {
         let avail_w = ui.available_width().max(320.);
         let row_h = 34.;
         let row_gap = 6.;
-        let total_rows_h = (rows.len() as f32) * row_h + (rows.len().saturating_sub(1) as f32) * row_gap;
-        let canvas_h = total_rows_h.max(108.) + 12.;
+        let total_rows_h =
+            (rows.len() as f32) * row_h + (rows.len().saturating_sub(1) as f32) * row_gap;
+        let stacked = avail_w < 560.;
+        let canvas_h = if stacked {
+            94. + 22. + total_rows_h + 12.
+        } else {
+            total_rows_h.max(108.) + 12.
+        };
 
         let (canvas_rect, _) =
             ui.allocate_exact_size(vec2(avail_w, canvas_h), egui::Sense::hover());
         let painter = ui.painter_at(canvas_rect);
 
-        let left_w = (avail_w * 0.19).clamp(96., 128.);
-        let gap1 = (avail_w * 0.07).clamp(24., 48.);
-        let hub_w = (avail_w * 0.20).clamp(108., 138.);
-        let gap2 = (avail_w * 0.08).clamp(28., 52.);
-        let right_x = canvas_rect.left() + left_w + gap1 + hub_w + gap2;
-        let right_w = (canvas_rect.right() - right_x).max(120.);
-
-        let mid_y = canvas_rect.center().y;
-        let src_rect = Rect::from_center_size(
-            egui::pos2(canvas_rect.left() + left_w / 2., mid_y),
-            vec2(left_w, 82.),
-        );
-        let hub_rect = Rect::from_center_size(
-            egui::pos2(canvas_rect.left() + left_w + gap1 + hub_w / 2., mid_y),
-            vec2(hub_w, 94.),
-        );
-
-        let rows_top = canvas_rect.center().y - total_rows_h / 2.;
-        let row_rects: Vec<Rect> = (0..rows.len())
-            .map(|i| {
-                let y = rows_top + (i as f32) * (row_h + row_gap);
-                Rect::from_min_size(egui::pos2(right_x, y), vec2(right_w, row_h))
-            })
-            .collect();
+        let (src_rect, hub_rect, row_rects) = if stacked {
+            let gap1 = 28.;
+            let top_y = canvas_rect.top() + 50.;
+            let node_w = ((avail_w - gap1) * 0.5).clamp(110., 160.);
+            let start_x = canvas_rect.center().x - (node_w * 2. + gap1) * 0.5;
+            let src = Rect::from_center_size(
+                egui::pos2(start_x + node_w * 0.5, top_y),
+                vec2(node_w, 82.),
+            );
+            let hub = Rect::from_center_size(
+                egui::pos2(start_x + node_w + gap1 + node_w * 0.5, top_y),
+                vec2(node_w, 92.),
+            );
+            let rows_top = canvas_rect.top() + 114.;
+            let right_x = canvas_rect.left() + 18.;
+            let right_w = (avail_w - 18.).max(120.);
+            let rects: Vec<Rect> = (0..rows.len())
+                .map(|i| {
+                    let y = rows_top + (i as f32) * (row_h + row_gap);
+                    Rect::from_min_size(egui::pos2(right_x, y), vec2(right_w, row_h))
+                })
+                .collect();
+            (src, hub, rects)
+        } else {
+            let left_w = (avail_w * 0.15).clamp(96., 116.);
+            let gap1 = (avail_w * 0.04).clamp(22., 32.);
+            let hub_w = (avail_w * 0.18).clamp(112., 132.);
+            let gap2 = (avail_w * 0.05).clamp(24., 36.);
+            let right_x = canvas_rect.left() + left_w + gap1 + hub_w + gap2;
+            let right_w = (canvas_rect.right() - right_x).max(160.);
+            let mid_y = canvas_rect.center().y;
+            let src = Rect::from_center_size(
+                egui::pos2(canvas_rect.left() + left_w / 2., mid_y),
+                vec2(left_w, 82.),
+            );
+            let hub = Rect::from_center_size(
+                egui::pos2(canvas_rect.left() + left_w + gap1 + hub_w / 2., mid_y),
+                vec2(hub_w, 94.),
+            );
+            let rows_top = canvas_rect.center().y - total_rows_h / 2.;
+            let rects: Vec<Rect> = (0..rows.len())
+                .map(|i| {
+                    let y = rows_top + (i as f32) * (row_h + row_gap);
+                    Rect::from_min_size(egui::pos2(right_x, y), vec2(right_w, row_h))
+                })
+                .collect();
+            (src, hub, rects)
+        };
 
         let time = ui.input(|i| i.time) as f32;
         let is_live = matches!(
@@ -2216,7 +2156,11 @@ impl Desktop {
         );
 
         // 2. Draw wires: Hub -> each Rule row
-        let hub_out = egui::pos2(hub_rect.right(), hub_rect.center().y);
+        let hub_out = if stacked {
+            egui::pos2(hub_rect.center().x, hub_rect.bottom())
+        } else {
+            egui::pos2(hub_rect.right(), hub_rect.center().y)
+        };
         for (idx, row) in rows.iter().enumerate() {
             let target_in = egui::pos2(row_rects[idx].left(), row_rects[idx].center().y);
             let wire_active = row.active && phase != RoutingFlowPhase::Classifying;
@@ -2266,14 +2210,19 @@ impl Desktop {
             palette.muted,
         );
         if !active_task.is_empty() {
-            let excerpt = single_line_excerpt(active_task, 10);
-            painter.text(
-                egui::pos2(src_rect.center().x, src_rect.top() + 64.),
-                egui::Align2::CENTER_CENTER,
-                excerpt,
-                egui::FontId::proportional(10.5),
+            let compact: String = active_task.split_whitespace().collect::<Vec<_>>().join(" ");
+            let galley = layout_single_line(
+                ui,
+                &compact,
+                10.5,
                 palette.muted,
+                (src_rect.width() - 14.).max(24.),
             );
+            let pos = egui::pos2(
+                src_rect.center().x - galley.size().x * 0.5,
+                src_rect.top() + 64. - galley.size().y * 0.5,
+            );
+            painter.galley(pos, galley, palette.muted);
         }
 
         // 4. Paint Center Hub card (Naro Router)
@@ -2292,13 +2241,20 @@ impl Desktop {
             egui::FontId::proportional(13.),
             palette.ink,
         );
-        painter.text(
-            egui::pos2(hub_rect.center().x, hub_rect.top() + 42.),
-            egui::Align2::CENTER_CENTER,
-            single_line_excerpt(group_name, 12),
-            egui::FontId::proportional(11.),
-            palette.muted,
-        );
+        {
+            let galley = layout_single_line(
+                ui,
+                group_name,
+                11.,
+                palette.muted,
+                (hub_rect.width() - 16.).max(24.),
+            );
+            let pos = egui::pos2(
+                hub_rect.center().x - galley.size().x * 0.5,
+                hub_rect.top() + 42. - galley.size().y * 0.5,
+            );
+            painter.galley(pos, galley, palette.muted);
+        }
         let hub_pill = match phase {
             RoutingFlowPhase::Classifying => "分类中…".to_owned(),
             RoutingFlowPhase::ToolContinuing => "同轮工具".to_owned(),
@@ -2323,7 +2279,7 @@ impl Desktop {
         };
         let pill_rect = Rect::from_center_size(
             egui::pos2(hub_rect.center().x, hub_rect.bottom() - 20.),
-            vec2((hub_w - 22.).max(64.), 22.),
+            vec2((hub_rect.width() - 22.).max(64.), 22.),
         );
         painter.rect_filled(pill_rect, 999., palette.ink);
         painter.text(
@@ -2367,95 +2323,94 @@ impl Desktop {
             } else {
                 row.trigger_label.clone()
             };
-            let max_left = (rect.width() * 0.50).max(70.);
-            let max_right = (rect.width() - max_left - 34.).max(60.);
-            let left_text = truncate_to_chars(&left_label, (max_left / 7.2) as usize);
-            let right_text = truncate_to_chars(&trigger, (max_right / 11.0) as usize);
-            painter.text(
-                egui::pos2(rect.left() + 28., rect.center().y),
-                egui::Align2::LEFT_CENTER,
-                left_text,
-                egui::FontId::proportional(12.),
-                if row.active { palette.ink } else { palette.muted },
+            let text_color = if row.active { palette.ink } else { palette.muted };
+            let inner_w = (rect.width() - 38.).max(60.);
+            let left_galley = layout_single_line(
+                ui,
+                &left_label,
+                12.,
+                text_color,
+                (inner_w * 0.50).max(48.),
             );
-            painter.text(
-                egui::pos2(rect.right() - 10., rect.center().y),
-                egui::Align2::RIGHT_CENTER,
-                right_text,
-                egui::FontId::proportional(11.5),
-                if row.active { palette.ink } else { palette.muted },
+            let right_max_w = (inner_w - left_galley.size().x - 10.).max(40.);
+            let right_galley = layout_single_line(ui, &trigger, 11.5, text_color, right_max_w);
+            let left_pos = egui::pos2(
+                rect.left() + 28.,
+                rect.center().y - left_galley.size().y * 0.5,
             );
+            let right_pos = egui::pos2(
+                rect.right() - 10. - right_galley.size().x,
+                rect.center().y - right_galley.size().y * 0.5,
+            );
+            painter.galley(left_pos, left_galley, text_color);
+            painter.galley(right_pos, right_galley, text_color);
             let _ = &row.id;
         }
     }
 
-    fn collect_routing_report_rows(&self) -> Vec<RoutingReportRow> {
-        let mut rows = Vec::new();
-        let mut idx = 0usize;
-        for entry in &self.view.transcript.messages {
-            if self
-                .view
-                .snapshot
-                .as_ref()
-                .is_some_and(|snapshot| snapshot.renders_saved_message(entry))
-            {
-                continue;
-            }
-            if entry.role == Role::User
-                && let Some(decision) = entry.routing.as_ref()
-                && decision.enabled
-            {
-                idx += 1;
-                rows.push(RoutingReportRow {
-                    turn_index: idx,
-                    task: entry.text.clone(),
-                    decision: decision.clone(),
+    fn routing_turns(&self) -> impl Iterator<Item = RoutingReportRow<'_>> {
+        let snapshot = self.view.snapshot.as_ref();
+        let history = self
+            .view
+            .transcript
+            .messages
+            .iter()
+            .filter_map(move |entry| {
+                let decision = entry.routing.as_ref().filter(|decision| decision.enabled)?;
+                if entry.role != Role::User
+                    || snapshot.is_some_and(|snapshot| snapshot.renders_saved_message(entry))
+                {
+                    return None;
+                }
+                Some(RoutingReportRow {
+                    task: &entry.text,
+                    decision,
                     running: false,
                     failed: false,
-                });
-            }
-        }
-        if let Some(snapshot) = &self.view.snapshot {
+                })
+            });
+        let live = snapshot.into_iter().flat_map(|snapshot| {
             let live_running = snapshot.status == Status::Running;
             let live_failed = snapshot.status == Status::Failed;
-            let sent_follow_ups = snapshot
+            let has_sent_follow_ups = snapshot
                 .follow_ups
                 .iter()
-                .filter(|f| f.delivery == crate::service::Delivery::Sent)
-                .count();
-            if let Some(decision) = snapshot
+                .any(|entry| entry.delivery == Delivery::Sent);
+            let initial = snapshot
                 .initial_routing
                 .as_ref()
-                .or(snapshot.run.routing.as_ref().filter(|_| sent_follow_ups == 0))
-                && decision.enabled
-            {
-                idx += 1;
-                rows.push(RoutingReportRow {
-                    turn_index: idx,
-                    task: snapshot.prompt.clone(),
-                    decision: decision.clone(),
-                    running: live_running && sent_follow_ups == 0,
-                    failed: live_failed && sent_follow_ups == 0,
+                .or(snapshot
+                    .run
+                    .routing
+                    .as_ref()
+                    .filter(|_| !has_sent_follow_ups))
+                .filter(|decision| decision.enabled)
+                .map(|decision| RoutingReportRow {
+                    task: &snapshot.prompt,
+                    decision,
+                    running: live_running && !has_sent_follow_ups,
+                    failed: live_failed && !has_sent_follow_ups,
                 });
-            }
-            for (fi, fu) in snapshot.follow_ups.iter().enumerate() {
-                if let Some(decision) = fu.routing.as_ref()
-                    && decision.enabled
-                {
-                    idx += 1;
-                    let is_last_sent = fu.delivery == crate::service::Delivery::Sent
-                        && fi + 1 == snapshot.follow_ups.len();
-                    rows.push(RoutingReportRow {
-                        turn_index: idx,
-                        task: fu.prompt.clone(),
-                        decision: decision.clone(),
-                        running: live_running && is_last_sent,
-                        failed: live_failed && is_last_sent,
+            let follow_ups =
+                snapshot
+                    .follow_ups
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(index, entry)| {
+                        let decision =
+                            entry.routing.as_ref().filter(|decision| decision.enabled)?;
+                        let is_last_sent = entry.delivery == Delivery::Sent
+                            && index + 1 == snapshot.follow_ups.len();
+                        Some(RoutingReportRow {
+                            task: &entry.prompt,
+                            decision,
+                            running: live_running && is_last_sent,
+                            failed: live_failed && is_last_sent,
+                        })
                     });
-                }
-            }
-        }
-        rows
+            initial.into_iter().chain(follow_ups)
+        });
+        history.chain(live)
     }
 }
 
@@ -2556,89 +2511,22 @@ fn routing_rule_short_label(decision: &crate::routing::TurnRoutingDecision) -> S
     }
 }
 
-fn build_routing_caption(
-    catalogs: &HashMap<Provider, ModelCatalog>,
-    group: Option<&crate::routing::RoutingGroup>,
-    phase: RoutingFlowPhase,
-    active_task: &str,
-    current_turn: Option<&RoutingReportRow>,
-) -> String {
-    let task_part = if active_task.is_empty() {
-        String::new()
-    } else {
-        format!("「{}」", single_line_excerpt(active_task, 28))
+fn layout_single_line(
+    ui: &Ui,
+    text: &str,
+    size: f32,
+    color: Color32,
+    max_width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::single_section(
+        text.to_owned(),
+        egui::TextFormat::simple(egui::FontId::proportional(size), color),
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: max_width.max(1.),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
     };
-    match phase {
-        RoutingFlowPhase::Idle => {
-            if let Some(g) = group {
-                format!(
-                    "路由组「{}」已就绪，发送消息后将按规则自动选择执行引擎与模型。",
-                    g.name
-                )
-            } else {
-                "当前未启用路由组。".into()
-            }
-        }
-        RoutingFlowPhase::Classifying => {
-            let cls = group
-                .and_then(|g| g.classifier.provider.map(|p| (p, g.classifier.model.as_deref())))
-                .map(|(p, m)| format!("{} · {}", p.label(), model_display_for_provider(catalogs, p, m)))
-                .unwrap_or_else(|| "意图判断模型".into());
-            format!("正在使用 {cls} 分类本轮任务{task_part}…")
-        }
-        RoutingFlowPhase::ToolContinuing => {
-            if let Some(row) = current_turn {
-                let target = format_routing_target(catalogs, &row.decision);
-                format!(
-                    "本轮工具调用继续由 {target} 处理，不重复判断意图。"
-                )
-            } else {
-                "本轮工具调用继续由当前选中模型处理。".into()
-            }
-        }
-        RoutingFlowPhase::Running => {
-            if let Some(row) = current_turn {
-                let rule = routing_rule_short_label(&row.decision);
-                let target = format_routing_target(catalogs, &row.decision);
-                format!("任务{task_part}已路由到「{rule}」→ {target}，正在执行…")
-            } else {
-                "正在执行中…".into()
-            }
-        }
-        RoutingFlowPhase::Completed => {
-            if let Some(row) = current_turn {
-                let rule = routing_rule_short_label(&row.decision);
-                let target = format_routing_target(catalogs, &row.decision);
-                let timing = row
-                    .decision
-                    .classifier_duration_ms
-                    .map(|ms| format!("，分类耗时 {:.1}s", ms as f64 / 1000.0))
-                    .unwrap_or_default();
-                if let Some(reason) = row.decision.fallback_reason.as_deref() {
-                    format!("任务{task_part}已回退执行：{reason}（{target}{timing}）。")
-                } else {
-                    format!("「{rule}」执行完成（{target}{timing}），已返回结果。")
-                }
-            } else {
-                "已完成。".into()
-            }
-        }
-    }
-}
-
-fn single_line_excerpt(text: &str, max_chars: usize) -> String {
-    let compact: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    truncate_to_chars(&compact, max_chars)
-}
-
-fn truncate_to_chars(text: &str, max_chars: usize) -> String {
-    let limit = max_chars.max(4);
-    let count = text.chars().count();
-    if count <= limit {
-        text.to_owned()
-    } else {
-        let mut out: String = text.chars().take(limit - 1).collect();
-        out.push('…');
-        out
-    }
+    ui.painter().layout_job(job)
 }

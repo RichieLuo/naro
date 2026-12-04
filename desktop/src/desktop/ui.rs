@@ -113,7 +113,7 @@ fn git_header_button(
     ui: &mut Ui,
     panel: &git::GitPanel,
     language: Language,
-    palette: Palette,
+    compact: bool,
 ) -> egui::Response {
     let status = panel.status.as_ref().filter(|status| status.is_repo);
     let label = match status {
@@ -141,19 +141,82 @@ fn git_header_button(
         bounds.y_range(),
     );
     ui.scope_builder(egui::UiBuilder::new().max_rect(bounds), |ui| {
-        let button = Icon::GitBranch
-            .label(RichText::new(label).size(12.))
-            .selected(panel.is_open())
-            .atom_ui(ui);
-        let color = if panel.is_open() {
-            palette.accent
-        } else {
-            palette.muted
-        };
-        Icon::GitBranch.paint_in(ui, &button, color);
-        button.response.on_hover_text(tooltip)
+        header_action(
+            ui,
+            Icon::GitBranch,
+            (!compact).then_some(label.as_str()),
+            &tooltip,
+            panel.is_open(),
+            panel.is_open(),
+        )
     })
     .inner
+}
+
+fn header_action(
+    ui: &mut Ui,
+    icon: Icon,
+    label: Option<&str>,
+    tooltip: &str,
+    selected: bool,
+    accented: bool,
+) -> egui::Response {
+    let palette = Palette::of(ui);
+    let color = if accented {
+        palette.accent
+    } else {
+        palette.muted
+    };
+    let Some(label) = label else {
+        return icon.button(ui, tooltip, color);
+    };
+    let button = icon
+        .label(RichText::new(label).size(12.))
+        .selected(selected)
+        .atom_ui(ui);
+    icon.paint_in(ui, &button, color);
+    button.response.on_hover_text(tooltip)
+}
+
+fn header_tab(
+    ui: &mut Ui,
+    label: impl Into<egui::WidgetText>,
+    name: &str,
+    selected: bool,
+) -> egui::Response {
+    let response = ui
+        .add(
+            Button::new(label.into())
+                .frame(false)
+                .truncate()
+                .min_size(vec2(0., TITLE_BAR_HEIGHT - 6.)),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| {
+        WidgetInfo::selected(
+            WidgetType::SelectableLabel,
+            response.enabled(),
+            selected,
+            name,
+        )
+    });
+    let accent = Palette::of(ui).accent;
+    if selected {
+        ui.painter().hline(
+            response.rect.x_range(),
+            response.rect.bottom() - 0.5,
+            Stroke::new(2., accent),
+        );
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            response.rect.expand(2.),
+            4.,
+            Stroke::new(1., accent),
+            StrokeKind::Inside,
+        );
+    }
+    response
 }
 
 #[cfg(test)]
@@ -175,7 +238,6 @@ fn git_header_limits_long_branch_width() {
                 ..Default::default()
             },
             |ctx| {
-                let palette = Palette::from_context(ctx);
                 window_header(
                     ctx,
                     "git header test",
@@ -183,7 +245,7 @@ fn git_header_limits_long_branch_width() {
                     &header,
                     Layout::right_to_left(Align::Center),
                     |ui| {
-                        rect = git_header_button(ui, &panel, Language::English, palette).rect;
+                        rect = git_header_button(ui, &panel, Language::English, false).rect;
                     },
                 );
             },
@@ -257,7 +319,11 @@ impl Desktop {
         if show_sidebar {
             self.sidebar(ctx, &header);
         }
-        self.conversation_header(ctx, show_sidebar, &header);
+        let has_routing_tab = self.has_routing_monitor();
+        if !has_routing_tab {
+            self.view.routing_tab_selected = false;
+        }
+        self.conversation_header(ctx, show_sidebar, &header, has_routing_tab);
         if self.files.show(ctx) {
             self.files.close();
             self.tree.open();
@@ -273,20 +339,22 @@ impl Desktop {
             self.handle_git_command(ctx, command);
         }
 
-        let chat_bounds = ctx.available_rect();
-        let editor_max_height = (chat_bounds.height() * 0.3).min(COMPOSER_MAX_EDITOR_HEIGHT);
-        let composer = egui::TopBottomPanel::bottom("composer")
-            .show_separator_line(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(palette.conversation)
-                    .inner_margin(Margin::symmetric(20, 16)),
-            )
-            .show(ctx, |ui| {
-                centered(ui, COLUMN, |ui| self.composer(ui, ctx, editor_max_height));
-            });
-        if (composer.response.rect.bottom() - chat_bounds.bottom()).abs() > 0.5 {
-            ctx.request_repaint();
+        if !self.view.routing_tab_selected {
+            let chat_bounds = ctx.available_rect();
+            let editor_max_height = (chat_bounds.height() * 0.3).min(COMPOSER_MAX_EDITOR_HEIGHT);
+            let composer = egui::TopBottomPanel::bottom("composer")
+                .show_separator_line(false)
+                .frame(
+                    egui::Frame::new()
+                        .fill(palette.conversation)
+                        .inner_margin(Margin::symmetric(20, 16)),
+                )
+                .show(ctx, |ui| {
+                    centered(ui, COLUMN, |ui| self.composer(ui, ctx, editor_max_height));
+                });
+            if (composer.response.rect.bottom() - chat_bounds.bottom()).abs() > 0.5 {
+                ctx.request_repaint();
+            }
         }
         if let Some(error) = self
             .active_attention()
@@ -311,6 +379,17 @@ impl Desktop {
                     .inner_margin(Margin::symmetric(20, 0)),
             )
             .show(ctx, |ui| {
+                if self.view.routing_tab_selected {
+                    self.chat_menu.hide(ctx);
+                    egui::ScrollArea::vertical()
+                        .id_salt(("routing", self.epoch))
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.add_space(24.);
+                            centered(ui, COLUMN, |ui| self.render_routing_monitor(ui));
+                        });
+                    return false;
+                }
                 if self.view.history_loading
                     && !self.view.history_loaded
                     && self.view.run.is_none()
@@ -416,6 +495,7 @@ impl Desktop {
         ctx: &egui::Context,
         show_sidebar: bool,
         header: &WindowHeader,
+        has_routing_tab: bool,
     ) {
         let palette = Palette::from_context(ctx);
         let language = self.language;
@@ -437,19 +517,28 @@ impl Desktop {
                     }
                     None => language.text("设备连接").to_owned(),
                 };
-                let devices = Icon::Devices
-                    .label(RichText::new(engine::cut(&device_label, 32)).size(12.))
-                    .atom_ui(ui);
-                Icon::Devices.paint_in(
+                let device_text = engine::cut(&device_label, 32);
+                let compact = has_routing_tab
+                    && ui.available_width()
+                        < 540.
+                            + ui.painter()
+                                .layout_no_wrap(
+                                    device_text.to_owned(),
+                                    FontId::proportional(12.),
+                                    palette.ink,
+                                )
+                                .size()
+                                .x;
+                if header_action(
                     ui,
-                    &devices,
-                    if self.remote.is_some() {
-                        palette.accent
-                    } else {
-                        palette.muted
-                    },
-                );
-                if devices.response.on_hover_text(device_label).clicked() {
+                    Icon::Devices,
+                    (!compact).then_some(device_text),
+                    &device_label,
+                    false,
+                    self.remote.is_some(),
+                )
+                .clicked()
+                {
                     if self.remote.is_some()
                         || self.target_device_pending
                         || self.pending_remote_pairing.is_some()
@@ -459,25 +548,21 @@ impl Desktop {
                     self.pair_dialog = true;
                 }
                 if self.current_git_cwd().is_some() {
-                    if git_header_button(ui, &self.git, language, palette).clicked() {
+                    if git_header_button(ui, &self.git, language, compact).clicked() {
                         self.toggle_git_panel(ctx);
                     }
                     // File previews read from this machine, so remote workspaces have no tree.
                     if self.remote.is_none() {
                         let open = self.tree.is_open();
-                        let tree_btn = Icon::Folder
-                            .label(RichText::new(language.text("文件")).size(12.))
-                            .selected(open)
-                            .atom_ui(ui);
-                        Icon::Folder.paint_in(
+                        if header_action(
                             ui,
-                            &tree_btn,
-                            if open { palette.accent } else { palette.muted },
-                        );
-                        if tree_btn
-                            .response
-                            .on_hover_text(language.text("文件目录"))
-                            .clicked()
+                            Icon::Folder,
+                            (!compact).then_some(language.text("文件")),
+                            language.text("文件目录"),
+                            open,
+                            open,
+                        )
+                        .clicked()
                         {
                             self.toggle_tree_panel(ctx);
                         }
@@ -492,7 +577,7 @@ impl Desktop {
                             self.session_action_menu(ui, ctx);
                         });
                 }
-                if self.view.title.is_some() {
+                if self.view.title.is_some() && !compact {
                     ui.label(
                         RichText::new(self.view.provider.label())
                             .color(palette.muted)
@@ -502,7 +587,7 @@ impl Desktop {
                     ui.painter().circle_filled(dot.center(), 2., palette.accent);
                 }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    self.conversation_title(ui);
+                    self.conversation_title(ui, has_routing_tab);
                     self.header_drag_area(ui);
                 });
             },
@@ -510,15 +595,80 @@ impl Desktop {
     }
 
 
-    fn conversation_title(&self, ui: &mut Ui) {
+    fn conversation_title(&mut self, ui: &mut Ui, has_routing_tab: bool) {
         let palette = Palette::of(ui);
         let title = self
             .view
             .title
             .as_deref()
             .unwrap_or(self.language.text("工作台"));
+        let project = self.view.session.as_ref().map(|session| {
+            let name = self
+                .project_by_id(&session.project_id)
+                .map(|project| project.name.as_str())
+                .or_else(|| session.cwd.file_name().and_then(|name| name.to_str()));
+            (name, session.cwd.to_string_lossy())
+        });
+        if has_routing_tab {
+            let routing_selected = self.view.routing_tab_selected;
+            let routing_label = self.language.text("路由组");
+            let routing_text = RichText::new(routing_label)
+                .size(12.5)
+                .color(if routing_selected {
+                    palette.ink
+                } else {
+                    palette.muted
+                });
+            let routing_width = ui
+                .painter()
+                .layout_no_wrap(
+                    routing_label.to_owned(),
+                    FontId::proportional(12.5),
+                    palette.ink,
+                )
+                .size()
+                .x;
+            let title_width = (ui.available_width() - routing_width - 24.).clamp(1., 420.);
+            let mut label = egui::text::LayoutJob::default();
+            label.append(
+                title,
+                0.,
+                egui::TextFormat {
+                    font_id: FontId::proportional(13.),
+                    color: if routing_selected {
+                        palette.muted
+                    } else {
+                        palette.ink
+                    },
+                    ..Default::default()
+                },
+            );
+            if let Some((name, path)) = &project {
+                label.append(
+                    name.unwrap_or(path),
+                    7.,
+                    egui::TextFormat {
+                        font_id: FontId::proportional(11.5),
+                        color: palette.muted,
+                        ..Default::default()
+                    },
+                );
+            }
+            let chat_tab = ui
+                .scope(|ui| {
+                    ui.set_max_width(title_width);
+                    header_tab(ui, label, title, !routing_selected).on_hover_text(title)
+                })
+                .inner;
+            ui.add_space(8.);
+            let routing_tab = header_tab(ui, routing_text, routing_label, routing_selected);
+            if chat_tab.clicked() || routing_tab.clicked() {
+                self.view.routing_tab_selected = routing_tab.clicked();
+            }
+            return;
+        }
         let text_width = (ui.available_width() - 24.).max(0.);
-        let project_width = if self.view.session.is_some() {
+        let project_width = if project.is_some() {
             (text_width * 0.34).min(220.)
         } else {
             0.
@@ -528,12 +678,7 @@ impl Desktop {
             ui.add(Label::new(RichText::new(title).size(13.)).truncate())
                 .on_hover_text(title);
         });
-        if let Some(session) = &self.view.session {
-            let name = self
-                .project_by_id(&session.project_id)
-                .map(|project| project.name.as_str())
-                .or_else(|| session.cwd.file_name().and_then(|name| name.to_str()));
-            let path = session.cwd.to_string_lossy();
+        if let Some((name, path)) = project {
             ui.scope(|ui| {
                 ui.set_max_width(project_width);
                 ui.add(
