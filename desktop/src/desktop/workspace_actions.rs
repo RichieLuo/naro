@@ -574,24 +574,37 @@ impl Desktop {
         let Some(page) = &mut self.settings_page else {
             return;
         };
-        if page.routing_saving {
-            return;
-        }
         if let Some(gid) = page.routing_selected_group_id.as_deref()
             && let Some(group) = page
                 .routing_config
                 .groups
                 .iter_mut()
                 .find(|g| g.id == gid)
-            && let Ok(ms) = page.routing_timeout_text.trim().parse::<u64>()
         {
-            group.classifier.timeout_ms = ms;
+            match page.routing_timeout_text.trim().parse::<u64>() {
+                Ok(ms) => group.classifier.timeout_ms = ms,
+                Err(_) => {
+                    page.routing_result = Some(Err("分类超时请输入有效的毫秒整数。".into()));
+                    return;
+                }
+            }
         }
-        let config = page.routing_config.clone();
+        let mut config = page.routing_config.clone();
+        if let Err(error) = config.validate_and_normalize() {
+            page.routing_result = Some(Err(error));
+            return;
+        }
+        if page.routing_saving {
+            page.routing_save_dirty = true;
+            return;
+        }
+        page.routing_save_dirty = false;
+        page.routing_save_serial = page.routing_save_serial.wrapping_add(1);
+        let serial = page.routing_save_serial;
         page.routing_saving = true;
         page.routing_result = None;
         self.background(ctx, move |workspace| {
-            Update::RoutingSaved(workspace.save_routing_config(config))
+            Update::RoutingSaved(serial, workspace.save_routing_config(config))
         });
     }
 

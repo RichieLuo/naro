@@ -480,14 +480,12 @@
         <button class="icon" id="routing-close" type="button" aria-label="关闭" data-i18n-attrs="aria-label"><span class="close-mark" aria-hidden="true"></span></button>
       </header>
       <div class="routing-body">
-        <section class="routing-section">
+        <section class="routing-section routing-card">
           <div class="settings-field">
             <label for="routing-global-group" data-i18n>全局启用路由组</label>
             <select id="routing-global-group" class="model-select" aria-label="全局启用路由组"></select>
-            <p class="model-hint" data-i18n>选择全局启用的路由组后，所有「跟随全局」的会话都会按此组自动分流；单个会话也可以选择专属路由组或关闭。</p>
+            <p class="model-hint" data-i18n>所有「跟随全局」的会话默认使用此组，切换后立即生效；单个会话也可单独指定专属路由组或关闭。</p>
           </div>
-        </section>
-        <section class="routing-section">
           <div class="routing-group-bar">
             <div class="routing-group-tabs" id="routing-group-tabs" role="tablist" aria-label="路由组列表"></div>
             <div class="routing-group-actions">
@@ -496,12 +494,13 @@
               <button class="secondary" id="routing-del-group" type="button" data-i18n>删除</button>
             </div>
           </div>
+        </section>
+        <section class="routing-section routing-card" id="routing-group-detail">
+          <h3 class="routing-detail-heading" id="routing-detail-heading" data-i18n>路由组配置</h3>
           <div class="settings-field routing-group-name-field">
-            <label for="routing-group-name" data-i18n>当前路由组名称</label>
+            <label for="routing-group-name" data-i18n>路由组名称</label>
             <input id="routing-group-name" type="text" maxlength="80" placeholder="例如：难易分流-GPT">
           </div>
-        </section>
-        <section class="routing-section">
           <div class="routing-classifier-grid">
             <div class="settings-field">
               <label for="routing-classifier-model" data-i18n>意图判断模型</label>
@@ -513,20 +512,18 @@
               <input id="routing-timeout" type="number" min="100" max="60000" step="100" value="12000">
             </div>
           </div>
-        </section>
-        <section class="routing-section">
           <div class="routing-rules-header">
             <h3 data-i18n>路由规则（任务或意图 → 模型）</h3>
             <button class="secondary" id="routing-add-rule" type="button" data-i18n>+ 添加规则</button>
           </div>
           <div class="routing-rules-list" id="routing-rules-list"></div>
-          <p class="model-hint" data-i18n>压缩上下文（/compact）按已知事件直接匹配。规则修改保存后从下一轮生效，历史记录保持当时的执行结果。</p>
+          <p class="model-hint" data-i18n>压缩上下文（/compact）按已知事件直接匹配。所有修改自动保存，从下一轮生效。</p>
         </section>
         <p class="notice" id="routing-notice" role="status" hidden></p>
       </div>
       <footer class="routing-footer">
-        <button class="secondary" id="routing-cancel" type="button" data-i18n>取消</button>
-        <button class="primary" id="routing-save" type="submit" data-i18n>保存路由组</button>
+        <span class="routing-save-status" id="routing-save-status" role="status"></span>
+        <button class="primary" id="routing-done" type="button" data-i18n>完成</button>
       </footer>
     </form>
   </dialog>

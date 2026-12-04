@@ -256,18 +256,20 @@ test("Web configures multiple routing groups, global vs session override, and re
   await page.locator("#routing-add-rule").click(); // hard_task -> Antigravity Agy Flash
   await page.locator('#routing-rules-list .routing-rule-row').nth(1).locator('.routing-model-select').selectOption("antigravity::agy-flash");
 
-  // Enable Group 1 ("default") globally!
+  // Enable Group 1 ("default") globally! Every edit auto-saves cleanly; click "完成" to close.
   await page.locator("#routing-global-group").selectOption("default");
-  await page.locator("#routing-save").click();
+  await page.locator("#routing-save-status").getByText(/已自动保存/).waitFor();
+  await page.locator("#routing-done").click();
   await page.locator("#routing-dialog").waitFor({state: "hidden"});
 
-  assert.equal(requests.routingSaves.length, 1);
-  assert.equal(requests.routingSaves[0].active_group_id, "default");
-  assert.equal(requests.routingSaves[0].groups.length, 2);
-  assert.equal(requests.routingSaves[0].groups[0].name, "难易分流-主组");
-  assert.equal(requests.routingSaves[0].groups[0].rules.length, 3);
-  assert.equal(requests.routingSaves[0].groups[1].name, "轻量专线组");
-  assert.equal(requests.routingSaves[0].custom_intents[0].label, "前端样式审查");
+  const latestSaved = requests.routingSaves[requests.routingSaves.length - 1];
+  assert.ok(requests.routingSaves.length >= 1);
+  assert.equal(latestSaved.active_group_id, "default");
+  assert.equal(latestSaved.groups.length, 2);
+  assert.equal(latestSaved.groups[0].name, "难易分流-主组");
+  assert.equal(latestSaved.groups[0].rules.length, 3);
+  assert.equal(latestSaved.groups[1].name, "轻量专线组");
+  assert.equal(latestSaved.custom_intents[0].label, "前端样式审查");
 
   // Because Group 1 is globally enabled and session is `inherit`, Magpie-style monitor appears automatically!
   await page.locator("#routing-monitor").waitFor({state: "visible"});
@@ -291,7 +293,7 @@ test("Web configures multiple routing groups, global vs session override, and re
   await page.locator("#routing-monitor .rt-report").getByText("已回退").waitFor();
 
   // Switch this session to dedicated Group 2 ("轻量专线组") via model panel!
-  const group2Id = requests.routingSaves[0].groups[1].id;
+  const group2Id = latestSaved.groups[1].id;
   await page.locator("#models").click();
   await page.locator("#model-options .routing-session-select").selectOption(`group:${group2Id}`);
   assert.equal(requests.patches.length, 1);

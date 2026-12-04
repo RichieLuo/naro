@@ -69,6 +69,8 @@ pub(super) struct SettingsPage {
     pub(super) routing_timeout_text: String,
     pub(super) routing_result: Option<Result<(), String>>,
     pub(super) routing_saving: bool,
+    pub(super) routing_save_serial: u64,
+    pub(super) routing_save_dirty: bool,
     pub(super) routing_editing_custom_rule: Option<usize>,
     pub(super) routing_custom_label: String,
     pub(super) routing_custom_desc: String,

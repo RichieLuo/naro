@@ -317,14 +317,14 @@ impl Desktop {
                                                     ui,
                                                     language.text("任务模型路由组"),
                                                     Some(language.text(
-                                                        "可配置多个不同路由组：选择全局启用的路由组，或在单个会话里指定专属路由组。规则保存后从下一轮生效，历史保留当时的执行结果。",
+                                                        "可配置多个不同路由组，全局启用或按会话单独指定。所有修改均自动保存，从下一轮生效。",
                                                     )),
                                                     |ui| {
                                                         settings_row(
                                                             ui,
                                                             language.text("全局启用路由组"),
                                                             Some(language.text(
-                                                                "所有选择「跟随全局」的会话将默认使用此路由组。",
+                                                                "所有选择「跟随全局」的会话将默认使用此路由组，切换后立即生效。",
                                                             )),
                                                             |ui| {
                                                                 let active_label = page
@@ -342,8 +342,10 @@ impl Desktop {
                                                                                 language.text("关闭（不全局启用）"),
                                                                             )
                                                                             .clicked()
+                                                                            && page.routing_config.active_group_id.is_some()
                                                                         {
                                                                             page.routing_config.active_group_id = None;
+                                                                            save_routing = true;
                                                                         }
                                                                         let group_choices: Vec<(String, String)> = page
                                                                             .routing_config
@@ -353,8 +355,9 @@ impl Desktop {
                                                                             .collect();
                                                                         for (gid, gname) in group_choices {
                                                                             let is_active = page.routing_config.active_group_id.as_deref() == Some(gid.as_str());
-                                                                            if ui.selectable_label(is_active, &gname).clicked() {
+                                                                            if ui.selectable_label(is_active, &gname).clicked() && !is_active {
                                                                                 page.routing_config.active_group_id = Some(gid);
+                                                                                save_routing = true;
                                                                             }
                                                                         }
                                                                     });
@@ -432,6 +435,7 @@ impl Desktop {
                                                                     page.routing_timeout_text = new_group.classifier.timeout_ms.to_string();
                                                                     page.routing_config.groups.push(new_group);
                                                                     page.routing_editing_custom_rule = None;
+                                                                    save_routing = true;
                                                                 } else if duplicate_group {
                                                                     let mut cloned = page.routing_config.groups[selected_group_idx].clone();
                                                                     cloned.id = format!("group-{}", uuid::Uuid::new_v4().simple());
@@ -443,6 +447,7 @@ impl Desktop {
                                                                     page.routing_timeout_text = cloned.classifier.timeout_ms.to_string();
                                                                     page.routing_config.groups.push(cloned);
                                                                     page.routing_editing_custom_rule = None;
+                                                                    save_routing = true;
                                                                 } else if delete_current_group && page.routing_config.groups.len() > 1 {
                                                                     let removed = page.routing_config.groups.remove(selected_group_idx);
                                                                     if page.routing_config.active_group_id.as_deref() == Some(removed.id.as_str()) {
@@ -453,28 +458,46 @@ impl Desktop {
                                                                     page.routing_selected_group_id = Some(next_group.id.clone());
                                                                     page.routing_timeout_text = next_group.classifier.timeout_ms.to_string();
                                                                     page.routing_editing_custom_rule = None;
+                                                                    save_routing = true;
                                                                 }
                                                             });
-                                                        let current_idx = page
-                                                            .routing_selected_group_id
-                                                            .as_deref()
-                                                            .and_then(|id| {
-                                                                page.routing_config
-                                                                    .groups
-                                                                    .iter()
-                                                                    .position(|g| g.id == id)
-                                                            })
-                                                            .unwrap_or(0);
-                                                        settings_divider(ui);
+                                                    },
+                                                );
+                                                ui.add_space(14.);
+                                                let current_idx = page
+                                                    .routing_selected_group_id
+                                                    .as_deref()
+                                                    .and_then(|id| {
+                                                        page.routing_config
+                                                            .groups
+                                                            .iter()
+                                                            .position(|g| g.id == id)
+                                                    })
+                                                    .unwrap_or(0);
+                                                let editing_title = format!(
+                                                    "{} · {}",
+                                                    language.text("路由组配置"),
+                                                    page.routing_config.groups[current_idx].name
+                                                );
+                                                settings_section(
+                                                    ui,
+                                                    &editing_title,
+                                                    None,
+                                                    |ui| {
                                                         settings_row(
                                                             ui,
                                                             language.text("路由组名称"),
                                                             Some(language.text("用于在全局与会话面板里区分不同路由策略。")),
                                                             |ui| {
-                                                                ui.add(
+                                                                let resp = ui.add(
                                                                     TextEdit::singleline(&mut page.routing_config.groups[current_idx].name)
                                                                         .desired_width(240.),
                                                                 );
+                                                                if resp.lost_focus()
+                                                                    || (resp.changed() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                                                                {
+                                                                    save_routing = true;
+                                                                }
                                                             },
                                                         );
                                                         settings_divider(ui);
@@ -502,16 +525,19 @@ impl Desktop {
                                                                                 language.text("未配置（回退默认）"),
                                                                             )
                                                                             .clicked()
+                                                                            && group.classifier.provider.is_some()
                                                                         {
                                                                             group.classifier.provider = None;
                                                                             group.classifier.model = None;
+                                                                            save_routing = true;
                                                                         }
                                                                         for item in &all_models {
                                                                             let selected = group.classifier.provider == Some(item.provider)
                                                                                 && group.classifier.model.as_deref() == Some(item.id.as_str());
-                                                                            if ui.selectable_label(selected, &item.display).clicked() {
+                                                                            if ui.selectable_label(selected, &item.display).clicked() && !selected {
                                                                                 group.classifier.provider = Some(item.provider);
                                                                                 group.classifier.model = Some(item.id.clone());
+                                                                                save_routing = true;
                                                                             }
                                                                         }
                                                                     });
@@ -523,10 +549,15 @@ impl Desktop {
                                                             language.text("分类超时（毫秒）"),
                                                             Some(language.text("超时后自动回退到会话默认引擎和模型。")),
                                                             |ui| {
-                                                                ui.add(
+                                                                let resp = ui.add(
                                                                     TextEdit::singleline(&mut page.routing_timeout_text)
                                                                         .desired_width(110.),
                                                                 );
+                                                                if resp.lost_focus()
+                                                                    || (resp.changed() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                                                                {
+                                                                    save_routing = true;
+                                                                }
                                                             },
                                                         );
                                                         settings_divider(ui);
@@ -558,6 +589,7 @@ impl Desktop {
                                                                                 .first()
                                                                                 .map(|m| (m.provider, m.id.clone()))
                                                                                 .unwrap_or((Provider::Codex, String::new()));
+                                                                            let has_model = !model.is_empty();
                                                                             let rule = if let Some(preset) = default_preset {
                                                                                 crate::routing::RoutingRule {
                                                                                     id: format!("rule-{}", uuid::Uuid::new_v4().simple()),
@@ -584,6 +616,9 @@ impl Desktop {
                                                                                 }
                                                                             };
                                                                             page.routing_config.groups[current_idx].rules.push(rule);
+                                                                            if has_model {
+                                                                                save_routing = true;
+                                                                            }
                                                                         }
                                                                         if ui.button(language.text("刷新可用模型")).clicked() {
                                                                             refresh_routing_models = true;
@@ -605,24 +640,27 @@ impl Desktop {
                                                                 for (index, rule) in page.routing_config.groups[current_idx].rules.iter_mut().enumerate() {
                                                                     ui.push_id(("routing-rule", &group_id_salt, index), |ui| {
                                                                         ui.horizontal(|ui| {
-                                                                            ui.checkbox(&mut rule.enabled, "");
+                                                                            if ui.checkbox(&mut rule.enabled, "").changed() {
+                                                                                save_routing = true;
+                                                                            }
                                                                             egui::ComboBox::from_id_salt(("intent", &group_id_salt, index))
                                                                                 .width(175.)
                                                                                 .selected_text(rule.label.as_str())
                                                                                 .show_ui(ui, |ui| {
                                                                                     for preset in &presets_snapshot {
                                                                                         let active = rule.preset_id.as_deref() == Some(preset.id.as_str());
-                                                                                        if ui.selectable_label(active, language.text(&preset.label)).clicked() {
+                                                                                        if ui.selectable_label(active, language.text(&preset.label)).clicked() && !active {
                                                                                             rule.preset_id = Some(preset.id.clone());
                                                                                             rule.kind = preset.kind;
                                                                                             rule.event = preset.event;
                                                                                             rule.label = preset.label.clone();
                                                                                             rule.description = preset.description.clone();
+                                                                                            save_routing = true;
                                                                                         }
                                                                                     }
                                                                                     for custom in &custom_snapshot {
                                                                                         let active = rule.preset_id.as_deref() == Some(custom.id.as_str());
-                                                                                        if ui.selectable_label(active, &custom.label).clicked() {
+                                                                                        if ui.selectable_label(active, &custom.label).clicked() && !active {
                                                                                             rule.preset_id = Some(custom.id.clone());
                                                                                             rule.kind = crate::routing::RoutingRuleKind::Intent;
                                                                                             rule.event = None;
@@ -632,6 +670,7 @@ impl Desktop {
                                                                                             } else {
                                                                                                 custom.description.clone()
                                                                                             };
+                                                                                            save_routing = true;
                                                                                         }
                                                                                     }
                                                                                     if ui.selectable_label(false, language.text("+ 自定义意图…")).clicked() {
@@ -653,9 +692,10 @@ impl Desktop {
                                                                                 .show_ui(ui, |ui| {
                                                                                     for item in &all_models {
                                                                                         let active = rule.provider == item.provider && rule.model == item.id;
-                                                                                        if ui.selectable_label(active, &item.display).clicked() {
+                                                                                        if ui.selectable_label(active, &item.display).clicked() && !active {
                                                                                             rule.provider = item.provider;
                                                                                             rule.model = item.id.clone();
+                                                                                            save_routing = true;
                                                                                         }
                                                                                     }
                                                                                 });
@@ -692,6 +732,7 @@ impl Desktop {
                                                                                         rule.label = label.clone();
                                                                                         rule.description = if desc.is_empty() { label } else { desc };
                                                                                         page.routing_editing_custom_rule = None;
+                                                                                        save_routing = true;
                                                                                     }
                                                                                 }
                                                                                 if ui.button(language.text("取消")).clicked() {
@@ -710,23 +751,21 @@ impl Desktop {
                                                                     if page.routing_editing_custom_rule == Some(index) {
                                                                         page.routing_editing_custom_rule = None;
                                                                     }
+                                                                    save_routing = true;
                                                                 }
-                                                                ui.add_space(6.);
-                                                                ui.horizontal(|ui| {
-                                                                    if ui
-                                                                        .add_enabled(
-                                                                            !page.routing_saving,
-                                                                            Button::new(language.text("保存路由组")),
-                                                                        )
-                                                                        .clicked()
-                                                                    {
-                                                                        save_routing = true;
-                                                                    }
-                                                                    if let Some(result) = &page.routing_result {
+                                                                if page.routing_saving || page.routing_result.is_some() {
+                                                                    ui.add_space(4.);
+                                                                    if page.routing_saving {
+                                                                        ui.label(
+                                                                            RichText::new(language.text("正在自动保存…"))
+                                                                                .size(12.)
+                                                                                .color(palette.muted),
+                                                                        );
+                                                                    } else if let Some(result) = &page.routing_result {
                                                                         match result {
                                                                             Ok(()) => {
                                                                                 ui.label(
-                                                                                    RichText::new(language.text("已保存，将从下一轮生效。"))
+                                                                                    RichText::new(language.text("已自动保存，将从下一轮生效。"))
                                                                                         .size(12.)
                                                                                         .color(palette.online),
                                                                                 );
@@ -740,7 +779,7 @@ impl Desktop {
                                                                             }
                                                                         }
                                                                     }
-                                                                });
+                                                                }
                                                             });
                                                     },
                                                 );

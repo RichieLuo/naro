@@ -208,7 +208,7 @@ enum Update {
     ),
     GitCommitMessage(u64, Result<String, String>),
     RoutingSettings(Result<crate::routing::RoutingSettingsPayload, String>),
-    RoutingSaved(Result<crate::routing::RoutingSettingsPayload, String>),
+    RoutingSaved(u64, Result<crate::routing::RoutingSettingsPayload, String>),
 }
 
 struct Desktop {

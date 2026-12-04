@@ -451,11 +451,17 @@ impl Desktop {
         let panel = egui::Popup::menu(&trigger);
         let opening = trigger.clicked() && !panel.is_open();
         let dropdown_id = ui.make_persistent_id("composer-model-dropdown");
+        let routing_dropdown_id = ui.make_persistent_id("composer-routing-dropdown");
         if opening || !panel.is_open() {
-            ui.data_mut(|d| d.insert_temp(dropdown_id, false));
+            ui.data_mut(|d| {
+                d.insert_temp(dropdown_id, false);
+                d.insert_temp(routing_dropdown_id, false);
+            });
         }
         let dropdown_was_open = ui.data(|d| d.get_temp::<bool>(dropdown_id).unwrap_or(false));
-        let close_behavior = if dropdown_was_open {
+        let routing_dropdown_was_open =
+            ui.data(|d| d.get_temp::<bool>(routing_dropdown_id).unwrap_or(false));
+        let close_behavior = if dropdown_was_open || routing_dropdown_was_open {
             egui::PopupCloseBehavior::IgnoreClicks
         } else {
             egui::PopupCloseBehavior::CloseOnClickOutside
@@ -616,14 +622,19 @@ impl Desktop {
                     });
                 });
                 ui.add_space(4.);
-                let global_label = self
-                    .routing_config
-                    .active_group()
+                let global_active = self.routing_config.active_group();
+                let global_label = global_active
                     .map(|g| format!("跟随全局（{}）", g.name))
-                    .unwrap_or_else(|| "跟随全局（已关闭）".into());
+                    .unwrap_or_else(|| "关闭（跟随全局）".into());
                 let current_routing_label = match self.view.routing_mode {
                     crate::routing::SessionRoutingMode::Inherit => global_label.clone(),
-                    crate::routing::SessionRoutingMode::Off => "关闭路由".into(),
+                    crate::routing::SessionRoutingMode::Off => {
+                        if global_active.is_some() {
+                            "本会话关闭".into()
+                        } else {
+                            global_label.clone()
+                        }
+                    }
                     crate::routing::SessionRoutingMode::Group => self
                         .view
                         .routing_group_id
@@ -638,52 +649,69 @@ impl Desktop {
                         })
                         .unwrap_or_else(|| "专属：未找到路由组".into()),
                 };
-                egui::ComboBox::from_id_salt("session-routing-group")
-                    .width(ui.available_width())
-                    .selected_text(current_routing_label)
-                    .show_ui(ui, |ui| {
-                        if ui
-                            .selectable_label(
-                                self.view.routing_mode
-                                    == crate::routing::SessionRoutingMode::Inherit,
-                                &global_label,
-                            )
-                            .clicked()
-                        {
-                            updated_routing =
-                                Some((crate::routing::SessionRoutingMode::Inherit, None));
-                        }
-                        if ui
-                            .selectable_label(
-                                self.view.routing_mode == crate::routing::SessionRoutingMode::Off,
-                                language.text("关闭路由（仅用上方默认模型）"),
-                            )
-                            .clicked()
-                        {
-                            updated_routing =
-                                Some((crate::routing::SessionRoutingMode::Off, None));
-                        }
-                        if !self.routing_config.groups.is_empty() {
-                            ui.separator();
-                            for group in &self.routing_config.groups {
-                                let selected = self.view.routing_mode
-                                    == crate::routing::SessionRoutingMode::Group
-                                    && self.view.routing_group_id.as_deref()
-                                        == Some(group.id.as_str());
-                                let label = format!(
-                                    "专属：{}（{} 条规则）",
-                                    group.name,
-                                    group.rules.iter().filter(|r| r.enabled).count()
-                                );
-                                if ui.selectable_label(selected, label).clicked() {
-                                    updated_routing = Some((
-                                        crate::routing::SessionRoutingMode::Group,
-                                        Some(group.id.clone()),
-                                    ));
-                                }
-                            }
-                        }
-                    });
+                let mut routing_dropdown_open =
+                    ui.data(|d| d.get_temp::<bool>(routing_dropdown_id).unwrap_or(false));
+                if dropdown_open && routing_dropdown_open {
+                    routing_dropdown_open = false;
+                }
+                let mut routing_options: Vec<(
+                    String,
+                    crate::routing::SessionRoutingMode,
+                    Option<String>,
+                    bool,
+                )> = Vec::new();
+                if global_active.is_some() {
+                    routing_options.push((
+                        global_label.clone(),
+                        crate::routing::SessionRoutingMode::Inherit,
+                        None,
+                        self.view.routing_mode == crate::routing::SessionRoutingMode::Inherit,
+                    ));
+                    routing_options.push((
+                        language.text("本会话关闭").to_owned(),
+                        crate::routing::SessionRoutingMode::Off,
+                        None,
+                        self.view.routing_mode == crate::routing::SessionRoutingMode::Off,
+                    ));
+                } else {
+                    routing_options.push((
+                        global_label.clone(),
+                        crate::routing::SessionRoutingMode::Inherit,
+                        None,
+                        self.view.routing_mode != crate::routing::SessionRoutingMode::Group,
+                    ));
+                }
+                let separator_before = routing_options.len();
+                for group in &self.routing_config.groups {
+                    let selected = self.view.routing_mode
+                        == crate::routing::SessionRoutingMode::Group
+                        && self.view.routing_group_id.as_deref() == Some(group.id.as_str());
+                    let label = format!(
+                        "专属：{}（{} 条规则）",
+                        group.name,
+                        group.rules.iter().filter(|r| r.enabled).count()
+                    );
+                    routing_options.push((
+                        label,
+                        crate::routing::SessionRoutingMode::Group,
+                        Some(group.id.clone()),
+                        selected,
+                    ));
+                }
+                if let Some(chosen) = routing_group_dropdown(
+                    ui,
+                    routing_dropdown_id,
+                    &mut routing_dropdown_open,
+                    &current_routing_label,
+                    &routing_options,
+                    separator_before,
+                ) {
+                    updated_routing = Some(chosen);
+                }
+                if routing_dropdown_open {
+                    ui.data_mut(|d| d.insert_temp(dropdown_id, false));
+                }
+                ui.data_mut(|d| d.insert_temp(routing_dropdown_id, routing_dropdown_open));
                 ui.add_space(3.);
                 let hint = if let crate::routing::ResolvedSessionRouting::Active(group) =
                     self.routing_config.resolve_group(
@@ -706,7 +734,10 @@ impl Desktop {
                 );
             });
         if let Some(option) = next_provider {
-            ui.data_mut(|d| d.insert_temp(dropdown_id, false));
+            ui.data_mut(|d| {
+                d.insert_temp(dropdown_id, false);
+                d.insert_temp(routing_dropdown_id, false);
+            });
             self.select_target_provider(ctx, option);
             return;
         }
@@ -1018,6 +1049,107 @@ pub(super) fn model_dropdown(
                                     let active = model_id == Some(model.id.as_str());
                                     if model_row(ui, &model.label, active) {
                                         chosen = Some(model.id.clone());
+                                        *open = false;
+                                    }
+                                }
+                            });
+                    })
+                    .response
+            });
+        let menu_rect = area.response.rect;
+        if !toggled && *open {
+            let escape = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
+            let clicked_outside = ui.ctx().input(|i| {
+                i.pointer.any_pressed()
+                    && i.pointer.interact_pos().is_some_and(|pos| {
+                        !menu_rect.contains(pos) && !trigger_rect.contains(pos)
+                    })
+            });
+            if escape || clicked_outside {
+                *open = false;
+            }
+        }
+    }
+    chosen
+}
+
+fn routing_group_dropdown(
+    ui: &mut Ui,
+    id: egui::Id,
+    open: &mut bool,
+    selected_label: &str,
+    options: &[(
+        String,
+        crate::routing::SessionRoutingMode,
+        Option<String>,
+        bool,
+    )],
+    separator_before: usize,
+) -> Option<(crate::routing::SessionRoutingMode, Option<String>)> {
+    let palette = Palette::of(ui);
+    let mut atoms = egui::Atoms::new((
+        RichText::new(selected_label).color(palette.ink),
+        Atom::grow(),
+    ));
+    atoms.push_right(Icon::Down.atom());
+    let trigger = Button::new(atoms)
+        .min_size(vec2(ui.available_width(), 32.))
+        .truncate()
+        .fill(palette.soft)
+        .stroke(Stroke::new(1., palette.line))
+        .corner_radius(8)
+        .atom_ui(ui);
+    Icon::Down.paint_in(ui, &trigger, palette.muted);
+    let trigger_rect = trigger.response.rect;
+    let toggled = trigger.response.on_hover_text(selected_label).clicked();
+    if toggled {
+        *open = !*open;
+    }
+
+    let mut chosen = None;
+    if *open {
+        let screen = ui.ctx().content_rect();
+        let estimated_height = (options.len() as f32 * 33. + 18.).min(220.);
+        let space_below = (screen.bottom() - trigger_rect.bottom() - 8.).max(0.);
+        let space_above = (trigger_rect.top() - screen.top() - 8.).max(0.);
+        let (menu_pos, max_height) = if space_below >= estimated_height || space_below >= space_above
+        {
+            (
+                egui::pos2(trigger_rect.left(), trigger_rect.bottom() + 4.),
+                space_below.min(220.).max(90.),
+            )
+        } else {
+            let max_h = space_above.min(220.).max(90.);
+            let height = estimated_height.min(max_h);
+            (
+                egui::pos2(
+                    trigger_rect.left(),
+                    (trigger_rect.top() - height - 4.).max(screen.top() + 4.),
+                ),
+                max_h,
+            )
+        };
+        let menu_width = (trigger_rect.width() - 8.).max(0.);
+        let area = egui::Area::new(id.with("menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(menu_pos)
+            .constrain_to(screen)
+            .show(ui.ctx(), |ui| {
+                popup(palette, Margin::same(4))
+                    .show(ui, |ui| {
+                        ui.set_width(menu_width);
+                        egui::ScrollArea::vertical()
+                            .max_height(max_height)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for (idx, (label, mode, group_id, active)) in
+                                    options.iter().enumerate()
+                                {
+                                    if idx == separator_before && idx > 0 {
+                                        ui.separator();
+                                    }
+                                    if model_row(ui, label, *active) {
+                                        chosen = Some((*mode, group_id.clone()));
                                         *open = false;
                                     }
                                 }

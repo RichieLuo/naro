@@ -369,38 +369,35 @@ impl Desktop {
                         }
                     }
                 },
-                Update::RoutingSaved(result) => {
+                Update::RoutingSaved(serial, result) => {
+                    let mut retry_dirty = false;
                     if let Some(page) = &mut self.settings_page {
-                        page.routing_saving = false;
+                        if serial == page.routing_save_serial {
+                            page.routing_saving = false;
+                        }
+                        retry_dirty = page.routing_save_dirty;
                     }
                     match result {
                         Ok(payload) => {
                             self.routing_config = payload.config.clone();
-                            if let Some(page) = &mut self.settings_page {
-                                let selected = page
-                                    .routing_selected_group_id
-                                    .as_deref()
-                                    .filter(|id| payload.config.group(id).is_some())
-                                    .map(str::to_owned)
-                                    .or_else(|| payload.config.active_group_id.clone())
-                                    .or_else(|| payload.config.groups.first().map(|g| g.id.clone()));
-                                let timeout_ms = selected
-                                    .as_deref()
-                                    .and_then(|id| payload.config.group(id))
-                                    .map(|g| g.classifier.timeout_ms)
-                                    .unwrap_or(crate::routing::DEFAULT_CLASSIFIER_TIMEOUT_MS);
-                                page.routing_selected_group_id = selected;
-                                page.routing_timeout_text = timeout_ms.to_string();
-                                page.routing_config = payload.config;
+                            if let Some(page) = &mut self.settings_page
+                                && serial == page.routing_save_serial
+                                && !page.routing_save_dirty
+                            {
                                 page.routing_presets = payload.presets;
                                 page.routing_result = Some(Ok(()));
                             }
                         }
                         Err(error) => {
-                            if let Some(page) = &mut self.settings_page {
+                            if let Some(page) = &mut self.settings_page
+                                && serial == page.routing_save_serial
+                            {
                                 page.routing_result = Some(Err(error));
                             }
                         }
+                    }
+                    if retry_dirty {
+                        self.save_routing_settings(ctx);
                     }
                 }
                 Update::Workspace(epoch, result) if epoch == self.catalog_epoch => {

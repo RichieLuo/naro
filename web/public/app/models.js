@@ -710,12 +710,15 @@ export function createModelsModule({
         select.setAttribute("aria-label", t("本会话路由组"));
         const globalText = routingInfo.globalGroup
           ? `跟随全局（${routingInfo.globalGroup.name}）`
-          : t("跟随全局（已关闭）");
+          : t("关闭（跟随全局）");
         const inheritOpt = element("option", globalText);
         inheritOpt.value = "inherit";
-        const offOpt = element("option", t("关闭路由（仅用上方默认模型）"));
-        offOpt.value = "off";
-        select.append(inheritOpt, offOpt);
+        select.append(inheritOpt);
+        if (routingInfo.globalGroup) {
+          const offOpt = element("option", t("本会话关闭"));
+          offOpt.value = "off";
+          select.append(offOpt);
+        }
         const groups = routingConfig.groups || [];
         if (groups.length) {
           const optgroup = document.createElement("optgroup");
@@ -730,7 +733,9 @@ export function createModelsModule({
         }
         const mode = getView().routingMode || "inherit";
         const gid = getView().routingGroupId || "";
-        const currentValue = mode === "group" && gid ? `group:${gid}` : (mode === "off" ? "off" : "inherit");
+        const currentValue = mode === "group" && gid
+          ? `group:${gid}`
+          : (mode === "off" && routingInfo.globalGroup ? "off" : "inherit");
         if (mode === "group" && gid && !groups.some(g => g.id === gid)) {
           const missingOpt = element("option", `专属：${gid}（已删除）`);
           missingOpt.value = currentValue;

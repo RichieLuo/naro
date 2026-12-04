@@ -2061,10 +2061,30 @@ code.step-text { font-size: .78rem; }
 }
 .routing-footer {
   display: flex;
-  justify-content: flex-end;
-  gap: .5rem;
+  align-items: center;
+  justify-content: space-between;
+  gap: .75rem;
   padding-top: .5rem;
   border-top: 1px solid var(--line);
+}
+.routing-card {
+  padding: .75rem .85rem;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--paper);
+}
+.routing-detail-heading {
+  margin: 0;
+  font-size: .92rem;
+  font-weight: 600;
+  color: var(--ink);
+}
+.routing-save-status {
+  font-size: .78rem;
+  color: var(--muted);
+}
+.routing-save-status[data-kind="ok"] {
+  color: #1a9e5c;
 }
 .routing-meta {
   display: flex;
