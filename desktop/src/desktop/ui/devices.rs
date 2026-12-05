@@ -1218,9 +1218,11 @@ pub(super) fn invite_card(ui: &mut Ui, qr: Option<&egui::TextureHandle>, link: &
 }
 
 pub(super) fn format_unix_time(ts: u64) -> String {
-    chrono::DateTime::from_timestamp(ts as i64, 0)
-        .map(|dt| dt.format("%Y-%m-%d %H:%M UTC").to_string())
-        .unwrap_or_else(|| ts.to_string())
+    i64::try_from(ts)
+        .ok()
+        .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+        .map(format_local_time)
+        .unwrap_or_else(|| "—".to_owned())
 }
 
 pub(super) fn show_device_modal(

@@ -593,16 +593,17 @@ impl Icon {
                 line((2.2, 2.2), (5.9, 5.9));
             }
             Self::Pin => {
-                path(&[
-                    (-3., -6.),
-                    (3., -6.),
-                    (2., 0.),
-                    (5., 3.),
-                    (-5., 3.),
-                    (-2., 0.),
-                    (-3., -6.),
-                ]);
-                line((0., 3.), (0., 7.));
+                let unit = 13. / 24.;
+                let pin_point = |x: f32, y: f32| point((x - 12.) * unit, (y - 12.) * unit);
+                let stroke = Stroke::new(1.9 * unit, color);
+                painter.add(egui::Shape::closed_line(
+                    [(8., 3.), (16., 3.), (16., 10.), (20., 14.), (4., 14.), (8., 10.)]
+                        .into_iter()
+                        .map(|(x, y)| pin_point(x, y))
+                        .collect(),
+                    stroke,
+                ));
+                painter.line_segment([pin_point(12., 14.), pin_point(12., 21.)], stroke);
             }
             Self::Folder => path(&[
                 (-6., 5.),

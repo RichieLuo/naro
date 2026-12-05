@@ -556,22 +556,26 @@ export function createUsageModule({
   });
   $("confirm-quota-reset").addEventListener("click", submitQuotaReset);
 
-  function onLanguageChanged(language) {
+  function onTimeZoneChanged(language, timeZone) {
     quotaDate = new Intl.DateTimeFormat(language, {
-      month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false,
+      timeZone, month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false,
     });
-    usageDate = new Intl.DateTimeFormat(language, {dateStyle: "medium", timeStyle: "short"});
-    quotaAmount = new Intl.NumberFormat(language, {maximumFractionDigits: 2});
-    if (usageSection) labelUsageRefresh();
+    usageDate = new Intl.DateTimeFormat(language, {timeZone, dateStyle: "medium", timeStyle: "short"});
     if (usageSection === "tokens") {
-      renderTokenUsage();
       renderUsageUpdated("token-updated", "/usage");
     } else if (usageSection === "quota") {
       renderUsageUpdated("quota-updated", "/quotas/" + quotaProvider);
       const cached = usageReports.get("/quotas/" + quotaProvider);
       if (cached) renderAccountQuota(cached.value);
-      renderQuotaReset();
     }
+  }
+
+  function onLanguageChanged(language, timeZone) {
+    quotaAmount = new Intl.NumberFormat(language, {maximumFractionDigits: 2});
+    onTimeZoneChanged(language, timeZone);
+    if (usageSection) labelUsageRefresh();
+    if (usageSection === "tokens") renderTokenUsage();
+    else if (usageSection === "quota") renderQuotaReset();
   }
 
   function onPairedChanged(paired) {
@@ -601,6 +605,7 @@ export function createUsageModule({
     syncQuotaPage,
     rememberQuotaReset,
     onLanguageChanged,
+    onTimeZoneChanged,
     onPairedChanged,
   };
 }

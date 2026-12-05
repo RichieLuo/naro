@@ -769,16 +769,10 @@ impl Desktop {
                 });
                 ui.close();
             }
-            let pin_label = if conv.pinned { "取消置顶" } else { "置顶会话" };
+            let pinned = self.sidebar_pinned(SidebarPin::Conversation, &conv.id);
+            let pin_label = if pinned { "取消置顶" } else { "置顶会话" };
             if action_menu_row(ui, pin_label) {
-                self.submit_conversation_patch(
-                    ctx,
-                    conv.id.clone(),
-                    ConversationPatch {
-                        pinned: Some(!conv.pinned),
-                        ..Default::default()
-                    },
-                );
+                self.set_sidebar_pin(SidebarPin::Conversation, conv.id.clone(), !pinned);
                 ui.close();
             }
             let arch_label = if conv.archived { "恢复归档" } else { "归档" };

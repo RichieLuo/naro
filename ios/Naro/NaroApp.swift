@@ -7,6 +7,7 @@ struct NaroApp: App {
     @AppStorage("naro.ios.appearance") private var appearance = NaroAppearance.system
     @AppStorage("naro.ios.send-mode") private var pendingBehavior = "queue"
     @Environment(\.scenePhase) private var scenePhase
+    @State private var timeZone = TimeZone.current
     @State private var directory = DeviceDirectory()
     @State private var liveActivities = ConversationLiveActivities()
     @State private var activityLink: NaroActivityLink?
@@ -40,13 +41,18 @@ struct NaroApp: App {
             .tint(Color("AccentColor"))
             .environment(\.naroLanguage, language)
             .environment(\.locale, language.locale)
+            .environment(\.timeZone, timeZone)
             .preferredColorScheme(appearance.colorScheme)
             .onOpenURL(perform: openLiveActivity)
             .onChange(of: language, initial: true) { _, value in liveActivities.language = value }
             .onChange(of: scenePhase, initial: true) { _, phase in
                 if phase == .active {
+                    timeZone = .current
                     resumeLiveActivities()
                 }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .NSSystemTimeZoneDidChange).receive(on: RunLoop.main)) { _ in
+                timeZone = .current
             }
             .onChange(of: directory.devices) { _, _ in
                 if scenePhase == .active { resumeLiveActivities() }

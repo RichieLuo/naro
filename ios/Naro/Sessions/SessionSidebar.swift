@@ -3,6 +3,7 @@ import SwiftUI
 struct SessionSidebar: View {
     @Environment(\.naroLanguage) private var language
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.timeZone) private var timeZone
     @FocusState private var searching: Bool
 
     let inventory: SessionInventory
@@ -17,8 +18,6 @@ struct SessionSidebar: View {
     let onDevices: () -> Void
 
     @State private var deviceIssue: String?
-    @State private var pinIssue: String?
-    @State private var pinning = false
     @State private var query = ""
     @State private var searchExpanded = false
     @State private var expanded: [String: Bool] = [:]
@@ -33,6 +32,7 @@ struct SessionSidebar: View {
     @State private var hitTask: Task<Void, Never>?
 
     private var palette: NaroWorkspacePalette { NaroWorkspacePalette(colorScheme) }
+    private var selectionColor: Color { palette.accent.opacity(colorScheme == .dark ? 0.22 : 0.13) }
 
     var body: some View {
         let runs = runningChoices
@@ -116,9 +116,6 @@ struct SessionSidebar: View {
         .alert(language("无法连接设备", "Could not connect", "接続できません"), isPresented: Binding(
             get: { deviceIssue != nil }, set: { if !$0 { deviceIssue = nil } }
         )) { Button(language("关闭")) { deviceIssue = nil } } message: { Text(language(deviceIssue ?? "")) }
-        .alert(language("置顶操作失败", "Could not change pin", "ピン留めを変更できません"), isPresented: Binding(
-            get: { pinIssue != nil }, set: { if !$0 { pinIssue = nil } }
-        )) { Button(language("关闭")) { pinIssue = nil } } message: { Text(pinIssue ?? "") }
         .onChange(of: searchArchived) { _, _ in
             if searchStarted { Task { await search() } }
         }
@@ -302,7 +299,7 @@ struct SessionSidebar: View {
                                     .lineLimit(1)
                                     .padding(.horizontal, 12)
                                     .frame(height: 34)
-                                    .background(selected ? palette.accent.opacity(0.30) : palette.soft, in: Capsule())
+                                    .background(selected ? selectionColor : palette.soft, in: Capsule())
                                     .foregroundStyle(selected ? palette.ink : palette.muted)
                                     .frame(minHeight: 44)
                             }
@@ -418,9 +415,8 @@ struct SessionSidebar: View {
                             .contextMenu {
                                 if let id = row.choice.target.sessionID, !id.isEmpty {
                                     Button(language(row.pinned ? "取消置顶" : "置顶会话")) {
-                                        changePin("/conversations", id: id, pinned: !row.pinned)
+                                        inventory.setPinned(.conversation, id: id, pinned: !row.pinned)
                                     }
-                                    .disabled(pinning)
                                 }
                             }
                             .padding(.leading, 6)
@@ -454,22 +450,6 @@ struct SessionSidebar: View {
         expanded[group.id] ?? (index == 0 || group.project?.pinned == true || !searchTerm.isEmpty || group.rows.contains { isCurrent($0.choice.target) })
     }
 
-    private func changePin(_ collection: String, id: String, pinned: Bool) {
-        guard !pinning else { return }
-        pinning = true
-        Task {
-            defer { pinning = false }
-            do {
-                _ = try await inventory.client.request(
-                    collection + "/" + NaroClient.segment(id), method: "PATCH", body: ["pinned": .flag(pinned)]
-                )
-                await inventory.refresh(force: true)
-            } catch {
-                pinIssue = error.localizedDescription
-            }
-        }
-    }
-
     private func isCurrent(_ target: ConversationTarget) -> Bool {
         if let sid = current.sessionID, !sid.isEmpty, sid == target.sessionID { return true }
         return current.id == target.id
@@ -478,8 +458,28 @@ struct SessionSidebar: View {
     @ViewBuilder private func selectionFill(_ selected: Bool) -> some View {
         if selected {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(palette.accent.opacity(colorScheme == .dark ? 0.22 : 0.13))
+                .fill(selectionColor)
         }
+    }
+
+    private var sidebarPin: some View {
+        let size: CGFloat = 13
+        let unit = size / 24
+        return Path { path in
+            path.move(to: CGPoint(x: 8, y: 3))
+            path.addLine(to: CGPoint(x: 16, y: 3))
+            path.addLine(to: CGPoint(x: 16, y: 10))
+            path.addLine(to: CGPoint(x: 20, y: 14))
+            path.addLine(to: CGPoint(x: 4, y: 14))
+            path.addLine(to: CGPoint(x: 8, y: 10))
+            path.closeSubpath()
+            path.move(to: CGPoint(x: 12, y: 14))
+            path.addLine(to: CGPoint(x: 12, y: 21))
+        }
+        .applying(CGAffineTransform(scaleX: unit, y: unit))
+        .stroke(palette.muted, style: StrokeStyle(lineWidth: 1.9 * unit, lineCap: .round, lineJoin: .round))
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
     }
 
     private func groupHeading(_ group: NaroSessionGroup, open: Bool, running: Bool, subtitle: String) -> some View {
@@ -497,10 +497,7 @@ struct SessionSidebar: View {
                         .foregroundStyle(palette.muted)
                         .frame(width: 10)
                     if group.project?.pinned == true {
-                        Image(systemName: "pin.fill")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(palette.muted)
-                            .accessibilityHidden(true)
+                        sidebarPin
                     }
                     Image(systemName: "folder")
                         .font(.subheadline)
@@ -534,9 +531,8 @@ struct SessionSidebar: View {
             .contextMenu {
                 if let project = group.project {
                     Button(language(project.pinned ? "取消置顶" : "置顶项目")) {
-                        changePin("/projects", id: project.id, pinned: !project.pinned)
+                        inventory.setPinned(.project, id: project.id, pinned: !project.pinned)
                     }
-                    .disabled(pinning)
                 }
             }
             if !group.path.isEmpty {
@@ -607,10 +603,7 @@ struct SessionSidebar: View {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 4) {
                     if pinned {
-                        Image(systemName: "pin.fill")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(palette.muted)
-                            .accessibilityHidden(true)
+                        sidebarPin
                     }
                     Text(target.title.isEmpty ? language("未命名会话") : target.title)
                         .font(.subheadline.weight(.medium))
@@ -621,7 +614,9 @@ struct SessionSidebar: View {
                         providerLogo(provider)
                     }
                     if let updated {
-                        Text(updated, format: .dateTime.month(.abbreviated).day())
+                        let format = Date.FormatStyle(locale: language.locale, timeZone: timeZone)
+                            .month(.abbreviated).day()
+                        Text(updated, format: format)
                             .font(.caption)
                             .foregroundStyle(palette.muted)
                             .lineLimit(1)

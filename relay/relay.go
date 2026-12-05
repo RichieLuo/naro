@@ -572,12 +572,14 @@ func (d *desktop) canRouteSharedPairing(path, userID string, body json.RawMessag
 }
 
 func (r *relay) browser(w http.ResponseWriter, req *http.Request, deviceID, scope string) {
-	write := req.Method == http.MethodPost
-	if !write && req.Method != http.MethodGet && req.Method != http.MethodHead {
+	read := req.Method == http.MethodGet || req.Method == http.MethodHead
+	post := req.Method == http.MethodPost
+	if !read && !post && req.Method != http.MethodPatch {
+		w.Header().Set("Allow", "GET, HEAD, POST, PATCH")
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	if write && !r.verifyWriteOrigin(req) {
+	if !read && !r.verifyWriteOrigin(req) {
 		fail(w, http.StatusForbidden, "请求来源不匹配")
 		return
 	}
@@ -588,7 +590,7 @@ func (r *relay) browser(w http.ResponseWriter, req *http.Request, deviceID, scop
 	// Strictly enforce user login FIRST before checking device existence or online status.
 	sess, _, authenticated := r.authenticateUser(req)
 	if !authenticated {
-		if path == "/api/access" && !write {
+		if path == "/api/access" && read {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{
 				"code":             "login_required",
 				"error":            "请先登录 Naro 账号",
@@ -635,7 +637,7 @@ func (r *relay) browser(w http.ResponseWriter, req *http.Request, deviceID, scop
 		online, name, streaming = target.info()
 	}
 
-	pairFlow := write && isPairingFlowPath(path)
+	pairFlow := post && isPairingFlowPath(path)
 	const pairingBodyLimit = 16 * 1024
 	var body json.RawMessage
 	if !owned {
@@ -653,7 +655,7 @@ func (r *relay) browser(w http.ResponseWriter, req *http.Request, deviceID, scop
 	}
 
 	// Reject legacy 8-digit pairing endpoint cleanly.
-	if path == "/api/pair" && write {
+	if path == "/api/pair" && post {
 		writeJSON(w, http.StatusUpgradeRequired, map[string]any{
 			"code":  "upgrade_required",
 			"error": "当前客户端版本过旧，请升级 Naro 并通过目标电脑确认重新配对。",
@@ -665,7 +667,7 @@ func (r *relay) browser(w http.ResponseWriter, req *http.Request, deviceID, scop
 		name = rec.Name
 	}
 
-	if path == "/api/access" && !write {
+	if path == "/api/access" && read {
 		access := map[string]any{
 			"authenticated":    true,
 			"user_id":          sess.UserID,
@@ -685,7 +687,7 @@ func (r *relay) browser(w http.ResponseWriter, req *http.Request, deviceID, scop
 		return
 	}
 
-	if path == "/api/logout" && write {
+	if path == "/api/logout" && post {
 		http.SetCookie(w, &http.Cookie{Name: scopedCookieV2, Path: scope, MaxAge: -1, HttpOnly: true, Secure: r.secure, SameSite: http.SameSiteStrictMode})
 		http.SetCookie(w, &http.Cookie{Name: legacyCookieName, Path: scope, MaxAge: -1, HttpOnly: true, Secure: r.secure, SameSite: http.SameSiteStrictMode})
 		w.WriteHeader(http.StatusNoContent)
@@ -755,7 +757,7 @@ func (r *relay) browser(w http.ResponseWriter, req *http.Request, deviceID, scop
 	deviceSlots := target.pools[kind]
 	globalSlots := r.pools[kind]
 	var waitBudget chan struct{}
-	if (req.Method == http.MethodGet || req.Method == http.MethodHead) && !stream {
+	if read && !stream {
 		waitBudget = globalSlots.waiting
 	}
 	deviceBusy := func() {
@@ -793,7 +795,7 @@ func (r *relay) browser(w http.ResponseWriter, req *http.Request, deviceID, scop
 	if pairFlow {
 		limit = pairingBodyLimit
 	}
-	if write && (strings.HasPrefix(path, "/api/runs/") && strings.HasSuffix(path, "/answer") ||
+	if post && (strings.HasPrefix(path, "/api/runs/") && strings.HasSuffix(path, "/answer") ||
 		path == "/api/git/action" || path == "/api/git/commit-message") {
 		limit = 64 * 1024
 	}
@@ -803,7 +805,7 @@ func (r *relay) browser(w http.ResponseWriter, req *http.Request, deviceID, scop
 	case uploadPool:
 		limit = webLimit
 	}
-	if write && body == nil {
+	if !read && body == nil {
 		start := time.Now()
 		data, err := io.ReadAll(http.MaxBytesReader(w, req.Body, limit))
 		observation.readBody(start, len(data), err)
@@ -849,7 +851,7 @@ func (r *relay) browser(w http.ResponseWriter, req *http.Request, deviceID, scop
 	}
 
 	observation.sessionID = ws.logID
-	r.browserWS(w, req, target, ws, scope, write && isCookieIssuingPath(path), clientID, id, work, &observation)
+	r.browserWS(w, req, target, ws, scope, post && isCookieIssuingPath(path), clientID, id, work, &observation)
 }
 
 func (r *relay) browserWS(

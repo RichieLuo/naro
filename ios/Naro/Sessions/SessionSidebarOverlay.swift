@@ -69,6 +69,7 @@ final class SessionSidebarPresentation {
 struct SessionSidebarOverlay: UIViewControllerRepresentable {
     @Environment(\.naroLanguage) private var language
     @Environment(\.locale) private var locale
+    @Environment(\.timeZone) private var timeZone
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -76,8 +77,8 @@ struct SessionSidebarOverlay: UIViewControllerRepresentable {
     let sidebar: SessionSidebar
 
     private var content: SidebarContent {
-        SidebarContent(sidebar: sidebar, language: language, locale: locale, colorScheme: colorScheme,
-                       dynamicTypeSize: dynamicTypeSize)
+        SidebarContent(sidebar: sidebar, language: language, locale: locale, timeZone: timeZone,
+                       colorScheme: colorScheme, dynamicTypeSize: dynamicTypeSize)
     }
 
     func makeUIViewController(context: Context) -> SessionSidebarController {
@@ -97,6 +98,7 @@ fileprivate struct SidebarContent: View {
     let sidebar: SessionSidebar
     let language: NaroLanguage
     let locale: Locale
+    let timeZone: TimeZone
     let colorScheme: ColorScheme
     let dynamicTypeSize: DynamicTypeSize
 
@@ -105,6 +107,7 @@ fileprivate struct SidebarContent: View {
             .id(sidebar.presentation.resetRevision)
             .environment(\.naroLanguage, language)
             .environment(\.locale, locale)
+            .environment(\.timeZone, timeZone)
             .environment(\.colorScheme, colorScheme)
             .environment(\.dynamicTypeSize, dynamicTypeSize)
     }
@@ -112,8 +115,8 @@ fileprivate struct SidebarContent: View {
     func hasSameInputs(as other: Self) -> Bool {
         sidebar.inventory === other.sidebar.inventory && sidebar.presentation === other.sidebar.presentation &&
         sidebar.current == other.sidebar.current &&
-        language == other.language && locale == other.locale && colorScheme == other.colorScheme &&
-        dynamicTypeSize == other.dynamicTypeSize
+        language == other.language && locale == other.locale && timeZone == other.timeZone &&
+        colorScheme == other.colorScheme && dynamicTypeSize == other.dynamicTypeSize
     }
 }
 

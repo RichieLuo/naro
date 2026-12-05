@@ -14,8 +14,13 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
 @Composable
-internal fun ChatIcon(name: String, color: Color, dimension: Dp = 18.dp) {
-    Canvas(Modifier.size(dimension)) {
+internal fun ChatIcon(
+    name: String,
+    color: Color,
+    dimension: Dp = 18.dp,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier.size(dimension)) {
         val u = size.width / 20
         val stroke = 1.7f * u
         fun line(x: Number, y: Number, a: Number, b: Number) {

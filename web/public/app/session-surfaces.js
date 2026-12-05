@@ -24,6 +24,8 @@ export function createSessionSurfaces({
   openSession,
   parsePathList,
   refreshHistories,
+  isConversationPinned,
+  toggleConversationPin,
   relativeDisplayPath,
   renderControls,
   renderDraftFiles,
@@ -70,7 +72,7 @@ export function createSessionSurfaces({
     const busy = sessionUnavailable(target);
     add("上下文用量", "context");
     add("重命名", "rename", busy);
-    add(target.data?.pinned ? "取消置顶" : "置顶会话", "pin", busy);
+    add(isConversationPinned(target.sessionId) ? "取消置顶" : "置顶会话", "pin", busy);
     add(target.data?.archived ? "恢复归档" : "归档", target.data?.archived ? "unarchive" : "archive", busy);
     add("本轮设置", "setup", busy);
     add("删除会话", "delete", busy);
@@ -145,12 +147,7 @@ export function createSessionSurfaces({
     if (target !== getView() || !target.sessionId) return;
     if (kind === "pin") {
       closeSessionSurfaces(false);
-      void api(`/conversations/${encodeURIComponent(target.sessionId)}`, {pinned: !target.data?.pinned}, {method: "PATCH"})
-        .then(updated => {
-          if (target === getView() && updated) target.data = updated;
-          void refreshHistories(true);
-        })
-        .catch(error => notice(composerNotice, error.message));
+      toggleConversationPin(target.sessionId);
       return;
     }
     if (!closeSessionSurfaces(false)) return;

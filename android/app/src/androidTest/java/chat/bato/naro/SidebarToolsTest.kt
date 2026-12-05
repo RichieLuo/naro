@@ -28,6 +28,10 @@ import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.text.DateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -38,6 +42,8 @@ import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+
+private const val QUOTA_RESET_AT = 1_796_154_084L
 
 @RunWith(AndroidJUnit4::class)
 class SidebarToolsTest {
@@ -300,6 +306,11 @@ class SidebarToolsTest {
             val api = NaroApi(requireNotNull(PairingLink.parse(server.origin)), PairingVault(host), { null }, false)
             val inventory = SidebarInventory(api)
             runBlocking { inventory.load(false) }
+            assertTrue(inventory.projects.none { it.pinned })
+            assertTrue(inventory.sessions.none { it.pinned })
+            inventory.setPinned(SidebarPin.Project, "proj", true)
+            inventory.setPinned(SidebarPin.Conversation, "pinned-newer", true)
+            inventory.setPinned(SidebarPin.Conversation, "pinned-older", true)
             val prefs = Preferences(host)
             val previousLanguage = prefs.language
             var opened: ConversationTarget? = null
@@ -355,7 +366,9 @@ class SidebarToolsTest {
                 ).getUnclippedBoundsInRoot()
                 assertTrue(pinBounds.right <= folderBounds.left)
                 assertTrue(folderBounds.right <= titleBounds.left)
-                assertTrue(kotlin.math.abs(pinBounds.center.y.value - folderBounds.center.y.value) <= 1f)
+                val pinCenter = (pinBounds.top.value + pinBounds.bottom.value) / 2
+                val folderCenter = (folderBounds.top.value + folderBounds.bottom.value) / 2
+                assertTrue(kotlin.math.abs(pinCenter - folderCenter) <= 1f)
                 app.onNodeWithText("已置顶会话").assertDoesNotExist()
                 app.onNodeWithText("其他会话").assertDoesNotExist()
                 app.onNodeWithText("已置顶项目").assertDoesNotExist()
@@ -373,6 +386,25 @@ class SidebarToolsTest {
                 project.performClick()
                 titles.forEach { app.onNodeWithText(it).assertIsDisplayed() }
                 pins.assertCountEquals(3)
+
+                app.onNodeWithTag("sessions.row.conv:pinned-older").performTouchInput { longClick() }
+                app.onNodeWithText("取消置顶").assertIsDisplayed()
+                app.onNodeWithText("确认").performClick()
+                rows[1].assert(SemanticsMatcher.keyNotDefined(
+                    androidx.compose.ui.semantics.SemanticsProperties.StateDescription
+                ))
+                project.performTouchInput { longClick() }
+                app.onNodeWithText("确认").performClick()
+                project.assert(SemanticsMatcher.keyNotDefined(
+                    androidx.compose.ui.semantics.SemanticsProperties.StateDescription
+                ))
+
+                val reopened = SidebarInventory(api)
+                runBlocking { reopened.load(false) }
+                assertFalse(reopened.projects.first { it.id == "proj" }.pinned)
+                assertEquals(false, reopened.session("codex", "pinned-older")?.pinned)
+                assertEquals(true, reopened.session("codex", "pinned-newer")?.pinned)
+                assertFalse(server.requests.any { it.startsWith("PATCH ") })
             } finally {
                 app.runOnUiThread { prefs.change("language", previousLanguage) }
             }
@@ -433,7 +465,12 @@ class SidebarToolsTest {
             }
             val vault = PairingVault(context)
             val link = requireNotNull(PairingLink.parse(server.origin))
-            val seed = NaroApi(link, vault, { null }, false)
+            val cookieKey = "cookie:${link.address}"
+            vault.write(
+                cookieKey,
+                json("cookie" to "narolink=usage-test", "expires" to System.currentTimeMillis() + 600_000L),
+            )
+            val seed = NaroApi(link, vault, { null })
             val key = seed.cacheScope
             val paths = listOf("/api/usage", "/api/quotas/codex")
             runBlocking { paths.forEach { seed.loadUsageReport(it, key) } }
@@ -444,16 +481,20 @@ class SidebarToolsTest {
             cached.forEach { (path, value) ->
                 assertTrue(vault.rememberUsageReport(seed.address, key, path, value))
             }
-            val api = NaroApi(link, PairingVault(context), { null }, false)
+            val api = NaroApi(link, PairingVault(context), { null })
             server.requests.clear()
             server.usageGate = CountDownLatch(1)
             val visible = mutableStateOf(true)
             val foreground = mutableStateOf(true)
+            val zone = mutableStateOf(TimeZone.getTimeZone("Asia/Shanghai"))
             try {
                 app.activityRule.scenario.onActivity { activity ->
                     activity.setContent {
                         NaroAppearance(Preferences(context)) {
-                            CompositionLocalProvider(LocalAppActive provides foreground.value) {
+                            CompositionLocalProvider(
+                                LocalAppActive provides foreground.value,
+                                LocalDeviceTimeZone provides zone.value,
+                            ) {
                                 if (visible.value) UsageScreen(api, "codex") { visible.value = false }
                             }
                         }
@@ -463,9 +504,13 @@ class SidebarToolsTest {
                 fun updatedLabel(): String = app.onNodeWithText("最近更新", substring = true)
                     .fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.Text]
                     .joinToString { it.text }
+                fun localTime(millis: Long): String =
+                    DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT, Locale.SIMPLIFIED_CHINESE)
+                        .apply { timeZone = zone.value }.format(Date(millis))
                 awaitText("9,000")
                 app.waitUntil(5000) { count(paths[0]) == 1 }
                 val tokenDate = updatedLabel()
+                assertEquals("最近更新 ${localTime(1_000L)}", tokenDate)
                 app.onNodeWithContentDescription("刷新").performClick()
                 app.onNodeWithText("9,000").assertIsDisplayed()
                 app.runOnIdle { visible.value = false }
@@ -487,7 +532,13 @@ class SidebarToolsTest {
                 app.onNodeWithText("账号额度").performClick()
                 awaitText("测试额度")
                 app.waitUntil(5000) { count(paths[1]) == 1 }
+                val resetTime = QUOTA_RESET_AT * 1_000L
+                app.onNodeWithText("${localTime(resetTime)} 重置").assertIsDisplayed()
+                app.runOnIdle { zone.value = TimeZone.getTimeZone("America/Los_Angeles") }
                 val quotaDate = updatedLabel()
+                assertEquals("最近更新 ${localTime(1_000L)}", quotaDate)
+                app.onNodeWithText("${localTime(resetTime)} 重置").assertIsDisplayed()
+                assertEquals(1, count(paths[1]))
                 app.onNodeWithText("剩余 60%").assertIsDisplayed()
                 server.usageFailure = true
                 server.usageGate!!.countDown()
@@ -524,7 +575,7 @@ class SidebarToolsTest {
                 app.onNodeWithText("9,000").assertIsDisplayed()
             } finally {
                 server.usageGate?.countDown()
-                vault.forgetUsageReports(key)
+                vault.write(cookieKey, null)
                 app.runOnIdle { visible.value = false }
             }
         }
@@ -835,7 +886,7 @@ private class SidebarServer : Closeable {
             "/api/usage" ->
                 """{"windows":[{"period":"24h","total":{"input_tokens":8000,"output_tokens":1000}},{"period":"7d","total":{"input_tokens":11000,"output_tokens":1000}}]}"""
             "/api/quotas/codex" ->
-                """{"limits":[{"name":"测试额度","windows":[{"label":"24 h","remaining_percent":60}]}]}"""
+                """{"limits":[{"name":"测试额度","windows":[{"label":"24 h","remaining_percent":60,"resets_at":$QUOTA_RESET_AT}]}]}"""
             "/api/file-previews/abc" ->
                 JSONObject()
                     .put("name", "Report.md")

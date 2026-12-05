@@ -245,7 +245,7 @@ internal fun ToolHeader(
     actions: @Composable RowScope.() -> Unit = {},
 ) {
     val p = NaroTheme.colors
-    Box(Modifier.fillMaxWidth().height(54.dp).background(p.paper)) {
+    Box(Modifier.fillMaxWidth().background(p.paper).topSafeDrawingPadding().height(54.dp)) {
         ToolButton(
             "back",
             tr("返回", "Back", "戻る"),

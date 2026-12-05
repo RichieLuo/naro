@@ -439,6 +439,37 @@ impl Desktop {
             .map_or(ModelCatalogScope::Local, RemoteClient::model_catalog_scope)
     }
 
+    fn sidebar_pin_scope(&self) -> &str {
+        self.remote.as_ref().map_or("local", RemoteClient::address)
+    }
+
+    pub(super) fn sidebar_pinned(&self, kind: SidebarPin, id: &str) -> bool {
+        self.sidebar_pins.get(self.sidebar_pin_scope()).is_some_and(|pins| {
+            let entries = match kind {
+                SidebarPin::Project => &pins.projects,
+                SidebarPin::Conversation => &pins.conversations,
+            };
+            entries.contains(id)
+        })
+    }
+
+    pub(super) fn set_sidebar_pin(&mut self, kind: SidebarPin, id: String, pinned: bool) {
+        let scope = self.sidebar_pin_scope().to_owned();
+        let pins = self.sidebar_pins.entry(scope).or_default();
+        let entries = match kind {
+            SidebarPin::Project => &mut pins.projects,
+            SidebarPin::Conversation => &mut pins.conversations,
+        };
+        self.sidebar_pins_dirty |= if pinned { entries.insert(id) } else { entries.remove(&id) };
+    }
+
+    pub(super) fn persist_sidebar_pins(&mut self, storage: &mut dyn eframe::Storage) {
+        if self.sidebar_pins_dirty {
+            eframe::set_value(storage, SIDEBAR_PINS_KEY, &self.sidebar_pins);
+            self.sidebar_pins_dirty = false;
+        }
+    }
+
     pub(super) fn model_catalog_entry(&self, provider: Provider) -> Option<&CachedModelCatalog> {
         self.model_catalogs
             .entry(&self.model_catalog_scope(), provider)

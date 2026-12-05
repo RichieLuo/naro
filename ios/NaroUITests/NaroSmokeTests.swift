@@ -323,6 +323,11 @@ final class NaroSmokeTests: XCTestCase {
         let tokenDate = updated.label
         app.buttons["usage.page.quota"].tap()
         XCTAssertTrue(quota.waitForExistence(timeout: 8))
+        let resetTime = Date(timeIntervalSince1970: 1796154084).formatted(
+            Date.FormatStyle(locale: Locale(identifier: "zh-CN"), timeZone: .current).month().day().hour().minute()
+        )
+        let reset = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "\(resetTime) 重置")).firstMatch
+        XCTAssertTrue(reset.waitForExistence(timeout: 4))
         let quotaDate = updated.label
         app.buttons["关闭"].tap()
 

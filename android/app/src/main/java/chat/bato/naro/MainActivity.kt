@@ -1,7 +1,10 @@
 package chat.bato.naro
 
 import android.app.Application
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -15,7 +18,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.core.content.ContextCompat
 import java.io.Serializable
+import java.util.TimeZone
 
 class NaroApplication : Application() {
     val directory by lazy { DeviceDirectory(this) }
@@ -36,9 +41,17 @@ data class ConversationTarget(
 ) : Serializable
 
 internal val LocalAppActive = compositionLocalOf { true }
+internal val LocalDeviceTimeZone = compositionLocalOf { TimeZone.getDefault() }
 
 class MainActivity : ComponentActivity() {
     private var foreground by mutableStateOf(false)
+    private var timeZone by mutableStateOf(TimeZone.getDefault())
+    private val timeZoneChanged = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            timeZone = intent.getStringExtra(Intent.EXTRA_TIMEZONE)?.let(TimeZone::getTimeZone)
+                ?: TimeZone.getDefault()
+        }
+    }
     private val directory
         get() = (application as NaroApplication).directory
 
@@ -65,6 +78,7 @@ class MainActivity : ComponentActivity() {
             val inventory = remember(api, api?.cacheScope) { api?.let(::SidebarInventory) }
             CompositionLocalProvider(
                 LocalAppActive provides foreground,
+                LocalDeviceTimeZone provides timeZone,
                 LocalSessionInventory provides inventory,
             ) {
                 NaroAppearance(prefs) {
@@ -113,9 +127,7 @@ class MainActivity : ComponentActivity() {
                                     else NaroTheme.colors.background
                                 )
                                 .windowInsetsPadding(
-                                    WindowInsets.safeDrawing.only(
-                                        WindowInsetsSides.Top + WindowInsetsSides.Horizontal
-                                    )
+                                    WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)
                                 )
                                 .navigationBarsPadding()
                                 .imePadding()
@@ -208,11 +220,17 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        ContextCompat.registerReceiver(
+            this, timeZoneChanged, IntentFilter(Intent.ACTION_TIMEZONE_CHANGED),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        timeZone = TimeZone.getDefault()
         foreground = true
     }
 
     override fun onStop() {
         foreground = false
+        unregisterReceiver(timeZoneChanged)
         super.onStop()
     }
 

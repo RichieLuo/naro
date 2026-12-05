@@ -18,7 +18,8 @@ struct NaroProject: Identifiable, Equatable {
     let id: String
     let name: String
     let roots: [String]
-    let pinned: Bool
+    let updatedAt: Int
+    var pinned: Bool
     let archived: Bool
 
     init?(_ data: JSON) {
@@ -29,7 +30,8 @@ struct NaroProject: Identifiable, Equatable {
         let rootList = data["roots"].array.map(\.string)
         let primary = data["root_path"].optionalString.map { [$0] } ?? []
         roots = (primary + rootList).filter { !$0.isEmpty && seen.insert($0).inserted }
-        pinned = data["pinned"].optionalBool ?? false
+        pinned = false
+        updatedAt = data["updated_at"].optionalInt ?? 0
         archived = data["archived"].optionalBool ?? false
     }
 }
@@ -37,7 +39,7 @@ struct NaroProject: Identifiable, Equatable {
 struct NaroSessionRow: Identifiable, Sendable {
     let choice: SessionChoice
     let updated: Date?
-    let pinned: Bool
+    var pinned: Bool
     let archived: Bool
     let bindingKeys: [String]
     var id: String { choice.target.id }
@@ -57,7 +59,7 @@ struct NaroSessionRow: Identifiable, Sendable {
             ?? "codex"
         let linked = data["linked_providers"].array.map(\.string).filter { !$0.isEmpty }
         let archivedFlag = data["archived"].optionalBool ?? false
-        pinned = data["pinned"].optionalBool ?? false
+        pinned = false
         archived = archivedFlag
         bindingKeys = []
         choice = SessionChoice(
@@ -108,6 +110,7 @@ final class SessionInventory {
     private var sessionsByID: [String: SessionChoice] = [:]
     private(set) var loading = false
     private var allRows: [NaroSessionRow] = []
+    private var conversationPins: Set<String> = []
     var rows: [NaroSessionRow] { allRows }
     private(set) var projects: [NaroProject] = []
     private(set) var running: [JSON] = []
@@ -116,6 +119,7 @@ final class SessionInventory {
 
     init(client: NaroClient) {
         self.client = client
+        conversationPins = sidebarPins(.conversation)
     }
 
     func isHelperSession(provider: String, sessionID: String?, runID: String? = nil) -> Bool {
@@ -223,7 +227,11 @@ final class SessionInventory {
 
     func groups(query: String, running: [SessionChoice]) -> [NaroSessionGroup] {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let unlisted = running.filter { sessionsByID[$0.target.id] == nil }.map(NaroSessionRow.init(choice:))
+        let unlisted = running.filter { sessionsByID[$0.target.id] == nil }.map { choice in
+            var row = NaroSessionRow(choice: choice)
+            row.pinned = choice.target.sessionID.map(conversationPins.contains) ?? false
+            return row
+        }
         let projects = self.projects
         let catalog = Dictionary(projects.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let ownership = Dictionary(grouping: projects.flatMap { project in
@@ -336,16 +344,57 @@ final class SessionInventory {
         }
     }
 
+    enum PinKind: String {
+        case project
+        case conversation
+    }
+
+    private func pinKey(_ kind: PinKind) -> String {
+        "naro.ios.sidebarPins.v1.\(kind.rawValue)." + client.address.absoluteString
+    }
+
+    private func sidebarPins(_ kind: PinKind) -> Set<String> {
+        Set(UserDefaults.standard.stringArray(forKey: pinKey(kind)) ?? [])
+    }
+
+    func setPinned(_ kind: PinKind, id: String, pinned: Bool) {
+        let key = pinKey(kind)
+        var ids = sidebarPins(kind)
+        if pinned { ids.insert(id) } else { ids.remove(id) }
+        UserDefaults.standard.set(Array(ids), forKey: key)
+
+        switch kind {
+        case .project:
+            if let index = projects.firstIndex(where: { $0.id == id }) { projects[index].pinned = pinned }
+        case .conversation:
+            conversationPins = ids
+            if let index = allRows.firstIndex(where: { $0.choice.target.sessionID == id }) {
+                allRows[index].pinned = pinned
+            }
+        }
+    }
+
     private func applyWorkspace(_ reply: WorkspaceReply) {
         workspaceIssue = reply.problem
         guard let loadedProjects = reply.projects else { return }
-        projects = loadedProjects
+        let projectPins = sidebarPins(.project)
+        conversationPins = sidebarPins(.conversation)
+        projects = loadedProjects.map { project in
+            var project = project
+            project.pinned = projectPins.contains(project.id)
+            return project
+        }.sorted {
+            if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
+            return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
         var seen = Set<String>()
         allRows = reply.rows
-            .sorted {
-                if $0.pinned != $1.pinned { return $0.pinned && !$1.pinned }
-                return ($0.updated ?? .distantPast) > ($1.updated ?? .distantPast)
+            .map { row in
+                var row = row
+                row.pinned = row.choice.target.sessionID.map(conversationPins.contains) ?? false
+                return row
             }
+            .sorted { ($0.updated ?? .distantPast) > ($1.updated ?? .distantPast) }
             .filter { seen.insert($0.id).inserted }
         sessionsByID = Dictionary(uniqueKeysWithValues: allRows.map { ($0.id, $0.choice) })
     }

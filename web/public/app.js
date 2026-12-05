@@ -51,7 +51,6 @@ let provider = "codex";
 let view = emptyView(provider);
 let histories = new Map();
 const projectsOpen = new Map();
-const projectPinsPending = new Set();
 const recoveredWithdrawals = new Map();
 const outgoingMessages = new Map();
 let running = [];
@@ -86,6 +85,7 @@ const languageTrigger = $("interface-language");
 const defaultLanguage = "zh-CN";
 const translationIndex = new Map([["en", 0], ["ja", 1]]);
 let language = defaultLanguage;
+let timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
 let translations = {};
 const staticText = [...document.querySelectorAll("[data-i18n]")].map(node => [node, node.textContent]);
 const staticAttributes = [...document.querySelectorAll("[data-i18n-attrs]")].flatMap(node =>
@@ -491,13 +491,21 @@ function applyLanguage(selected) {
   renderAccountSettings();
   for (const [node, source] of notices) setText(node, t(source));
   renderPairInstructions();
-  usageUI.onLanguageChanged(language);
+  usageUI.onLanguageChanged(language, timeZone);
   if (paired) {
     setConnection(!$("network-status").classList.contains("offline"));
     for (const field of questionForm?.fields ?? []) field.translate();
     paint();
     if (typeof renderGit === "function") renderGit();
   }
+}
+
+function syncLocalTimeZone() {
+  const current = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  if (current === timeZone) return;
+  timeZone = current;
+  usageUI.onTimeZoneChanged(language, timeZone);
+  if (paired) renderSidebar();
 }
 
 function renderPairInstructions() {
@@ -1056,14 +1064,14 @@ function providerMarks(providers) {
 function sidebarPin(className) {
   const pin = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   pin.classList.add(className);
-  pin.setAttribute("viewBox", "0 0 16 16");
+  pin.setAttribute("viewBox", "0 0 24 24");
   pin.setAttribute("aria-hidden", "true");
   pin.setAttribute("focusable", "false");
   const shape = document.createElementNS("http://www.w3.org/2000/svg", "path");
-  shape.setAttribute("d", "M5 2h6l-1 6 3 3H3l3-3-1-6ZM8 11v4");
+  shape.setAttribute("d", "M8 3H16V10L20 14H4L8 10Z M12 14V21");
   shape.setAttribute("fill", "none");
   shape.setAttribute("stroke", "currentColor");
-  shape.setAttribute("stroke-width", "1.45");
+  shape.setAttribute("stroke-width", "1.9");
   shape.setAttribute("stroke-linejoin", "round");
   shape.setAttribute("stroke-linecap", "round");
   pin.append(shape);
@@ -1439,6 +1447,46 @@ function renderEngineChoices() {
 
 let workspaceData = {projects: [], conversations: [], error: ""};
 
+const sidebarPinKeys = {
+  projects: "narolink.sidebar-pins:v1:" + deviceScope + ":projects",
+  conversations: "narolink.sidebar-pins:v1:" + deviceScope + ":conversations",
+};
+
+function readSidebarPins(kind) {
+  try {
+    const ids = JSON.parse(localStorage.getItem(sidebarPinKeys[kind]));
+    return Array.isArray(ids) ? new Set(ids) : null;
+  } catch {
+    return null;
+  }
+}
+
+const sidebarPins = {
+  projects: readSidebarPins("projects"),
+  conversations: readSidebarPins("conversations"),
+};
+
+function saveSidebarPins(kind, ids) {
+  sidebarPins[kind] = ids;
+  try { localStorage.setItem(sidebarPinKeys[kind], JSON.stringify([...ids])); } catch {}
+}
+
+function toggleSidebarPin(kind, id) {
+  const ids = new Set(readSidebarPins(kind) ?? sidebarPins[kind] ?? []);
+  if (ids.has(id)) ids.delete(id);
+  else ids.add(id);
+  saveSidebarPins(kind, ids);
+  renderSidebar();
+}
+
+addEventListener("storage", event => {
+  for (const kind of Object.keys(sidebarPinKeys)) {
+    if (event.key !== sidebarPinKeys[kind]) continue;
+    sidebarPins[kind] = readSidebarPins(kind);
+    renderSidebar();
+  }
+});
+
 function normalizeConversation(conv) {
   if (!conv) return conv;
   const prov = conv.last_provider || conv.provider || "codex";
@@ -1455,6 +1503,7 @@ function normalizeConversation(conv) {
     default_provider: conv.default_provider || prov,
     default_model: conv.default_model ?? conv.last_model ?? conv.model ?? null,
     updated: conv.updated_at ?? conv.updated ?? 0,
+    pinned: sidebarPins.conversations?.has(conv.id) ?? false,
   };
 }
 
@@ -1463,11 +1512,12 @@ function normalizeProject(project) {
   return {
     ...project,
     roots: project.roots || (project.root_path ? [project.root_path] : []),
+    pinned: sidebarPins.projects?.has(project.id) ?? false,
   };
 }
 
 function sessionListing() {
-  const rows = (workspaceData.conversations || []).map(normalizeConversation);
+  const rows = workspaceData.conversations.map(normalizeConversation).sort((a, b) => b.updated - a.updated);
   return {owners: new Map(), rows};
 }
 
@@ -1480,7 +1530,9 @@ function folderName(path) {
 }
 
 function nativeProjects() {
-  return (workspaceData.projects || []).map(normalizeProject);
+  return workspaceData.projects.map(normalizeProject)
+    .sort((a, b) => (b.updated_at ?? 0) - (a.updated_at ?? 0)
+      || (a.name || "").localeCompare(b.name || "", undefined, {sensitivity: "base"}));
 }
 
 function projectsByRoot(catalog) {
@@ -1742,7 +1794,8 @@ function renderSidebar() {
       row.setAttribute("aria-current", String(current(session)));
       row.title = session.title + "\n" + session.cwd;
       const copy = element("span", "", "session-copy");
-      const date = session.updated ? new Date(session.updated * 1000).toLocaleDateString(language, {month: "short", day: "numeric"}) : "";
+      const date = session.updated
+        ? new Date(session.updated * 1000).toLocaleDateString(language, {timeZone, month: "short", day: "numeric"}) : "";
       const providerIDs = sessionProviders(session);
       const engineLabel = providerIDs.map(id => engines[id]?.label || id).join(" · ");
       const subtitle = [engineLabel, date].filter(Boolean).join(" · ");
@@ -1786,20 +1839,9 @@ function renderSidebar() {
       const marks = element("span", "⋯", "more-mark");
       marks.setAttribute("aria-hidden", "true");
       trigger.append(marks);
-      const pin = button(t(project.pinned ? "取消置顶" : "置顶项目"), "project-pin-action", async () => {
-        if (projectPinsPending.has(project.id)) return;
-        projectPinsPending.add(project.id);
-        pin.disabled = true;
+      const pin = button(t(project.pinned ? "取消置顶" : "置顶项目"), "project-pin-action", () => {
         actions.open = false;
-        try {
-          await api(`/projects/${encodeURIComponent(project.id)}`, {pinned: !project.pinned}, {method: "PATCH"});
-          await refreshHistories();
-        } catch (error) {
-          notice($("inventory-notice"), error.message);
-        } finally {
-          projectPinsPending.delete(project.id);
-          pin.disabled = false;
-        }
+        toggleSidebarPin("projects", project.id);
       });
       actions.append(trigger, pin);
       heading.append(actions);
@@ -1848,7 +1890,7 @@ async function refreshHistories() {
       workspaceData = {projects: data.projects || [], conversations: data.conversations || [], error: ""};
       if (view.sessionId && !view.busy) {
         const conv = workspaceData.conversations.find(item => item.id === view.sessionId);
-        if (conv && (conv.title !== view.data?.title || conv.pinned !== view.data?.pinned)) {
+        if (conv && conv.title !== view.data?.title) {
           view.data = normalizeConversation(conv);
           renderHeader();
         }
@@ -4464,12 +4506,17 @@ document.addEventListener("visibilitychange", () => {
   syncRunningSpinners();
   refreshRunClock();
   if (document.visibilityState === "visible") {
+    syncLocalTimeZone();
     loadModels(activeTargetProvider(view));
     syncRunning();
     scheduleAttentionRead();
   } else if (scanDialog.open) closeScanner();
 });
-window.addEventListener("focus", scheduleAttentionRead);
+window.addEventListener("focus", () => {
+  syncLocalTimeZone();
+  scheduleAttentionRead();
+});
+window.addEventListener("pageshow", syncLocalTimeZone);
 reducedMotion.addEventListener("change", syncRunningSpinners);
 window.addEventListener("online", () => {
   loadModels(activeTargetProvider(view));
@@ -5339,6 +5386,8 @@ const {
   openSession,
   parsePathList,
   refreshHistories,
+  isConversationPinned: id => sidebarPins.conversations?.has(id) ?? false,
+  toggleConversationPin: id => toggleSidebarPin("conversations", id),
   relativeDisplayPath,
   renderControls,
   renderDraftFiles,

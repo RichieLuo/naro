@@ -4,7 +4,6 @@ import android.app.Activity
 import android.content.Context
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
@@ -15,12 +14,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.contentDescription
@@ -49,6 +45,7 @@ data class WorkspaceColors(val dark: Boolean) {
     val dangerSurface = color(0xfbeff1, 0x3b242d)
     val warning = color(0x9e600d, 0xf4b55e)
     val online = color(0x3a8f7a, 0x7bd8bd)
+    val pairingAccent = color(0x256a7a, 0x5ac0cb)
     val backdrop = color(0x334155, 0x000000).copy(alpha = if (dark) .55f else .22f)
     val panel = paper
     val field = soft
@@ -104,6 +101,11 @@ object NaroTheme {
         )
     }
 }
+
+// Keep the page's background outside this padding so it extends behind the status bar.
+@Composable
+internal fun Modifier.topSafeDrawingPadding(): Modifier =
+    windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
 
 @Composable
 fun tr(zh: String, en: String = zh, ja: String = zh): String {
@@ -177,13 +179,13 @@ fun NaroLanguageSwitch() {
     val prefs = LocalPrefs.current
     var open by remember { mutableStateOf(false) }
     val colors = NaroTheme.colors
-    val teal = if (colors.dark) Color(0xff5ac0cb) else Color(0xff256a7a)
+    val teal = colors.pairingAccent
     val label = tr("界面语言")
     Box {
         Box(
             Modifier.size(44.dp)
                 .clip(CircleShape)
-                .background(colors.paper.copy(alpha = .86f))
+                .background(colors.paper)
                 .clickable { open = true }
                 .semantics { contentDescription = label },
             contentAlignment = Alignment.Center,
@@ -223,41 +225,4 @@ fun NaroLanguageSwitch() {
             }
         }
     }
-}
-
-/** Layered fill and directional edge used by the floating phone controls. */
-@Composable
-internal fun Modifier.naroGlass(
-    shape: Shape,
-    raised: Boolean = false,
-    focused: Boolean = false,
-): Modifier {
-    val p = NaroTheme.colors
-    val surface = if (p.dark) Color(0xff242426) else Color(0xfffbfcfd)
-    val fill =
-        if (p.dark) listOf(Color(0xff2a2a2c), surface, Color(0xff1a1a1c))
-        else
-            listOf(
-                Color.White.copy(alpha = .82f),
-                surface.copy(alpha = .75f),
-                p.soft.copy(alpha = .46f),
-            )
-    val edge =
-        if (focused) listOf(p.tintLine, p.tintLine)
-        else
-            listOf(
-                (if (p.dark) Color.White else p.ink).copy(alpha = if (p.dark) .18f else .15f),
-                Color.White.copy(alpha = if (p.dark) .045f else .8f),
-                (if (p.dark) Color.White else p.ink).copy(alpha = .16f),
-            )
-    return shadow(
-            if (raised) 10.dp else 3.dp,
-            shape,
-            clip = false,
-            ambientColor = Color.Black.copy(alpha = .24f),
-            spotColor = Color.Black.copy(alpha = .22f),
-        )
-        .clip(shape)
-        .background(Brush.verticalGradient(fill))
-        .border(.7.dp, Brush.linearGradient(edge), shape)
 }

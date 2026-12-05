@@ -244,10 +244,9 @@ pub(super) fn sidebar_row_response(
             (right - title_x).max(1.),
         );
         if pinned {
-            // The pin spans -6..7 around its origin; align its visible center with the glyphs.
             Icon::Pin.paint(
                 painter,
-                egui::pos2(x + 7., title_bounds.center().y - 0.5),
+                egui::pos2(x + 7., title_bounds.center().y),
                 palette.muted,
             );
         }
@@ -297,7 +296,7 @@ pub(super) fn paint_project_pin(ui: &Ui, header: &egui::AtomLayoutResponse, titl
         );
         // Atom layout centers line boxes; use the visible glyph center, as session pins do.
         let y = rect.center().y + galley.mesh_bounds.center().y - galley.rect.center().y;
-        Icon::Pin.paint(ui.painter(), egui::pos2(rect.center().x, y - 0.5), palette.muted);
+        Icon::Pin.paint(ui.painter(), egui::pos2(rect.center().x, y), palette.muted);
     }
 }
 
@@ -914,7 +913,7 @@ impl Desktop {
                             SidebarDetail::Text(&detail),
                             self.view.id.as_deref() == Some(hit.conversation.id.as_str()),
                             0.,
-                            hit.conversation.pinned,
+                            self.sidebar_pinned(SidebarPin::Conversation, &hit.conversation.id),
                             false,
                             SidebarAttention::default(),
                         );
@@ -968,10 +967,9 @@ impl Desktop {
                     .as_deref()
                     .is_some_and(|p| p.to_lowercase().contains(&query));
             if matches_query {
-                convs_by_project
-                    .entry(conv.project_id.clone())
-                    .or_default()
-                    .push(conv.clone());
+                let mut row = conv.clone();
+                row.pinned = self.sidebar_pinned(SidebarPin::Conversation, &row.id);
+                convs_by_project.entry(row.project_id.clone()).or_default().push(row);
             }
         }
 
@@ -983,7 +981,7 @@ impl Desktop {
         let mut pending_by_project =
             pending_sidebar_runs(&self.projects, &listed_conv_ids, &running, &query);
         let show_ungrouped = pending_by_project.contains_key("");
-        let visible_projects: Vec<NaroProject> = self
+        let mut visible_projects: Vec<NaroProject> = self
             .projects
             .iter()
             .filter(|project| {
@@ -998,7 +996,15 @@ impl Desktop {
                     || pending_by_project.contains_key(project.id.as_str())
             })
             .cloned()
+            .map(|mut project| {
+                project.pinned = self.sidebar_pinned(SidebarPin::Project, &project.id);
+                project
+            })
             .collect();
+        visible_projects.sort_by(|a, b| {
+            b.updated_at.cmp(&a.updated_at)
+                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+        });
 
         let extra_attention: Vec<SessionAttention> = self
             .attention
@@ -1034,7 +1040,7 @@ impl Desktop {
         let mut open_run: Option<RunSummary> = None;
         let mut new_in_project: Option<(PathBuf, String)> = None;
         let mut conv_patch: Option<(String, ConversationPatch)> = None;
-        let mut project_patch: Option<(String, ProjectPatch)> = None;
+        let mut pin_change = None;
         let mut open_dialog: Option<ActionBody> = None;
 
         egui::ScrollArea::vertical()
@@ -1091,7 +1097,8 @@ impl Desktop {
                 {
                     let pinned = project.as_ref().is_some_and(|project| project.pinned);
                     let project_id = project.as_ref().map_or("", |project| project.id.as_str());
-                    let rows = convs_by_project.remove(project_id).unwrap_or_default();
+                    let mut rows = convs_by_project.remove(project_id).unwrap_or_default();
+                    rows.sort_by_key(|row| std::cmp::Reverse(row.updated_at));
                     let pending = pending_by_project.remove(project_id).unwrap_or_default();
                     let key = egui::Id::new(("naro project", project_id));
                     let project_label = project.as_ref().map_or_else(
@@ -1300,13 +1307,7 @@ impl Desktop {
                                     "置顶项目"
                                 };
                                 if ui.button(language.text(pin_label)).clicked() {
-                                    project_patch = Some((
-                                        project.id.clone(),
-                                        ProjectPatch {
-                                            pinned: Some(!project.pinned),
-                                            ..Default::default()
-                                        },
-                                    ));
+                                    pin_change = Some((SidebarPin::Project, project.id.clone(), !project.pinned));
                                     ui.close();
                                 }
                                 ui.separator();
@@ -1388,13 +1389,7 @@ impl Desktop {
                                     "置顶会话"
                                 };
                                 if ui.button(language.text(pin_label)).clicked() {
-                                    conv_patch = Some((
-                                        row.id.clone(),
-                                        ConversationPatch {
-                                            pinned: Some(!row.pinned),
-                                            ..Default::default()
-                                        },
-                                    ));
+                                    pin_change = Some((SidebarPin::Conversation, row.id.clone(), !row.pinned));
                                     ui.close();
                                 }
                                 let arch_label = if row.archived {
@@ -1471,8 +1466,8 @@ impl Desktop {
         if let Some((id, patch)) = conv_patch {
             self.submit_conversation_patch(ctx, id, patch);
         }
-        if let Some((id, patch)) = project_patch {
-            self.submit_project_patch(ctx, id, patch);
+        if let Some((kind, id, pinned)) = pin_change {
+            self.set_sidebar_pin(kind, id, pinned);
         }
         if let Some(body) = open_dialog {
             self.open_action(body);

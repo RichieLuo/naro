@@ -28,6 +28,12 @@ import org.json.JSONObject
 @Composable
 internal fun UsageScreen(api: NaroApi, initial: String, onBack: () -> Unit) {
     val p = NaroTheme.colors
+    val locale = Locale.forLanguageTag(LocalPrefs.current.language)
+    val zone = LocalDeviceTimeZone.current
+    val dateTimeFormat = remember(locale, zone) {
+        DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT, locale)
+            .apply { timeZone = zone }
+    }
     val scope = rememberCoroutineScope()
     val prefs = LocalContext.current.getSharedPreferences("naro.quota-reset", Context.MODE_PRIVATE)
     val key = api.cacheScope
@@ -134,9 +140,7 @@ internal fun UsageScreen(api: NaroApi, initial: String, onBack: () -> Unit) {
             val snapshot = cache[endpoint]
             val updated = snapshot?.updated ?: 0
             if (updated > 0) {
-                val locale = Locale.forLanguageTag(LocalPrefs.current.language)
-                val time = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT, locale)
-                    .format(Date(updated))
+                val time = dateTimeFormat.format(Date(updated))
                 ToolLabel(tr("最近更新 {time}").replace("{time}", time))
             }
             val report = snapshot?.report
@@ -250,15 +254,10 @@ internal fun UsageScreen(api: NaroApi, initial: String, onBack: () -> Unit) {
                                     color = p.green,
                                     drawStopIndicator = {},
                                 )
-                            if (!window.isNull("resets_at"))
-                                ToolLabel(
-                                    tr("{time} 重置")
-                                        .replace(
-                                            "{time}",
-                                            DateFormat.getDateTimeInstance()
-                                                .format(Date(window.optLong("resets_at") * 1000)),
-                                        )
-                                )
+                            if (!window.isNull("resets_at")) {
+                                val time = dateTimeFormat.format(Date(window.optLong("resets_at") * 1000L))
+                                ToolLabel(tr("{time} 重置").replace("{time}", time))
+                            }
                         }
                     }
                 }

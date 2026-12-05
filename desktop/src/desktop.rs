@@ -212,6 +212,20 @@ enum Update {
     RoutingGroupSaved(u64, Result<crate::routing::RoutingSettingsPayload, String>),
 }
 
+const SIDEBAR_PINS_KEY: &str = "sidebar_pins_v1";
+
+#[derive(Clone, Copy)]
+enum SidebarPin {
+    Project,
+    Conversation,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct SidebarPins {
+    projects: HashSet<String>,
+    conversations: HashSet<String>,
+}
+
 struct Desktop {
     service: Service,
     remote: Option<RemoteClient>,
@@ -225,6 +239,8 @@ struct Desktop {
     outbox: Sender<(u64, Update)>,
     projects: Vec<NaroProject>,
     conversations: Vec<NaroConversation>,
+    sidebar_pins: HashMap<String, SidebarPins>,
+    sidebar_pins_dirty: bool,
     workspace_loading: bool,
     workspace_error: Option<String>,
     models: HashMap<Provider, ModelCatalog>,
@@ -369,6 +385,11 @@ impl Desktop {
             outbox,
             projects: Vec::new(),
             conversations: Vec::new(),
+            sidebar_pins: cc
+                .storage
+                .and_then(|storage| eframe::get_value(storage, SIDEBAR_PINS_KEY))
+                .unwrap_or_default(),
+            sidebar_pins_dirty: false,
             workspace_loading: false,
             workspace_error: None,
             models,
@@ -532,12 +553,12 @@ impl eframe::App for Desktop {
         self.clipboard.editor.set(None);
         self.language.apply(ctx);
         self.paint(ctx);
-        if (self.model_catalogs.dirty || self.usage_cache.dirty)
+        if (self.model_catalogs.dirty || self.usage_cache.dirty || self.sidebar_pins_dirty)
             && let Some(storage) = frame.storage_mut()
         {
-            // Persist as soon as the report or its authorization changes.
             self.model_catalogs.persist(storage);
             self.usage_cache.persist(storage);
+            self.persist_sidebar_pins(storage);
             storage.flush();
         }
     }
@@ -545,6 +566,7 @@ impl eframe::App for Desktop {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         self.model_catalogs.persist(storage);
         self.usage_cache.persist(storage);
+        self.persist_sidebar_pins(storage);
         storage.set_string("relay_url", self.relay_url.clone());
         storage.set_string("language", self.language.code().to_owned());
         storage.set_string("appearance", self.appearance.code().to_owned());

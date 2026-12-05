@@ -7,6 +7,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
@@ -19,10 +21,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
@@ -110,8 +110,9 @@ internal fun ChatGlyph(
     Box(
         modifier
             .size(44.dp)
-            .then(if (filled) Modifier.naroGlass(CircleShape) else Modifier.clip(CircleShape))
-            .clickable(enabled = enabled, onClick = onClick)
+            .clip(CircleShape)
+            .background(if (filled) p.soft else Color.Transparent)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
             .semantics { contentDescription = label },
         contentAlignment = Alignment.Center,
     ) {
@@ -333,28 +334,7 @@ fun ConversationScreen(
             else if (sheet.isNotBlank()) sheet = "" else panel = ""
         }
         Column(
-            Modifier.fillMaxSize().background(palette.background).drawBehind {
-                if (!palette.dark) {
-                    drawRect(
-                        Brush.radialGradient(
-                            listOf(
-                                palette.accent.copy(alpha = .0825f),
-                                palette.accent.copy(alpha = .015f),
-                                Color.Transparent,
-                            ),
-                            Offset(size.width * .18f, size.height * .02f),
-                            380.dp.toPx(),
-                        )
-                    )
-                    drawRect(
-                        Brush.radialGradient(
-                            listOf(Color(0xff6b9ef5).copy(alpha = .0525f), Color.Transparent),
-                            Offset(size.width * .88f, size.height * .92f),
-                            320.dp.toPx(),
-                        )
-                    )
-                }
-            },
+            Modifier.fillMaxSize().background(palette.background).topSafeDrawingPadding(),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Row(
@@ -438,7 +418,9 @@ fun ConversationScreen(
                 else {
                     LazyColumn(
                         state = list,
-                        modifier = Modifier.fillMaxSize().nestedScroll(scrollInput),
+                        modifier = Modifier.fillMaxSize()
+                            .padding(top = 6.dp)
+                            .nestedScroll(scrollInput),
                         reverseLayout = true,
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(17.dp, Alignment.Top),
@@ -503,6 +485,7 @@ fun ConversationScreen(
                         }
                 }
                 if (panel.isNotBlank()) {
+                    val panelShape = RoundedCornerShape(24.dp)
                     Box(
                         Modifier.fillMaxSize().pointerInput(panel) {
                             detectTapGestures { panel = "" }
@@ -514,9 +497,9 @@ fun ConversationScreen(
                             .widthIn(max = 736.dp)
                             .fillMaxWidth()
                             .heightIn(max = height * .95f)
-                            .shadow(7.dp, RoundedCornerShape(24.dp))
-                            .background(palette.paper, RoundedCornerShape(24.dp))
-                            .border(1.dp, palette.line, RoundedCornerShape(24.dp))
+                            .clip(panelShape)
+                            .background(palette.paper)
+                            .border(1.dp, palette.line, panelShape)
                             .verticalScroll(rememberScrollState())
                             .padding(12.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -531,14 +514,17 @@ fun ConversationScreen(
             }
             if (agents.isNotEmpty())
                 ChatChip(tr("智能体") + " · ${agents.size}", panel == "agents") { toggle("agents") }
+            val composerShape = RoundedCornerShape(26.dp)
             Column(
                 Modifier.widthIn(max = 760.dp)
                     .fillMaxWidth()
                     .padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 6.dp)
-                    .naroGlass(
-                        RoundedCornerShape(26.dp),
-                        raised = true,
-                        focused = panel.isNotBlank(),
+                    .clip(composerShape)
+                    .background(palette.paper)
+                    .border(
+                        1.dp,
+                        if (panel.isNotBlank()) palette.tintLine else palette.line,
+                        composerShape,
                     )
                     .padding(horizontal = 10.dp, vertical = 6.dp)
             ) {
@@ -675,15 +661,22 @@ fun ConversationScreen(
                             .rows("reasoning_efforts")
                             .firstOrNull { it.s("id") == state.effectiveEffort }
                             .s("label")
-                    Box(
+                    val modelsExpanded = panel == "models"
+                    val chevronRotation by animateFloatAsState(
+                        targetValue = if (modelsExpanded) 180f else 0f,
+                        animationSpec = tween(150),
+                        label = "Model chevron rotation",
+                    )
+                    Row(
                         Modifier.weight(1f)
                             .heightIn(min = 36.dp)
                             .clip(CircleShape)
-                            .background(if (panel == "models") palette.tint else palette.soft)
+                            .background(if (modelsExpanded) palette.tint else palette.soft)
                             .testTag("conversation.models")
-                            .clickable { toggle("models") }
+                            .clickable(role = Role.Button) { toggle("models") }
                             .padding(horizontal = 6.dp),
-                        contentAlignment = Alignment.Center,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
                         ChatLabel(
                             listOf(
@@ -691,11 +684,18 @@ fun ConversationScreen(
                                     effortLabel.takeIf { it.isNotBlank() }?.let { tr(it) },
                                 )
                                 .filterNotNull()
-                                .joinToString(" · ") + " ⌄",
+                                .joinToString(" · "),
                             13,
                             true,
                             palette.muted,
+                            modifier = Modifier.weight(1f, fill = false),
                             lines = 1,
+                        )
+                        ChatIcon(
+                            "down",
+                            if (modelsExpanded) palette.accent else palette.muted,
+                            14.dp,
+                            modifier = Modifier.rotate(chevronRotation),
                         )
                     }
                     Spacer(Modifier.width(5.dp))
@@ -804,8 +804,9 @@ private fun ChatWelcome(state: ChatState, onDestination: () -> Unit) {
             Row(
                 Modifier.fillMaxWidth()
                     .heightIn(min = 48.dp)
-                    .naroGlass(RoundedCornerShape(16.dp))
-                    .clickable(onClick = onDestination)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(p.soft)
+                    .clickable(role = Role.Button, onClick = onDestination)
                     .padding(horizontal = 16.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -839,7 +840,7 @@ internal fun ChatEnginePicker(
     Row(
         Modifier.fillMaxWidth()
             .clip(shape)
-            .background(if (welcome) p.ink.copy(alpha = .075f) else p.soft)
+            .background(p.soft)
             .padding(2.dp)
     ) {
         chatEngines.forEach { key ->
@@ -848,11 +849,11 @@ internal fun ChatEnginePicker(
                 Modifier.weight(1f)
                     .height(if (welcome) 44.dp else 34.dp)
                     .clip(shape)
-                    .background(if (chosen) p.paper else Color.Transparent)
+                    .background(if (chosen) p.tint else Color.Transparent)
                     .clickable { onSelect(key) },
                 contentAlignment = Alignment.Center,
             ) {
-                ChatLabel(chatEngine(key), 13, chosen, lines = 1)
+                ChatLabel(chatEngine(key), 13, chosen, if (chosen) p.ink else p.muted, lines = 1)
             }
         }
     }

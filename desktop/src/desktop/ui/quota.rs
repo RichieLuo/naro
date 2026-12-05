@@ -411,15 +411,9 @@ pub(super) fn format_share(part: u64, total: u64) -> Option<String> {
     }
 }
 
-pub(super) fn format_usage_time(date: chrono::DateTime<chrono::Utc>) -> String {
-    date.with_timezone(&chrono::Local)
-        .format("%Y-%m-%d %H:%M")
-        .to_string()
-}
-
 fn render_usage_updated(ui: &mut Ui, updated: Option<i64>) {
     if let Some(date) = updated.and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0)) {
-        let time = format_usage_time(date);
+        let time = format_local_time(date);
         let text = Language::in_ui(ui).format("最近更新 {time}", &[("time", &time)]);
         ui.label(RichText::new(text).size(11.5).color(Palette::of(ui).muted));
     }
@@ -873,7 +867,7 @@ pub(super) fn render_quota_window(ui: &mut Ui, window: &engine::QuotaWindow, now
                         ),
                     };
                     ui.label(RichText::new(text).color(palette.muted).size(12.))
-                        .on_hover_text(format_usage_time(reset));
+                        .on_hover_text(format_local_time(reset));
                     if ui.is_visible() {
                         ui.ctx().request_repaint_after(Duration::from_secs(60));
                     }

@@ -60,6 +60,7 @@ internal constructor(
     private val onRejected: (NaroApi) -> Unit = {},
 ) {
     val address = link.address
+    internal val sidebarPins get() = vault.sidebarPins
     private val key = "cookie:$address"
     private val credential
         get() = if (usePairing) vault.cookie(address) else null

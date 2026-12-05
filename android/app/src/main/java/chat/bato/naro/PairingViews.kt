@@ -12,10 +12,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.testTag
@@ -42,43 +39,19 @@ private fun PairButton(
     destructive: Boolean = false,
 ) {
     val c = NaroTheme.colors
-    val glass =
-        if (c.dark) listOf(Color.White.copy(alpha = .09f), Color.White.copy(alpha = .055f))
-        else listOf(Color.White.copy(alpha = .82f), Color.White.copy(alpha = .43f))
-    val edge =
-        if (c.dark) listOf(Color.White.copy(alpha = .26f), Color.White.copy(alpha = .1f))
-        else
-            listOf(
-                Color.White.copy(alpha = .95f),
-                Color(0xffaab4c1).copy(alpha = .50f),
-                Color.White.copy(alpha = .82f),
-            )
-    Box(
-        modifier
-            .fillMaxWidth()
-            .heightIn(min = 55.dp)
-            .shadow(
-                2.dp,
-                CircleShape,
-                ambientColor = Color.Black.copy(alpha = .12f),
-                spotColor = Color.Black.copy(alpha = .12f),
-            )
-            .clip(CircleShape)
-            .background(Brush.verticalGradient(glass))
-            .border(0.7.dp, Brush.linearGradient(edge), CircleShape)
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 10.dp),
-        contentAlignment = Alignment.Center,
+    FilledTonalButton(
+        onClick = onClick,
+        modifier = modifier.fillMaxWidth().heightIn(min = 55.dp),
+        enabled = enabled,
+        shape = CircleShape,
+        colors = ButtonDefaults.filledTonalButtonColors(
+            containerColor = if (destructive) c.dangerSurface else c.tint,
+            contentColor = if (destructive) c.danger else c.pairingAccent,
+        ),
+        elevation = null,
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
     ) {
-        Text(
-            label,
-            fontWeight = FontWeight.SemiBold,
-            fontSize = 17.sp,
-            color =
-                (if (destructive) c.danger
-                    else if (c.dark) Color(0xff5ac0cb) else Color(0xff256a7a))
-                    .copy(alpha = if (enabled) 1f else .45f),
-        )
+        Text(label, fontWeight = FontWeight.SemiBold, fontSize = 17.sp)
     }
 }
 
@@ -111,9 +84,10 @@ private fun PairField(value: String, change: (String) -> Unit, label: String, ta
 private fun PageHeader(
     title: String,
     onClose: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
     trailing: @Composable () -> Unit = {},
 ) {
-    Box(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 12.dp)) {
+    Box(modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 12.dp)) {
         if (onClose != null)
             TextButton(onClick = onClose, modifier = Modifier.align(Alignment.CenterStart)) {
                 Text(tr("关闭"))
@@ -129,27 +103,9 @@ private fun PageHeader(
 }
 
 @Composable
-private fun AmbientPage(content: @Composable ColumnScope.() -> Unit) {
-    val c = NaroTheme.colors
+private fun PairingPage(content: @Composable ColumnScope.() -> Unit) {
     Column(
-        Modifier.fillMaxSize().background(c.canvas).drawBehind {
-            if (!c.dark) {
-                drawRect(
-                    Brush.radialGradient(
-                        listOf(c.accent.copy(alpha = .12f), Color.Transparent),
-                        Offset(size.width * .18f, size.height * .02f),
-                        380.dp.toPx(),
-                    )
-                )
-                drawRect(
-                    Brush.radialGradient(
-                        listOf(Color(0xff6b9ef5).copy(alpha = .08f), Color.Transparent),
-                        Offset(size.width * .88f, size.height * .92f),
-                        320.dp.toPx(),
-                    )
-                )
-            }
-        },
+        Modifier.fillMaxSize().background(NaroTheme.colors.canvas),
         horizontalAlignment = Alignment.CenterHorizontally,
         content = content,
     )
@@ -161,7 +117,7 @@ private fun Privacy(directory: DeviceDirectory, onClose: () -> Unit) {
         onDismissRequest = onClose,
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
-        AmbientPage {
+        PairingPage {
             PageHeader(tr("数据与隐私"), onClose)
             Column(
                 Modifier.widthIn(max = 520.dp).verticalScroll(rememberScrollState()).padding(22.dp),
@@ -437,8 +393,8 @@ private fun PairActions(directory: DeviceDirectory, showDevices: Boolean = true,
 @Composable
 fun PairingHome(directory: DeviceDirectory, onSettings: () -> Unit) {
     LaunchedEffect(directory.loggedIn) { directory.refresh() }
-    AmbientPage {
-        PageHeader("Naro") {
+    PairingPage {
+        PageHeader("Naro", modifier = Modifier.topSafeDrawingPadding()) {
             if (directory.loggedIn) {
                 val settings = tr("设置")
                 TextButton(onClick = onSettings) {
@@ -458,13 +414,10 @@ fun PairingHome(directory: DeviceDirectory, onSettings: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(24.dp),
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                val shape = RoundedCornerShape(18.dp)
                 Image(
                     painterResource(R.drawable.naro_brand),
                     null,
-                    Modifier.size(64.dp)
-                        .shadow(8.dp, shape, spotColor = NaroTheme.colors.accent.copy(alpha = .24f))
-                        .clip(shape),
+                    Modifier.size(64.dp).clip(RoundedCornerShape(18.dp)),
                 )
                 Text(
                     tr("连接你的电脑", "Connect your computer", "コンピュータに接続"),
@@ -502,8 +455,12 @@ fun PairingHome(directory: DeviceDirectory, onSettings: () -> Unit) {
 fun DeviceList(directory: DeviceDirectory, onClose: () -> Unit, adding: Boolean = false) {
     var confirm by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(directory.loggedIn) { directory.refresh() }
-    AmbientPage {
-        PageHeader(if (adding) tr("添加设备", "Add device", "デバイスを追加") else tr("设备列表"), onClose)
+    PairingPage {
+        PageHeader(
+            if (adding) tr("添加设备", "Add device", "デバイスを追加") else tr("设备列表"),
+            onClose,
+            Modifier.topSafeDrawingPadding(),
+        )
         Column(
             Modifier.widthIn(max = 564.dp)
                 .fillMaxWidth()

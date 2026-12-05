@@ -27,7 +27,7 @@ internal fun SettingsScreen(directory: DeviceDirectory, onBack: () -> Unit) {
     val prefs = LocalPrefs.current
     val back = tr("返回", "Back", "戻る")
     Column(
-        Modifier.fillMaxSize().background(c.background),
+        Modifier.fillMaxSize().background(c.background).topSafeDrawingPadding(),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Box(Modifier.fillMaxWidth().height(52.dp).padding(horizontal = 12.dp)) {

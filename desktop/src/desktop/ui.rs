@@ -57,6 +57,11 @@ const COMPOSER_MAX_EDITOR_HEIGHT: f32 = 172.;
 const ACTION_DIALOG_INSET: i8 = 22;
 const APPROVAL_DETAILS: &str = "approval details";
 
+fn format_local_time(date: chrono::DateTime<chrono::Utc>) -> String {
+    date.with_timezone(&chrono::Local)
+        .format("%Y-%m-%d %H:%M")
+        .to_string()
+}
 
 #[derive(Default)]
 struct WindowHeader {

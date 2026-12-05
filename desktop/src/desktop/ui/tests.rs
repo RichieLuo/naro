@@ -1090,14 +1090,14 @@ mod quota_tests {
 
     #[cfg(unix)]
     #[test]
-    fn usage_timestamps_follow_the_system_timezone() {
-        const PROBE: &str = "NARO_TEST_USAGE_LOCAL_TIME";
+    fn timestamps_follow_the_system_timezone() {
+        const PROBE: &str = "NARO_TEST_LOCAL_TIME";
         if let Ok(expected) = std::env::var(PROBE) {
-            let date = std::env::var("NARO_TEST_USAGE_TIMESTAMP")
+            let date = std::env::var("NARO_TEST_TIMESTAMP")
                 .unwrap()
                 .parse::<chrono::DateTime<chrono::Utc>>()
                 .unwrap();
-            assert_eq!(format_usage_time(date), expected);
+            assert_eq!(format_unix_time(date.timestamp().try_into().unwrap()), expected);
 
             let ctx = egui::Context::default();
             setup(&ctx);
@@ -1135,12 +1135,12 @@ mod quota_tests {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "desktop::ui::tests::quota_tests::usage_timestamps_follow_the_system_timezone",
+                    "desktop::ui::tests::quota_tests::timestamps_follow_the_system_timezone",
                     "--nocapture",
                 ])
                 .env("TZ", zone)
                 .env(PROBE, expected)
-                .env("NARO_TEST_USAGE_TIMESTAMP", timestamp)
+                .env("NARO_TEST_TIMESTAMP", timestamp)
                 .output()
                 .unwrap();
             assert!(
@@ -1685,7 +1685,7 @@ mod sidebar_tests {
                     let title_bounds = texts[0].visual_bounding_rect();
                     if pinned {
                         let pin_bounds = output.shapes.iter().filter_map(|shape| match &shape.shape {
-                            egui::Shape::Path(path) if path.points.len() == 7 =>
+                            egui::Shape::Path(path) if path.closed && path.points.len() == 6 =>
                                 Some(path.visual_bounding_rect()),
                             egui::Shape::LineSegment { stroke, .. }
                                 if stroke.color == Palette::from_context(&ctx).muted =>
@@ -1724,7 +1724,7 @@ mod sidebar_tests {
                     _ => None,
                 }).expect("title should be painted, including the untitled fallback");
                 let pin_bounds = output.shapes.iter().filter_map(|shape| match &shape.shape {
-                    egui::Shape::Path(path) if path.points.len() == 7 =>
+                    egui::Shape::Path(path) if path.closed && path.points.len() == 6 =>
                         Some(path.visual_bounding_rect()),
                     egui::Shape::LineSegment { stroke, .. }
                         if stroke.color == Palette::from_context(&ctx).muted =>
@@ -1850,10 +1850,11 @@ mod sidebar_tests {
                 assert!(title_bounds.left() >= left + if pinned { 18. } else { -1. });
                 let pin = output.shapes.iter().find_map(|shape| match &shape.shape {
                     egui::Shape::Path(path)
-                        if path.points.len() == 7
+                        if path.closed && path.points.len() == 6
                             && path.stroke.color
                                 == egui::epaint::ColorMode::Solid(Palette::from_context(&ctx).muted) =>
                     {
+                        assert_eq!(path.fill, Color32::TRANSPARENT, "the pin is an outline");
                         Some(path.visual_bounding_rect())
                     }
                     _ => None,

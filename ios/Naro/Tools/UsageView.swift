@@ -5,6 +5,7 @@ struct UsageView: View {
 
     @Environment(\.naroLanguage) private var language
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.timeZone) private var timeZone
     @State private var page = Page.tokens
     @State private var period = Period.day
     @State private var provider: String
@@ -94,7 +95,7 @@ struct UsageView: View {
                 }
             }
             if let updated = client.usageUpdatedAt(selectedRequest) {
-                let time = updated.formatted(.dateTime.year().month().day().hour().minute().locale(language.locale))
+                let time = updated.formatted(localDateTime.year().month().day().hour().minute())
                 Text(language("最近更新 {time}", ["time": time]))
                     .font(.footnote)
                     .foregroundStyle(.secondary)
@@ -334,13 +335,18 @@ struct UsageView: View {
             }
             if let timestamp = window["resets_at"].optionalInt {
                 let date = Date(timeIntervalSince1970: TimeInterval(timestamp))
-                Text(language("{time} 重置", ["time": date.formatted(.dateTime.month().day().hour().minute().locale(language.locale))]))
+                let time = date.formatted(localDateTime.month().day().hour().minute())
+                Text(language("{time} 重置", ["time": time]))
                     .font(.caption).foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .trailing)
             }
         }
         .accessibilityElement(children: .combine)
         .padding(.vertical, 3)
+    }
+
+    private var localDateTime: Date.FormatStyle {
+        Date.FormatStyle(locale: language.locale, timeZone: timeZone)
     }
 
     private func resetSection(_ credits: Int?) -> some View {

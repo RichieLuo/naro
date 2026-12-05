@@ -180,6 +180,7 @@ internal fun PhoneSidebar(
                     }
                     .then(if (!open) Modifier.clearAndSetSemantics {} else Modifier)
                     .background(colors.paper)
+                    .topSafeDrawingPadding()
                     .pointerInput(Unit) { awaitPointerEventScope { while (true) awaitPointerEvent() } }
             ) {
                 panel()

@@ -1286,6 +1286,7 @@ fn build_async_local_request(
         "GET" => Method::GET,
         "HEAD" => Method::HEAD,
         "POST" => Method::POST,
+        "PATCH" => Method::PATCH,
         _ => return Err(()),
     };
     if !work.path.starts_with("/api/") || work.path.len() > 2048 {

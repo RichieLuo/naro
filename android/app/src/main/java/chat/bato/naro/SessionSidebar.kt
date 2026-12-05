@@ -49,7 +49,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
-private data class SidebarPinAction(val path: String, val label: String, val pinned: Boolean)
+private data class SidebarPinAction(val kind: SidebarPin, val id: String, val label: String, val pinned: Boolean)
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
@@ -67,11 +67,7 @@ fun SessionSidebar(
     val p = NaroTheme.colors
     val inventory =
         LocalSessionInventory.current ?: remember(api.cacheScope) { SidebarInventory(api) }
-    val pinScope = rememberCoroutineScope()
     var pinAction by remember(api.cacheScope) { mutableStateOf<SidebarPinAction?>(null) }
-    var pinPending by remember(api.cacheScope) { mutableStateOf(false) }
-    var pinIssue by remember(api.cacheScope) { mutableStateOf<String?>(null) }
-    val pinErrorLabel = tr("置顶操作失败")
     val foreground = LocalAppActive.current
     LaunchedEffect(directory, foreground, open) { if (foreground && open) directory.refresh() }
     var query by rememberSaveable(api.cacheScope) { mutableStateOf("") }
@@ -303,7 +299,7 @@ fun SessionSidebar(
                         Modifier.heightIn(min = 44.dp)
                             .wrapContentHeight()
                             .clip(CircleShape)
-                            .background(if (active) p.accent.copy(alpha = .30f) else p.ink.copy(alpha = .05f))
+                            .background(if (active) p.softGreen else p.ink.copy(alpha = .05f))
                             .clickable(enabled = !directory.connecting, role = Role.Tab) {
                                 if (!active) {
                                     focus.clearFocus()
@@ -490,9 +486,9 @@ fun SessionSidebar(
                         val pinnedStatus = tr("已置顶")
                         val label = tr(if (group.pinned) "取消置顶" else "置顶项目")
                         val projectPin: (() -> Unit)? =
-                            if (group.projectId.isEmpty() || pinPending) null
+                            if (group.projectId.isEmpty()) null
                             else ({
-                                pinAction = SidebarPinAction("/api/projects/${Uri.encode(group.projectId)}", label, !group.pinned)
+                                pinAction = SidebarPinAction(SidebarPin.Project, group.projectId, label, !group.pinned)
                             })
                         Row(
                             Modifier.fillMaxWidth(),
@@ -573,9 +569,9 @@ fun SessionSidebar(
                             item(key = "row:" + row.key) {
                                 val label = tr(if (row.pinned) "取消置顶" else "置顶会话")
                                 val sessionPin: (() -> Unit)? =
-                                    if (row.target.id.isEmpty() || pinPending) null
+                                    if (row.target.id.isEmpty()) null
                                     else ({
-                                        pinAction = SidebarPinAction("/api/conversations/${Uri.encode(row.target.id)}", label, !row.pinned)
+                                        pinAction = SidebarPinAction(SidebarPin.Conversation, row.target.id, label, !row.pinned)
                                     })
                                 Row(
                                     Modifier.fillMaxWidth()
@@ -631,29 +627,9 @@ fun SessionSidebar(
             confirmButton = {
                 TextButton(onClick = {
                     pinAction = null
-                    pinPending = true
-                    pinScope.launch {
-                        try {
-                            api.patch(action.path, JSONObject().put("pinned", action.pinned))
-                            inventory.load(true)
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            pinIssue = e.localizedMessage ?: pinErrorLabel
-                        } finally {
-                            pinPending = false
-                        }
-                    }
+                    inventory.setPinned(action.kind, action.id, action.pinned)
                 }) { Text(tr("确认")) }
             },
-        )
-    }
-    pinIssue?.let { issue ->
-        AlertDialog(
-            onDismissRequest = { pinIssue = null },
-            title = { Text(pinErrorLabel) },
-            text = { Text(issue) },
-            confirmButton = { TextButton(onClick = { pinIssue = null }) { Text(tr("关闭")) } },
         )
     }
 }
@@ -728,12 +704,14 @@ private fun SideRow(
                 )
             }
             val language = LocalPrefs.current.language
+            val zone = LocalDeviceTimeZone.current
             val date =
-                remember(row.updated, language) {
+                remember(row.updated, language, zone) {
                     if (row.updated > 0) {
                         val locale = Locale.forLanguageTag(language)
                         val pattern = DateFormat.getBestDateTimePattern(locale, "MMMd")
-                        SimpleDateFormat(pattern, locale).format(Date(row.updated * 1000L))
+                        SimpleDateFormat(pattern, locale).apply { timeZone = zone }
+                            .format(Date(row.updated * 1000L))
                     } else ""
                 }
             val providers =

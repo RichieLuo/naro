@@ -13,7 +13,15 @@ import kotlinx.coroutines.delay
 import org.json.JSONArray
 import org.json.JSONObject
 
-internal data class SideProject(val id: String, val name: String, val paths: List<String>, val pinned: Boolean)
+internal data class SideProject(
+    val id: String,
+    val name: String,
+    val paths: List<String>,
+    val pinned: Boolean,
+    val updatedAt: Long,
+)
+
+internal enum class SidebarPin { Project, Conversation }
 
 internal data class SideSession(
     val target: ConversationTarget,
@@ -35,7 +43,6 @@ internal data class SideSession(
                     .ifBlank { session.toolString("provider") }
                     .ifBlank { fallbackProvider }
             val archived = session?.optBoolean("archived", false) == true
-            val pinned = session?.optBoolean("pinned", false) == true
             val target =
                 ConversationTarget(
                     provider,
@@ -52,7 +59,6 @@ internal data class SideSession(
             return SideSession(
                 target = target,
                 updated = updated,
-                pinned = pinned,
                 engines = session.toolStrings("linked_providers").ifEmpty { listOf(provider) },
                 bindingKeys = emptySet(),
             )
@@ -79,6 +85,9 @@ internal class SidebarInventory(private val api: NaroApi) {
     fun isNativeBusy(target: ConversationTarget) = false
 
     private var allSessions by mutableStateOf(emptyList<SideSession>())
+    private var conversationPins by mutableStateOf(
+        sidebarPins(SidebarPin.Conversation)
+    )
     var teamRecords by mutableStateOf(emptyList<JSONObject>())
         private set
 
@@ -105,26 +114,48 @@ internal class SidebarInventory(private val api: NaroApi) {
         return allSessions.firstOrNull { it.key == key || it.target.id == id }
     }
 
+    private fun pinKey(kind: SidebarPin) = api.address + "#" + when (kind) {
+        SidebarPin.Project -> "projects"
+        SidebarPin.Conversation -> "conversations"
+    }
+
+    private fun sidebarPins(kind: SidebarPin): Set<String> =
+        api.sidebarPins.getStringSet(pinKey(kind), emptySet()).orEmpty()
+
+    fun setPinned(kind: SidebarPin, id: String, pinned: Boolean) {
+        val key = pinKey(kind)
+        val ids = sidebarPins(kind).toMutableSet()
+        if (pinned) ids.add(id) else ids.remove(id)
+        api.sidebarPins.edit().putStringSet(key, ids).apply()
+        when (kind) {
+            SidebarPin.Project -> projects = projects.map { if (it.id == id) it.copy(pinned = pinned) else it }
+            SidebarPin.Conversation -> {
+                conversationPins = ids
+                allSessions = allSessions.map {
+                    if (it.target.id == id) it.copy(pinned = pinned) else it
+                }
+            }
+        }
+    }
+
     suspend fun load(force: Boolean) {
         loading = true
         try {
             val response = api.get("/api/workspace")
-            projects =
-                response.toolObjects("projects").map { item ->
-                    val primary = item.toolString("root_path")
-                    val extra = item.toolStrings("roots")
-                    val paths = (listOfNotNull(primary.takeIf { it.isNotBlank() }) + extra).distinct()
-                    SideProject(item.toolString("id"), item.toolString("name"), paths, item.optBoolean("pinned"))
-                }
-            allSessions =
-                response
-                    .toolObjects("conversations")
-                    .mapNotNull { SideSession.from(it) }
-                    .sortedWith(
-                        compareByDescending<SideSession> { it.pinned }
-                            .thenByDescending { it.updated }
-                    )
-                    .distinctBy { it.key }
+            val projectPins = sidebarPins(SidebarPin.Project)
+            conversationPins = sidebarPins(SidebarPin.Conversation)
+            projects = response.toolObjects("projects").map { item ->
+                val id = item.toolString("id")
+                val primary = item.toolString("root_path")
+                val extra = item.toolStrings("roots")
+                val paths = (listOfNotNull(primary.takeIf { it.isNotBlank() }) + extra).distinct()
+                SideProject(id, item.toolString("name"), paths, id in projectPins, item.optLong("updated_at"))
+            }.sortedWith(compareByDescending<SideProject> { it.updatedAt }.thenBy { it.name.lowercase() })
+            allSessions = response.toolObjects("conversations")
+                .mapNotNull { SideSession.from(it) }
+                .map { it.copy(pinned = it.target.id in conversationPins) }
+                .sortedByDescending { it.updated }
+                .distinctBy { it.key }
             warnings.clear()
         } catch (e: CancellationException) {
             throw e
@@ -220,7 +251,7 @@ internal class SidebarInventory(private val api: NaroApi) {
         val live =
             if (running || id.isEmpty()) run
             else item.optJSONObject("pending_approval").toolString("run_id")
-        return (known ?: SideSession(target)).copy(
+        return (known ?: SideSession(target, pinned = id in conversationPins)).copy(
             target = target.copy(
                 liveId = live,
                 title =

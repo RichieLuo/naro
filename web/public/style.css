@@ -1572,7 +1572,7 @@ code.step-text { font-size: .78rem; }
   .device-tabs { display: flex; align-items: center; gap: .25rem; }
   #device-tab-list { display: flex; align-items: center; gap: .25rem; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: thin; }
   .device-tab { display: inline-flex; align-items: center; gap: .35rem; min-height: 44px; max-width: 16rem; flex: none; padding: 0 .65rem; border: 0; border-radius: 999px; background: var(--soft); color: var(--muted); }
-  .device-tab[aria-pressed="true"] { color: var(--ink); background: color-mix(in srgb, var(--accent) 30%, var(--paper)); font-weight: 700; }
+  .device-tab[aria-pressed="true"] { color: var(--ink); background: var(--tint); font-weight: 700; }
   .device-tab span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .device-tab::before { content: ""; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
   .device-tab.online::before { background: var(--online); }

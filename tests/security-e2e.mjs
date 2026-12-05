@@ -1053,6 +1053,29 @@ try {
   const run = await runRes.json();
   assert.ok(run.id);
 
+  const patchPin = (route, pinned, cookie = phoneA.jar.header(), origin = relayOrigin) =>
+    fetch(`${relayOrigin}${scopeA}/api${route}`, {
+      method: "PATCH",
+      headers: {Origin: origin, "Content-Type": "application/json", Cookie: cookie},
+      body: JSON.stringify({pinned}),
+    });
+  for (const [collection, id] of [["projects", run.project_id], ["conversations", run.conversation_id]]) {
+    assert.ok(id, `The run must have a record in ${collection}`);
+    const route = `/${collection}/${id}`;
+    assert.equal((await patchPin(route, true, userA.jar.header())).status, 401, "Pinning requires pairing");
+    assert.equal((await patchPin(route, true, phoneA.jar.header(), "https://foreign.invalid")).status, 403,
+      "Pinning requires the relay origin");
+    for (const pinned of [true, false]) {
+      const updated = await patchPin(route, pinned);
+      assert.equal(updated.status, 200, `Updating ${route} pinned=${pinned} must succeed through the relay`);
+      assert.equal((await updated.json()).pinned, pinned);
+      const inventory = await fetch(`${relayOrigin}${scopeA}/api/workspace`, {headers: {Cookie: phoneB.jar.header()}});
+      assert.equal(inventory.status, 200);
+      assert.equal((await inventory.json())[collection].find(record => record.id === id)?.pinned, pinned);
+    }
+  }
+  console.log("PASS: Remote project and conversation pinning, unpinning and workspace synchronization");
+
   // Open Phone A SSE stream and wait for the initial snapshot frame
   const sseRes = await fetch(`${relayOrigin}${scopeA}/api/runs/${run.id}/events`, {
     headers: {Accept: "text/event-stream", Cookie: phoneA.jar.header()},
