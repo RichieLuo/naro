@@ -230,6 +230,8 @@ struct SidebarPins {
 
 struct Desktop {
     service: Service,
+    scheduler: Option<crate::scheduler::Scheduler>,
+    scheduled_tasks: ui::ScheduledTasks,
     remote: Option<RemoteClient>,
     local_view: Option<SavedView>,
     inactive_devices: HashMap<String, (RemoteClient, SavedView)>,
@@ -371,8 +373,12 @@ impl Desktop {
         clipboard.set_context(cc.egui_ctx.clone());
         let model_catalogs = ModelCatalogCache::restore(cc.storage);
         let models = model_catalogs.catalogs(&ModelCatalogScope::Local);
+        let scheduler = crate::scheduler::Scheduler::start(service.clone());
+        let scheduler_error = scheduler.as_ref().err().cloned();
         let mut app = Self {
             service,
+            scheduler: scheduler.ok(),
+            scheduled_tasks: Default::default(),
             remote: None,
             local_view: None,
             inactive_devices: Default::default(),
@@ -492,7 +498,7 @@ impl Desktop {
             routing_config: settings::task_routing_config().unwrap_or_default(),
             updates,
             restart,
-            note: None,
+            note: scheduler_error,
             markdown: Default::default(),
             chat_menu: Default::default(),
             files: Default::default(),
@@ -519,6 +525,9 @@ impl eframe::App for Desktop {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(scheduler) = &mut self.scheduler {
+            scheduler.shutdown();
+        }
         self.service.shutdown();
     }
 

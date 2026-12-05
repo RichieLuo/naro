@@ -796,6 +796,10 @@ impl Desktop {
                     self.new_view(ctx, None, None);
                 }
 
+                ui.add_space(5.);
+                if ui.add_sized([width, 32.], Button::new(language.text("定时任务"))).clicked() {
+                    self.scheduled_tasks.open = true;
+                }
                 ui.add_space(8.);
                 let search_id = egui::Id::new("sidebar search");
                 let search_focused = ui.memory(|mem| mem.has_focus(search_id));

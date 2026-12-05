@@ -3,7 +3,7 @@ import {createRoutingMonitor} from "/app/routing-monitor.js";
 const $ = id => document.getElementById(id);
 // The capability never goes in a URL path, referrer, cookie or local storage.
 const token = new URLSearchParams(location.hash.slice(1)).get("t");
-const endpoint = new URL("/api/share/progress", location.origin);
+const endpoint = new URL("/api/share/events", location.origin);
 const labels = {
   status: {idle:"尚未开始", running:"执行中", complete:"已完成", stopped:"已停止", failed:"失败"},
   step: {pending:"待执行", running:"执行中", complete:"已完成", failed:"失败", interrupted:"已停止", blocked:"前置任务未完成"},
@@ -116,27 +116,70 @@ function clear(status) {
   monitor.clear($("routing-monitor"));
 }
 
-async function refresh() {
+let retryDelay = 2000;
+async function connect() {
+  const controller = new AbortController();
+  let watchdog;
+  const resetWatchdog = () => {
+    clearTimeout(watchdog);
+    watchdog = setTimeout(() => controller.abort(), 40000);
+  };
   try {
+    resetWatchdog();
     const response = await fetch(endpoint, {cache:"no-store", credentials:"omit", redirect:"error",
-      headers:{"X-Naro-Share-Token":token}, signal:AbortSignal.timeout(10000)});
+      headers:{Accept:"text/event-stream", "X-Naro-Share-Token":token}, signal:controller.signal});
     if (response.status === 404) {
-      clear("分享链接无效、已关闭，或电脑暂时不可用。");
-      // A relay restart can also return 404 while its device reconnects.
-      setTimeout(refresh, 15000);
+      clear("分享链接无效或已关闭。");
       return;
     }
-    if (!response.ok) throw new Error("Share unavailable");
-    render(await response.json());
-    setTimeout(refresh, 4000);
+    if (!response.ok || !response.body || !response.headers.get("content-type")?.startsWith("text/event-stream")) {
+      throw new Error("Share unavailable");
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let pending = "";
+    let data;
+    while (true) {
+      const {value, done} = await reader.read();
+      if (done) throw new Error("Share disconnected");
+      resetWatchdog();
+      pending += decoder.decode(value, {stream:true});
+      let end;
+      while ((end = pending.indexOf("\n\n")) >= 0) {
+        const frame = pending.slice(0, end);
+        pending = pending.slice(end + 2);
+        if (frame.startsWith(":")) continue;
+        const split = frame.indexOf("\ndata: ");
+        if (split < 0 || !frame.startsWith("event: ")) continue;
+        const type = frame.slice(7, split);
+        if (type === "revoked") {
+          clear("分享链接无效或已关闭。");
+          return;
+        }
+        if (type === "snapshot") {
+          data = JSON.parse(frame.slice(split + 7));
+        } else if (type === "patch" && data) {
+          const {turn_tail: tail, ...fields} = JSON.parse(frame.slice(split + 7));
+          data = {...data, ...fields};
+          if (tail) data.turns = data.turns.slice(0, tail.from).concat(tail.items);
+        } else continue;
+        retryDelay = 2000;
+        render(data);
+      }
+      if (pending.length > 8 * 1024 * 1024) throw new Error("Share event too large");
+    }
   } catch {
-    clear("暂时无法读取分享，正在重试…");
-    setTimeout(refresh, 10000);
+    clear("暂时无法读取分享，正在重连…");
+    setTimeout(connect, retryDelay * (1 + Math.random() * .3));
+    retryDelay = Math.min(retryDelay * 2, 30000);
+  } finally {
+    clearTimeout(watchdog);
+    controller.abort();
   }
 }
 
 if (/^[a-f0-9]{64}$/.test(token || "") && location.pathname === "/share/") {
-  void refresh();
+  void connect();
 } else {
   clear("分享链接无效或已关闭。");
 }

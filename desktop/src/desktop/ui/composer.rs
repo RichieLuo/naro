@@ -1,5 +1,6 @@
 use crate::routing::{ResolvedSessionRouting, RoutingConfig, RoutingGroup, SessionRoutingMode};
 
+use super::model_picker::{ModelPicker, ModelPickerChange, model_row};
 use super::*;
 
 impl Desktop {
@@ -343,329 +344,90 @@ impl Desktop {
         let language = Language::in_ui(ui);
         let provider = self.view.target_provider;
         let catalog = self.models.get(&provider);
-        let choices = catalog.map_or(&[][..], |catalog| catalog.models.as_slice());
         let conversation = self.outgoing_conversation();
-        let model_id = self.view.selected_model(catalog).map(str::to_owned);
-        let entry = self.model_catalog_entry(provider);
-        let pending = entry.is_some_and(|entry| entry.request.is_some());
-        let manual_pending = entry
-            .and_then(|entry| entry.request.as_ref())
-            .is_some_and(|request| request.manual);
-        let model_error = entry.and_then(|entry| entry.error.clone());
-        let selected = choices
-            .iter()
-            .find(|model| Some(&model.id) == model_id.as_ref());
-        let fast_model = selected.filter(|model| model.fast_mode);
-        let needs_reselect_label = self.view.needs_model_reselect.clone().or_else(|| {
-            (catalog.is_some() && !pending && selected.is_none())
-                .then(|| model_id.clone())
-                .flatten()
-        });
-        let speed_button_width = 36.;
-        let label = selected
-            .map(|model| model.label.as_str())
-            .or(model_id.as_deref())
-            .unwrap_or(if pending && catalog.is_none() {
-                language.text("正在读取模型…")
-            } else if self.view.needs_model_reselect.is_some() {
-                language.text("请重新选择模型")
-            } else {
-                language.text("选择模型")
-            });
-        let selected_effort = selected.and_then(|model| {
-            let effort = self.conversation_preferences.selected_effort(
-                &conversation, &self.view, &model.id, catalog,
-            );
-            model.reasoning_choice(effort)
-        });
-        let caption = match selected_effort {
-            Some(effort) => format!("{label} · {}", language.text(&effort.label)),
-            None => label.to_owned(),
-        };
-        let description = language.format("模型设置 · {summary}", &[("summary", &caption)]);
-        let mut atoms = egui::Atoms::new(RichText::new(&caption).color(palette.muted).size(12.5));
-        atoms.push_right(Icon::Down.atom());
-
-        let mut trigger_width = ui.available_width();
-        if fast_model.is_some() {
-            let speed_button_gap = 2.;
-            ui.spacing_mut().item_spacing.x = speed_button_gap;
-            trigger_width -= speed_button_width + speed_button_gap;
-        }
-        let trigger = ui
-            .allocate_ui(vec2(trigger_width.max(0.), 33.), |ui| {
-                let button = Button::new(atoms)
-                    .frame_when_inactive(false)
-                    .truncate()
-                    .min_size(vec2(0., 33.))
-                    .atom_ui(ui);
-                Icon::Down.paint_in(ui, &button, palette.muted);
-                button.response
-            })
-            .inner;
-        trigger.widget_info(|| {
-            WidgetInfo::labeled(WidgetType::Button, trigger.enabled(), &description)
-        });
-        let trigger = trigger.on_hover_text(description);
-
-        let mut remember_selection = false;
-        let mut updated_speed = None;
-        let mut updated_effort = None;
-        let mut next_provider = None;
-        let mut updated_routing: Option<(crate::routing::SessionRoutingMode, Option<String>)> =
-            None;
-        let mut open_routing = false;
-        if let Some(model) = fast_model {
-            let fast = model
-                .speed_choice(self.selected_fast_mode(catalog))
-                .unwrap_or(false);
-            let icon = if fast {
-                Icon::LightningFilled
-            } else {
-                Icon::Lightning
-            };
-            let button = Button::new(icon.atom())
-                .frame_when_inactive(false)
-                .stroke(Stroke::NONE)
-                .min_size(vec2(speed_button_width, 33.))
-                .atom_ui(ui);
-            icon.paint_in(
-                ui,
-                &button,
-                if fast { palette.accent } else { palette.muted },
-            );
-            let mut response = button.response;
-            let fast = if response.clicked() {
-                self.view.selection.model = Some(model.id.clone());
-                self.view.selection.fast_mode = Some(!fast);
-                self.view.needs_model_reselect = None;
-                remember_selection = true;
-                updated_speed = Some((model.id.clone(), !fast));
-                response.mark_changed();
-                !fast
-            } else {
-                fast
-            };
-            response.widget_info(|| {
-                WidgetInfo::selected(
-                    WidgetType::Checkbox,
-                    response.enabled(),
-                    fast,
-                    language.text("快速模式"),
-                )
-            });
-            response.on_hover_text(if fast {
-                language.text("快速模式")
-            } else {
-                language.text("标准速度")
-            });
-        }
-        let mut refresh = false;
-        let panel = egui::Popup::menu(&trigger);
-        let opening = trigger.clicked() && !panel.is_open();
-        let dropdown_id = ui.make_persistent_id("composer-model-dropdown");
+        let model_id = self.view.selected_model(catalog);
         let routing_dropdown_id = ui.make_persistent_id("composer-routing-dropdown");
-        if opening || !panel.is_open() {
-            ui.data_mut(|d| {
-                d.insert_temp(dropdown_id, false);
-                d.insert_temp(routing_dropdown_id, false);
-            });
-        }
-        let dropdown_was_open = ui.data(|d| d.get_temp::<bool>(dropdown_id).unwrap_or(false));
-        let routing_dropdown_was_open =
+        let mut routing_dropdown_open =
             ui.data(|d| d.get_temp::<bool>(routing_dropdown_id).unwrap_or(false));
-        let mut routing_dropdown_opened = false;
-        let close_behavior = if dropdown_was_open || routing_dropdown_was_open {
-            egui::PopupCloseBehavior::IgnoreClicks
-        } else {
-            egui::PopupCloseBehavior::CloseOnClickOutside
-        };
-        panel
-            .align(egui::RectAlign::TOP_END)
-            .gap(7.)
-            .frame(popup(palette, Margin::same(12)))
-            .close_behavior(close_behavior)
-            .show(|ui| {
-                ui.set_width(300.);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(language.text("模型设置")).strong().size(15.));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        refresh = ui
-                            .add_enabled_ui(!manual_pending, |ui| {
-                                Icon::refresh_button(
-                                    ui,
-                                    language.text("刷新模型"),
-                                    palette.muted,
-                                    manual_pending,
-                                )
-                            })
-                            .inner
-                            .clicked();
-                    });
-                });
+        let routing_dropdown_was_open = routing_dropdown_open;
+        let mut updated_routing = None;
+        let mut open_routing = false;
+        let picker = ModelPicker {
+            provider,
+            catalog,
+            catalog_entry: self.model_catalog_entry(provider),
+            model: model_id,
+            reasoning_effort: model_id.and_then(|model| {
+                self.conversation_preferences
+                    .selected_effort(&conversation, &self.view, model, catalog)
+            }),
+            fast_mode: self.selected_fast_mode(catalog),
+            needs_reselect: self.view.needs_model_reselect.as_deref(),
+            allow_default: false,
+        }
+        .show_with_footer(ui, &mut routing_dropdown_open, |ui, dropdown_open| {
+            ui.add_space(6.);
+            ui.separator();
+            ui.add_space(4.);
+            ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(language.text("引擎"))
-                        .color(palette.muted)
-                        .size(12.),
+                    RichText::new(language.text("本会话路由组"))
+                        .size(12.5)
+                        .strong()
+                        .color(palette.ink),
                 );
-                ui.horizontal(|ui| {
-                    let width = (ui.available_width() - 2. * ui.spacing().item_spacing.x) / 3.;
-                    for option in Provider::ALL {
-                        let active = option == provider;
-                        let button = ui.add(
-                            Button::new(
-                                RichText::new(option.label())
-                                    .size(12.)
-                                    .color(if active { palette.accent } else { palette.ink }),
-                            )
-                            .min_size(vec2(width, 28.))
-                            .selected(active),
-                        );
-                        if button.clicked() && !active {
-                            next_provider = Some(option);
-                        }
-                    }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    open_routing = ui
+                        .add(Button::new(RichText::new(language.text("配置路由组")).size(12.)).small())
+                        .clicked();
                 });
-                if !pending && let Some(problem) = model_error.as_deref() {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(language.text(problem))
-                                .color(palette.warn)
-                                .size(12.),
-                        )
-                        .wrap(),
-                    );
+            });
+            ui.add_space(4.);
+            updated_routing = routing_group_dropdown(
+                ui,
+                routing_dropdown_id,
+                dropdown_open,
+                &self.routing_config,
+                self.view.routing_mode,
+                self.view.routing_group_id.as_deref(),
+            );
+        });
+        ui.data_mut(|d| d.insert_temp(routing_dropdown_id, routing_dropdown_open));
+        let routing_dropdown_opened =
+            routing_dropdown_open && (!routing_dropdown_was_open || picker.opened);
+
+        if let Some(change) = picker.change {
+            let mut updated_effort = None;
+            let mut updated_speed = None;
+            match change {
+                ModelPickerChange::Provider(next) => {
+                    self.select_target_provider(ctx, next);
+                    return;
                 }
-                if let Some(missing) = needs_reselect_label.as_deref() {
-                    let message = language.format(
-                        "模型「{model}」当前不可用，请重新选择模型。",
-                        &[("model", missing)],
-                    );
-                    ui.add(
-                        egui::Label::new(RichText::new(message).color(palette.warn).size(12.))
-                            .wrap(),
-                    );
-                } else if catalog.is_some()
-                    && !pending
-                    && !choices.is_empty()
-                    && selected.is_none()
-                {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(language.text("请重新选择模型"))
-                                .color(palette.warn)
-                                .size(12.),
-                        )
-                        .wrap(),
-                    );
-                }
-                ui.label(
-                    RichText::new(language.text("模型"))
-                        .color(palette.muted)
-                        .size(12.),
-                );
-                let selected_label = selected
-                    .map(|model| model.label.as_str())
-                    .or(model_id.as_deref())
-                    .unwrap_or_else(|| language.text("选择模型"));
-                let mut dropdown_open = ui.data(|d| d.get_temp::<bool>(dropdown_id).unwrap_or(false));
-                if let Some(chosen) = model_dropdown(
-                    ui,
-                    dropdown_id,
-                    &mut dropdown_open,
-                    selected_label,
-                    model_id.as_deref(),
-                    selected.is_none(),
-                    choices,
-                ) {
-                    if model_id.as_deref() != Some(chosen.as_str()) {
-                        let effort = selected_effort
-                            .filter(|effort| {
-                                choices.iter().any(|model| {
-                                    model.id == chosen
-                                        && model.reasoning_choice(Some(&effort.id)).is_some()
-                                })
-                            })
-                            .map(|effort| effort.id.clone());
-                        updated_effort =
-                            effort.as_ref().map(|effort| (chosen.clone(), effort.clone()));
-                        self.view.selection.reasoning_effort = effort;
+                ModelPickerChange::Model {
+                    id,
+                    retained_effort,
+                } => {
+                    if model_id != id.as_deref() {
+                        updated_effort = id.clone().zip(retained_effort.clone());
+                        self.view.selection.reasoning_effort = retained_effort;
                         self.view.selection.fast_mode = None;
                         self.view.preview_model_change = true;
                     }
-                    self.view.selection.model = Some(chosen);
-                    self.view.needs_model_reselect = None;
-                    remember_selection = true;
+                    self.view.selection.model = id;
                 }
-                ui.data_mut(|d| d.insert_temp(dropdown_id, dropdown_open));
-                if let Some(model) = choices
-                    .iter()
-                    .find(|model| Some(model.id.as_str()) == self.view.selected_model(catalog))
-                {
-                    if !model.reasoning_efforts.is_empty() {
-                        let effort = self.conversation_preferences.selected_effort(
-                            &conversation, &self.view, &model.id, catalog,
-                        );
-                        let selected = model.reasoning_choice(effort);
-                        if let Some(effort) = effort_track(ui, &model.reasoning_efforts, selected) {
-                            updated_effort = Some((model.id.clone(), effort.id.clone()));
-                            self.view.selection.reasoning_effort = Some(effort.id.clone());
-                            self.view.selection.model = Some(model.id.clone());
-                            self.view.needs_model_reselect = None;
-                            remember_selection = true;
-                        }
-                    }
+                ModelPickerChange::Effort { model, effort } => {
+                    self.view.selection.model = Some(model.clone());
+                    self.view.selection.reasoning_effort = effort.clone();
+                    updated_effort = effort.map(|effort| (model, effort));
                 }
-                ui.add_space(6.);
-                ui.separator();
-                ui.add_space(4.);
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(language.text("本会话路由组"))
-                            .size(12.5)
-                            .strong()
-                            .color(palette.ink),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add(Button::new(RichText::new(language.text("配置路由组")).size(12.)).small())
-                            .clicked()
-                        {
-                            open_routing = true;
-                        }
-                    });
-                });
-                ui.add_space(4.);
-                let mut routing_dropdown_open =
-                    ui.data(|d| d.get_temp::<bool>(routing_dropdown_id).unwrap_or(false));
-                if dropdown_open && routing_dropdown_open {
-                    routing_dropdown_open = false;
+                ModelPickerChange::Speed { model, fast } => {
+                    self.view.selection.model = Some(model.clone());
+                    self.view.selection.fast_mode = Some(fast);
+                    updated_speed = Some((model, fast));
                 }
-                if let Some(chosen) = routing_group_dropdown(
-                    ui,
-                    routing_dropdown_id,
-                    &mut routing_dropdown_open,
-                    &self.routing_config,
-                    self.view.routing_mode,
-                    self.view.routing_group_id.as_deref(),
-                ) {
-                    updated_routing = Some(chosen);
-                }
-                if routing_dropdown_open {
-                    routing_dropdown_opened = !routing_dropdown_was_open;
-                    ui.data_mut(|d| d.insert_temp(dropdown_id, false));
-                }
-                ui.data_mut(|d| d.insert_temp(routing_dropdown_id, routing_dropdown_open));
-            });
-        if let Some(option) = next_provider {
-            ui.data_mut(|d| {
-                d.insert_temp(dropdown_id, false);
-                d.insert_temp(routing_dropdown_id, false);
-            });
-            self.select_target_provider(ctx, option);
-            return;
-        }
-        if remember_selection {
+            }
+            self.view.needs_model_reselect = None;
             self.view.target_provider_explicit = true;
             let mut preference = self.view.selection.clone();
             if updated_effort.is_none()
@@ -674,30 +436,31 @@ impl Desktop {
             {
                 preference.reasoning_effort.clone_from(&previous.reasoning_effort);
             } else {
-                preference.reasoning_effort = self.selected_reasoning_effort(catalog).map(str::to_owned);
+                preference.reasoning_effort =
+                    self.selected_reasoning_effort(catalog).map(str::to_owned);
             }
             self.model_preferences.insert(provider, preference);
+            if let Some((model, effort)) = updated_effort
+                && !matches!(conversation.target, OutgoingTarget::New(..))
+            {
+                self.conversation_preferences
+                    .save_effort(conversation, provider, model, effort);
+            }
+            if let Some((model, fast)) = updated_speed {
+                self.remember_conversation_speed(model, fast);
+            }
         }
-        if let Some((model, effort)) = updated_effort
-            && !matches!(conversation.target, OutgoingTarget::New(..))
-        {
-            self.conversation_preferences.save_effort(conversation, provider, model, effort);
+        if picker.opened || picker.refresh {
+            self.load_models(ctx, provider, picker.refresh);
         }
-        if let Some((model, fast)) = updated_speed {
-            self.view.target_provider_explicit = true;
-            self.remember_conversation_speed(model, fast);
-        }
-        if opening || refresh {
-            self.load_models(ctx, provider, refresh);
-        }
-        if self.remote.is_none() && (opening || routing_dropdown_opened) {
+        if self.remote.is_none() && (picker.opened || routing_dropdown_opened) {
             if let Ok(config) = crate::settings::task_routing_config()
                 && self.routing_config != config
             {
                 self.routing_config = config;
                 ctx.request_repaint();
             }
-        } else if opening {
+        } else if picker.opened {
             self.load_routing_settings(ctx);
         }
         if let Some((mode, group_id)) = updated_routing {
@@ -910,103 +673,6 @@ pub(super) fn composer_tool(ui: &mut Ui, icon: Icon, label: &str, color: Color32
     response.on_hover_text(label)
 }
 
-pub(super) fn model_dropdown(
-    ui: &mut Ui,
-    id: egui::Id,
-    open: &mut bool,
-    selected_label: &str,
-    model_id: Option<&str>,
-    missing_selected: bool,
-    choices: &[crate::engine::Model],
-) -> Option<String> {
-    let palette = Palette::of(ui);
-    let mut atoms = egui::Atoms::new((
-        RichText::new(selected_label).color(palette.ink).strong(),
-        Atom::grow(),
-    ));
-    atoms.push_right(Icon::Down.atom());
-    let trigger = Button::new(atoms)
-        .min_size(vec2(ui.available_width(), 32.))
-        .truncate()
-        .fill(palette.tint)
-        .stroke(Stroke::new(1., palette.tint_line))
-        .corner_radius(8)
-        .atom_ui(ui);
-    Icon::Down.paint_in(ui, &trigger, palette.accent);
-    let trigger_rect = trigger.response.rect;
-    let toggled = trigger.response.on_hover_text(selected_label).clicked();
-    if toggled {
-        *open = !*open;
-    }
-
-    let mut chosen = None;
-    if *open {
-        let screen = ui.ctx().content_rect();
-        let row_count = choices.len() + usize::from(missing_selected && model_id.is_some());
-        let estimated_height = (row_count as f32 * 33. + 10.).min(200.);
-        let space_below = (screen.bottom() - trigger_rect.bottom() - 8.).max(0.);
-        let space_above = (trigger_rect.top() - screen.top() - 8.).max(0.);
-        let (menu_pos, max_height) = if space_below >= estimated_height || space_below >= space_above {
-            (
-                egui::pos2(trigger_rect.left(), trigger_rect.bottom() + 4.),
-                space_below.min(200.).max(90.),
-            )
-        } else {
-            let max_h = space_above.min(200.).max(90.);
-            let height = estimated_height.min(max_h);
-            (
-                egui::pos2(trigger_rect.left(), (trigger_rect.top() - height - 4.).max(screen.top() + 4.)),
-                max_h,
-            )
-        };
-        let menu_width = (trigger_rect.width() - 8.).max(0.);
-        let area = egui::Area::new(id.with("menu"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(menu_pos)
-            .constrain_to(screen)
-            .show(ui.ctx(), |ui| {
-                popup(palette, Margin::same(4))
-                    .show(ui, |ui| {
-                        ui.set_width(menu_width);
-                        egui::ScrollArea::vertical()
-                            .scroll_source(SCROLL_SOURCE)
-                            .max_height(max_height)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                                if missing_selected
-                                    && let Some(id) = model_id
-                                    && model_row(ui, id, true)
-                                {
-                                    *open = false;
-                                }
-                                for model in choices {
-                                    let active = model_id == Some(model.id.as_str());
-                                    if model_row(ui, &model.label, active) {
-                                        chosen = Some(model.id.clone());
-                                        *open = false;
-                                    }
-                                }
-                            });
-                    })
-                    .response
-            });
-        let menu_rect = area.response.rect;
-        if !toggled && *open {
-            let escape = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
-            let clicked_outside = ui.ctx().input(|i| {
-                i.pointer.any_pressed()
-                    && i.pointer.interact_pos().is_some_and(|pos| {
-                        !menu_rect.contains(pos) && !trigger_rect.contains(pos)
-                    })
-            });
-            if escape || clicked_outside {
-                *open = false;
-            }
-        }
-    }
-    chosen
-}
-
 pub(super) fn routing_group_dropdown(
     ui: &mut Ui,
     id: egui::Id,
@@ -1160,271 +826,3 @@ fn routing_group_label(language: Language, group: &RoutingGroup) -> String {
         &[("group", &group.name), ("count", &count.to_string())],
     )
 }
-
-pub(super) fn model_row(ui: &mut Ui, label: &str, selected: bool) -> bool {
-    let palette = Palette::of(ui);
-    let text = RichText::new(label).color(palette.ink);
-    let mut atoms = egui::Atoms::new((text, Atom::grow()));
-    if selected {
-        atoms.push_right(Icon::Check.atom());
-    }
-    let button = Button::new(atoms)
-        .min_size(vec2(ui.available_width(), 29.))
-        .truncate()
-        .selected(selected)
-        .frame_when_inactive(selected)
-        .atom_ui(ui);
-    Icon::Check.paint_in(ui, &button, palette.accent);
-    button.response.on_hover_text(label).clicked()
-}
-
-pub(super) const EFFORT_PALETTES: [[Color32; 3]; 5] = [
-    [
-        Color32::from_rgb(13, 100, 93),
-        Color32::from_rgb(33, 167, 141),
-        Color32::from_rgb(131, 230, 195),
-    ],
-    [
-        Color32::from_rgb(22, 75, 145),
-        Color32::from_rgb(52, 132, 229),
-        Color32::from_rgb(145, 202, 250),
-    ],
-    [
-        Color32::from_rgb(50, 33, 115),
-        Color32::from_rgb(100, 80, 214),
-        Color32::from_rgb(171, 156, 244),
-    ],
-    [
-        Color32::from_rgb(76, 22, 135),
-        Color32::from_rgb(142, 43, 228),
-        Color32::from_rgb(194, 144, 249),
-    ],
-    [
-        Color32::from_rgb(104, 21, 128),
-        Color32::from_rgb(175, 45, 235),
-        Color32::from_rgb(224, 160, 251),
-    ],
-];
-
-pub(super) fn effort_palette_index(id: &str, index: usize, count: usize) -> usize {
-    match id {
-        "none" | "minimal" | "low" => 0,
-        "medium" => 1,
-        "high" => 2,
-        "xhigh" => 3,
-        "max" => 4,
-        _ => (index as f32 / count.saturating_sub(1).max(1) as f32 * 4.).round() as usize,
-    }
-}
-
-pub(super) fn paint_effort_capsule(painter: &egui::Painter, rect: Rect, colors: [Color32; 3]) {
-    let radius = rect.height().min(rect.width()) * 0.5;
-    let mut mesh = egui::epaint::Mesh::default();
-    for index in 0..=96 {
-        let t = index as f32 / 96.;
-        let x = rect.left() + rect.width() * t;
-        let edge = (x - (rect.left() + radius).max(x.min(rect.right() - radius))).abs();
-        let half = (radius * radius - edge * edge).max(0.).sqrt();
-        let color = if t < 0.58 {
-            lerp_color(colors[0], colors[1], t / 0.58)
-        } else {
-            lerp_color(colors[1], colors[2], (t - 0.58) / 0.42)
-        };
-        mesh.colored_vertex(egui::pos2(x, rect.center().y - half), color);
-        mesh.colored_vertex(egui::pos2(x, rect.center().y + half), color);
-        if index > 0 {
-            let start = (index * 2) as u32;
-            mesh.add_triangle(start - 2, start - 1, start);
-            mesh.add_triangle(start - 1, start + 1, start);
-        }
-    }
-    painter.add(egui::Shape::mesh(mesh));
-    painter.rect_stroke(
-        rect,
-        radius,
-        Stroke::new(0.6, Color32::from_white_alpha(50)),
-        StrokeKind::Inside,
-    );
-}
-
-pub(super) fn effort_track<'a>(
-    ui: &mut Ui,
-    choices: &'a [ReasoningChoice],
-    selected: Option<&ReasoningChoice>,
-) -> Option<&'a ReasoningChoice> {
-    let palette = Palette::of(ui);
-    if choices.is_empty() {
-        return None;
-    }
-    let language = Language::in_ui(ui);
-    let (id, rect) = ui.allocate_space(vec2(ui.available_width(), 94.));
-    let slot = rect.width() / choices.len() as f32;
-    let selected_index = choices
-        .iter()
-        .position(|choice| selected.is_some_and(|selected| selected.id == choice.id));
-    let last_index = choices.len() - 1;
-    let painter = ui.painter();
-    let palette_index = selected_index.map_or(0, |index| {
-        effort_palette_index(&choices[index].id, index, choices.len())
-    });
-    let gradient = ui
-        .ctx()
-        .animate_value_with_time(id.with("palette"), palette_index as f32, 0.28);
-    let from = (gradient.floor() as usize).min(4);
-    let to = (from + 1).min(4);
-    let colors = std::array::from_fn(|index| {
-        lerp_color(
-            EFFORT_PALETTES[from][index],
-            EFFORT_PALETTES[to][index],
-            gradient.fract(),
-        )
-    });
-    painter.text(
-        rect.min + vec2(6., 10.),
-        egui::Align2::LEFT_CENTER,
-        language.text("思考强度"),
-        FontId::proportional(12.),
-        palette.muted,
-    );
-    painter.text(
-        rect.right_top() + vec2(-6., 10.),
-        egui::Align2::RIGHT_CENTER,
-        selected.map_or("—", |choice| language.text(&choice.label)),
-        FontId::proportional(12.),
-        colors[1],
-    );
-    let track = Rect::from_min_size(rect.min + vec2(2., 30.), vec2(rect.width() - 4., 22.));
-    painter.rect_filled(track, 11., lerp_color(palette.soft, colors[1], 0.08));
-    if let Some(index) = selected_index {
-        let position =
-            ui.ctx()
-                .animate_value_with_time(id.with("effort_index"), index as f32, 0.28);
-        let progress = if last_index > 0 {
-            position / last_index as f32
-        } else {
-            1.
-        };
-        let fill_right = track.left() + track.width() * progress.clamp(0., 1.);
-        let thumb_x = fill_right.clamp(rect.left() + 13., rect.right() - 13.);
-        let fill = Rect::from_min_max(track.min, egui::pos2(fill_right, track.bottom()));
-        if fill.width() > 0.5 {
-            paint_effort_capsule(painter, fill, colors);
-        }
-        let time = ui.input(|input| input.time);
-        let duration = 5.6 - f64::from(gradient) * 0.6;
-        for index in 0..22 {
-            let phase = (index as f64 / 22. - time / duration).rem_euclid(1.) as f32;
-            let center = egui::pos2(
-                fill.left() + fill.width() * phase,
-                fill.top() + fill.height() * (0.18 + (index * 37 % 65) as f32 * 0.01),
-            );
-            let radius = if index % 5 == 0 { 1.4 } else { 0.75 };
-            let capsule_center = egui::pos2(
-                center
-                    .x
-                    .clamp(fill.left() + 11., fill.right().max(fill.left() + 22.) - 11.),
-                fill.center().y,
-            );
-            if center.distance(capsule_center) + radius < 10.5 {
-                let alpha = ((phase / 0.12).min((1. - phase) / 0.2).min(1.) * 215.) as u8;
-                painter.circle_filled(center, radius + 1.2, Color32::from_white_alpha(alpha / 8));
-                painter.circle_filled(center, radius, Color32::from_white_alpha(alpha));
-            }
-        }
-        let center = egui::pos2(thumb_x, track.center().y);
-        painter.circle_filled(center, 16., colors[1].gamma_multiply(0.09));
-        painter.circle_filled(center + vec2(0., 2.), 13., Color32::from_black_alpha(18));
-        painter.circle(center, 13., palette.paper, Stroke::new(1., palette.line));
-        if ui.is_rect_visible(rect) {
-            ui.ctx().request_repaint_after(Duration::from_millis(33));
-        }
-    }
-    let mut picked = None;
-    for (index, choice) in choices.iter().enumerate() {
-        let target =
-            Rect::from_min_size(rect.min + vec2(index as f32 * slot, 25.), vec2(slot, 69.));
-        let active = selected_index == Some(index);
-        let label = language.text(&choice.label);
-        let response = ui
-            .interact(target, id.with(&choice.id), egui::Sense::click_and_drag())
-            .on_hover_and_drag_cursor(egui::CursorIcon::ResizeHorizontal);
-        response.widget_info(|| {
-            WidgetInfo::selected(WidgetType::RadioButton, response.enabled(), active, label)
-        });
-        if response.has_focus() {
-            if !response.hovered() && !response.dragged() {
-                painter.rect_stroke(
-                    target.shrink(1.),
-                    6.,
-                    Stroke::new(1., colors[1]),
-                    StrokeKind::Inside,
-                );
-            }
-            let next = ui.input(|input| {
-                if input.key_pressed(egui::Key::Home) {
-                    Some(0)
-                } else if input.key_pressed(egui::Key::End) {
-                    Some(last_index)
-                } else if input.key_pressed(egui::Key::ArrowLeft)
-                    || input.key_pressed(egui::Key::ArrowDown)
-                {
-                    Some(index.saturating_sub(1))
-                } else if input.key_pressed(egui::Key::ArrowRight)
-                    || input.key_pressed(egui::Key::ArrowUp)
-                {
-                    Some((index + 1).min(last_index))
-                } else {
-                    None
-                }
-            });
-            if let Some(next) = next {
-                picked = Some(&choices[next]);
-                ui.memory_mut(|memory| memory.request_focus(id.with(&choices[next].id)));
-            }
-        }
-        let label_t = ui.ctx().animate_bool_with_time(
-            id.with(("effort_label", &choice.id)),
-            active || response.hovered(),
-            0.14,
-        );
-        painter.text(
-            egui::pos2(target.center().x, rect.top() + 74.),
-            egui::Align2::CENTER_CENTER,
-            label,
-            FontId::proportional(12.),
-            lerp_color(palette.muted, colors[1], label_t),
-        );
-        if (response.dragged_by(egui::PointerButton::Primary)
-            || response.drag_stopped_by(egui::PointerButton::Primary))
-            && let Some(pos) = response.interact_pointer_pos()
-        {
-            let rail = ui
-                .input(|input| input.pointer.press_origin())
-                .is_some_and(|origin| origin.y < rect.top() + 60.);
-            let next = if rail {
-                (((pos.x - track.left()) / track.width() * last_index as f32)
-                    .round()
-                    .max(0.) as usize)
-                    .min(last_index)
-            } else {
-                (((pos.x - rect.left()) / slot).max(0.) as usize).min(last_index)
-            };
-            picked = Some(&choices[next]);
-        } else if response.clicked() {
-            let next = response
-                .interact_pointer_pos()
-                .filter(|pos| pos.y < rect.top() + 60.)
-                .map(|pos| {
-                    (((pos.x - track.left()) / track.width() * last_index as f32)
-                        .round()
-                        .max(0.) as usize)
-                        .min(last_index)
-                })
-                .unwrap_or(index);
-            picked = Some(&choices[next]);
-        }
-        response.on_hover_text(label);
-    }
-    picked
-}
-

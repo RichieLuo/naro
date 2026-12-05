@@ -58,6 +58,9 @@ enum FileLink<'a> {
     Remote(&'a str),
 }
 
+// Kept in sync with the patched egui_commonmark_backend.
+pub(super) const CHAT_LINE_HEIGHT_TAG: &str = "naro chat line height";
+
 fn parser_options() -> Options {
     // Match the viewer's parser options so source ranges retain their meaning.
     Options::ENABLE_TABLES
@@ -280,7 +283,11 @@ fn render_markdown<'a>(
                     ui.scope_builder(
                         egui::UiBuilder::new()
                             .id_salt(("markdown block", index))
-                            .layout(Layout::top_down(Align::Min)),
+                            .layout(Layout::top_down(Align::Min))
+                            .ui_stack_info(
+                                egui::UiStackInfo::default()
+                                    .with_tag_value(CHAT_LINE_HEIGHT_TAG, None::<f32>),
+                            ),
                         |ui| match block {
                             Block::Code(code) => render_code_block(ui, code),
                             Block::Table(source) => {

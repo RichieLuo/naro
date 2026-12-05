@@ -67,6 +67,8 @@ windows-sys = { version = "0.61", features = [
 winres = "0.1"
 
 [patch.crates-io]
+# egui 0.33.3, with fixes for copying across label boundaries and painting selection at row ends.
+egui = { path = "vendor/egui" }
 # Local copy exposing the hovered link destination for chat context menus.
 egui_commonmark_backend = { path = "vendor/egui_commonmark_backend" }
 

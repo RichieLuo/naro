@@ -205,6 +205,144 @@ mod tests {
     }
 
     #[test]
+    fn copying_inline_code_does_not_copy_the_following_unselected_label() {
+        let ctx = egui::Context::default();
+        let mut cache = CommonMarkCache::default();
+        let mut menu = ChatMenu::default();
+        let path = "/api/order-management/delivery/place-express-order";
+        let suffix = " 时，可以在请求体传 ";
+        let markdown = format!("调用 `POST` `{path}`{suffix}`expressProductTypeId`。");
+        let mut frame = |events: Vec<egui::Event>| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900., 300.),
+                )),
+                events,
+                ..Default::default()
+            };
+            menu.filter_input(&ctx, &mut input);
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    menu.begin(ui);
+                    markdown::render(ui, &mut cache, &markdown, Path::new("."));
+                    menu.show(ui);
+                });
+            })
+        };
+        let first = frame(Vec::new());
+        let find = |output: &egui::FullOutput, label: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => Some(text.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{label:?} was not painted"))
+        };
+        let start_of_label = |text: egui::epaint::TextShape| {
+            text.pos
+                + text
+                    .galley
+                    .pos_from_cursor(text.galley.begin())
+                    .center()
+                    .to_vec2()
+                + egui::vec2(0.5, 0.)
+        };
+        let start = start_of_label(find(&first, path));
+        let end = start_of_label(find(&first, suffix));
+        frame(vec![egui::Event::PointerMoved(start)]);
+        frame(vec![button(start, PointerButton::Primary, true)]);
+        frame(vec![egui::Event::PointerMoved(end)]);
+        frame(vec![button(end, PointerButton::Primary, false)]);
+
+        // The release is over the following label, but before its first character.
+        // Right-click within the highlighted endpoint and activate the menu item.
+        let click = find(&first, path).visual_bounding_rect().center();
+        frame(vec![egui::Event::PointerMoved(click)]);
+        frame(vec![button(click, PointerButton::Secondary, true)]);
+        frame(vec![button(click, PointerButton::Secondary, false)]);
+        let shown = frame(Vec::new());
+        let copy = find(&shown, "复制").visual_bounding_rect().center();
+        frame(vec![egui::Event::PointerMoved(copy)]);
+        frame(vec![button(copy, PointerButton::Primary, true)]);
+        let clicked = frame(vec![button(copy, PointerButton::Primary, false)]);
+        assert!(
+            clicked
+                .viewport_output
+                .values()
+                .any(|viewport| { viewport.commands.contains(&ViewportCommand::RequestCopy) })
+        );
+        let copied = frame(vec![egui::Event::Copy]);
+        assert_eq!(
+            copied.platform_output.commands,
+            [egui::OutputCommand::CopyText(path.into())]
+        );
+    }
+
+    #[test]
+    fn wrapped_selection_colors_the_last_glyph_of_each_selected_row() {
+        let ctx = egui::Context::default();
+        super::super::style::setup(&ctx);
+        let mut cache = CommonMarkCache::default();
+        let text = "自动换行时，整行被选中，行尾的最后一个字也应该显示为选中色。";
+        let mut frame = |events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(220., 240.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        markdown::render(ui, &mut cache, text, Path::new("."));
+                    });
+                },
+            )
+        };
+        let find_text = |output: egui::FullOutput| {
+            output
+                .shapes
+                .into_iter()
+                .find_map(|shape| match shape.shape {
+                    egui::Shape::Text(shape) if shape.galley.text() == text => Some(shape),
+                    _ => None,
+                })
+                .expect("wrapped paragraph was not painted")
+        };
+        let painted = find_text(frame(Vec::new()));
+        assert!(painted.galley.rows.len() > 1);
+        let cursor_pos = |cursor, dx| {
+            painted.pos
+                + painted.galley.pos_from_cursor(cursor).center().to_vec2()
+                + egui::vec2(dx, 0.)
+        };
+        let start = cursor_pos(painted.galley.begin(), 0.5);
+        let end = cursor_pos(painted.galley.end(), -0.5);
+        frame(vec![egui::Event::PointerMoved(start)]);
+        frame(vec![button(start, PointerButton::Primary, true)]);
+        frame(vec![egui::Event::PointerMoved(end)]);
+        let selected = find_text(frame(vec![button(end, PointerButton::Primary, false)]));
+        let selected_color = ctx.style().visuals.selection.stroke.color;
+        for row in &selected.galley.rows {
+            let last = row.glyphs.last().unwrap().first_vertex as usize;
+            let glyph_vertices =
+                &row.visuals.mesh.vertices[last..row.visuals.glyph_vertex_range.end];
+            assert!(!glyph_vertices.is_empty());
+            assert!(
+                glyph_vertices
+                    .iter()
+                    .all(|vertex| vertex.color == selected_color),
+                "the last glyph of a selected row should also use the selection color"
+            );
+        }
+    }
+
+    #[test]
     fn right_click_keeps_selection_and_offers_file_actions() {
         #[cfg(windows)]
         let cwd = Path::new("C:/project");

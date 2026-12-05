@@ -1,5 +1,18 @@
 use egui::{self, NumExt, RichText, Sense, TextBuffer, TextStyle, Ui, Vec2, epaint};
 
+// Set by Naro's conversation renderer, and disabled inside isolated code and table blocks.
+pub(crate) fn chat_line_height(ui: &Ui) -> Option<f32> {
+    ui.stack()
+        .iter()
+        .find_map(|frame| {
+            frame
+                .tags()
+                .get_downcast::<Option<f32>>("naro chat line height")
+        })
+        .copied()
+        .flatten()
+}
+
 #[inline]
 pub fn rule(ui: &mut Ui, end_line: bool) {
     ui.add(egui::Separator::default().horizontal());
@@ -11,44 +24,45 @@ pub fn rule(ui: &mut Ui, end_line: bool) {
 
 #[inline]
 pub fn soft_break(ui: &mut Ui) {
-    ui.label(" ");
+    ui.label(RichText::new(" ").line_height(chat_line_height(ui)));
 }
 
 #[inline]
 pub fn newline(ui: &mut Ui) {
-    ui.label("\n");
+    if chat_line_height(ui).is_some()
+        && ui.layout().main_wrap()
+        && ui.layout().main_dir() == egui::Direction::LeftToRight
+        && ui.cursor().left() > ui.max_rect().left()
+    {
+        // Explicit breaks otherwise use a no-gap, two-row text galley.
+        ui.end_row();
+        ui.set_row_height(0.);
+    } else {
+        ui.label("\n");
+    }
 }
 
 pub fn bullet_point(ui: &mut Ui) {
-    let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(width_body_space(ui) * 4.0, height_body(ui)),
-        Sense::hover(),
-    );
+    let rect = list_marker_rect(ui);
     ui.painter().circle_filled(
         rect.center(),
-        rect.height() / 6.0,
+        height_body(ui) / 6.0,
         ui.visuals().strong_text_color(),
     );
 }
 
 pub fn bullet_point_hollow(ui: &mut Ui) {
-    let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(width_body_space(ui) * 4.0, height_body(ui)),
-        Sense::hover(),
-    );
+    let rect = list_marker_rect(ui);
     ui.painter().circle(
         rect.center(),
-        rect.height() / 6.0,
+        height_body(ui) / 6.0,
         egui::Color32::TRANSPARENT,
         egui::Stroke::new(0.6, ui.visuals().strong_text_color()),
     );
 }
 
 pub fn number_point(ui: &mut Ui, number: &str) {
-    let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(width_body_space(ui) * 4.0, height_body(ui)),
-        Sense::hover(),
-    );
+    let rect = list_marker_rect(ui);
     ui.painter().text(
         rect.right_center(),
         egui::Align2::RIGHT_CENTER,
@@ -75,6 +89,20 @@ pub fn footnote(ui: &mut Ui, text: &str) {
         TextStyle::Small.resolve(ui.style()),
         ui.visuals().strong_text_color(),
     );
+}
+
+fn list_marker_rect(ui: &mut Ui) -> egui::Rect {
+    let mut height = height_body(ui);
+    if let Some(line_height) = chat_line_height(ui) {
+        // CommonMark starts list items in a centered horizontal UI with
+        // interact_size.y as its minimum. Center the marker on that row.
+        height = height.max(line_height).max(ui.spacing().interact_size.y);
+    }
+    ui.allocate_exact_size(
+        egui::vec2(width_body_space(ui) * 4.0, height),
+        Sense::hover(),
+    )
+    .0
 }
 
 fn height_body(ui: &Ui) -> f32 {

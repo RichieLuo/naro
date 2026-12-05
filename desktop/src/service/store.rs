@@ -678,6 +678,7 @@ impl Service {
             }
             ids
         };
+        self.notify_task_share_change();
         for conv_id in conv_ids {
             self.forget_transcript(&conv_id);
             remove_conversation_attachments(&conv_id);
@@ -922,6 +923,7 @@ impl Service {
         )
         .map_err(|_| DB_ERROR)?;
         drop(db);
+        self.notify_task_share_change();
         self.0.title_revision.fetch_add(1, std::sync::atomic::Ordering::Release);
         Ok(record.conversation)
     }
@@ -948,6 +950,7 @@ impl Service {
                 [conversation_id],
             );
         }
+        self.notify_task_share_change();
         self.forget_transcript(conversation_id);
         remove_conversation_attachments(conversation_id);
         Ok(())

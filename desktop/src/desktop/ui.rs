@@ -2,7 +2,7 @@ use super::thumbnails::{PromptImage, RemoteImage, ThumbnailSource, Thumbnails};
 use super::{style::*, *};
 use crate::{
     engine::{
-        PermissionChoice, Question, QuestionAnswers, ReasoningChoice, Role,
+        PermissionChoice, Question, QuestionAnswers, Role,
         attachments::UserAttachment,
         usage::TokenCounts,
         work::{Agent, AgentStatus, FileChange, ReplyPart, Step, StepKind, StepStatus, Work},
@@ -26,7 +26,10 @@ mod composer;
 mod conversation;
 mod conversation_tabs;
 mod devices;
+mod model_picker;
 mod quota;
+mod scheduler;
+mod scheduler_integration;
 mod settings;
 mod sidebar;
 #[cfg(test)]
@@ -42,6 +45,7 @@ use settings::*;
 use sidebar::*;
 
 pub(super) use devices::{DeviceTab, PairingQr, QuestionForm};
+pub(super) use scheduler::SchedulerState as ScheduledTasks;
 pub(super) use settings::{
     SettingsTab, settings_divider, settings_primary_button, settings_row,
 };
@@ -408,6 +412,7 @@ impl Desktop {
         }
         self.paint_action_dialog(ctx);
         self.paint_cli_import_dialog(ctx);
+        self.paint_scheduler(ctx);
         if let Some(command) = self.git.show_diff_modal(ctx) {
             self.handle_git_command(ctx, command);
         }

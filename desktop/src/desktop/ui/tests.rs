@@ -1,4 +1,6 @@
+use super::model_picker::{effort_palette_index, effort_track, model_dropdown};
 use super::*;
+use crate::engine::ReasoningChoice;
 
 #[cfg(test)]
 #[test]
@@ -2262,6 +2264,126 @@ fn chat_markdown_headings_are_compact_without_resizing_other_text() {
     assert_eq!(font_size("普通界面标题"), 22.);
 }
 
+fn chat_markdown_layout(text: &str, width: f32) -> egui::FullOutput {
+    let ctx = egui::Context::default();
+    setup(&ctx);
+    let mut cache = egui_commonmark::CommonMarkCache::default();
+    let mut files = files::FileViewer::default();
+    ctx.run(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(960., 720.))),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                centered(ui, width, |ui| {
+                    render_document(
+                        ui,
+                        &mut cache,
+                        &mut files,
+                        text,
+                        ReplyFileLinks::Local(Path::new(".")),
+                    );
+                });
+            });
+        },
+    )
+}
+
+fn chat_markdown_text<'a>(
+    output: &'a egui::FullOutput,
+    prefix: &str,
+) -> &'a egui::epaint::TextShape {
+    output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text().starts_with(prefix) => Some(text),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing text starting with {prefix:?}"))
+}
+
+fn chat_glyph_ink_center_y(text: &egui::epaint::TextShape, ch: char) -> f32 {
+    text.galley
+        .rows
+        .iter()
+        .find_map(|row| {
+            let glyph = row.glyphs.iter().find(|glyph| glyph.chr == ch)?;
+            Some(
+                text.pos.y
+                    + row.pos.y
+                    + glyph.pos.y
+                    + glyph.uv_rect.offset.y
+                    + glyph.uv_rect.size.y / 2.,
+            )
+        })
+        .unwrap_or_else(|| panic!("missing glyph {ch:?} in {:?}", text.galley.text()))
+}
+
+#[test]
+fn chat_markdown_list_links_align_with_their_description() {
+    let document = "- [记录位置](src/main.rs)：记录订单号。\n- [`记录方式`](https://example.com)：记录快递产品。";
+    for width in [320., 720.] {
+        let output = chat_markdown_layout(document, width);
+        for (link, description) in [("记录位置", "：记录订单号"), ("记录方式", "：记录快递产品")]
+        {
+            let link_y = chat_glyph_ink_center_y(chat_markdown_text(&output, link), '记');
+            let text_y = chat_glyph_ink_center_y(chat_markdown_text(&output, description), '记');
+            assert!(
+                (link_y - text_y).abs() <= 2.,
+                "{link}: {link_y} vs {text_y} at width {width}"
+            );
+        }
+    }
+}
+
+#[test]
+fn chat_markdown_wrapped_inline_code_stays_aligned_with_following_text() {
+    let message = "已改在本地并验证了相关改动，流程侧把`QuotationUserName` 显式传给流程。";
+    let measure = |width| {
+        let output = chat_markdown_layout(message, width);
+        let code = chat_markdown_text(&output, "QuotationUserName");
+        let text = chat_markdown_text(&output, " 显式传给流程");
+        (
+            code.visual_bounding_rect().left(),
+            chat_glyph_ink_center_y(code, 'Q') - chat_glyph_ink_center_y(text, '显'),
+        )
+    };
+    let (wide_x, wide_offset) = measure(720.);
+    let (narrow_x, narrow_offset) = measure(320.);
+    let start_x = |width: f32| (960. - width) / 2.;
+    assert!(
+        wide_x > start_x(720.) + 200. && (narrow_x - start_x(320.)).abs() <= 2.,
+        "inline code should move to the start of the next row at the narrow width: {wide_x}, {narrow_x}"
+    );
+    assert!(
+        (wide_offset - narrow_offset).abs() <= 1.5 && narrow_offset.abs() <= 2.,
+        "inline code and prose drift apart: wide {wide_offset}, wrapped {narrow_offset}"
+    );
+}
+
+#[test]
+fn chat_markdown_long_replies_have_room_between_wrapped_rows_and_list_items() {
+    let paragraph = "这是一段需要在较窄的会话窗口中连续自动换行的说明。".repeat(5);
+    let reply = format!(
+        "{paragraph}\n\n- 列表第一项\n- 列表第二项\n\n```text\n代码第一行\n代码第二行\n```"
+    );
+    let output = chat_markdown_layout(&reply, 360.);
+    let prose = chat_markdown_text(&output, &paragraph);
+    assert!(prose.galley.rows.len() >= 3);
+    for rows in prose.galley.rows.windows(2) {
+        let natural_height = rows[0].glyphs[0].font_height;
+        assert!(rows[1].pos.y - rows[0].pos.y >= natural_height + 3.);
+    }
+    let first = chat_markdown_text(&output, "列表第一项");
+    let second = chat_markdown_text(&output, "列表第二项");
+    assert!(second.pos.y - (first.pos.y + first.galley.size().y) >= 3.);
+
+    let code = chat_markdown_text(&output, "代码第一行");
+    assert_eq!(code.galley.rows[1].pos.y - code.galley.rows[0].pos.y, 20.);
+}
+
 #[cfg(test)]
 #[test]
 fn wide_markdown_table_does_not_expand_chat_or_prevent_scrolling() {
@@ -2494,14 +2616,14 @@ fn model_dropdown_inside_popup_menu_selects_option_and_collapses() {
                             .map(|m| m.label.as_str())
                             .unwrap_or(selected.as_str());
                         let before = ui.cursor().min;
-                        if let Some(chosen) = model_dropdown(
+                        if let Some(Some(chosen)) = model_dropdown(
                             ui,
                             dropdown_id,
                             dropdown_open,
                             label,
                             Some(selected.as_str()),
-                            false,
                             &models,
+                            None,
                         ) {
                             *selected = chosen;
                         }

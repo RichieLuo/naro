@@ -18,7 +18,6 @@ impl Desktop {
         let language = self.language;
         let tabs = self.view.conversation_tabs.open.clone();
         let active = self.view.conversation_tabs.active;
-        let split = self.view.conversation_tabs.routing_side.is_some();
         let can_close = tabs.len() > 1;
         let close_width = if can_close { TAB_CLOSE_WIDTH } else { 0. };
         let available = ui.available_width();
@@ -92,21 +91,7 @@ impl Desktop {
                         ui.ctx().request_repaint();
                     }
                 }
-                response.context_menu(|ui| {
-                    if tabs.len() > 1 {
-                        for (side, name) in SPLIT_COMMANDS {
-                            if ui.button(language.text(name)).clicked() {
-                                self.view.conversation_tabs.dock(tab, side);
-                                ui.close();
-                            }
-                        }
-                    }
-                    if split && ui.button(language.text("合并标签")).clicked() {
-                        self.view.conversation_tabs.active = tab;
-                        self.view.conversation_tabs.routing_side = None;
-                        ui.close();
-                    }
-                });
+                conversation_tab_menu(&response, &mut self.view.conversation_tabs, tab, language);
                 if closed {
                     self.view.conversation_tabs.close(tab);
                     ui.ctx().request_repaint();
@@ -298,6 +283,32 @@ impl Desktop {
     }
 }
 
+fn conversation_tab_menu(
+    response: &egui::Response,
+    tabs: &mut ConversationTabs,
+    tab: ConversationTab,
+    language: Language,
+) {
+    if tabs.open.len() < 2 {
+        return;
+    }
+    let split = tabs.routing_side.is_some();
+    response.context_menu(|ui| {
+        context_menu_layout(ui);
+        for (side, name) in SPLIT_COMMANDS {
+            if ui.button(language.text(name)).clicked() {
+                tabs.dock(tab, side);
+                ui.close();
+            }
+        }
+        if split && ui.button(language.text("合并标签")).clicked() {
+            tabs.active = tab;
+            tabs.routing_side = None;
+            ui.close();
+        }
+    });
+}
+
 fn conversation_tab(
     ui: &mut Ui,
     title: &str,
@@ -461,6 +472,78 @@ fn split_panes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conversation_tab_menu_stays_closed_with_one_tab_and_fits_after_reopening() {
+        let ctx = egui::Context::default();
+        setup(&ctx);
+        let mut tabs = ConversationTabs::default();
+        tabs.close(ConversationTab::Routing);
+        let render = |tabs: &mut ConversationTabs, events, seed_empty_popup| {
+            let mut tab = None;
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(640., 480.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let (response, _) = conversation_tab(
+                            ui,
+                            "会话",
+                            200.,
+                            true,
+                            tabs.open.len() > 1,
+                            "关闭标签",
+                        );
+                        if seed_empty_popup {
+                            // Simulate a cached area size from an earlier empty menu.
+                            egui::Popup::menu(&response).open(true).show(|_| {});
+                        }
+                        conversation_tab_menu(
+                            &response,
+                            tabs,
+                            ConversationTab::Chat,
+                            Language::Chinese,
+                        );
+                        tab = Some(response);
+                    });
+                },
+            );
+            (output, tab.unwrap())
+        };
+        let (_, tab) = render(&mut tabs, vec![], true);
+        let click = tab.rect.center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos: click,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let right_click = |tabs: &mut ConversationTabs| {
+            render(tabs, vec![egui::Event::PointerMoved(click)], false);
+            render(tabs, vec![button(true)], false);
+            let (_, tab) = render(tabs, vec![button(false)], false);
+            assert!(tab.secondary_clicked());
+            tab.context_menu_opened()
+        };
+
+        assert!(!right_click(&mut tabs));
+        tabs.reopen(ConversationTab::Routing);
+        render(&mut tabs, vec![], false);
+        assert!(right_click(&mut tabs));
+        let (output, _) = render(&mut tabs, vec![], false);
+        for (_, label) in SPLIT_COMMANDS {
+            let text = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => Some(text),
+                _ => None,
+            });
+            let text = text.unwrap_or_else(|| panic!("missing menu item {label:?}"));
+            assert_eq!(text.galley.rows.len(), 1, "{label} should fit on one line");
+            assert!(!text.galley.elided, "{label} should not be truncated");
+        }
+    }
 
     #[test]
     fn conversation_divider_uses_the_saved_width_for_each_session() {

@@ -1,5 +1,5 @@
-use crate::alerts::AlertBundle;
-use egui::{RichText, TextBuffer, TextStyle, Ui, text::LayoutJob};
+use crate::{alerts::AlertBundle, elements::chat_line_height};
+use egui::{FontSelection, RichText, TextBuffer, TextStyle, Ui, text::LayoutJob};
 use std::collections::HashMap;
 
 use crate::pulldown::ScrollableCache;
@@ -120,6 +120,10 @@ pub struct Style {
 impl Style {
     pub fn to_richtext(&self, ui: &Ui, text: &str) -> RichText {
         let mut text = RichText::new(text);
+        if self.heading.is_none() && !self.code {
+            // This controls the spacing of every wrapped line, not just the first row.
+            text = text.line_height(chat_line_height(ui));
+        }
 
         if let Some(level) = self.heading {
             let max_height = ui
@@ -199,11 +203,12 @@ impl Link {
 
         let mut layout_job = LayoutJob::default();
         for t in text {
+            // The last argument is vertical alignment. Match the surrounding labels.
             t.append_to(
                 &mut layout_job,
                 ui.style(),
-                egui::FontSelection::Default,
-                egui::Align::LEFT,
+                FontSelection::Default,
+                ui.text_valign(),
             );
         }
         if cache.link_hooks().contains_key(&destination) {

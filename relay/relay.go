@@ -109,8 +109,9 @@ type relay struct {
 	wsReadTimeout    time.Duration
 	wsRequestTimeout time.Duration
 
-	mu      sync.Mutex
-	devices map[string]*desktop
+	mu         sync.Mutex
+	devices    map[string]*desktop
+	shareFeeds shareFeeds
 }
 
 type desktop struct {
@@ -322,8 +323,8 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	case path == "/api/account" || strings.HasPrefix(path, "/api/account/"):
 		w.Header().Set("Cache-Control", "no-store")
 		r.handleAccount(w, req)
-	case req.URL.EscapedPath() == shareProgressPath:
-		r.shareProgress(w, req)
+	case req.URL.EscapedPath() == shareEventsPath:
+		r.shareEvents(w, req)
 	case req.URL.EscapedPath() == "/share/":
 		w.Header().Set("X-Robots-Tag", "noindex, nofollow")
 		r.static(w, req, "task-share.html")

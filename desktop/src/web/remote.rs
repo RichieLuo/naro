@@ -40,6 +40,7 @@ const DEVICE_REQUEST_LIMITS: &[(&str, usize)] = &[
     ("files", 2),
     ("other", 2),
     ("stream", 8),
+    ("share_stream", 4),
     ("legacy", 8),
 ];
 const SEEN_ID_CAP: usize = 512;
@@ -845,11 +846,13 @@ impl Remote {
                                     if !seen_ids.insert(raw_id) {
                                         continue;
                                     }
-                                    let pool = if msg.stream {
+                                    let pool = if msg.stream && msg.share_token.is_some() {
+                                        "share_stream"
+                                    } else if msg.stream {
                                         "stream"
                                     } else if params.request_pools {
                                         msg.request_pool.as_deref()
-                                            .filter(|pool| !matches!(*pool, "stream" | "legacy") && request_slots.contains_key(pool))
+                                            .filter(|pool| !matches!(*pool, "stream" | "share_stream" | "legacy") && request_slots.contains_key(pool))
                                             .unwrap_or("other")
                                     } else {
                                         "legacy"
@@ -1304,14 +1307,13 @@ fn build_async_local_request(
         .header(header::HOST, authority)
         .header(BRIDGE_SECRET_HEADER, bridge_secret);
     if let Some(token) = &work.share_token {
-        if work.path != super::task_share::PROGRESS_PATH
-            || !matches!(work.method.as_str(), "GET" | "HEAD")
-            || !crate::service::task_share::valid_token(token)
-            || !work.body.is_empty()
+        if work.path != super::task_share::EVENTS_PATH || work.method != "GET" || !work.stream
+            || !crate::service::task_share::valid_token(token) || !work.body.is_empty()
         {
             return Err(());
         }
-        return Ok(request.header(super::task_share::TOKEN_HEADER, token));
+        return Ok(request.header(super::task_share::TOKEN_HEADER, token)
+            .header(header::ACCEPT, "text/event-stream"));
     }
     if let Some(origin) = &work.origin {
         request = request.header(header::ORIGIN, origin);

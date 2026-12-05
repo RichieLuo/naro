@@ -578,7 +578,7 @@ fn routes(web: Web) -> Router {
             "/api/conversations/{id}/share",
             get(task_share::settings).post(task_share::change).layer(DefaultBodyLimit::max(4096)),
         )
-        .route(task_share::PROGRESS_PATH, get(task_share::progress))
+        .route(task_share::EVENTS_PATH, get(task_share::events))
         .route(
             "/api/conversations/{id}",
             get(conversation_transcript)
@@ -804,7 +804,7 @@ async fn guard(State(web): State<Web>, mut request: Request, next: Next) -> Resp
     let is_api = path.starts_with("/api/");
 
     // This exact route has its own capability; never grant it a RequestSource.
-    if path == task_share::PROGRESS_PATH {
+    if path == task_share::EVENTS_PATH {
         let bridge_ok = request.headers().get(remote::BRIDGE_SECRET_HEADER)
             .and_then(|value| value.to_str().ok()) == Some(web.bridge_secret.as_str());
         if is_local_host || !bridge_ok {

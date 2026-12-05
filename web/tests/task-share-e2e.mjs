@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {after, before, test} from "node:test";
 import path from "node:path";
+import {createServer} from "node:http";
 import {pathToFileURL} from "node:url";
 
 const {chromium} = await import(process.env.PLAYWRIGHT_MODULE
@@ -15,15 +16,25 @@ test("shared conversation and routing are read-only and disappear after revocati
   const page = await browser.newPage({viewport:{width:1280, height:900}});
   const errors = [];
   page.on("pageerror", error => errors.push(error));
-  let revoked = false;
-  let sawRead = false;
-  await page.route(`${origin}/api/share/progress`, route => {
-    const req = route.request();
-    assert.equal(req.method(), "GET");
-    assert.equal(req.headers()["x-naro-share-token"], token);
-    assert.equal(req.headers().cookie, undefined);
-    sawRead = true;
-    return revoked ? route.fulfill({status:404, json:{error:"revoked"}}) : route.fulfill({json:{
+  let connections = 0;
+  let stream;
+  const event = (type, data) => `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`;
+  const server = createServer(async (req, res) => {
+    if (req.url !== "/api/share/events") {
+      try {
+        const asset = await fetch(new URL(req.url, origin));
+        res.writeHead(asset.status, {"content-type":asset.headers.get("content-type") || "text/plain"});
+        res.end(Buffer.from(await asset.arrayBuffer()));
+      } catch { res.writeHead(502).end(); }
+      return;
+    }
+    assert.equal(req.method, "GET");
+    assert.equal(req.headers["x-naro-share-token"], token);
+    assert.equal(req.headers.cookie, undefined);
+    connections++;
+    stream = res;
+    res.writeHead(200, {"content-type":"text/event-stream"});
+    res.write(event("snapshot", {
       title:"测试分享", status:"running", operation:"running_tests", steps:["complete", "running"],
       content:{user:true, assistant:true, routing:true}, routing_visible:true, history_truncated:false,
       routing_panel:{mode:"group", default_provider:"codex", default_model:"Default model", group:{name:"检查组",
@@ -33,12 +44,13 @@ test("shared conversation and routing are read-only and disappear after revocati
             {task:"运行测试", outcome:"matched", rule_id:"test", rule_label:"构建检查", provider:"codex", model:"Test model", status:"running", depends_on:[]},
           ],
         }}],
-    }});
+    }));
   });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   try {
-    await page.goto(`${origin}/share/#t=${token}`);
+    await page.goto(`http://127.0.0.1:${server.address().port}/share/#t=${token}`);
     await page.locator("#chat-title").getByText("测试分享").waitFor();
-    assert.equal(sawRead, true);
+    assert.equal(connections, 1);
     assert.equal(await page.locator(".message.user .message-bubble").innerText(), "检查构建");
     assert.equal(await page.locator(".message.assistant h2").innerText(), "检查结果");
     assert.equal(await page.locator(".message.assistant pre code").innerText(), "cargo test");
@@ -56,12 +68,18 @@ test("shared conversation and routing are read-only and disappear after revocati
       await page.setViewportSize({width:1280, height:900});
       await page.screenshot({path:process.env.NARO_SHARE_SCREENSHOT});
     }
-    revoked = true;
-    await page.getByText("分享链接无效、已关闭，或电脑暂时不可用。").waitFor({timeout:10000});
+    stream.write(event("patch", {status:"complete", operation:null,
+      turn_tail:{from:0, items:[{user:"检查构建", assistant_html:"<p>已推送新回复</p>"}]}}));
+    await page.getByText("已推送新回复").waitFor();
+    assert.equal(connections, 1);
+    stream.end(event("revoked", {}));
+    await page.getByText("分享链接无效或已关闭。").waitFor({timeout:10000});
     assert.equal(await page.locator("#messages, #routing-monitor").allTextContents().then(parts => parts.join("")), "");
     assert.deepEqual(errors, []);
   } finally {
     await page.close();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
   }
 });
 

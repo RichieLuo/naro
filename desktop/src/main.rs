@@ -8,6 +8,7 @@ mod git;
 mod orchestration;
 mod orchestration_bridge;
 mod routing;
+mod scheduler;
 mod service;
 mod settings;
 mod syntax;

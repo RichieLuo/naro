@@ -484,13 +484,28 @@ impl Desktop {
     }
 
     pub(super) fn load_models(&mut self, ctx: &egui::Context, provider: Provider, manual: bool) {
-        let scope = self.model_catalog_scope();
+        self.load_models_in_scope(ctx, self.model_catalog_scope(), provider, manual);
+    }
+
+    pub(super) fn load_local_models(&mut self, ctx: &egui::Context, provider: Provider, manual: bool) {
+        self.load_models_in_scope(ctx, ModelCatalogScope::Local, provider, manual);
+    }
+
+    fn load_models_in_scope(
+        &mut self,
+        ctx: &egui::Context,
+        scope: ModelCatalogScope,
+        provider: Provider,
+        manual: bool,
+    ) {
         let Some(id) = self.model_catalogs.start(&scope, provider, manual) else {
             return;
         };
+        let local = (scope == ModelCatalogScope::Local).then(|| self.service.clone());
         // Even automatic validation must bypass the service's indefinite cache, but
         // only once per launch/scope. Panels, focus and session changes are no-ops.
         self.background(ctx, move |workspace| {
+            let workspace = local.map_or(workspace, Workspace::Local);
             Update::Models(scope, provider, id, workspace.models(provider, true))
         });
     }

@@ -158,6 +158,7 @@ struct Shared {
     restarting_for_update: AtomicBool,
     token_usage: Mutex<UsageCache>,
     title_revision: AtomicU64,
+    task_share_changes: watch::Sender<u64>,
     client_auth_check: Mutex<Option<ClientAuthChecker>>,
     orchestrator: Mutex<crate::orchestration::WeakOrchestrator>,
 }
@@ -729,6 +730,7 @@ impl Service {
     ) -> Result<crate::routing::RoutingConfig, String> {
         let _write = ROUTING_CONFIG_WRITE.lock().unwrap();
         crate::settings::save_task_routing_config(&mut config)?;
+        self.notify_task_share_change();
         Ok(config)
     }
 
@@ -740,6 +742,7 @@ impl Service {
         let mut config = crate::settings::task_routing_config()?;
         let group_id = config.import_group_json(json)?;
         crate::settings::save_task_routing_config(&mut config)?;
+        self.notify_task_share_change();
         Ok(crate::routing::RoutingGroupImport { group_id, config })
     }
 
@@ -769,6 +772,7 @@ impl Service {
         }
         config.active_group_id = next;
         crate::settings::save_task_routing_config(&mut config)?;
+        self.notify_task_share_change();
         Ok(config)
     }
 
@@ -792,6 +796,7 @@ impl Service {
             config.groups.push(group);
         }
         crate::settings::save_task_routing_config(&mut config)?;
+        self.notify_task_share_change();
         Ok(config)
     }
 
@@ -810,6 +815,7 @@ impl Service {
             config.active_group_id = None;
         }
         crate::settings::save_task_routing_config(&mut config)?;
+        self.notify_task_share_change();
         Ok(config)
     }
 
@@ -1870,6 +1876,9 @@ impl Service {
                 return Err("运行任务过多，请稍后重试".into());
             }
             runs.insert(summary.id.clone(), run.clone());
+            if !helper_run {
+                self.notify_task_share_change();
+            }
             Ok(())
         })();
         if let Err(error) = admit {

@@ -250,6 +250,29 @@ pub(crate) fn valid_title(title: &str) -> bool {
 }
 
 impl Service {
+    pub(super) fn notify_task_share_change(&self) {
+        self.0
+            .task_share_changes
+            .send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+
+    pub(crate) fn subscribe_task_share_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.0.task_share_changes.subscribe()
+    }
+
+    pub(crate) fn task_share_conversation(&self, token: &str) -> Result<Option<String>, String> {
+        self.db()?
+            .as_ref()
+            .unwrap()
+            .query_row(
+                "SELECT conversation_id FROM task_shares WHERE token = ?1",
+                [token],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| DB_ERROR.into())
+    }
+
     /// The outer Option indicates whether the conversation exists.
     pub(crate) fn task_share(&self, id: &str) -> Result<Option<Option<TaskShare>>, String> {
         self.db()?.as_ref().unwrap().query_row(
@@ -300,6 +323,7 @@ impl Service {
             .unwrap()
             .execute("DELETE FROM task_shares WHERE conversation_id = ?1", [id])
             .map_err(|_| DB_ERROR)?;
+        self.notify_task_share_change();
         Ok(())
     }
 
@@ -559,11 +583,11 @@ impl Service {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::{Value, json};
 
-    fn fixture() -> Service {
+    pub(crate) fn fixture() -> Service {
         let service = Service::default();
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         super::super::store::init_schema(&conn).unwrap();

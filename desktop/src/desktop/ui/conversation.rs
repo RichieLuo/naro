@@ -739,7 +739,11 @@ pub(super) fn render_document(
     text: &str,
     links: ReplyFileLinks<'_>,
 ) {
-    ui.scope(|ui| {
+    let font = egui::FontSelection::Default.resolve(ui.style());
+    let line_height = ui.fonts_mut(|fonts| fonts.row_height(&font)) + 4.;
+    let prose = egui::UiStackInfo::default()
+        .with_tag_value(markdown::CHAT_LINE_HEIGHT_TAG, Some(line_height));
+    ui.scope_builder(egui::UiBuilder::new().ui_stack_info(prose), |ui| {
         // CommonMark interpolates H2–H6 between the Heading and Body sizes.
         // Keep chat headings close to the body without changing file previews.
         let body = TextStyle::Body.resolve(ui.style());
