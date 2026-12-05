@@ -190,7 +190,12 @@ export function createSessionSurfaces({
           }
         });
         body.append(copy);
-      } else body.append(sessionStatus("请先在目标电脑启用 Naro 远程连接。"));
+      } else {
+        body.append(sessionStatus(state.share.relay_configured
+          ? "无法在中继更新分享，请确认中继已更新且连接正常。"
+          : "请先在目标电脑启用 Naro 远程连接。"));
+        if (state.share.relay_configured) body.append(button(t("重试"), "secondary", () => requestShare(state)));
+      }
       body.append(sessionStatus("关闭后旧链接失效；如需调整内容，请关闭后重新开启。"));
       sessionFooter(state, "关闭分享", () => requestShare(state, {action:"disable"}));
     } else if (!state.share.relay_configured) {

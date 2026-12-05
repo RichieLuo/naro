@@ -5,28 +5,42 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
   <meta name="robots" content="noindex,nofollow">
+  <meta name="theme-color" content="#ffffff">
   <title>Naro · 任务分享</title>
+  <script src="/theme.js"></script>
+  <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/task-share.css">
   <script type="module" src="/task-share.js"></script>
 </head>
 <body>
-  <main>
-    <header>
-      <p class="eyebrow">Naro <span>只读分享</span></p>
-      <h1 id="title">任务进度</h1>
-      <p id="status" role="status">正在读取分享…</p>
-      <ul id="steps" hidden></ul>
+  <main class="main shared-conversation" id="chat-page">
+    <header class="topbar">
+      <div class="conversation-header-tabs">
+        <div class="top-title" id="chat-tab"><strong id="chat-title">Naro</strong></div>
+      </div>
+      <span class="top-details share-read-only">Naro · 只读分享</span>
     </header>
-    <div class="panes" id="panes" hidden>
-      <section class="pane" aria-labelledby="chat-title">
-        <h2 id="chat-title">会话</h2>
-        <p id="history-limit" class="muted" hidden>仅显示最近 40 轮；较长的消息可能被截断。</p>
-        <div id="messages"></div>
-      </section>
-      <section class="pane" id="routing" aria-labelledby="routing-title" hidden>
-        <h2 id="routing-title">路由记录</h2>
-        <div id="routes"></div>
-      </section>
+    <div id="conversation-panes" class="conversation-panes">
+      <div id="chat-group" class="conversation-group">
+        <section id="conversation" class="conversation" aria-label="聊天记录" tabindex="0">
+          <div class="column">
+            <p class="notice" id="history-limit" hidden>仅显示最近 40 轮；较长的消息可能被截断。</p>
+            <div class="messages" id="messages"></div>
+            <div class="live" id="live">
+              <div class="activity"><span class="activity-label" id="status" role="status">正在读取分享…</span></div>
+              <section id="share-plan" class="turn-plan" aria-label="任务步骤" hidden>
+                <ul id="steps" class="plan-steps"></ul>
+              </section>
+            </div>
+          </div>
+        </section>
+      </div>
+      <div id="routing-group" class="conversation-group" hidden>
+        <div class="conversation-tabs conversation-group-tabs share-routing-heading">路由组</div>
+        <section id="routing-view" class="routing-view" aria-label="路由组" tabindex="0">
+          <div class="column"><div id="routing-monitor" class="routing-monitor"></div></div>
+        </section>
+      </div>
     </div>
   </main>
 </body>

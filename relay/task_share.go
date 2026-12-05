@@ -1,10 +1,7 @@
 package main
 
 import (
-	"crypto/hmac"
 	"crypto/rand"
-	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"net/http"
 	"strings"
@@ -12,23 +9,58 @@ import (
 
 const shareProgressPath = "/api/share/progress"
 
-// Route tags are separate from pairing credentials. The relay checks the tag
-// before spending a bridge slot; only the desktop can check revocation.
-func validShareRoute(key [32]byte, owner, capability string) (string, bool) {
-	token, tag, ok := strings.Cut(capability, ".")
-	if !ok || len(token) != 64 || len(tag) != 43 || token != strings.ToLower(token) {
-		return "", false
+func validShareCode(value string) bool {
+	if len(value) != 64 || value != strings.ToLower(value) {
+		return false
 	}
-	if _, err := hex.DecodeString(token); err != nil {
-		return "", false
-	}
-	mac := hmac.New(sha256.New, key[:])
-	mac.Write([]byte("naro-task-share-v1\x00" + owner + "\x00" + token))
-	expected := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
-	return token, hmac.Equal([]byte(tag), []byte(expected))
+	_, err := hex.DecodeString(value)
+	return err == nil
 }
 
-func (r *relay) shareProgress(w http.ResponseWriter, req *http.Request, deviceID, scope string) {
+// This internal operation uses the device's existing relay credential, never browser cookies.
+// Only a hash is registered; the public capability stays on the host until copied.
+func (r *relay) manageTaskShare(w http.ResponseWriter, req *http.Request, deviceID string) {
+	if req.Method != http.MethodPost && req.Method != http.MethodDelete {
+		w.Header().Set("Allow", "POST, DELETE")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	bearer, ok := strings.CutPrefix(req.Header.Get("Authorization"), "Bearer ")
+	if !ok {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	if !r.shareManagementLimiter.allow(r.clientIP(req)) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		return
+	}
+	record, valid := r.store.AuthenticateDeviceWS(deviceID, strings.TrimSpace(bearer))
+	if !valid {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	codeHash := req.Header.Get("X-Naro-Share-Code-Hash")
+	if req.ContentLength != 0 || !validShareCode(codeHash) {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	route := TaskShareRoute{DeviceID: deviceID, OwnerID: record.UserID}
+	if req.Method == http.MethodDelete {
+		if err := r.store.RemoveTaskShare(codeHash, route); err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+	} else if saved, err := r.store.RegisterTaskShare(codeHash, route); err != nil {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	} else if !saved {
+		w.WriteHeader(http.StatusConflict)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (r *relay) shareProgress(w http.ResponseWriter, req *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Robots-Tag", "noindex, nofollow")
 	if req.Method != http.MethodGet && req.Method != http.MethodHead {
@@ -45,19 +77,23 @@ func (r *relay) shareProgress(w http.ResponseWriter, req *http.Request, deviceID
 		missing()
 		return
 	}
-	capability := req.Header.Get("X-Naro-Share-Token")
-	if len(capability) != 108 {
+	token := req.Header.Get("X-Naro-Share-Token")
+	if !validShareCode(token) {
 		missing()
 		return
 	}
-	target := r.findDevice(deviceID)
-	if target == nil {
+	route, found, err := r.store.LookupTaskShare(sha256Hex(token))
+	if err != nil {
+		fail(w, http.StatusServiceUnavailable, "分享暂时不可用")
+		return
+	}
+	if !found {
 		missing()
 		return
 	}
-	token, ok := validShareRoute(target.key, target.ownerID, capability)
-	if !ok {
-		missing()
+	target := r.findDevice(route.DeviceID)
+	if target == nil || target.ownerID != route.OwnerID {
+		fail(w, http.StatusServiceUnavailable, "分享暂时不可用")
 		return
 	}
 	ws := target.currentWS()
@@ -97,5 +133,5 @@ func (r *relay) shareProgress(w http.ResponseWriter, req *http.Request, deviceID
 	observation := r.observeRequest(req, shareProgressPath)
 	observation.pool, observation.bridgeID, observation.sessionID = pool, work.ID, ws.logID
 	defer observation.finish()
-	r.browserWS(w, req, target, ws, scope, false, "", id, work, &observation)
+	r.browserWS(w, req, target, ws, "", false, "", id, work, &observation)
 }

@@ -10,6 +10,7 @@
   "分享已开启": ["Sharing is on", "共有中"],
   "开启分享": ["Start sharing", "共有を開始"],
   "关闭分享": ["Stop sharing", "共有を停止"],
+  "无法在中继更新分享，请确认中继已更新且连接正常。": ["Could not update sharing on the relay. Check that the relay is up to date and reachable.", "中継サーバーで共有を更新できませんでした。中継のバージョンと接続を確認してください。"],
   "请先在目标电脑启用 Naro 远程连接。": ["Enable Naro remote access on the target computer first.", "先に対象のコンピューターで Naro のリモート接続を有効にしてください。"],
   "只有目标电脑的所有者可以管理任务分享。": ["Only the target computer's owner can manage task sharing.", "対象のコンピューターの所有者のみタスク共有を管理できます。"],
   "关闭后旧链接失效；如需调整内容，请关闭后重新开启。": ["Stopping sharing invalidates the old link. To change what is shared, stop and restart sharing.", "共有を停止すると古いリンクは無効になります。共有内容を変更するには、停止してから再開してください。"],

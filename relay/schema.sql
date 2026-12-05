@@ -42,6 +42,15 @@ CREATE TABLE IF NOT EXISTS naro_devices (
 
 CREATE INDEX IF NOT EXISTS idx_naro_devices_user_id ON naro_devices(user_id);
 
+-- Only the hash of the public share code is stored. The task and its content stay on the device.
+CREATE TABLE IF NOT EXISTS naro_task_share_routes (
+    code_hash TEXT PRIMARY KEY,
+    device_id TEXT NOT NULL REFERENCES naro_devices(device_id) ON DELETE CASCADE,
+    owner_id  TEXT NOT NULL REFERENCES naro_users(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_naro_task_share_routes_device ON naro_task_share_routes(device_id);
+
 CREATE TABLE IF NOT EXISTS naro_meta (
     key   TEXT PRIMARY KEY,
     value BYTEA NOT NULL

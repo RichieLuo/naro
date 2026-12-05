@@ -518,15 +518,23 @@ func (s *pgRelayStore) RevokeDevice(userID, deviceID string) (bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), pgQueryTimeout)
 	defer cancel()
 
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE naro_devices
-		SET revoked_at = $1, relay_token_hash = ''
-		WHERE device_id = $2 AND user_id = $3 AND revoked_at = 0
-	`, time.Now().Unix(), deviceID, userID)
-	if err != nil {
-		return false, err
+	var revokedID string
+	err := s.pool.QueryRow(ctx, `
+		WITH revoked AS (
+			UPDATE naro_devices
+			SET revoked_at = $1, relay_token_hash = ''
+			WHERE device_id = $2 AND user_id = $3 AND revoked_at = 0
+			RETURNING device_id, user_id
+		), removed AS (
+			DELETE FROM naro_task_share_routes s USING revoked d
+			WHERE s.device_id = d.device_id AND s.owner_id = d.user_id
+		)
+		SELECT device_id FROM revoked
+	`, time.Now().Unix(), deviceID, userID).Scan(&revokedID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
 	}
-	return tag.RowsAffected() > 0, nil
+	return err == nil, err
 }
 
 func (s *pgRelayStore) DeleteAccount(userID string) ([]string, error) {

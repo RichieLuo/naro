@@ -58,6 +58,11 @@ type DeviceRecord struct {
 	RevokedAt      int64  `json:"revoked_at,omitempty"`
 }
 
+type TaskShareRoute struct {
+	DeviceID string
+	OwnerID  string
+}
+
 type AccountSummary struct {
 	UserID    string   `json:"user_id"`
 	Provider  string   `json:"provider"`
@@ -79,6 +84,9 @@ type relayStore interface {
 	AuthenticateDeviceWS(deviceID, rawRelayToken string) (DeviceRecord, bool)
 	TouchDevice(deviceID, name string)
 	GetDevice(deviceID string) (DeviceRecord, bool)
+	RegisterTaskShare(codeHash string, route TaskShareRoute) (bool, error)
+	LookupTaskShare(codeHash string) (TaskShareRoute, bool, error)
+	RemoveTaskShare(codeHash string, route TaskShareRoute) error
 	ListUserDevices(userID string) []DeviceRecord
 	RevokeDevice(userID, deviceID string) (bool, error)
 	DeleteAccount(userID string) (deviceIDs []string, err error)
@@ -92,6 +100,7 @@ type memRelayStore struct {
 	identities map[string]IdentityRecord
 	sessions   map[string]UserSessionRecord
 	devices    map[string]DeviceRecord
+	shares     map[string]TaskShareRoute
 }
 
 func newMemoryRelayStore() *memRelayStore {
@@ -100,6 +109,7 @@ func newMemoryRelayStore() *memRelayStore {
 		identities: make(map[string]IdentityRecord),
 		sessions:   make(map[string]UserSessionRecord),
 		devices:    make(map[string]DeviceRecord),
+		shares:     make(map[string]TaskShareRoute),
 	}
 }
 
@@ -429,6 +439,11 @@ func (s *memRelayStore) RevokeDevice(userID, deviceID string) (bool, error) {
 	rec.RevokedAt = time.Now().Unix()
 	rec.RelayTokenHash = ""
 	s.devices[deviceID] = rec
+	for hash, route := range s.shares {
+		if route.DeviceID == deviceID && route.OwnerID == userID {
+			delete(s.shares, hash)
+		}
+	}
 	return true, nil
 }
 
@@ -447,6 +462,11 @@ func (s *memRelayStore) DeleteAccount(userID string) ([]string, error) {
 	for k, sess := range s.sessions {
 		if sess.UserID == userID {
 			delete(s.sessions, k)
+		}
+	}
+	for hash, route := range s.shares {
+		if route.OwnerID == userID {
+			delete(s.shares, hash)
 		}
 	}
 	var deviceIDs []string

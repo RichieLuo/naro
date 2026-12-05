@@ -1,71 +1,119 @@
+import {createRoutingMonitor} from "/app/routing-monitor.js";
+
 const $ = id => document.getElementById(id);
 // The capability never goes in a URL path, referrer, cookie or local storage.
 const token = new URLSearchParams(location.hash.slice(1)).get("t");
-const endpoint = new URL("../api/share/progress", location.href);
+const endpoint = new URL("/api/share/progress", location.origin);
 const labels = {
   status: {idle:"尚未开始", running:"执行中", complete:"已完成", stopped:"已停止", failed:"失败"},
   step: {pending:"待执行", running:"执行中", complete:"已完成", failed:"失败", interrupted:"已停止", blocked:"前置任务未完成"},
   operation: {starting:"正在启动", thinking:"正在思考", reading_files:"正在读取文件", editing_files:"正在编辑文件", searching:"正在搜索", running_tests:"正在运行测试", running_command:"正在运行命令", using_tool:"正在使用工具", replying:"正在回复", waiting_for_approval:"等待所有者审批", waiting_for_answer:"等待所有者回复", stopping:"正在停止"},
-  outcome: {matched:"匹配路由", direct_event:"按事件路由", no_match:"未匹配路由", classifier_timeout:"分类超时", classifier_error:"分类失败", target_unavailable:"目标不可用", no_candidate_rules:"无候选规则", classifier_not_configured:"未配置分类器", group_not_found:"找不到路由组"},
-  provider: {codex:"Codex", claude:"Claude", antigravity:"Antigravity"},
 };
 
-function node(tag, text, className) {
+function element(tag, text = "", className = "") {
   const result = document.createElement(tag);
   result.textContent = text;
   if (className) result.className = className;
   return result;
 }
 
-let lastContent = "";
-function render(data) {
-  $("title").textContent = data.title;
-  $("status").textContent = labels.operation[data.operation] || labels.status[data.status] || "状态未知";
-  $("steps").hidden = !data.steps.length;
-  $("steps").replaceChildren(...data.steps.map((step, index) => node("li", `步骤 ${index + 1} · ${labels.step[step] || "待执行"}`)));
-  $("panes").hidden = !(data.content.user || data.content.assistant || data.routing_visible);
-  $("panes").classList.toggle("with-routing", data.routing_visible);
-  $("routing").hidden = !data.routing_visible;
-  const content = JSON.stringify([data.turns, data.history_truncated, data.routing_visible]);
-  if (content === lastContent) return;
-  lastContent = content;
-  $("history-limit").hidden = !data.history_truncated;
-  const messages = [], routes = [];
-  for (const [index, turn] of data.turns.entries()) {
-    for (const [text, label] of [[turn.user, "分享者"], [turn.assistant, "智能体"]]) {
-      if (!text) continue;
-      const message = node("article", "", "message");
-      // Plain text on purpose: no anchors, HTML, remote images or file previews.
-      message.append(node("h3", label), node("p", text));
-      messages.push(message);
-    }
-    const route = turn.routing;
-    if (!data.routing_visible || !route) continue;
-    const item = node("article", "", "route");
-    const target = [labels.provider[route.selected_provider], route.selected_model].filter(Boolean).join(" · ");
-    item.append(node("h3", `第 ${index + 1} 轮 · ${labels.outcome[route.outcome] || "路由"}`));
-    item.append(node("p", [route.group_name, route.rule_label, target].filter(Boolean).join(" · ")));
-    if (route.tasks.length) {
-      const list = node("ul", "");
-      for (const [index, task] of route.tasks.entries()) {
-        const prerequisites = task.depends_on?.length ? `依赖 ${task.depends_on.map(n => `#${n}`).join("、")}` : "";
-        list.append(node("li", [`#${index + 1} ${task.task}`, labels.provider[task.provider], task.reported_model || task.model,
-          labels.step[task.status] || "待执行", prerequisites].filter(Boolean).join(" · ")));
+const monitor = createRoutingMonitor({element, readOnly:true,
+  engines:{codex:{label:"Codex"}, claude:{label:"Claude"}, antigravity:{label:"Antigravity"}},
+  modelDisplay:(_provider, model) => model || "默认模型",
+  t:(text, values = {}) => text.replace(/\{(\w+)\}/g, (_key, name) => values[name] ?? ""),
+});
+
+let messageRows = [];
+function renderMessages(turns, showRouting) {
+  const rows = turns.flatMap(turn => {
+    const badge = showRouting && turn.routing ? monitor.formatRoutingBadge({...turn.routing, enabled:true}) : null;
+    return [badge && {role:"routing", badge}, turn.user?.trimEnd() && {role:"user", text:turn.user.trimEnd()},
+      (turn.assistant_html || turn.assistant?.trim()) && {role:"assistant", text:turn.assistant || "", html:turn.assistant_html}].filter(Boolean);
+  });
+  const area = $("messages");
+  for (const [index, row] of rows.entries()) {
+    const signature = JSON.stringify(row);
+    if (messageRows[index] === signature) continue;
+    messageRows[index] = signature;
+    let rendered;
+    if (row.role === "routing") {
+      rendered = element("div", "", "routing-meta" + (row.badge.isFallback ? " is-fallback" : ""));
+      const label = element("span", row.badge.text, "routing-meta-label");
+      if (row.badge.title) label.title = row.badge.title;
+      rendered.append(label);
+    } else {
+      rendered = element("article", "", `message ${row.role}`);
+      rendered.setAttribute("aria-label", row.role === "user" ? "分享者" : "智能体");
+      const body = element("div", row.text, "message-text");
+      if (row.role === "user") {
+        const bubble = element("div", "", "message-bubble");
+        bubble.append(body);
+        rendered.append(bubble);
+      } else {
+        if (typeof row.html === "string") {
+          // The server's view-only Markdown renderer emits no controls or resource URLs.
+          body.classList.add("rendered-message");
+          body.innerHTML = row.html;
+        }
+        rendered.append(body);
       }
-      item.append(list);
     }
-    routes.push(item);
+    if (area.children[index]) area.children[index].replaceWith(rendered);
+    else area.append(rendered);
   }
-  $("messages").replaceChildren(...(messages.length ? messages : [node("p", "暂无可见消息。", "muted")]));
-  $("routes").replaceChildren(...(routes.length ? routes : [node("p", "暂无路由记录。", "muted")]));
+  while (area.children.length > rows.length) area.lastElementChild.remove();
+  messageRows.length = rows.length;
+}
+
+let firstRender = true;
+let lastSteps = "";
+let showingRouting = false;
+function render(data) {
+  const chat = $("conversation");
+  const atEnd = firstRender || chat.scrollHeight - chat.scrollTop - chat.clientHeight < 48;
+  $("chat-title").textContent = data.title;
+  $("status").textContent = labels.operation[data.operation] || labels.status[data.status] || "状态未知";
+  const steps = JSON.stringify(data.steps);
+  if (steps !== lastSteps) {
+    lastSteps = steps;
+    $("share-plan").hidden = !data.steps.length;
+    $("steps").replaceChildren(...data.steps.map((step, index) => element("li", `步骤 ${index + 1} · ${labels.step[step] || "待执行"}`)));
+  }
+  $("history-limit").hidden = !data.history_truncated;
+  renderMessages(data.turns, data.routing_visible);
+  const routing = data.routing_visible;
+  $("conversation-panes").toggleAttribute("data-shared-routing", routing);
+  $("routing-group").hidden = !routing;
+  if (routing) {
+    const panel = data.routing_panel;
+    const reportRows = data.turns.flatMap((turn, index) => turn.routing ? [{
+      task:turn.user || "", decision:turn.routing, running:turn.running, failed:turn.failed, turnIndex:index + 1,
+    }] : []);
+    const latest = reportRows.at(-1)?.decision;
+    monitor.render($("routing-monitor"), {sessionId:location.pathname, reportRows,
+      resolved:{group:panel?.group || null, mode:panel?.mode || "inherit"},
+      defaultProvider:panel?.default_provider || latest?.default_provider || latest?.selected_provider || "codex",
+      defaultModel:panel?.default_model || latest?.default_model,
+      isClassifying:panel?.classifying, pendingPrompt:data.turns.at(-1)?.user || "",
+      hasTools:["reading_files", "editing_files", "searching", "running_tests", "running_command", "using_tool"].includes(data.operation),
+    });
+  } else if (showingRouting) monitor.clear($("routing-monitor"));
+  showingRouting = routing;
+  if (atEnd) chat.scrollTop = chat.scrollHeight;
+  firstRender = false;
 }
 
 function clear(status) {
-  lastContent = "";
-  $("title").textContent = "任务进度";
+  firstRender = true;
+  lastSteps = "";
+  messageRows = [];
+  showingRouting = false;
+  $("chat-title").textContent = "Naro";
   $("status").textContent = status;
-  $("steps").hidden = $("panes").hidden = true;
-  for (const id of ["steps", "messages", "routes"]) $(id).replaceChildren();
+  $("share-plan").hidden = $("history-limit").hidden = $("routing-group").hidden = true;
+  $("conversation-panes").removeAttribute("data-shared-routing");
+  for (const id of ["steps", "messages"]) $(id).replaceChildren();
+  monitor.clear($("routing-monitor"));
 }
 
 async function refresh() {
@@ -87,7 +135,7 @@ async function refresh() {
   }
 }
 
-if (/^[a-f0-9]{64}\.[A-Za-z0-9_-]{43}$/.test(token || "") && /^\/devices\/[a-f0-9]{32}\/share\/$/.test(location.pathname)) {
+if (/^[a-f0-9]{64}$/.test(token || "") && location.pathname === "/share/") {
   void refresh();
 } else {
   clear("分享链接无效或已关闭。");

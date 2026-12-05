@@ -2,7 +2,10 @@
 use super::{Service, Status};
 use crate::{
     engine::{self, Provider, work::RunOperation},
-    routing::{RoutedTaskStatus, RoutingOutcome, SessionRoutingMode},
+    routing::{
+        ResolvedSessionRouting, RoutedTaskStatus, RoutingOutcome, RoutingRuleKind,
+        SessionRoutingMode,
+    },
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use rusqlite::{OptionalExtension, params};
@@ -39,14 +42,56 @@ pub(crate) struct PublicProgress {
     steps: Vec<StepProgress>,
     turns: Vec<PublicTurn>,
     routing_visible: bool,
+    routing_panel: Option<PublicRoutingPanel>,
     history_truncated: bool,
+}
+
+#[derive(Serialize)]
+struct PublicRoutingPanel {
+    mode: SessionRoutingMode,
+    group: Option<PublicRoutingGroup>,
+    default_provider: Provider,
+    default_model: Option<String>,
+    classifying: bool,
+}
+
+#[derive(Serialize)]
+struct PublicRoutingGroup {
+    name: String,
+    rules: Vec<PublicRoutingRule>,
+}
+
+#[derive(Serialize)]
+struct PublicRoutingRule {
+    id: String,
+    kind: RoutingRuleKind,
+    label: String,
+    provider: Provider,
+    model: String,
 }
 
 #[derive(Default, Serialize)]
 struct PublicTurn {
     user: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     assistant: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    assistant_html: Option<String>,
     routing: Option<PublicRouting>,
+    running: bool,
+    failed: bool,
+}
+
+impl PublicProgress {
+    pub(crate) fn render_replies(&mut self, render: impl Fn(&str) -> String) {
+        for turn in &mut self.turns {
+            turn.assistant_html = turn
+                .assistant
+                .take()
+                .filter(|text| !text.trim().is_empty())
+                .map(|text| render(&text));
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -54,8 +99,12 @@ struct PublicRouting {
     outcome: RoutingOutcome,
     selected_provider: Provider,
     selected_model: Option<String>,
+    default_provider: Option<Provider>,
+    default_model: Option<String>,
     group_name: Option<String>,
+    rule_id: Option<String>,
     rule_label: Option<String>,
+    classifier_duration_ms: Option<u64>,
     #[serde(default)]
     tasks: Vec<PublicRoutedTask>,
 }
@@ -76,6 +125,9 @@ struct PublicRoutedTask {
     provider: Provider,
     model: Option<String>,
     reported_model: Option<String>,
+    outcome: Option<RoutingOutcome>,
+    rule_id: Option<String>,
+    rule_label: Option<String>,
     status: Option<RoutedTaskStatus>,
     #[serde(default)]
     depends_on: Vec<usize>,
@@ -158,8 +210,12 @@ impl From<&crate::routing::TurnRoutingDecision> for PublicRouting {
             outcome: route.outcome,
             selected_provider: route.selected_provider,
             selected_model: route.selected_model.clone(),
+            default_provider: Some(route.default_provider),
+            default_model: route.default_model.clone(),
             group_name: route.group_name.clone(),
+            rule_id: route.rule_id.clone(),
             rule_label: route.rule_label.clone(),
+            classifier_duration_ms: route.classifier_duration_ms,
             tasks: route
                 .tasks
                 .iter()
@@ -168,6 +224,9 @@ impl From<&crate::routing::TurnRoutingDecision> for PublicRouting {
                     provider: task.target.provider,
                     model: task.target.model.clone(),
                     reported_model: task.reported_model.clone(),
+                    outcome: Some(task.target.outcome),
+                    rule_id: task.target.rule_id.clone(),
+                    rule_label: task.target.rule_label.clone(),
                     status: task.status,
                     depends_on: task.depends_on.clone(),
                 })
@@ -255,14 +314,25 @@ impl Service {
         let conn = db.as_ref().unwrap();
         let share = conn.query_row(
             "SELECT s.conversation_id, s.title, s.show_user, s.show_assistant, s.show_routing,
-                    c.routing_mode, c.routing_group_id
+                    c.routing_mode, c.routing_group_id, COALESCE(c.default_provider, c.last_provider),
+                    COALESCE(c.default_model, c.last_model)
              FROM task_shares s JOIN conversations c ON c.id = s.conversation_id WHERE s.token = ?1",
             [token],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?,
                 ShareContent { user: row.get(2)?, assistant: row.get(3)?, routing: row.get(4)? },
-                row.get::<_, String>(5)?, row.get::<_, Option<String>>(6)?)),
+                row.get::<_, String>(5)?, row.get::<_, Option<String>>(6)?,
+                row.get::<_, String>(7)?, row.get::<_, Option<String>>(8)?)),
         ).optional().map_err(|_| DB_ERROR)?;
-        let Some((id, title, content, routing_mode, routing_group)) = share else {
+        let Some((
+            id,
+            title,
+            content,
+            routing_mode,
+            routing_group,
+            default_provider,
+            default_model,
+        )) = share
+        else {
             return Ok(None);
         };
         let mut progress = PublicProgress {
@@ -273,8 +343,10 @@ impl Service {
             steps: Vec::new(),
             turns: Vec::new(),
             routing_visible: false,
+            routing_panel: None,
             history_truncated: false,
         };
+        let mut classifying = false;
         let latest = conn
             .query_row(
                 "SELECT turn_seq, status, assistant_work_json, routing_json FROM conversation_turns
@@ -325,7 +397,7 @@ impl Service {
             let mut stmt = conn
                 .prepare(
                     "SELECT CASE WHEN ?2 THEN user_text END, CASE WHEN ?3 THEN assistant_text END,
-                        CASE WHEN ?4 THEN routing_json END FROM conversation_turns
+                        CASE WHEN ?4 THEN routing_json END, status FROM conversation_turns
                  WHERE conversation_id = ?1 ORDER BY turn_seq DESC LIMIT ?5",
                 )
                 .map_err(|_| DB_ERROR)?;
@@ -346,6 +418,8 @@ impl Service {
                             routing: routing
                                 .and_then(|json| serde_json::from_str::<PublicRouting>(&json).ok())
                                 .map(PublicRouting::bound),
+                            failed: row.get::<_, String>(3)? == "failed",
+                            ..PublicTurn::default()
                         })
                     },
                 )
@@ -388,6 +462,7 @@ impl Service {
                     .collect()
             };
             progress.status = ProgressStatus::Running;
+            classifying = state.info.activity == "正在判断任务路由";
             progress.operation =
                 state.activity_operation(run.cancel.load(std::sync::atomic::Ordering::Acquire));
             if content.user || content.assistant || content.routing {
@@ -402,22 +477,23 @@ impl Service {
                         .iter()
                         .map(|entry| entry.prompt.as_str()),
                 );
-                progress
-                    .turns
-                    .extend(
-                        users
-                            .zip(snapshot.replies())
-                            .skip(persisted)
-                            .map(|(user, reply)| PublicTurn {
-                                user: content.user.then(|| limited(user)),
-                                assistant: content.assistant.then(|| limited(&reply.text)),
-                                routing: if content.routing {
-                                    reply.routing.as_ref().map(PublicRouting::from)
-                                } else {
-                                    None
-                                },
-                            }),
-                    );
+                progress.turns.extend(
+                    users
+                        .zip(snapshot.replies())
+                        .enumerate()
+                        .skip(persisted)
+                        .map(|(index, (user, reply))| PublicTurn {
+                            user: content.user.then(|| limited(user)),
+                            assistant: content.assistant.then(|| limited(&reply.text)),
+                            routing: if content.routing {
+                                reply.routing.as_ref().map(PublicRouting::from)
+                            } else {
+                                None
+                            },
+                            running: index == state.sent,
+                            ..PublicTurn::default()
+                        }),
+                );
             }
             break;
         }
@@ -426,18 +502,58 @@ impl Service {
             progress.turns.drain(..progress.turns.len() - MAX_TURNS);
             progress.history_truncated = true;
         }
-        progress.routing_visible = content.routing
-            && (progress.turns.iter().any(|turn| turn.routing.is_some())
-                || match routing_mode.as_str() {
-                    "group" => true,
-                    "inherit" => !matches!(
-                        crate::settings::task_routing_config()
-                            .unwrap_or_default()
-                            .resolve_group(SessionRoutingMode::Inherit, routing_group.as_deref()),
-                        crate::routing::ResolvedSessionRouting::Disabled
-                    ),
-                    _ => false,
+        if content.routing {
+            let mode = match routing_mode.as_str() {
+                "group" => SessionRoutingMode::Group,
+                "off" => SessionRoutingMode::Off,
+                _ => SessionRoutingMode::Inherit,
+            };
+            let config = if mode == SessionRoutingMode::Off {
+                Default::default()
+            } else {
+                crate::settings::task_routing_config().unwrap_or_default()
+            };
+            let group = match config.resolve_group(mode, routing_group.as_deref()) {
+                ResolvedSessionRouting::Active(group) => Some(PublicRoutingGroup {
+                    name: group.name.clone(),
+                    // Share visual labels and targets, not classifier prompts, descriptions or configuration.
+                    rules: group
+                        .rules
+                        .iter()
+                        .filter(|rule| rule.enabled)
+                        .map(|rule| PublicRoutingRule {
+                            id: rule.id.clone(),
+                            kind: rule.kind,
+                            label: rule.label.clone(),
+                            provider: rule.provider,
+                            model: rule.model.clone(),
+                        })
+                        .collect(),
+                }),
+                _ => None,
+            };
+            let latest = progress
+                .turns
+                .iter()
+                .rev()
+                .find_map(|turn| turn.routing.as_ref());
+            progress.routing_visible =
+                group.is_some() || latest.is_some() || mode == SessionRoutingMode::Group;
+            if progress.routing_visible {
+                progress.routing_panel = Some(PublicRoutingPanel {
+                    mode,
+                    group,
+                    classifying,
+                    default_provider: latest
+                        .and_then(|route| route.default_provider)
+                        .or_else(|| super::store::parse_provider(&default_provider))
+                        .unwrap_or(Provider::Codex),
+                    default_model: latest
+                        .and_then(|route| route.default_model.clone())
+                        .or(default_model),
                 });
+            }
+        }
         Ok(Some(progress))
     }
 }
@@ -586,8 +702,36 @@ mod tests {
         assert_eq!(data["status"], "running");
         assert_eq!(data["turns"].as_array().unwrap().len(), 2);
         assert_eq!(data["turns"][1]["user"], "Live question");
-        assert_eq!(data["turns"][1]["assistant"], "Reply to sent\n\nStreaming answer");
+        assert_eq!(
+            data["turns"][1]["assistant"],
+            "Reply to sent\n\nStreaming answer"
+        );
         assert!(!data.to_string().contains("Private queued draft"));
+        assert_eq!(data["turns"][1]["running"], true);
+    }
+
+    #[test]
+    fn task_share_replaces_raw_reply_with_display_html_on_the_wire() {
+        let service = fixture();
+        service
+            .enable_task_share(
+                "conversation",
+                "Share",
+                ShareContent {
+                    assistant: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let mut public = service
+            .public_task_progress(&token(&service))
+            .unwrap()
+            .unwrap();
+        public.render_replies(|text| format!("<p>{text}</p>"));
+        let wire = serde_json::to_value(public).unwrap();
+        assert!(wire["turns"][0].get("assistant").is_none());
+        assert_eq!(wire["turns"][0]["assistant_html"], "<p>Agent answer</p>");
+        assert!(wire["routing_panel"].is_null());
     }
 
     #[test]

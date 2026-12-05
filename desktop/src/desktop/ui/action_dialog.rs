@@ -1026,7 +1026,7 @@ impl Desktop {
                     );
                 }
             }
-            ActionBody::TaskShare { settings, title, content, .. } => {
+            ActionBody::TaskShare { conversation_id, settings, title, content } => {
                 if let Some(settings) = settings {
                     if let Some(active) = &settings.active {
                         ui.strong(language.text("分享已开启"));
@@ -1045,6 +1045,11 @@ impl Desktop {
                             if ui.button(language.text("复制链接")).clicked() {
                                 ui.ctx().copy_text(url.clone());
                                 dialog.status = Some("已复制");
+                            }
+                        } else if settings.relay_configured {
+                            ui.label(language.text("无法在中继更新分享，请确认中继已更新且连接正常。"));
+                            if ui.button(language.text("重试")).clicked() {
+                                choice = Some(ActionDialogChoice::TaskShare { id: conversation_id.clone(), action: None });
                             }
                         } else {
                             ui.label(language.text("请先在目标电脑启用 Naro 远程连接。"));

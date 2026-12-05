@@ -180,11 +180,22 @@ func TestPostgresRelayStoreIntegration(t *testing.T) {
 	if list := store.ListUserDevices(userA); len(list) != 1 || list[0].DeviceID != devID {
 		t.Fatalf("unexpected ListUserDevices: %+v", list)
 	}
+	share := TaskShareRoute{DeviceID: devID, OwnerID: userA}
+	codeHash := mustHex(t, 32)
+	if ok, err := store.RegisterTaskShare(codeHash, share); err != nil || !ok {
+		t.Fatalf("register task share: %v, %v", ok, err)
+	}
+	if got, ok, err := store.LookupTaskShare(codeHash); err != nil || !ok || got != share {
+		t.Fatalf("look up task share: %v, %v, %v", got, ok, err)
+	}
 	if revoked, err := store.RevokeDevice(userA, devID); err != nil || !revoked {
 		t.Fatalf("RevokeDevice failed: revoked=%v err=%v", revoked, err)
 	}
 	if _, ok := store.AuthenticateDeviceWS(devID, rawDevToken); ok {
 		t.Fatal("revoked device must fail AuthenticateDeviceWS")
+	}
+	if _, ok, err := store.LookupTaskShare(codeHash); err != nil || ok {
+		t.Fatalf("revoked device must not resolve its share: %v, %v", ok, err)
 	}
 
 	// Session secret persistence in naro_meta

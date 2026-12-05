@@ -384,6 +384,15 @@ fn routes(web: Web) -> Router {
             }),
         )
         .route(
+            "/app/routing-monitor.js",
+            get(|| async {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_bytes!("../../web/public/app/routing-monitor.js"),
+                )
+            }),
+        )
+        .route(
             "/app/scanner.js",
             get(|| async {
                 asset(

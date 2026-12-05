@@ -96,12 +96,13 @@ type relay struct {
 	oauth           *oauthManager
 	metrics         *relayMetrics
 
-	authLimiter     *rateLimiter
-	registerLimiter *rateLimiter
-	pairLimiter     *rateLimiter
-	pairPollLimiter *rateLimiter
-	wsLimiter       *rateLimiter
-	shareLimiter    *rateLimiter
+	authLimiter            *rateLimiter
+	registerLimiter        *rateLimiter
+	pairLimiter            *rateLimiter
+	pairPollLimiter        *rateLimiter
+	wsLimiter              *rateLimiter
+	shareLimiter           *rateLimiter
+	shareManagementLimiter *rateLimiter
 
 	pools map[requestPool]requestSlots
 
@@ -238,23 +239,24 @@ func newRelayWithOptions(publicURL string, opts relayOptions) (*relay, error) {
 	}
 	fullOrigin := origin.Scheme + "://" + origin.Host
 	r := &relay{
-		origin:          fullOrigin,
-		host:            origin.Host,
-		secure:          secure,
-		sessionSecret:   secret,
-		trustProxy:      opts.TrustProxy,
-		retentionNotice: retention,
-		assets:          assets,
-		store:           store,
-		oauth:           newOAuthManager(fullOrigin, secure),
-		authLimiter:     newRateLimiter(30, time.Minute),
-		registerLimiter: newRateLimiter(15, time.Minute),
-		pairLimiter:     newRateLimiter(20, time.Minute),
-		pairPollLimiter: newRateLimiter(90, time.Minute),
-		wsLimiter:       newRateLimiter(30, time.Minute),
-		shareLimiter:    newRateLimiter(60, time.Minute),
-		pools:           newRequestPools(true),
-		devices:         make(map[string]*desktop),
+		origin:                 fullOrigin,
+		host:                   origin.Host,
+		secure:                 secure,
+		sessionSecret:          secret,
+		trustProxy:             opts.TrustProxy,
+		retentionNotice:        retention,
+		assets:                 assets,
+		store:                  store,
+		oauth:                  newOAuthManager(fullOrigin, secure),
+		authLimiter:            newRateLimiter(30, time.Minute),
+		registerLimiter:        newRateLimiter(15, time.Minute),
+		pairLimiter:            newRateLimiter(20, time.Minute),
+		pairPollLimiter:        newRateLimiter(90, time.Minute),
+		wsLimiter:              newRateLimiter(30, time.Minute),
+		shareLimiter:           newRateLimiter(60, time.Minute),
+		shareManagementLimiter: newRateLimiter(60, time.Minute),
+		pools:                  newRequestPools(true),
+		devices:                make(map[string]*desktop),
 
 		wsReadTimeout:    wsReadTimeout,
 		wsRequestTimeout: wsRequestTimeout,
@@ -320,6 +322,11 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	case path == "/api/account" || strings.HasPrefix(path, "/api/account/"):
 		w.Header().Set("Cache-Control", "no-store")
 		r.handleAccount(w, req)
+	case req.URL.EscapedPath() == shareProgressPath:
+		r.shareProgress(w, req)
+	case req.URL.EscapedPath() == "/share/":
+		w.Header().Set("X-Robots-Tag", "noindex, nofollow")
+		r.static(w, req, "task-share.html")
 	case strings.HasPrefix(path, "/api/"):
 		w.Header().Set("Cache-Control", "no-store")
 		r.rootAPI(w, req)
@@ -368,11 +375,6 @@ func (r *relay) devicePage(w http.ResponseWriter, req *http.Request) {
 	switch {
 	case path == "":
 		r.static(w, req, "index.html")
-	case path == "share/":
-		w.Header().Set("X-Robots-Tag", "noindex, nofollow")
-		r.static(w, req, "task-share.html")
-	case path == strings.TrimPrefix(shareProgressPath, "/"):
-		r.shareProgress(w, req, id, scope)
 	case strings.HasPrefix(path, "api/"):
 		w.Header().Set("Cache-Control", "no-store")
 		r.browser(w, req, id, scope)
@@ -443,6 +445,12 @@ func (r *relay) activeWSCount() int {
 }
 
 func (r *relay) desktop(w http.ResponseWriter, req *http.Request) {
+	if route, scoped := strings.CutPrefix(req.URL.EscapedPath(), "/relay/devices/"); scoped {
+		if id, operation, ok := strings.Cut(route, "/"); ok && validDeviceID(id) && operation == "task-share" {
+			r.manageTaskShare(w, req, id)
+			return
+		}
+	}
 	if !r.wsLimiter.allow(r.clientIP(req)) {
 		fail(w, http.StatusTooManyRequests, "设备连接过于频繁，请稍后再试")
 		return
@@ -1086,6 +1094,7 @@ func (r *relay) static(w http.ResponseWriter, req *http.Request, name string) {
 		"app/models.js":           "text/javascript; charset=utf-8",
 		"app/remote-picker.js":    "text/javascript; charset=utf-8",
 		"app/routing.js":          "text/javascript; charset=utf-8",
+		"app/routing-monitor.js":  "text/javascript; charset=utf-8",
 		"app/scanner.js":          "text/javascript; charset=utf-8",
 		"app/session-surfaces.js": "text/javascript; charset=utf-8",
 		"app/usage.js":            "text/javascript; charset=utf-8",

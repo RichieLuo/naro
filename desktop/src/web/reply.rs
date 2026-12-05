@@ -24,6 +24,79 @@ use std::{
 };
 use url::Url;
 
+// Help both conversation surfaces render identical Markdown without sharing preview permissions.
+fn render_markdown_events<'a>(
+    text: &'a str,
+    mut map: impl FnMut(Event<'a>) -> Option<Event<'a>>,
+) -> String {
+    let options =
+        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let mut events = Vec::new();
+    let mut code_block: Option<(String, String)> = None;
+    for event in Parser::new_ext(text, options) {
+        if let Some((_, buf)) = &mut code_block {
+            match event {
+                Event::Text(chunk) => buf.push_str(&chunk),
+                Event::End(TagEnd::CodeBlock) => {
+                    let (lang, content) = code_block.take().unwrap();
+                    if let Some(highlighted) = crate::syntax::highlight_html(&content, &lang) {
+                        let mut html_block = String::from("<pre><code");
+                        let lang_token = lang.split_whitespace().next().unwrap_or_default();
+                        if !lang_token.is_empty()
+                            && lang_token.bytes().all(|b| {
+                                b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+')
+                            })
+                        {
+                            html_block.push_str(" class=\"language-");
+                            html_block.push_str(lang_token);
+                            html_block.push('"');
+                        }
+                        html_block.push('>');
+                        html_block.push_str(&highlighted);
+                        html_block.push_str("</code></pre>\n");
+                        events.push(Event::Html(html_block.into()));
+                    } else {
+                        events.push(Event::Start(Tag::CodeBlock(
+                            pulldown_cmark::CodeBlockKind::Fenced(lang.into()),
+                        )));
+                        events.push(Event::Text(content.into()));
+                        events.push(Event::End(TagEnd::CodeBlock));
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        let mapped = match event {
+            Event::Start(Tag::CodeBlock(pulldown_cmark::CodeBlockKind::Fenced(lang)))
+                if crate::syntax::resolve_language(&lang).is_some() =>
+            {
+                code_block = Some((lang.into_string(), String::new()));
+                None
+            }
+            Event::Html(raw) | Event::InlineHtml(raw) => Some(Event::Text(raw)),
+            event => map(event),
+        };
+        if let Some(event) = mapped {
+            events.push(event);
+        }
+    }
+    let mut output = String::new();
+    html::push_html(&mut output, events.into_iter());
+    output
+}
+
+pub(super) fn render_read_only_markdown(text: &str) -> String {
+    render_markdown_events(text, |event| match event {
+        Event::Start(Tag::Link { .. } | Tag::Image { .. })
+        | Event::End(TagEnd::Link | TagEnd::Image) => None,
+        Event::TaskListMarker(checked) => {
+            Some(Event::Text(if checked { "☑ " } else { "☐ " }.into()))
+        }
+        event => Some(event),
+    })
+}
+
 const MAX_IMAGE_PREVIEWS: usize = 512;
 const MAX_DOCUMENT_PREVIEWS: usize = 2048;
 
@@ -357,100 +430,50 @@ impl ReplyRenderer<'_> {
             work_steps: BTreeMap::new(),
             file_links: BTreeMap::new(),
         };
-        let options =
-            Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
         let mut links = Vec::new();
-        let mut events = Vec::new();
-        let mut code_block: Option<(String, String)> = None;
-        for event in Parser::new_ext(text, options) {
-            if let Some((_, buf)) = &mut code_block {
-                match event {
-                    Event::Text(chunk) => buf.push_str(&chunk),
-                    Event::End(TagEnd::CodeBlock) => {
-                        let (lang, content) = code_block.take().unwrap();
-                        if let Some(highlighted) = crate::syntax::highlight_html(&content, &lang) {
-                            let mut html_block = String::from("<pre><code");
-                            let lang_token = lang.split_whitespace().next().unwrap_or_default();
-                            if !lang_token.is_empty()
-                                && lang_token.bytes().all(|b| {
-                                    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'+')
-                                })
-                            {
-                                html_block.push_str(" class=\"language-");
-                                html_block.push_str(lang_token);
-                                html_block.push('"');
-                            }
-                            html_block.push('>');
-                            html_block.push_str(&highlighted);
-                            html_block.push_str("</code></pre>\n");
-                            events.push(Event::Html(html_block.into()));
-                        } else {
-                            events.push(Event::Start(Tag::CodeBlock(
-                                pulldown_cmark::CodeBlockKind::Fenced(lang.into()),
-                            )));
-                            events.push(Event::Text(content.into()));
-                            events.push(Event::End(TagEnd::CodeBlock));
-                        }
-                    }
-                    _ => {}
-                }
-                continue;
-            }
-            let mapped = match event {
-                Event::Start(Tag::CodeBlock(pulldown_cmark::CodeBlockKind::Fenced(lang)))
-                    if crate::syntax::resolve_language(&lang).is_some() =>
-                {
-                    code_block = Some((lang.into_string(), String::new()));
-                    None
-                }
-                Event::Html(raw) | Event::InlineHtml(raw) => Some(Event::Text(raw)),
-                Event::Start(Tag::Link {
-                    dest_url,
-                    title,
-                    id,
-                    link_type,
-                }) => {
-                    let href = self.link(&dest_url, &mut rendered, true);
-                    links.push(href.is_some());
-                    href.map(|href| {
-                        Event::Start(Tag::Link {
-                            dest_url: href.into(),
-                            title,
-                            id,
-                            link_type,
-                        })
+        rendered.html = render_markdown_events(text, |event| match event {
+            Event::Start(Tag::Link {
+                dest_url,
+                title,
+                id,
+                link_type,
+            }) => {
+                let href = self.link(&dest_url, &mut rendered, true);
+                links.push(href.is_some());
+                href.map(|href| {
+                    Event::Start(Tag::Link {
+                        dest_url: href.into(),
+                        title,
+                        id,
+                        link_type,
                     })
-                }
-                Event::Start(Tag::Image {
-                    dest_url,
-                    title,
-                    id,
-                    ..
-                }) => {
-                    let href = self
-                        .link(&dest_url, &mut rendered, false)
-                        .filter(|_| !links.contains(&true));
-                    links.push(href.is_some());
-                    href.map(|href| {
-                        Event::Start(Tag::Link {
-                            dest_url: href.into(),
-                            title,
-                            id,
-                            link_type: LinkType::Inline,
-                        })
-                    })
-                }
-                Event::End(TagEnd::Link | TagEnd::Image) => links
-                    .pop()
-                    .unwrap_or(false)
-                    .then_some(Event::End(TagEnd::Link)),
-                event => Some(event),
-            };
-            if let Some(event) = mapped {
-                events.push(event);
+                })
             }
-        }
-        html::push_html(&mut rendered.html, events.into_iter());
+            Event::Start(Tag::Image {
+                dest_url,
+                title,
+                id,
+                ..
+            }) => {
+                let href = self
+                    .link(&dest_url, &mut rendered, false)
+                    .filter(|_| !links.contains(&true));
+                links.push(href.is_some());
+                href.map(|href| {
+                    Event::Start(Tag::Link {
+                        dest_url: href.into(),
+                        title,
+                        id,
+                        link_type: LinkType::Inline,
+                    })
+                })
+            }
+            Event::End(TagEnd::Link | TagEnd::Image) => links
+                .pop()
+                .unwrap_or(false)
+                .then_some(Event::End(TagEnd::Link)),
+            event => Some(event),
+        });
         for path in generated {
             if let Some(preview) = self.local_image(path)
                 && rendered.previews.len() < MAX_REPLY_IMAGE_PREVIEWS
@@ -521,6 +544,37 @@ fn add_preview(previews: &mut Vec<Preview>, preview: Preview) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_share_markdown_keeps_formatting_without_actions_or_resource_urls() {
+        let html = render_read_only_markdown(concat!(
+            "## Result\n\n**Bold** [report](file:///private/report.txt) ",
+            "![chart](https://example.invalid/chart.png)\n\n",
+            "- [x] Done\n\n<table onclick=\"no\">\n\n",
+            "| A | B |\n| - | - |\n| 1 | 2 |\n\n```rust\nlet x = 1;\n```",
+        ));
+        for expected in [
+            "<h2>Result</h2>",
+            "<strong>Bold</strong> report chart",
+            "☑ Done",
+            "<table>",
+            "<pre><code",
+            "&lt;table",
+        ] {
+            assert!(html.contains(expected), "Missing {expected}: {html}");
+        }
+        for forbidden in [
+            "href=",
+            "src=",
+            "<a ",
+            "<input",
+            "<img",
+            "example.invalid",
+            "file:///",
+        ] {
+            assert!(!html.contains(forbidden), "Unexpected {forbidden}: {html}");
+        }
+    }
 
     #[test]
     fn repeated_inline_history_has_a_stable_scoped_preview_url() {
