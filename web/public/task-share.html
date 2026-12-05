@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta name="robots" content="noindex,nofollow">
+  <title>Naro · 任务分享</title>
+  <link rel="stylesheet" href="/task-share.css">
+  <script type="module" src="/task-share.js"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <p class="eyebrow">Naro <span>只读分享</span></p>
+      <h1 id="title">任务进度</h1>
+      <p id="status" role="status">正在读取分享…</p>
+      <ul id="steps" hidden></ul>
+    </header>
+    <div class="panes" id="panes" hidden>
+      <section class="pane" aria-labelledby="chat-title">
+        <h2 id="chat-title">会话</h2>
+        <p id="history-limit" class="muted" hidden>仅显示最近 40 轮；较长的消息可能被截断。</p>
+        <div id="messages"></div>
+      </section>
+      <section class="pane" id="routing" aria-labelledby="routing-title" hidden>
+        <h2 id="routing-title">路由记录</h2>
+        <div id="routes"></div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

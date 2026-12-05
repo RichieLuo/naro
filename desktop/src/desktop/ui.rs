@@ -254,6 +254,62 @@ fn centered_loading(ui: &mut Ui, message: &str) {
         .widget_info(|| WidgetInfo::labeled(WidgetType::ProgressIndicator, true, label));
 }
 
+fn show_chat_scroll(
+    ui: &mut Ui,
+    epoch: u64,
+    reset: bool,
+    follow_latest: bool,
+    contents: impl FnOnce(&mut Ui),
+) -> egui::scroll_area::ScrollAreaOutput<()> {
+    let salt = ("chat", epoch);
+    if reset {
+        // egui can restore a scroll position saved by an earlier launch with the same epoch.
+        let id = ui.make_persistent_id(egui::Id::new(salt));
+        ui.ctx()
+            .data_mut(|data| data.remove::<egui::scroll_area::State>(id));
+    }
+    let pane = ui.available_rect_before_wrap().intersect(ui.clip_rect());
+    let chat = egui::ScrollArea::vertical()
+        .id_salt(salt)
+        .scroll_source(SCROLL_SOURCE)
+        .stick_to_bottom(follow_latest)
+        .auto_shrink([false, false])
+        .show(ui, contents);
+    let bottom = chat.content_size.y - chat.inner_rect.height();
+    if follow_latest && bottom - chat.state.offset.y > 1. {
+        let viewport = pane.intersect(chat.inner_rect);
+        const SIZE: f32 = 34.;
+        const INSET: f32 = 10.;
+        if viewport.width() >= SIZE && viewport.height() >= SIZE + INSET {
+            let center = egui::pos2(viewport.center().x, viewport.bottom() - INSET - SIZE / 2.);
+            let rect = Rect::from_center_size(center, vec2(SIZE, SIZE));
+            let label = Language::in_ui(ui).text("回到底部");
+            let response = ui
+                .interact(rect, chat.id.with("scroll to bottom"), egui::Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(label);
+            response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
+            let palette = Palette::of(ui);
+            let (fill, border) = if response.hovered() || response.has_focus() {
+                (palette.tint, palette.tint_line)
+            } else {
+                (palette.paper, palette.line)
+            };
+            ui.painter()
+                .circle(center, SIZE / 2., fill, Stroke::new(1., border));
+            Icon::Down.paint(ui.painter(), center, palette.ink);
+            if response.clicked() {
+                // Start at the measured bottom and restore egui's sticky mode for incoming text.
+                let mut state = egui::scroll_area::State::default();
+                state.offset.y = bottom;
+                state.store(ui.ctx(), chat.id);
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+    chat
+}
+
 
 impl Desktop {
     pub(super) fn paint(&mut self, ctx: &egui::Context) {
@@ -268,31 +324,25 @@ impl Desktop {
         };
         if self.settings_page.is_some() {
             self.chat_menu.hide(ctx);
+            self.files.hide_menu(ctx);
             self.settings(ctx, &header);
             self.paint_cli_import_dialog(ctx);
             return;
         }
         // Keep both the chat and right panel readable on smaller windows. The session
         // list returns when the panel closes or the window is widened.
-        self.sync_git_cwd(ctx);
-        if self.files.is_open() {
-            self.git.close();
-            self.tree.close();
-        }
         let show_sidebar = !(self.files.is_open() || self.git.is_open() || self.tree.is_open())
             || ctx.content_rect().width() >= 1080.;
         if show_sidebar {
             self.sidebar(ctx, &header);
         }
-        let has_routing_tab = self.has_routing_monitor();
-        if !has_routing_tab {
-            let tabs = &mut self.view.conversation_tabs;
-            if !tabs.open.contains(&ConversationTab::Chat) {
-                *tabs = ConversationTabs::default();
-            }
-            tabs.active = ConversationTab::Chat;
-            tabs.routing_side = None;
+        // Clicking the sidebar may have changed the active workspace folder and preview.
+        self.sync_git_cwd(ctx);
+        if self.files.is_open() {
+            self.git.close();
+            self.tree.close();
         }
+        let has_routing_tab = self.has_routing_monitor();
         self.conversation_header(ctx, show_sidebar, &header, has_routing_tab);
         if self.files.show(ctx) {
             self.files.close();
@@ -396,12 +446,13 @@ impl Desktop {
         }
         let empty = self.view.is_new();
         self.chat_menu.begin(ui);
-        let chat = egui::ScrollArea::vertical()
-            .scroll_source(SCROLL_SOURCE)
-            .id_salt(("chat", self.epoch))
-            .stick_to_bottom(!empty || !self.view.outgoing.is_empty())
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
+        let reset_scroll = std::mem::take(&mut self.view.reset_chat_scroll);
+        let chat = show_chat_scroll(
+            ui,
+            self.epoch,
+            reset_scroll,
+            !empty || !self.view.outgoing.is_empty(),
+            |ui| {
                 if empty {
                     ui.add_space((ui.available_height() * 0.19).clamp(24., 104.));
                     centered(ui, 450., |ui| self.new_session_form(ui, ctx));
@@ -419,7 +470,8 @@ impl Desktop {
                 if std::mem::take(&mut self.view.reveal_outgoing) {
                     ui.scroll_to_cursor(Some(Align::Max));
                 }
-            });
+            },
+        );
         if let Some(path) = self.chat_menu.show(ui) {
             let cwd = self
                 .view
@@ -535,7 +587,7 @@ impl Desktop {
                         }
                     }
                 }
-                if self.view.session.is_some() {
+                if self.view.id.is_some() {
                     let trigger = Icon::More.button(ui, language.text("会话操作"), palette.muted);
                     egui::Popup::menu(&trigger)
                         .frame(popup(palette, Margin::same(8)))
@@ -569,44 +621,17 @@ impl Desktop {
             }
             return;
         }
-        let palette = Palette::of(ui);
         let title = self
             .view
             .title
             .as_deref()
             .unwrap_or(self.language.text("工作台"));
-        let project = self.view.session.as_ref().map(|session| {
-            let name = self
-                .project_by_id(&session.project_id)
-                .map(|project| project.name.as_str())
-                .or_else(|| session.cwd.file_name().and_then(|name| name.to_str()));
-            (name, session.cwd.to_string_lossy())
-        });
         let text_width = (ui.available_width() - 24.).max(0.);
-        let project_width = if project.is_some() {
-            (text_width * 0.34).min(220.)
-        } else {
-            0.
-        };
         ui.scope(|ui| {
-            ui.set_max_width(text_width - project_width);
+            ui.set_max_width(text_width);
             ui.add(Label::new(RichText::new(title).size(13.)).truncate())
                 .on_hover_text(title);
         });
-        if let Some((name, path)) = project {
-            ui.scope(|ui| {
-                ui.set_max_width(project_width);
-                ui.add(
-                    Label::new(
-                        RichText::new(name.unwrap_or(&path))
-                            .color(palette.muted)
-                            .size(11.5),
-                    )
-                    .truncate(),
-                )
-                .on_hover_text(path.as_ref());
-            });
-        }
     }
 
 }

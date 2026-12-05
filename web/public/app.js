@@ -1945,10 +1945,7 @@ async function openSession(session, task = null) {
   if (finishedRuns.has(task?.id)) task = null;
   const routingMode = session.routing_mode || (session.routing_enabled ? "group" : "inherit");
   const routingGroupId = session.routing_group_id ?? null;
-  const routingActive = routingUI?.resolveSessionRouting(routingMode, routingGroupId)?.active ?? false;
-  const initialTarget = routingActive
-    ? (session.default_provider || provider)
-    : (task?.active_provider || session.active_provider || provider);
+  const initialTarget = task?.routing?.default_provider || task?.active_provider || task?.provider || session.default_provider || provider;
   view = {...emptyView(provider), targetProvider: initialTarget, routingMode, routingGroupId, sessionId: session.id, data: session, historyOpening: true,
     run: task?.id || null, runModel: task?.model ?? null, runProvider: task?.active_provider ?? null, busy: Boolean(task)};
   const target = view;
@@ -2044,11 +2041,8 @@ async function openHistory(target, refresh = false) {
     target.data = session;
     target.routingMode = session.routing_mode || (session.routing_enabled ? "group" : "inherit");
     target.routingGroupId = session.routing_group_id ?? null;
-    const routingActive = routingUI?.resolveSessionRouting(target.routingMode, target.routingGroupId)?.active ?? false;
     if (target.historyOpening && !target.targetProviderSelected) {
-      target.targetProvider = routingActive
-        ? (session.default_provider || session.provider)
-        : (result.active?.provider || session.provider);
+      target.targetProvider = result.active?.routing?.default_provider || result.active?.provider || session.default_provider;
     }
     if (previousEngine !== activeTargetProvider(target)) {
       if (!target.targetProviderSelected) restoreSessionSpeed(target);
@@ -2194,7 +2188,7 @@ function openRunning(task) {
   rememberVisibleRun(view);
   stopWatchingRun();
   clearFiles(view);
-  const initialTarget = task.provider;
+  const initialTarget = task.routing?.default_provider || task.provider;
   view = {...emptyView(task.provider), targetProvider: initialTarget, sessionId: cid, run: task.id, runModel: task.model ?? null,
     runProvider: task.provider ?? null, historyOpening: Boolean(cid), busy: true, title: task.title};
   const target = view;
@@ -2545,10 +2539,12 @@ function modelChangeLabel(previous, next) {
   return t("模型已从 {from} 切换为 {to}", {from: name(previous), to: name(next)});
 }
 
-function recordModelChange(timeline, rows, key, provider, model) {
-  const next = {provider, model: concreteModel(model)};
+function recordModelChange(timeline, rows, key, provider, model, routing) {
+  const next = routing?.enabled
+    ? {provider: routing.default_provider, model: concreteModel(routing.default_model)}
+    : {provider, model: concreteModel(model)};
   const label = modelChangeLabel(timeline.last, next);
-  if (next.model || timeline.last?.provider !== provider) timeline.last = next;
+  if (next.model || timeline.last?.provider !== next.provider) timeline.last = next;
   if (label) rows.push(modelChangeRow(key, label));
 }
 
@@ -2595,9 +2591,10 @@ function renderMessages() {
     if (entry.role !== "assistant" || view.messages[index - 1]?.role !== "user") {
       const next = view.messages[index + 1];
       const reply = entry.role === "user" && next?.role === "assistant" ? next : null;
+      const routing = reply?.routing || entry.routing;
       recordModelChange(timeline, rows, key, reply?.provider || entry.provider || view.provider,
-        concreteModel(reply?.model) ?? entry.model);
-      const routingRow = routingMetaRow(key, reply?.routing || entry.routing);
+        concreteModel(reply?.model) ?? entry.model, routing);
+      const routingRow = routingMetaRow(key, routing);
       if (routingRow) rows.push(routingRow);
     }
     const relatedAgents = agentsIn([entry], catalog);
@@ -2780,9 +2777,10 @@ function liveReplyRows(snap, sent, outgoing, catalog, timeline) {
     if (id || snap.status !== "failed" || reply || snap.output || snap.draft || sent.length) {
       const engine = id ? entry.provider : snap.initial_provider || (!sent.length ? snap.active_provider : null);
       const initialModel = snap.initial_model ?? (!sent.length ? snap.reported_model ?? snap.model : null);
+      const routing = reply?.routing || (id ? entry.routing : snap.initial_routing);
       recordModelChange(timeline, rows, key, reply?.provider || engine || snap.provider || view.provider,
-        concreteModel(reply?.model) ?? (id ? entry.model : initialModel));
-      const routingRow = routingMetaRow(key, reply?.routing || (id ? entry.routing : snap.initial_routing));
+        concreteModel(reply?.model) ?? (id ? entry.model : initialModel), routing);
+      const routingRow = routingMetaRow(key, routing);
       if (routingRow) rows.push(routingRow);
     }
     const local = !id && failedStart ? outgoingPrompt(failedStart) : null;
@@ -4409,8 +4407,10 @@ for (const [trigger, panel] of composerSettings) {
     if (!opening) return;
     panel.hidden = false;
     trigger.setAttribute("aria-expanded", "true");
-    if (trigger.id === "models") loadModels(activeTargetProvider(view));
-    else renderModels();
+    if (trigger.id === "models") {
+      void routingUI.loadRoutingSettings();
+      loadModels(activeTargetProvider(view));
+    } else renderModels();
     const choice = panel.querySelector('[aria-pressed="true"]') ?? panel.querySelector("button");
     choice?.focus({preventScroll: true});
   });

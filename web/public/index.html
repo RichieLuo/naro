@@ -298,6 +298,7 @@
               <svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7" cy="6.5" r="2.5"/><path d="M2.5 15.5v-1a4.5 4.5 0 0 1 9 0v1M13.2 4.2a2.4 2.4 0 0 1 0 4.6M14.7 10.3a4.2 4.2 0 0 1 2.8 4v1.2"/></svg>
               <span class="smart-team-trigger-count" id="collaboration-count" hidden></span>
             </button>
+            <span class="model-status-icon routing-indicator" id="routing-indicator" role="img" hidden></span>
             <button class="speed-toggle" id="model-speed" type="button" aria-label="快速模式" aria-pressed="false" hidden data-i18n-attrs="aria-label">
               <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
                 <path d="M9.5 1.5 3.9 9h3.6l-1 5.5 6.1-8H9z"/>
@@ -527,6 +528,8 @@
             <div class="routing-group-tabs" id="routing-group-tabs" role="tablist" aria-label="路由组列表"></div>
             <div class="routing-group-actions">
               <button class="secondary" id="routing-add-group" type="button" data-i18n>+ 新建路由组</button>
+              <button class="secondary" id="routing-import-group" type="button" data-i18n>导入 JSON</button>
+              <button class="secondary" id="routing-export-group" type="button" data-i18n>导出 JSON</button>
               <button class="secondary" id="routing-dup-group" type="button" data-i18n>复制</button>
               <button class="secondary" id="routing-del-group" type="button" data-i18n>删除</button>
             </div>
@@ -549,6 +552,11 @@
               <input id="routing-timeout" type="number" min="100" max="60000" step="100" value="12000">
             </div>
           </div>
+          <label class="routing-split-option">
+            <input id="routing-split-tasks" type="checkbox">
+            <span data-i18n>拆分多任务消息</span>
+          </label>
+          <p class="model-hint" data-i18n>可并行的子任务同时执行，需要前置结果的任务会等待。</p>
           <div class="routing-rules-header">
             <h3 data-i18n>路由规则（任务或意图 → 模型）</h3>
             <button class="secondary" id="routing-add-rule" type="button" data-i18n>+ 添加规则</button>
@@ -560,6 +568,24 @@
       </div>
       <footer class="routing-footer">
         <button class="primary" id="routing-done" type="button" data-i18n>完成</button>
+      </footer>
+    </form>
+  </dialog>
+  <dialog class="app-dialog routing-dialog routing-import-dialog" id="routing-import-dialog" aria-labelledby="routing-import-heading">
+    <form class="routing-form" id="routing-import-form">
+      <header class="picker-header">
+        <h2 id="routing-import-heading" data-i18n>导入路由组 JSON</h2>
+      </header>
+      <div class="routing-section routing-body">
+        <p class="model-hint" data-i18n>粘贴 Naro 路由组 JSON，或选择 JSON 文件。导入不会覆盖或自动启用路由组。</p>
+        <label for="routing-import-file" data-i18n>选择 JSON 文件</label>
+        <input id="routing-import-file" type="file" accept=".json,application/json">
+        <textarea id="routing-import-json" rows="9" aria-label="路由组 JSON" data-i18n-attrs="aria-label" spellcheck="false"></textarea>
+        <p class="notice" id="routing-import-notice" role="status" hidden></p>
+      </div>
+      <footer class="routing-footer">
+        <button class="secondary" id="routing-import-cancel" type="button" data-i18n>取消</button>
+        <button class="primary" id="routing-import-submit" type="submit" data-i18n>导入</button>
       </footer>
     </form>
   </dialog>

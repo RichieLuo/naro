@@ -89,6 +89,7 @@ type wsTextMsg struct {
 	Cookie         string      `json:"cookie,omitempty"`
 	UserID         string      `json:"user_id,omitempty"`
 	UserProvider   string      `json:"user_provider,omitempty"`
+	ShareToken     string      `json:"share_token,omitempty"`
 	ClientID       string      `json:"client_id,omitempty"`
 	Stream         bool        `json:"stream,omitempty"`
 	BodyLen        int         `json:"body_len,omitempty"`
@@ -260,6 +261,7 @@ func (s *wsSession) dispatch(ctx context.Context, job *waiting, rawID [16]byte) 
 		Cookie:       job.work.Cookie,
 		UserID:       job.work.UserID,
 		UserProvider: job.work.UserProvider,
+		ShareToken:   job.work.ShareToken,
 		Stream:       job.work.Stream,
 		RequestPool:  job.work.RequestPool,
 		BodyLen:      len(body),

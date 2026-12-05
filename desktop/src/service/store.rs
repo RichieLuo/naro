@@ -405,6 +405,15 @@ pub(super) fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
          CREATE INDEX IF NOT EXISTS idx_conversations_project
              ON conversations (project_id, archived, pinned DESC, updated_at DESC);
 
+         CREATE TABLE IF NOT EXISTS task_shares (
+             conversation_id TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+             token TEXT NOT NULL UNIQUE,
+             title TEXT NOT NULL,
+             show_user INTEGER NOT NULL,
+             show_assistant INTEGER NOT NULL,
+             show_routing INTEGER NOT NULL
+         );
+
          CREATE TABLE IF NOT EXISTS conversation_bindings (
              conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
              provider TEXT NOT NULL,
@@ -1364,6 +1373,13 @@ impl Service {
                     attachments,
                     local_files: turn.user_local_files.clone(),
                     turn_id: Some(format!("turn-{}", turn.turn_seq)),
+                    client_message_id: if turn.status == "completed" {
+                        turn.client_message_id
+                            .as_deref()
+                            .and_then(|id| id.parse().ok())
+                    } else {
+                        None
+                    },
                     provider: Some(turn.provider),
                     model: turn.model.clone(),
                     routing: turn.routing.clone(),
@@ -1379,6 +1395,7 @@ impl Service {
                     attachments: Vec::new(),
                     local_files: Vec::new(),
                     turn_id: Some(format!("turn-{}", turn.turn_seq)),
+                    client_message_id: None,
                     provider: Some(turn.provider),
                     model: turn.model.clone(),
                     routing: turn.routing.clone(),
@@ -1567,7 +1584,12 @@ impl Service {
         } else {
             let delta: Vec<StoredTurn> = all_turns
                 .into_iter()
-                .filter(|turn| turn.turn_seq > since_turn_seq && turn.provider != target_provider)
+                .filter(|turn| {
+                    turn.turn_seq > since_turn_seq
+                        && (turn.provider != target_provider
+                            || (turn.native_session_id.is_empty()
+                                && turn.routing.as_ref().is_some_and(|decision| !decision.tasks.is_empty())))
+                })
                 .collect();
             if delta.is_empty() {
                 return Ok(None);
@@ -2387,7 +2409,7 @@ fn format_first_handoff(record: &ConversationRecord, turns: &[StoredTurn]) -> St
 fn format_delta_handoff(record: &ConversationRecord, delta: &[StoredTurn]) -> String {
     let mut out = String::new();
     out.push_str("[Naro 跨引擎进展同步]\n");
-    out.push_str("你上次参与本对话后，其他引擎在同一工作目录继续推进了以下进展，请结合原有会话上下文继续处理用户接下来的消息。\n\n");
+    out.push_str("你上次参与本对话后，Naro 在同一工作目录继续推进了以下进展，请结合原有上下文处理用户接下来的消息。\n\n");
 
     let mut engines = Vec::new();
     for turn in delta {

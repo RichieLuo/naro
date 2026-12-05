@@ -1080,7 +1080,7 @@ fn helper_bridge(
         .transpose()
 }
 
-pub(super) fn run(request: &TurnRequest, turn: &Turn<'_>) -> Result<(), String> {
+pub(super) fn run(request: &TurnRequest, turn: &Turn<'_>, persist_history: bool) -> Result<(), String> {
     // Keep private credentials alive until the native CLI and its MCP child exit.
     let helper_bridge = helper_bridge(request)?;
     let helper_config = helper_bridge.as_ref().map(|bridge| bridge.claude_config());
@@ -1103,6 +1103,9 @@ pub(super) fn run(request: &TurnRequest, turn: &Turn<'_>) -> Result<(), String> 
             "default"
         },
     ];
+    if !persist_history {
+        args.push("--no-session-persistence");
+    }
     let helper_instructions = request
         .helper_tools
         .as_ref()

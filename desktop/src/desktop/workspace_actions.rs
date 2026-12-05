@@ -210,6 +210,7 @@ impl Desktop {
         if !self.can_switch_workspace() {
             return;
         }
+        self.remember_conversation_layout();
         if let Some(saved) = self.local_view.take()
             && let Some(remote) = self.remote.take()
         {
@@ -268,6 +269,7 @@ impl Desktop {
             model_preferences: HashMap::new(),
         };
         if self.can_switch_workspace() {
+            self.remember_conversation_layout();
             let saved = self
                 .inactive_devices
                 .remove(&address)
@@ -642,6 +644,30 @@ impl Desktop {
         self.load_routing_settings(ctx);
     }
 
+    pub(super) fn import_routing_group(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = self
+            .settings_page
+            .as_mut()
+            .filter(|page| !page.routing_saving)
+            .and_then(|page| page.routing_import.as_mut())
+        else {
+            return;
+        };
+        if dialog.pending || dialog.json.trim().is_empty() {
+            return;
+        }
+        if dialog.json.len() > crate::routing::MAX_GROUP_IMPORT_BYTES {
+            dialog.error = Some("路由组 JSON 不能超过 256 KiB。".into());
+            return;
+        }
+        dialog.pending = true;
+        dialog.error = None;
+        let json = dialog.json.clone();
+        self.background(ctx, move |workspace| {
+            Update::RoutingGroupImported(workspace.import_routing_group(&json))
+        });
+    }
+
     pub(super) fn save_routing_global(
         &mut self,
         ctx: &egui::Context,
@@ -880,6 +906,7 @@ impl Desktop {
 
     pub(super) fn begin_navigation(&mut self) {
         self.epoch += 1;
+        self.view.reset_chat_scroll = true;
         self.history_serial += 1;
         self.view.history_loading = false;
         self.view.history_attention_reply = None;
@@ -938,7 +965,21 @@ impl Desktop {
         }
     }
 
+    pub(super) fn conversation_layout_scope(&self) -> ModelCatalogScope {
+        // Use the pairing identity that survives renewal, just as the usage cache does.
+        self.remote
+            .as_ref()
+            .map_or(ModelCatalogScope::Local, RemoteClient::usage_scope)
+    }
+
+    pub(super) fn remember_conversation_layout(&mut self) {
+        let scope = self.conversation_layout_scope();
+        self.conversation_preferences.remember_layout(scope, &self.view);
+    }
+
     pub(super) fn park_conversation(&mut self) {
+        self.remember_conversation_layout();
+        self.files.park_for_conversation(self.view.id.as_deref());
         if let Some(snapshot) = self.view.snapshot.take() {
             self.recent_run_snapshots.remember(
                 self.model_catalog_scope(),
@@ -971,6 +1012,7 @@ impl Desktop {
         if let Some(parked) = parked {
             self.view.outgoing = parked.messages;
             self.view.submission = parked.submission;
+            View::reconcile_saved_messages(&mut self.view.outgoing, &self.view.transcript);
             if self.remote.is_some() {
                 self.refresh_outgoing_snapshots(ctx);
             } else {

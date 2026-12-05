@@ -2061,6 +2061,209 @@ fn message_copy_icon_resets_while_the_pointer_stays_on_it() {
 
 #[cfg(test)]
 #[test]
+fn opening_chat_follows_latest_with_a_saved_scroll_position() {
+    let render = |ctx: &egui::Context, view: &mut View, height, events| {
+        let mut scroll = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(960., 360.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let reset = std::mem::take(&mut view.reset_chat_scroll);
+                    scroll = Some(show_chat_scroll(ui, 1, reset, true, |ui| {
+                        ui.add_space(height);
+                    }));
+                });
+            },
+        );
+        scroll.unwrap()
+    };
+    let scroll_up = |pos| {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0., 6.),
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    };
+    let assert_at_bottom = |chat: &egui::scroll_area::ScrollAreaOutput<()>| {
+        assert!(chat.content_size.y - chat.inner_rect.height() - chat.state.offset.y < 0.5);
+    };
+
+    let ctx = egui::Context::default();
+    let mut view = View::new(Provider::Codex);
+    let original = render(&ctx, &mut view, 640., vec![]);
+    let saved = render(
+        &ctx,
+        &mut view,
+        640.,
+        scroll_up(original.inner_rect.center()),
+    );
+    assert!(saved.state.offset.y < original.state.offset.y);
+
+    let restarted = egui::Context::default();
+    saved.state.store(&restarted, saved.id);
+    let mut view = View::new(Provider::Codex);
+    let cached = render(&restarted, &mut view, 640., vec![]);
+    assert_at_bottom(&cached);
+    let loaded = render(&restarted, &mut view, 960., vec![]);
+    assert_at_bottom(&loaded);
+
+    let reading = render(
+        &restarted,
+        &mut view,
+        960.,
+        scroll_up(loaded.inner_rect.center()),
+    );
+    assert!(reading.state.offset.y < loaded.state.offset.y);
+    let updated = render(&restarted, &mut view, 1120., vec![]);
+    assert_eq!(updated.state.offset.y, reading.state.offset.y);
+
+    view.conversation_tabs.close(ConversationTab::Chat);
+    view.reopen_conversation_tab(ConversationTab::Chat);
+    let reopened = render(&restarted, &mut view, 1120., vec![]);
+    assert_at_bottom(&reopened);
+}
+
+
+#[test]
+fn chat_scroll_to_bottom_button_resumes_following_new_messages() {
+    let ctx = egui::Context::default();
+    let render = |height, events| {
+        let mut frame = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(960., 360.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let chat = show_chat_scroll(ui, 1, false, true, |ui| {
+                        ui.add_space(height);
+                    });
+                    let button = ctx
+                        .read_response(chat.id.with("scroll to bottom"))
+                        .map(|response| response.rect);
+                    frame = Some((chat, button));
+                });
+            },
+        );
+        frame.unwrap()
+    };
+    let assert_at_bottom = |chat: &egui::scroll_area::ScrollAreaOutput<()>| {
+        assert!((chat.content_size.y - chat.inner_rect.height() - chat.state.offset.y).abs() < 0.5);
+    };
+
+    assert!(render(80., vec![]).1.is_none());
+    let (latest, button) = render(640., vec![]);
+    assert_at_bottom(&latest);
+    assert!(button.is_none());
+
+    let (reading, button) = render(
+        640.,
+        vec![
+            egui::Event::PointerMoved(latest.inner_rect.center()),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0., 6.),
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    assert!(reading.state.offset.y < latest.state.offset.y);
+    let rect = button.expect("button while reading history");
+    assert!(reading.inner_rect.contains_rect(rect));
+    let pos = rect.center();
+    let pointer_button = |pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    render(
+        720.,
+        vec![
+            egui::Event::PointerMoved(pos),
+            pointer_button(true),
+            pointer_button(false),
+        ],
+    );
+    assert_at_bottom(&render(720., vec![]).0);
+    let (updated, button) = render(880., vec![]);
+    assert_at_bottom(&updated);
+    assert!(button.is_none());
+}
+
+#[test]
+fn chat_markdown_headings_are_compact_without_resizing_other_text() {
+    let ctx = egui::Context::default();
+    setup(&ctx);
+    let mut cache = egui_commonmark::CommonMarkCache::default();
+    let mut files = files::FileViewer::default();
+    let mut document_cache = egui_commonmark::CommonMarkCache::default();
+    let work = Work::default();
+    let cwd = Path::new("/tmp");
+    let heading = "审查 Python 函数 def get_limit(value): return value or 100。约定 None 使用默认值，0 表示禁用。指出哪种输入会得到错误结果。";
+    let reply = format!(
+        "# 一级标题\n\n## 二级标题\n\n### {heading}\n\n回复正文\n\n```python\nreturn 100\n```"
+    );
+    let output = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(960., 720.))),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                centered(ui, COLUMN, |ui| {
+                    render_prompt(ui, "用户正文");
+                    render_reply(
+                        ui,
+                        &mut cache,
+                        &mut files,
+                        &reply,
+                        &work,
+                        ReplyFileLinks::Local(cwd),
+                        None,
+                    );
+                    markdown::render(ui, &mut document_cache, "# 文件预览标题", cwd);
+                    ui.heading("普通界面标题");
+                });
+            });
+        },
+    );
+    let font_size = |prefix: &str| {
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text().starts_with(prefix) => {
+                    Some(text.galley.job.sections[0].format.font_id.size)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing text starting with {prefix:?}"))
+    };
+    let body = font_size("回复正文");
+    let h3 = font_size("审查 Python");
+    let h2 = font_size("二级标题");
+    let h1 = font_size("一级标题");
+    assert!(h3 > body && h3 <= body * 1.14, "h3={h3}, body={body}");
+    assert!(h1 > h2 && h2 > h3, "h1={h1}, h2={h2}, h3={h3}");
+    assert_eq!(body, 15.);
+    assert_eq!(font_size("用户正文"), body);
+    assert_eq!(font_size("return 100"), 13.);
+    assert_eq!(font_size("文件预览标题"), 22.);
+    assert_eq!(font_size("普通界面标题"), 22.);
+}
+
+#[cfg(test)]
+#[test]
 fn wide_markdown_table_does_not_expand_chat_or_prevent_scrolling() {
     let ctx = egui::Context::default();
     setup(&ctx);
@@ -2355,5 +2558,84 @@ fn model_dropdown_inside_popup_menu_selects_option_and_collapses() {
     assert_eq!(selected, "gpt-5.4-mini");
     assert!(!dropdown_open);
     assert!(panel_still_open);
+}
+
+#[test]
+fn routing_dropdown_lists_all_saved_groups() {
+    use crate::routing::{RoutingConfig, RoutingGroup, SessionRoutingMode};
+
+    let ctx = egui::Context::default();
+    setup(&ctx);
+    let names = ["GPT省Token路由", "Claude 开发路由", "GPT 开发路由"];
+    let config = RoutingConfig {
+        groups: names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| RoutingGroup {
+                id: format!("group-{}", index + 1),
+                name: (*name).into(),
+                ..RoutingGroup::default()
+            })
+            .collect(),
+        ..RoutingConfig::default()
+    };
+    let screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800., 600.)));
+    let mut open = true;
+    let mut chosen = None;
+    let mut draw = |events| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect,
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.add_space(500.);
+                    ui.allocate_ui(vec2(300., 32.), |ui| {
+                        let id = ui.make_persistent_id("test-routing-dropdown");
+                        chosen = routing_group_dropdown(
+                            ui,
+                            id,
+                            &mut open,
+                            &config,
+                            SessionRoutingMode::Inherit,
+                            None,
+                        );
+                    });
+                });
+            },
+        )
+    };
+    let _ = draw(vec![]);
+    let frame = draw(vec![]);
+    let text_rect = |label: &str| {
+        frame.shapes.iter().find_map(|clipped| {
+            let egui::Shape::Text(text) = &clipped.shape else {
+                return None;
+            };
+            let rect = text.visual_bounding_rect();
+            (text.galley.text() == label && clipped.clip_rect.contains_rect(rect)).then_some(rect)
+        })
+    };
+    let group_rects = names.map(|name| {
+        let label = format!("{name}（0 条规则）");
+        text_rect(&label).unwrap_or_else(|| panic!("missing routing option: {label}"))
+    });
+    assert!(group_rects[2].bottom() < 500., "the menu should open above the trigger");
+    let pos = group_rects[2].center();
+    let mut events = vec![egui::Event::PointerMoved(pos)];
+    events.extend([true, false].map(|pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    }));
+    let _ = draw(events);
+    assert_eq!(
+        chosen,
+        Some((SessionRoutingMode::Group, Some("group-3".into())))
+    );
+    assert!(!open);
 }
 

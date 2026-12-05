@@ -55,28 +55,19 @@ impl Desktop {
         self.view = View::new(conversation.last_provider);
         self.view.routing_mode = conversation.routing_mode;
         self.view.routing_group_id = conversation.routing_group_id.clone();
-        let routing_active = self.is_routing_active();
-        self.view.target_provider = if routing_active {
-            conversation.default_provider.unwrap_or(conversation.last_provider)
-        } else {
-            conversation.last_provider
-        };
-        self.view.id = Some(conversation.id.clone());
-        self.view.project_id = Some(conversation.project_id.clone());
         self.view.title = Some(conversation.title.clone());
         let active_run = if self.remote.is_some() {
             self.running
                 .iter()
-                .find(|run| self.view.matches_run(run))
+                .find(|run| run.conversation_id == conversation.id)
                 .cloned()
         } else {
             self.service.active_run(&conversation.id)
         };
+        self.view
+            .adopt_conversation(&conversation, active_run.as_ref());
         if let Some(run) = active_run {
             self.view.track_run(&run);
-            if !routing_active {
-                self.view.target_provider = run.provider;
-            }
         }
         self.view.session = Some(conversation);
         self.restore_conversation(ctx);
@@ -90,7 +81,11 @@ impl Desktop {
         self.begin_navigation();
         self.note = None;
         self.view = View::new(run.provider);
-        self.view.target_provider = run.provider;
+        self.view.target_provider = run
+            .routing
+            .as_ref()
+            .filter(|routing| routing.enabled)
+            .map_or(run.provider, |routing| routing.default_provider);
         self.view.track_run(&run);
         self.view.title = Some(run.title);
         self.restore_conversation(ctx);
@@ -213,6 +208,11 @@ impl Desktop {
             }
         }
         self.restore_outgoing(ctx);
+        let scope = self.conversation_layout_scope();
+        self.conversation_preferences
+            .restore_layout(&scope, &mut self.view);
+        self.files
+            .restore_for_conversation(ctx, self.view.id.as_deref());
         self.restore_permission_mode(ctx);
         self.load_models(ctx, self.view.target_provider, false);
         if self.remote.is_some() || !self.view.history_loaded || !self.view.busy() {
@@ -308,6 +308,7 @@ impl Desktop {
                 history.messages.iter().any(|entry| entry.role == engine::Role::Assistant)
             });
         }
+        View::reconcile_saved_messages(&mut self.view.outgoing, &history);
         self.view.transcript = history;
         self.view.history_loaded = true;
         self.view.context_report = None;

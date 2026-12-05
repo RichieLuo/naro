@@ -49,6 +49,7 @@ type command struct {
 	Cookie       string          `json:"cookie,omitempty"`
 	UserID       string          `json:"user_id,omitempty"`
 	UserProvider string          `json:"user_provider,omitempty"`
+	ShareToken   string          `json:"share_token,omitempty"`
 	Body         json.RawMessage `json:"body,omitempty"`
 	Stream       bool            `json:"stream,omitempty"`
 	RequestPool  requestPool     `json:"request_pool,omitempty"`
@@ -100,6 +101,7 @@ type relay struct {
 	pairLimiter     *rateLimiter
 	pairPollLimiter *rateLimiter
 	wsLimiter       *rateLimiter
+	shareLimiter    *rateLimiter
 
 	pools map[requestPool]requestSlots
 
@@ -250,6 +252,7 @@ func newRelayWithOptions(publicURL string, opts relayOptions) (*relay, error) {
 		pairLimiter:     newRateLimiter(20, time.Minute),
 		pairPollLimiter: newRateLimiter(90, time.Minute),
 		wsLimiter:       newRateLimiter(30, time.Minute),
+		shareLimiter:    newRateLimiter(60, time.Minute),
 		pools:           newRequestPools(true),
 		devices:         make(map[string]*desktop),
 
@@ -365,6 +368,11 @@ func (r *relay) devicePage(w http.ResponseWriter, req *http.Request) {
 	switch {
 	case path == "":
 		r.static(w, req, "index.html")
+	case path == "share/":
+		w.Header().Set("X-Robots-Tag", "noindex, nofollow")
+		r.static(w, req, "task-share.html")
+	case path == strings.TrimPrefix(shareProgressPath, "/"):
+		r.shareProgress(w, req, id, scope)
 	case strings.HasPrefix(path, "api/"):
 		w.Header().Set("Cache-Control", "no-store")
 		r.browser(w, req, id, scope)
@@ -1082,6 +1090,9 @@ func (r *relay) static(w http.ResponseWriter, req *http.Request, name string) {
 		"app/session-surfaces.js": "text/javascript; charset=utf-8",
 		"app/usage.js":            "text/javascript; charset=utf-8",
 		"auth-result.css":         "text/css; charset=utf-8",
+		"task-share.html":         "text/html; charset=utf-8",
+		"task-share.css":          "text/css; charset=utf-8",
+		"task-share.js":           "text/javascript; charset=utf-8",
 		"smart-teams.js":          "text/javascript; charset=utf-8", "smart-teams.css": "text/css; charset=utf-8",
 		"theme.js": "text/javascript; charset=utf-8", "qr-worker.js": "text/javascript; charset=utf-8", "vendor/jsqr.js": "text/javascript; charset=utf-8",
 		"i18n.json":            "application/json; charset=utf-8",

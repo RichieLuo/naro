@@ -53,6 +53,13 @@ pub(super) struct CodexQuotaReset {
 }
 
 #[derive(Default)]
+pub(super) struct RoutingImportDialog {
+    pub(super) json: String,
+    pub(super) error: Option<String>,
+    pub(super) pending: bool,
+}
+
+#[derive(Default)]
 pub(super) struct SettingsPage {
     pub(super) tab: ui::SettingsTab,
     pub(super) remote_file_access: bool,
@@ -69,6 +76,8 @@ pub(super) struct SettingsPage {
     pub(super) routing_timeout_text: String,
     pub(super) routing_global_error: Option<String>,
     pub(super) routing_group_error: Option<String>,
+    pub(super) routing_import: Option<RoutingImportDialog>,
+    pub(super) routing_feedback: Option<&'static str>,
     pub(super) routing_saving: bool,
     pub(super) routing_save_serial: u64,
     pub(super) routing_save_dirty: bool,
@@ -204,6 +213,12 @@ pub(super) enum ActionBody {
         conversation_count: usize,
     },
     Context,
+    TaskShare {
+        conversation_id: String,
+        settings: Option<crate::web::task_share::ShareSettings>,
+        title: String,
+        content: crate::service::task_share::ShareContent,
+    },
     TurnSettings(StartupDraft),
 }
 
@@ -215,18 +230,19 @@ impl ActionBody {
             Self::RenameProject { .. } => "重命名项目",
             Self::DeleteProject { .. } => "移除项目",
             Self::Context => "上下文用量",
+            Self::TaskShare { .. } => "任务分享",
             Self::TurnSettings(_) => "本轮设置",
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub(super) enum ConversationTab {
     Chat,
     Routing,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub(super) enum ConversationSide {
     Left,
     Right,
@@ -253,10 +269,13 @@ impl ConversationSide {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(super) struct ConversationTabs {
     pub(super) open: Vec<ConversationTab>,
     pub(super) active: ConversationTab,
     pub(super) routing_side: Option<ConversationSide>,
+    horizontal_ratio: Option<f32>,
+    vertical_ratio: Option<f32>,
 }
 
 impl Default for ConversationTabs {
@@ -265,11 +284,41 @@ impl Default for ConversationTabs {
             open: vec![ConversationTab::Chat, ConversationTab::Routing],
             active: ConversationTab::Chat,
             routing_side: None,
+            horizontal_ratio: None,
+            vertical_ratio: None,
         }
     }
 }
 
 impl ConversationTabs {
+    pub(super) fn is_default_layout(&self) -> bool {
+        self.open == [ConversationTab::Chat, ConversationTab::Routing]
+            && self.active == ConversationTab::Chat
+            && self.routing_side.is_none()
+            && self.horizontal_ratio.is_none()
+            && self.vertical_ratio.is_none()
+    }
+
+    pub(super) fn visible_panes(
+        &self,
+        routing_available: bool,
+    ) -> (ConversationTab, Option<ConversationSide>) {
+        if routing_available {
+            (self.active, self.routing_side)
+        } else {
+            // Routing history may still be loading. Only fall back for this frame.
+            (ConversationTab::Chat, None)
+        }
+    }
+
+    pub(super) fn split_ratio(&mut self, side: ConversationSide) -> &mut Option<f32> {
+        if side.horizontal() {
+            &mut self.horizontal_ratio
+        } else {
+            &mut self.vertical_ratio
+        }
+    }
+
     pub(super) fn dock(&mut self, tab: ConversationTab, side: ConversationSide) {
         self.active = tab;
         self.routing_side = Some(if tab == ConversationTab::Routing {
@@ -315,6 +364,7 @@ pub(super) struct View {
     pub(super) routing_mode: crate::routing::SessionRoutingMode,
     pub(super) routing_group_id: Option<String>,
     pub(super) conversation_tabs: ConversationTabs,
+    pub(super) reset_chat_scroll: bool,
     pub(super) preview_model_change: bool,
     pub(super) needs_model_reselect: Option<String>,
     pub(super) project_id: Option<String>,
@@ -466,6 +516,7 @@ impl View {
             routing_mode: crate::routing::SessionRoutingMode::Inherit,
             routing_group_id: None,
             conversation_tabs: ConversationTabs::default(),
+            reset_chat_scroll: true,
             preview_model_change: false,
             needs_model_reselect: None,
             project_id: None,
@@ -504,6 +555,13 @@ impl View {
             attachments: Vec::new(),
             local_files: Vec::new(),
             title: None,
+        }
+    }
+
+    pub(super) fn reopen_conversation_tab(&mut self, tab: ConversationTab) {
+        self.conversation_tabs.reopen(tab);
+        if tab == ConversationTab::Chat {
+            self.reset_chat_scroll = true;
         }
     }
 
@@ -569,6 +627,23 @@ impl View {
         }
         if let Some(model) = self.selection.model.as_deref() {
             return Some(model);
+        }
+        let routing = match &self.snapshot {
+            Some(snapshot) => snapshot.run.routing.as_ref(),
+            None => self
+                .transcript
+                .messages
+                .last()
+                .and_then(|entry| entry.routing.as_ref()),
+        };
+        if let Some(routing) = routing
+            && routing.enabled
+            && self.target_provider == routing.default_provider
+        {
+            return routing
+                .default_model
+                .as_deref()
+                .or_else(|| catalog?.default_model.as_deref());
         }
         let session_provider = self
             .session
@@ -657,12 +732,24 @@ impl View {
         self.project_id = Some(conversation.project_id.clone());
         self.provider = conversation.last_provider;
         if !self.target_provider_explicit {
-            let live_provider = self
-                .run_provider
-                .filter(|_| self.run.is_some() && self.snapshot.is_some());
-            self.target_provider = live_provider
-                .or_else(|| active.map(|run| run.provider))
-                .unwrap_or(conversation.last_provider);
+            let live = self
+                .snapshot
+                .as_ref()
+                .filter(|snapshot| self.run.as_deref() == Some(snapshot.run.id.as_str()))
+                .map(|snapshot| &snapshot.run);
+            self.target_provider = live.or(active).map_or_else(
+                || {
+                    conversation
+                        .default_provider
+                        .unwrap_or(conversation.last_provider)
+                },
+                |run| {
+                    run.routing
+                        .as_ref()
+                        .filter(|routing| routing.enabled)
+                        .map_or(run.provider, |routing| routing.default_provider)
+                },
+            );
         }
         changed_identity
     }
@@ -830,7 +917,24 @@ impl View {
         });
     }
 
+    pub(super) fn reconcile_saved_messages(
+        outgoing: &mut Vec<OutgoingMessage>,
+        history: &Transcript,
+    ) {
+        if outgoing.is_empty() {
+            return;
+        }
+        let completed: HashSet<_> = history
+            .messages
+            .iter()
+            .filter(|entry| entry.role == engine::Role::User)
+            .filter_map(|entry| entry.client_message_id)
+            .collect();
+        outgoing.retain(|message| !completed.contains(&message.id));
+    }
+
     pub(super) fn mark_missing_run(&mut self, run_id: &str, detail: &str) {
+        Self::reconcile_saved_messages(&mut self.outgoing, &self.transcript);
         for message in &mut self.outgoing {
             if message.run.as_deref() == Some(run_id) && message.failure.is_none() {
                 message.failure = Some(SendFailure::unconfirmed(detail.to_owned()));

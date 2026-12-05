@@ -162,6 +162,7 @@ enum Update {
     ProjectUpdated(u64, Result<NaroProject, String>),
     ProjectDeleted(u64, String, Result<(), String>),
     ConversationUpdated(u64, Result<NaroConversation, String>),
+    TaskShareUpdated(u64, Result<crate::web::task_share::ShareSettings, String>),
     ConversationDeleted(u64, String, Result<(), String>),
     CliImportScanned(u64, Provider, Result<CliImportScanResult, String>),
     CliImportCompleted(u64, Result<CliImportReport, String>),
@@ -210,6 +211,7 @@ enum Update {
     RoutingSettings(Result<crate::routing::RoutingSettingsPayload, String>),
     RoutingGlobalSaved(Result<crate::routing::RoutingSettingsPayload, String>),
     RoutingGroupSaved(u64, Result<crate::routing::RoutingSettingsPayload, String>),
+    RoutingGroupImported(Result<crate::routing::RoutingGroupImport, String>),
 }
 
 const SIDEBAR_PINS_KEY: &str = "sidebar_pins_v1";
@@ -522,6 +524,7 @@ impl eframe::App for Desktop {
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
         input::retain_viewport_size_while_minimized(input);
+        self.files.filter_input(ctx, input);
         self.chat_menu.filter_input(ctx, input);
     }
 
@@ -564,6 +567,7 @@ impl eframe::App for Desktop {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.remember_conversation_layout();
         self.model_catalogs.persist(storage);
         self.usage_cache.persist(storage);
         self.persist_sidebar_pins(storage);

@@ -2,6 +2,7 @@ pub mod auth;
 mod remote;
 mod reply;
 mod stream;
+pub(crate) mod task_share;
 
 use crate::{
     engine::{
@@ -565,6 +566,11 @@ fn routes(web: Web) -> Router {
         .route("/api/conversations", get(list_conversations))
         .route("/api/conversations/search", get(search_conversations))
         .route(
+            "/api/conversations/{id}/share",
+            get(task_share::settings).post(task_share::change).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(task_share::PROGRESS_PATH, get(task_share::progress))
+        .route(
             "/api/conversations/{id}",
             get(conversation_transcript)
                 .patch(update_conversation)
@@ -587,8 +593,16 @@ fn routes(web: Web) -> Router {
         .route("/api/routing", get(routing_settings).post(save_routing_settings))
         .route("/api/routing/global", axum::routing::patch(set_active_routing_group))
         .route(
+            "/api/routing/import",
+            post(import_routing_group).layer(DefaultBodyLimit::max(
+                crate::routing::MAX_GROUP_IMPORT_BYTES * 6 + 1024,
+            )),
+        )
+        .route(
             "/api/routing/groups/{id}",
-            axum::routing::put(upsert_routing_group).delete(delete_routing_group),
+            get(export_routing_group)
+                .put(upsert_routing_group)
+                .delete(delete_routing_group),
         )
         .route(
             "/api/permissions/{provider}",
@@ -779,6 +793,21 @@ async fn guard(State(web): State<Web>, mut request: Request, next: Next) -> Resp
     }
     let path = request.uri().path().to_owned();
     let is_api = path.starts_with("/api/");
+
+    // This exact route has its own capability; never grant it a RequestSource.
+    if path == task_share::PROGRESS_PATH {
+        let bridge_ok = request.headers().get(remote::BRIDGE_SECRET_HEADER)
+            .and_then(|value| value.to_str().ok()) == Some(web.bridge_secret.as_str());
+        if is_local_host || !bridge_ok {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        if !matches!(*method, Method::GET | Method::HEAD) {
+            return StatusCode::METHOD_NOT_ALLOWED.into_response();
+        }
+        let mut response = next.run(request).await;
+        response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return response;
+    }
 
     let source = if is_local_host {
         if is_api
@@ -1579,6 +1608,20 @@ async fn set_active_routing_group(
         })
     })
     .await
+}
+
+async fn import_routing_group(
+    State(web): State<Web>,
+    Json(json): Json<String>,
+) -> Result<Json<crate::routing::RoutingGroupImport>, ApiError> {
+    blocking(move || web.service.import_routing_group(&json)).await
+}
+
+async fn export_routing_group(
+    State(web): State<Web>,
+    Path(id): Path<String>,
+) -> Result<Json<crate::routing::RoutingGroupDocument>, ApiError> {
+    blocking(move || web.service.export_routing_group(&id)).await
 }
 
 #[derive(Deserialize)]

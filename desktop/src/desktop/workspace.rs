@@ -120,6 +120,16 @@ impl Workspace {
         }
     }
 
+    pub fn import_routing_group(
+        &self,
+        json: &str,
+    ) -> Result<crate::routing::RoutingGroupImport, String> {
+        match self {
+            Self::Local(service) => service.import_routing_group(json),
+            Self::Remote(remote) => remote.import_routing_group(json),
+        }
+    }
+
     pub fn set_active_routing_group(
         &self,
         active_group_id: Option<String>,

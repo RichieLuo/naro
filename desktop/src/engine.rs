@@ -310,6 +310,9 @@ pub struct Message {
     pub local_files: Vec<attachments::LocalAttachment>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
+    /// Present on user messages for successfully saved Naro turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_message_id: Option<uuid::Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<Provider>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -321,12 +324,14 @@ pub struct Message {
 }
 
 pub const HANDOFF_USER_MARKER: &str = "\n\n[用户最新消息]\n";
+pub(crate) const ROUTED_TASK_HEADER: &str = "[Naro 子任务路由]";
 
-pub fn strip_handoff_preamble(text: &str) -> &str {
-    if (text.starts_with("[Naro 跨引擎会话交接]") || text.starts_with("[Naro 跨引擎进展同步]"))
+pub fn strip_handoff_preamble(mut text: &str) -> &str {
+    while (text.starts_with("[Naro 跨引擎会话交接]") || text.starts_with("[Naro 跨引擎进展同步]")
+        || text.starts_with(ROUTED_TASK_HEADER))
         && let Some((_, rest)) = text.split_once(HANDOFF_USER_MARKER)
     {
-        return rest;
+        text = rest;
     }
     text
 }
@@ -339,6 +344,7 @@ impl Message {
             attachments: Vec::new(),
             local_files: Vec::new(),
             turn_id: None,
+            client_message_id: None,
             provider: None,
             model: None,
             routing: None,
@@ -697,13 +703,25 @@ pub(crate) fn validate_materials_request(request: &TurnRequest) -> Result<(), St
 }
 
 pub fn run(request: &TurnRequest, turn: &Turn<'_>) -> Result<(), String> {
+    run_with_history(request, turn, true)
+}
+
+pub(crate) fn run_routed_task(request: &TurnRequest, turn: &Turn<'_>) -> Result<(), String> {
+    run_with_history(request, turn, false)
+}
+
+fn run_with_history(
+    request: &TurnRequest,
+    turn: &Turn<'_>,
+    persist_history: bool,
+) -> Result<(), String> {
     if request.materials_only {
         materials::validate_request(request)?;
         require_helper_materials(request.provider)?;
     }
     match request.provider {
-        Provider::Codex => codex::run(request, turn),
-        Provider::Claude => claude::run(request, turn),
+        Provider::Codex => codex::run(request, turn, persist_history),
+        Provider::Claude => claude::run(request, turn, persist_history),
         Provider::Antigravity => antigravity::run(request, turn),
     }
 }

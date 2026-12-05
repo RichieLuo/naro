@@ -13,8 +13,8 @@ const HOVERED_LINK: &str = "egui_commonmark_backend hovered link";
 const HOVERED_FILE: &str = "chat menu hovered file";
 const MENU: &str = "chat context menu";
 
-#[derive(Default)]
 pub(super) struct ChatMenu {
+    id: Id,
     // Use the last drawn area, just like egui's own hit testing.
     target: Option<(Rect, LayerId)>,
     right_down: bool,
@@ -25,14 +25,32 @@ pub(super) struct ChatMenu {
     file: Option<PathBuf>,
 }
 
+impl Default for ChatMenu {
+    fn default() -> Self {
+        Self::new(MENU)
+    }
+}
+
 impl ChatMenu {
+    pub(super) fn new(id: &str) -> Self {
+        Self {
+            id: Id::new(id),
+            target: None,
+            right_down: false,
+            pressed: false,
+            released: false,
+            selection: LabelSelectionState::default(),
+            copy_requested: false,
+            file: None,
+        }
+    }
+
     pub(super) fn filter_input(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
         if input.viewport_id != egui::ViewportId::ROOT {
             return;
         }
         // egui starts a label selection on *any* pointer press over text and clears
         // it on presses elsewhere. Route chat right-clicks to the menu instead.
-        let id = Id::new(MENU);
         for event in &mut input.events {
             match *event {
                 egui::Event::PointerButton {
@@ -46,7 +64,7 @@ impl ChatMenu {
                 {
                     self.right_down = true;
                     self.pressed = true;
-                    Popup::close_id(ctx, id);
+                    Popup::close_id(ctx, self.id);
                     // Preserve pointer position so the hovered link is still available.
                     *event = egui::Event::PointerMoved(pos);
                 }
@@ -75,20 +93,20 @@ impl ChatMenu {
         self.pressed = false;
         self.released = false;
         self.copy_requested = false;
-        Popup::close_id(ctx, Id::new(MENU));
+        Popup::close_id(ctx, self.id);
     }
 
-    /// Call before drawing the conversation.
+    /// Call before drawing selectable Markdown.
     pub(super) fn begin(&mut self, ui: &Ui) {
         let ctx = ui.ctx();
-        self.target = Some((ui.max_rect(), ui.layer_id()));
+        self.target = Some((ui.max_rect().intersect(ui.clip_rect()), ui.layer_id()));
         ctx.data_mut(|data| {
             data.remove::<String>(Id::new(HOVERED_LINK));
             data.remove::<PathBuf>(Id::new(HOVERED_FILE));
         });
         // egui may clear the live selection on a press on the menu. Restore it
         // before the next paint, or when processing the menu's copy request.
-        if std::mem::take(&mut self.copy_requested) || Popup::is_id_open(ctx, Id::new(MENU)) {
+        if std::mem::take(&mut self.copy_requested) || Popup::is_id_open(ctx, self.id) {
             let plugin = ctx.plugin::<LabelSelectionState>();
             let mut live = plugin.lock();
             if !live.has_selection() {
@@ -100,10 +118,9 @@ impl ChatMenu {
         }
     }
 
-    /// Call after drawing the conversation. Returns a local file the user asked to open.
+    /// Call after drawing selectable Markdown. Returns a local file the user asked to open.
     pub(super) fn show(&mut self, ui: &Ui) -> Option<PathBuf> {
         let ctx = ui.ctx();
-        let id = Id::new(MENU);
         if std::mem::take(&mut self.pressed) {
             self.file = ctx.data(|data| data.get_temp::<PathBuf>(Id::new(HOVERED_FILE)));
         }
@@ -111,6 +128,7 @@ impl ChatMenu {
         if open.is_some() {
             self.selection = ctx.plugin::<LabelSelectionState>().lock().clone();
         }
+        let id = self.id;
         let mut action = None;
         Popup::new(id, ctx.clone(), PopupAnchor::PointerFixed, ui.layer_id())
             .kind(PopupKind::Menu)

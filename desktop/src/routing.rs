@@ -8,6 +8,11 @@ pub const MAX_CLASSIFIER_TIMEOUT_MS: u64 = 60_000;
 pub const MAX_GROUPS: usize = 32;
 pub const MAX_RULES: usize = 64;
 pub const MAX_CUSTOM_INTENTS: usize = 64;
+pub const MAX_GROUP_IMPORT_BYTES: usize = 256 * 1024;
+const GROUP_DOCUMENT_KIND: &str = "routing-group";
+const GROUP_DOCUMENT_VERSION: u32 = 1;
+pub(crate) const MAX_ROUTED_TASKS: usize = 4;
+pub(crate) const MAX_COMPOUND_PROMPT_BYTES: usize = 24 * 1024;
 
 fn default_true() -> bool {
     true
@@ -155,6 +160,8 @@ pub struct RoutingGroup {
     pub id: String,
     pub name: String,
     #[serde(default)]
+    pub split_tasks: bool,
+    #[serde(default)]
     pub classifier: ClassifierConfig,
     #[serde(default)]
     pub rules: Vec<RoutingRule>,
@@ -165,6 +172,7 @@ impl Default for RoutingGroup {
         Self {
             id: "default".into(),
             name: "默认路由组".into(),
+            split_tasks: false,
             classifier: ClassifierConfig::default(),
             rules: Vec::new(),
         }
@@ -285,6 +293,54 @@ impl RoutingGroup {
     }
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RoutingGroupDocument {
+    naro: String,
+    version: u32,
+    group: RoutingGroup,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct RoutingGroupImport {
+    pub group_id: String,
+    pub config: RoutingConfig,
+}
+
+impl RoutingGroupDocument {
+    fn new(group: RoutingGroup) -> Self {
+        Self {
+            naro: GROUP_DOCUMENT_KIND.into(),
+            version: GROUP_DOCUMENT_VERSION,
+            group,
+        }
+    }
+}
+
+impl RoutingGroup {
+    pub fn export_json(&self) -> Result<String, String> {
+        serde_json::to_string_pretty(&self.export_document()?)
+            .map_err(|_| "无法导出路由组 JSON。".into())
+    }
+
+    pub(crate) fn export_document(&self) -> Result<RoutingGroupDocument, String> {
+        let mut group = self.clone();
+        group.validate_and_normalize()?;
+        group.inline_custom_intents();
+        Ok(RoutingGroupDocument::new(group))
+    }
+
+    fn inline_custom_intents(&mut self) {
+        // The rule already contains the label and description. Custom intent IDs
+        // belong to the original workspace and must not link to another one.
+        for rule in &mut self.rules {
+            if rule.preset_id.as_deref().is_some_and(|id| find_preset(id).is_none()) {
+                rule.preset_id = None;
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct RoutingConfig {
     /// Globally active routing group ID. `None` means global routing is off.
@@ -308,12 +364,48 @@ pub enum ResolvedSessionRouting<'a> {
 }
 
 impl RoutingConfig {
+    pub fn import_group_json(&mut self, json: &str) -> Result<String, String> {
+        if json.len() > MAX_GROUP_IMPORT_BYTES {
+            return Err("路由组 JSON 不能超过 256 KiB。".into());
+        }
+        // Read the header first so other formats and future versions get a
+        // useful error even when their group shape doesn't match this version.
+        #[derive(Deserialize)]
+        struct Header {
+            naro: Option<String>,
+            version: Option<u32>,
+        }
+        let json = json.strip_prefix('\u{feff}').unwrap_or(json);
+        let header: Header = serde_json::from_str(json)
+            .map_err(|_| "路由组 JSON 格式无效。".to_owned())?;
+        if header.naro.as_deref() != Some(GROUP_DOCUMENT_KIND) {
+            return Err("请选择 Naro 的路由组 JSON。".into());
+        }
+        if header.version != Some(GROUP_DOCUMENT_VERSION) {
+            return Err("不支持此路由组 JSON 版本。".into());
+        }
+        let RoutingGroupDocument { mut group, .. } = serde_json::from_str(json)
+            .map_err(|error| format!("路由组 JSON 字段无效：{error}"))?;
+        if self.groups.len() >= MAX_GROUPS {
+            return Err(format!("最多支持配置 {MAX_GROUPS} 个路由组。"));
+        }
+        group.validate_and_normalize()?;
+        group.inline_custom_intents();
+        while matches!(group.id.as_str(), "." | "..") || self.group(&group.id).is_some() {
+            group.id = format!("group-{}", uuid::Uuid::new_v4().simple());
+        }
+        let id = group.id.clone();
+        self.groups.push(group);
+        Ok(id)
+    }
+
     pub fn validate_and_normalize(&mut self) -> Result<(), String> {
         // Automatic migration from legacy single-group config files / payloads.
         if self.groups.is_empty() && (self.classifier.is_some() || !self.rules.is_empty()) {
             self.groups.push(RoutingGroup {
                 id: "default".into(),
                 name: "默认路由组".into(),
+                split_tasks: false,
                 classifier: self.classifier.take().unwrap_or_default(),
                 rules: std::mem::take(&mut self.rules),
             });
@@ -518,6 +610,58 @@ pub struct TurnRoutingDecision {
     pub classifier_usage: Option<ClassifierUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<RoutedTask>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct IntentRoutingTarget {
+    pub outcome: RoutingOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule_label: Option<String>,
+    pub provider: Provider,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RoutedTask {
+    pub task: String,
+    #[serde(flatten)]
+    pub target: IntentRoutingTarget,
+    /// One-based positions of prerequisite tasks in this decision.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<usize>,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<RoutedTaskStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reported_model: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoutedTaskStatus {
+    Running,
+    Complete,
+    Failed,
+    Interrupted,
+    Blocked,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct ClassifiedTask {
+    pub task: String,
+    pub rule_id: String,
+    #[serde(default)]
+    pub depends_on: Option<Vec<usize>>,
+    #[serde(default)]
+    pub read_only: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -572,6 +716,79 @@ pub struct RoutingSettingsPayload {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_json_round_trip_preserves_rules_and_does_not_overwrite_or_activate() {
+        let mut config: RoutingConfig = serde_json::from_value(serde_json::json!({
+            "active_group_id": "smart-split",
+            "groups": [{
+                "id": "smart-split", "name": "难易分流-GPT", "split_tasks": true,
+                "classifier": {"provider": "codex", "model": "gpt-5.4-mini", "timeout_ms": 8000},
+                "rules": [
+                    {"id": "compact", "kind": "event", "preset_id": "compact_context",
+                     "label": "", "provider": "codex", "model": "gpt-5.4-mini"},
+                    {"id": "review", "kind": "intent", "preset_id": "custom-review",
+                     "label": "代码审查", "description": "只检查代码，不做改动。",
+                     "provider": "claude", "model": "custom-model-not-in-catalog", "enabled": false}
+                ]
+            }],
+            "custom_intents": [{"id": "custom-review", "label": "工作区意图"}]
+        })).unwrap();
+        config.validate_and_normalize().unwrap();
+        let original = config.groups[0].clone();
+        let json = original.export_json().unwrap();
+        let document: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(document["naro"], "routing-group");
+        assert_eq!(document["version"], 1);
+        assert!(document.get("active_group_id").is_none());
+        assert!(document.get("custom_intents").is_none());
+
+        let mut expected = original.clone();
+        expected.rules[1].preset_id = None;
+        let mut fresh = RoutingConfig::default();
+        assert_eq!(fresh.import_group_json(&format!("\u{feff}{json}")).unwrap(), original.id);
+        assert_eq!(fresh.groups, [expected.clone()]);
+        assert!(fresh.active_group().is_none());
+        assert!(fresh.custom_intents.is_empty());
+
+        let id = config.import_group_json(&json).unwrap();
+        assert_ne!(id, original.id);
+        assert_eq!(config.active_group(), Some(&original));
+        assert_eq!(config.custom_intents.len(), 1);
+        expected.id = id;
+        assert_eq!(config.groups[1], expected);
+    }
+
+    #[test]
+    fn group_json_errors_leave_configuration_unchanged() {
+        let group = RoutingGroup::default();
+        let mut config = RoutingConfig {
+            active_group_id: Some(group.id.clone()),
+            groups: vec![group.clone()],
+            ..Default::default()
+        };
+        let before = config.clone();
+        for invalid in [
+            "{",
+            r#"{"magpie":"routing-group","version":1,"group":{}}"#,
+            r#"{"naro":"routing-group","version":2,"group":{}}"#,
+            r#"{"naro":"routing-group","version":1,"group":{"id":"bad","name":" "}}"#,
+            r#"{"naro":"routing-group","version":1,"group":{"id":"bad","name":"Test","classifier":{"provider":"typesafe"}}}"#,
+        ] {
+            assert!(config.import_group_json(invalid).is_err(), "{invalid}");
+            assert_eq!(config, before);
+        }
+        assert!(config.import_group_json(&" ".repeat(MAX_GROUP_IMPORT_BYTES + 1)).is_err());
+        assert_eq!(config, before);
+
+        config.groups = (0..MAX_GROUPS).map(|index| RoutingGroup {
+            id: format!("group-{index}"),
+            ..group.clone()
+        }).collect();
+        let before = config.clone();
+        assert!(config.import_group_json(&group.export_json().unwrap()).is_err());
+        assert_eq!(config, before);
+    }
 
     #[test]
     fn detects_compact_known_event() {
@@ -645,6 +862,7 @@ mod tests {
         multi.groups.push(RoutingGroup {
             id: "fast".into(),
             name: "省钱组".into(),
+            split_tasks: false,
             classifier: ClassifierConfig {
                 provider: Some(Provider::Codex),
                 model: Some("gpt-6.1-terra".into()),

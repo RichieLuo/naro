@@ -1,3 +1,5 @@
+use crate::routing::{ResolvedSessionRouting, RoutingConfig, RoutingGroup, SessionRoutingMode};
+
 use super::*;
 
 impl Desktop {
@@ -91,6 +93,7 @@ impl Desktop {
                         spacing.button_padding.x = 8.;
                         self.composer_attachments(ui, editor_id);
                         self.permission_settings(ui, busy);
+                        self.composer_routing_indicator(ui);
                         // Smart Teams / Orchestration button hidden in this version.
                     });
 
@@ -145,6 +148,24 @@ impl Desktop {
                 .on_hover_text(note);
             }
         });
+    }
+
+    fn composer_routing_indicator(&self, ui: &mut Ui) {
+        let label = Language::in_ui(ui).text("路由组");
+        let description = match self.routing_config.resolve_group(
+            self.view.routing_mode,
+            self.view.routing_group_id.as_deref(),
+        ) {
+            ResolvedSessionRouting::Disabled => return,
+            ResolvedSessionRouting::Active(group) => format!("{label} · {}", group.name),
+            ResolvedSessionRouting::MissingGroup { .. } => label.to_owned(),
+        };
+        let (rect, response) = ui.allocate_exact_size(vec2(28., 34.), egui::Sense::hover());
+        Icon::Routing.paint(ui.painter(), rect.center(), Palette::of(ui).accent);
+        response.widget_info(|| {
+            WidgetInfo::labeled(WidgetType::Image, response.enabled(), &description)
+        });
+        response.on_hover_text(description);
     }
 
     pub(super) fn compose_editor(&mut self, ui: &mut Ui, id: egui::Id, max_height: f32) {
@@ -341,34 +362,26 @@ impl Desktop {
                 .flatten()
         });
         let speed_button_width = 36.;
-        let active_routing_group = self.effective_routing_group().map(|g| g.name.clone());
-        let mut summary: Vec<String> = Vec::new();
-        if let Some(group_name) = &active_routing_group {
-            summary.push(format!("{}: {group_name}", language.text("路由")));
-        }
-        summary.push(
-            selected
-                .map(|model| model.label.as_str())
-                .or(model_id.as_deref())
-                .unwrap_or(if pending && catalog.is_none() {
-                    language.text("正在读取模型…")
-                } else if self.view.needs_model_reselect.is_some() {
-                    language.text("请重新选择模型")
-                } else {
-                    language.text("选择模型")
-                })
-                .to_owned(),
-        );
+        let label = selected
+            .map(|model| model.label.as_str())
+            .or(model_id.as_deref())
+            .unwrap_or(if pending && catalog.is_none() {
+                language.text("正在读取模型…")
+            } else if self.view.needs_model_reselect.is_some() {
+                language.text("请重新选择模型")
+            } else {
+                language.text("选择模型")
+            });
         let selected_effort = selected.and_then(|model| {
             let effort = self.conversation_preferences.selected_effort(
                 &conversation, &self.view, &model.id, catalog,
             );
             model.reasoning_choice(effort)
         });
-        if let Some(effort) = selected_effort {
-            summary.push(language.text(&effort.label).to_owned());
-        }
-        let caption = summary.join(" · ");
+        let caption = match selected_effort {
+            Some(effort) => format!("{label} · {}", language.text(&effort.label)),
+            None => label.to_owned(),
+        };
         let description = language.format("模型设置 · {summary}", &[("summary", &caption)]);
         let mut atoms = egui::Atoms::new(RichText::new(&caption).color(palette.muted).size(12.5));
         atoms.push_right(Icon::Down.atom());
@@ -461,6 +474,7 @@ impl Desktop {
         let dropdown_was_open = ui.data(|d| d.get_temp::<bool>(dropdown_id).unwrap_or(false));
         let routing_dropdown_was_open =
             ui.data(|d| d.get_temp::<bool>(routing_dropdown_id).unwrap_or(false));
+        let mut routing_dropdown_opened = false;
         let close_behavior = if dropdown_was_open || routing_dropdown_was_open {
             egui::PopupCloseBehavior::IgnoreClicks
         } else {
@@ -622,116 +636,26 @@ impl Desktop {
                     });
                 });
                 ui.add_space(4.);
-                let global_active = self.routing_config.active_group();
-                let global_label = global_active
-                    .map(|g| format!("跟随全局（{}）", g.name))
-                    .unwrap_or_else(|| "关闭（跟随全局）".into());
-                let current_routing_label = match self.view.routing_mode {
-                    crate::routing::SessionRoutingMode::Inherit => global_label.clone(),
-                    crate::routing::SessionRoutingMode::Off => {
-                        if global_active.is_some() {
-                            "本会话关闭".into()
-                        } else {
-                            global_label.clone()
-                        }
-                    }
-                    crate::routing::SessionRoutingMode::Group => self
-                        .view
-                        .routing_group_id
-                        .as_deref()
-                        .and_then(|id| self.routing_config.group(id))
-                        .map(|g| format!("专属：{}", g.name))
-                        .or_else(|| {
-                            self.routing_config
-                                .active_group()
-                                .or_else(|| self.routing_config.groups.first())
-                                .map(|g| format!("专属：{}", g.name))
-                        })
-                        .unwrap_or_else(|| "专属：未找到路由组".into()),
-                };
                 let mut routing_dropdown_open =
                     ui.data(|d| d.get_temp::<bool>(routing_dropdown_id).unwrap_or(false));
                 if dropdown_open && routing_dropdown_open {
                     routing_dropdown_open = false;
                 }
-                let mut routing_options: Vec<(
-                    String,
-                    crate::routing::SessionRoutingMode,
-                    Option<String>,
-                    bool,
-                )> = Vec::new();
-                if global_active.is_some() {
-                    routing_options.push((
-                        global_label.clone(),
-                        crate::routing::SessionRoutingMode::Inherit,
-                        None,
-                        self.view.routing_mode == crate::routing::SessionRoutingMode::Inherit,
-                    ));
-                    routing_options.push((
-                        language.text("本会话关闭").to_owned(),
-                        crate::routing::SessionRoutingMode::Off,
-                        None,
-                        self.view.routing_mode == crate::routing::SessionRoutingMode::Off,
-                    ));
-                } else {
-                    routing_options.push((
-                        global_label.clone(),
-                        crate::routing::SessionRoutingMode::Inherit,
-                        None,
-                        self.view.routing_mode != crate::routing::SessionRoutingMode::Group,
-                    ));
-                }
-                let separator_before = routing_options.len();
-                for group in &self.routing_config.groups {
-                    let selected = self.view.routing_mode
-                        == crate::routing::SessionRoutingMode::Group
-                        && self.view.routing_group_id.as_deref() == Some(group.id.as_str());
-                    let label = format!(
-                        "专属：{}（{} 条规则）",
-                        group.name,
-                        group.rules.iter().filter(|r| r.enabled).count()
-                    );
-                    routing_options.push((
-                        label,
-                        crate::routing::SessionRoutingMode::Group,
-                        Some(group.id.clone()),
-                        selected,
-                    ));
-                }
                 if let Some(chosen) = routing_group_dropdown(
                     ui,
                     routing_dropdown_id,
                     &mut routing_dropdown_open,
-                    &current_routing_label,
-                    &routing_options,
-                    separator_before,
+                    &self.routing_config,
+                    self.view.routing_mode,
+                    self.view.routing_group_id.as_deref(),
                 ) {
                     updated_routing = Some(chosen);
                 }
                 if routing_dropdown_open {
+                    routing_dropdown_opened = !routing_dropdown_was_open;
                     ui.data_mut(|d| d.insert_temp(dropdown_id, false));
                 }
                 ui.data_mut(|d| d.insert_temp(routing_dropdown_id, routing_dropdown_open));
-                ui.add_space(3.);
-                let hint = if let crate::routing::ResolvedSessionRouting::Active(group) =
-                    self.routing_config.resolve_group(
-                        self.view.routing_mode,
-                        self.view.routing_group_id.as_deref(),
-                    )
-                {
-                    format!(
-                        "当前生效「{}」（{} 条启用规则）；未匹配、失败或不可用时回到上方默认模型。",
-                        group.name,
-                        group.rules.iter().filter(|r| r.enabled).count()
-                    )
-                } else {
-                    language
-                        .text("当前未启用路由，直接使用上方默认引擎与模型。")
-                        .to_owned()
-                };
-                ui.add(
-                    egui::Label::new(RichText::new(hint).color(palette.muted).size(11.5)).wrap(),
-                );
             });
         if let Some(option) = next_provider {
             ui.data_mut(|d| {
@@ -766,7 +690,14 @@ impl Desktop {
         if opening || refresh {
             self.load_models(ctx, provider, refresh);
         }
-        if opening {
+        if self.remote.is_none() && (opening || routing_dropdown_opened) {
+            if let Ok(config) = crate::settings::task_routing_config()
+                && self.routing_config != config
+            {
+                self.routing_config = config;
+                ctx.request_repaint();
+            }
+        } else if opening {
             self.load_routing_settings(ctx);
         }
         if let Some((mode, group_id)) = updated_routing {
@@ -1076,22 +1007,49 @@ pub(super) fn model_dropdown(
     chosen
 }
 
-fn routing_group_dropdown(
+pub(super) fn routing_group_dropdown(
     ui: &mut Ui,
     id: egui::Id,
     open: &mut bool,
-    selected_label: &str,
-    options: &[(
-        String,
-        crate::routing::SessionRoutingMode,
-        Option<String>,
-        bool,
-    )],
-    separator_before: usize,
-) -> Option<(crate::routing::SessionRoutingMode, Option<String>)> {
+    config: &RoutingConfig,
+    mode: SessionRoutingMode,
+    group_id: Option<&str>,
+) -> Option<(SessionRoutingMode, Option<String>)> {
     let palette = Palette::of(ui);
+    let language = Language::in_ui(ui);
+    let global_group = config.active_group();
+    let inherit_label = global_group.map_or_else(
+        || language.text("关闭（跟随全局）").to_owned(),
+        |group| language.format("跟随全局（{group}）", &[("group", &group.name)]),
+    );
+    let off_label = language.text("本会话关闭");
+    let off_selected = mode == SessionRoutingMode::Off && global_group.is_some();
+    let inherit_selected = mode != SessionRoutingMode::Group && !off_selected;
+    let (dedicated_group, missing_label) = if mode == SessionRoutingMode::Group {
+        match config.resolve_group(mode, group_id) {
+            ResolvedSessionRouting::Active(group) => (Some(group), None),
+            ResolvedSessionRouting::MissingGroup { group_id } => (
+                None,
+                Some(language.format("{group}（已删除）", &[("group", &group_id)])),
+            ),
+            ResolvedSessionRouting::Disabled => {
+                (None, Some(language.text("未找到路由组").to_owned()))
+            }
+        }
+    } else {
+        (None, None)
+    };
+    let selected_label = if let Some(group) = dedicated_group {
+        routing_group_label(language, group)
+    } else if let Some(label) = &missing_label {
+        label.clone()
+    } else if off_selected {
+        off_label.to_owned()
+    } else {
+        inherit_label.clone()
+    };
     let mut atoms = egui::Atoms::new((
-        RichText::new(selected_label).color(palette.ink),
+        RichText::new(&selected_label).color(palette.ink),
         Atom::grow(),
     ));
     atoms.push_right(Icon::Down.atom());
@@ -1112,29 +1070,32 @@ fn routing_group_dropdown(
     let mut chosen = None;
     if *open {
         let screen = ui.ctx().content_rect();
-        let estimated_height = (options.len() as f32 * 33. + 18.).min(220.);
-        let space_below = (screen.bottom() - trigger_rect.bottom() - 8.).max(0.);
-        let space_above = (trigger_rect.top() - screen.top() - 8.).max(0.);
-        let (menu_pos, max_height) = if space_below >= estimated_height || space_below >= space_above
+        let max_menu_height = 220.;
+        let choices = config.groups.len()
+            + 1
+            + usize::from(global_group.is_some())
+            + usize::from(missing_label.is_some());
+        let estimated_height = (choices as f32 * 33. + 14.).min(max_menu_height);
+        let space_below = (screen.bottom() - trigger_rect.bottom() - 12.).max(0.);
+        let space_above = (trigger_rect.top() - screen.top() - 12.).max(0.);
+        let (menu_pos, pivot, space) = if space_below >= estimated_height || space_below >= space_above
         {
             (
-                egui::pos2(trigger_rect.left(), trigger_rect.bottom() + 4.),
-                space_below.min(220.).max(90.),
+                trigger_rect.left_bottom() + vec2(0., 4.),
+                egui::Align2::LEFT_TOP,
+                space_below,
             )
         } else {
-            let max_h = space_above.min(220.).max(90.);
-            let height = estimated_height.min(max_h);
             (
-                egui::pos2(
-                    trigger_rect.left(),
-                    (trigger_rect.top() - height - 4.).max(screen.top() + 4.),
-                ),
-                max_h,
+                trigger_rect.left_top() - vec2(0., 4.),
+                egui::Align2::LEFT_BOTTOM,
+                space_above,
             )
         };
         let menu_width = (trigger_rect.width() - 8.).max(0.);
         let area = egui::Area::new(id.with("menu"))
             .order(egui::Order::Foreground)
+            .pivot(pivot)
             .fixed_pos(menu_pos)
             .constrain_to(screen)
             .show(ui.ctx(), |ui| {
@@ -1143,19 +1104,33 @@ fn routing_group_dropdown(
                         ui.set_width(menu_width);
                         egui::ScrollArea::vertical()
                             .scroll_source(SCROLL_SOURCE)
-                            .max_height(max_height)
+                            .max_height(space.clamp(38., max_menu_height))
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
-                                for (idx, (label, mode, group_id, active)) in
-                                    options.iter().enumerate()
+                                if model_row(ui, &inherit_label, inherit_selected) {
+                                    chosen = Some((SessionRoutingMode::Inherit, None));
+                                    *open = false;
+                                }
+                                if global_group.is_some() && model_row(ui, off_label, off_selected)
                                 {
-                                    if idx == separator_before && idx > 0 {
-                                        ui.separator();
-                                    }
-                                    if model_row(ui, label, *active) {
-                                        chosen = Some((*mode, group_id.clone()));
+                                    chosen = Some((SessionRoutingMode::Off, None));
+                                    *open = false;
+                                }
+                                if !config.groups.is_empty() || missing_label.is_some() {
+                                    ui.separator();
+                                }
+                                for group in &config.groups {
+                                    let label = routing_group_label(language, group);
+                                    let selected = dedicated_group
+                                        .is_some_and(|current| current.id == group.id);
+                                    if model_row(ui, &label, selected) {
+                                        chosen =
+                                            Some((SessionRoutingMode::Group, Some(group.id.clone())));
                                         *open = false;
                                     }
+                                }
+                                if let Some(label) = &missing_label && model_row(ui, label, true) {
+                                    *open = false;
                                 }
                             });
                     })
@@ -1176,6 +1151,14 @@ fn routing_group_dropdown(
         }
     }
     chosen
+}
+
+fn routing_group_label(language: Language, group: &RoutingGroup) -> String {
+    let count = group.rules.iter().filter(|rule| rule.enabled).count();
+    language.format(
+        "{group}（{count} 条规则）",
+        &[("group", &group.name), ("count", &count.to_string())],
+    )
 }
 
 pub(super) fn model_row(ui: &mut Ui, label: &str, selected: bool) -> bool {

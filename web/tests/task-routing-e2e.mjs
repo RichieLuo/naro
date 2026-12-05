@@ -12,7 +12,8 @@ const publicRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".
 const catalogs = {
   codex: {
     models: [
-      {id: "gpt-5.4", label: "GPT-5.4"},
+      {id: "gpt-5.4", label: "GPT-5.4", reasoning_efforts: [{id: "medium", label: "中"}],
+        default_reasoning_effort: "medium", fast_mode: true, default_fast_mode: false},
       {id: "gpt-5.4-mini", label: "GPT-5.4 Mini"},
     ],
     default_model: "gpt-5.4",
@@ -48,12 +49,13 @@ before(async () => { browser = await chromium.launch({headless: true, channel: "
 after(async () => { await browser?.close(); });
 
 test("Web moves and closes conversation tabs with shared chat and routing state", async t => {
-  const requests = {routingGlobal: [], routingUpserts: [], routingDeletes: [], patches: [], runs: [], reads: []};
+  const requests = {routingGlobal: [], routingUpserts: [], routingDeletes: [], routingImports: [], patches: [], runs: [], reads: []};
   const firstRun = Promise.withResolvers();
+  const finishFirstRun = Promise.withResolvers();
   let unreadReply = null;
   let routingConfig = {
     active_group_id: null,
-    groups: [],
+    groups: [{id: "default", name: "GPT省Token路由", rules: []}],
     custom_intents: [],
   };
   const project = {id: "proj-1", name: "naro-link", root_path: "/work/repo", pinned: false, archived: false, created_at: 1, updated_at: 1};
@@ -112,7 +114,28 @@ test("Web moves and closes conversation tabs with shared chat and routing state"
       routingConfig.active_group_id = body.active_group_id || null;
       return send({config: routingConfig, presets});
     }
+    if (route === "/api/routing/import" && req.method === "POST") {
+      requests.routingImports.push(body);
+      let document;
+      try { document = JSON.parse(body); }
+      catch { return send({error: "路由组 JSON 格式无效。"}, 400); }
+      assert.equal(document.naro, "routing-group");
+      assert.equal(document.version, 1);
+      const group = {...document.group};
+      if (routingConfig.groups.some(existing => existing.id === group.id)) {
+        group.id = `imported-${requests.routingImports.length}`;
+      }
+      routingConfig.groups.push(group);
+      return send({config: routingConfig, group_id: group.id});
+    }
     const groupMatch = route.match(/^\/api\/routing\/groups\/([^/]+)$/);
+    if (groupMatch && req.method === "GET") {
+      const group = structuredClone(routingConfig.groups.find(g => g.id === decodeURIComponent(groupMatch[1])));
+      for (const rule of group.rules) {
+        if (!presets.some(p => p.id === rule.preset_id)) delete rule.preset_id;
+      }
+      return send({naro: "routing-group", version: 1, group});
+    }
     if (groupMatch && req.method === "PUT") {
       requests.routingUpserts.push(body);
       if (Array.isArray(body.custom_intents)) {
@@ -163,36 +186,43 @@ test("Web moves and closes conversation tabs with shared chat and routing state"
           ? routingConfig.groups.find(g => g.id === body.routing_group_id) || routingConfig.groups[0]
           : routingConfig.groups.find(g => g.id === routingConfig.active_group_id) || null;
       const isFallback = body.prompt.includes("fallback");
-      const hardRule = activeGroup?.rules?.find(r => r.label === "难题") || activeGroup?.rules?.[0];
+      const event = body.prompt.startsWith("Compact context") ? "compact_context" : null;
+      const rule = activeGroup?.rules?.find(r => event ? r.event === event : r.label === "难题");
+      const defaultProvider = body.provider;
+      const defaultModel = body.model ?? conversation.default_model;
       const routing = !activeGroup
         ? null
         : isFallback
           ? {
             enabled: true, outcome: "classifier_timeout",
             group_id: activeGroup.id, group_name: activeGroup.name,
-            selected_provider: "codex", selected_model: "gpt-5.4",
-            default_provider: "codex", default_model: "gpt-5.4",
+            selected_provider: defaultProvider, selected_model: defaultModel,
+            default_provider: defaultProvider, default_model: defaultModel,
             classifier_provider: "codex", classifier_model: "gpt-5.4-mini",
             classifier_duration_ms: 12000, fallback_reason: "意图判断超时，已回退到默认模型",
           }
           : {
-            enabled: true, outcome: "matched",
+            enabled: true, outcome: event ? "direct_event" : "matched", event,
             group_id: activeGroup.id, group_name: activeGroup.name,
-            rule_id: hardRule?.id || "r-hard", rule_label: hardRule?.label || "难题",
-            selected_provider: hardRule?.provider || "claude", selected_model: hardRule?.model || "claude-opus-4-6",
-            default_provider: "codex", default_model: "gpt-5.4",
+            rule_id: rule?.id || "r-hard", rule_label: rule?.label || "难题",
+            selected_provider: rule?.provider || "claude", selected_model: rule?.model || "claude-opus-4-6",
+            default_provider: defaultProvider, default_model: defaultModel,
             classifier_provider: "codex", classifier_model: "gpt-5.4-mini",
             classifier_duration_ms: 420,
           };
-      const execProvider = routing ? routing.selected_provider : "codex";
-      const execModel = routing ? routing.selected_model : "gpt-5.4";
+      if (routing?.outcome === "matched" && activeGroup.split_tasks) {
+        routing.tasks = [
+          {task: "Read project notes", status: "complete", outcome: "matched", rule_id: "r-read", rule_label: "读文件、查数据", provider: "codex", model: "gpt-5.4-mini"},
+          {task: "design multi-engine architecture", status: "complete", outcome: "matched", rule_id: routing.rule_id, rule_label: "难题", provider: routing.selected_provider, model: routing.selected_model, depends_on: [1]},
+          {task: "Look up official docs", status: "complete", outcome: "matched", rule_id: "r-web", rule_label: "查询网页", provider: "codex", model: "gpt-5.4-mini"},
+        ];
+      }
+      const execProvider = routing?.selected_provider ?? defaultProvider;
+      const execModel = routing?.selected_model ?? defaultModel;
       conversation.last_provider = execProvider;
       conversation.last_model = execModel;
-      transcriptMessages = [
-        ...transcriptMessages,
-        {role: "user", text: body.prompt, provider: execProvider, model: execModel, routing},
-        {role: "assistant", text: `Reply from ${execProvider}/${execModel}`, provider: execProvider, model: execModel, routing},
-      ];
+      conversation.default_provider = defaultProvider;
+      conversation.default_model = defaultModel;
       const snap = {
         id: "run-" + requests.runs.length,
         client_message_id: body.client_message_id,
@@ -213,11 +243,31 @@ test("Web moves and closes conversation tabs with shared chat and routing state"
         follow_ups: [],
         replies: [{after: null, text: `Reply from ${execProvider}/${execModel}`, work: {}, rendered: {}, provider: execProvider, model: execModel, routing}],
       };
-      runsById.set(snap.id, snap);
+      const saveCompletion = () => {
+        transcriptMessages = [
+          ...transcriptMessages,
+          {role: "user", text: body.prompt, client_message_id: body.client_message_id, provider: execProvider, model: execModel, routing},
+          {role: "assistant", text: snap.output, provider: execProvider, model: execModel, routing},
+        ];
+        runsById.set(snap.id, snap);
+        if (first) {
+          unreadReply = {provider: execProvider, run_id: snap.id, conversation_id: conversation.id,
+            title: conversation.title, unread_reply: snap.id};
+        }
+      };
       if (first) {
-        unreadReply = {provider: execProvider, run_id: snap.id, conversation_id: conversation.id,
-          title: conversation.title, unread_reply: snap.id};
+        const activeRouting = {...routing, tasks: routing.tasks.map(task => ({...task,
+          status: task.depends_on?.length ? null : "running",
+        }))};
+        const work = {steps: [{id: "route-tool", kind: "tool", status: "running", text: "Read project notes"}]};
+        const active = {...snap, routing: activeRouting, initial_routing: activeRouting,
+          status: "running", activity: "正在使用工具", output: "", work,
+          replies: [{...snap.replies[0], text: "", work, routing: activeRouting}]};
+        runsById.set(snap.id, active);
+        void finishFirstRun.promise.then(saveCompletion);
+        return send(active);
       }
+      saveCompletion();
       return send(snap);
     }
     const eventsMatch = route.match(/^\/api\/runs\/([^/]+)\/events$/);
@@ -225,6 +275,10 @@ test("Web moves and closes conversation tabs with shared chat and routing state"
       const snap = runsById.get(eventsMatch[1]);
       res.writeHead(200, {"Content-Type": "text/event-stream", "Cache-Control": "no-store"});
       if (snap) res.write("event: snapshot\ndata: " + JSON.stringify(snap) + "\n\n");
+      if (snap?.status === "running") {
+        await finishFirstRun.promise;
+        if (!res.destroyed) res.write("event: snapshot\ndata: " + JSON.stringify(runsById.get(snap.id)) + "\n\n");
+      }
       res.end();
       return;
     }
@@ -250,6 +304,7 @@ test("Web moves and closes conversation tabs with shared chat and routing state"
   page.on("pageerror", err => errors.push(err.message));
   t.after(async () => {
     firstRun.resolve();
+    finishFirstRun.resolve();
     await context.close();
     server.closeAllConnections?.();
     await new Promise(resolve => server.close(resolve));
@@ -278,17 +333,40 @@ test("Web moves and closes conversation tabs with shared chat and routing state"
   const divider = page.getByRole("separator", {name: "调整分屏大小"});
   const monitor = page.locator("#routing-monitor");
   const prompt = page.locator("#prompt");
+  const modelSummary = page.locator("#model-summary");
+  const routingIndicator = page.locator("#routing-indicator");
 
   // Open model panel -> default is inherit (global off), routing monitor hidden.
-  await page.locator("#models").click();
+  const modelButton = page.locator("#models");
   const sessionSelect = page.locator("#model-options .routing-session-select");
-  await sessionSelect.waitFor();
+  const groupOptions = sessionSelect.locator("optgroup option");
+  await modelButton.click();
+  await groupOptions.first().waitFor({state: "attached"});
+  assert.equal(await sessionSelect.inputValue(), "inherit");
+  assert.deepEqual(await groupOptions.allTextContents(), ["GPT省Token路由（0 条规则）"]);
+
+  // A second client saves two groups while this page still has the old configuration.
+  await modelButton.click();
+  const [originalGroup] = routingConfig.groups;
+  routingConfig.groups.push(
+    {id: "shared-claude", name: "Claude 开发路由", rules: []},
+    {id: "shared-gpt", name: "GPT 开发路由", rules: []},
+  );
+  await modelButton.click();
+  await groupOptions.nth(2).waitFor({state: "attached"});
+  assert.deepEqual(await groupOptions.allTextContents(), [
+    "GPT省Token路由（0 条规则）", "Claude 开发路由（0 条规则）", "GPT 开发路由（0 条规则）",
+  ]);
   assert.equal(await sessionSelect.inputValue(), "inherit");
   assert.equal(await routingTab.count(), 0);
   assert.equal(await layoutMenu.isHidden(), true);
   assert.equal(await monitor.isHidden(), true);
+  assert.equal(await routingIndicator.isHidden(), true);
+  const initialModelSummary = await modelSummary.textContent();
+  assert.equal(initialModelSummary, "GPT-5.4 · 中");
 
   // Open routing groups dialog -> configure Group 1 ("难易分流-主组") + Group 2 ("轻量专线组") + set Global active!
+  routingConfig.groups = [originalGroup];
   await page.locator("#model-options .routing-configure").click();
   await page.locator("#routing-dialog").waitFor({state: "visible"});
   await page.locator('#routing-classifier-model option[value="codex::gpt-5.4-mini"]').waitFor({state: "attached"});
@@ -298,7 +376,9 @@ test("Web moves and closes conversation tabs with shared chat and routing state"
   // Group 1: 难易分流-主组
   await page.locator("#routing-group-name").fill("难易分流-主组");
   await page.locator("#routing-classifier-model").selectOption("codex::gpt-5.4-mini");
+  await page.locator("#routing-split-tasks").check();
   await page.locator("#routing-add-rule").click(); // compact_context
+  await page.locator('#routing-rules-list .routing-rule-row').first().locator('.routing-model-select').selectOption("codex::gpt-5.4");
   await page.locator("#routing-add-rule").click(); // hard_task
   await page.locator('#routing-rules-list .routing-rule-row').nth(1).locator('.routing-model-select').selectOption("claude::claude-opus-4-6");
   await page.locator("#routing-add-rule").click(); // custom intent
@@ -311,6 +391,7 @@ test("Web moves and closes conversation tabs with shared chat and routing state"
 
   // Create Group 2: 轻量专线组
   await page.locator("#routing-add-group").click();
+  assert.equal(await page.locator("#routing-split-tasks").isChecked(), false);
   await page.locator("#routing-group-name").fill("轻量专线组");
   await page.locator("#routing-classifier-model").selectOption("codex::gpt-5.4-mini");
   await page.locator("#routing-add-rule").click(); // compact
@@ -328,16 +409,74 @@ test("Web moves and closes conversation tabs with shared chat and routing state"
   assert.equal(routingConfig.active_group_id, "default");
   assert.equal(routingConfig.groups.length, 2);
   assert.equal(routingConfig.groups[0].name, "难易分流-主组");
+  assert.equal(routingConfig.groups[0].split_tasks, true);
   assert.equal(routingConfig.groups[0].rules.length, 3);
   assert.equal(routingConfig.groups[1].name, "轻量专线组");
   assert.equal(routingConfig.custom_intents[0].label, "前端样式审查");
+
+  // Download the active group and reimport by paste and by file without replacing it.
+  await page.locator("#settings-routing").evaluate(button => button.click());
+  await page.locator('#routing-group-tabs [data-group-id="default"][aria-selected="true"]').waitFor();
+  const [download] = await Promise.all([
+    page.waitForEvent("download"), page.locator("#routing-export-group").click(),
+  ]);
+  assert.equal(download.suggestedFilename(), "naro-routing-group.json");
+  const exportedBytes = await readFile(await download.path());
+  const exported = JSON.parse(exportedBytes);
+  assert.equal(exported.naro, "routing-group");
+  assert.equal(exported.version, 1);
+  assert.equal(exported.group.id, "default");
+  assert.equal(exported.group.split_tasks, true);
+  assert.equal(exported.group.rules[2].label, "前端样式审查");
+  assert.equal(exported.group.rules[2].preset_id, undefined);
+  assert.equal(exported.active_group_id, undefined);
+
+  const importer = page.locator("#routing-import-dialog");
+  const importInput = page.locator("#routing-import-json");
+  const submitImport = page.locator("#routing-import-submit");
+  await page.locator("#routing-import-group").click();
+  await importInput.fill("not JSON");
+  await submitImport.click();
+  await page.locator("#routing-import-notice").getByText("路由组 JSON 格式无效。").waitFor();
+  assert.equal(await importInput.inputValue(), "not JSON");
+  assert.equal(routingConfig.groups.length, 2);
+  await importInput.fill(JSON.stringify(exported));
+  await submitImport.click();
+  await importer.waitFor({state: "hidden"});
+  await page.locator('#routing-group-tabs [data-group-id="imported-2"][aria-selected="true"]').waitFor();
+  assert.equal(await page.locator("#routing-global-group").inputValue(), "default");
+  assert.equal(await page.locator("#routing-group-name").inputValue(), "难易分流-主组");
+  assert.equal(await page.locator("#routing-split-tasks").isChecked(), true);
+  assert.equal(await page.locator(".routing-rule-row").count(), 3);
+  await Promise.all([
+    page.waitForResponse(response => response.request().method() === "DELETE" && response.url().endsWith("/routing/groups/imported-2")),
+    page.locator("#routing-del-group").click(),
+  ]);
+
+  await page.locator("#routing-import-group").click();
+  await page.locator("#routing-import-file").setInputFiles({
+    name: download.suggestedFilename(), mimeType: "application/json", buffer: exportedBytes,
+  });
+  await submitImport.click();
+  await importer.waitFor({state: "hidden"});
+  await page.locator('#routing-group-tabs [data-group-id="imported-3"][aria-selected="true"]').waitFor();
+  await Promise.all([
+    page.waitForResponse(response => response.request().method() === "DELETE" && response.url().endsWith("/routing/groups/imported-3")),
+    page.locator("#routing-del-group").click(),
+  ]);
+  await page.locator("#routing-done").click();
+  assert.equal(routingConfig.groups.length, 2);
+  assert.equal(requests.routingGlobal.length, 1);
 
   // With a global group, chat stays selected and the graph is a separate panel.
   await routingTab.waitFor();
   assert.equal(await chatTab.getAttribute("aria-selected"), "true");
   assert.equal(await chatTab.locator("#chat-path").isHidden(), true);
   assert.equal(await monitor.isHidden(), true);
-  assert.match(await page.locator("#model-summary").textContent(), /路由: 难易分流-主组.*GPT-5\.4/);
+  await routingIndicator.waitFor();
+  assert.equal(await routingIndicator.getAttribute("title"), "路由组 · 难易分流-主组");
+  assert.equal(await modelSummary.textContent(), initialModelSummary);
+  assert.equal(await page.locator("#model-speed").isVisible(), true);
   await prompt.fill("Design multi-engine architecture");
   await chat.evaluate(node => new Promise(resolve => {
     node.addEventListener("scroll", () => requestAnimationFrame(resolve), {once: true});
@@ -363,13 +502,34 @@ test("Web moves and closes conversation tabs with shared chat and routing state"
   await page.locator("#compose-action").click();
   await page.locator('#routing-monitor[data-phase="classifying"]').waitFor();
   firstRun.resolve();
+  await page.locator('#routing-monitor[data-phase="tool"]').waitFor();
+  await monitor.locator(".rt-hub").getByText("并行 2 项").waitFor();
+  for (const rule of ["r-read", "r-web"]) {
+    await monitor.locator(`.rt-accts > li.on[data-rule-row="${rule}"]`).waitFor();
+    await monitor.locator(`.rt-wires path.live[data-rule-row="${rule}"]`).waitFor({state: "attached"});
+  }
+  assert.equal(await monitor.locator(".rt-accts > li.on").count(), 2);
+  assert.equal(await monitor.locator(".rt-sky circle.pkt").count(), 2);
+  const questionGroup = monitor.locator("details.rt-report-group").first();
+  const questionSummary = questionGroup.locator("summary");
+  assert.match(await questionSummary.textContent(), /执行中.*3 个子任务/);
+  assert.equal(await questionGroup.locator(".rt-report-task").first().isVisible(), true);
+  await questionSummary.click();
+  await questionGroup.locator(".rt-report-task").first().waitFor({state: "hidden"});
+  finishFirstRun.resolve();
   await monitor.locator(".rt-accts > li.on").getByText("Claude Opus 4.6").waitFor();
-  await monitor.locator(".rt-report").getByText("已完成").waitFor();
+  await questionSummary.getByText("已完成").waitFor();
+  assert.equal(await questionGroup.locator(".rt-report-task").first().isVisible(), false);
+  assert.equal(await monitor.locator(".rt-accts > li.on").count(), 3);
+  await questionSummary.press("Enter");
+  await questionGroup.locator(".rt-report-task").first().waitFor();
   const unread = page.locator('.session [data-attention="unread_reply"]');
   await unread.waitFor();
   assert.deepEqual(requests.reads, []);
   await chatTab.click();
   await page.locator(".routing-meta").getByText(/\[难易分流-主组\] 路由命中：难题.*Claude Code.*Claude Opus 4\.6/).waitFor();
+  const modelChanges = page.locator(".model-change");
+  assert.equal(await modelChanges.count(), 0);
   await unread.waitFor({state: "detached"});
   assert.deepEqual(requests.reads, [{unread_reply: "run-1"}]);
   assert.equal(requests.runs[0].routing_mode, "inherit");
@@ -416,6 +576,7 @@ test("Web moves and closes conversation tabs with shared chat and routing state"
 
   await page.locator("#compose-action").click();
   await page.locator(".routing-meta.is-fallback").getByText(/\[难易分流-主组\] 路由回退（分类超时）.*Codex.*GPT-5\.4/).waitFor();
+  assert.equal(await modelChanges.count(), 0);
   await monitor.locator(".rt-report").getByText("已回退").waitFor();
   await routingTab.dragTo(chatTab);
   await paneSplit("");
@@ -424,13 +585,16 @@ test("Web moves and closes conversation tabs with shared chat and routing state"
 
   // Switch this session to dedicated Group 2 ("轻量专线组") via model panel!
   const group2Id = routingConfig.groups[1].id;
-  await page.locator("#models").click();
+  await modelButton.click();
   const routingSaved = () => page.waitForResponse(response =>
     response.url() === `${origin}/api/conversations/${conversation.id}` && response.request().method() === "PATCH" && response.ok());
   await Promise.all([routingSaved(), sessionSelect.selectOption(`group:${group2Id}`)]);
   assert.equal(requests.patches.length, 1);
   assert.equal(requests.patches[0].routing_mode, "group");
   assert.equal(requests.patches[0].routing_group_id, group2Id);
+  await routingIndicator.waitFor();
+  assert.equal(await routingIndicator.getAttribute("title"), "路由组 · 轻量专线组");
+  assert.equal(await modelSummary.textContent(), initialModelSummary);
   await routingTab.click();
   await monitor.locator(".rt-monitor-title").getByText("轻量专线组").waitFor();
   await monitor.locator(".rt-scope-pill").getByText("本会话").waitFor();
@@ -440,6 +604,7 @@ test("Web moves and closes conversation tabs with shared chat and routing state"
   await page.locator("#prompt").fill("Route with dedicated group 2");
   await page.locator("#compose-action").click();
   await page.locator(".routing-meta").getByText(/\[轻量专线组\] 路由命中：难题.*Antigravity.*Agy Flash/).waitFor();
+  assert.equal(await modelChanges.count(), 0);
   assert.equal(requests.runs[2].routing_mode, "group");
   assert.equal(requests.runs[2].routing_group_id, group2Id);
 
@@ -450,6 +615,11 @@ test("Web moves and closes conversation tabs with shared chat and routing state"
   const wireCount = await monitor.locator(".rt-wires path").count();
   assert.ok(wireCount >= 3, `Expected >= 3 SVG wires, got ${wireCount}`);
   assert.equal(await page.locator("#routing-monitor .rt-report-item").count(), 3);
+  const routedTasks = monitor.locator(".rt-report-task");
+  assert.equal(await routedTasks.count(), 3);
+  assert.match(await routedTasks.nth(0).textContent(), /Read project notes.*GPT-5\.4 Mini/);
+  assert.match(await routedTasks.nth(1).textContent(), /design multi-engine architecture.*Claude Opus 4\.6/);
+  assert.match(await routedTasks.nth(1).textContent(), /依赖 #1/);
 
   await page.getByRole("button", {name: "关闭路由组标签"}).click();
   assert.equal(await routingTab.count(), 0);
@@ -480,11 +650,37 @@ test("Web moves and closes conversation tabs with shared chat and routing state"
   await layoutMenu.getByRole("button", {name: "打开路由组标签"}).click();
   await monitor.waitFor();
   await chatTab.click();
-  await page.locator("#models").click();
+  await modelButton.click();
   await Promise.all([routingSaved(), sessionSelect.selectOption("off")]);
+  await routingIndicator.waitFor({state: "hidden"});
+  assert.equal(await modelSummary.textContent(), initialModelSummary);
   await routingTab.click();
   await monitor.locator(".rt-scope-pill").getByText("已关闭").waitFor();
   assert.equal(await monitor.locator(".rt-report-item").count(), 3);
+
+  await chatTab.click();
+  await page.keyboard.press("Escape");
+  await modelButton.click();
+  await Promise.all([routingSaved(), sessionSelect.selectOption("inherit")]);
+  await page.locator("#model-options .model-select").selectOption("gpt-5.4-mini");
+  const manualChange = "模型已从 GPT-5.4 切换为 GPT-5.4 Mini";
+  await page.locator("#live .model-change").getByText(manualChange, {exact: true}).waitFor();
+  await prompt.fill("Compact context after changing the session model");
+  await page.locator("#compose-action").click();
+  await page.locator("#messages .model-change").getByText(manualChange, {exact: true}).waitFor();
+  assert.deepEqual(await modelChanges.allTextContents(), [manualChange]);
+  const compactBadge = /事件命中：压缩上下文.*Codex.*GPT-5\.4/;
+  await page.locator("#messages .model-change + .routing-meta").getByText(compactBadge).waitFor();
+  assert.equal(requests.runs[3].model, "gpt-5.4-mini");
+
+  await page.setViewportSize({width: 1280, height: 820});
+  await page.reload();
+  await page.locator("#session-list .session").getByText(conversation.title, {exact: true}).click();
+  await page.locator("#messages .routing-meta").getByText(compactBadge).waitFor();
+  assert.deepEqual(await modelChanges.allTextContents(), [manualChange]);
+  assert.equal(await modelSummary.textContent(), "GPT-5.4 Mini");
+
+  await page.setViewportSize({width: 320, height: 700});
   await page.locator("#quick-new").click();
   await page.locator("#new-view").waitFor();
   assert.equal(await monitor.isHidden(), true);

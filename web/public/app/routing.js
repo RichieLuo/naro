@@ -15,6 +15,9 @@ export function createRoutingModule({
   onConfigChanged,
 }) {
   const SVG_NS = "http://www.w3.org/2000/svg";
+  const DEFAULT_FLOW_RULE = "__default__";
+  const MAX_GROUP_JSON_BYTES = 256 * 1024;
+  let configRevision = 0;
   let state = {
     config: {
       active_group_id: null,
@@ -45,20 +48,23 @@ export function createRoutingModule({
       },
     ],
     loaded: false,
-    loading: false,
     saving: false,
+    opening: false,
+    importing: false,
     saveDirty: false,
     draft: null,
     selectedGroupId: null,
     editingCustomRuleIndex: null,
     monitorKey: "",
     monitorResizeObserver: null,
+    collapsedReportTurns: new Set(),
   };
 
   function makeDefaultGroup(name = "默认路由组", id = "default") {
     return {
       id,
       name,
+      split_tasks: false,
       classifier: {provider: null, model: null, timeout_ms: 12000},
       rules: [],
     };
@@ -68,6 +74,7 @@ export function createRoutingModule({
     return {
       id: group?.id || `group-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
       name: group?.name || "默认路由组",
+      split_tasks: group?.split_tasks === true,
       classifier: {
         provider: group?.classifier?.provider ?? null,
         model: group?.classifier?.model ?? null,
@@ -260,14 +267,21 @@ export function createRoutingModule({
     const delGroupBtn = $("routing-del-group");
     const classifierSelect = $("routing-classifier-model");
     const timeoutInput = $("routing-timeout");
+    const splitTasksInput = $("routing-split-tasks");
     const list = $("routing-rules-list");
     const addBtn = $("routing-add-rule");
+    updateTransferButtons();
     if (!draft) {
       list.replaceChildren(element("p", t("正在加载路由配置…"), "model-hint"));
       if (addBtn) addBtn.disabled = true;
+      if (splitTasksInput) splitTasksInput.disabled = true;
       return;
     }
     const group = currentDraftGroup();
+    if (splitTasksInput) {
+      splitTasksInput.disabled = false;
+      splitTasksInput.checked = group.split_tasks;
+    }
     if (addBtn) addBtn.disabled = false;
     if (delGroupBtn) delGroupBtn.disabled = draft.groups.length <= 1;
     if (detailHeading) {
@@ -485,20 +499,92 @@ export function createRoutingModule({
     });
   }
 
+  function rememberRoutingSettings(payload) {
+    if (payload?.config) {
+      state.config = cloneConfig(payload.config);
+      configRevision += 1;
+    }
+    if (Array.isArray(payload?.presets) && payload.presets.length) state.presets = payload.presets;
+    state.loaded = true;
+  }
+
   async function loadRoutingSettings() {
     if (!getPaired()) return null;
-    state.loading = true;
+    const revision = ++configRevision;
     try {
       const payload = await api("/routing", undefined, {quiet: true});
-      if (payload?.config) state.config = cloneConfig(payload.config);
-      if (Array.isArray(payload?.presets) && payload.presets.length) state.presets = payload.presets;
-      state.loaded = true;
-      onConfigChanged?.();
+      if (revision === configRevision && getPaired()) {
+        rememberRoutingSettings(payload);
+        onConfigChanged?.();
+      }
       return state.config;
     } catch {
       return null;
+    }
+  }
+
+  function updateTransferButtons() {
+    const busy = state.opening || state.saving || state.importing;
+    $("routing-import-group").disabled = busy || !state.draft;
+    $("routing-export-group").disabled = busy || !findGroup(state.config, state.selectedGroupId);
+    $("routing-import-submit").disabled = busy || !$("routing-import-json").value.trim();
+  }
+
+  async function importGroup() {
+    const dialog = $("routing-import-dialog");
+    const input = $("routing-import-json");
+    const file = $("routing-import-file");
+    const status = $("routing-import-notice");
+    const json = input.value;
+    if (state.opening || state.saving || state.importing || !json.trim()) return;
+    if (new TextEncoder().encode(json).length > MAX_GROUP_JSON_BYTES) {
+      notice(status, "路由组 JSON 不能超过 256 KiB。");
+      return;
+    }
+    state.importing = true;
+    updateTransferButtons();
+    input.readOnly = true;
+    file.disabled = true;
+    $("routing-import-cancel").disabled = true;
+    notice(status, "正在导入…");
+    try {
+      const {group_id, config} = await api("/routing/import", json);
+      rememberRoutingSettings({config});
+      state.draft = cloneConfig(state.config);
+      state.selectedGroupId = group_id;
+      state.editingCustomRuleIndex = null;
+      dialog.close();
+      renderDialog();
+      $("routing-group-tabs")?.querySelector('[aria-selected="true"]')?.focus();
+      notice($("routing-notice"), "已导入路由组。全局启用状态未改变。");
+      onConfigChanged?.();
+    } catch (problem) {
+      notice(status, problem.message || "无法导入路由组 JSON。");
     } finally {
-      state.loading = false;
+      state.importing = false;
+      input.readOnly = false;
+      file.disabled = false;
+      $("routing-import-cancel").disabled = false;
+      updateTransferButtons();
+    }
+  }
+
+  async function exportGroup() {
+    const group = findGroup(state.config, state.selectedGroupId);
+    if (!group || state.saving) return;
+    const status = $("routing-notice");
+    try {
+      const documentJson = await api("/routing/groups/" + encodeURIComponent(group.id));
+      const blob = new Blob([JSON.stringify(documentJson, null, 2) + "\n"], {type: "application/json"});
+      const url = URL.createObjectURL(blob);
+      const link = element("a");
+      link.href = url;
+      link.download = "naro-routing-group.json";
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      notice(status, "已导出路由组 JSON。");
+    } catch (problem) {
+      notice(status, problem.message || "无法导出路由组 JSON。");
     }
   }
 
@@ -507,9 +593,7 @@ export function createRoutingModule({
     notice(noticeEl, "");
     try {
       const saved = await api("/routing/global", {active_group_id: activeGroupId || null}, {method: "PATCH"});
-      if (saved?.config) state.config = cloneConfig(saved.config);
-      if (Array.isArray(saved?.presets) && saved.presets.length) state.presets = saved.presets;
-      state.loaded = true;
+      rememberRoutingSettings(saved);
       onConfigChanged?.();
     } catch (problem) {
       notice(noticeEl, problem.message || "无法保存全局路由组设置。");
@@ -534,20 +618,20 @@ export function createRoutingModule({
     notice(noticeEl, "");
     state.saving = true;
     state.saveDirty = false;
+    updateTransferButtons();
     try {
       const saved = await api(
         "/routing/groups/" + encodeURIComponent(group.id),
         {group: cloneGroup(group), custom_intents: state.draft.custom_intents},
         {method: "PUT"},
       );
-      if (saved?.config) state.config = cloneConfig(saved.config);
-      if (Array.isArray(saved?.presets) && saved.presets.length) state.presets = saved.presets;
-      state.loaded = true;
+      rememberRoutingSettings(saved);
       onConfigChanged?.();
     } catch (problem) {
       notice(noticeEl, problem.message || "无法保存路由组配置。");
     } finally {
       state.saving = false;
+      updateTransferButtons();
       if (state.saveDirty) {
         state.saveDirty = false;
         void saveCurrentGroup();
@@ -560,9 +644,7 @@ export function createRoutingModule({
     notice(noticeEl, "");
     try {
       const saved = await api("/routing/groups/" + encodeURIComponent(groupId), undefined, {method: "DELETE"});
-      if (saved?.config) state.config = cloneConfig(saved.config);
-      if (Array.isArray(saved?.presets) && saved.presets.length) state.presets = saved.presets;
-      state.loaded = true;
+      rememberRoutingSettings(saved);
       onConfigChanged?.();
     } catch (problem) {
       notice(noticeEl, problem.message || "无法删除路由组。");
@@ -593,15 +675,14 @@ export function createRoutingModule({
     notice($("routing-notice"), "");
     state.editingCustomRuleIndex = null;
     state.selectedGroupId = preferredGroupId || state.config.active_group_id || state.config.groups[0]?.id || null;
+    state.opening = true;
     state.draft = state.loaded ? cloneConfig(state.config) : null;
     if (!dialog.open) dialog.showModal();
     renderDialog();
     const modelPromises = providers.map(id => loadModels(id).catch(() => {}));
     try {
       const payload = await api("/routing");
-      if (payload?.config) state.config = cloneConfig(payload.config);
-      if (Array.isArray(payload?.presets) && payload.presets.length) state.presets = payload.presets;
-      state.loaded = true;
+      rememberRoutingSettings(payload);
       state.draft = cloneConfig(state.config);
       if (!state.draft.groups.length) {
         state.draft.groups.push(makeDefaultGroup());
@@ -618,6 +699,9 @@ export function createRoutingModule({
       state.draft = cloneConfig(state.config);
       if (!state.draft.groups.length) state.draft.groups.push(makeDefaultGroup());
       renderDialog();
+    } finally {
+      state.opening = false;
+      updateTransferButtons();
     }
     await Promise.all(modelPromises);
     renderDialog();
@@ -628,6 +712,55 @@ export function createRoutingModule({
     if (!dialog) return;
     $("routing-close")?.addEventListener("click", () => dialog.close());
     $("routing-done")?.addEventListener("click", () => dialog.close());
+    const importDialog = $("routing-import-dialog");
+    const importInput = $("routing-import-json");
+    const importFile = $("routing-import-file");
+    const importNotice = $("routing-import-notice");
+    let fileRead = 0;
+    $("routing-import-group").addEventListener("click", () => {
+      importInput.value = "";
+      importFile.value = "";
+      notice(importNotice, "");
+      updateTransferButtons();
+      importDialog.showModal();
+      importInput.focus();
+    });
+    importDialog.addEventListener("cancel", event => {
+      if (state.importing) event.preventDefault();
+    });
+    importDialog.addEventListener("close", () => { fileRead += 1; });
+    importInput.addEventListener("input", () => {
+      fileRead += 1;
+      notice(importNotice, "");
+      updateTransferButtons();
+    });
+    importFile.addEventListener("change", async () => {
+      const revision = ++fileRead;
+      const file = importFile.files[0];
+      importFile.value = "";
+      if (!file) return;
+      if (file.size > MAX_GROUP_JSON_BYTES) {
+        notice(importNotice, "路由组 JSON 不能超过 256 KiB。");
+        return;
+      }
+      try {
+        const json = new TextDecoder("utf-8", {fatal: true}).decode(await file.arrayBuffer());
+        if (revision !== fileRead || !importDialog.open || state.importing) return;
+        importInput.value = json;
+        notice(importNotice, "");
+        updateTransferButtons();
+      } catch {
+        if (revision === fileRead && importDialog.open && !state.importing) {
+          notice(importNotice, "无法读取路由组 JSON 文件。");
+        }
+      }
+    });
+    $("routing-import-cancel").addEventListener("click", () => importDialog.close());
+    $("routing-import-form").addEventListener("submit", event => {
+      event.preventDefault();
+      void importGroup();
+    });
+    $("routing-export-group").addEventListener("click", () => void exportGroup());
     $("routing-global-group")?.addEventListener("change", event => {
       if (!state.draft) return;
       state.draft.active_group_id = event.target.value || null;
@@ -709,6 +842,12 @@ export function createRoutingModule({
       if (!group) return;
       const value = Number.parseInt(event.target.value, 10);
       if (Number.isFinite(value)) group.classifier.timeout_ms = value;
+      void saveCurrentGroup();
+    });
+    $("routing-split-tasks")?.addEventListener("change", event => {
+      const group = currentDraftGroup();
+      if (!group) return;
+      group.split_tasks = event.target.checked;
       void saveCurrentGroup();
     });
     $("routing-add-rule")?.addEventListener("click", () => {
@@ -814,6 +953,7 @@ export function createRoutingModule({
       yield {
         task: entry.text || "",
         decision,
+        clientMessageId: entry.client_message_id,
         running: false,
         failed: false,
       };
@@ -823,29 +963,47 @@ export function createRoutingModule({
     const liveRunning = snap.status === "running";
     const liveFailed = snap.status === "failed";
     const followUps = snap.follow_ups || [];
-    const hasSentFollowUps = followUps.some(f => f.delivery === "sent");
+    const lastSentFollowUp = followUps.findLastIndex(f => f.delivery === "sent");
+    const hasSentFollowUps = lastSentFollowUp >= 0;
     const initDecision = snap.initial_routing || (!hasSentFollowUps ? snap.routing : null);
     if (initDecision?.enabled) {
       yield {
         task: snap.prompt || "",
         decision: initDecision,
+        clientMessageId: snap.client_message_id,
         running: liveRunning && !hasSentFollowUps,
         failed: liveFailed && !hasSentFollowUps,
       };
     }
     for (const [index, followUp] of followUps.entries()) {
       if (!followUp.routing?.enabled) continue;
-      const isLastSent = followUp.delivery === "sent" && index + 1 === followUps.length;
+      const isLastSent = index === lastSentFollowUp;
       yield {
         task: followUp.prompt || "",
         decision: followUp.routing,
+        clientMessageId: followUp.client_message_id,
         running: liveRunning && isLastSent,
         failed: liveFailed && isLastSent,
       };
     }
   }
 
-  function layoutStageWires(stage, activeRowIndex, isLive, isCompleted) {
+  function flowRoutes(row, running) {
+    const decision = row.decision;
+    if (decision.tasks?.length) {
+      const status = running ? "running" : "complete";
+      return decision.tasks.filter(task => task.status === status);
+    }
+    if (row.running !== running || row.failed) return [];
+    return [{...decision, provider: decision.selected_provider, model: decision.selected_model}];
+  }
+
+  function flowRuleKey(route) {
+    return (route.outcome === "matched" || route.outcome === "direct_event") && route.rule_id
+      ? route.rule_id : DEFAULT_FLOW_RULE;
+  }
+
+  function layoutStageWires(stage, isLive, isCompleted) {
     if (!stage) return;
     const wiresSvg = stage.querySelector(".rt-wires");
     const skySvg = stage.querySelector(".rt-sky");
@@ -882,8 +1040,10 @@ export function createRoutingModule({
     else if (isCompleted) srcPath.classList.add("done");
     wiresSvg.append(srcPath);
 
-    let activeWireD = null;
-    rowEls.forEach((rowEl, idx) => {
+    const activeBranches = [];
+    const orderedRows = [...rowEls.filter(row => !row.classList.contains("on")),
+      ...rowEls.filter(row => row.classList.contains("on"))];
+    for (const rowEl of orderedRows) {
       const b = box(rowEl);
       let d;
       if (b.l > h.r) {
@@ -895,27 +1055,28 @@ export function createRoutingModule({
       }
       const p = document.createElementNS(SVG_NS, "path");
       p.setAttribute("d", d);
-      if (idx === activeRowIndex) {
+      p.setAttribute("data-rule-row", rowEl.dataset.ruleRow);
+      if (rowEl.classList.contains("on")) {
         if (isLive) p.classList.add("live");
         else if (isCompleted) p.classList.add("done");
-        activeWireD = d;
+        activeBranches.push(d);
       }
       wiresSvg.append(p);
-    });
+    }
 
     // Animated signal dot traveling along active path when live!
     if (skySvg && isLive) {
-      const pktD = activeWireD ? `${srcD} ${activeWireD}` : srcD;
-      const circle = document.createElementNS(SVG_NS, "circle");
-      circle.setAttribute("r", "4");
-      circle.setAttribute("class", "pkt");
-      const anim = document.createElementNS(SVG_NS, "animateMotion");
-      anim.setAttribute("dur", activeWireD ? "1.6s" : "0.9s");
-      anim.setAttribute("repeatCount", "indefinite");
-      anim.setAttribute("path", activeWireD || srcD);
-      circle.append(anim);
-      skySvg.append(circle);
-      void pktD;
+      for (const wire of activeBranches.length ? activeBranches : [srcD]) {
+        const circle = document.createElementNS(SVG_NS, "circle");
+        circle.setAttribute("r", "4");
+        circle.setAttribute("class", "pkt");
+        const anim = document.createElementNS(SVG_NS, "animateMotion");
+        anim.setAttribute("dur", activeBranches.length ? "1.6s" : "0.9s");
+        anim.setAttribute("repeatCount", "indefinite");
+        anim.setAttribute("path", wire);
+        circle.append(anim);
+        skySvg.append(circle);
+      }
     }
   }
 
@@ -947,9 +1108,12 @@ export function createRoutingModule({
     const groupName = group?.name || latestTurn?.decision?.group_name || t("路由组");
     const scope = t(group ? (resolved.mode === "group" ? "本会话" : "全局")
       : (resolved.mode === "off" ? "已关闭" : "历史"));
+    const activeRoutes = currentTurn && !isClassifying ? flowRoutes(currentTurn, currentTurn.running) : [];
+    const activeRoute = activeRoutes[0];
+    const completedRoutes = reportRows.flatMap(row => flowRoutes(row, false));
     const activeTask = isClassifying
       ? (pendingPrompt || snap?.follow_ups?.at(-1)?.prompt || snap?.prompt || "")
-      : (currentTurn?.task || "");
+      : ((activeRunningTurn && activeRoutes.length === 1 && activeRoute.task) || currentTurn?.task || "");
 
     const signature = JSON.stringify([
       view.sessionId,
@@ -961,7 +1125,7 @@ export function createRoutingModule({
       defaultModel,
       activeTask,
       group?.rules?.map(r => [r.id, r.enabled, r.label, r.provider, r.model]),
-      reportRows.map(r => [r.turnIndex, r.running, r.failed, r.decision.outcome, r.decision.rule_id, r.decision.selected_provider, r.decision.selected_model, r.decision.classifier_duration_ms]),
+      reportRows.map(r => [r.turnIndex, r.clientMessageId, r.running, r.failed, r.decision.outcome, r.decision.rule_id, r.decision.selected_provider, r.decision.selected_model, r.decision.classifier_duration_ms, r.decision.tasks]),
     ]);
     if (state.monitorKey === signature) return;
     state.monitorKey = signature;
@@ -984,58 +1148,38 @@ export function createRoutingModule({
 
     // Build rows (Row 0 = Default fallback, Rows 1.. = enabled rules)
     const rows = [];
-    const currentIsFallback = currentTurn && !["matched", "direct_event"].includes(currentTurn.decision.outcome);
-    const defaultHits = reportRows.filter(r => !r.running && !["matched", "direct_event"].includes(r.decision.outcome)).length;
-    rows.push({
-      key: "__default__",
-      isDefault: true,
-      model: modelDisplay(defaultProvider, defaultModel),
-      providerLabel: engines[defaultProvider]?.label || defaultProvider,
-      triggerLabel: t("默认 · 规则都不匹配时用它"),
-      description: t("当没有规则匹配、分类超时/失败或目标模型不可用时，自动回退到会话默认引擎与模型。"),
-      active: phase !== "classifying" && phase !== "idle" && Boolean(currentIsFallback),
-      completedHits: defaultHits,
-    });
+    function addRow(key, provider, model, triggerLabel, description = "") {
+      const routes = activeRoutes.filter(route => flowRuleKey(route) === key);
+      if (routes.length) {
+        provider = routes[0].provider;
+        model = routes[0].reported_model || routes[0].model;
+      }
+      rows.push({
+        key,
+        model: modelDisplay(provider, model),
+        providerLabel: engines[provider]?.label || provider,
+        triggerLabel,
+        description,
+        activeCount: routes.length,
+        completedHits: completedRoutes.filter(route => flowRuleKey(route) === key).length,
+      });
+    }
+    addRow(DEFAULT_FLOW_RULE, defaultProvider, defaultModel, t("默认 · 规则都不匹配时用它"),
+      t("当没有规则匹配、分类超时/失败或目标模型不可用时，自动回退到会话默认引擎与模型。"));
 
     if (group) {
       for (const rule of (group.rules || []).filter(r => r.enabled !== false)) {
         const prefix = rule.kind === "event" ? "事件" : "意图";
-        const isActive = phase !== "classifying" && phase !== "idle" && Boolean(
-          currentTurn
-          && ["matched", "direct_event"].includes(currentTurn.decision.outcome)
-          && currentTurn.decision.rule_id === rule.id
-        );
-        const hits = reportRows.filter(r =>
-          !r.running
-          && ["matched", "direct_event"].includes(r.decision.outcome)
-          && r.decision.rule_id === rule.id
-        ).length;
-        rows.push({
-          key: rule.id,
-          isDefault: false,
-          model: modelDisplay(rule.provider, rule.model),
-          providerLabel: engines[rule.provider]?.label || rule.provider,
-          triggerLabel: `${prefix} · ${rule.label}`,
-          description: rule.description || "",
-          active: isActive,
-          completedHits: hits,
-        });
+        addRow(rule.id, rule.provider, rule.model, `${prefix} · ${rule.label}`, rule.description);
       }
-    } else if (currentTurn && ["matched", "direct_event"].includes(currentTurn.decision.outcome)) {
-      const prefix = currentTurn.decision.outcome === "direct_event" ? "事件" : "意图";
-      rows.push({
-        key: currentTurn.decision.rule_id || "matched",
-        isDefault: false,
-        model: modelDisplay(currentTurn.decision.selected_provider, currentTurn.decision.selected_model),
-        providerLabel: engines[currentTurn.decision.selected_provider]?.label || currentTurn.decision.selected_provider,
-        triggerLabel: `${prefix} · ${currentTurn.decision.rule_label || t("规则")}`,
-        description: "",
-        active: true,
-        completedHits: currentTurn.running ? 0 : 1,
-      });
+    }
+    for (const route of activeRoutes) {
+      const key = flowRuleKey(route);
+      if (rows.some(row => row.key === key)) continue;
+      const prefix = route.outcome === "direct_event" ? "事件" : "意图";
+      addRow(key, route.provider, route.model, `${prefix} · ${route.rule_label || t("规则")}`);
     }
 
-    const activeRowIndex = rows.findIndex(r => r.active);
     const isLive = phase === "classifying" || phase === "running" || phase === "tool";
 
     // Magpie-style 3-column flow stage
@@ -1072,11 +1216,15 @@ export function createRoutingModule({
     const hubNode = element("div", "", "rt-node rt-hub" + (isLive ? " is-live" : ""));
     let hubPillText = t("规则就绪");
     if (phase === "classifying") hubPillText = t("分类中...");
+    else if (isLive && activeRoutes.length > 1) hubPillText = t("并行 {count} 项", {count: activeRoutes.length});
+    else if (phase === "completed" && currentTurn?.decision.tasks?.length) {
+      hubPillText = t("完成 {count} 项", {count: activeRoutes.length});
+    }
     else if (phase === "tool") hubPillText = t("同轮工具");
-    else if (currentTurn) {
-      if (currentTurn.decision.outcome === "direct_event") hubPillText = t("事件命中");
-      else if (currentTurn.decision.outcome === "matched") {
-        const ruleNum = activeRowIndex > 0 ? activeRowIndex : 1;
+    else if (activeRoute) {
+      if (activeRoute.outcome === "direct_event") hubPillText = t("事件命中");
+      else if (activeRoute.outcome === "matched") {
+        const ruleNum = Math.max(1, rows.findIndex(row => row.activeCount > 0));
         hubPillText = phase === "completed" ? `✓ 规则 ${ruleNum}` : `规则 ${ruleNum}`;
       } else {
         hubPillText = t("默认回退");
@@ -1090,8 +1238,9 @@ export function createRoutingModule({
 
     // Right stacked rule cards
     const listEl = element("ol", "", "rt-accts");
-    rows.forEach((row, idx) => {
-      const li = element("li", "", row.active ? "on" : (row.completedHits > 0 ? "done" : ""));
+    for (const row of rows) {
+      const active = row.activeCount > 0;
+      const li = element("li", "", active ? "on" : (row.completedHits > 0 ? "done" : ""));
       li.dataset.ruleRow = row.key;
       const indicator = element("span", "", "rt-dot");
       const main = element("div", "", "rt-model-cell");
@@ -1099,28 +1248,27 @@ export function createRoutingModule({
         element("strong", row.model, "rt-model-name"),
         element("span", row.providerLabel, "rt-provider-name"),
       );
-      const triggerText = row.completedHits > 0
-        ? `${row.triggerLabel} · ✓${row.completedHits}`
-        : row.triggerLabel;
+      const triggerText = isLive && row.activeCount > 1
+        ? `×${row.activeCount} · ${row.triggerLabel}`
+        : row.completedHits > 0 ? `${row.triggerLabel} · ✓${row.completedHits}` : row.triggerLabel;
       const trig = element("em", triggerText, "rt-trigger");
       li.append(indicator, main, trig);
       if (row.description) {
         li.append(element("small", row.description, "rt-desc"));
         li.addEventListener("click", () => {
           li.classList.toggle("open");
-          requestAnimationFrame(() => layoutStageWires(stage, activeRowIndex, isLive, phase === "completed"));
+          requestAnimationFrame(() => layoutStageWires(stage, isLive, phase === "completed"));
         });
       }
-      if (row.active && phase === "running") {
+      if (active && isLive) {
         const tag = element("span", t("执行中"), "rt-tag");
         li.append(tag);
-      } else if (row.active && phase === "completed") {
+      } else if (active && phase === "completed") {
         const tag = element("span", t("✓ 已完成"), "rt-tag is-done");
         li.append(tag);
       }
       listEl.append(li);
-      void idx;
-    });
+    }
 
     stage.append(wiresSvg, srcNode, hubNode, listEl, skySvg);
     container.append(stage);
@@ -1130,20 +1278,60 @@ export function createRoutingModule({
       const report = element("div", "", "rt-report");
       const ul = element("ul", "", "rt-report-list");
       for (const row of reportRows.slice(-8)) {
-        const isMatched = row.decision.outcome === "matched" || row.decision.outcome === "direct_event";
+        const taskCount = row.decision.tasks?.length || 0;
+        const isMatched = taskCount > 0 || row.decision.outcome === "matched" || row.decision.outcome === "direct_event";
         const li = element("li", "", "rt-report-item");
+        const details = taskCount ? element("details", "", "rt-report-group") : null;
+        const summary = details ? element("summary", "", "rt-report-summary") : li;
         const stateClass = row.running ? "is-running" : (row.failed ? "is-failed" : (isMatched ? "is-done" : "is-fallback"));
         const stateText = row.running ? t("执行中") : (row.failed ? t("失败") : (isMatched ? t("已完成") : t("已回退")));
         const target = `${engines[row.decision.selected_provider]?.label || row.decision.selected_provider} · ${modelDisplay(row.decision.selected_provider, row.decision.selected_model)}`;
         const timing = row.decision.classifier_duration_ms != null
           ? `${(row.decision.classifier_duration_ms / 1000).toFixed(1)}s`
           : "";
-        li.append(
+        const route = taskCount ? t("{count} 个子任务", {count: taskCount}) : `${ruleShortLabel(row.decision)} → ${target}`;
+        summary.append(
           element("span", `#${row.turnIndex}`, "rt-rep-idx"),
           element("span", stateText, `rt-rep-badge ${stateClass}`),
-          element("span", `${ruleShortLabel(row.decision)} → ${target}`, "rt-rep-route"),
+          element("span", route, "rt-rep-route"),
         );
-        if (timing) li.append(element("span", timing, "rt-rep-time"));
+        if (timing) summary.append(element("span", timing, "rt-rep-time"));
+        if (details) {
+          const key = JSON.stringify([view.sessionId || snap?.conversation_id || null, row.clientMessageId ?? row.turnIndex]);
+          details.open = !state.collapsedReportTurns.has(key);
+          summary.title = row.task;
+          summary.addEventListener("click", () => {
+            if (details.open) state.collapsedReportTurns.add(key);
+            else state.collapsedReportTurns.delete(key);
+          });
+          details.append(summary);
+          const tasks = element("ul", "", "rt-report-list rt-report-tasks");
+          for (const [index, task] of row.decision.tasks.entries()) {
+            const [label, statusClass] = {
+              running: ["执行中", "is-running"],
+              complete: ["已完成", "is-done"],
+              failed: ["失败", "is-failed"],
+              interrupted: ["已停止", "is-fallback"],
+              blocked: ["前置任务未完成", "is-failed"],
+            }[task.status] || ["待执行", "is-fallback"];
+            const item = element("li", "", "rt-report-task");
+            const rule = task.rule_label || t("默认模型");
+            const provider = engines[task.provider]?.label || task.provider;
+            const model = modelDisplay(task.provider, task.reported_model || task.model);
+            const taskText = element("span", `#${index + 1} ${excerpt(task.task, 100)}`, "rt-rep-task");
+            taskText.title = task.task;
+            const routeText = element("span", `${rule} → ${provider} · ${model}`, "rt-rep-route");
+            routeText.title = task.fallback_reason || "";
+            item.append(element("span", t(label), `rt-rep-badge ${statusClass}`), taskText, routeText);
+            if (task.depends_on?.length) {
+              const prerequisites = task.depends_on.map(number => `#${number}`).join(", ");
+              item.append(element("span", `${t("依赖")} ${prerequisites}`, "rt-rep-route"));
+            }
+            tasks.append(item);
+          }
+          details.append(tasks);
+          li.append(details);
+        }
         ul.append(li);
       }
       report.append(ul);
@@ -1155,7 +1343,7 @@ export function createRoutingModule({
       state.monitorResizeObserver.disconnect();
       state.monitorResizeObserver = null;
     }
-    const draw = () => layoutStageWires(stage, activeRowIndex, isLive, phase === "completed");
+    const draw = () => layoutStageWires(stage, isLive, phase === "completed");
     draw();
     requestAnimationFrame(draw);
     if (typeof ResizeObserver !== "undefined") {

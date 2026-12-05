@@ -446,11 +446,8 @@ fn model_catalog_cache_compares_settings_not_only_model_ids() {
     );
 }
 
-#[test]
-fn outgoing_message_survives_failure_until_its_own_follow_up_is_delivered() {
-    let id = uuid::Uuid::new_v4();
-    let mut view = View::new(Provider::Codex);
-    view.outgoing.push(OutgoingMessage {
+fn outgoing_follow_up(id: uuid::Uuid) -> OutgoingMessage {
+    OutgoingMessage {
         id,
         provider: Provider::Codex,
         options: ModelOptions {
@@ -476,7 +473,14 @@ fn outgoing_message_survives_failure_until_its_own_follow_up_is_delivered() {
         follow_up_id: None,
         accepted: false,
         failure: None,
-    });
+    }
+}
+
+#[test]
+fn outgoing_message_survives_failure_until_its_own_follow_up_is_delivered() {
+    let id = uuid::Uuid::new_v4();
+    let mut view = View::new(Provider::Codex);
+    view.outgoing.push(outgoing_follow_up(id));
     OutgoingMessage::record_result(
         &mut view.outgoing,
         id,
@@ -515,6 +519,47 @@ fn outgoing_message_survives_failure_until_its_own_follow_up_is_delivered() {
     snapshot.follow_ups[1].delivery = crate::service::Delivery::Sent;
     View::reconcile_messages(&mut view.outgoing, &snapshot);
     assert!(view.outgoing.is_empty());
+}
+
+#[test]
+fn missing_run_recovers_only_the_outgoing_messages_confirmed_in_saved_history() {
+    let initial_id = uuid::Uuid::new_v4();
+    let follow_up_id = uuid::Uuid::new_v4();
+    let unsent_id = uuid::Uuid::new_v4();
+    let mut initial = outgoing_follow_up(initial_id);
+    initial.follow_up = false;
+    initial.accepted = true;
+    let mut view = View::new(Provider::Codex);
+    view.outgoing = vec![
+        initial,
+        outgoing_follow_up(follow_up_id),
+        outgoing_follow_up(unsent_id),
+    ];
+
+    view.transcript.messages = serde_json::from_value(serde_json::json!([
+        {"role": "user", "text": "same prompt", "client_message_id": initial_id},
+        {"role": "assistant", "text": "First saved reply"},
+        {"role": "user", "text": "same prompt", "client_message_id": uuid::Uuid::new_v4()},
+        {"role": "assistant", "text": "Older reply to the same prompt"}
+    ]))
+    .unwrap();
+    view.mark_missing_run("run", "Snapshot unavailable");
+    assert_eq!(view.outgoing.len(), 2);
+    assert!(view.outgoing.iter().all(|message| {
+        message.failure.as_ref().is_some_and(|failure| failure.unconfirmed)
+    }));
+
+    let recovered: Vec<engine::Message> = serde_json::from_value(serde_json::json!([
+        {"role": "user", "text": "same prompt", "client_message_id": follow_up_id},
+        {"role": "assistant", "text": "Recovered reply"}
+    ]))
+    .unwrap();
+    let mut history = view.transcript.clone();
+    history.messages.extend(recovered);
+    View::reconcile_saved_messages(&mut view.outgoing, &history);
+    assert_eq!(view.outgoing.len(), 1);
+    assert_eq!(view.outgoing[0].id, unsent_id);
+    assert!(view.outgoing[0].failure.as_ref().unwrap().unconfirmed);
 }
 
 #[test]
@@ -716,6 +761,62 @@ fn conversation_effort_survives_reopen_restart_and_model_changes() {
     );
     view.target_provider = Provider::Claude;
     assert_eq!(prefs.selected_effort(&key, &view, "chosen", None), None);
+}
+
+#[test]
+fn conversation_layout_survives_switching_and_restart() {
+    let scope = ModelCatalogScope::Local;
+    let mut prefs = ConversationPreferences::default();
+    let mut first = View::new(Provider::Codex);
+    first.id = Some("first".into());
+    first
+        .conversation_tabs
+        .dock(ConversationTab::Routing, ConversationSide::Right);
+    *first.conversation_tabs.split_ratio(ConversationSide::Right) = Some(0.625);
+    prefs.remember_layout(scope.clone(), &first);
+
+    let mut second = View::new(Provider::Codex);
+    second.id = Some("second".into());
+    prefs.restore_layout(&scope, &mut second);
+    assert_eq!(second.conversation_tabs, ConversationTabs::default());
+    second.conversation_tabs.close(ConversationTab::Routing);
+    prefs.remember_layout(scope.clone(), &second);
+
+    let mut storage = CatalogStorage::default();
+    prefs.persist(&mut storage);
+    let prefs = ConversationPreferences::restore(Some(&storage));
+    let mut reopened = View::new(Provider::Codex);
+    reopened.id.clone_from(&first.id);
+    let remote = ModelCatalogScope::remote("device", b"pairing");
+    prefs.restore_layout(&remote, &mut reopened);
+    assert_eq!(reopened.conversation_tabs, ConversationTabs::default());
+    prefs.restore_layout(&scope, &mut reopened);
+    assert_eq!(reopened.conversation_tabs, first.conversation_tabs);
+    assert!(reopened.reset_chat_scroll);
+
+    let mut reopened_second = View::new(Provider::Codex);
+    reopened_second.id.clone_from(&second.id);
+    prefs.restore_layout(&scope, &mut reopened_second);
+    assert_eq!(
+        reopened_second.conversation_tabs.open,
+        vec![ConversationTab::Chat]
+    );
+}
+
+#[test]
+fn missing_routing_data_only_temporarily_hides_the_saved_layout() {
+    let mut tabs = ConversationTabs::default();
+    tabs.dock(ConversationTab::Routing, ConversationSide::Right);
+    assert_eq!(tabs.visible_panes(false), (ConversationTab::Chat, None));
+    assert_eq!(
+        tabs.visible_panes(true),
+        (ConversationTab::Routing, Some(ConversationSide::Right))
+    );
+
+    tabs.close(ConversationTab::Chat);
+    assert_eq!(tabs.visible_panes(false), (ConversationTab::Chat, None));
+    assert_eq!(tabs.visible_panes(true), (ConversationTab::Routing, None));
+    assert_eq!(tabs.open, vec![ConversationTab::Routing]);
 }
 
 #[test]

@@ -134,8 +134,13 @@ export function createModelsModule({
     catalog = catalog ?? models.get(engine);
     if (target.needsModelReselect) return null;
     if (target.model && target.model.toLowerCase() !== "default") return target.model;
+    const routing = target.snapshot ? target.snapshot.routing : target.messages.at(-1)?.routing;
+    if (routing?.enabled && engine === routing.default_provider) {
+      return routing.default_model ?? catalog?.default_model ?? null;
+    }
     const defaultEngine = target.data?.default_provider || target.data?.active_provider || target.provider;
-    if (target.routingEnabled && engine === defaultEngine && target.data?.default_model && target.data.default_model.toLowerCase() !== "default") {
+    if (engine === defaultEngine && resolveSessionRouting?.(target.routingMode, target.routingGroupId)?.active &&
+        target.data?.default_model && target.data.default_model.toLowerCase() !== "default") {
       return target.data.default_model;
     }
     const activeEngine = target.snapshot?.active_provider || target.data?.active_provider || target.provider;
@@ -585,14 +590,19 @@ export function createModelsModule({
     const routingInfo = resolveSessionRouting
       ? resolveSessionRouting(getView().routingMode, getView().routingGroupId)
       : {active: false, mode: "inherit", group: null, globalGroup: null};
-    const routingChip = routingInfo.active
-      ? (routingInfo.group ? `${t("路由")}: ${routingInfo.group.name}` : t("路由"))
-      : "";
-    const summary = [routingChip, label, effort && t(effort.label)]
-      .filter(Boolean).join(" · ");
+    const routingIndicator = $("routing-indicator");
+    routingIndicator.hidden = !routingInfo.active;
+    if (!routingIndicator.hidden) {
+      const routingLabel = t("路由组");
+      const description = routingInfo.group ? `${routingLabel} · ${routingInfo.group.name}` : routingLabel;
+      if (routingIndicator.title !== description) {
+        routingIndicator.title = description;
+        routingIndicator.setAttribute("aria-label", description);
+      }
+    }
+    const summary = [label, effort && t(effort.label)].filter(Boolean).join(" · ");
     setText($("model-summary"), summary);
     const trigger = $("models");
-    trigger.dataset.routing = String(Boolean(routingInfo.active));
     const speedToggle = $("model-speed");
     speedToggle.hidden = !selected?.fast_mode;
     if (!speedToggle.hidden) {
@@ -613,11 +623,12 @@ export function createModelsModule({
     const problem = modelErrors.get(engine);
     const needsReselect = getView().needsModelReselect || (catalog && !loading && choices.length && id && !selected ? id : null);
     const options = $("model-options");
+    const groups = routingConfig.groups || [];
     const routingKey = [
       getView().routingMode || "inherit",
       getView().routingGroupId || "",
       routingConfig.active_group_id || "",
-      (routingConfig.groups || []).map(g => `${g.id}:${g.name}:${(g.rules || []).filter(r => r.enabled !== false).length}`),
+      groups.map(({id, name, rules = []}) => [id, name, rules.filter(rule => rule.enabled !== false).length]),
     ];
     const key = JSON.stringify([getLanguage(), engine, catalog, id, needsReselect,
       problem, getView().busy, routingKey]);
@@ -705,55 +716,48 @@ export function createModelsModule({
       }
       routingSection.append(routingRow);
       if (onChangeRouting) {
-        const select = element("select", "", "model-select routing-session-select");
+        const select = element("select", "", "routing-session-select");
         select.dataset.choice = "routing-session-select";
         select.setAttribute("aria-label", t("本会话路由组"));
-        const globalText = routingInfo.globalGroup
-          ? `跟随全局（${routingInfo.globalGroup.name}）`
+        const globalGroup = routingInfo.globalGroup;
+        const inheritLabel = globalGroup ? t("跟随全局（{group}）", {group: globalGroup.name})
           : t("关闭（跟随全局）");
-        const inheritOpt = element("option", globalText);
-        inheritOpt.value = "inherit";
-        select.append(inheritOpt);
-        if (routingInfo.globalGroup) {
-          const offOpt = element("option", t("本会话关闭"));
-          offOpt.value = "off";
-          select.append(offOpt);
+        const inherit = element("option", inheritLabel);
+        inherit.value = "inherit";
+        select.append(inherit);
+        if (globalGroup) {
+          const off = element("option", t("本会话关闭"));
+          off.value = "off";
+          select.append(off);
         }
-        const groups = routingConfig.groups || [];
         if (groups.length) {
-          const optgroup = document.createElement("optgroup");
-          optgroup.label = t("本会话专属路由组");
-          for (const g of groups) {
-            const count = (g.rules || []).filter(r => r.enabled !== false).length;
-            const opt = element("option", `专属：${g.name}（${count} 条规则）`);
-            opt.value = `group:${g.id}`;
-            optgroup.append(opt);
+          const groupOptions = element("optgroup");
+          groupOptions.label = t("路由组");
+          for (const group of groups) {
+            const count = (group.rules || []).filter(rule => rule.enabled !== false).length;
+            const option = element("option", t("{group}（{count} 条规则）", {group: group.name, count}));
+            option.value = `group:${group.id}`;
+            groupOptions.append(option);
           }
-          select.append(optgroup);
+          select.append(groupOptions);
         }
-        const mode = getView().routingMode || "inherit";
-        const gid = getView().routingGroupId || "";
-        const currentValue = mode === "group" && gid
-          ? `group:${gid}`
-          : (mode === "off" && routingInfo.globalGroup ? "off" : "inherit");
-        if (mode === "group" && gid && !groups.some(g => g.id === gid)) {
-          const missingOpt = element("option", `专属：${gid}（已删除）`);
-          missingOpt.value = currentValue;
-          select.append(missingOpt);
+        const mode = getView().routingMode;
+        const groupId = getView().routingGroupId;
+        const selectedValue = mode === "group" && groupId ? `group:${groupId}`
+          : (mode === "off" && globalGroup ? "off" : "inherit");
+        if (mode === "group" && groupId && !groups.some(group => group.id === groupId)) {
+          const missing = element("option", t("{group}（已删除）", {group: groupId}));
+          missing.value = selectedValue;
+          select.append(missing);
         }
-        select.value = currentValue;
+        select.value = selectedValue;
         select.addEventListener("change", () => {
-          const val = select.value;
-          if (val === "off") onChangeRouting("off", null);
-          else if (val.startsWith("group:")) onChangeRouting("group", val.slice(6));
-          else onChangeRouting("inherit", null);
+          const value = select.value;
+          if (value.startsWith("group:")) onChangeRouting("group", value.slice(6));
+          else onChangeRouting(value === "off" ? "off" : "inherit", null);
         });
         routingSection.append(select);
       }
-      const hintText = routingInfo.active && routingInfo.group
-        ? `当前生效「${routingInfo.group.name}」（${(routingInfo.group.rules || []).filter(r => r.enabled !== false).length} 条启用规则）；未匹配、失败或不可用时回到上方默认模型。`
-        : t("当前未启用路由，直接使用上方默认引擎与模型。");
-      routingSection.append(element("p", hintText, "model-hint"));
       options.append(routingSection);
     }
     if (restore) {

@@ -1947,7 +1947,7 @@ fn add_helper_tools(params: &mut Value, request: &TurnRequest) {
     ));
 }
 
-pub(super) fn run(request: &TurnRequest, turn: &Turn<'_>) -> Result<(), String> {
+pub(super) fn run(request: &TurnRequest, turn: &Turn<'_>, persist_history: bool) -> Result<(), String> {
     // The file is removed after the app-server and its MCP child have exited.
     let helper_bridge = helper_connection(request)
         .map(crate::orchestration_bridge::McpBridge::new)
@@ -1987,6 +1987,9 @@ pub(super) fn run(request: &TurnRequest, turn: &Turn<'_>) -> Result<(), String> 
         "cwd":request.cwd,
         "developerInstructions":"Work in the user's selected local workspace. Follow the configured permissions."
     });
+    if !persist_history {
+        params["ephemeral"] = json!(true);
+    }
     if request.materials_only {
         let effective = rpc.control(
             "config/read",

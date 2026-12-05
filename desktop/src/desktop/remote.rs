@@ -410,6 +410,20 @@ impl RemoteClient {
         read_json(send(req)?)
     }
 
+    pub(super) fn task_share_request(
+        &self,
+        id: &str,
+        action: Option<crate::web::task_share::ShareAction>,
+    ) -> Result<crate::web::task_share::ShareSettings, String> {
+        let path = ["conversations", id, "share"];
+        let request = match action {
+            Some(action) => self.request(Method::POST, &path)
+                .header(header::ORIGIN, self.0.origin.as_str()).json(&action),
+            None => self.get(&path),
+        };
+        read_json(send(request)?)
+    }
+
     pub fn delete_conversation(&self, id: &str) -> Result<(), String> {
         let req = self
             .request(Method::DELETE, &["conversations", id])
@@ -717,6 +731,13 @@ impl RemoteClient {
 
     pub fn routing_settings(&self) -> Result<crate::routing::RoutingSettingsPayload, String> {
         read_json(send(self.get(&["routing"]))?)
+    }
+
+    pub fn import_routing_group(
+        &self,
+        json: &str,
+    ) -> Result<crate::routing::RoutingGroupImport, String> {
+        read_json(self.post(&["routing", "import"], &json)?)
     }
 
     pub fn save_routing_config(

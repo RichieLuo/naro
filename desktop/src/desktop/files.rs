@@ -1,7 +1,9 @@
 //! Desktop UI for read-only file previews.
 use super::{
-    Language, RemoteClient, markdown,
-    style::{SCROLL_SOURCE, Icon, Palette, show_side_panel},
+    Language, RemoteClient,
+    chat_menu::ChatMenu,
+    input, markdown,
+    style::{Icon, Palette, SCROLL_SOURCE, show_side_panel},
     syntax,
 };
 use crate::file_preview::{MAX_MARKDOWN_BYTES, TextFile, read_file};
@@ -11,7 +13,7 @@ use eframe::egui::{
 };
 use egui_commonmark::CommonMarkCache;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver},
 };
@@ -19,9 +21,28 @@ use std::{
 const CODE_FONT_SIZE: f32 = 13.;
 const CODE_LINE_HEIGHT: f32 = 19.;
 
-#[derive(Default)]
 pub(super) struct FileViewer {
     preview: Option<Preview>,
+    from_tree: bool,
+    // Inactive previews remember only how to reopen, never loaded file contents.
+    parked: HashMap<String, ParkedPreview>,
+    markdown_menu: ChatMenu,
+}
+
+impl Default for FileViewer {
+    fn default() -> Self {
+        Self {
+            preview: None,
+            from_tree: false,
+            parked: HashMap::new(),
+            markdown_menu: ChatMenu::new("file preview context menu"),
+        }
+    }
+}
+
+struct ParkedPreview {
+    source: PreviewSource,
+    raw: bool,
     from_tree: bool,
 }
 
@@ -46,12 +67,54 @@ struct PreviewContent {
 }
 
 impl FileViewer {
+    pub(super) fn filter_input(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.markdown_menu.filter_input(ctx, input);
+    }
+
+    pub(super) fn hide_menu(&mut self, ctx: &egui::Context) {
+        self.markdown_menu.hide(ctx);
+    }
+
     pub(super) fn is_open(&self) -> bool {
         self.preview.is_some()
     }
 
     pub(super) fn close(&mut self) {
         self.preview = None;
+        self.from_tree = false;
+    }
+
+    pub(super) fn park_for_conversation(&mut self, id: Option<&str>) {
+        let preview = self.preview.take();
+        let from_tree = std::mem::take(&mut self.from_tree);
+        if let Some(id) = id {
+            if let Some(preview) = preview {
+                self.parked.insert(
+                    id.to_owned(),
+                    ParkedPreview {
+                        source: preview.source,
+                        raw: preview.raw,
+                        from_tree,
+                    },
+                );
+            } else {
+                self.parked.remove(id);
+            }
+        }
+    }
+
+    pub(super) fn forget_conversation(&mut self, id: &str) {
+        self.parked.remove(id);
+    }
+
+    pub(super) fn restore_for_conversation(&mut self, ctx: &egui::Context, id: Option<&str>) {
+        self.close();
+        if let Some(parked) = id.and_then(|id| self.parked.remove(id)) {
+            let mut preview = Preview::new(ctx, parked.source);
+            preview.raw = parked.raw;
+            self.preview = Some(preview);
+            self.from_tree = parked.from_tree;
+        }
     }
 
     pub(super) fn open(&mut self, ctx: &egui::Context, path: PathBuf, workspace: &Path) {
@@ -87,6 +150,7 @@ impl FileViewer {
         let palette = Palette::from_context(ctx);
         let from_tree = self.from_tree;
         let Some(preview) = &mut self.preview else {
+            self.markdown_menu.hide(ctx);
             return false;
         };
         let mut back = false;
@@ -97,6 +161,7 @@ impl FileViewer {
         let mut close = false;
         let mut refresh = false;
         let mut navigate = None;
+        let mut rendered_markdown = false;
         show_side_panel(
             ctx,
             egui::SidePanel::right("file viewer split")
@@ -304,6 +369,8 @@ impl FileViewer {
                             if raw {
                                 render_source(ui, file);
                             } else {
+                                rendered_markdown = true;
+                                self.markdown_menu.begin(ui);
                                 egui::ScrollArea::both()
                                     .scroll_source(SCROLL_SOURCE)
                                     .auto_shrink([false, false])
@@ -341,6 +408,14 @@ impl FileViewer {
                                                 };
                                             });
                                     });
+                                if let Some(path) = self.markdown_menu.show(ui)
+                                    && let PreviewSource::Local { workspace, .. } = &preview.source
+                                {
+                                    navigate = Some(PreviewSource::Local {
+                                        path,
+                                        workspace: workspace.clone(),
+                                    });
+                                }
                             }
                         });
                     }
@@ -352,8 +427,11 @@ impl FileViewer {
                 );
             },
         );
+        if !rendered_markdown || close || navigate.is_some() || refresh || back {
+            self.markdown_menu.hide(ctx);
+        }
         if close {
-            self.preview = None;
+            self.close();
         } else if let Some(source) = navigate {
             self.preview = Some(Preview::new(ctx, source));
         } else if refresh {
@@ -423,6 +501,30 @@ impl PreviewContent {
     }
 }
 
+fn scroll_selection_at_edge(ui: &Ui, viewport: Rect, content_size: egui::Vec2, gutter: f32) {
+    const EDGE: f32 = 24.;
+    let (pointer, dt) = ui.input(|i| (i.pointer.interact_pos(), i.stable_dt.min(0.05)));
+    let Some(pointer) = pointer else { return };
+    let pos = pointer - ui.max_rect().min;
+    let edge_speed = |axis: usize, inset: f32| {
+        let min = viewport.min[axis] + inset;
+        let max = viewport.max[axis];
+        let edge = EDGE.min((max - min) / 2.);
+        let distance = if pos[axis] < min + edge && viewport.min[axis] > 0. {
+            pos[axis] - (min + edge)
+        } else if pos[axis] > max - edge && max < content_size[axis] {
+            pos[axis] - (max - edge)
+        } else {
+            0.
+        };
+        (distance * 18.).clamp(-900., 900.)
+    };
+    let delta = vec2(edge_speed(0, gutter), edge_speed(1, 0.)) * dt;
+    if delta != egui::Vec2::ZERO {
+        ui.scroll_with_delta(-delta);
+    }
+}
+
 fn render_source(ui: &mut Ui, file: &TextFile) -> egui::Response {
     let palette = Palette::of(ui);
     let gutter_left = ui.available_rect_before_wrap().left();
@@ -432,7 +534,8 @@ fn render_source(ui: &mut Ui, file: &TextFile) -> egui::Response {
         .scroll_source(SCROLL_SOURCE)
         .id_salt("source viewport")
         .auto_shrink([false, false])
-        .show(ui, |ui| {
+        .animated(false)
+        .show_viewport(ui, |ui, viewport| {
             let clip = ui.clip_rect();
             ui.set_clip_rect(clip.with_min_x(gutter_right));
             let font = FontId::monospace(CODE_FONT_SIZE);
@@ -450,12 +553,12 @@ fn render_source(ui: &mut Ui, file: &TextFile) -> egui::Response {
             };
             // The immutable buffer keeps text selection and copying available.
             let mut text = file.text.as_str();
-            let output = TextEdit::multiline(&mut text)
-                .id_salt("file source")
+            let id = ui.make_persistent_id("file source");
+            let edit = TextEdit::multiline(&mut text)
                 .code_editor()
                 .lock_focus(false)
                 .frame(false)
-                .font(font.clone())
+                .font(font)
                 .margin(Margin {
                     left: gutter_width + 14,
                     right: 16,
@@ -464,9 +567,13 @@ fn render_source(ui: &mut Ui, file: &TextFile) -> egui::Response {
                 })
                 .desired_width(ui.available_width())
                 .desired_rows(1)
-                .layouter(&mut layouter)
-                .show(ui);
+                .layouter(&mut layouter);
+            let output = input::read_only_text_edit(ui, id, edit);
             ui.set_clip_rect(clip);
+            if output.response.dragged_by(egui::PointerButton::Primary) {
+                // The line-number gutter is fixed and isn't part of the selectable viewport.
+                scroll_selection_at_edge(ui, viewport, ui.min_size(), f32::from(gutter_width));
+            }
             let gutter = Rect::from_x_y_ranges(gutter_left..=gutter_right, clip.y_range());
             let painter = ui.painter().with_clip_rect(clip.intersect(gutter));
             painter.rect_filled(gutter, 0., palette.canvas);
@@ -522,25 +629,24 @@ mod tests {
                 raw: false,
                 cache: CommonMarkCache::default(),
             }),
-            from_tree: false,
+            ..FileViewer::default()
         }
     }
 
     fn frame(ctx: &egui::Context, viewer: &mut FileViewer, events: Vec<Event>) -> egui::FullOutput {
-        ctx.run(
-            egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 700.))),
-                events,
-                ..Default::default()
-            },
-            |ctx| {
-                Language::English.apply(ctx);
-                viewer.show(ctx);
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    ui.label("Chat stays visible");
-                });
-            },
-        )
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 700.))),
+            events,
+            ..Default::default()
+        };
+        viewer.filter_input(ctx, &mut input);
+        ctx.run(input, |ctx| {
+            Language::English.apply(ctx);
+            viewer.show(ctx);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.label("Chat stays visible");
+            });
+        })
     }
 
     fn text_position(output: &egui::FullOutput, label: &str) -> Pos2 {
@@ -556,22 +662,211 @@ mod tests {
             .unwrap_or_else(|| panic!("missing {label:?}"))
     }
 
+    fn button(pos: Pos2, button: egui::PointerButton, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
     fn click(position: Pos2) -> Vec<Event> {
         vec![
             Event::PointerMoved(position),
-            Event::PointerButton {
-                pos: position,
-                button: egui::PointerButton::Primary,
-                pressed: true,
-                modifiers: egui::Modifiers::NONE,
-            },
-            Event::PointerButton {
-                pos: position,
-                button: egui::PointerButton::Primary,
-                pressed: false,
-                modifiers: egui::Modifiers::NONE,
-            },
+            button(position, egui::PointerButton::Primary, true),
+            button(position, egui::PointerButton::Primary, false),
         ]
+    }
+
+    fn copied_text(output: &egui::FullOutput) -> Option<&str> {
+        output
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+                _ => None,
+            })
+    }
+
+    #[test]
+    fn file_preview_right_click_copies_existing_selection() {
+        use egui::PointerButton::{Primary, Secondary};
+        let dir = TestDirectory::new();
+        for (name, text, label) in [
+            (
+                "plain.txt",
+                "Select just this line\nDo not copy this line",
+                "Select just this line\nDo not copy this line",
+            ),
+            (
+                "readme.md",
+                "Select just this line\n\nDo not copy this paragraph",
+                "Select just this line",
+            ),
+        ] {
+            let path = dir.file(name, text);
+            let mut viewer = loaded_viewer(path.clone(), read_file(&path));
+            let ctx = egui::Context::default();
+            let mut draw = |events| frame(&ctx, &mut viewer, events);
+            draw(vec![]);
+            let shown = draw(vec![]);
+            let shape = shown
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(shape) if shape.galley.text() == label => Some(shape),
+                    _ => None,
+                })
+                .unwrap();
+            let line = shape.galley.rows[0].rect().translate(shape.pos.to_vec2());
+            let start = line.left_center() + vec2(1., 0.);
+            let end = line.right_center() - vec2(1., 0.);
+            draw(vec![Event::PointerMoved(start)]);
+            draw(vec![button(start, Primary, true)]);
+            draw(vec![Event::PointerMoved(end)]);
+            draw(vec![button(end, Primary, false)]);
+            let keyboard_copy = draw(vec![Event::Copy]);
+            let expected = copied_text(&keyboard_copy).unwrap();
+            assert_eq!(expected, "Select just this line", "{name}");
+
+            let pos = line.center();
+            draw(vec![Event::PointerMoved(pos)]);
+            draw(vec![button(pos, Secondary, true)]);
+            draw(vec![button(pos, Secondary, false)]);
+            let menu = draw(vec![]);
+            let copy = text_position(&menu, "Copy");
+            if name.ends_with(".txt") {
+                text_position(&menu, "Select all");
+                assert!(!menu.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, egui::Shape::Text(text) if matches!(text.galley.text(), "Cut" | "Paste"))
+                }));
+            }
+            draw(vec![Event::PointerMoved(copy)]);
+            draw(vec![button(copy, Primary, true)]);
+            let clicked = draw(vec![button(copy, Primary, false)]);
+            assert!(
+                clicked.viewport_output.values().any(|viewport| {
+                    viewport
+                        .commands
+                        .contains(&egui::ViewportCommand::RequestCopy)
+                }),
+                "{name}"
+            );
+            assert_eq!(
+                copied_text(&draw(vec![Event::Copy])),
+                Some(expected),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn dragging_source_at_viewport_edges_extends_selection_and_stops_on_release() {
+        use egui::PointerButton::Primary;
+        let ctx = egui::Context::default();
+        let dir = TestDirectory::new();
+        let text: String = (0..160).map(|n| format!("Line {n:03}\n")).collect();
+        let path = dir.file("long.txt", &text);
+        let mut viewer = loaded_viewer(path.clone(), read_file(&path));
+        let mut draw = |events| frame(&ctx, &mut viewer, events);
+        let code = |output: &egui::FullOutput| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(shape_text) if shape_text.galley.text() == text => {
+                        Some((shape_text.pos, shape.clip_rect))
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        draw(vec![]);
+        let (origin, clip) = code(&draw(vec![]));
+        let start = origin + vec2(1., 9.);
+        let bottom = pos2(clip.center().x, clip.bottom() - 4.);
+        draw(vec![Event::PointerMoved(start)]);
+        draw(vec![button(start, Primary, true)]);
+        let (first, _) = code(&draw(vec![Event::PointerMoved(bottom)]));
+        let mut last = first;
+        for _ in 0..12 {
+            last = code(&draw(vec![])).0;
+        }
+        assert!(
+            last.y < first.y - 20.,
+            "stationary pointer should keep scrolling down"
+        );
+        draw(vec![button(bottom, Primary, false)]);
+        let settled = code(&draw(vec![])).0;
+        assert_eq!(settled, code(&draw(vec![])).0);
+        let copied = draw(vec![Event::Copy]);
+        let selected = copied_text(&copied).unwrap();
+        assert!(selected.starts_with("Line 000\n"));
+        assert!(
+            selected.lines().count() > ((clip.bottom() - origin.y) / CODE_LINE_HEIGHT) as usize
+        );
+
+        let start = pos2(origin.x + 1., clip.center().y);
+        let top = pos2(start.x, clip.top() + 4.);
+        draw(vec![Event::PointerMoved(start)]);
+        draw(vec![button(start, Primary, true)]);
+        let (first, _) = code(&draw(vec![Event::PointerMoved(top)]));
+        let mut last = first;
+        for _ in 0..12 {
+            last = code(&draw(vec![])).0;
+        }
+        assert!(
+            last.y > first.y + 20.,
+            "stationary pointer should keep scrolling up"
+        );
+    }
+
+    #[test]
+    fn file_preview_stays_with_its_conversation() {
+        let dir = TestDirectory::new();
+        let first = dir.file("first.md", "# First file");
+        let second = dir.file("second.md", "# Second file");
+        let ctx = egui::Context::default();
+        let mut viewer = loaded_viewer(first.clone(), read_file(&first));
+        viewer.from_tree = true;
+        viewer.preview.as_mut().unwrap().raw = true;
+
+        viewer.park_for_conversation(Some("first"));
+        viewer.restore_for_conversation(&ctx, Some("second"));
+        assert!(!viewer.is_open());
+
+        viewer.open(&ctx, second.clone(), &dir.0);
+        viewer.park_for_conversation(Some("second"));
+        viewer.restore_for_conversation(&ctx, Some("first"));
+        let restored = viewer.preview.as_ref().unwrap();
+        assert!(matches!(&restored.source, PreviewSource::Local { path, .. } if path == &first));
+        assert!(restored.content.is_none(), "the file should be read again");
+        assert!(restored.raw);
+        assert!(viewer.from_tree);
+
+        viewer.close();
+        viewer.park_for_conversation(Some("first"));
+        viewer.restore_for_conversation(&ctx, Some("second"));
+        assert!(matches!(
+            &viewer.preview.as_ref().unwrap().source,
+            PreviewSource::Local { path, .. } if path == &second
+        ));
+        assert!(!viewer.from_tree);
+        viewer.park_for_conversation(Some("second"));
+        viewer.restore_for_conversation(&ctx, Some("first"));
+        assert!(
+            !viewer.is_open(),
+            "closing a preview should stick when returning"
+        );
+
+        viewer.open(&ctx, first, &dir.0);
+        viewer.park_for_conversation(None);
+        assert!(
+            !viewer.is_open(),
+            "a new, unsaved conversation should not leak its preview"
+        );
     }
 
     #[test]

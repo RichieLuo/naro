@@ -80,6 +80,7 @@ impl Desktop {
         let mut routing_save_global: Option<Option<String>> = None;
         let mut routing_upsert_group: Option<crate::routing::RoutingGroup> = None;
         let mut routing_delete_group: Option<String> = None;
+        let mut export_routing_group = None;
         let mut save_current_routing_group = false;
         let mut refresh_routing_models = false;
         let mut restart = false;
@@ -406,6 +407,20 @@ impl Desktop {
                                                                     if ui.small_button(language.text("+ 新建路由组")).clicked() {
                                                                         create_group = true;
                                                                     }
+                                                                    if ui.add_enabled(!page.routing_saving, Button::new(language.text("导入 JSON")).small()).clicked() {
+                                                                        page.routing_import = Some(Default::default());
+                                                                        page.routing_feedback = None;
+                                                                    }
+                                                                    if ui.small_button(language.text("导出 JSON")).clicked() {
+                                                                        let mut group = page.routing_config.groups[selected_group_idx].clone();
+                                                                        export_routing_group = Some(match page.routing_timeout_text.trim().parse::<u64>() {
+                                                                            Ok(timeout) => {
+                                                                                group.classifier.timeout_ms = timeout;
+                                                                                group.export_json()
+                                                                            }
+                                                                            Err(_) => Err("分类超时请输入有效的毫秒整数。".into()),
+                                                                        });
+                                                                    }
                                                                     if ui.small_button(language.text("复制当前组")).clicked() {
                                                                         duplicate_group = true;
                                                                     }
@@ -432,6 +447,7 @@ impl Desktop {
                                                                     let new_group = crate::routing::RoutingGroup {
                                                                         id: format!("group-{}", uuid::Uuid::new_v4().simple()),
                                                                         name: format!("路由组 {num}"),
+                                                                        split_tasks: false,
                                                                         classifier: crate::routing::ClassifierConfig::default(),
                                                                         rules: Vec::new(),
                                                                     };
@@ -463,6 +479,10 @@ impl Desktop {
                                                                     page.routing_timeout_text = next_group.classifier.timeout_ms.to_string();
                                                                     page.routing_editing_custom_rule = None;
                                                                     routing_delete_group = Some(removed.id);
+                                                                }
+                                                                if let Some(feedback) = page.routing_feedback {
+                                                                    ui.add_space(4.);
+                                                                    ui.label(language.text(feedback));
                                                                 }
                                                                 if let Some(error) = &page.routing_global_error {
                                                                     ui.add_space(4.);
@@ -568,6 +588,18 @@ impl Desktop {
                                                                 if resp.lost_focus()
                                                                     || (resp.changed() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                                                                 {
+                                                                    save_current_routing_group = true;
+                                                                }
+                                                            },
+                                                        );
+                                                        settings_divider(ui);
+                                                        settings_row(
+                                                            ui,
+                                                            language.text("拆分多任务消息"),
+                                                            Some(language.text("可并行的子任务同时执行，需要前置结果的任务会等待。")),
+                                                            |ui| {
+                                                                let group = &mut page.routing_config.groups[current_idx];
+                                                                if ui.checkbox(&mut group.split_tasks, "").changed() {
                                                                     save_current_routing_group = true;
                                                                 }
                                                             },
@@ -1198,6 +1230,29 @@ impl Desktop {
                             });
                     });
             });
+        let mut import_routing_group = false;
+        if let Some(page) = &mut self.settings_page {
+            if let Some(result) = export_routing_group {
+                match result {
+                    Ok(json) => {
+                        ctx.copy_text(json);
+                        page.routing_feedback = Some("已将路由组 JSON 复制到剪贴板。");
+                        page.routing_global_error = None;
+                    }
+                    Err(error) => {
+                        page.routing_feedback = None;
+                        page.routing_global_error = Some(error);
+                    }
+                }
+            }
+            if let Some(dialog) = &mut page.routing_import {
+                let (submit, close) = routing_import_dialog(ctx, dialog, page.routing_saving);
+                import_routing_group = submit;
+                if close {
+                    page.routing_import = None;
+                }
+            }
+        }
         if self.language != language {
             ctx.request_repaint();
         }
@@ -1208,6 +1263,8 @@ impl Desktop {
             self.settings_page = None;
         } else if restart {
             self.restart_for_update(ctx);
+        } else if import_routing_group {
+            self.import_routing_group(ctx);
         } else if let Some(active_id) = routing_save_global {
             self.save_routing_global(ctx, active_id);
         } else if let Some(group) = routing_upsert_group {
@@ -1243,6 +1300,80 @@ impl Desktop {
         }
     }
 
+}
+
+fn routing_import_dialog(
+    ctx: &egui::Context,
+    state: &mut RoutingImportDialog,
+    saving: bool,
+) -> (bool, bool) {
+    let palette = Palette::from_context(ctx);
+    let mut submit = false;
+    let mut close = false;
+    let modal = egui::Modal::new(egui::Id::new("routing group import"))
+        .frame(popup(palette, Margin::same(18)).corner_radius(18))
+        .backdrop_color(palette.backdrop)
+        .show(ctx, |ui| {
+            let language = Language::in_ui(ui);
+            ui.set_width((ctx.content_rect().width() - 64.).clamp(260., 600.));
+            ui.heading(language.text("导入路由组 JSON"));
+            ui.label(language.text(
+                "粘贴 Naro 路由组 JSON，或选择 JSON 文件。导入不会覆盖或自动启用路由组。",
+            ));
+            if ui.add_enabled(!state.pending, Button::new(language.text("选择 JSON 文件"))).clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("JSON", &["json"])
+                    .pick_file()
+            {
+                match read_routing_json(&path) {
+                    Ok(json) => {
+                        state.json = json;
+                        state.error = None;
+                    }
+                    Err(error) => state.error = Some(error.into()),
+                }
+            }
+            if egui::ScrollArea::vertical()
+                .max_height((ctx.content_rect().height() * 0.42).max(64.))
+                .show(ui, |ui| {
+                    ui.add_enabled(
+                        !state.pending,
+                        TextEdit::multiline(&mut state.json)
+                            .font(egui::TextStyle::Monospace)
+                            .hint_text(input::hint_text(language.text("路由组 JSON")))
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(9),
+                    )
+                }).inner.changed()
+            {
+                state.error = None;
+            }
+            if let Some(error) = &state.error {
+                ui.label(RichText::new(language.text(error)).color(palette.warn));
+            }
+            ui.horizontal(|ui| {
+                close = ui.add_enabled(!state.pending, Button::new(language.text("取消"))).clicked();
+                let label = if state.pending { "正在导入…" } else { "导入" };
+                submit = ui.add_enabled(
+                    !saving && !state.pending && !state.json.trim().is_empty(),
+                    Button::new(language.text(label)),
+                ).clicked();
+            });
+        });
+    (submit, close || (!state.pending && modal.should_close()))
+}
+
+fn read_routing_json(path: &std::path::Path) -> Result<String, &'static str> {
+    use std::io::Read;
+    let max = crate::routing::MAX_GROUP_IMPORT_BYTES;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take((max + 1) as u64).read_to_end(&mut bytes))
+        .map_err(|_| "无法读取路由组 JSON 文件。")?;
+    if bytes.len() > max {
+        return Err("路由组 JSON 不能超过 256 KiB。");
+    }
+    String::from_utf8(bytes).map_err(|_| "无法读取路由组 JSON 文件。")
 }
 
 pub(super) const SETTINGS_FIELD_LABEL_WIDTH: f32 = 104.;

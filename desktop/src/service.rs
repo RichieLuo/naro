@@ -1,4 +1,6 @@
 mod importer;
+mod routed_tasks;
+pub(crate) mod task_share;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -40,6 +42,8 @@ type Timed<T> = (Instant, T);
 const MAX_FOLLOW_UPS: usize = 16;
 const MAX_FOLLOW_UP_TEXT: usize = 1024 * 1024;
 const MAX_RUN_IMAGES: usize = 2 * attachments::MAX_TOTAL_IMAGE_BYTES;
+// Settings are shared by desktop and Web clients in this process.
+static ROUTING_CONFIG_WRITE: Mutex<()> = Mutex::new(());
 
 const MODEL_ERROR_RETRY: Duration = Duration::from_secs(3);
 
@@ -559,6 +563,7 @@ pub struct Approval {
 struct PendingApproval {
     display: Approval,
     reply: PendingApprovalReply,
+    task_index: Option<usize>,
 }
 
 enum PendingApprovalReply {
@@ -579,6 +584,7 @@ struct PendingQuestion {
     request_id: Value,
     display: QuestionRequest,
     reply: QuestionReply,
+    task_index: Option<usize>,
 }
 
 struct TurnRunContext {
@@ -590,6 +596,7 @@ struct TurnRunContext {
     default_model: Option<String>,
     default_reasoning_effort: Option<String>,
     default_fast_mode: Option<bool>,
+    routing_default_options: ModelOptions,
     initial_images: Vec<ImageAttachment>,
     initial_local_files: Vec<attachments::LocalAttachment>,
 }
@@ -720,14 +727,37 @@ impl Service {
         &self,
         mut config: crate::routing::RoutingConfig,
     ) -> Result<crate::routing::RoutingConfig, String> {
+        let _write = ROUTING_CONFIG_WRITE.lock().unwrap();
         crate::settings::save_task_routing_config(&mut config)?;
         Ok(config)
+    }
+
+    pub(crate) fn import_routing_group(
+        &self,
+        json: &str,
+    ) -> Result<crate::routing::RoutingGroupImport, String> {
+        let _write = ROUTING_CONFIG_WRITE.lock().unwrap();
+        let mut config = crate::settings::task_routing_config()?;
+        let group_id = config.import_group_json(json)?;
+        crate::settings::save_task_routing_config(&mut config)?;
+        Ok(crate::routing::RoutingGroupImport { group_id, config })
+    }
+
+    pub(crate) fn export_routing_group(
+        &self,
+        id: &str,
+    ) -> Result<crate::routing::RoutingGroupDocument, String> {
+        crate::settings::task_routing_config()?
+            .group(id)
+            .ok_or_else(|| "找不到要导出的路由组。".to_owned())?
+            .export_document()
     }
 
     pub fn set_active_routing_group(
         &self,
         active_group_id: Option<String>,
     ) -> Result<crate::routing::RoutingConfig, String> {
+        let _write = ROUTING_CONFIG_WRITE.lock().unwrap();
         let mut config = crate::settings::task_routing_config()?;
         let next = active_group_id
             .map(|id| id.trim().to_owned())
@@ -747,6 +777,7 @@ impl Service {
         group: crate::routing::RoutingGroup,
         custom_intents: Option<Vec<crate::routing::CustomIntent>>,
     ) -> Result<crate::routing::RoutingConfig, String> {
+        let _write = ROUTING_CONFIG_WRITE.lock().unwrap();
         let mut config = crate::settings::task_routing_config()?;
         if let Some(intents) = custom_intents {
             for intent in intents {
@@ -768,6 +799,7 @@ impl Service {
         &self,
         group_id: &str,
     ) -> Result<crate::routing::RoutingConfig, String> {
+        let _write = ROUTING_CONFIG_WRITE.lock().unwrap();
         let mut config = crate::settings::task_routing_config()?;
         let before = config.groups.len();
         config.groups.retain(|g| g.id != group_id);
@@ -851,6 +883,7 @@ impl Service {
         conversation_id: Option<&str>,
         default_provider: Provider,
         default_options: &ModelOptions,
+        allow_task_split: bool,
         cancel: &AtomicBool,
     ) -> Option<crate::routing::TurnRoutingDecision> {
         use crate::routing::{
@@ -885,6 +918,7 @@ impl Service {
                     classifier_duration_ms: None,
                     classifier_usage: None,
                     fallback_reason: Some(format!("读取路由配置失败（{error}），已回退到默认模型")),
+                    tasks: Vec::new(),
                 });
             }
         };
@@ -911,6 +945,7 @@ impl Service {
                     fallback_reason: Some(format!(
                         "指定的路由组「{group_id}」不存在或已删除，已回退到默认模型"
                     )),
+                    tasks: Vec::new(),
                 });
             }
             ResolvedSessionRouting::Active(group) => group,
@@ -937,6 +972,7 @@ impl Service {
                     classifier_duration_ms: None,
                     classifier_usage: None,
                     fallback_reason: Some("未配置对应的事件路由规则，已回退到默认模型".into()),
+                    tasks: Vec::new(),
                 });
             };
             return Some(match self.check_routing_target_available(rule.provider, &rule.model) {
@@ -957,6 +993,7 @@ impl Service {
                     classifier_duration_ms: None,
                     classifier_usage: None,
                     fallback_reason: None,
+                    tasks: Vec::new(),
                 },
                 Err(reason) => TurnRoutingDecision {
                     enabled: true,
@@ -975,6 +1012,7 @@ impl Service {
                     classifier_duration_ms: None,
                     classifier_usage: None,
                     fallback_reason: Some(format!("{reason}，已回退到默认模型")),
+                    tasks: Vec::new(),
                 },
             });
         }
@@ -998,6 +1036,7 @@ impl Service {
                 classifier_duration_ms: None,
                 classifier_usage: None,
                 fallback_reason: Some("当前路由组未配置启用的意图规则，已回退到默认模型".into()),
+                tasks: Vec::new(),
             });
         }
 
@@ -1019,6 +1058,7 @@ impl Service {
                 classifier_duration_ms: None,
                 classifier_usage: None,
                 fallback_reason: Some("当前路由组未配置意图判断模型，已回退到默认模型".into()),
+                tasks: Vec::new(),
             });
         };
         let classifier_model = group.classifier.model.clone();
@@ -1041,6 +1081,7 @@ impl Service {
                 classifier_duration_ms: Some(0),
                 classifier_usage: None,
                 fallback_reason: Some(format!("意图判断引擎不可用（{error}），已回退到默认模型")),
+                tasks: Vec::new(),
             });
         }
 
@@ -1061,77 +1102,48 @@ impl Service {
             })
             .collect();
         let timeout = Duration::from_millis(group.classifier.timeout_ms);
+        let split_tasks = allow_task_split
+            && group.split_tasks
+            && prompt.len() <= crate::routing::MAX_COMPOUND_PROMPT_BYTES;
         match engine::classify::classify_intent(
             classifier_provider,
             classifier_model.as_deref(),
             prompt,
             &recent_context,
             &candidate_payloads,
+            split_tasks,
             timeout,
             cancel,
         ) {
             Ok(result) => {
-                if let Some(rule) =
-                    validate_classifier_choice(result.raw_rule_id.as_deref(), &candidates)
-                {
-                    match self.check_routing_target_available(rule.provider, &rule.model) {
-                        Ok(()) => Some(TurnRoutingDecision {
-                            enabled: true,
-                            outcome: RoutingOutcome::Matched,
-                            group_id,
-                            group_name,
-                            event: None,
-                            rule_id: Some(rule.id.clone()),
-                            rule_label: Some(rule.label.clone()),
-                            selected_provider: rule.provider,
-                            selected_model: Some(rule.model.clone()),
-                            default_provider,
-                            default_model,
-                            classifier_provider: Some(classifier_provider),
-                            classifier_model,
-                            classifier_duration_ms: Some(result.duration_ms),
-                            classifier_usage: result.usage,
-                            fallback_reason: None,
-                        }),
-                        Err(reason) => Some(TurnRoutingDecision {
-                            enabled: true,
-                            outcome: RoutingOutcome::TargetUnavailable,
-                            group_id,
-                            group_name,
-                            event: None,
-                            rule_id: Some(rule.id.clone()),
-                            rule_label: Some(rule.label.clone()),
-                            selected_provider: default_provider,
-                            selected_model: default_model.clone(),
-                            default_provider,
-                            default_model,
-                            classifier_provider: Some(classifier_provider),
-                            classifier_model,
-                            classifier_duration_ms: Some(result.duration_ms),
-                            classifier_usage: result.usage,
-                            fallback_reason: Some(format!("{reason}，已回退到默认模型")),
-                        }),
-                    }
-                } else {
-                    Some(TurnRoutingDecision {
-                        enabled: true,
-                        outcome: RoutingOutcome::NoMatch,
-                        group_id,
-                        group_name,
-                        event: None,
-                        rule_id: None,
-                        rule_label: None,
-                        selected_provider: default_provider,
-                        selected_model: default_model.clone(),
-                        default_provider,
-                        default_model,
-                        classifier_provider: Some(classifier_provider),
-                        classifier_model,
-                        classifier_duration_ms: Some(result.duration_ms),
-                        classifier_usage: result.usage,
-                        fallback_reason: Some("未匹配到路由规则，已回退到默认模型".into()),
-                    })
-                }
+                let default = (default_provider, default_model.as_deref());
+                let tasks = self.plan_routed_tasks(prompt, result.tasks, &candidates, default);
+                let target = tasks
+                    .last()
+                    .map(|task| task.target.clone())
+                    .unwrap_or_else(|| {
+                        let rule = validate_classifier_choice(result.raw_rule_id.as_deref(), &candidates);
+                        self.intent_routing_target(rule, default)
+                    });
+                Some(TurnRoutingDecision {
+                    enabled: true,
+                    outcome: target.outcome,
+                    group_id,
+                    group_name,
+                    event: None,
+                    rule_id: target.rule_id,
+                    rule_label: target.rule_label,
+                    selected_provider: target.provider,
+                    selected_model: target.model,
+                    default_provider,
+                    default_model,
+                    classifier_provider: Some(classifier_provider),
+                    classifier_model,
+                    classifier_duration_ms: Some(result.duration_ms),
+                    classifier_usage: result.usage,
+                    fallback_reason: target.fallback_reason,
+                    tasks,
+                })
             }
             Err(error) => {
                 let outcome = match error {
@@ -1159,6 +1171,7 @@ impl Service {
                     classifier_duration_ms: Some(error.duration_ms()),
                     classifier_usage: None,
                     fallback_reason: Some(format!("{}，已回退到默认模型", error.message())),
+                    tasks: Vec::new(),
                 })
             }
         }
@@ -1177,15 +1190,23 @@ impl Service {
         ) {
             return;
         }
-        let switched_provider = decision.selected_provider != request.provider;
+        Self::apply_routing_target(
+            request,
+            decision.selected_provider,
+            decision.selected_model.as_deref(),
+        );
+    }
+
+    fn apply_routing_target(request: &mut TurnRequest, provider: Provider, model: Option<&str>) {
+        let switched_provider = provider != request.provider;
         let current_model = request
             .options
             .model
             .as_deref()
             .filter(|id| !id.eq_ignore_ascii_case("default"));
-        let switched_model = decision.selected_model.as_deref() != current_model;
-        request.provider = decision.selected_provider;
-        request.options.model = decision.selected_model.clone();
+        let switched_model = model != current_model;
+        request.provider = provider;
+        request.options.model = model.map(str::to_owned);
         if switched_provider {
             request.options.permission_mode = None;
             request.options.approval_policy = None;
@@ -1609,6 +1630,7 @@ impl Service {
                     Some(&cid),
                     default_provider,
                     &default_options,
+                    request.agent.is_none(),
                     &no_cancel,
                 );
                 Self::apply_routing_decision(&mut request, initial_routing.as_ref());
@@ -1637,6 +1659,7 @@ impl Service {
                     None,
                     default_provider,
                     &default_options,
+                    request.agent.is_none() && requested_worktree.is_none(),
                     &no_cancel,
                 );
                 Self::apply_routing_decision(&mut request, initial_routing.as_ref());
@@ -1873,6 +1896,7 @@ impl Service {
             worktree: conv_worktree,
             default_provider,
             default_model,
+            routing_default_options: default_options.clone(),
             default_reasoning_effort: default_options.reasoning_effort,
             default_fast_mode: default_options.fast_mode,
             initial_images,
@@ -1899,9 +1923,18 @@ impl Service {
         let mut persisted_segments: usize = 0;
         let mut retried_without_binding = false;
         loop {
-            let turn_native_session = Mutex::new(request.session_id.clone());
+            let (routed_segment, routed_tasks) = {
+                let state = run.view.lock().unwrap();
+                let tasks = state.info.run.routing.as_ref().map(|decision| decision.tasks.clone());
+                (state.sent, tasks.unwrap_or_default())
+            };
+            let turn_native_session = Mutex::new(if routed_tasks.is_empty() {
+                request.session_id.clone()
+            } else {
+                None
+            });
             let turn_native_cwd: Mutex<Option<PathBuf>> = Mutex::new(None);
-            let event = |event| match event {
+            let event = |task_index, event| match event {
                 Event::Session { id, .. } => {
                     *turn_native_session.lock().unwrap() = Some(id.clone());
                     let native_cwd =
@@ -2076,6 +2109,7 @@ impl Service {
                             options: Vec::new(),
                         },
                         reply: PendingApprovalReply::Binary(answer),
+                        task_index,
                     });
                 }
                 Event::ApproveOptions {
@@ -2087,7 +2121,7 @@ impl Service {
                 } => {
                     let mut state = run.edit(false);
                     if !state.approvals.iter().any(|item| {
-                        matches!(&item.reply, PendingApprovalReply::Options { request_id: id, .. } if *id == request_id)
+                        item.task_index == task_index && matches!(&item.reply, PendingApprovalReply::Options { request_id: id, .. } if *id == request_id)
                     }) {
                         state.approvals.push_back(PendingApproval {
                             display: Approval {
@@ -2097,6 +2131,7 @@ impl Service {
                                 options,
                             },
                             reply: PendingApprovalReply::Options { request_id, reply },
+                            task_index,
                         });
                     }
                 }
@@ -2109,7 +2144,7 @@ impl Service {
                     if !state
                         .questions
                         .iter()
-                        .any(|item| item.request_id == request_id)
+                        .any(|item| item.task_index == task_index && item.request_id == request_id)
                     {
                         state.questions.push_back(PendingQuestion {
                             request_id,
@@ -2118,14 +2153,15 @@ impl Service {
                                 questions,
                             },
                             reply,
+                            task_index,
                         });
                     }
                 }
                 Event::ResolveRequest(request_id) => {
                     let mut state = run.edit(false);
-                    state.questions.retain(|item| item.request_id != request_id);
+                    state.questions.retain(|item| item.task_index != task_index || item.request_id != request_id);
                     state.approvals.retain(|item| {
-                        !matches!(&item.reply, PendingApprovalReply::Options { request_id: id, .. } if *id == request_id)
+                        item.task_index != task_index || !matches!(&item.reply, PendingApprovalReply::Options { request_id: id, .. } if *id == request_id)
                     });
                 }
             };
@@ -2141,14 +2177,18 @@ impl Service {
                 }
                 None
             };
+            let main_event = |message| event(None, message);
             let turn = Turn {
                 cancel: &run.cancel,
                 images: &images,
-                emit: &event,
+                emit: &main_event,
                 next_steering: &next_steering,
             };
-            let mut result =
-                engine::check_cancel(turn.cancel).and_then(|()| engine::run(&request, &turn));
+            let mut result = if routed_tasks.is_empty() {
+                engine::check_cancel(turn.cancel).and_then(|()| engine::run(&request, &turn))
+            } else {
+                self.run_routed_tasks(run, &request, &ctx, &turn, routed_segment, &routed_tasks, &event)
+            };
             if let Some(cwd) = turn_native_cwd.into_inner().unwrap() {
                 request.cwd = cwd;
             }
@@ -2160,6 +2200,7 @@ impl Service {
                 && !cancelled
                 && !retried_without_binding
                 && !run.helper_run
+                && routed_tasks.is_empty()
                 && request.session_id.is_some()
                 && let Some(conv_id) = ctx.conversation_id.as_deref()
             {
@@ -2439,7 +2480,7 @@ impl Service {
                     next_client_message_id,
                 )) = next_turn
                 {
-                    let prepare_result = (|| -> Result<Option<crate::routing::TurnRoutingDecision>, String> {
+                    let prepare_result = (|| -> Result<_, String> {
                         let record = self
                             .conversation_record(&conv_id)?
                             .ok_or("找不到原 Naro 会话，已保留队列消息")?;
@@ -2475,15 +2516,16 @@ impl Service {
                             Some(&conv_id),
                             next_default_provider,
                             &default_opts,
+                            request.agent.is_none(),
                             &run.cancel,
                         );
                         Self::apply_routing_decision(&mut request, decision.as_ref());
                         engine::ensure_cli_available(request.provider)?;
                         self.prepare_conversation_turn(&mut request, &record, &next.prompt)?;
-                        Ok(decision)
+                        Ok((decision, default_opts))
                     })();
                     match prepare_result {
-                        Ok(decision) => {
+                        Ok((decision, default_opts)) => {
                             let chosen_provider = request.provider;
                             let chosen_model = request
                                 .options
@@ -2523,6 +2565,7 @@ impl Service {
                             ctx.clean_prompt = next.prompt;
                             ctx.client_message_id = next_client_message_id;
                             ctx.default_provider = next_default_provider;
+                            ctx.routing_default_options = default_opts;
                             if entry_default_model.is_some() {
                                 ctx.default_model = entry_default_model;
                             }
@@ -2894,7 +2937,9 @@ impl Run {
             || (routing_mode != Some(crate::routing::SessionRoutingMode::Off)
                 && routing_enabled != Some(false)
                 && state.info.run.routing.is_some());
-        let force_queue = target_provider != active_provider || routing_on;
+        let force_queue = target_provider != active_provider
+            || routing_on
+            || state.info.run.routing.as_ref().is_some_and(|decision| !decision.tasks.is_empty());
         if force_queue {
             mode = SendMode::Queue;
             if let Some(opts) = &mut options
@@ -3006,6 +3051,11 @@ impl Run {
 
     pub fn steer_queued(&self, message_id: &str) -> Result<(), String> {
         let mut state = self.edit(false);
+        if state.info.status == Status::Running
+            && state.info.run.routing.as_ref().is_some_and(|decision| !decision.tasks.is_empty())
+        {
+            return Err("子任务执行期间请将后续消息加入队列。".into());
+        }
         let active_provider = state.info.run.provider;
         if !active_provider.supports_steering() {
             return Err("此引擎支持排队发送。".into());

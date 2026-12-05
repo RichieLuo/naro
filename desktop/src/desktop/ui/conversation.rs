@@ -403,9 +403,10 @@ impl Desktop {
             let reply = replies.iter().find(|reply| reply.after == after);
             if let Some(reply) = reply
                 && !(after.is_none() && initial_delivery_unconfirmed(snapshot))
-                && let Some(change) = models.record(
+                && let Some(change) = models.record_turn(
                     reply.provider.unwrap_or(snapshot.run.provider),
                     reply.model.as_deref(),
+                    reply.routing.as_ref(),
                 )
             {
                 render_model_change(ui, &self.models, change);
@@ -738,18 +739,26 @@ pub(super) fn render_document(
     text: &str,
     links: ReplyFileLinks<'_>,
 ) {
-    match links {
-        ReplyFileLinks::Local(cwd) => {
-            if let Some(path) = markdown::render(ui, cache, text, cwd) {
-                files.open(ui.ctx(), path, cwd);
+    ui.scope(|ui| {
+        // CommonMark interpolates H2–H6 between the Heading and Body sizes.
+        // Keep chat headings close to the body without changing file previews.
+        let body = TextStyle::Body.resolve(ui.style());
+        let mut heading = TextStyle::Heading.resolve(ui.style());
+        heading.size = body.size * 1.2;
+        ui.style_mut().text_styles.insert(TextStyle::Heading, heading);
+        match links {
+            ReplyFileLinks::Local(cwd) => {
+                if let Some(path) = markdown::render(ui, cache, text, cwd) {
+                    files.open(ui.ctx(), path, cwd);
+                }
+            }
+            ReplyFileLinks::Remote(client, links) => {
+                if let Some(key) = markdown::render_remote(ui, cache, text, links) {
+                    files.open_remote(ui.ctx(), client, key);
+                }
             }
         }
-        ReplyFileLinks::Remote(client, links) => {
-            if let Some(key) = markdown::render_remote(ui, cache, text, links) {
-                files.open_remote(ui.ctx(), client, key);
-            }
-        }
-    }
+    });
 }
 
 pub(super) fn local_file_chip(
@@ -915,6 +924,21 @@ impl ConversationModels {
         let model = reply
             .and_then(|reply| concrete_model(reply.model.as_deref()))
             .or(entry.model.as_deref());
+        let routing = reply
+            .and_then(|reply| reply.routing.as_ref())
+            .or(entry.routing.as_ref());
+        self.record_turn(provider, model, routing)
+    }
+
+    fn record_turn(
+        &mut self,
+        provider: Provider,
+        model: Option<&str>,
+        routing: Option<&crate::routing::TurnRoutingDecision>,
+    ) -> Option<ModelChange> {
+        if let Some(routing) = routing.filter(|routing| routing.enabled) {
+            return self.record(routing.default_provider, routing.default_model.as_deref());
+        }
         self.record(provider, model)
     }
 
@@ -1017,6 +1041,40 @@ mod model_change_tests {
             models
                 .change_to(Provider::Codex, Some("model-one"))
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn routed_turns_compare_the_session_model_in_live_and_saved_messages() {
+        let mut models = ConversationModels::default();
+        models.record(Provider::Claude, Some("opus"));
+        let decision = serde_json::json!({
+            "enabled": true, "outcome": "matched",
+            "selected_provider": "claude", "selected_model": "haiku",
+            "default_provider": "claude", "default_model": "opus",
+        });
+        let routing = serde_json::from_value(decision.clone()).unwrap();
+        assert!(
+            models
+                .record_turn(Provider::Claude, Some("haiku"), Some(&routing))
+                .is_none()
+        );
+
+        let mut history: Vec<engine::Message> = serde_json::from_value(serde_json::json!([
+            {"role": "user", "text": "Routed prompt", "routing": decision},
+            {"role": "assistant", "text": "Reply", "provider": "claude", "model": "haiku"},
+        ]))
+        .unwrap();
+        assert!(models.record_history(&history, 0, Provider::Claude).is_none());
+        assert!(models.record_turn(Provider::Claude, Some("opus"), None).is_none());
+
+        history[0].routing.as_mut().unwrap().default_model = Some("sonnet".into());
+        assert_eq!(
+            models.record_history(&history, 0, Provider::Claude),
+            Some(ModelChange {
+                from: (Provider::Claude, "opus".into()),
+                to: (Provider::Claude, "sonnet".into()),
+            })
         );
     }
 }
@@ -1771,8 +1829,200 @@ pub(super) fn render_file_change(ui: &mut Ui, file: &FileChange) {
 struct RoutingReportRow<'a> {
     task: &'a str,
     decision: &'a crate::routing::TurnRoutingDecision,
+    client_message_id: Option<uuid::Uuid>,
     running: bool,
     failed: bool,
+}
+
+#[derive(Clone, Copy)]
+struct RoutingFlowRoute<'a> {
+    outcome: crate::routing::RoutingOutcome,
+    rule_id: Option<&'a str>,
+    rule_label: Option<&'a str>,
+    provider: Provider,
+    model: Option<&'a str>,
+}
+
+impl<'a> RoutingFlowRoute<'a> {
+    fn rule_key(self) -> Option<&'a str> {
+        use crate::routing::RoutingOutcome;
+        match self.outcome {
+            RoutingOutcome::Matched | RoutingOutcome::DirectEvent => self.rule_id,
+            _ => None,
+        }
+    }
+}
+
+impl RoutingReportRow<'_> {
+    fn flow_routes(&self, running: bool) -> impl Iterator<Item = RoutingFlowRoute<'_>> {
+        use crate::routing::RoutedTaskStatus;
+        let decision = self.decision;
+        let single = (decision.tasks.is_empty() && self.running == running && !self.failed)
+            .then_some(RoutingFlowRoute {
+                outcome: decision.outcome,
+                rule_id: decision.rule_id.as_deref(),
+                rule_label: decision.rule_label.as_deref(),
+                provider: decision.selected_provider,
+                model: decision.selected_model.as_deref(),
+            });
+        let status = if running {
+            RoutedTaskStatus::Running
+        } else {
+            RoutedTaskStatus::Complete
+        };
+        single
+            .into_iter()
+            .chain(decision.tasks.iter().filter_map(move |task| {
+                (task.status == Some(status)).then_some(RoutingFlowRoute {
+                    outcome: task.target.outcome,
+                    rule_id: task.target.rule_id.as_deref(),
+                    rule_label: task.target.rule_label.as_deref(),
+                    provider: task.target.provider,
+                    model: task
+                        .reported_model
+                        .as_deref()
+                        .or(task.target.model.as_deref()),
+                })
+            }))
+    }
+
+    fn render(
+        &self,
+        ui: &mut Ui,
+        catalogs: &HashMap<Provider, ModelCatalog>,
+        session: Option<&str>,
+        index: usize,
+    ) {
+        use crate::routing::{RoutedTaskStatus, RoutingOutcome};
+
+        let palette = Palette::of(ui);
+        let language = Language::in_ui(ui);
+        let task_count = self.decision.tasks.len();
+        let (status, color) = if self.running {
+            ("执行中", palette.accent)
+        } else if self.failed {
+            ("失败", palette.warn)
+        } else if task_count > 0
+            || matches!(
+                self.decision.outcome,
+                RoutingOutcome::Matched | RoutingOutcome::DirectEvent
+            )
+        {
+            ("已完成", palette.online)
+        } else {
+            ("已回退", palette.muted)
+        };
+        let summary = if task_count > 0 {
+            language.format("{count} 个子任务", &[("count", &task_count.to_string())])
+        } else {
+            let rule = routing_rule_short_label(self.decision);
+            let target = format_routing_target(catalogs, self.decision);
+            format!("{rule} → {target}")
+        };
+        let timing = self
+            .decision
+            .classifier_duration_ms
+            .map(|ms| format!(" · {:.1}s", ms as f64 / 1000.0))
+            .unwrap_or_default();
+        let header = |ui: &mut Ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(format!("#{}", index + 1))
+                        .size(11.5)
+                        .color(palette.muted),
+                );
+                ui.label(
+                    RichText::new(language.text(status))
+                        .size(11.5)
+                        .strong()
+                        .color(color),
+                );
+                ui.label(
+                    RichText::new(format!("{summary}{timing}"))
+                        .size(11.5)
+                        .color(palette.muted),
+                );
+            })
+            .response
+        };
+        if task_count == 0 {
+            header(ui);
+            return;
+        }
+        let fallback_index = self.client_message_id.is_none().then_some(index);
+        let id = egui::Id::new((
+            "routing-question",
+            session,
+            self.client_message_id,
+            fallback_index,
+        ));
+        let mut clicked = false;
+        let mut disclosure =
+            egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, true)
+                .show_header(ui, |ui| {
+                    let rect = header(ui).rect;
+                    clicked = ui
+                        .interact(rect, id.with("header"), egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(self.task)
+                        .clicked();
+                });
+        if clicked {
+            disclosure.toggle();
+        }
+        disclosure.body(|ui| {
+            for (index, task) in self.decision.tasks.iter().enumerate() {
+                let (status, color) = match task.status {
+                    Some(RoutedTaskStatus::Running) => ("执行中", palette.accent),
+                    Some(RoutedTaskStatus::Complete) => ("已完成", palette.online),
+                    Some(RoutedTaskStatus::Failed) => ("失败", palette.warn),
+                    Some(RoutedTaskStatus::Interrupted) => ("已停止", palette.muted),
+                    Some(RoutedTaskStatus::Blocked) => ("前置任务未完成", palette.warn),
+                    None => ("待执行", palette.muted),
+                };
+                let route = task
+                    .target
+                    .rule_label
+                    .as_deref()
+                    .unwrap_or(language.text("默认模型"));
+                let provider = task.target.provider;
+                let model = model_display_for_provider(
+                    catalogs,
+                    provider,
+                    task.reported_model
+                        .as_deref()
+                        .or(task.target.model.as_deref()),
+                );
+                let excerpt = engine::short(&task.task, 100);
+                let number = index + 1;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(language.text(status)).size(11.5).color(color));
+                    ui.label(
+                        RichText::new(format!(
+                            "#{number} {excerpt} · {route} → {} · {model}",
+                            provider.label(),
+                        ))
+                        .size(11.5)
+                        .color(palette.muted),
+                    )
+                    .on_hover_text(task.target.fallback_reason.as_deref().unwrap_or(&task.task));
+                    if !task.depends_on.is_empty() {
+                        let dependencies = task
+                            .depends_on
+                            .iter()
+                            .map(|number| format!("#{number}"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        ui.label(
+                            RichText::new(format!("{} {dependencies}", language.text("依赖")))
+                                .size(11.5)
+                                .color(palette.muted),
+                        );
+                    }
+                });
+            }
+        });
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1916,55 +2166,19 @@ impl Desktop {
                     &report_rows,
                 );
 
-                // Per-turn routing report
                 if !report_rows.is_empty() {
                     ui.add_space(8.);
                     ui.separator();
                     ui.add_space(6.);
+                    let session = self.view.id.as_deref().or_else(|| {
+                        self.view.snapshot.as_ref().map(|snap| snap.run.conversation_id.as_str())
+                    });
                     for (index, row) in report_rows
                         .iter()
                         .enumerate()
                         .skip(report_rows.len().saturating_sub(6))
                     {
-                        let is_matched = matches!(
-                            row.decision.outcome,
-                            crate::routing::RoutingOutcome::Matched
-                                | crate::routing::RoutingOutcome::DirectEvent
-                        );
-                        let (status_badge, badge_color) = if row.running {
-                            ("执行中", palette.accent)
-                        } else if row.failed {
-                            ("失败", palette.warn)
-                        } else if is_matched {
-                            ("已完成", palette.online)
-                        } else {
-                            ("已回退", palette.muted)
-                        };
-                        let rule_desc = routing_rule_short_label(row.decision);
-                        let target = format_routing_target(&self.models, row.decision);
-                        let timing = row
-                            .decision
-                            .classifier_duration_ms
-                            .map(|ms| format!(" · {:.1}s", ms as f64 / 1000.0))
-                            .unwrap_or_default();
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
-                                RichText::new(format!("#{}", index + 1))
-                                    .size(11.5)
-                                    .color(palette.muted),
-                            );
-                            ui.label(
-                                RichText::new(status_badge)
-                                    .size(11.5)
-                                    .strong()
-                                    .color(badge_color),
-                            );
-                            ui.label(
-                                RichText::new(format!("{rule_desc} → {target}{timing}"))
-                                    .size(11.5)
-                                    .color(palette.muted),
-                            );
-                        });
+                        row.render(ui, &self.models, session, index);
                     }
                 }
             });
@@ -1982,6 +2196,8 @@ impl Desktop {
         current_turn: Option<&RoutingReportRow<'_>>,
         report_rows: &[RoutingReportRow<'_>],
     ) {
+        use crate::routing::{RoutedTaskStatus, RoutingOutcome};
+
         let palette = Palette::of(ui);
         let default_provider = self
             .view
@@ -1997,46 +2213,65 @@ impl Desktop {
             .or_else(|| self.view.selection.model.clone())
             .unwrap_or_else(|| "默认模型".into());
 
-        struct FlowRow {
-            id: Option<String>,
+        struct FlowRow<'a> {
+            id: Option<&'a str>,
             model: String,
             provider_label: String,
             trigger_label: String,
-            is_default: bool,
-            active: bool,
+            active_count: usize,
             completed_hits: usize,
         }
 
-        let mut rows = Vec::new();
-        let current_is_fallback = current_turn.is_some_and(|t| {
-            !matches!(
-                t.decision.outcome,
-                crate::routing::RoutingOutcome::Matched
-                    | crate::routing::RoutingOutcome::DirectEvent
-            )
-        });
-        let default_completed_hits = report_rows
-            .iter()
-            .filter(|r| {
-                !r.running
-                    && !matches!(
-                        r.decision.outcome,
-                        crate::routing::RoutingOutcome::Matched
-                            | crate::routing::RoutingOutcome::DirectEvent
-                    )
+        let active_routes: Vec<_> = current_turn
+            .filter(|_| {
+                !matches!(
+                    phase,
+                    RoutingFlowPhase::Idle | RoutingFlowPhase::Classifying
+                )
             })
-            .count();
-        rows.push(FlowRow {
-            id: None,
-            model: model_display_for_provider(&self.models, default_provider, Some(&default_model)),
-            provider_label: default_provider.label().to_owned(),
-            trigger_label: "默认 · 规则都不匹配时用它".into(),
-            is_default: true,
-            active: phase != RoutingFlowPhase::Classifying
-                && phase != RoutingFlowPhase::Idle
-                && current_is_fallback,
-            completed_hits: default_completed_hits,
-        });
+            .into_iter()
+            .flat_map(|row| row.flow_routes(row.running))
+            .collect();
+        let completed_routes: Vec<_> = report_rows
+            .iter()
+            .flat_map(|row| row.flow_routes(false))
+            .collect();
+        let active_task = if active_routes.len() == 1 {
+            current_turn
+                .and_then(|row| {
+                    row.decision
+                        .tasks
+                        .iter()
+                        .find(|task| task.status == Some(RoutedTaskStatus::Running))
+                })
+                .map_or(active_task, |task| task.task.as_str())
+        } else {
+            active_task
+        };
+
+        let make_row = |id, provider, model, trigger_label| {
+            let mut routes = active_routes.iter().filter(|route| route.rule_key() == id);
+            let first = routes.next();
+            let (provider, model) =
+                first.map_or((provider, model), |route| (route.provider, route.model));
+            FlowRow {
+                id,
+                model: model_display_for_provider(&self.models, provider, model),
+                provider_label: provider.label().to_owned(),
+                trigger_label,
+                active_count: usize::from(first.is_some()) + routes.count(),
+                completed_hits: completed_routes
+                    .iter()
+                    .filter(|route| route.rule_key() == id)
+                    .count(),
+            }
+        };
+        let mut rows = vec![make_row(
+            None,
+            default_provider,
+            Some(&default_model),
+            "默认 · 规则都不匹配时用它".into(),
+        )];
 
         if let Some(group) = group {
             for rule in group.rules.iter().filter(|r| r.enabled) {
@@ -2045,69 +2280,30 @@ impl Desktop {
                 } else {
                     "意图"
                 };
-                let is_active = phase != RoutingFlowPhase::Classifying
-                    && phase != RoutingFlowPhase::Idle
-                    && current_turn.is_some_and(|t| {
-                        matches!(
-                            t.decision.outcome,
-                            crate::routing::RoutingOutcome::Matched
-                                | crate::routing::RoutingOutcome::DirectEvent
-                        ) && t.decision.rule_id.as_deref() == Some(rule.id.as_str())
-                    });
-                let completed_hits = report_rows
-                    .iter()
-                    .filter(|r| {
-                        !r.running
-                            && matches!(
-                                r.decision.outcome,
-                                crate::routing::RoutingOutcome::Matched
-                                    | crate::routing::RoutingOutcome::DirectEvent
-                            )
-                            && r.decision.rule_id.as_deref() == Some(rule.id.as_str())
-                    })
-                    .count();
-                rows.push(FlowRow {
-                    id: Some(rule.id.clone()),
-                    model: model_display_for_provider(
-                        &self.models,
-                        rule.provider,
-                        Some(&rule.model),
-                    ),
-                    provider_label: rule.provider.label().to_owned(),
-                    trigger_label: format!("{prefix} · {}", rule.label),
-                    is_default: false,
-                    active: is_active,
-                    completed_hits,
-                });
+                rows.push(make_row(
+                    Some(rule.id.as_str()),
+                    rule.provider,
+                    Some(&rule.model),
+                    format!("{prefix} · {}", rule.label),
+                ));
             }
-        } else if let Some(row) = current_turn
-            && matches!(
-                row.decision.outcome,
-                crate::routing::RoutingOutcome::Matched
-                    | crate::routing::RoutingOutcome::DirectEvent
-            )
-        {
-            let prefix = if row.decision.outcome == crate::routing::RoutingOutcome::DirectEvent {
+        }
+        for route in &active_routes {
+            let id = route.rule_key();
+            if rows.iter().any(|row| row.id == id) {
+                continue;
+            }
+            let prefix = if route.outcome == RoutingOutcome::DirectEvent {
                 "事件"
             } else {
                 "意图"
             };
-            rows.push(FlowRow {
-                id: row.decision.rule_id.clone(),
-                model: model_display_for_provider(
-                    &self.models,
-                    row.decision.selected_provider,
-                    row.decision.selected_model.as_deref(),
-                ),
-                provider_label: row.decision.selected_provider.label().to_owned(),
-                trigger_label: format!(
-                    "{prefix} · {}",
-                    row.decision.rule_label.as_deref().unwrap_or("规则")
-                ),
-                is_default: false,
-                active: true,
-                completed_hits: usize::from(!row.running),
-            });
+            rows.push(make_row(
+                id,
+                route.provider,
+                route.model,
+                format!("{prefix} · {}", route.rule_label.unwrap_or("规则")),
+            ));
         }
 
         let avail_w = ui.available_width().max(1.);
@@ -2217,9 +2413,18 @@ impl Desktop {
         } else {
             egui::pos2(hub_rect.right(), hub_rect.center().y)
         };
-        for (idx, row) in rows.iter().enumerate() {
+        let wires = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.active_count == 0)
+            .chain(
+                rows.iter()
+                    .enumerate()
+                    .filter(|(_, row)| row.active_count > 0),
+            );
+        for (idx, row) in wires {
             let target_in = egui::pos2(row_rects[idx].left(), row_rects[idx].center().y);
-            let wire_active = row.active && phase != RoutingFlowPhase::Classifying;
+            let wire_active = row.active_count > 0;
             paint_magpie_wire(
                 &painter,
                 hub_out,
@@ -2311,16 +2516,28 @@ impl Desktop {
             );
             painter.galley(pos, galley, palette.muted);
         }
+        let language = Language::in_ui(ui);
+        let active_count = active_routes.len().to_string();
+        let split_turn = current_turn.is_some_and(|row| !row.decision.tasks.is_empty());
         let hub_pill = match phase {
             RoutingFlowPhase::Classifying => "分类中…".to_owned(),
+            RoutingFlowPhase::Running | RoutingFlowPhase::ToolContinuing
+                if active_routes.len() > 1 =>
+            {
+                language.format("并行 {count} 项", &[("count", &active_count)])
+            }
+            RoutingFlowPhase::Completed if split_turn => {
+                language.format("完成 {count} 项", &[("count", &active_count)])
+            }
             RoutingFlowPhase::ToolContinuing => "同轮工具".to_owned(),
-            RoutingFlowPhase::Running | RoutingFlowPhase::Completed => current_turn
-                .map(|t| match t.decision.outcome {
+            RoutingFlowPhase::Running | RoutingFlowPhase::Completed => active_routes
+                .first()
+                .map(|route| match route.outcome {
                     crate::routing::RoutingOutcome::DirectEvent => "事件命中".to_owned(),
                     crate::routing::RoutingOutcome::Matched => {
                         let matched_idx = rows
                             .iter()
-                            .position(|r| !r.is_default && r.active)
+                            .position(|row| row.id.is_some() && row.active_count > 0)
                             .unwrap_or(1);
                         if phase == RoutingFlowPhase::Completed {
                             format!("✓ 规则 {matched_idx}")
@@ -2349,7 +2566,8 @@ impl Desktop {
         // 5. Paint Right Rule rows
         for (idx, row) in rows.iter().enumerate() {
             let rect = row_rects[idx];
-            let border = if row.active {
+            let active = row.active_count > 0;
+            let border = if active {
                 Stroke::new(1.5, palette.ink)
             } else {
                 Stroke::new(1., palette.line)
@@ -2357,7 +2575,7 @@ impl Desktop {
             painter.rect(rect, 9., palette.canvas, border, StrokeKind::Inside);
 
             let dot_center = egui::pos2(rect.left() + 15., rect.center().y);
-            if row.active {
+            if active {
                 painter.circle_filled(
                     dot_center,
                     4.,
@@ -2374,12 +2592,14 @@ impl Desktop {
             }
 
             let left_label = format!("{}  {}", row.model, row.provider_label);
-            let trigger = if row.completed_hits > 0 {
+            let trigger = if is_live && row.active_count > 1 {
+                format!("×{} · {}", row.active_count, row.trigger_label)
+            } else if row.completed_hits > 0 {
                 format!("{} · ✓{}", row.trigger_label, row.completed_hits)
             } else {
                 row.trigger_label.clone()
             };
-            let text_color = if row.active { palette.ink } else { palette.muted };
+            let text_color = if active { palette.ink } else { palette.muted };
             let inner_w = (rect.width() - 38.).max(1.);
             let left_galley = layout_single_line(
                 ui,
@@ -2400,7 +2620,6 @@ impl Desktop {
             );
             painter.galley(left_pos, left_galley, text_color);
             painter.galley(right_pos, right_galley, text_color);
-            let _ = &row.id;
         }
     }
 
@@ -2421,6 +2640,7 @@ impl Desktop {
                 Some(RoutingReportRow {
                     task: &entry.text,
                     decision,
+                    client_message_id: entry.client_message_id,
                     running: false,
                     failed: false,
                 })
@@ -2428,10 +2648,11 @@ impl Desktop {
         let live = snapshot.into_iter().flat_map(|snapshot| {
             let live_running = snapshot.status == Status::Running;
             let live_failed = snapshot.status == Status::Failed;
-            let has_sent_follow_ups = snapshot
+            let last_sent_follow_up = snapshot
                 .follow_ups
                 .iter()
-                .any(|entry| entry.delivery == Delivery::Sent);
+                .rposition(|entry| entry.delivery == Delivery::Sent);
+            let has_sent_follow_ups = last_sent_follow_up.is_some();
             let initial = snapshot
                 .initial_routing
                 .as_ref()
@@ -2444,6 +2665,7 @@ impl Desktop {
                 .map(|decision| RoutingReportRow {
                     task: &snapshot.prompt,
                     decision,
+                    client_message_id: snapshot.run.client_message_id,
                     running: live_running && !has_sent_follow_ups,
                     failed: live_failed && !has_sent_follow_ups,
                 });
@@ -2455,11 +2677,11 @@ impl Desktop {
                     .filter_map(move |(index, entry)| {
                         let decision =
                             entry.routing.as_ref().filter(|decision| decision.enabled)?;
-                        let is_last_sent = entry.delivery == Delivery::Sent
-                            && index + 1 == snapshot.follow_ups.len();
+                        let is_last_sent = Some(index) == last_sent_follow_up;
                         Some(RoutingReportRow {
                             task: &entry.prompt,
                             decision,
+                            client_message_id: entry.client_message_id,
                             running: live_running && is_last_sent,
                             failed: live_failed && is_last_sent,
                         })
@@ -2585,4 +2807,139 @@ pub(super) fn layout_single_line(
         overflow_character: Some('…'),
     };
     ui.painter().layout_job(job)
+}
+
+#[cfg(test)]
+mod routing_flow_tests {
+    use super::*;
+    use crate::routing::TurnRoutingDecision;
+    use serde_json::{Value, json};
+
+    fn decision(tasks: Vec<Value>) -> TurnRoutingDecision {
+        serde_json::from_value(json!({
+            "enabled": true, "outcome": "matched", "rule_id": "review",
+            "selected_provider": "codex", "selected_model": "sol",
+            "default_provider": "codex", "default_model": "terra", "tasks": tasks,
+        }))
+        .unwrap()
+    }
+
+    fn task(rule: &str, text: &str, status: Option<&str>, outcome: &str) -> Value {
+        json!({"task": text, "status": status, "outcome": outcome, "rule_id": rule,
+               "rule_label": rule, "provider": "codex", "model": "luna"})
+    }
+
+    #[test]
+    fn routing_flow_keeps_every_running_rule_and_excludes_waiting_tasks() {
+        let decision = decision(vec![
+            task("web", "Search docs", Some("running"), "matched"),
+            task("read", "Read Cargo.toml", Some("running"), "matched"),
+            task(
+                "unavailable",
+                "Fallback",
+                Some("running"),
+                "target_unavailable",
+            ),
+            task("review", "Dependent review", None, "matched"),
+            task("notes", "Loaded notes", Some("complete"), "matched"),
+        ]);
+        let row = RoutingReportRow {
+            task: "Compound request",
+            decision: &decision,
+            client_message_id: None,
+            running: true,
+            failed: false,
+        };
+        assert_eq!(
+            row.flow_routes(true)
+                .map(RoutingFlowRoute::rule_key)
+                .collect::<Vec<_>>(),
+            [Some("web"), Some("read"), None]
+        );
+        assert_eq!(
+            row.flow_routes(false)
+                .map(RoutingFlowRoute::rule_key)
+                .collect::<Vec<_>>(),
+            [Some("notes")]
+        );
+    }
+
+    #[test]
+    fn routing_question_groups_fold_independently_across_status_updates() {
+        let ctx = egui::Context::default();
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let catalogs = HashMap::new();
+        let first = decision(vec![task(
+            "web",
+            "FIRST_RESULT",
+            Some("running"),
+            "matched",
+        )]);
+        let second = decision(vec![task(
+            "read",
+            "SECOND_RESULT",
+            Some("complete"),
+            "matched",
+        )]);
+        let render = |events, running| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(700., 300.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        for (index, decision) in [&first, &second].into_iter().enumerate() {
+                            RoutingReportRow {
+                                task: "Compound request",
+                                decision,
+                                client_message_id: None,
+                                running: running && index == 0,
+                                failed: false,
+                            }
+                            .render(
+                                ui,
+                                &catalogs,
+                                Some("fixture-session"),
+                                index,
+                            );
+                        }
+                    });
+                },
+            )
+        };
+        let contains = |output: &egui::FullOutput, needle: &str| {
+            output.shapes.iter().any(|clipped| {
+            matches!(&clipped.shape, egui::Shape::Text(text) if text.galley.text().contains(needle))
+        })
+        };
+        let initial = render(vec![], true);
+        assert!(contains(&initial, "FIRST_RESULT") && contains(&initial, "SECOND_RESULT"));
+        let header = initial
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text() == "#1" => {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .expect("first question header");
+        let click = |pressed| egui::Event::PointerButton {
+            pos: header,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        let _ = render(vec![egui::Event::PointerMoved(header), click(true)], true);
+        let _ = render(vec![click(false)], true);
+        let finished = render(vec![], false);
+        assert!(!contains(&finished, "FIRST_RESULT"));
+        assert!(contains(&finished, "SECOND_RESULT"));
+        assert!(contains(&finished, "1 个子任务"));
+        let _ = render(vec![click(true)], false);
+        let _ = render(vec![click(false)], false);
+        assert!(contains(&render(vec![], false), "FIRST_RESULT"));
+    }
 }

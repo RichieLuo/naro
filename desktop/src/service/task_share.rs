@@ -1,0 +1,656 @@
+//! Public progress uses explicitly selected fields, never the private transcript DTO.
+use super::{Service, Status};
+use crate::{
+    engine::{self, Provider, work::RunOperation},
+    routing::{RoutedTaskStatus, RoutingOutcome, SessionRoutingMode},
+};
+use ring::rand::{SecureRandom, SystemRandom};
+use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+
+const DB_ERROR: &str = "无法读取或保存任务分享";
+const MAX_TITLE_CHARS: usize = 80;
+const MAX_TURNS: usize = 40;
+const MAX_TEXT_BYTES: usize = 12 * 1024;
+const MAX_STEPS: usize = 100;
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub(crate) struct ShareContent {
+    #[serde(default)]
+    pub user: bool,
+    #[serde(default)]
+    pub assistant: bool,
+    #[serde(default)]
+    pub routing: bool,
+}
+
+pub(crate) struct TaskShare {
+    pub token: String,
+    pub title: String,
+    pub content: ShareContent,
+}
+
+#[derive(Serialize)]
+pub(crate) struct PublicProgress {
+    title: String,
+    status: ProgressStatus,
+    operation: Option<RunOperation>,
+    content: ShareContent,
+    steps: Vec<StepProgress>,
+    turns: Vec<PublicTurn>,
+    routing_visible: bool,
+    history_truncated: bool,
+}
+
+#[derive(Default, Serialize)]
+struct PublicTurn {
+    user: Option<String>,
+    assistant: Option<String>,
+    routing: Option<PublicRouting>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct PublicRouting {
+    outcome: RoutingOutcome,
+    selected_provider: Provider,
+    selected_model: Option<String>,
+    group_name: Option<String>,
+    rule_label: Option<String>,
+    #[serde(default)]
+    tasks: Vec<PublicRoutedTask>,
+}
+
+impl PublicRouting {
+    fn bound(mut self) -> Self {
+        self.tasks.truncate(crate::routing::MAX_ROUTED_TASKS);
+        for task in &mut self.tasks {
+            task.task = limited(&task.task);
+        }
+        self
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct PublicRoutedTask {
+    task: String,
+    provider: Provider,
+    model: Option<String>,
+    reported_model: Option<String>,
+    status: Option<RoutedTaskStatus>,
+    #[serde(default)]
+    depends_on: Vec<usize>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ProgressStatus {
+    Idle,
+    Running,
+    Complete,
+    Stopped,
+    Failed,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum StepProgress {
+    Pending,
+    Running,
+    Complete,
+    Failed,
+    Interrupted,
+    Blocked,
+}
+
+#[derive(Default, Deserialize)]
+struct StoredPlan {
+    #[serde(default)]
+    plan: Vec<StoredPlanStep>,
+}
+
+#[derive(Deserialize)]
+struct StoredPlanStep {
+    status: String,
+}
+
+#[derive(Default, Deserialize)]
+struct StoredRouting {
+    #[serde(default)]
+    tasks: Vec<StoredRoutedTask>,
+}
+
+#[derive(Deserialize)]
+struct StoredRoutedTask {
+    status: Option<RoutedTaskStatus>,
+}
+
+fn plan_status(status: &str) -> StepProgress {
+    match status {
+        "completed" => StepProgress::Complete,
+        "inProgress" | "in_progress" => StepProgress::Running,
+        _ => StepProgress::Pending,
+    }
+}
+
+fn routed_status(status: Option<RoutedTaskStatus>) -> StepProgress {
+    match status {
+        None => StepProgress::Pending,
+        Some(RoutedTaskStatus::Running) => StepProgress::Running,
+        Some(RoutedTaskStatus::Complete) => StepProgress::Complete,
+        Some(RoutedTaskStatus::Failed) => StepProgress::Failed,
+        Some(RoutedTaskStatus::Interrupted) => StepProgress::Interrupted,
+        Some(RoutedTaskStatus::Blocked) => StepProgress::Blocked,
+    }
+}
+
+fn limited(text: &str) -> String {
+    let head = engine::cut(text, MAX_TEXT_BYTES);
+    if head.len() == text.len() {
+        head.into()
+    } else {
+        format!("{head}\n…")
+    }
+}
+
+impl From<&crate::routing::TurnRoutingDecision> for PublicRouting {
+    fn from(route: &crate::routing::TurnRoutingDecision) -> Self {
+        Self {
+            outcome: route.outcome,
+            selected_provider: route.selected_provider,
+            selected_model: route.selected_model.clone(),
+            group_name: route.group_name.clone(),
+            rule_label: route.rule_label.clone(),
+            tasks: route
+                .tasks
+                .iter()
+                .map(|task| PublicRoutedTask {
+                    task: limited(&task.task),
+                    provider: task.target.provider,
+                    model: task.target.model.clone(),
+                    reported_model: task.reported_model.clone(),
+                    status: task.status,
+                    depends_on: task.depends_on.clone(),
+                })
+                .collect(),
+        }
+    }
+}
+
+pub(crate) fn valid_token(token: &str) -> bool {
+    token.len() == 64
+        && token
+            .bytes()
+            .all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub(crate) fn valid_title(title: &str) -> bool {
+    let title = title.trim();
+    !title.is_empty()
+        && title.chars().count() <= MAX_TITLE_CHARS
+        && !title.chars().any(char::is_control)
+}
+
+impl Service {
+    /// The outer Option indicates whether the conversation exists.
+    pub(crate) fn task_share(&self, id: &str) -> Result<Option<Option<TaskShare>>, String> {
+        self.db()?.as_ref().unwrap().query_row(
+            "SELECT s.token, s.title, s.show_user, s.show_assistant, s.show_routing
+             FROM conversations c LEFT JOIN task_shares s ON s.conversation_id = c.id WHERE c.id = ?1",
+            [id],
+            |row| row.get::<_, Option<String>>(0)?.map(|token| Ok(TaskShare {
+                token, title: row.get(1)?,
+                content: ShareContent { user: row.get(2)?, assistant: row.get(3)?, routing: row.get(4)? },
+            })).transpose(),
+        ).optional().map_err(|_| DB_ERROR.into())
+    }
+
+    pub(crate) fn enable_task_share(
+        &self,
+        id: &str,
+        title: &str,
+        content: ShareContent,
+    ) -> Result<bool, String> {
+        if !valid_title(title) {
+            return Err("公开标题须为 1–80 个字符，且不能包含控制字符。".into());
+        }
+        let mut bytes = [0u8; 32];
+        SystemRandom::new().fill(&mut bytes).map_err(|_| DB_ERROR)?;
+        let token = bytes
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let db = self.db()?;
+        let conn = db.as_ref().unwrap();
+        conn.execute(
+            "INSERT INTO task_shares (conversation_id, token, title, show_user, show_assistant, show_routing)
+             SELECT id, ?2, ?3, ?4, ?5, ?6 FROM conversations WHERE id = ?1
+             ON CONFLICT(conversation_id) DO NOTHING",
+            params![id, token, title.trim(), content.user, content.assistant, content.routing],
+        ).map_err(|_| DB_ERROR)?;
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM task_shares WHERE conversation_id = ?1)",
+            [id],
+            |row| row.get(0),
+        )
+        .map_err(|_| DB_ERROR.into())
+    }
+
+    pub(crate) fn disable_task_share(&self, id: &str) -> Result<(), String> {
+        self.db()?
+            .as_ref()
+            .unwrap()
+            .execute("DELETE FROM task_shares WHERE conversation_id = ?1", [id])
+            .map_err(|_| DB_ERROR)?;
+        Ok(())
+    }
+
+    pub(crate) fn public_task_progress(
+        &self,
+        token: &str,
+    ) -> Result<Option<PublicProgress>, String> {
+        if !valid_token(token) {
+            return Ok(None);
+        }
+        let db = self.db()?;
+        let conn = db.as_ref().unwrap();
+        let share = conn.query_row(
+            "SELECT s.conversation_id, s.title, s.show_user, s.show_assistant, s.show_routing,
+                    c.routing_mode, c.routing_group_id
+             FROM task_shares s JOIN conversations c ON c.id = s.conversation_id WHERE s.token = ?1",
+            [token],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?,
+                ShareContent { user: row.get(2)?, assistant: row.get(3)?, routing: row.get(4)? },
+                row.get::<_, String>(5)?, row.get::<_, Option<String>>(6)?)),
+        ).optional().map_err(|_| DB_ERROR)?;
+        let Some((id, title, content, routing_mode, routing_group)) = share else {
+            return Ok(None);
+        };
+        let mut progress = PublicProgress {
+            title,
+            content,
+            status: ProgressStatus::Idle,
+            operation: None,
+            steps: Vec::new(),
+            turns: Vec::new(),
+            routing_visible: false,
+            history_truncated: false,
+        };
+        let latest = conn
+            .query_row(
+                "SELECT turn_seq, status, assistant_work_json, routing_json FROM conversation_turns
+             WHERE conversation_id = ?1 ORDER BY turn_seq DESC LIMIT 1",
+                [&id],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|_| DB_ERROR)?;
+        let mut latest_seq = 0;
+        if let Some((seq, status, plan, routing)) = latest {
+            latest_seq = seq;
+            progress.status = match status.as_str() {
+                "completed" => ProgressStatus::Complete,
+                "stopped" => ProgressStatus::Stopped,
+                "failed" => ProgressStatus::Failed,
+                _ => ProgressStatus::Idle,
+            };
+            let tasks = routing
+                .as_deref()
+                .and_then(|json| serde_json::from_str::<StoredRouting>(json).ok())
+                .unwrap_or_default()
+                .tasks;
+            progress.steps = if tasks.is_empty() {
+                serde_json::from_str::<StoredPlan>(&plan)
+                    .unwrap_or_default()
+                    .plan
+                    .iter()
+                    .take(MAX_STEPS)
+                    .map(|step| plan_status(&step.status))
+                    .collect()
+            } else {
+                tasks
+                    .iter()
+                    .take(MAX_STEPS)
+                    .map(|task| routed_status(task.status))
+                    .collect()
+            };
+        }
+        if content.user || content.assistant || content.routing {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT CASE WHEN ?2 THEN user_text END, CASE WHEN ?3 THEN assistant_text END,
+                        CASE WHEN ?4 THEN routing_json END FROM conversation_turns
+                 WHERE conversation_id = ?1 ORDER BY turn_seq DESC LIMIT ?5",
+                )
+                .map_err(|_| DB_ERROR)?;
+            let rows = stmt
+                .query_map(
+                    params![
+                        id,
+                        content.user,
+                        content.assistant,
+                        content.routing,
+                        MAX_TURNS + 1
+                    ],
+                    |row| {
+                        let routing: Option<String> = row.get(2)?;
+                        Ok(PublicTurn {
+                            user: row.get::<_, Option<String>>(0)?.map(|text| limited(&text)),
+                            assistant: row.get::<_, Option<String>>(1)?.map(|text| limited(&text)),
+                            routing: routing
+                                .and_then(|json| serde_json::from_str::<PublicRouting>(&json).ok())
+                                .map(PublicRouting::bound),
+                        })
+                    },
+                )
+                .map_err(|_| DB_ERROR)?;
+            progress.turns = rows.collect::<Result<Vec<_>, _>>().map_err(|_| DB_ERROR)?;
+            progress.history_truncated = progress.turns.len() > MAX_TURNS;
+            progress.turns.truncate(MAX_TURNS);
+            progress.turns.reverse();
+        }
+        drop(db);
+
+        let runs = self.0.runs.lock().unwrap();
+        for run in runs.values().filter(|run| !run.helper_run) {
+            let state = run.view.lock().unwrap();
+            if state.info.run.conversation_id != id || state.info.status != Status::Running {
+                continue;
+            }
+            let plan = state
+                .sent
+                .checked_sub(1)
+                .map_or(&state.info.work.plan, |index| {
+                    &state.info.follow_ups[index].work.plan
+                });
+            let tasks = state
+                .info
+                .run
+                .routing
+                .as_ref()
+                .map(|route| route.tasks.as_slice())
+                .unwrap_or_default();
+            progress.steps = if tasks.is_empty() {
+                plan.iter()
+                    .take(MAX_STEPS)
+                    .map(|step| plan_status(&step.status))
+                    .collect()
+            } else {
+                tasks
+                    .iter()
+                    .map(|task| routed_status(task.status))
+                    .collect()
+            };
+            progress.status = ProgressStatus::Running;
+            progress.operation =
+                state.activity_operation(run.cancel.load(std::sync::atomic::Ordering::Acquire));
+            if content.user || content.assistant || content.routing {
+                let snapshot = &state.info;
+                let persisted = snapshot
+                    .saved_turn_seqs
+                    .iter()
+                    .take_while(|seq| **seq <= latest_seq)
+                    .count();
+                let users = std::iter::once(snapshot.prompt.as_str()).chain(
+                    snapshot.follow_ups[..state.sent]
+                        .iter()
+                        .map(|entry| entry.prompt.as_str()),
+                );
+                progress
+                    .turns
+                    .extend(
+                        users
+                            .zip(snapshot.replies())
+                            .skip(persisted)
+                            .map(|(user, reply)| PublicTurn {
+                                user: content.user.then(|| limited(user)),
+                                assistant: content.assistant.then(|| limited(&reply.text)),
+                                routing: if content.routing {
+                                    reply.routing.as_ref().map(PublicRouting::from)
+                                } else {
+                                    None
+                                },
+                            }),
+                    );
+            }
+            break;
+        }
+        drop(runs);
+        if progress.turns.len() > MAX_TURNS {
+            progress.turns.drain(..progress.turns.len() - MAX_TURNS);
+            progress.history_truncated = true;
+        }
+        progress.routing_visible = content.routing
+            && (progress.turns.iter().any(|turn| turn.routing.is_some())
+                || match routing_mode.as_str() {
+                    "group" => true,
+                    "inherit" => !matches!(
+                        crate::settings::task_routing_config()
+                            .unwrap_or_default()
+                            .resolve_group(SessionRoutingMode::Inherit, routing_group.as_deref()),
+                        crate::routing::ResolvedSessionRouting::Disabled
+                    ),
+                    _ => false,
+                });
+        Ok(Some(progress))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn fixture() -> Service {
+        let service = Service::default();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        super::super::store::init_schema(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO projects (id, name, root_path, created_at, updated_at)
+             VALUES ('project', 'Private project', '/home/private', 1, 1);
+             INSERT INTO conversations (id, project_id, title, cwd, routing_mode, created_at, updated_at)
+             VALUES ('conversation', 'project', 'Private title', '/home/private', 'group', 1, 1),
+                    ('other', 'project', 'Other title', '/home/private', 'off', 1, 1);",
+        ).unwrap();
+        let routing = json!({"outcome":"matched", "selected_provider":"codex", "selected_model":"model",
+            "group_name":"Routing group", "fallback_reason":"Private fallback",
+            "tasks":[{"task":"Public subtask", "provider":"claude", "status":"complete", "depends_on":[1]}]});
+        conn.execute(
+            "INSERT INTO conversation_turns (conversation_id, turn_seq, provider, native_session_id,
+                user_text, assistant_text, assistant_work_json, routing_json, status, error, created_at, updated_at)
+             VALUES ('conversation', 1, 'codex', 'private-session', 'User message', 'Agent answer',
+                '{\"plan\":[{\"step\":\"private-plan\",\"status\":\"completed\"}]}', ?1,
+                'completed', 'private-error', 1, 1),
+               ('other', 1, 'codex', '', 'Other conversation', '', '{}', NULL, 'completed', NULL, 1, 1)",
+            [routing.to_string()],
+        ).unwrap();
+        *service.0.store.lock().unwrap() = Some(conn);
+        service
+    }
+
+    fn token(service: &Service) -> String {
+        service
+            .task_share("conversation")
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .token
+    }
+
+    #[test]
+    fn task_share_filters_all_content_combinations() {
+        let service = fixture();
+        for mask in 0..8 {
+            let content = ShareContent {
+                user: mask & 1 != 0,
+                assistant: mask & 2 != 0,
+                routing: mask & 4 != 0,
+            };
+            assert!(
+                service
+                    .enable_task_share("conversation", "Public title", content)
+                    .unwrap()
+            );
+            let data: Value = serde_json::to_value(
+                service
+                    .public_task_progress(&token(&service))
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(data["title"], "Public title");
+            assert_eq!(data["status"], "complete");
+            assert_eq!(data["steps"], json!(["complete"]));
+            assert_eq!(data["routing_visible"], content.routing);
+            assert_eq!(
+                data["turns"][0]["user"].as_str(),
+                content.user.then_some("User message")
+            );
+            assert_eq!(
+                data["turns"][0]["assistant"].as_str(),
+                content.assistant.then_some("Agent answer")
+            );
+            assert_eq!(
+                data["turns"][0]["routing"]["tasks"][0]["task"].as_str(),
+                content.routing.then_some("Public subtask")
+            );
+            for private in [
+                "Private title",
+                "Private fallback",
+                "Other conversation",
+                "/home/private",
+                "private-session",
+                "private-plan",
+                "private-error",
+            ] {
+                assert!(
+                    !data.to_string().contains(private),
+                    "public response included {private}"
+                );
+            }
+            service.disable_task_share("conversation").unwrap();
+        }
+    }
+
+    #[test]
+    fn task_share_includes_live_reply_without_unsent_or_duplicate_turns() {
+        use super::super::{
+            Delivery, SendMode,
+            tests::{follow_up, test_run},
+        };
+        use std::{path::PathBuf, sync::Arc};
+
+        let service = fixture();
+        service
+            .enable_task_share(
+                "conversation",
+                "Live",
+                ShareContent {
+                    user: true,
+                    assistant: true,
+                    routing: false,
+                },
+            )
+            .unwrap();
+        let run = Arc::new(test_run(PathBuf::new()));
+        {
+            let mut state = run.edit(false);
+            state.info.run.conversation_id = "conversation".into();
+            state.info.prompt = "User message".into();
+            state.info.output = "Agent answer".into();
+            state.info.draft = "Streaming answer".into();
+            state.info.saved_turn_seqs = vec![1];
+            let mut sent = follow_up("sent", SendMode::Queue);
+            sent.delivery = Delivery::Sent;
+            sent.prompt = "Live question".into();
+            let mut queued = follow_up("queued", SendMode::Queue);
+            queued.delivery = Delivery::Pending;
+            queued.prompt = "Private queued draft".into();
+            state.info.follow_ups = vec![sent, queued];
+            state.sent = 1;
+        }
+        service.0.runs.lock().unwrap().insert("run".into(), run);
+        let data = serde_json::to_value(
+            service
+                .public_task_progress(&token(&service))
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(data["status"], "running");
+        assert_eq!(data["turns"].as_array().unwrap().len(), 2);
+        assert_eq!(data["turns"][1]["user"], "Live question");
+        assert_eq!(data["turns"][1]["assistant"], "Reply to sent\n\nStreaming answer");
+        assert!(!data.to_string().contains("Private queued draft"));
+    }
+
+    #[test]
+    fn task_share_revokes_rotates_and_cascades() {
+        let service = fixture();
+        assert!(
+            !service
+                .enable_task_share("missing", "Public title", ShareContent::default())
+                .unwrap()
+        );
+        assert!(
+            service
+                .enable_task_share("conversation", "Public title", ShareContent::default())
+                .unwrap()
+        );
+        let old = token(&service);
+        service
+            .enable_task_share(
+                "conversation",
+                "Do not replace",
+                ShareContent {
+                    user: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(token(&service), old);
+        assert_eq!(
+            service
+                .task_share("conversation")
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .content,
+            ShareContent::default()
+        );
+        service.disable_task_share("conversation").unwrap();
+        assert!(service.public_task_progress(&old).unwrap().is_none());
+        service
+            .enable_task_share("conversation", "Again", ShareContent::default())
+            .unwrap();
+        let new = token(&service);
+        assert_ne!(new, old);
+        assert!(service.public_task_progress(&old).unwrap().is_none());
+        assert!(service.public_task_progress(&new).unwrap().is_some());
+        service
+            .db()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .execute("DELETE FROM projects WHERE id = 'project'", [])
+            .unwrap();
+        assert!(service.public_task_progress(&new).unwrap().is_none());
+        assert_eq!(
+            service
+                .db()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .query_row("SELECT count(*) FROM task_shares", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+}

@@ -145,6 +145,7 @@ struct WsInboundText {
     cookie: Option<String>,
     user_id: Option<String>,
     user_provider: Option<String>,
+    share_token: Option<String>,
     #[serde(default)]
     stream: bool,
     #[serde(default)]
@@ -163,6 +164,7 @@ struct WsWork {
     cookie: Option<String>,
     user_id: Option<String>,
     user_provider: Option<String>,
+    share_token: Option<String>,
     stream: bool,
     body: Vec<u8>,
 }
@@ -882,6 +884,7 @@ impl Remote {
                                         cookie: msg.cookie,
                                         user_id: msg.user_id,
                                         user_provider: msg.user_provider,
+                                        share_token: msg.share_token,
                                         stream: msg.stream,
                                         body: Vec::with_capacity(msg.body_len.min(64 * 1024)),
                                     };
@@ -1300,6 +1303,16 @@ fn build_async_local_request(
         .request(method, target)
         .header(header::HOST, authority)
         .header(BRIDGE_SECRET_HEADER, bridge_secret);
+    if let Some(token) = &work.share_token {
+        if work.path != super::task_share::PROGRESS_PATH
+            || !matches!(work.method.as_str(), "GET" | "HEAD")
+            || !crate::service::task_share::valid_token(token)
+            || !work.body.is_empty()
+        {
+            return Err(());
+        }
+        return Ok(request.header(super::task_share::TOKEN_HEADER, token));
+    }
     if let Some(origin) = &work.origin {
         request = request.header(header::ORIGIN, origin);
     }

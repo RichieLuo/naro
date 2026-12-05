@@ -285,14 +285,7 @@ impl Desktop {
                                 self.apply_snapshot(ctx, &id, snapshot);
                             }
                             Ok(None) => {
-                                self.snapshot_error = None;
-                                self.view.mark_missing_run(&id, "");
-                                self.view.last_finished = Some(id);
-                                self.view.run = None;
-                                self.view.run_model = None;
-                                self.view.snapshot = None;
-                                self.view.stopping = false;
-                                self.read_history(ctx, true);
+                                self.recover_missing_run(ctx, id, "");
                             }
                             Err(error) => self.snapshot_error = Some(error),
                         }
@@ -386,6 +379,32 @@ impl Desktop {
                     Err(error) => {
                         if let Some(page) = &mut self.settings_page {
                             page.routing_global_error = Some(error);
+                        }
+                    }
+                },
+                Update::RoutingGroupImported(result) => match result {
+                    Ok(imported) => {
+                        self.routing_config = imported.config.clone();
+                        if let Some(page) = &mut self.settings_page {
+                            if let Some(group) = imported.config.group(&imported.group_id) {
+                                page.routing_timeout_text = group.classifier.timeout_ms.to_string();
+                            }
+                            page.routing_selected_group_id = Some(imported.group_id);
+                            page.routing_config = imported.config;
+                            page.routing_editing_custom_rule = None;
+                            page.routing_group_error = None;
+                            page.routing_import = None;
+                            page.routing_feedback = Some("已导入路由组。全局启用状态未改变。");
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(dialog) = self
+                            .settings_page
+                            .as_mut()
+                            .and_then(|page| page.routing_import.as_mut())
+                        {
+                            dialog.pending = false;
+                            dialog.error = Some(error);
                         }
                     }
                 },
@@ -493,6 +512,19 @@ impl Desktop {
                         self.refresh_inventory(ctx, true);
                     }
                 }
+                Update::TaskShareUpdated(serial, result) => {
+                    if let Some(dialog) = &mut self.action_dialog
+                        && dialog.id == serial
+                        && let ActionBody::TaskShare { settings, .. } = &mut dialog.body
+                    {
+                        dialog.pending = false;
+                        dialog.status = None;
+                        match result {
+                            Ok(updated) => *settings = Some(updated),
+                            Err(error) => dialog.error = Some(error),
+                        }
+                    }
+                }
                 Update::ConversationUpdated(serial, result) => {
                     self.action_pending = false;
                     let updated_id = result.as_ref().ok().map(|c| c.id.clone());
@@ -533,6 +565,7 @@ impl Desktop {
                 }
                 Update::ConversationDeleted(serial, conv_id, result) => {
                     self.action_pending = false;
+                    let deleted = result.is_ok();
                     if let Some(dialog) = &mut self.action_dialog
                         && dialog.id == serial
                     {
@@ -554,6 +587,11 @@ impl Desktop {
                             self.new_view(ctx, None, None);
                         }
                         self.refresh_inventory(ctx, true);
+                    }
+                    if deleted {
+                        let scope = self.conversation_layout_scope();
+                        self.conversation_preferences.forget_layout(&scope, &conv_id);
+                        self.files.forget_conversation(&conv_id);
                     }
                 }
                 Update::CliImportScanned(serial, provider, result) => {
@@ -763,16 +801,7 @@ impl Desktop {
                     Ok(run) => {
                         self.apply_snapshot(ctx, &id, run.snapshot());
                     }
-                    Err(problem) => {
-                        self.view.mark_missing_run(&id, &problem);
-                        self.view.last_finished = Some(id);
-                        self.view.run = None;
-                        self.view.run_model = None;
-                        self.view.snapshot = None;
-                        self.view.stopping = false;
-                        self.note = Some(problem);
-                        self.read_history(ctx, true);
-                    }
+                    Err(problem) => self.recover_missing_run(ctx, id, &problem),
                 }
             }
         }
@@ -813,6 +842,23 @@ impl Desktop {
             400
         };
         ctx.request_repaint_after(Duration::from_millis(interval));
+    }
+
+    fn recover_missing_run(&mut self, ctx: &egui::Context, id: String, detail: &str) {
+        self.snapshot_error = None;
+        self.view.mark_missing_run(&id, detail);
+        self.view.last_finished = Some(id);
+        self.view.run = None;
+        self.view.run_provider = None;
+        self.view.run_model = None;
+        self.view.snapshot = None;
+        self.view.stopping = false;
+        if self.view.id.is_some() {
+            // The run snapshot can expire independently of its saved conversation.
+            self.read_history(ctx, true);
+        } else if !detail.is_empty() {
+            self.note = Some(detail.to_owned());
+        }
     }
 
     pub(super) fn apply_activity(&mut self, ctx: &egui::Context, activity: Activity) {

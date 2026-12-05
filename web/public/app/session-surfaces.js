@@ -71,6 +71,7 @@ export function createSessionSurfaces({
     };
     const busy = sessionUnavailable(target);
     add("上下文用量", "context");
+    add("任务分享", "share");
     add("重命名", "rename", busy);
     add(isConversationPinned(target.sessionId) ? "取消置顶" : "置顶会话", "pin", busy);
     add(target.data?.archived ? "恢复归档" : "归档", target.data?.archived ? "unarchive" : "archive", busy);
@@ -103,7 +104,7 @@ export function createSessionSurfaces({
   function sessionFooter(state, label, submit, extra) {
     const footer = $("session-form-footer"); footer.replaceChildren();
     if (extra) footer.append(extra);
-    if (state.kind !== "context") {
+    if (state.kind !== "context" && state.kind !== "share") {
       footer.append(button(t("取消"), "secondary", () => closeSessionSurfaces(true)));
     }
     if (label) {
@@ -143,6 +144,78 @@ export function createSessionSurfaces({
     }
   }
 
+  const shareOptions = [["user", "我的消息"], ["assistant", "智能体回复"], ["routing", "路由记录"]];
+
+  async function requestShare(state, action) {
+    if (!activeSurface(state) || state.pending) return;
+    state.pending = true;
+    notice($("session-error"), "");
+    const body = $("session-form-body");
+    if (!state.share) body.replaceChildren(sessionStatus("正在处理…"));
+    const controls = [...sessionDialog.querySelectorAll("button,input")];
+    for (const control of controls) control.disabled = true;
+    try {
+      state.share = await api(`/conversations/${encodeURIComponent(state.target.sessionId)}/share`, action);
+      if (activeSurface(state)) renderShare(state);
+    } catch (error) {
+      if (activeSurface(state)) {
+        if (!state.share) renderShare(state);
+        notice($("session-error"), t(error.message));
+      }
+    } finally {
+      state.pending = false;
+      for (const control of controls) control.disabled = false;
+    }
+  }
+
+  function renderShare(state) {
+    const body = $("session-form-body");
+    body.replaceChildren();
+    if (!state.share) {
+      sessionFooter(state, "重试", () => requestShare(state));
+    } else if (state.share.active) {
+      const {title, url, content} = state.share.active;
+      body.append(sessionStatus("分享已开启"), element("strong", title),
+        element("p", [t("任务进度"), ...shareOptions.filter(([key]) => content[key]).map(([, label]) => t(label))].join(" · ")));
+      if (url) {
+        const link = sessionField(body, "分享链接", sessionInput(url));
+        link.readOnly = true;
+        link.addEventListener("focus", () => link.select());
+        const copy = button(t("复制链接"), "secondary", async () => {
+          try {
+            await navigator.clipboard.writeText(url);
+            if (activeSurface(state)) copy.textContent = t("已复制");
+          } catch {
+            if (activeSurface(state)) link.focus();
+          }
+        });
+        body.append(copy);
+      } else body.append(sessionStatus("请先在目标电脑启用 Naro 远程连接。"));
+      body.append(sessionStatus("关闭后旧链接失效；如需调整内容，请关闭后重新开启。"));
+      sessionFooter(state, "关闭分享", () => requestShare(state, {action:"disable"}));
+    } else if (!state.share.relay_configured) {
+      body.append(sessionStatus("请先在目标电脑启用 Naro 远程连接。"));
+      sessionFooter(state, "刷新", () => requestShare(state));
+    } else {
+      const title = sessionField(body, "公开标题", sessionInput(t("任务进度")));
+      title.required = true;
+      title.maxLength = 80;
+      body.append(sessionStatus("链接持有者无需登录。任务进度始终可见，勾选的内容会持续更新，包括后续消息。"));
+      const inputs = shareOptions.map(([key, label]) => {
+        const control = sessionInput("", "checkbox");
+        const row = element("label", "", "session-share-option");
+        row.append(control, document.createTextNode(t(label)));
+        body.append(row);
+        return [key, control];
+      });
+      body.append(sessionStatus("路由记录可能包含任务描述。附件不公开，链接不可点击。"));
+      sessionFooter(state, "开启分享", () => requestShare(state, {
+        action:"enable", title:title.value.trim(),
+        content:Object.fromEntries(inputs.map(([key, control]) => [key, control.checked])),
+      }));
+    }
+  }
+
   function openSessionForm(kind, target = getView()) {
     if (target !== getView() || !target.sessionId) return;
     if (kind === "pin") {
@@ -155,7 +228,7 @@ export function createSessionSurfaces({
     const state = {target, kind, pending:false, trigger:$("session-more")};
     sessionSurface = state;
     $("session-dialog-close").disabled = false;
-    const title = {rename:"重命名",archive:"归档",unarchive:"恢复归档",delete:"删除会话",context:"上下文用量",setup:"本轮设置"}[kind] || "会话操作";
+    const title = {rename:"重命名",archive:"归档",unarchive:"恢复归档",delete:"删除会话",context:"上下文用量",share:"任务分享",setup:"本轮设置"}[kind] || "会话操作";
     const heading = $("session-dialog-title");
     setText(heading, t(title));
     const body = $("session-form-body"); body.replaceChildren(); notice($("session-error"), "");
@@ -204,6 +277,9 @@ export function createSessionSurfaces({
         body.append(sessionStatus("当前暂无上下文用量记录"));
       }
       sessionFooter(state, "", null);
+    } else if (kind === "share") {
+      sessionFooter(state, "", null);
+      void requestShare(state);
     } else if (kind === "setup") {
       const worktree = sessionField(body, "Worktree", sessionInput(target.turnSettings.get("worktree") || ""));
       sessionFooter(state, "保存", () => {

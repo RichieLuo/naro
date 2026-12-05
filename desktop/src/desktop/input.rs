@@ -105,6 +105,20 @@ pub(super) fn text_edit_with_menu(
     password: bool,
     handle_paste: impl FnOnce() -> bool,
 ) -> TextEditOutput {
+    show_text_edit_menu(ui, id, edit, password, Some(handle_paste))
+}
+
+pub(super) fn read_only_text_edit(ui: &mut Ui, id: Id, edit: TextEdit<'_>) -> TextEditOutput {
+    show_text_edit_menu(ui, id, edit, false, None::<fn() -> bool>)
+}
+
+fn show_text_edit_menu(
+    ui: &mut Ui,
+    id: Id,
+    edit: TextEdit<'_>,
+    password: bool,
+    handle_paste: Option<impl FnOnce() -> bool>,
+) -> TextEditOutput {
     let right_press = ui.input(|input| input.pointer.button_pressed(PointerButton::Secondary));
     let selection = right_press
         .then(|| TextEdit::load_state(ui.ctx(), id)?.cursor.char_range())
@@ -138,20 +152,26 @@ pub(super) fn text_edit_with_menu(
             .cursor
             .char_range()
             .is_some_and(|range| !range.is_empty());
-        for (label, key, command) in [
-            ("剪切", EguiKey::X, ViewportCommand::RequestCut),
-            ("复制", EguiKey::C, ViewportCommand::RequestCopy),
-        ] {
-            if ui
-                .add_enabled(selected && !password, item(label, key))
+        if handle_paste.is_some()
+            && ui
+                .add_enabled(selected && !password, item("剪切", EguiKey::X))
                 .clicked()
-            {
-                response.request_focus();
-                ui.ctx().send_viewport_cmd(command);
-                ui.close();
-            }
+        {
+            response.request_focus();
+            ui.ctx().send_viewport_cmd(ViewportCommand::RequestCut);
+            ui.close();
         }
-        if ui.add(item("粘贴", EguiKey::V)).clicked() {
+        if ui
+            .add_enabled(selected && !password, item("复制", EguiKey::C))
+            .clicked()
+        {
+            response.request_focus();
+            ui.ctx().send_viewport_cmd(ViewportCommand::RequestCopy);
+            ui.close();
+        }
+        if let Some(handle_paste) = handle_paste
+            && ui.add(item("粘贴", EguiKey::V)).clicked()
+        {
             response.request_focus();
             if !handle_paste() {
                 ui.ctx().send_viewport_cmd(ViewportCommand::RequestPaste);

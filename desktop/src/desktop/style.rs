@@ -390,6 +390,7 @@ pub(super) enum Icon {
     Down,
     Chat,
     Check,
+    Routing,
     Lightning,
     LightningFilled,
     Lock,
@@ -647,6 +648,20 @@ impl Icon {
                 line((-4.75, 5.), (-4.75, 0.75));
                 line((0., 5.), (0., -4.75));
                 line((4.75, 5.), (4.75, -1.75));
+            }
+            Self::Routing => {
+                path(&[
+                    (5., -4.25),
+                    (0., -4.25),
+                    (-2.5, -2.25),
+                    (-2.5, 2.25),
+                    (0., 4.25),
+                    (5., 4.25),
+                ]);
+                line((-5., 0.), (-2.5, 0.));
+                for (x, y) in [(-5., 0.), (5., -4.25), (5., 4.25)] {
+                    painter.circle_filled(point(x, y), 1.8, color);
+                }
             }
             Self::Refresh => {
                 path(&[

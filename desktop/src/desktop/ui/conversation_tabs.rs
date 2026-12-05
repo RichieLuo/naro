@@ -123,7 +123,7 @@ impl Desktop {
                 ConversationTab::Routing => "打开路由组标签",
             });
             if Icon::Plus.button(ui, label, palette.muted).clicked() {
-                self.view.conversation_tabs.reopen(missing);
+                self.view.reopen_conversation_tab(missing);
             }
         }
     }
@@ -138,9 +138,15 @@ impl Desktop {
             .frame(egui::Frame::new().fill(palette.conversation))
             .show(ctx, |ui| {
                 let bounds = ui.max_rect();
-                let (visible, groups) = if let Some(side) = self.view.conversation_tabs.routing_side
-                {
-                    let (first, second) = split_panes(ui, bounds, side.horizontal());
+                let (active, routing_side) =
+                    self.view.conversation_tabs.visible_panes(tabs_available);
+                let (visible, groups) = if let Some(side) = routing_side {
+                    let (first, second) = split_panes(
+                        ui,
+                        bounds,
+                        side.horizontal(),
+                        self.view.conversation_tabs.split_ratio(side),
+                    );
                     let (chat, route) = if side.at_start() {
                         (second, first)
                     } else {
@@ -151,7 +157,6 @@ impl Desktop {
                     self.paint_conversation_pane(ui, route, ConversationTab::Routing, true);
                     (visible, Some((chat, route)))
                 } else {
-                    let active = self.view.conversation_tabs.active;
                     if active == ConversationTab::Routing {
                         self.chat_menu.hide(ctx);
                     }
@@ -377,10 +382,17 @@ fn conversation_tab(
     (response, close.clicked())
 }
 
-fn split_panes(ui: &mut Ui, bounds: Rect, horizontal: bool) -> (Rect, Rect) {
+fn split_panes(
+    ui: &mut Ui,
+    bounds: Rect,
+    horizontal: bool,
+    saved_ratio: &mut Option<f32>,
+) -> (Rect, Rect) {
     let id = egui::Id::new(("conversation divider", horizontal));
-    let ratio = ui
-        .data_mut(|data| data.get_persisted::<f32>(id))
+    let ratio = saved_ratio
+        // Older versions saved one shared width for each orientation.
+        .or_else(|| ui.data_mut(|data| data.get_persisted::<f32>(id)))
+        .filter(|ratio| ratio.is_finite())
         .unwrap_or(0.5);
     let length = if horizontal {
         bounds.width()
@@ -415,7 +427,9 @@ fn split_panes(ui: &mut Ui, bounds: Rect, horizontal: bool) -> (Rect, Rect) {
     {
         let coordinate = if horizontal { pointer.x } else { pointer.y };
         at = position((coordinate - start - DIVIDER_SIZE / 2.) / extent);
-        ui.data_mut(|data| data.insert_persisted(id, (at - start) / extent));
+        *saved_ratio = Some((at - start) / extent);
+    } else if saved_ratio.is_none() {
+        *saved_ratio = Some(ratio);
     }
     let handle = handle_rect(at);
     let palette = Palette::of(ui);
@@ -441,5 +455,54 @@ fn split_panes(ui: &mut Ui, bounds: Rect, horizontal: bool) -> (Rect, Rect) {
             bounds.with_max_y(handle.top()),
             bounds.with_min_y(handle.bottom()),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conversation_divider_uses_the_saved_width_for_each_session() {
+        let ctx = egui::Context::default();
+        let mut first = ConversationTabs::default();
+        let mut second = ConversationTabs::default();
+        let side = ConversationSide::Right;
+        let paint = |tabs: &mut ConversationTabs, events| {
+            let mut split = None;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200., 640.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let bounds = ui.max_rect();
+                        let (left, right) = split_panes(ui, bounds, true, tabs.split_ratio(side));
+                        split = Some((left, right));
+                    });
+                },
+            );
+            split.unwrap()
+        };
+        let (left, right) = paint(&mut first, vec![]);
+        let handle = egui::pos2((left.right() + right.left()) / 2., left.center().y);
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        paint(
+            &mut first,
+            vec![egui::Event::PointerMoved(handle), button(handle, true)],
+        );
+        let moved = handle + vec2(140., 0.);
+        let (resized, _) = paint(&mut first, vec![egui::Event::PointerMoved(moved)]);
+        paint(&mut first, vec![button(moved, false)]);
+        assert!(resized.width() > left.width() + 100.);
+        assert_eq!(paint(&mut second, vec![]).0.width(), left.width());
+        assert_eq!(paint(&mut first, vec![]).0.width(), resized.width());
     }
 }

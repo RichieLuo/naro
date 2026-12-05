@@ -228,11 +228,13 @@ impl ConversationSpeeds {
 }
 
 pub(super) const CONVERSATION_EFFORTS_STORAGE_KEY: &str = "conversation_efforts";
+const CONVERSATION_LAYOUTS_STORAGE_KEY: &str = "conversation_layouts_v1";
 
 #[derive(Default)]
 pub(super) struct ConversationPreferences {
     pub(super) speeds: ConversationSpeeds,
     pub(super) efforts: HashMap<OutgoingConversation, HashMap<(Provider, String), String>>,
+    layouts: HashMap<ModelCatalogScope, HashMap<String, ConversationTabs>>,
 }
 
 impl ConversationPreferences {
@@ -244,12 +246,47 @@ impl ConversationPreferences {
             efforts: storage
                 .and_then(|storage| eframe::get_value(storage, CONVERSATION_EFFORTS_STORAGE_KEY))
                 .unwrap_or_default(),
+            layouts: storage
+                .and_then(|storage| eframe::get_value(storage, CONVERSATION_LAYOUTS_STORAGE_KEY))
+                .unwrap_or_default(),
         }
     }
 
     pub(super) fn persist(&self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, CONVERSATION_SPEEDS_STORAGE_KEY, &self.speeds);
         eframe::set_value(storage, CONVERSATION_EFFORTS_STORAGE_KEY, &self.efforts);
+        eframe::set_value(storage, CONVERSATION_LAYOUTS_STORAGE_KEY, &self.layouts);
+    }
+
+    pub(super) fn remember_layout(&mut self, scope: ModelCatalogScope, view: &View) {
+        let Some(id) = &view.id else { return };
+        if view.conversation_tabs.is_default_layout() {
+            self.forget_layout(&scope, id);
+        } else {
+            self.layouts
+                .entry(scope)
+                .or_default()
+                .insert(id.clone(), view.conversation_tabs.clone());
+        }
+    }
+
+    pub(super) fn restore_layout(&self, scope: &ModelCatalogScope, view: &mut View) {
+        if let Some(tabs) = view
+            .id
+            .as_ref()
+            .and_then(|id| self.layouts.get(scope)?.get(id))
+        {
+            view.conversation_tabs.clone_from(tabs);
+        }
+    }
+
+    pub(super) fn forget_layout(&mut self, scope: &ModelCatalogScope, id: &str) {
+        if let Some(layouts) = self.layouts.get_mut(scope) {
+            layouts.remove(id);
+            if layouts.is_empty() {
+                self.layouts.remove(scope);
+            }
+        }
     }
 
     pub(super) fn selected_effort<'a>(

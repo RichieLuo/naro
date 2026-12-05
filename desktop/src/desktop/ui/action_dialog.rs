@@ -1,4 +1,5 @@
 use super::*;
+use crate::{service::task_share::valid_title, web::task_share::ShareAction};
 
 pub(super) fn action_menu_row(ui: &mut Ui, label: &str) -> bool {
     let label = Language::in_ui(ui).text(label);
@@ -239,6 +240,10 @@ pub(super) enum ActionDialogChoice {
     DeleteProject { id: String },
     Command(String),
     SaveTurnSettings(StartupDraft),
+    TaskShare {
+        id: String,
+        action: Option<ShareAction>,
+    },
     Close,
 }
 
@@ -251,6 +256,7 @@ pub(super) fn action_dialog_header(ui: &mut Ui, dialog: &ActionDialog) -> bool {
         ActionBody::RenameConversation { .. } | ActionBody::RenameProject { .. } => Icon::Pencil,
         ActionBody::DeleteConversation { .. } | ActionBody::DeleteProject { .. } => Icon::Close,
         ActionBody::Context => Icon::Usage,
+        ActionBody::TaskShare { .. } => Icon::Devices,
         ActionBody::TurnSettings(_) => Icon::Sliders,
     };
     egui::Frame::new()
@@ -360,6 +366,34 @@ pub(super) fn action_dialog_footer(
                         dismiss = "取消";
                         if action_dialog_primary(ui, language.text("保存"), !busy) {
                             choice = Some(ActionDialogChoice::SaveTurnSettings(startup.clone()));
+                        }
+                    }
+                    ActionBody::TaskShare {
+                        conversation_id,
+                        settings,
+                        title,
+                        content,
+                    } => {
+                        let (label, enabled, action) = match settings {
+                            Some(settings) if settings.active.is_some() => {
+                                ("关闭分享", !busy, Some(ShareAction::Disable))
+                            }
+                            Some(settings) if settings.relay_configured => (
+                                "开启分享",
+                                !busy && valid_title(title),
+                                Some(ShareAction::Enable {
+                                    title: title.clone(),
+                                    content: *content,
+                                }),
+                            ),
+                            Some(_) => ("刷新", !busy, None),
+                            None => ("重试", !busy, None),
+                        };
+                        if action_dialog_primary(ui, language.text(label), enabled) {
+                            choice = Some(ActionDialogChoice::TaskShare {
+                                id: conversation_id.clone(),
+                                action,
+                            });
                         }
                     }
                     ActionBody::Context => {}
@@ -744,7 +778,7 @@ impl Desktop {
     }
 
     pub(super) fn session_action_menu(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        let Some(conv) = self.view.session.clone() else {
+        let Some(id) = self.view.id.clone() else {
             return;
         };
         if action_menu_row(ui, "上下文用量") {
@@ -752,6 +786,20 @@ impl Desktop {
             ui.close();
             return;
         }
+        if action_menu_row(ui, "任务分享") {
+            self.open_action(ActionBody::TaskShare {
+                conversation_id: id.clone(),
+                settings: None,
+                title: self.language.text("任务进度").to_owned(),
+                content: Default::default(),
+            });
+            self.request_task_share(ctx, id, None);
+            ui.close();
+            return;
+        }
+        let Some(conv) = self.view.session.clone() else {
+            return;
+        };
         let ready = !self.view.busy() && !self.native_pending();
         if ui
             .add_enabled_ui(ready, |ui| action_menu_row(ui, "本轮设置"))
@@ -796,6 +844,23 @@ impl Desktop {
                 });
                 ui.close();
             }
+        });
+    }
+
+    fn request_task_share(&mut self, ctx: &egui::Context, id: String, action: Option<ShareAction>) {
+        let Some(dialog) = &mut self.action_dialog else {
+            return;
+        };
+        dialog.pending = true;
+        dialog.error = None;
+        let serial = dialog.id;
+        let local = self.gateway.task_share_request();
+        self.background(ctx, move |workspace| {
+            let result = match workspace {
+                Workspace::Local(_) => local(&id, action),
+                Workspace::Remote(remote) => remote.task_share_request(&id, action),
+            };
+            Update::TaskShareUpdated(serial, result)
         });
     }
 
@@ -850,6 +915,10 @@ impl Desktop {
             Some(ActionDialogChoice::SaveTurnSettings(startup)) => {
                 self.view.startup = startup;
                 self.restore_composer_focus = true;
+            }
+            Some(ActionDialogChoice::TaskShare { id, action }) => {
+                self.action_dialog = Some(dialog);
+                self.request_task_share(ctx, id, action);
             }
             Some(ActionDialogChoice::RenameConversation { id, name }) => {
                 self.action_dialog = Some(dialog);
@@ -955,6 +1024,42 @@ impl Desktop {
                             .small()
                             .color(palette.muted),
                     );
+                }
+            }
+            ActionBody::TaskShare { settings, title, content, .. } => {
+                if let Some(settings) = settings {
+                    if let Some(active) = &settings.active {
+                        ui.strong(language.text("分享已开启"));
+                        ui.label(&active.title);
+                        let options = [
+                            (active.content.user, "我的消息"), (active.content.assistant, "智能体回复"),
+                            (active.content.routing, "路由记录"),
+                        ];
+                        let visible = std::iter::once(language.text("任务进度"))
+                            .chain(options.into_iter().filter(|(on, _)| *on).map(|(_, label)| language.text(label)))
+                            .collect::<Vec<_>>().join(" · ");
+                        ui.label(visible);
+                        if let Some(url) = &active.url {
+                            let mut text = url.as_str();
+                            action_dialog_field(ui, language.text("分享链接"), TextEdit::singleline(&mut text));
+                            if ui.button(language.text("复制链接")).clicked() {
+                                ui.ctx().copy_text(url.clone());
+                                dialog.status = Some("已复制");
+                            }
+                        } else {
+                            ui.label(language.text("请先在目标电脑启用 Naro 远程连接。"));
+                        }
+                        ui.label(language.text("关闭后旧链接失效；如需调整内容，请关闭后重新开启。"));
+                    } else if settings.relay_configured {
+                        action_dialog_field(ui, language.text("公开标题"), TextEdit::singleline(title).char_limit(80));
+                        ui.label(language.text("链接持有者无需登录。任务进度始终可见，勾选的内容会持续更新，包括后续消息。"));
+                        ui.checkbox(&mut content.user, language.text("我的消息"));
+                        ui.checkbox(&mut content.assistant, language.text("智能体回复"));
+                        ui.checkbox(&mut content.routing, language.text("路由记录"));
+                        ui.label(language.text("路由记录可能包含任务描述。附件不公开，链接不可点击。"));
+                    } else {
+                        ui.label(language.text("请先在目标电脑启用 Naro 远程连接。"));
+                    }
                 }
             }
             ActionBody::TurnSettings(startup) => {

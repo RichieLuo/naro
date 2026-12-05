@@ -368,7 +368,7 @@ fn saved_turn_handoff_uses_turn_identity_even_when_history_already_loaded() {
     assert!(run.renders_saved_message(&history.messages[3]));
 }
 
-fn follow_up(id: &str, mode: SendMode) -> FollowUp {
+pub(super) fn follow_up(id: &str, mode: SendMode) -> FollowUp {
     FollowUp {
         id: id.into(),
         client_message_id: None,
@@ -394,7 +394,7 @@ fn follow_up(id: &str, mode: SendMode) -> FollowUp {
     }
 }
 
-fn test_run(cwd: PathBuf) -> Run {
+pub(super) fn test_run(cwd: PathBuf) -> Run {
     Run {
         workspace: workspace::Workspace::default(),
         helper_lease_id: None,
@@ -555,6 +555,7 @@ fn conversation_attention_for_unbound_run_tracks_approval_and_failure_independen
                 options: vec![],
             },
             reply: PendingApprovalReply::Binary(send),
+            task_index: None,
         });
     }
     service.0.runs.lock().unwrap().insert(id.clone(), run.clone());
@@ -611,6 +612,7 @@ fn run_activity_status_tracks_pending_input_without_exposing_contents() {
             options: vec![],
         },
         reply: PendingApprovalReply::Binary(mpsc::sync_channel(1).0),
+        task_index: None,
     });
     assert_eq!(activity()["waiting_for_input"], true);
     assert_eq!(activity()["operation"], "waiting_for_approval");
@@ -624,6 +626,7 @@ fn run_activity_status_tracks_pending_input_without_exposing_contents() {
                 questions: vec![],
             },
             reply: Box::new(|_| Ok(())),
+            task_index: None,
         });
         state.info.run.conversation_id = "conv-1".into();
     }
@@ -842,6 +845,7 @@ fn revoking_client_cancels_queue_approvals_and_stops_runs_without_affecting_othe
                 options: vec![],
             },
             reply: PendingApprovalReply::Binary(approval_tx),
+            task_index: None,
         });
         let mut q = follow_up("q-a", SendMode::Queue);
         q.delivery = Delivery::Pending;
@@ -1046,12 +1050,13 @@ fn helper_run_cannot_use_ordinary_followups_or_persistent_approval_options() {
                 Ok(())
             }),
         },
+        task_index: None,
     });
     member.approve_option("approval", "session").unwrap();
     assert_eq!(selected.lock().unwrap().as_deref(), Some("session"));
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn wait_for_fixture_turn(run: &Arc<Run>, expect_approval: bool) {
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut approved = false;
@@ -2115,6 +2120,75 @@ fn naro_store_resolves_git_worktree_to_main_project_root_and_supports_crud() {
 }
 
 #[test]
+fn saved_history_confirms_only_completed_message_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = Service::default();
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    store::init_schema(&conn).unwrap();
+    *service.0.store.lock().unwrap() = Some(conn);
+    let project = service.ensure_project(dir.path(), None).unwrap();
+    let conv = service
+        .create_conversation(
+            &project.id,
+            dir.path(),
+            None,
+            "Delivery recovery",
+            true,
+            Provider::Codex,
+            None,
+            None,
+            None,
+            crate::routing::SessionRoutingMode::Inherit,
+            None,
+            Provider::Codex,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .conversation;
+    let completed_id = uuid::Uuid::new_v4();
+    for (status, id) in [
+        ("completed", completed_id),
+        ("failed", uuid::Uuid::new_v4()),
+        ("stopped", uuid::Uuid::new_v4()),
+    ] {
+        service
+            .record_conversation_turn(
+                &conv.id,
+                store::NewTurnRecord {
+                    provider: Provider::Codex,
+                    native_session_id: "native",
+                    model: None,
+                    reasoning_effort: None,
+                    fast_mode: None,
+                    default_provider: Provider::Codex,
+                    default_model: None,
+                    default_reasoning_effort: None,
+                    default_fast_mode: None,
+                    routing: None,
+                    client_message_id: Some(id),
+                    user_text: "Same prompt",
+                    local_files: &[],
+                    images: &[],
+                    assistant_text: "Saved output",
+                    assistant_work: &Work::default(),
+                    status,
+                    error: None,
+                },
+            )
+            .unwrap();
+    }
+    let history = service.transcript(&conv.id, true).unwrap();
+    let wire = serde_json::to_value(&history).unwrap();
+    let messages = wire["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 6);
+    assert_eq!(messages[0]["client_message_id"], completed_id.to_string());
+    assert!(messages[1..].iter().all(|message| message.get("client_message_id").is_none()));
+}
+
+#[test]
 fn naro_store_supports_chinese_english_full_text_search_occurrences_and_cascade_delete() {
     let dir = tempfile::tempdir().unwrap();
     let service = Service::default();
@@ -2239,15 +2313,50 @@ fn naro_store_supports_chinese_english_full_text_search_occurrences_and_cascade_
     assert_eq!(perm_rows, 0);
 }
 
+#[cfg(any(unix, windows))]
+#[test]
+fn routing_group_json_import_persists_new_groups_without_changing_global_selection() {
+    use crate::routing::{RoutingConfig, RoutingGroup};
+
+    const PROBE: &str = "NAROLINK_ROUTING_IMPORT_PROBE";
+    if std::env::var_os(PROBE).is_none() {
+        run_task_routing_fixture(PROBE, "routing_group_json_import_persists_new_groups_without_changing_global_selection");
+        return;
+    }
+    let service = Service::default();
+    let original = RoutingGroup::default();
+    service.save_routing_config(RoutingConfig {
+        active_group_id: Some(original.id.clone()),
+        groups: vec![original.clone()],
+        ..Default::default()
+    }).unwrap();
+    let json = RoutingGroup { name: "Imported".into(), ..original.clone() }.export_json().unwrap();
+    let imported = service.import_routing_group(&json).unwrap();
+    assert_ne!(imported.group_id, original.id);
+    assert_eq!(imported.config.active_group(), Some(&original));
+    let reopened = Service::default().routing_settings().unwrap().config;
+    assert_eq!(reopened, imported.config);
+    let exported = serde_json::to_value(service.export_routing_group(&imported.group_id).unwrap()).unwrap();
+    assert_eq!(exported["group"]["id"], imported.group_id);
+    assert_eq!(exported["group"]["name"], "Imported");
+
+    assert!(service.import_routing_group("invalid").is_err());
+    assert_eq!(service.routing_settings().unwrap().config, reopened);
+}
+
 #[cfg(unix)]
 #[test]
 fn task_model_routing_end_to_end_cross_engine_fallbacks_tools_compact_and_live_edits() {
-    use std::os::unix::fs::PermissionsExt;
     const PROBE: &str = "NAROLINK_TASK_ROUTING_PROBE";
     if let Some(root) = std::env::var_os(PROBE) {
         run_task_routing_acceptance(Path::new(&root));
         return;
     }
+    run_task_routing_fixture(PROBE, "task_model_routing_end_to_end_cross_engine_fallbacks_tools_compact_and_live_edits");
+}
+
+#[cfg(any(unix, windows))]
+fn run_task_routing_fixture(probe: &str, test_name: &str) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let native = root.join("native");
@@ -2257,17 +2366,14 @@ fn task_model_routing_end_to_end_cross_engine_fallbacks_tools_compact_and_live_e
     for name in ["claude.mjs", "codex.mjs", "antigravity.mjs"] {
         let script = root.join(name);
         std::fs::write(&script, TASK_ROUTING_TEST_CLI).unwrap();
-        let mut perms = std::fs::metadata(&script).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&script, perms).unwrap();
     }
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "service::tests::task_model_routing_end_to_end_cross_engine_fallbacks_tools_compact_and_live_edits",
+            &format!("service::tests::{test_name}"),
             "--nocapture",
         ])
-        .env(PROBE, root)
+        .env(probe, root)
         .env("HOME", root)
         .env("NAROLINK_STATE_DIR", root.join("state"))
         .env("CLAUDE_CONFIG_DIR", &native)
@@ -2286,7 +2392,7 @@ fn task_model_routing_end_to_end_cross_engine_fallbacks_tools_compact_and_live_e
     );
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const TASK_ROUTING_TEST_CLI: &str = r#"#!/usr/bin/env node
 import {createInterface} from 'node:readline';
 import {appendFileSync, mkdirSync} from 'node:fs';
@@ -2396,6 +2502,10 @@ for await (const line of createInterface({input: process.stdin})) {
       break;
     case 'thread/resume':
       ephemeral = false;
+      if (p.threadId === 'codex-expired-split-fixture') {
+        send({id: frame.id, error: {code: -32602, message: 'session missing'}});
+        break;
+      }
       sid = p.threadId;
       activeModel = p.model || 'gpt-5.4';
       rpc(frame, {thread: {id: sid, model: activeModel}, model: activeModel, approvalPolicy: p.approvalPolicy, sandbox: {type: 'workspaceWrite'}});
@@ -2435,8 +2545,15 @@ for await (const line of createInterface({input: process.stdin})) {
         else if (msg.includes('HARD_TASK')) ruleId = 'hard';
         else if (msg.includes('DESIGN_CUSTOM')) ruleId = 'custom_design';
         else if (msg.includes('SIMPLE_TASK')) ruleId = 'simple';
+        const choice = {rule_id: ruleId};
+        if (p.outputSchema?.properties?.tasks) {
+          choice.tasks = msg.includes('SPLIT_LOOKUP') ? [
+            {task: msg.includes('SPLIT_INVALID') ? 'unrequested task' : 'SPLIT_LOOKUP read docs', rule_id: 'simple'},
+            {task: 'SPLIT_REVIEW review code', rule_id: 'hard'},
+          ] : [];
+        }
         notify('thread/tokenUsage/updated', {threadId: sid, tokenUsage: {last: {inputTokens: 120, outputTokens: 8, totalTokens: 128}}});
-        notify('item/completed', {threadId: sid, item: {id: 'c1', type: 'agentMessage', text: JSON.stringify({rule_id: ruleId})}});
+        notify('item/completed', {threadId: sid, item: {id: 'c1', type: 'agentMessage', text: JSON.stringify(choice)}});
         notify('turn/completed', {threadId: sid, turn: {id: 'turn-1', status: 'completed'}});
         break;
       }
@@ -2477,6 +2594,131 @@ for await (const line of createInterface({input: process.stdin})) {
   }
 }
 "#;
+
+#[cfg(any(unix, windows))]
+#[test]
+fn compound_task_routing_uses_each_model_and_saves_one_turn() {
+    use crate::routing::{RoutedTaskStatus, RoutingConfig, RoutingOutcome};
+    use serde_json::json;
+
+    const PROBE: &str = "NAROLINK_COMPOUND_ROUTING_PROBE";
+    let Some(root) = std::env::var_os(PROBE) else {
+        run_task_routing_fixture(PROBE, "compound_task_routing_uses_each_model_and_saves_one_turn");
+        return;
+    };
+    let root = Path::new(&root);
+    let cwd = root.join("source");
+    let service = Service::default();
+    let mut config: RoutingConfig = serde_json::from_value(json!({
+        "active_group_id": "split",
+        "groups": [{
+            "id": "split", "name": "Split test",
+            "classifier": {"provider": "codex", "model": "gpt-5.4-mini"},
+            "rules": [
+                {"id": "simple", "kind": "intent", "label": "Look up docs", "provider": "codex", "model": "gpt-5.4-mini"},
+                {"id": "hard", "kind": "intent", "label": "Review code", "provider": "claude", "model": "claude-opus-4-6"}
+            ]
+        }]
+    })).unwrap();
+    assert!(!config.groups[0].split_tasks);
+    service.save_routing_config(config.clone()).unwrap();
+    let send = |conversation_id: Option<&str>, prompt: &str| {
+        let request = serde_json::from_value(json!({
+            "provider": "codex", "model": "gpt-5.4", "cwd": cwd,
+            "conversation_id": conversation_id, "prompt": prompt,
+        })).unwrap();
+        service.start(request).unwrap()
+    };
+    let original = "SPLIT_LOOKUP read docs, then SPLIT_REVIEW review code";
+    let off = send(None, original);
+    assert!(off.routing.as_ref().unwrap().tasks.is_empty());
+    wait_for_fixture_turn(&service.run(&off.id).unwrap(), false);
+
+    config.groups[0].split_tasks = true;
+    service.save_routing_config(config).unwrap();
+    assert!(crate::settings::task_routing_config().unwrap().groups[0].split_tasks);
+    let summary = send(Some(&off.conversation_id), original);
+    let plan = &summary.routing.as_ref().unwrap().tasks;
+    assert_eq!(plan.len(), 2);
+    assert_eq!(plan[0].target.model.as_deref(), Some("gpt-5.4-mini"));
+    assert_eq!(plan[1].target.model.as_deref(), Some("claude-opus-4-6"));
+    assert_eq!(summary.provider, Provider::Claude);
+    let run = service.run(&summary.id).unwrap();
+    wait_for_fixture_turn(&run, false);
+    assert_eq!(run.snapshot().initial_routing.unwrap().tasks[0].status, Some(RoutedTaskStatus::Complete));
+
+    let read_log = || -> Vec<Value> {
+        std::fs::read_to_string(root.join("native/routing.jsonl")).unwrap()
+            .lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+    };
+    let records = read_log();
+    let internal_turns: Vec<_> = records.iter().filter(|row| {
+        row["frame"]["method"] == "turn/start"
+            && row["frame"]["params"]["input"][0]["text"].as_str().is_some_and(|input| input.contains("\"assigned_task\":\"SPLIT_LOOKUP read docs\""))
+    }).collect();
+    assert_eq!(internal_turns.len(), 1);
+    assert_eq!(internal_turns[0]["frame"]["params"]["model"], "gpt-5.4-mini");
+    assert!(records.iter().any(|row| row["provider"] == "claude"
+        && row["frame"]["message"]["content"][0]["text"].as_str().is_some_and(|input| {
+            input.contains("\"assigned_task\":\"SPLIT_REVIEW review code\"")
+                && input.contains("codex(gpt-5.4-mini)")
+        })));
+
+    let reopened = Service::default();
+    let transcript = reopened.transcript(&off.conversation_id, true).unwrap();
+    assert_eq!(transcript.messages.len(), 4);
+    assert_eq!(transcript.messages[2].text, original);
+    let decision = transcript.messages[3].routing.as_ref().unwrap();
+    assert_eq!(decision.tasks.len(), 2);
+    assert!(decision.tasks.iter().all(|task| task.status == Some(RoutedTaskStatus::Complete)));
+
+    let invalid = send(Some(&off.conversation_id), &format!("{original} SPLIT_INVALID"));
+    let decision = invalid.routing.as_ref().unwrap();
+    assert!(decision.tasks.is_empty());
+    assert_eq!(decision.outcome, RoutingOutcome::NoMatch);
+    wait_for_fixture_turn(&service.run(&invalid.id).unwrap(), false);
+
+    // The same provider can run different models without replacing the conversation binding.
+    let codex_binding = |service: &Service| {
+        service.conversation_record(&off.conversation_id).unwrap().unwrap()
+            .bindings[&Provider::Codex].session_id.clone()
+    };
+    let previous_binding = codex_binding(&service);
+    let mut config = crate::settings::task_routing_config().unwrap();
+    config.groups[0].rules[1].provider = Provider::Codex;
+    config.groups[0].rules[1].model = "gpt-5.4".into();
+    service.save_routing_config(config).unwrap();
+    let same_engine = send(Some(&off.conversation_id), original);
+    assert_eq!(same_engine.provider, Provider::Codex);
+    assert_eq!(same_engine.model.as_deref(), Some("gpt-5.4"));
+    let run = service.run(&same_engine.id).unwrap();
+    wait_for_fixture_turn(&run, false);
+    let snapshot = run.snapshot();
+    let tasks = &snapshot.initial_routing.as_ref().unwrap().tasks;
+    assert_eq!(tasks[0].target.model.as_deref(), Some("gpt-5.4-mini"));
+    assert_eq!(tasks[1].target.model.as_deref(), Some("gpt-5.4"));
+    assert_eq!(codex_binding(&service), previous_binding);
+    let record = service.conversation_record(&off.conversation_id).unwrap().unwrap();
+    let handoff = service.build_handoff_prompt(&record, Provider::Codex, record.bindings.get(&Provider::Codex)).unwrap().unwrap();
+    assert!(handoff.contains("### SPLIT_LOOKUP read docs"));
+    assert!(handoff.contains("### SPLIT_REVIEW review code"));
+
+    service.upsert_conversation_binding(
+        &off.conversation_id, Provider::Codex, "codex-expired-split-fixture", None, Some("gpt-5.4"),
+    ).unwrap();
+    let before_retry = read_log().len();
+    let recovered = send(Some(&off.conversation_id), "SIMPLE_TASK Continue from the two results");
+    wait_for_fixture_turn(&service.run(&recovered.id).unwrap(), false);
+    let retry_log = read_log();
+    let child_calls = retry_log[before_retry..].iter().filter(|row| {
+        row["frame"]["method"] == "turn/start"
+            && row["frame"]["params"]["input"][0]["text"].as_str().is_some_and(|input| {
+                input.contains("\"assigned_task\":\"SPLIT_LOOKUP read docs\"")
+            })
+    }).count();
+    assert_eq!(child_calls, 0, "reopening the binding must reuse the stored subtask results");
+    assert_ne!(codex_binding(&service), "codex-expired-split-fixture");
+}
 
 #[cfg(unix)]
 fn run_task_routing_acceptance(root: &Path) {
@@ -2521,6 +2763,7 @@ fn run_task_routing_acceptance(root: &Path) {
             RoutingGroup {
                 id: "g-main".into(),
                 name: "难易分流-主组".into(),
+                split_tasks: false,
                 classifier: ClassifierConfig {
                     provider: Some(Provider::Codex),
                     model: Some("gpt-5.4-mini".into()),
@@ -2587,6 +2830,7 @@ fn run_task_routing_acceptance(root: &Path) {
             RoutingGroup {
                 id: "g-alt".into(),
                 name: "轻量专线组".into(),
+                split_tasks: false,
                 classifier: ClassifierConfig {
                     provider: Some(Provider::Codex),
                     model: Some("gpt-5.4-mini".into()),
@@ -3004,6 +3248,7 @@ fn real_engine_task_routing_acceptance() {
         groups: vec![RoutingGroup {
             id: "real-default".into(),
             name: "实测默认路由组".into(),
+            split_tasks: false,
             classifier: ClassifierConfig {
                 provider: Some(Provider::Codex),
                 model: Some("gpt-6.1-terra".into()),
@@ -3207,6 +3452,7 @@ fn real_engine_task_routing_acceptance() {
         groups: vec![RoutingGroup {
             id: "real-default".into(),
             name: "实测默认路由组".into(),
+            split_tasks: false,
             classifier: base_config.groups[0].classifier.clone(),
             rules: vec![RoutingRule {
                 id: "quantum_only".into(),
@@ -3247,6 +3493,7 @@ fn real_engine_task_routing_acceptance() {
         groups: vec![RoutingGroup {
             id: "real-default".into(),
             name: "实测默认路由组".into(),
+            split_tasks: false,
             classifier: base_config.groups[0].classifier.clone(),
             rules: vec![RoutingRule {
                 id: "simple_broken".into(),
