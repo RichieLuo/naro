@@ -1,4 +1,4 @@
-use super::thumbnails::{PromptImage, RemoteImage, ThumbnailSource};
+use super::thumbnails::{PromptImage, RemoteImage, ThumbnailSource, Thumbnails};
 use super::{style::*, *};
 use crate::{
     engine::{
@@ -397,6 +397,7 @@ impl Desktop {
         let empty = self.view.is_new();
         self.chat_menu.begin(ui);
         let chat = egui::ScrollArea::vertical()
+            .scroll_source(SCROLL_SOURCE)
             .id_salt(("chat", self.epoch))
             .stick_to_bottom(!empty || !self.view.outgoing.is_empty())
             .auto_shrink([false, false])
@@ -434,6 +435,7 @@ impl Desktop {
     fn routing_pane(&self, ui: &mut Ui) {
         ui.scope_builder(egui::UiBuilder::new().id(("routing pane", self.epoch)), |ui| {
             egui::ScrollArea::vertical()
+                .scroll_source(SCROLL_SOURCE)
                 .id_salt("routing scroll")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {

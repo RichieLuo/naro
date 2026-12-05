@@ -74,6 +74,52 @@ final class NaroSmokeTests: XCTestCase {
         }
     }
 
+    func testProjectHeadersStayAtTheTopWhileConversationsScroll() async throws {
+        let device: PairingProxy
+        do { device = try await control("sessions/sticky-projects/fixture") }
+        catch { throw XCTSkip("Start the local fixture with ios/tests/run-smoke.mjs") }
+        guard URL(string: device.address)?.path == "/" else {
+            throw XCTSkip("Run the loopback fixture with NARO_IOS_SMOKE_LOCAL=1")
+        }
+        let app = XCUIApplication()
+        app.launchArguments = ["-naro.ios.language", "en", "-naro.ios.selected-device", "unpaired"]
+        app.launchEnvironment["NARO_UI_TEST_LOOPBACK_PAIRING"] = device.address + "#pair=" + device.code
+        app.launch()
+        let open = app.buttons["home.sessions"]
+        XCTAssertTrue(open.waitForExistence(timeout: 10))
+        open.tap()
+
+        let list = app.scrollViews["sessions.list"]
+        let first = app.buttons["sessions.group.project:sticky-first"]
+        let second = app.buttons["sessions.group.project:sticky-second"]
+        let row = app.buttons["sessions.row.conv:sticky-first-1"]
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        XCTAssertTrue(row.isHittable)
+        XCTAssertTrue(first.isHittable)
+        let top = first.frame.minY
+        let rowTop = row.frame.minY
+        let start = list.coordinate(withNormalizedOffset: CGVector(dx: 0.55, dy: 0.78))
+        let end = list.coordinate(withNormalizedOffset: CGVector(dx: 0.55, dy: 0.42))
+        start.press(forDuration: 0.01, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0)
+        XCTAssertTrue(first.isHittable)
+        XCTAssertEqual(first.frame.minY, top, accuracy: 4)
+        XCTAssertTrue(!row.isHittable || row.frame.minY < rowTop - 40)
+
+        for _ in 0..<6 {
+            if second.isHittable { break }
+            list.swipeUp()
+        }
+        XCTAssertTrue(second.isHittable)
+        if (second.value as? String)?.contains("Collapsed") == true { second.tap() }
+        for _ in 0..<6 {
+            if second.isHittable && abs(second.frame.minY - top) < 4 { break }
+            list.swipeUp()
+        }
+        XCTAssertTrue(second.isHittable)
+        XCTAssertEqual(second.frame.minY, top, accuracy: 4)
+        XCTAssertFalse(first.isHittable)
+    }
+
     func testSessionListSearchAndBackButtonOrder() async throws {
         let device: PairingProxy
         do { device = try await control("history/fixture") }

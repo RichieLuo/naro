@@ -358,6 +358,7 @@ impl Desktop {
                     ui.add_space(4.);
 
                     egui::ScrollArea::vertical()
+                        .scroll_source(SCROLL_SOURCE)
                         .id_salt("naro worker dock list")
                         .max_height(240.)
                         .show(ui, |ui| {
@@ -1160,6 +1161,7 @@ impl Desktop {
                         }
                         ui.add_space(8.);
                         egui::ScrollArea::both()
+                            .scroll_source(SCROLL_SOURCE)
                             .max_height((screen.height() - 180.).max(220.))
                             .show(ui, |ui| {
                                 let body = if diff.diff.is_empty() {

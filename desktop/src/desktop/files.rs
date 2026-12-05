@@ -1,7 +1,7 @@
 //! Desktop UI for read-only file previews.
 use super::{
     Language, RemoteClient, markdown,
-    style::{Icon, Palette, show_side_panel},
+    style::{SCROLL_SOURCE, Icon, Palette, show_side_panel},
     syntax,
 };
 use crate::file_preview::{MAX_MARKDOWN_BYTES, TextFile, read_file};
@@ -304,9 +304,10 @@ impl FileViewer {
                             if raw {
                                 render_source(ui, file);
                             } else {
-                                egui::ScrollArea::both().auto_shrink([false, false]).show(
-                                    ui,
-                                    |ui| {
+                                egui::ScrollArea::both()
+                                    .scroll_source(SCROLL_SOURCE)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
                                         ui.spacing_mut().item_spacing.y = 7.;
                                         egui::Frame::new()
                                             .inner_margin(Margin::symmetric(24, 17))
@@ -339,8 +340,7 @@ impl FileViewer {
                                                     }
                                                 };
                                             });
-                                    },
-                                );
+                                    });
                             }
                         });
                     }
@@ -429,6 +429,7 @@ fn render_source(ui: &mut Ui, file: &TextFile) -> egui::Response {
     let gutter_width = ((file.lines.ilog10() + 1).max(2) * 8 + 24) as i8;
     let gutter_right = gutter_left + f32::from(gutter_width);
     egui::ScrollArea::both()
+        .scroll_source(SCROLL_SOURCE)
         .id_salt("source viewport")
         .auto_shrink([false, false])
         .show(ui, |ui| {

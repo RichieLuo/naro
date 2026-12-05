@@ -303,6 +303,7 @@ impl Desktop {
                 );
                 ui.add_space(6.);
                 egui::ScrollArea::vertical()
+                    .scroll_source(SCROLL_SOURCE)
                     .auto_shrink([false, true])
                     .max_height((ctx.content_rect().height() * 0.60).max(80.))
                     .show(ui, |ui| {
@@ -1265,6 +1266,7 @@ pub(super) fn show_device_modal(
             }
             ui.add_space(12.);
             egui::ScrollArea::vertical()
+                .scroll_source(SCROLL_SOURCE)
                 .id_salt(*tab)
                 .auto_shrink([false, true])
                 .max_height((screen.height() - 226.).max(1.))

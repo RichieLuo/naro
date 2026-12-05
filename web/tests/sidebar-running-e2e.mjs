@@ -17,6 +17,48 @@ const active = {id: "existing-run", conversation_id: existing.id, project_id: "s
 const newRun = {id: "recent-run", conversation_id: recent.id, project_id: "second", provider: "claude", title: recent.title};
 let catalog, conversations, running;
 
+async function verifyStickyProjectHeaders(page) {
+  catalog = projects;
+  running = [];
+  conversations = projects.flatMap(project => Array.from({length: 24}, (_, index) => ({
+    id: `${project.id}-${index}`, title: `${project.name} chat ${index}`, project_id: project.id,
+    last_provider: "codex", cwd: project.roots[0],
+  })));
+  await page.locator("#refresh").click();
+  await page.getByText("First project chat 23", {exact: true}).waitFor({state: "attached"});
+  const headings = page.locator("#session-list .project-heading");
+  for (const heading of await headings.all()) {
+    if (await heading.getAttribute("aria-expanded") === "false") await heading.click();
+  }
+  const positions = await page.locator(".rail-list").evaluate(list => {
+    const [first, second] = list.querySelectorAll(".project-bar");
+    const top = list.getBoundingClientRect().top;
+    list.scrollTop = 0;
+    const nextOffset = second.getBoundingClientRect().top - top;
+    const row = first.parentElement.querySelector(".session");
+    const rowTop = row.getBoundingClientRect().top;
+    list.scrollTop = 120;
+    const firstPinned = first.getBoundingClientRect();
+    const scrolledRow = row.getBoundingClientRect().top;
+    const hit = document.elementFromPoint(firstPinned.left + 12, firstPinned.top + firstPinned.height / 2);
+    list.scrollTop = nextOffset - 12;
+    const handoff = [first.getBoundingClientRect().bottom, second.getBoundingClientRect().top];
+    list.scrollTop = nextOffset + 60;
+    const secondPinned = second.getBoundingClientRect().top;
+    list.scrollTop = 120;
+    return {top, firstPinned: firstPinned.top, firstRestored: first.getBoundingClientRect().top, secondPinned,
+      rowTop, scrolledRow, hitHeader: first.contains(hit), handoff};
+  });
+  assert.ok(Math.abs(positions.firstPinned - positions.top) < 1, "The first project stays in view");
+  assert.ok(positions.scrolledRow < positions.rowTop - 100, "Conversations still scroll");
+  assert.ok(positions.hitHeader, "The sticky header receives clicks instead of the covered session");
+  assert.ok(positions.handoff[0] <= positions.handoff[1] + 1, "Headers do not overlap at the handoff");
+  assert.ok(Math.abs(positions.secondPinned - positions.top) < 1, "The next project takes over");
+  assert.ok(Math.abs(positions.firstRestored - positions.top) < 1, "Scrolling back restores the first title");
+  await headings.first().click();
+  assert.equal(await headings.first().getAttribute("aria-expanded"), "false");
+}
+
 const server = createServer(async (req, res) => {
   const pathname = new URL(req.url, "http://localhost").pathname;
   if (pathname.startsWith("/api/")) {
@@ -156,11 +198,12 @@ try {
         running = [{...newRun, id: "third-run", conversation_id: "third-chat", project_id: "third"}];
         const newProject = page.locator(".project-heading").filter({hasText: "New project"});
         await newProject.locator(".running-spinner").waitFor();
+        await verifyStickyProjectHeaders(page);
         if (mobile) {
           await page.locator("#close-drawer").click();
           assert.equal(await page.locator("#open-drawer").getAttribute("aria-expanded"), "false");
         }
-        console.log(`${name} ${width}px: running conversations stay discoverable within the sidebar`);
+        console.log(`${name} ${width}px: running conversations and sticky project headers passed`);
         await page.close();
       }
     } finally {

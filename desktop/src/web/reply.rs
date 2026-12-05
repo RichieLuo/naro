@@ -6,7 +6,10 @@ use crate::engine::{
     },
     work::{ReplyPart, StepKind, Work},
 };
-use crate::file_preview::{MAX_MARKDOWN_BYTES, local_file, read_file, sandbox_file};
+use crate::file_preview::{
+    MAX_MARKDOWN_BYTES, MAX_REPLY_IMAGE_PREVIEWS, local_file, read_file, reply_image_file,
+    reply_image_link, supported_image,
+};
 use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd, html};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -450,7 +453,7 @@ impl ReplyRenderer<'_> {
         html::push_html(&mut rendered.html, events.into_iter());
         for path in generated {
             if let Some(preview) = self.local_image(path)
-                && rendered.previews.len() < 8
+                && rendered.previews.len() < MAX_REPLY_IMAGE_PREVIEWS
             {
                 add_preview(&mut rendered.previews, preview);
             }
@@ -493,69 +496,19 @@ impl ReplyRenderer<'_> {
     }
 
     fn image_link(&self, target: &str, previews: &mut Vec<Preview>) -> Option<String> {
-        if let Ok(url) = Url::parse(target) {
-            if url.scheme() == "sandbox" {
-                return self.preview_link(&sandbox_file(&url)?, previews);
-            }
-            if url.scheme() == "file" {
-                if url.host_str().is_some() {
-                    return None;
-                }
-                let path = url.to_file_path().ok()?;
-                return self.preview_link(&path, previews);
-            }
-            if !Path::new(target).is_absolute() {
-                return None;
-            }
-        }
-        self.preview_link(&self.cwd.join(target), previews)
-            .or_else(|| {
-                // Markdown links may percent-encode spaces and non-ASCII path components.
-                if !target.contains('%') || target.starts_with("//") {
-                    return None;
-                }
-                let path = Url::from_directory_path(&self.cwd)
-                    .ok()?
-                    .join(target)
-                    .ok()?
-                    .to_file_path()
-                    .ok()?;
-                self.preview_link(&path, previews)
-            })
-    }
-
-    fn preview_link(&self, path: &Path, previews: &mut Vec<Preview>) -> Option<String> {
-        if previews.len() >= 8 {
+        if previews.len() >= MAX_REPLY_IMAGE_PREVIEWS {
             return None;
         }
-        let preview = self.local_image(path)?;
+        let (path, root) = reply_image_link(target, &self.cwd, self.workspace.as_deref())?;
+        let preview = self.store.register(&root, path)?;
         let url = preview.url.clone();
         add_preview(previews, preview);
         Some(url)
     }
 
     fn local_image(&self, path: &Path) -> Option<Preview> {
-        if !supported_image(path) {
-            return None;
-        }
-        let path = path.canonicalize().ok()?;
-        if let Some(root) = self
-            .workspace
-            .as_deref()
-            .filter(|root| path.starts_with(root))
-        {
-            return self.store.register(root, path);
-        }
-        let root = std::env::var_os("CODEX_HOME")
-            .map(PathBuf::from)
-            .or_else(|| directories::BaseDirs::new().map(|dirs| dirs.home_dir().join(".codex")))?
-            .join("generated_images")
-            .canonicalize()
-            .ok()?;
-        if path.starts_with(&root) {
-            return self.store.register(&root, path);
-        }
-        None
+        let (path, root) = reply_image_file(path, self.workspace.as_deref())?;
+        self.store.register(&root, path)
     }
 }
 
@@ -563,16 +516,6 @@ fn add_preview(previews: &mut Vec<Preview>, preview: Preview) {
     if !previews.iter().any(|existing| existing.url == preview.url) {
         previews.push(preview);
     }
-}
-
-fn supported_image(path: &Path) -> bool {
-    matches!(
-        path.extension()
-            .and_then(|ext| ext.to_str())
-            .map(str::to_ascii_lowercase)
-            .as_deref(),
-        Some("png" | "jpg" | "jpeg" | "gif" | "webp")
-    )
 }
 
 #[cfg(test)]

@@ -233,13 +233,13 @@ impl Desktop {
                     ) {
                         selected_agent = Some(agent);
                     }
-                    if let Some(client) = &self.remote {
-                        self.thumbnails.show(
-                            ui,
-                            &history_images(&entry.work.remote_previews, Some(client)),
-                            Role::Assistant,
-                        );
-                    }
+                    show_reply_images(
+                        ui,
+                        &mut self.thumbnails,
+                        &entry.text,
+                        &entry.work,
+                        file_links,
+                    );
                 }
             });
             ui.add_space(10.);
@@ -457,24 +457,25 @@ impl Desktop {
                     }
                 }
                 if let Some(reply) = reply {
+                    let file_links = ReplyFileLinks::new(cwd, self.remote.as_ref(), reply.work);
                     if let Some(agent) = render_reply(
                         ui,
                         &mut self.markdown,
                         &mut self.files,
                         &reply.text,
                         reply.work,
-                        ReplyFileLinks::new(cwd, self.remote.as_ref(), reply.work),
+                        file_links,
                         Some(&agents),
                     ) {
                         selected_agent = Some(agent);
                     }
-                    if let Some((client, _)) = remote {
-                        self.thumbnails.show(
-                            ui,
-                            &history_images(&reply.work.remote_previews, Some(client)),
-                            Role::Assistant,
-                        );
-                    }
+                    show_reply_images(
+                        ui,
+                        &mut self.thumbnails,
+                        &reply.text,
+                        reply.work,
+                        file_links,
+                    );
                 }
             });
         }
@@ -601,6 +602,7 @@ impl Desktop {
                         .color(palette.muted),
                 );
                 egui::ScrollArea::vertical()
+                    .scroll_source(SCROLL_SOURCE)
                     .id_salt(("follow-up queue", run_id))
                     .max_height(135.)
                     .show(ui, |ui| {
@@ -806,6 +808,44 @@ pub(super) fn history_images<'a>(
                 .and_then(|image| ThumbnailSource::history(image, remote)),
         })
         .collect()
+}
+
+fn show_reply_images(
+    ui: &mut Ui,
+    thumbnails: &mut Thumbnails,
+    text: &str,
+    work: &Work,
+    links: ReplyFileLinks<'_>,
+) {
+    match links {
+        ReplyFileLinks::Local(cwd) => {
+            let paths = markdown::reply_image_paths(ui.ctx(), text, cwd, &work.images);
+            let names: Vec<_> = paths
+                .iter()
+                .map(|path| {
+                    path.file_name()
+                        .unwrap_or(path.as_os_str())
+                        .to_string_lossy()
+                })
+                .collect();
+            let images: Vec<_> = paths
+                .iter()
+                .zip(&names)
+                .map(|(path, name)| PromptImage {
+                    name,
+                    source: Some(ThumbnailSource::Local(path)),
+                })
+                .collect();
+            thumbnails.show(ui, &images, Role::Assistant);
+        }
+        ReplyFileLinks::Remote(client, _) => {
+            thumbnails.show(
+                ui,
+                &history_images(&work.remote_previews, Some(client)),
+                Role::Assistant,
+            );
+        }
+    }
 }
 
 pub(super) fn run_images<'a>(
@@ -1453,6 +1493,7 @@ fn render_work_step_details<'a>(
     let language = Language::in_ui(ui);
     ui.set_width(ui.available_width());
     egui::ScrollArea::vertical()
+        .scroll_source(SCROLL_SOURCE)
         .id_salt("work steps")
         .max_height(200.)
         .min_scrolled_height(200.)
@@ -1700,6 +1741,7 @@ pub(super) fn render_file_change(ui: &mut Ui, file: &FileChange) {
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     egui::ScrollArea::vertical()
+                        .scroll_source(SCROLL_SOURCE)
                         .id_salt(("diff", &file.path))
                         .max_height(220.)
                         .min_scrolled_height(220.)

@@ -197,6 +197,7 @@ pub(super) fn show_approval_details(
                 .inner;
             ui.separator();
             egui::ScrollArea::vertical()
+                .scroll_source(SCROLL_SOURCE)
                 .auto_shrink([false, true])
                 .max_height((screen.height() - 120.).max(1.))
                 .show(ui, |ui| {
@@ -815,6 +816,7 @@ impl Desktop {
                 ui.spacing_mut().item_spacing.y = 0.;
                 let close = action_dialog_header(ui, &dialog);
                 let choice = egui::ScrollArea::vertical()
+                    .scroll_source(SCROLL_SOURCE)
                     .id_salt("action body")
                     .auto_shrink([false, true])
                     .max_height((screen.height() - 176.).max(48.))
@@ -1123,6 +1125,7 @@ impl Desktop {
                 ui.separator();
                 let filter = state.filter.trim().to_lowercase();
                 egui::ScrollArea::vertical()
+                    .scroll_source(SCROLL_SOURCE)
                     .id_salt("cli import list")
                     .max_height((screen.height() - 310.).clamp(160., 420.))
                     .show(ui, |ui| {

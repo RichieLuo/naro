@@ -3,7 +3,7 @@ use super::{
     Language,
     git::status_color,
     markdown,
-    style::{Icon, Palette, context_menu_layout, show_side_panel},
+    style::{SCROLL_SOURCE, Icon, Palette, context_menu_layout, show_side_panel},
 };
 use crate::git::GitStatus;
 use eframe::egui::{
@@ -273,6 +273,7 @@ impl FileTree {
                 }
                 ui.add_space(4.);
                 egui::ScrollArea::vertical()
+                    .scroll_source(SCROLL_SOURCE)
                     .id_salt("file tree rows")
                     .auto_shrink([false, false])
                     .show_rows(ui, ROW_HEIGHT, rows.len(), |ui, range| {

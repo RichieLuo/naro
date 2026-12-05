@@ -198,6 +198,7 @@ impl Desktop {
             .frame(egui::Frame::new().fill(palette.canvas))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
+                    .scroll_source(SCROLL_SOURCE)
                     .id_salt(("settings page", page.tab))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {

@@ -1,9 +1,11 @@
 use super::{
     Language,
-    style::{Icon, Palette, copy_feedback_active, copy_with_feedback, surface},
+    style::{SCROLL_SOURCE, Icon, Palette, copy_feedback_active, copy_with_feedback, surface},
     syntax,
 };
-use crate::file_preview::local_file;
+use crate::file_preview::{
+    MAX_REPLY_IMAGE_PREVIEWS, local_file, reply_image_file, reply_image_link,
+};
 use eframe::egui::{self, Align, Label, Layout, Margin, RichText, Stroke, Ui, vec2};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
 use pulldown_cmark::{Alignment, CodeBlockKind, CowStr, Event, Options, Parser, Tag, TagEnd};
@@ -80,6 +82,7 @@ struct PreparedMarkdown {
     blocks: Vec<(Range<usize>, Block)>,
     link_targets: Vec<String>,
     table_link_targets: Vec<String>,
+    preview_targets: Vec<String>,
 }
 
 #[derive(Default)]
@@ -107,6 +110,7 @@ fn prepared_markdown(ctx: &egui::Context, text: &str) -> Arc<PreparedMarkdown> {
 fn prepare_markdown(text: &str) -> PreparedMarkdown {
     let mut link_targets = Vec::new();
     let mut table_link_targets = Vec::new();
+    let mut preview_targets = Vec::new();
     let mut blocks = Vec::new();
     let mut code: Option<(Range<usize>, CodeBlock)> = None;
     let mut table: Option<TableBlock<'_>> = None;
@@ -122,12 +126,14 @@ fn prepare_markdown(text: &str) -> PreparedMarkdown {
                 if table.is_some() {
                     table_link_targets.push(dest_url.to_string());
                 }
+                preview_targets.push(dest_url.to_string());
                 link_targets.push(dest_url.into_string());
             }
             Event::Start(Tag::Image { id, dest_url, .. }) => {
                 if let Some(table) = &mut table {
                     table.add_reference(id, &dest_url);
                 }
+                preview_targets.push(dest_url.into_string());
             }
             Event::Start(Tag::CodeBlock(kind)) => code = CodeBlock::start(text, range, kind),
             Event::Text(content) => {
@@ -175,7 +181,38 @@ fn prepare_markdown(text: &str) -> PreparedMarkdown {
         blocks,
         link_targets,
         table_link_targets,
+        preview_targets,
     }
+}
+
+pub(super) fn reply_image_paths(
+    ctx: &egui::Context,
+    text: &str,
+    cwd: &Path,
+    generated: &[PathBuf],
+) -> Vec<PathBuf> {
+    let prepared = prepared_markdown(ctx, text);
+    if prepared.preview_targets.is_empty() && generated.is_empty() {
+        return Vec::new();
+    }
+    let workspace = cwd.canonicalize().ok();
+    let linked = prepared
+        .preview_targets
+        .iter()
+        .filter_map(|target| reply_image_link(target, cwd, workspace.as_deref()));
+    let generated = generated
+        .iter()
+        .filter_map(|path| reply_image_file(path, workspace.as_deref()));
+    let mut paths = Vec::new();
+    for (path, _) in linked.chain(generated) {
+        if !paths.contains(&path) {
+            paths.push(path);
+            if paths.len() == MAX_REPLY_IMAGE_PREVIEWS {
+                break;
+            }
+        }
+    }
+    paths
 }
 
 fn render_markdown<'a>(
@@ -250,14 +287,14 @@ fn render_markdown<'a>(
                                 let mut cache = table_cache.borrow_mut();
                                 // A wide grid can expand egui's parent layout. Contain that
                                 // width so prose and the chat scrollbar stay in the viewport.
-                                egui::ScrollArea::horizontal().min_scrolled_width(0.).show(
-                                    ui,
-                                    |ui| {
+                                egui::ScrollArea::horizontal()
+                                    .scroll_source(SCROLL_SOURCE)
+                                    .min_scrolled_width(0.)
+                                    .show(ui, |ui| {
                                         let viewer =
                                             CommonMarkViewer::new().explicit_image_uri_scheme(true);
                                         show_markdown(ui, &mut cache, source, viewer, remote);
-                                    },
-                                );
+                                    });
                                 if let Some(index) = targets
                                     .iter()
                                     .position(|target| cache.get_link_hook(target) == Some(true))
@@ -715,6 +752,7 @@ fn render_code_block(ui: &mut Ui, block: &CodeBlock) {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 egui::ScrollArea::horizontal()
+                    .scroll_source(SCROLL_SOURCE)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         let job = syntax::highlight_job(
@@ -772,6 +810,37 @@ pub(super) fn reveal_file(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_reply_previews_linked_and_generated_images() {
+        use crate::file_preview::tests::TestDirectory;
+
+        let workspace = TestDirectory::new();
+        let linked = workspace.file("preview image.png", b"image");
+        let embedded = workspace.file("embedded image.png", b"image");
+        let generated = workspace.file("generated.png", b"image");
+        workspace.file("prompt.txt", b"prompt");
+        let other_workspace = TestDirectory::new();
+        let outside = other_workspace.file("outside.png", b"image");
+        let text = format!(
+            "[查看新版效果图](<{}>) · [生成提示词](prompt.txt)\n\n\
+             ![Embedded](embedded%20image.png)\n\n\
+             [Missing](missing.png) [Outside](<{}>)",
+            linked.display(),
+            outside.display(),
+        );
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            assert_eq!(
+                reply_image_paths(ctx, &text, &workspace.0, &[linked.clone(), generated.clone()]),
+                vec![
+                    linked.canonicalize().unwrap(),
+                    embedded.canonicalize().unwrap(),
+                    generated.canonicalize().unwrap(),
+                ],
+            );
+        });
+    }
 
     #[test]
     fn long_streaming_fence_reuses_preparation_until_the_content_changes() {

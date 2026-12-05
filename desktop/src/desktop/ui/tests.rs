@@ -2083,6 +2083,7 @@ fn wide_markdown_table_does_not_expand_chat_or_prevent_scrolling() {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     scroll = Some(
                         egui::ScrollArea::vertical()
+                            .scroll_source(SCROLL_SOURCE)
                             .stick_to_bottom(true)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
@@ -2130,6 +2131,22 @@ fn wide_markdown_table_does_not_expand_chat_or_prevent_scrolling() {
         }
     }
     assert_eq!(paragraphs, 2);
+
+    let drag_start = egui::pos2(bottom.inner_rect.left() + 12., bottom.inner_rect.center().y);
+    let drag_end = drag_start + vec2(0., 80.);
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    render(vec![
+        egui::Event::PointerMoved(drag_start),
+        button(drag_start, true),
+    ]);
+    let (_, dragged) = render(vec![egui::Event::PointerMoved(drag_end)]);
+    assert_eq!(dragged.state.offset, bottom.state.offset);
+    render(vec![button(drag_end, false)]);
 
     let table_cell = |output: &egui::FullOutput| {
         output

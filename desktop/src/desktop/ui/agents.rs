@@ -304,6 +304,7 @@ impl Desktop {
                 let messages = detail.map_or(&[][..], |detail| &detail.messages);
                 let height = (screen.height() * 0.52).clamp(180., 460.);
                 egui::ScrollArea::vertical()
+                    .scroll_source(SCROLL_SOURCE)
                     .id_salt(("agent transcript", &inspection.agent.id))
                     .max_height(height)
                     .min_scrolled_height(height)
@@ -524,6 +525,7 @@ fn agent_popover(
             let language = Language::in_ui(ui);
             ui.set_width(320.);
             egui::ScrollArea::vertical()
+                .scroll_source(SCROLL_SOURCE)
                 .max_height((ui.ctx().content_rect().height() * 0.4).min(304.))
                 .auto_shrink([false, true])
                 .show(ui, |ui| {

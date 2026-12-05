@@ -412,6 +412,40 @@ class SidebarToolsTest {
     }
 
     @Test
+    fun projectHeadersStayAtTheTopWhileConversationsScroll() {
+        SidebarServer().use { server ->
+            server.scrollableProjects = true
+            val host = app.activity
+            val api = NaroApi(requireNotNull(PairingLink.parse(server.origin)), PairingVault(host), { null }, false)
+            val inventory = SidebarInventory(api)
+            runBlocking { inventory.load(false) }
+            app.activityRule.scenario.onActivity { activity ->
+                activity.setContent {
+                    NaroAppearance(Preferences(activity)) {
+                        CompositionLocalProvider(LocalSessionInventory provides inventory) {
+                            SessionSidebar(api, null, {}, {}, {}, {}, {},
+                                (activity.application as NaroApplication).directory)
+                        }
+                    }
+                }
+            }
+            val list = app.onNodeWithTag("sessions.list")
+            val first = app.onNodeWithText("First project").assertIsDisplayed()
+            val second = app.onNodeWithText("Second project")
+            val top = first.getUnclippedBoundsInRoot().top
+            list.performScrollToIndex(6)
+            assertEquals(top, first.assertIsDisplayed().getUnclippedBoundsInRoot().top)
+            list.performScrollToIndex(25)
+            second.assertIsDisplayed().performClick()
+            list.performScrollToIndex(31)
+            assertEquals(top, second.assertIsDisplayed().getUnclippedBoundsInRoot().top)
+            first.assertIsNotDisplayed()
+            list.performScrollToIndex(6)
+            assertEquals(top, first.assertIsDisplayed().getUnclippedBoundsInRoot().top)
+        }
+    }
+
+    @Test
     fun runningChatStaysInItsProjectWhenCollapsed() {
         SidebarServer().use { server ->
             server.activeChats = true
@@ -799,6 +833,7 @@ private class SidebarServer : Closeable {
     @Volatile var activeChats = false
     @Volatile var pinnedChats = false
     @Volatile var brandedChats = false
+    @Volatile var scrollableProjects = false
     private val worker =
         thread(isDaemon = true, name = "Naro sidebar fixture") {
             while (!socket.isClosed) {
@@ -862,7 +897,18 @@ private class SidebarServer : Closeable {
             "/api/conversations/linked" ->
                 """{"transcript":{"messages":[{"role":"user","text":"请核对会话顶部按钮与菜单。"},{"role":"assistant","text":"已对齐按钮位置和会话操作。","work":{"context":{"used":24000,"limit":100000,"remaining":76000}}}]}}"""
             "/api/workspace" ->
-                if (brandedChats)
+                if (scrollableProjects) {
+                    val projectIds = listOf("First", "Second")
+                    val projects = projectIds.mapIndexed { index, id ->
+                        """{"id":"$id","name":"$id project","roots":["/fixture/$id"],"updated_at":${2 - index}}"""
+                    }.joinToString(",")
+                    val chats = projectIds.flatMap { id ->
+                        (1..24).map { index ->
+                            """{"id":"$id-$index","title":"$id chat $index","cwd":"/fixture/$id","project_id":"$id","last_provider":"codex"}"""
+                        }
+                    }.joinToString(",")
+                    """{"projects":[$projects],"conversations":[$chats]}"""
+                } else if (brandedChats)
                     """{"conversations":[{"id":"brands","title":"Multi-brand chat","cwd":"/fixture/code","project_id":"proj","last_provider":"claude","linked_providers":["claude","codex","claude","antigravity"],"updated":100},{"id":"active","title":"Active provider chat","cwd":"/fixture/code","project_id":"proj","provider":"codex","last_provider":"antigravity","linked_providers":["claude"]},{"id":"no-date","title":"No date chat","cwd":"/fixture/code","project_id":"proj","last_provider":"codex"},{"id":"unknown","title":"Unknown provider chat","cwd":"/fixture/code","project_id":"proj","last_provider":"custom-provider"}],"projects":[{"id":"proj","name":"Mock Project","roots":["/fixture/code"]}]}"""
                 else if (pinnedChats)
                     """{"conversations":[{"id":"regular","title":"Regular chat","cwd":"/fixture/code","project_id":"proj","updated":300},{"id":"pinned-older","title":"Pinned older chat","cwd":"/fixture/code","project_id":"proj","pinned":true,"updated":100},{"id":"pinned-newer","title":"Pinned newer chat","cwd":"/fixture/code","project_id":"proj","pinned":true,"updated":200}],"projects":[{"id":"proj","name":"Mock Project","roots":["/fixture/code"],"pinned":true},{"id":"other","name":"Other Project","roots":["/fixture/other"]}]}"""
@@ -872,12 +918,14 @@ private class SidebarServer : Closeable {
                 """{"sessions":[{"provider":"codex","id":"linked","title":"Seed chat","cwd":"/fixture/code","project_id":"proj","active_provider":"claude","linked_providers":["codex","claude"],"updated":100},{"provider":"codex","id":"helper","title":"Private helper","cwd":"/fixture/code"}],"projects":[{"id":"proj","name":"Mock Project","roots":["/fixture/code"]}]}"""
             "/api/collaborations" ->
                 """[{"id":"team","helpers":[{"profile":{"provider":"codex"},"session_id":"helper"}]}]"""
-            "/api/activity" -> {
-                val running = if (activeChats) {
-                    """[{"provider":"claude","conversation_id":"linked","project_id":"proj","id":"known-run","title":"Seed chat"},{"provider":"codex","conversation_id":"new-chat","project_id":"proj","id":"new-run","title":"New running chat"}]"""
-                } else "[]"
-                """{"attention":[{"provider":"codex","session_id":"linked","run_id":"old","unread_reply":"old"}],"running":$running}"""
-            }
+            "/api/activity" ->
+                if (scrollableProjects) """{"running":[],"attention":[]}"""
+                else {
+                    val running = if (activeChats) {
+                        """[{"provider":"claude","conversation_id":"linked","project_id":"proj","id":"known-run","title":"Seed chat"},{"provider":"codex","conversation_id":"new-chat","project_id":"proj","id":"new-run","title":"New running chat"}]"""
+                    } else "[]"
+                    """{"attention":[{"provider":"codex","session_id":"linked","run_id":"old","unread_reply":"old"}],"running":$running}"""
+                }
             "/api/runs/old" ->
                 """{"id":"old","provider":"codex","session_id":"$runSession","status":"complete","output":"Matching reply"}"""
             "/api/search/codex" ->

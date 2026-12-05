@@ -5,7 +5,7 @@ use super::{
     Language,
     git_diff::{DiffModalContext, DiffModalOutcome, DiffModalState, show_diff_modal},
     input,
-    style::{Icon, Palette, show_side_panel, solid, surface},
+    style::{SCROLL_SOURCE, Icon, Palette, show_side_panel, solid, surface},
 };
 use crate::git::{
     GitAction, GitActionResult, GitDiff, GitDiffRequest, GitDiffScope, GitFileChange, GitStatus,
@@ -691,6 +691,7 @@ impl GitPanel {
                         }
 
                         egui::ScrollArea::vertical()
+                            .scroll_source(SCROLL_SOURCE)
                             .id_salt(("git panel scroll", self.tab as u8))
                             .auto_shrink([false, false])
                             .max_height(if self.has_preview() {
@@ -1751,6 +1752,7 @@ impl GitPanel {
                 return;
             }
             egui::ScrollArea::both()
+                .scroll_source(SCROLL_SOURCE)
                 .id_salt(("git diff scroll", &diff.title))
                 .max_height((ui.available_height() - 8.).max(38.))
                 .min_scrolled_height(0.)

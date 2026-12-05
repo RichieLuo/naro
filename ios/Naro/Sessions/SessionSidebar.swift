@@ -58,7 +58,7 @@ struct SessionSidebar: View {
             }
             deviceTabs
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 4) {
+                LazyVStack(alignment: .leading, spacing: 4, pinnedViews: [.sectionHeaders]) {
                     if showsFullTextSearch { fullTextSearch }
                     unlistedRows(unlisted)
                     if !loadingEmptyList {
@@ -434,6 +434,7 @@ struct SessionSidebar: View {
                         running: !open && group.rows.contains { runningBySession[$0.id] != nil },
                         subtitle: [kind, path].filter { !$0.isEmpty }.joined(separator: " · ")
                     )
+                    .background(palette.paper)
                 }
             }
         }

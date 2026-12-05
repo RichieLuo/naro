@@ -896,6 +896,7 @@ impl Desktop {
         let mut remove_image = None;
         let mut remove_file = None;
         egui::ScrollArea::vertical()
+            .scroll_source(SCROLL_SOURCE)
             .id_salt("draft attachments")
             .min_scrolled_height(76.)
             .max_height(76.)
@@ -956,6 +957,7 @@ pub(super) fn composer_input(
             palette.selection
         };
         egui::ScrollArea::vertical()
+            .scroll_source(SCROLL_SOURCE)
             .id_salt(id)
             .max_height(max_height)
             .min_scrolled_height(0.)
@@ -1036,6 +1038,7 @@ pub(super) fn model_dropdown(
                     .show(ui, |ui| {
                         ui.set_width(menu_width);
                         egui::ScrollArea::vertical()
+                            .scroll_source(SCROLL_SOURCE)
                             .max_height(max_height)
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
@@ -1139,6 +1142,7 @@ fn routing_group_dropdown(
                     .show(ui, |ui| {
                         ui.set_width(menu_width);
                         egui::ScrollArea::vertical()
+                            .scroll_source(SCROLL_SOURCE)
                             .max_height(max_height)
                             .auto_shrink([false, true])
                             .show(ui, |ui| {

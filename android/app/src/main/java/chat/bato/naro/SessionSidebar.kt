@@ -344,7 +344,10 @@ fun SessionSidebar(
             { if (!inventory.loading) refresh++ },
             Modifier.weight(1f),
         ) {
-            LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            LazyColumn(
+                Modifier.fillMaxSize().testTag("sessions.list"),
+                verticalArrangement = Arrangement.spacedBy(3.dp),
+            ) {
                 if (term.isNotEmpty()) {
                     item {
                         ToolAction(
@@ -482,7 +485,7 @@ fun SessionSidebar(
                     }
                 for (group in groups) {
                     val open = group.key in openGroups
-                    item(key = "heading:" + group.key) {
+                    stickyHeader(key = "heading:" + group.key) {
                         val pinnedStatus = tr("已置顶")
                         val label = tr(if (group.pinned) "取消置顶" else "置顶项目")
                         val projectPin: (() -> Unit)? =
@@ -491,7 +494,7 @@ fun SessionSidebar(
                                 pinAction = SidebarPinAction(SidebarPin.Project, group.projectId, label, !group.pinned)
                             })
                         Row(
-                            Modifier.fillMaxWidth(),
+                            Modifier.fillMaxWidth().background(p.paper),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Row(

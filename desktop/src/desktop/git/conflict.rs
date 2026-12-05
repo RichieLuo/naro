@@ -2,7 +2,7 @@ use super::{GitCommand, GitPanel, SelectedDiff};
 use crate::{
     desktop::{
         Language,
-        style::{Palette, popup},
+        style::{SCROLL_SOURCE, Palette, popup},
     },
     git::{ConflictResolution, ConflictSide, GitAction},
 };
@@ -89,6 +89,7 @@ impl GitPanel {
                         let markers = contains_conflict_marker(edited);
                         let editor_height = (viewport.height() * 0.20).clamp(48., 240.);
                         ScrollArea::both()
+                            .scroll_source(SCROLL_SOURCE)
                             .id_salt(("conflict result", &path))
                             .max_height(editor_height)
                             .min_scrolled_height(0.)
@@ -171,6 +172,7 @@ fn show_version(
 ) -> bool {
     ui.label(RichText::new(language.text(title)).strong());
     ScrollArea::both()
+        .scroll_source(SCROLL_SOURCE)
         .id_salt(title)
         .max_height(height)
         .min_scrolled_height(0.)

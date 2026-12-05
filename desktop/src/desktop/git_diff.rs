@@ -2,7 +2,7 @@
 use super::{
     Language,
     git::{GitCommand, SelectedDiff},
-    style::{Icon, Palette, context_menu_layout, popup},
+    style::{SCROLL_SOURCE, Icon, Palette, context_menu_layout, popup},
     syntax as desktop_syntax,
 };
 use crate::{
@@ -1375,6 +1375,7 @@ fn render_side_by_side(
     let h_scroll = state.h_scroll;
 
     egui::ScrollArea::vertical()
+        .scroll_source(SCROLL_SOURCE)
         .id_salt((
             "git diff sbs scroll",
             state.cached_key.as_ref().map(|k| k.0),
@@ -1796,6 +1797,7 @@ fn render_unified(
     let h_scroll = state.h_scroll;
 
     egui::ScrollArea::vertical()
+        .scroll_source(SCROLL_SOURCE)
         .id_salt((
             "git diff uni scroll",
             state.cached_key.as_ref().map(|k| k.0),

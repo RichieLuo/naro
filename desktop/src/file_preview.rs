@@ -1,3 +1,4 @@
+use crate::engine::attachments::ImageFileVersion;
 use std::{
     fs::File,
     io::Read,
@@ -7,6 +8,7 @@ use url::Url;
 
 pub(crate) const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 pub(crate) const MAX_MARKDOWN_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_REPLY_IMAGE_PREVIEWS: usize = 8;
 
 pub(crate) type LoadResult = Result<TextFile, &'static str>;
 
@@ -124,6 +126,74 @@ pub(crate) fn sandbox_file(url: &Url) -> Option<PathBuf> {
         return None;
     }
     file.to_file_path().ok()
+}
+
+pub(crate) fn supported_image(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("png" | "jpg" | "jpeg" | "gif" | "webp")
+    )
+}
+
+pub(crate) fn reply_image_file(path: &Path, workspace: Option<&Path>) -> Option<(PathBuf, PathBuf)> {
+    if !supported_image(path) {
+        return None;
+    }
+    let path = path.canonicalize().ok()?;
+    if !supported_image(&path) {
+        return None;
+    }
+    ImageFileVersion::read(&path)?;
+    if let Some(root) = workspace.filter(|root| path.starts_with(root)) {
+        return Some((path, root.to_owned()));
+    }
+    let root = std::env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| directories::BaseDirs::new().map(|dirs| dirs.home_dir().join(".codex")))?
+        .join("generated_images")
+        .canonicalize()
+        .ok()?;
+    path.starts_with(&root).then_some((path, root))
+}
+
+pub(crate) fn reply_image_link(
+    target: &str,
+    cwd: &Path,
+    workspace: Option<&Path>,
+) -> Option<(PathBuf, PathBuf)> {
+    if target.len() > 4096 {
+        return None;
+    }
+    if let Ok(url) = Url::parse(target) {
+        if url.scheme() == "sandbox" {
+            return reply_image_file(&sandbox_file(&url)?, workspace);
+        }
+        if url.scheme() == "file" {
+            if url.host_str().is_some() {
+                return None;
+            }
+            return reply_image_file(&url.to_file_path().ok()?, workspace);
+        }
+        if !Path::new(target).is_absolute() {
+            return None;
+        }
+    }
+    reply_image_file(&cwd.join(target), workspace).or_else(|| {
+        // Markdown links may percent-encode spaces and non-ASCII path components.
+        if !target.contains('%') || target.starts_with("//") {
+            return None;
+        }
+        let path = Url::from_directory_path(cwd)
+            .ok()?
+            .join(target)
+            .ok()?
+            .to_file_path()
+            .ok()?;
+        reply_image_file(&path, workspace)
+    })
 }
 
 #[cfg(test)]

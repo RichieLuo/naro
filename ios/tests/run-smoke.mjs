@@ -16,6 +16,7 @@ const localOnly = process.env.NARO_IOS_SMOKE_LOCAL === "1";
 const temporary = await mkdtemp(path.join(os.tmpdir(), "naro-ios-smoke-"));
 const children = new Set();
 let control;
+let stickyProjectsControl;
 const controlPort = 19743;
 let releaseSessionList;
 let releaseHistory;
@@ -259,7 +260,7 @@ async function start() {
     }
   }
 
-  control = http.createServer(async (request, response) => {
+  const handleRequest = async (request, response) => {
     try {
       const url = new URL(request.url, upstreamAddress);
       if (url.origin === upstreamAddress.origin && url.pathname.startsWith(devicePath + "api/")) {
@@ -269,6 +270,18 @@ async function start() {
           response.writeHead(503, {"Content-Type": "application/json"}).end(JSON.stringify({
             error: "该电脑请求较多，请稍后重试",
           }));
+          return;
+        }
+        if (request.socket.localPort === stickyProjectsControl?.address()?.port &&
+            request.method === "GET" && ["workspace", "activity"].includes(endpoint)) {
+          const projects = ["First", "Second"].map((name, index) => ({id: "sticky-" + name.toLowerCase(),
+            name: name + " project", roots: [historyDevice.cwd], updated_at: 2 - index}));
+          const conversations = projects.flatMap(project => Array.from({length: 24}, (_, index) => ({
+            id: `${project.id}-${index}`, title: `${project.name} chat ${index}`, cwd: historyDevice.cwd,
+            project_id: project.id, last_provider: "codex", updated: 24 - index,
+          })));
+          const payload = endpoint === "activity" ? {running: [], finished: [], attention: []} : {projects, conversations};
+          response.writeHead(200, {"Content-Type": "application/json"}).end(JSON.stringify(payload));
           return;
         }
         if (providerLogosFixture && request.method === "GET" && ["workspace", "activity"].includes(endpoint)) {
@@ -396,6 +409,15 @@ async function start() {
         data = {};
       } else if (request.method === "GET" && request.url === "/history/fixture") {
         data = {address: "http://127.0.0.1:" + controlPort + devicePath, code: historyDevice.code()};
+      } else if (request.method === "GET" && request.url === "/sessions/sticky-projects/fixture") {
+        if (!stickyProjectsControl) {
+          stickyProjectsControl = http.createServer(handleRequest);
+          await new Promise((resolve, reject) => {
+            stickyProjectsControl.once("error", reject);
+            stickyProjectsControl.listen(0, "127.0.0.1", resolve);
+          });
+        }
+        data = {address: `http://127.0.0.1:${stickyProjectsControl.address().port}${devicePath}`, code: historyDevice.code()};
       } else if (request.method === "POST" && ["/sessions/provider-logos/enable", "/sessions/provider-logos/disable"].includes(request.url)) {
         providerLogosFixture = request.url.endsWith("/enable");
         rejectNextWorkspace = providerLogosFixture;
@@ -556,7 +578,8 @@ async function start() {
     } catch (error) {
       response.writeHead(500).end(String(error));
     }
-  });
+  };
+  control = http.createServer(handleRequest);
   await new Promise((resolve, reject) => {
     control.once("error", reject);
     control.listen(controlPort, "127.0.0.1", resolve);
@@ -584,6 +607,7 @@ try {
   releaseModels?.();
   releaseUsage?.();
   control?.close();
+  stickyProjectsControl?.close();
   await Promise.all([...children].map(child => new Promise(resolve => {
     if (child.exitCode !== null || child.signalCode !== null) return resolve();
     child.once("exit", resolve);

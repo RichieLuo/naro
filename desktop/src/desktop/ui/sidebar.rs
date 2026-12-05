@@ -1,5 +1,37 @@
 use super::*;
 
+const PROJECT_HEADER_HEIGHT: f32 = 30.;
+
+struct StickyProjectHeader {
+    slot: Rect,
+    viewport_top: f32,
+}
+
+impl StickyProjectHeader {
+    fn reserve(ui: &mut Ui, viewport_top: f32) -> Self {
+        let (_, slot) = ui.allocate_space(vec2(ui.available_width(), PROJECT_HEADER_HEIGHT));
+        Self { slot, viewport_top }
+    }
+
+    fn clip_body(&self, ui: &mut Ui) {
+        if self.slot.top() < self.viewport_top {
+            let mut clip = ui.clip_rect();
+            clip.min.y = clip.min.y.max(self.viewport_top + self.slot.height());
+            ui.set_clip_rect(clip);
+        }
+    }
+
+    fn show(self, ui: &mut Ui, key: egui::Id, add_header: impl FnOnce(&mut Ui)) {
+        let top = self
+            .viewport_top
+            .min(ui.next_widget_position().y - self.slot.height())
+            .max(self.slot.top());
+        let rect = self.slot.translate(vec2(0., top - self.slot.top()));
+        let mut child = ui.new_child(egui::UiBuilder::new().id_salt(key).max_rect(rect));
+        add_header(&mut child);
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub(super) struct SidebarAttention {
     pub(super) reply: bool,
@@ -323,6 +355,7 @@ fn device_switch_tabs(
     }
     let mut next = None;
     egui::ScrollArea::horizontal()
+        .scroll_source(SCROLL_SOURCE)
         .id_salt("sidebar device tabs")
         .show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -455,6 +488,93 @@ fn pending_sidebar_runs<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sticky_project_header_pins_then_yields_to_the_next_project() {
+        let ctx = egui::Context::default();
+        let draw = |offset, events| {
+            let mut headers = [Rect::NOTHING; 2];
+            let mut row_clip_top = f32::NAN;
+            let mut header_clicked = false;
+            let mut row_clicked = false;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(300., 240.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let viewport_top = ui.available_rect_before_wrap().top();
+                        egui::ScrollArea::vertical()
+                            .vertical_scroll_offset(offset)
+                            .show(ui, |ui| {
+                                for (index, title) in
+                                    ["First project", "Second project"].into_iter().enumerate()
+                                {
+                                    let heading = StickyProjectHeader::reserve(ui, viewport_top);
+                                    ui.scope(|ui| {
+                                        heading.clip_body(ui);
+                                        if index == 0 {
+                                            row_clip_top = ui.clip_rect().top();
+                                        }
+                                        for row in 0..8 {
+                                            row_clicked |= ui
+                                                .add_sized(
+                                                    vec2(ui.available_width(), 44.),
+                                                    Button::new(format!("Chat {row}")),
+                                                )
+                                                .clicked();
+                                        }
+                                    });
+                                    heading.show(ui, egui::Id::new(title), |ui| {
+                                        let response = ui.add_sized(
+                                            vec2(ui.available_width(), PROJECT_HEADER_HEIGHT),
+                                            Button::new(title),
+                                        );
+                                        headers[index] = response.rect;
+                                        header_clicked |= response.clicked();
+                                    });
+                                }
+                            });
+                    });
+                },
+            );
+            (headers, row_clip_top, header_clicked, row_clicked)
+        };
+
+        let (initial, _, _, _) = draw(0., vec![]);
+        let top = initial[0].top();
+        let next_offset = initial[1].top() - top;
+        let scrolled = 120.;
+        let (pinned, clip_top, _, _) = draw(scrolled, vec![]);
+        assert_eq!(pinned[0].top(), top);
+        assert_eq!(clip_top, pinned[0].bottom());
+        assert_eq!(pinned[1].top(), initial[1].top() - scrolled);
+
+        let pos = pinned[0].center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (_, _, header_clicked, row_clicked) = draw(
+            scrolled,
+            vec![egui::Event::PointerMoved(pos), button(true), button(false)],
+        );
+        assert!(header_clicked);
+        assert!(!row_clicked);
+
+        let (handoff, _, _, _) = draw(next_offset - 12., vec![]);
+        assert!(handoff[0].top() < top);
+        assert_eq!(handoff[0].bottom(), handoff[1].top());
+        let (next, _, _, _) = draw(next_offset + 50., vec![]);
+        assert!(next[0].bottom() < top);
+        assert_eq!(next[1].top(), top);
+
+        assert_eq!(draw(scrolled, vec![]).0[0].top(), top);
+    }
 
     #[test]
     fn sidebar_device_tabs_hide_for_one_device_and_switch_when_clicked() {
@@ -898,6 +1018,7 @@ impl Desktop {
         if !self.conversation_search.hits.is_empty() {
             let mut open_hit: Option<NaroConversation> = None;
             egui::ScrollArea::vertical()
+                .scroll_source(SCROLL_SOURCE)
                 .id_salt("fulltext search hits")
                 .max_height(210.)
                 .show(ui, |ui| {
@@ -1043,10 +1164,15 @@ impl Desktop {
         let mut pin_change = None;
         let mut open_dialog: Option<ActionBody> = None;
 
+        let viewport_top = ui.available_rect_before_wrap().top();
         egui::ScrollArea::vertical()
+            .scroll_source(SCROLL_SOURCE)
             .id_salt("session rows")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                let mut clip = ui.clip_rect();
+                clip.min.y = clip.min.y.max(viewport_top);
+                ui.set_clip_rect(clip);
                 if !extra_attention.is_empty() {
                     ui.label(
                         RichText::new(language.text("待查看"))
@@ -1153,187 +1279,9 @@ impl Desktop {
                         }
                     }
                     let row_count = rows.len();
-                    ui.push_id(key, |ui| {
-                        let background = ui.painter().add(egui::Shape::Noop);
-                        let row = ui.allocate_ui_with_layout(
-                            vec2(ui.available_width(), 30.),
-                            Layout::right_to_left(Align::Center),
-                            |ui| {
-                                ui.spacing_mut().item_spacing.x = 2.;
-                                ui.spacing_mut().button_padding.x = 5.;
-                                let widgets = &mut ui.visuals_mut().widgets;
-                                for visuals in [&mut widgets.hovered, &mut widgets.active] {
-                                    visuals.weak_bg_fill = Color32::TRANSPARENT;
-                                    visuals.bg_stroke = Stroke::NONE;
-                                }
-                                let new_session = project.as_ref().map(|_| {
-                                    Icon::Plus.button_layout(
-                                        ui,
-                                        &language.format(
-                                            "在 {project} 新建会话",
-                                            &[("project", &project_label)],
-                                        ),
-                                    )
-                                });
-                                let mut atoms = sidebar_project_atoms(&project_label, pinned);
-                                let running_id = egui::Id::new("project task spinner");
-                                if project_running {
-                                    atoms.push_right(Atom::custom(running_id, vec2(16., 16.)));
-                                }
-                                for mark in project_attention.marks() {
-                                    atoms.push_right(Atom::custom(
-                                        egui::Id::new(mark),
-                                        vec2(16., 16.),
-                                    ));
-                                }
-                                let header = Button::new(atoms)
-                                    .min_size(vec2(ui.available_width(), 30.))
-                                    .truncate()
-                                    .frame_when_inactive(false)
-                                    .atom_ui(ui);
-                                Icon::paint_chevron_in(ui, &header, openness, palette.muted);
-                                Icon::Folder.paint_in(ui, &header, palette.muted);
-                                paint_project_pin(ui, &header, &project_label);
-                                if project_running
-                                    && let Some((_, rect)) =
-                                        header.custom_rects().find(|(id, _)| *id == running_id)
-                                {
-                                    egui::Spinner::new()
-                                        .color(palette.accent)
-                                        .paint_at(ui, rect);
-                                }
-                                for mark in project_attention.marks() {
-                                    if let Some((_, rect)) = header
-                                        .custom_rects()
-                                        .find(|(id, _)| *id == egui::Id::new(mark))
-                                    {
-                                        mark.paint(ui.painter(), rect.center(), palette);
-                                    }
-                                }
-                                let header = header.response;
-                                let mut tooltip = project.as_ref().map_or_else(
-                                    || project_label.clone(),
-                                    |project| project.root_path.display().to_string(),
-                                );
-                                if pinned || project_running {
-                                    let mut accessible_label = if project_running {
-                                        language.format("{title}，正在运行", &[("title", &project_label)])
-                                    } else {
-                                        project_label.clone()
-                                    };
-                                    if pinned {
-                                        accessible_label.push('\n');
-                                        accessible_label.push_str(language.text("已置顶"));
-                                        tooltip.push('\n');
-                                        tooltip.push_str(language.text("已置顶"));
-                                    }
-                                    header.widget_info(|| {
-                                        WidgetInfo::labeled(
-                                            WidgetType::Button,
-                                            header.enabled(),
-                                            project_attention
-                                                .description(language, &accessible_label),
-                                        )
-                                    });
-                                    if project_running {
-                                        tooltip.push('\n');
-                                        tooltip.push_str(language.text("正在运行"));
-                                    }
-                                }
-                                let header = header.on_hover_text(
-                                    project_attention.description(language, &tooltip),
-                                );
-                                (header, new_session)
-                            },
-                        );
-                        let (header, new_session) = row.inner;
-                        let row_hovered = ui.rect_contains_pointer(row.response.rect);
-                        if let Some(button) = &new_session
-                            && (row_hovered || button.response.has_focus())
-                        {
-                            Icon::Plus.paint_in(ui, button, palette.muted);
-                        }
-                        let new_session = new_session.map(|button| button.response);
-                        let highlighted = row_hovered
-                            || header.has_focus()
-                            || new_session
-                                .as_ref()
-                                .is_some_and(|button| button.has_focus());
-                        let pressed = highlighted
-                            && (header.is_pointer_button_down_on()
-                                || new_session
-                                    .as_ref()
-                                    .is_some_and(|button| button.is_pointer_button_down_on()));
-                        let hover_t =
-                            ctx.animate_bool_with_time(key.with("hover"), highlighted, 0.12);
-                        let press_t = ctx.animate_bool_with_time(key.with("press"), pressed, 0.08);
-                        if hover_t > 0.005 {
-                            let fill = lerp_color(palette.soft, palette.tint, press_t)
-                                .gamma_multiply(hover_t);
-                            let border = lerp_color(palette.line, palette.tint_line, press_t)
-                                .gamma_multiply(hover_t);
-                            ui.painter().set(
-                                background,
-                                egui::epaint::RectShape::new(
-                                    row.response.rect,
-                                    8,
-                                    fill,
-                                    Stroke::new(1., border),
-                                    StrokeKind::Inside,
-                                ),
-                            );
-                        }
-                        if header.clicked() {
-                            state.toggle(ui);
-                        }
-                        if let Some(project) = &project {
-                            header.context_menu(|ui| {
-                                context_menu_layout(ui);
-                                if ui.button(language.text("新建会话")).clicked() {
-                                    new_in_project =
-                                        Some((project.root_path.clone(), project.id.clone()));
-                                    ui.close();
-                                }
-                                if ui.button(language.text("重命名项目")).clicked() {
-                                    open_dialog = Some(ActionBody::RenameProject {
-                                        project_id: project.id.clone(),
-                                        name: project.name.clone(),
-                                    });
-                                    ui.close();
-                                }
-                                let pin_label = if project.pinned {
-                                    "取消置顶"
-                                } else {
-                                    "置顶项目"
-                                };
-                                if ui.button(language.text(pin_label)).clicked() {
-                                    pin_change = Some((SidebarPin::Project, project.id.clone(), !project.pinned));
-                                    ui.close();
-                                }
-                                ui.separator();
-                                if ui
-                                    .button(
-                                        RichText::new(language.text("移除项目"))
-                                            .color(palette.danger),
-                                    )
-                                    .clicked()
-                                {
-                                    open_dialog = Some(ActionBody::DeleteProject {
-                                        project_id: project.id.clone(),
-                                        name: project.name.clone(),
-                                        conversation_count: row_count,
-                                    });
-                                    ui.close();
-                                }
-                            });
-                            if new_session.is_some_and(|button| button.clicked()) {
-                                state.set_open(true);
-                                new_in_project =
-                                    Some((project.root_path.clone(), project.id.clone()));
-                            }
-                        }
-                    });
+                    let heading = StickyProjectHeader::reserve(ui, viewport_top);
                     state.show_body_unindented(ui, |ui| {
+                        heading.clip_body(ui);
                         ui.spacing_mut().item_spacing.y = 4.;
                         if rows.is_empty() && pending.is_empty() {
                             ui.horizontal(|ui| {
@@ -1450,6 +1398,188 @@ impl Desktop {
                             }
                         }
                         ui.add_space(3.);
+                    });
+                    heading.show(ui, key, |ui| {
+                        let background = ui.painter().add(egui::Shape::Noop);
+                        let row = ui.allocate_ui_with_layout(
+                            vec2(ui.available_width(), PROJECT_HEADER_HEIGHT),
+                            Layout::right_to_left(Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 2.;
+                                ui.spacing_mut().button_padding.x = 5.;
+                                let widgets = &mut ui.visuals_mut().widgets;
+                                for visuals in [&mut widgets.hovered, &mut widgets.active] {
+                                    visuals.weak_bg_fill = Color32::TRANSPARENT;
+                                    visuals.bg_stroke = Stroke::NONE;
+                                }
+                                let new_session = project.as_ref().map(|_| {
+                                    Icon::Plus.button_layout(
+                                        ui,
+                                        &language.format(
+                                            "在 {project} 新建会话",
+                                            &[("project", &project_label)],
+                                        ),
+                                    )
+                                });
+                                let mut atoms = sidebar_project_atoms(&project_label, pinned);
+                                let running_id = egui::Id::new("project task spinner");
+                                if project_running {
+                                    atoms.push_right(Atom::custom(running_id, vec2(16., 16.)));
+                                }
+                                for mark in project_attention.marks() {
+                                    atoms.push_right(Atom::custom(
+                                        egui::Id::new(mark),
+                                        vec2(16., 16.),
+                                    ));
+                                }
+                                let header = Button::new(atoms)
+                                    .min_size(vec2(ui.available_width(), PROJECT_HEADER_HEIGHT))
+                                    .truncate()
+                                    .frame_when_inactive(false)
+                                    .atom_ui(ui);
+                                Icon::paint_chevron_in(ui, &header, openness, palette.muted);
+                                Icon::Folder.paint_in(ui, &header, palette.muted);
+                                paint_project_pin(ui, &header, &project_label);
+                                if project_running
+                                    && let Some((_, rect)) =
+                                        header.custom_rects().find(|(id, _)| *id == running_id)
+                                {
+                                    egui::Spinner::new()
+                                        .color(palette.accent)
+                                        .paint_at(ui, rect);
+                                }
+                                for mark in project_attention.marks() {
+                                    if let Some((_, rect)) = header
+                                        .custom_rects()
+                                        .find(|(id, _)| *id == egui::Id::new(mark))
+                                    {
+                                        mark.paint(ui.painter(), rect.center(), palette);
+                                    }
+                                }
+                                let header = header.response;
+                                let mut tooltip = project.as_ref().map_or_else(
+                                    || project_label.clone(),
+                                    |project| project.root_path.display().to_string(),
+                                );
+                                if pinned || project_running {
+                                    let mut accessible_label = if project_running {
+                                        language.format("{title}，正在运行", &[("title", &project_label)])
+                                    } else {
+                                        project_label.clone()
+                                    };
+                                    if pinned {
+                                        accessible_label.push('\n');
+                                        accessible_label.push_str(language.text("已置顶"));
+                                        tooltip.push('\n');
+                                        tooltip.push_str(language.text("已置顶"));
+                                    }
+                                    header.widget_info(|| {
+                                        WidgetInfo::labeled(
+                                            WidgetType::Button,
+                                            header.enabled(),
+                                            project_attention
+                                                .description(language, &accessible_label),
+                                        )
+                                    });
+                                    if project_running {
+                                        tooltip.push('\n');
+                                        tooltip.push_str(language.text("正在运行"));
+                                    }
+                                }
+                                let header = header.on_hover_text(
+                                    project_attention.description(language, &tooltip),
+                                );
+                                (header, new_session)
+                            },
+                        );
+                        let (header, new_session) = row.inner;
+                        let row_hovered = ui.rect_contains_pointer(row.response.rect);
+                        if let Some(button) = &new_session
+                            && (row_hovered || button.response.has_focus())
+                        {
+                            Icon::Plus.paint_in(ui, button, palette.muted);
+                        }
+                        let new_session = new_session.map(|button| button.response);
+                        let highlighted = row_hovered
+                            || header.has_focus()
+                            || new_session
+                                .as_ref()
+                                .is_some_and(|button| button.has_focus());
+                        let pressed = highlighted
+                            && (header.is_pointer_button_down_on()
+                                || new_session
+                                    .as_ref()
+                                    .is_some_and(|button| button.is_pointer_button_down_on()));
+                        let hover_t =
+                            ctx.animate_bool_with_time(key.with("hover"), highlighted, 0.12);
+                        let press_t = ctx.animate_bool_with_time(key.with("press"), pressed, 0.08);
+                        if hover_t > 0.005 {
+                            let fill = lerp_color(palette.soft, palette.tint, press_t)
+                                .gamma_multiply(hover_t);
+                            let border = lerp_color(palette.line, palette.tint_line, press_t)
+                                .gamma_multiply(hover_t);
+                            ui.painter().set(
+                                background,
+                                egui::epaint::RectShape::new(
+                                    row.response.rect,
+                                    8,
+                                    fill,
+                                    Stroke::new(1., border),
+                                    StrokeKind::Inside,
+                                ),
+                            );
+                        }
+                        if header.clicked() {
+                            state.toggle(ui);
+                            state.store(ctx);
+                        }
+                        if let Some(project) = &project {
+                            header.context_menu(|ui| {
+                                context_menu_layout(ui);
+                                if ui.button(language.text("新建会话")).clicked() {
+                                    new_in_project =
+                                        Some((project.root_path.clone(), project.id.clone()));
+                                    ui.close();
+                                }
+                                if ui.button(language.text("重命名项目")).clicked() {
+                                    open_dialog = Some(ActionBody::RenameProject {
+                                        project_id: project.id.clone(),
+                                        name: project.name.clone(),
+                                    });
+                                    ui.close();
+                                }
+                                let pin_label = if project.pinned {
+                                    "取消置顶"
+                                } else {
+                                    "置顶项目"
+                                };
+                                if ui.button(language.text(pin_label)).clicked() {
+                                    pin_change = Some((SidebarPin::Project, project.id.clone(), !project.pinned));
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui
+                                    .button(
+                                        RichText::new(language.text("移除项目"))
+                                            .color(palette.danger),
+                                    )
+                                    .clicked()
+                                {
+                                    open_dialog = Some(ActionBody::DeleteProject {
+                                        project_id: project.id.clone(),
+                                        name: project.name.clone(),
+                                        conversation_count: row_count,
+                                    });
+                                    ui.close();
+                                }
+                            });
+                            if new_session.is_some_and(|button| button.clicked()) {
+                                state.set_open(true);
+                                state.store(ctx);
+                                new_in_project =
+                                    Some((project.root_path.clone(), project.id.clone()));
+                            }
+                        }
                     });
                 }
             });

@@ -405,9 +405,17 @@ button.primary, button.secondary, .account-link-providers a {
 #session-list, #attention-list { display: grid; gap: .2rem; }
 #attention-list:not(:empty) { margin-bottom: .6rem; }
 .project { min-width: 0; }
-.project-bar { display: flex; align-items: stretch; gap: .12rem; border-radius: 8px; transition: background-color var(--t-fast) var(--ease-out); }
-.project-bar:hover, .project-bar:has(:focus-visible), .session:hover { background: var(--soft); }
-.project-bar:has(> :active) { background: var(--tint); }
+.project-bar {
+  position: sticky; inset-block-start: 0; z-index: 1; background: var(--canvas);
+  display: flex; align-items: stretch; gap: .12rem;
+}
+.project-bar::before {
+  content: ""; position: absolute; inset: 0; z-index: -1; border-radius: 8px;
+  transition: background-color var(--t-fast) var(--ease-out);
+}
+.project-bar:hover::before, .project-bar:has(:focus-visible)::before, .session:hover { background: var(--soft); }
+.project-bar:has(> :active)::before { background: var(--tint); }
+.project-bar:has(.project-actions[open]) { z-index: 2; }
 .project-bar > :focus-visible { outline-offset: -2px; }
 .project-heading {
   display: grid; grid-template-columns: .55rem 1rem minmax(0,1fr) auto; gap: .5rem;
