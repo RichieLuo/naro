@@ -57,6 +57,7 @@ internal fun ChatModels(s: ChatState) {
         onModel = { if (it != null) s.chooseModel(it) },
         onRefresh = { jobs.launch { s.loadCatalog(false) } },
         missing = s.needsModelReselect,
+        availableProviders = s.api.activeEngines,
     )
     val efforts = s.choice.availableChatEfforts()
     if (efforts.isNotEmpty()) {
@@ -77,6 +78,7 @@ internal fun ChatModelPicker(
     loading: Boolean = false,
     error: String = "",
     missing: String = "",
+    availableProviders: List<String> = sidebarProviders,
 ) {
     val p = NaroTheme.colors
     val models = catalog.availableChatModels()
@@ -86,7 +88,7 @@ internal fun ChatModelPicker(
         ChatGlyph("refresh", tr("刷新模型"), enabled = !loading, onClick = onRefresh)
     }
     if (!automatic) ChatLabel(tr("引擎"), 13, true, p.muted)
-    EngineSegments(provider, onSelect = onProvider)
+    EngineSegments(provider, providers = availableProviders, onSelect = onProvider)
     if (error.isNotEmpty()) ChatLabel(tr(error), 13, color = p.danger)
     val unavailable = missing.ifBlank {
         selected.takeIf { automatic && catalog != null && models.none { row -> row.s("id") == selected } }.orEmpty()
@@ -540,6 +542,7 @@ internal fun ChatRunStatus(s: ChatState, sendMode: String, show: (String) -> Uni
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         ChatChip(tr("撤回"), enabled = !s.acting) { scope.launch { s.withdraw(msg) } }
                         if (
+                            msg.s("provider").ifBlank { s.baseProvider } != "grok" &&
                             msg.s("provider").ifBlank { s.baseProvider } ==
                                 snapshot.s("provider").ifBlank {
                                     snapshot.s("active_provider").ifBlank { s.baseProvider }

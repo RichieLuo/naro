@@ -16,7 +16,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -415,7 +414,7 @@ fun PairingHome(directory: DeviceDirectory, onSettings: () -> Unit) {
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 Image(
-                    painterResource(R.drawable.naro_brand),
+                    NaroTheme.brandPainter(),
                     null,
                     Modifier.size(64.dp).clip(RoundedCornerShape(18.dp)),
                 )

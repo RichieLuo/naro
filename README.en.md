@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · **English** · [日本語](README.ja.md)
 
-Pick up your Codex, Claude Code, and Antigravity sessions from a computer, phone, or tablet. Naro runs the CLI on the host computer. Connect from another computer with the Naro desktop app, from iOS or Android with the native Naro app, or from a browser.
+Pick up your Codex, Claude Code, Antigravity, and Grok Build sessions from a computer, phone, or tablet. Naro runs the CLI on the host computer. Connect from another computer with the Naro desktop app, from iOS or Android with the native Naro app, or from a browser.
 
 [Source layout](#source-layout) · [System architecture](#system-architecture) · [Get started](#get-started) · [Deploy the Go relay](#deploy-the-go-relay) · [Build and test from source](#build-and-test-from-source)
 
@@ -285,11 +285,13 @@ node android/tests/run-desktop.mjs emulator-5554
 
 Codex reads its existing sessions through `app-server`. Claude Code reads local JSONL history and resumes with `--resume`. Antigravity reads and resumes sessions over ACP, using the corresponding data directory for sessions from the Antigravity desktop app.
 
+Grok Build uses the official `grok` CLI on the host computer. The unified CLI (2.x) offers third-party models according to your account plan, and Naro reads the model catalog from the CLI. After installation, run `grok login` and select **Grok Build** in Naro. Naro uses ACP for prompts, session resume, and tool approvals. Token totals come from local CLI session records. With the unified CLI signed in, see your remaining plan usage and reset time in Naro under Usage → Account quota. [Grok Build CLI documentation](https://docs.grok.com/build/whats-new)
+
 Use **Permissions** (**权限**) next to the model button in the composer to set permissions for the next Codex or Claude Code turn. In Codex, the default **Request approval** (**请求批准**) allows workspace edits and asks you to approve edits outside the workspace or network access. **Approve for me** (**替我批准**) lets Codex review eligible requests. **Full access** (**完全访问**) uses your local account's file and network permissions. **Custom (config.toml)** (**自定义 (config.toml)**) uses the active Codex configuration for the project. Claude Code uses the permission modes supplied by its CLI. In Antigravity, use **CLI execution mode** (**CLI 执行模式**) next to the model button to choose from the session modes the CLI exposes over ACP. Set the Antigravity desktop app's local permission preset in the native app.
 
 Set an HTTP or HTTPS proxy under **Settings → Network → CLI proxy** in the desktop app. It applies to CLI processes Naro launches after you save it, including runs started from other devices. Clear the address and save to inherit Naro's launch environment again.
 
-In **Settings → CLI paths** on the host desktop, paste the absolute path or pick the executable for Codex, Claude Code, and Antigravity individually. When settings open, empty fields are filled with detected paths, using only the first match in the existing search order and leaving entered values unchanged. You can edit these paths; they are written to configuration only when you click **Save CLI paths**. Naro uses saved paths for new CLI processes. Clear a field and save to use its launch environment variable (`NAROLINK_CODEX_CLI`, `NAROLINK_CLAUDE_CLI`, or `NAROLINK_AGY_CLI`) and automatic discovery again.
+In **Settings → CLI paths** on the host desktop, paste the absolute path or pick the executable for each engine. When settings open, empty fields are filled with detected paths, using only the first match in the existing search order and leaving entered values unchanged. You can edit these paths; they are written to configuration only when you click **Save CLI paths**. Naro uses saved paths for new CLI processes. Clear a field and save to use its launch environment variable (`NAROLINK_CODEX_CLI`, `NAROLINK_CLAUDE_CLI`, or `NAROLINK_AGY_CLI`) and automatic discovery again.
 
 ## Desktop updates
 

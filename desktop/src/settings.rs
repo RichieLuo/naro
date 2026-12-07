@@ -286,6 +286,7 @@ mod tests {
         let mut paths = CliPaths::from([
             (Provider::Codex, " /custom/codex ".into()),
             (Provider::Claude, "missing-cli".into()),
+            (Provider::Grok, "/custom/grok".into()),
         ]);
         let original = paths.clone();
         fill_missing_cli_paths(&mut paths, |provider| {

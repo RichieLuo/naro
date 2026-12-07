@@ -275,11 +275,17 @@ test("Web switches engines, queues and retries turns, and reopens one conversati
   await page.locator("#image-files").setInputFiles({name: "shot.png", mimeType: "image/png", buffer: tinyPng});
   await page.locator("#draft-files .draft-file").waitFor();
 
-  // Open Model Settings panel: top shows Codex / Claude Code / Antigravity.
+  // Open Model Settings panel: engine dropdown lists Codex / Claude Code / Antigravity.
   await page.locator("#models").click();
-  await page.locator('.model-engine-choice[data-engine="codex"]').waitFor();
-  await page.locator('.model-engine-choice[data-engine="claude"]').waitFor();
-  await page.locator('.model-engine-choice[data-engine="antigravity"]').waitFor();
+  const chooseEngine = async id => {
+    await page.locator("#conversation-model-choice-engine").click();
+    await page.locator(`#conversation-model-choice-engine-options [data-value="${id}"]`).click();
+  };
+  await page.locator("#conversation-model-choice-engine").click();
+  await page.locator('#conversation-model-choice-engine-options [data-value="codex"]').waitFor();
+  await page.locator('#conversation-model-choice-engine-options [data-value="claude"]').waitFor();
+  await page.locator('#conversation-model-choice-engine-options [data-value="antigravity"]').waitFor();
+  await page.locator("#conversation-model-choice-engine").press("Escape");
 
   const chooseModel = async name => {
     await page.locator("#conversation-model-choice").click();
@@ -292,7 +298,7 @@ test("Web switches engines, queues and retries turns, and reopens one conversati
   await page.locator("#live .model-change").waitFor({state: "detached"});
 
   // Switch to Claude Code -> stale preference triggers explicit re-select warning!
-  await page.locator('.model-engine-choice[data-engine="claude"]').click();
+  await chooseEngine("claude");
   await page.locator("#model-options .model-reselect").waitFor();
   assert.match(await page.locator("#model-options .model-reselect").textContent(), /claude-retired-model/);
   // Draft & image MUST be preserved, and NO run was started yet!
@@ -370,7 +376,7 @@ test("Web switches engines, queues and retries turns, and reopens one conversati
 
   // While running (and waiting on Claude approval), switch engine in model panel to Antigravity and send -> queues!
   await page.locator("#models").click();
-  await page.locator('.model-engine-choice[data-engine="antigravity"]').click();
+  await chooseEngine("antigravity");
   const agySummary = await page.locator("#model-summary").textContent();
   assert.match(agySummary, /Agy Pro/);
   assert.doesNotMatch(agySummary, /Antigravity/);
@@ -426,7 +432,7 @@ test("Web switches engines, queues and retries turns, and reopens one conversati
   await sidebarSessions.filter({hasText: session.title}).and(page.locator('[aria-current="true"]')).waitFor();
   assert.equal(await sidebarSessions.count(), 1);
   await page.locator("#models").click();
-  await page.locator('.model-engine-choice[data-engine="codex"]').click();
+  await chooseEngine("codex");
   await page.locator("#prompt").fill("Continue on the original Codex session");
   await Promise.all([
     page.waitForResponse(response => response.url().endsWith("/api/runs") && response.request().method() === "POST"),
@@ -447,7 +453,7 @@ test("Web switches engines, queues and retries turns, and reopens one conversati
   ]);
   assert.equal(firstRequest.postDataJSON().provider, "codex");
   await page.locator("#models").click();
-  await page.locator('.model-engine-choice[data-engine="claude"]').click();
+  await chooseEngine("claude");
   await chooseModel("Claude Sonnet 4.6");
   await page.locator("#live").getByText(firstPrompt, {exact: true}).waitFor();
   firstTurn.resolve();

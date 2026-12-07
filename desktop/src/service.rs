@@ -8,7 +8,7 @@ mod workspace;
 
 pub use importer::{CliImportCandidate, CliImportReport, CliImportScanResult};
 pub use store::{
-    AttentionApproval, AttentionError, AttentionRead, ConversationOccurrence,
+    AttentionApproval, AttentionError, AttentionQuestion, AttentionRead, ConversationOccurrence,
     ConversationOccurrencesResponse, ConversationPatch, ConversationSearchHit,
     ConversationSearchResponse, ConversationSearchScope, NaroConversation, NaroProject,
     PermissionTarget, ProjectPatch, SessionAttention, WorkspaceSnapshot, parse_provider, provider_key,
@@ -2736,13 +2736,16 @@ impl Service {
                 }
             } else {
                 matches.running.push(state.info.run.clone());
-                if !run.cancel.load(Ordering::Acquire)
-                    && let Some(approval) = state.approvals.front()
-                {
-                    pending.push(SessionAttention::for_approval(
-                        &state.info.run,
-                        &approval.display,
-                    ));
+                if !run.cancel.load(Ordering::Acquire) {
+                    let approval = state.approvals.front().map(|item| &item.display);
+                    let question = state.questions.front().map(|item| &item.display);
+                    if approval.is_some() || question.is_some() {
+                        pending.push(SessionAttention::for_pending(
+                            &state.info.run,
+                            approval,
+                            question,
+                        ));
+                    }
                 }
             }
         }

@@ -6,9 +6,11 @@ struct UsageView: View {
     @Environment(\.naroLanguage) private var language
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.timeZone) private var timeZone
-    @State private var page = Page.tokens
+    @State private var page = Page.quota
     @State private var period = Period.day
     @State private var provider: String
+    @State private var providerDropdownExpanded = false
+    @State private var providerButtonFrame: CGRect?
     @State private var requestID: UUID?
     @State private var loading = false
     @State private var manualRefresh = false
@@ -24,8 +26,8 @@ struct UsageView: View {
     }
 
     private enum Page: String, CaseIterable {
-        case tokens = "Token 用量"
         case quota = "账号额度"
+        case tokens = "Token 用量"
     }
 
     private enum Period: String, CaseIterable {
@@ -84,7 +86,20 @@ struct UsageView: View {
                     .pickerStyle(.segmented)
                     .accessibilityIdentifier("usage.period")
                 } else {
-                    ProviderPicker(title: language("选择额度引擎"), selection: $provider, identifier: "usage.provider")
+                    ProviderPicker(
+                        title: language("选择额度引擎"),
+                        selection: provider,
+                        identifier: "usage.provider",
+                        expanded: providerDropdownExpanded,
+                        providers: client.activeProviders
+                    ) {
+                        providerDropdownExpanded.toggle()
+                    }
+                    .onGeometryChange(for: CGRect.self) {
+                        $0.frame(in: .named("usage.dropdownSpace"))
+                    } action: {
+                        providerButtonFrame = $0
+                    }
                 }
             }
             if let updated = client.usageUpdatedAt(selectedRequest) {
@@ -103,6 +118,22 @@ struct UsageView: View {
                 quotaSections
             }
         }
+        .coordinateSpace(name: "usage.dropdownSpace")
+        .modifier(SettingsDropdownMenu(
+            identifier: providerDropdownExpanded && page == .quota ? "usage.provider" : nil,
+            choices: ProviderPicker.choices(for: client.activeProviders),
+            selection: provider,
+            optionIdentifier: "usage.provider",
+            anchorFrame: providerButtonFrame,
+            onDismiss: { providerDropdownExpanded = false },
+            onChoose: { nextProvider in
+                providerDropdownExpanded = false
+                provider = nextProvider
+            }
+        ))
+        .onChange(of: page) { _, _ in
+            providerDropdownExpanded = false
+        }
         .navigationTitle(language("用量"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -120,8 +151,15 @@ struct UsageView: View {
                 }
             }
         }
+        .onChange(of: client.activeProviders, initial: true) { _, available in
+            if let first = available.first, !available.contains(provider) {
+                provider = first
+            }
+        }
         .task(id: scenePhase == .active ? selectedRequest : nil) {
-            if scenePhase == .active { await load() }
+            if scenePhase == .active && (page == .tokens || !client.activeProviders.isEmpty) {
+                await load()
+            }
         }
         .task(id: client.address) {
             resetID = UserDefaults.standard.string(forKey: resetKey)
@@ -357,6 +395,7 @@ struct UsageView: View {
         switch id {
         case "codex": .accentColor
         case "claude": .orange
+        case "grok": Color(red: 137 / 255, green: 114 / 255, blue: 190 / 255)
         default: .blue
         }
     }

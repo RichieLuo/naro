@@ -169,7 +169,8 @@ try {
         await page.route("**/api/runs/submitted-run*", route => route.fulfill({json: snapshot}));
         await project.locator("button.project-new").click();
         await page.locator("#models").click();
-        await page.locator('.model-engine-choice[data-engine="claude"]').click();
+        await page.locator("#conversation-model-choice-engine").click();
+        await page.locator('#conversation-model-choice-engine-options [data-value="claude"]').click();
         await page.locator("#models").click();
         await page.locator("#prompt").fill(prompt);
         const pendingCatalog = Promise.withResolvers();

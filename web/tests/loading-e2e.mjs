@@ -87,12 +87,12 @@ async function verifyLoading(browser, width, reducedMotion) {
         }
         json = quotas.get(pathname.split("/").at(-1));
       }
-      else if (pathname === "/api/sessions/codex/test") {
+      else if (pathname === "/api/conversations/test") {
         await history.promise;
-        json = {session, transcript: {messages, revision: "1"}};
-      } else if (pathname.startsWith("/api/sessions/")) {
+        json = {conversation: session, transcript: {messages, revision: "1"}};
+      } else if (pathname === "/api/workspace") {
         await inventory.promise;
-        json = {sessions: pathname.endsWith("/codex") ? [session] : []};
+        json = {conversations: [session], projects: []};
       } else if (pathname.startsWith("/api/models/")) json = {models: []};
       await route.fulfill({json});
     });
@@ -129,6 +129,11 @@ async function verifyLoading(browser, width, reducedMotion) {
       await page.locator("#open-quota").click();
     }
     await openUsage();
+    const account = page.locator('[data-usage-section="quota"]');
+    const tokenTab = page.locator('[data-usage-section="tokens"]');
+    const quota = page.locator("#quota-details").getByText("Quota for Codex");
+    await quota.waitFor();
+    await tokenTab.click();
     const tokens = page.locator(".token-total");
     await tokens.waitFor();
     async function expectLocalUpdated(id) {
@@ -143,26 +148,25 @@ async function verifyLoading(browser, width, reducedMotion) {
       assert.notEqual(text, `最近更新 ${utcTime}`);
     }
     await expectLocalUpdated("#token-updated");
-    const account = page.locator('[data-usage-section="quota"]');
-    const quota = page.locator("#quota-details").getByText("Quota for Codex");
     await account.click();
     await quota.waitFor();
     await expectLocalUpdated("#quota-updated");
     const codexBounds = await page.locator("#quota-details").boundingBox();
-    await page.locator('#quota-engines [value="claude"]').click();
+    await page.locator("#quota-engine-choice").click();
+    await page.locator('#quota-engine-choice-options [data-value="claude"]').click();
     await page.getByText("Quota for Claude", {exact: true}).waitFor();
-    await page.locator('#quota-engines [value="codex"]').click();
+    await page.locator("#quota-engine-choice").click();
+    await page.locator('#quota-engine-choice-options [data-value="codex"]').click();
     assert.equal(await quota.isVisible(), true);
     assert.equal(await page.locator("#quota-status").isVisible(), false);
 
+    await tokenTab.click();
     await page.locator("#back-quota").click();
     await openUsage();
-    assert.equal(await tokens.isVisible(), true);
-    assert.equal(await page.locator("#token-status").isVisible(), false);
-    await account.click();
     assert.equal(await quota.isVisible(), true);
+    assert.equal(await tokens.isVisible(), false);
     assert.deepEqual(usageRequests, [
-      "/api/usage", "/api/quotas/codex", "/api/quotas/claude",
+      "/api/quotas/codex", "/api/usage", "/api/quotas/codex", "/api/quotas/claude",
       "/api/quotas/codex", "/api/usage", "/api/quotas/codex",
     ]);
 
@@ -193,11 +197,9 @@ async function verifyLoading(browser, width, reducedMotion) {
     tokenRefresh = Promise.withResolvers();
     quotaRefresh = Promise.withResolvers();
     await openUsage();
-    await tokens.waitFor();
-    await account.click();
     await page.locator("#quota-details").getByText(/72%/).waitFor();
     await page.waitForFunction(() => document.querySelector("#refresh-quota")?.disabled === false);
-    assert.deepEqual(usageRequests, [...requestsBeforeReopen, "/api/usage", "/api/quotas/codex"]);
+    assert.deepEqual(usageRequests, [...requestsBeforeReopen, "/api/quotas/codex"]);
 
     const oldQuotaDate = await page.locator("#quota-updated").textContent();
     assert.ok(oldQuotaDate.includes("最近更新"));

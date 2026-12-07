@@ -109,6 +109,7 @@ pub(super) struct Rendered {
     sections: Vec<RenderedSection>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     work_steps: BTreeMap<String, String>,
+    // Text links keep their bare keys for older clients. Image links carry their preview URL.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     file_links: BTreeMap<String, String>,
 }
@@ -497,25 +498,27 @@ impl ReplyRenderer<'_> {
                 return Some(url.into());
             }
         }
-        self.image_link(target, &mut rendered.previews).or_else(|| {
-            if !allow_text {
-                return None;
-            }
-            let path = local_file(target, &self.cwd)?.canonicalize().ok()?;
-            let root = self.workspace.as_deref()?;
-            if !path.starts_with(root) || supported_image(&path) || !path.is_file() {
-                return None;
-            }
-            let key = format!("{:x}", self.store.path_hash(root, &path).finalize());
-            rendered.file_links.insert(target.to_owned(), key.clone());
-            Some(self.store.insert(
-                key,
-                PreviewSource::Text {
-                    path,
-                    root: root.to_owned(),
-                },
-            ))
-        })
+        if let Some(url) = self.image_link(target, &mut rendered.previews) {
+            rendered.file_links.insert(target.to_owned(), url.clone());
+            return Some(url);
+        }
+        if !allow_text {
+            return None;
+        }
+        let path = local_file(target, &self.cwd)?.canonicalize().ok()?;
+        let root = self.workspace.as_deref()?;
+        if !path.starts_with(root) || supported_image(&path) || !path.is_file() {
+            return None;
+        }
+        let key = format!("{:x}", self.store.path_hash(root, &path).finalize());
+        rendered.file_links.insert(target.to_owned(), key.clone());
+        Some(self.store.insert(
+            key,
+            PreviewSource::Text {
+                path,
+                root: root.to_owned(),
+            },
+        ))
     }
 
     fn image_link(&self, target: &str, previews: &mut Vec<Preview>) -> Option<String> {
@@ -651,7 +654,8 @@ mod tests {
             previews.image(key, false),
             Err(ApiError::RemoteFileAccessDisabled)
         ));
-        assert_eq!(rendered.file_links.len(), 1);
+        assert_eq!(rendered.file_links.len(), 2);
+        assert_eq!(rendered.file_links[&image_link], preview.url);
         let key = &rendered.file_links[&document_link];
         assert!(rendered.html.contains(&format!("/api/file-previews/{key}")));
         assert_eq!(previews.file(key).unwrap().unwrap().text, "test");

@@ -19,6 +19,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -86,6 +87,10 @@ private val LocalCatalog = staticCompositionLocalOf { JSONObject() }
 object NaroTheme {
     val colors: WorkspaceColors
         @Composable get() = LocalColors.current
+
+    @Composable
+    internal fun brandPainter() =
+        painterResource(if (colors.dark) R.drawable.naro_brand_dark else R.drawable.naro_brand)
 
     @Composable
     fun outlinedTextFieldColors(): TextFieldColors {

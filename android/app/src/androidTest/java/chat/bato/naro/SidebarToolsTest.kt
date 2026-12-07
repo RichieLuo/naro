@@ -230,6 +230,7 @@ class SidebarToolsTest {
             app.waitUntil(5000) { opened?.turnId == "turn-1" }
             assertEquals("needle", opened?.searchTerm)
             app.onNodeWithContentDescription("用量").performClick()
+            app.onNodeWithText("Token 用量").performClick()
             awaitText("9,000")
             app.onNodeWithText("最近 7 天").performClick()
             awaitText("12,000")
@@ -267,10 +268,10 @@ class SidebarToolsTest {
                 for (appearance in listOf("light", "dark")) {
                     app.runOnIdle { prefs.change("appearance", appearance) }
                     val multi = app.onNodeWithText("Multi-brand chat")
-                    val names = listOf("Claude Code", "Codex", "Antigravity")
+                    val names = listOf("Claude Code", "Codex", "Antigravity", "Grok Build")
                     names.forEach { multi.assert(hasContentDescription(it)) }
                     val row = hasAnyAncestor(hasTestTag("sessions.row.conv:brands"))
-                    val logos = listOf("claude", "codex", "antigravity").map { provider ->
+                    val logos = listOf("claude", "codex", "antigravity", "grok").map { provider ->
                         app.onAllNodes(hasTestTag("sessions.provider.$provider") and row, useUnmergedTree = true)
                             .assertCountEquals(1)[0].assertIsDisplayed()
                     }
@@ -292,7 +293,7 @@ class SidebarToolsTest {
                     app.onNodeWithText("No date chat").assert(hasContentDescription("Codex"))
                     app.onNodeWithText("custom-provider", useUnmergedTree = true).assertIsDisplayed()
                     val unknown = hasAnyAncestor(hasTestTag("sessions.row.conv:unknown"))
-                    listOf("claude", "codex", "antigravity").forEach {
+                    listOf("claude", "codex", "antigravity", "grok").forEach {
                         app.onNode(hasTestTag("sessions.provider.$it") and unknown, useUnmergedTree = true)
                             .assertDoesNotExist()
                     }
@@ -736,6 +737,18 @@ class SidebarToolsTest {
                 fun localTime(millis: Long): String =
                     DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT, Locale.SIMPLIFIED_CHINESE)
                         .apply { timeZone = zone.value }.format(Date(millis))
+                awaitText("测试额度")
+                val quotaTab = app.onNodeWithText("账号额度").assertIsSelected()
+                val tokensTab = app.onNodeWithText("Token 用量")
+                assertTrue(
+                    quotaTab.fetchSemanticsNode().boundsInRoot.center.x <
+                        tokensTab.fetchSemanticsNode().boundsInRoot.center.x,
+                )
+                app.waitUntil(5000) { count(paths[1]) == 1 }
+                server.usageGate!!.countDown()
+                app.waitUntil(5000) { api.cachedUsageReports(key)[paths[1]]!!.updated > 1_000L }
+                server.usageGate = CountDownLatch(1)
+                tokensTab.performClick().assertIsSelected()
                 awaitText("9,000")
                 app.onNodeWithText("Claude Code").assertExists()
                 app.onAllNodesWithText("0").assertCountEquals(7)
@@ -749,13 +762,10 @@ class SidebarToolsTest {
                 assertEquals("最近更新 ${localTime(1_000L)}", tokenDate)
                 app.onNodeWithContentDescription("刷新").performClick()
                 app.onNodeWithText("9,000").assertIsDisplayed()
-                app.runOnIdle { visible.value = false }
-                app.runOnIdle { visible.value = true }
-                awaitText("9,000")
                 app.runOnIdle { foreground.value = false }
                 app.runOnIdle { foreground.value = true }
                 app.waitForIdle()
-                // Manual refresh, reentry, and resume all join the held request.
+                // Manual refresh and resume join the held Token request.
                 assertEquals(1, count(paths[0]))
                 assertEquals(tokenDate, updatedLabel())
                 server.usageGate!!.countDown()
@@ -765,37 +775,40 @@ class SidebarToolsTest {
                 }
 
                 server.usageGate = CountDownLatch(1)
-                app.onNodeWithText("账号额度").performClick()
+                quotaTab.performClick().assertIsSelected()
                 awaitText("测试额度")
-                app.waitUntil(5000) { count(paths[1]) == 1 }
+                app.waitUntil(5000) { count(paths[1]) == 2 }
                 val resetTime = QUOTA_RESET_AT * 1_000L
                 app.onNodeWithText("${localTime(resetTime)} 重置").assertIsDisplayed()
                 app.runOnIdle { zone.value = TimeZone.getTimeZone("America/Los_Angeles") }
+                val quotaUpdated = api.cachedUsageReports(key)[paths[1]]!!.updated
                 val quotaDate = updatedLabel()
-                assertEquals("最近更新 ${localTime(1_000L)}", quotaDate)
+                assertEquals("最近更新 ${localTime(quotaUpdated)}", quotaDate)
                 app.onNodeWithText("${localTime(resetTime)} 重置").assertIsDisplayed()
-                assertEquals(1, count(paths[1]))
+                assertEquals(2, count(paths[1]))
                 app.onNodeWithText("剩余 60%").assertIsDisplayed()
                 server.usageFailure = true
                 server.usageGate!!.countDown()
                 awaitText("Usage temporarily unavailable")
                 app.onNodeWithText("测试额度").assertIsDisplayed()
                 assertEquals(quotaDate, updatedLabel())
-                assertEquals(1_000L, api.cachedUsageReports(key)[paths[1]]!!.updated)
+                assertEquals(quotaUpdated, api.cachedUsageReports(key)[paths[1]]!!.updated)
 
                 // Failed automatic requests keep both reports and retry on the next lifecycle event.
                 app.runOnIdle { foreground.value = false }
                 app.runOnIdle { foreground.value = true }
-                app.waitUntil(5000) { count(paths[1]) == 2 }
+                app.waitUntil(5000) { count(paths[1]) == 3 }
                 awaitText("Usage temporarily unavailable")
                 assertEquals(quotaDate, updatedLabel())
-                app.onNodeWithText("Token 用量").performClick()
+                tokensTab.performClick().assertIsSelected()
                 app.waitUntil(5000) { count(paths[0]) == 2 }
                 awaitText("Usage temporarily unavailable")
                 val successful = api.cachedUsageReports(key)[paths[0]]!!
                 val successfulDate = updatedLabel()
                 app.runOnIdle { visible.value = false }
                 app.runOnIdle { visible.value = true }
+                quotaTab.assertIsSelected()
+                tokensTab.performClick()
                 awaitText("9,000")
                 app.waitUntil(5000) { count(paths[0]) == 3 }
                 awaitText("Usage temporarily unavailable")
@@ -811,10 +824,12 @@ class SidebarToolsTest {
                 app.onNodeWithText("9,000").assertIsDisplayed()
 
                 app.onNodeWithText("账号额度").performClick()
+                var selectedProvider = "codex"
                 for (provider in listOf("claude", "antigravity")) {
-                    val segment = app.onNode(hasText(sidebarEngineName(provider)) and hasClickAction())
-                    segment.assertIsDisplayed().performClick().assertIsSelected()
+                    app.onNode(hasText(sidebarEngineName(selectedProvider)) and hasClickAction()).performClick()
+                    app.onNode(hasText(sidebarEngineName(provider)) and hasClickAction()).performClick()
                     app.waitUntil(5000) { "GET /api/quotas/$provider" in server.requests }
+                    selectedProvider = provider
                 }
             } finally {
                 server.usageGate?.countDown()
@@ -1205,7 +1220,7 @@ private class SidebarServer : Closeable {
                     }.joinToString(",")
                     """{"projects":[$projects],"conversations":[$chats]}"""
                 } else if (brandedChats)
-                    """{"conversations":[{"id":"brands","title":"Multi-brand chat","cwd":"/fixture/code","project_id":"proj","last_provider":"claude","linked_providers":["claude","codex","claude","antigravity"],"updated":100},{"id":"active","title":"Active provider chat","cwd":"/fixture/code","project_id":"proj","provider":"codex","last_provider":"antigravity","linked_providers":["claude"]},{"id":"no-date","title":"No date chat","cwd":"/fixture/code","project_id":"proj","last_provider":"codex"},{"id":"unknown","title":"Unknown provider chat","cwd":"/fixture/code","project_id":"proj","last_provider":"custom-provider"}],"projects":[{"id":"proj","name":"Mock Project","roots":["/fixture/code"]}]}"""
+                    """{"conversations":[{"id":"brands","title":"Multi-brand chat","cwd":"/fixture/code","project_id":"proj","last_provider":"claude","linked_providers":["claude","codex","claude","antigravity","grok"],"updated":100},{"id":"active","title":"Active provider chat","cwd":"/fixture/code","project_id":"proj","provider":"codex","last_provider":"antigravity","linked_providers":["claude"]},{"id":"no-date","title":"No date chat","cwd":"/fixture/code","project_id":"proj","last_provider":"codex"},{"id":"unknown","title":"Unknown provider chat","cwd":"/fixture/code","project_id":"proj","last_provider":"custom-provider"}],"projects":[{"id":"proj","name":"Mock Project","roots":["/fixture/code"]}]}"""
                 else if (pinnedChats)
                     """{"conversations":[{"id":"regular","title":"Regular chat","cwd":"/fixture/code","project_id":"proj","updated":300},{"id":"pinned-older","title":"Pinned older chat","cwd":"/fixture/code","project_id":"proj","pinned":true,"updated":100},{"id":"pinned-newer","title":"Pinned newer chat","cwd":"/fixture/code","project_id":"proj","pinned":true,"updated":200}],"projects":[{"id":"proj","name":"Mock Project","roots":["/fixture/code"],"pinned":true},{"id":"other","name":"Other Project","roots":["/fixture/other"]}]}"""
                 else

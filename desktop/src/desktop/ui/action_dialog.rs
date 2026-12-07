@@ -1184,6 +1184,7 @@ impl Desktop {
         let mut rescan_provider: Option<Provider> = None;
         let mut do_import = false;
 
+        let available_engines = self.available_engines();
         let modal = egui::Modal::new(egui::Id::new("cli import dialog"))
             .frame(popup(palette, Margin::same(18)).corner_radius(18))
             .backdrop_color(palette.backdrop)
@@ -1217,23 +1218,46 @@ impl Desktop {
                 ui.add_space(10.);
 
                 ui.horizontal(|ui| {
-                    for provider in Provider::ALL {
-                        let active = state.provider == provider;
-                        if ui
-                            .add_enabled(
-                                !state.importing,
-                                Button::new((provider_logo(ui, provider), provider.label())).selected(active),
-                            )
-                            .clicked()
-                            && !active
-                        {
-                            switch_provider = Some(provider);
-                        }
+                    if available_engines.is_empty() {
+                        ui.label(
+                            RichText::new(language.text("未检测到可用 CLI，请在设置中配置 CLI 路径。"))
+                                .color(palette.muted)
+                                .size(12.5),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(language.text("引擎"))
+                                .color(palette.muted)
+                                .size(12.5),
+                        );
+                        ui.add_enabled_ui(!state.importing, |ui| {
+                            provider_combo(
+                                ui,
+                                Some(state.provider),
+                                egui::ComboBox::from_id_salt("cli-import-engine-picker")
+                                    .width(200.)
+                                    .height(220.)
+                                    .selected_text(state.provider.label()),
+                                |ui| {
+                                    for &provider in &available_engines {
+                                        let active = state.provider == provider;
+                                        let item = Button::selectable(
+                                            active,
+                                            (provider_logo(ui, provider), provider.label()),
+                                        )
+                                        .min_size(vec2(ui.available_width(), 28.));
+                                        if ui.add(item).clicked() && !active {
+                                            switch_provider = Some(provider);
+                                        }
+                                    }
+                                },
+                            );
+                        });
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
                             .add_enabled(
-                                !state.scanning && !state.importing,
+                                !available_engines.is_empty() && !state.scanning && !state.importing,
                                 Button::new(language.text("重新扫描")),
                             )
                             .clicked()

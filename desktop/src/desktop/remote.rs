@@ -1080,6 +1080,7 @@ fn provider_name(provider: Provider) -> &'static str {
         Provider::Codex => "codex",
         Provider::Claude => "claude",
         Provider::Antigravity => "antigravity",
+        Provider::Grok => "grok",
     }
 }
 
@@ -1170,12 +1171,17 @@ fn valid_file_key(key: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+pub(super) fn image_link_key(link: &str) -> Option<&str> {
+    link.strip_prefix("/api/previews/")
+        .filter(|key| valid_file_key(key))
+}
+
 fn retain_file_links(links: &mut BTreeMap<String, String>) {
     links.retain(|target, key| {
         !target.is_empty()
             && target.len() <= 4096
             && !target.chars().any(char::is_control)
-            && valid_file_key(key)
+            && (valid_file_key(key) || image_link_key(key).is_some())
     });
 }
 

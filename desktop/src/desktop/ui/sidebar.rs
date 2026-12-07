@@ -717,7 +717,7 @@ impl Desktop {
                 }
                 let brand = |ui: &mut Ui, icon_size: f32, text_size: f32| {
                     ui.add(
-                        egui::Image::new((self.brand.id(), egui::Vec2::splat(icon_size)))
+                        egui::Image::new((self.brand.texture_id(ui), egui::Vec2::splat(icon_size)))
                             .corner_radius(9),
                     );
                     ui.label(RichText::new("Naro").size(text_size));
@@ -935,9 +935,11 @@ impl Desktop {
                             );
                             if usage.response.clicked() {
                                 self.quota_dialog = true;
-                                self.showing_account_quota = false;
+                                self.showing_account_quota = true;
                                 self.quota_provider = self.view.target_provider;
-                                self.load_token_usage(ctx, false);
+                                if self.available_engines().contains(&self.quota_provider) {
+                                    self.load_quota(ctx, self.quota_provider, false);
+                                }
                                 ctx.memory_mut(|memory| memory.stop_text_input());
                             }
                             let settings = Button::new((

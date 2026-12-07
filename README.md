@@ -2,7 +2,7 @@
 
 **简体中文** · [English](README.en.md) · [日本語](README.ja.md)
 
-在电脑、手机和平板之间接续 Codex、Claude Code 和 Antigravity 会话。目标电脑上的 Naro 桌面端运行 CLI，其他电脑可通过 Naro 桌面端连接，iPhone、iPad 和 Android 设备可使用原生 Naro App，其他设备也可通过网页连接。
+在电脑、手机和平板之间接续 Codex、Claude Code、Antigravity 和 Grok Build 会话。目标电脑上的 Naro 桌面端运行 CLI，其他电脑可通过 Naro 桌面端连接，iPhone、iPad 和 Android 设备可使用原生 Naro App，其他设备也可通过网页连接。
 
 [源码目录](#源码目录) · [系统架构](#系统架构) · [开始使用](#开始使用) · [部署 Go 中继](#部署-go-中继) · [从源码构建与测试](#从源码构建与测试) · [标签发布](docs/releases.md)
 
@@ -123,7 +123,7 @@ desktop/src/
 - 在桌面端或网页端的 **设置 → 通用 → 界面语言** 中，可切换简体中文、English 和日本語。切换立即生效，各端分别记住选择。网页配对前也可以打开设置。
 - 在 **设置 → 通用 → 外观** 中选择 **浅色 / 深色 / 跟随系统**，默认跟随当前设备的系统外观。切换立即生效，桌面和网页各自记住选择；网页同一浏览器的标签页会同步外观设置。
 - 模型菜单会显示 CLI 提供的模型及其支持的思考强度。支持快速模式的模型可以用旁边的闪电按钮切换速度，实心表示快速模式，空心表示标准速度。运行中切换模型后，下一轮使用发送时选定的设置。
-- 点击侧栏底部的 **用量 → Token 用量**，查看目标电脑上 Codex、Claude Code 和 Antigravity 最近 24 小时、7 天或 30 天有记录的总消耗及分引擎用量。输入包含缓存读取和写入。统计使用目标电脑保留的 CLI 历史，支持已归档的 Codex 会话和 Antigravity 的 SQLite 会话。
+- 点击侧栏底部的 **用量 → Token 用量**，查看目标电脑上 Codex、Claude Code、Antigravity 和 Grok Build 最近 24 小时、7 天或 30 天有记录的总消耗及分引擎用量。输入包含缓存读取和写入。统计使用目标电脑保留的 CLI 历史，支持已归档的 Codex 会话和 Antigravity 的 SQLite 会话。
 - 在 **用量 → 账号额度** 查看各引擎登录账号的剩余额度和重置时间。有可用重置次数的 Codex 账号可在这里确认使用 1 次。Claude Code 需要当前登录方式提供套餐额度。Antigravity CLI 需要 1.1.11 或更新版本。
 - 桌面和网页都支持在回复期间发送后续消息。**加入队列** 会在当前轮结束后按顺序发送。**引导会话** 可将新消息或已排队的消息送入当前轮，并沿用该轮的模型（支持 Codex、Claude Code 和 Antigravity）。可在 **设置 → 会话** 中更改发送方式，各端会记住选择，默认加入队列。运行中清空草稿后可点击 **停止**，队列里剩下的消息会标为未发送。
 - 输入框上方的队列支持 **撤回修改**。消息和图片回到输入框，可用 **切换草稿** 找回原来在写的内容。修改后重新发送会排到队尾。自己的消息和助手回复都可通过复制图标复制文字。
@@ -295,11 +295,13 @@ node android/tests/run-desktop.mjs emulator-5554
 
 Codex 使用 `app-server` 读取原会话。Claude Code 从本机 JSONL 读取历史，并用 `--resume` 续聊。Antigravity 通过 ACP 读取和续聊，来自 Antigravity 桌面端的会话会使用对应的数据目录。
 
+Grok Build 使用目标电脑上的官方 `grok` CLI。统一版（2.x）会按账号套餐提供第三方模型，Naro 读取 CLI 返回的模型列表。安装后运行 `grok login`，再在 Naro 中选择 **Grok Build**。Naro 通过 ACP 发送消息、续聊和处理工具审批，并从 CLI 会话记录统计 Token。已登录的统一版 CLI 支持在 Naro 的「用量 → 账号额度」查看套餐剩余比例和重置时间。[Grok Build CLI 文档](https://docs.grok.com/build/whats-new)
+
 点击输入框中模型旁的 **权限** 按钮，选择 Codex 或 Claude Code 下一轮的运行权限。Codex 默认使用 **请求批准**，允许编辑工作区，编辑外部文件或联网时由你批准。**替我批准** 由 Codex 审查符合条件的请求。**完全访问** 使用本机账户的文件和网络权限。**自定义 (config.toml)** 使用当前项目生效的 Codex 配置。Claude Code 使用其 CLI 提供的权限模式。在 Antigravity 中，点击模型旁的 **CLI 执行模式** 可以选择由 CLI 通过 ACP 提供的会话模式。Antigravity 桌面版的本机权限预设在原生应用中设置。
 
 在桌面端 **设置 → 网络 → CLI 网络代理** 中，可以为 Naro 新启动的 CLI 设置 HTTP 或 HTTPS 代理，也适用于从其他设备发起的任务。清空地址并保存后，CLI 会继承 Naro 的启动环境。
 
-在目标电脑的 Naro 桌面端打开 **设置 → CLI 路径**，可分别为 Codex、Claude Code 和 Antigravity 粘贴可执行文件的绝对路径或用「选择文件」定位。打开设置时，未填写的项会自动填入检测到的路径；多个候选按现有查找顺序只取第一个，已填写的内容不会被覆盖。自动填入的路径可手动修改，点击「保存 CLI 路径」后才会写入配置。保存后，新启动的 CLI 会优先使用设置的路径。清空某一项并保存后，Naro 会依次读取该引擎的启动环境变量（`NAROLINK_CODEX_CLI`、`NAROLINK_CLAUDE_CLI` 或 `NAROLINK_AGY_CLI`）和自动查找位置。
+在目标电脑的 Naro 桌面端打开 **设置 → CLI 路径**，可为每个引擎粘贴可执行文件的绝对路径或用「选择文件」定位。打开设置时，未填写的项会自动填入检测到的路径；多个候选按现有查找顺序只取第一个，已填写的内容不会被覆盖。自动填入的路径可手动修改，点击「保存 CLI 路径」后才会写入配置。保存后，新启动的 CLI 会优先使用设置的路径。清空某一项并保存后，Naro 会依次读取该引擎的启动环境变量（`NAROLINK_CODEX_CLI`、`NAROLINK_CLAUDE_CLI` 或 `NAROLINK_AGY_CLI`）和自动查找位置。
 
 ## 从源码构建与测试
 

@@ -73,13 +73,14 @@ internal fun toolUrl(base: String, vararg params: Pair<String, String?>): String
     return builder.build().toString()
 }
 
-internal val sidebarProviders = listOf("codex", "claude", "antigravity")
+internal val sidebarProviders = chatEngines
 
 internal fun sidebarEngineName(id: String, short: Boolean = false): String =
     when (id) {
         "codex" -> "Codex"
         "claude" -> if (short) "Claude" else "Claude Code"
         "antigravity" -> "Antigravity"
+        "grok" -> if (short) "Grok" else "Grok Build"
         else -> id
     }
 
@@ -88,6 +89,7 @@ internal fun engineLogoResource(provider: String): Int? =
         "codex" -> R.drawable.provider_openai
         "claude" -> R.drawable.provider_claude
         "antigravity" -> R.drawable.provider_antigravity
+        "grok" -> R.drawable.provider_grok
         else -> null
     }
 
@@ -103,7 +105,7 @@ internal fun EngineLogo(
         painterResource(resource),
         contentDescription,
         modifier.size(size),
-        tint = if (provider == "codex") NaroTheme.colors.ink else Color.Unspecified,
+        tint = if (provider == "codex" || provider == "grok") NaroTheme.colors.ink else Color.Unspecified,
     )
 }
 
@@ -111,64 +113,32 @@ internal fun EngineLogo(
 internal fun EngineSegments(
     selected: String,
     quota: Boolean = false,
+    providers: List<String> = sidebarProviders,
     onSelect: (String) -> Unit,
 ) {
     val palette = NaroTheme.colors
-    val shape = RoundedCornerShape(10.dp)
-    val containerColor = if (quota) palette.field else palette.soft
-    val selectionColor = if (quota) palette.paper else palette.tint
-    val inactiveColor = if (quota) palette.ink else palette.muted
-    val role = if (quota) Role.Tab else Role.RadioButton
-    val logoSize = 12.dp
-    val logoGap = 3.dp
-    val horizontalPadding = 3.dp
-    val labelStyle = TextStyle(
-        fontSize = 13.sp,
-        fontWeight = FontWeight.SemiBold,
-        letterSpacing = 0.sp,
+    if (providers.isEmpty()) {
+        Text(
+            tr("未检测到可用 CLI，请在 Naro 桌面端安装或配置 CLI 路径。"),
+            color = palette.danger,
+            fontSize = 13.sp,
+            modifier = Modifier.testTag(if (quota) "usage.provider.empty" else "engine.picker.empty"),
+        )
+        return
+    }
+    val options = providers.map { it to sidebarEngineName(it) }
+    val placeholder = if (selected.isNotBlank()) {
+        "${sidebarEngineName(selected)} (${tr("不可用")})"
+    } else {
+        tr("选择引擎")
+    }
+    SettingsDropdown(
+        selected = selected,
+        options = options,
+        placeholder = placeholder,
+        showEngineLogos = true,
+        onChoose = onSelect,
     )
-    val measurer = rememberTextMeasurer()
-    val density = LocalDensity.current
-    val widestName = remember(measurer, labelStyle) {
-        sidebarProviders.maxOf { engine ->
-            measurer.measure(sidebarEngineName(engine), style = labelStyle, maxLines = 1, softWrap = false)
-                .size.width
-        }
-    }
-    BoxWithConstraints(Modifier.fillMaxWidth().clip(shape).background(containerColor).padding(2.dp)) {
-        val fontSize = with(density) {
-            val labelWidth = constraints.maxWidth / sidebarProviders.size -
-                logoSize.roundToPx() - logoGap.roundToPx() - 2 * horizontalPadding.roundToPx()
-            val scale = if (widestName <= labelWidth) 1f
-            else (labelWidth - 1).coerceAtLeast(1).toFloat() / widestName
-            (labelStyle.fontSize.toPx() * scale).toSp()
-        }
-        Row(Modifier.fillMaxWidth().selectableGroup()) {
-            for (engine in sidebarProviders) {
-                val active = engine == selected
-                Row(
-                    Modifier.weight(1f).heightIn(min = 36.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(if (active) selectionColor else Color.Transparent)
-                        .selectable(active, role = role, onClick = { onSelect(engine) })
-                        .padding(horizontal = horizontalPadding, vertical = 5.dp),
-                    horizontalArrangement = Arrangement.spacedBy(logoGap, Alignment.CenterHorizontally),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    EngineLogo(engine, Modifier.testTag("engine.picker.$engine"), size = logoSize)
-                    Text(
-                        sidebarEngineName(engine),
-                        color = if (active) palette.ink else inactiveColor,
-                        style = labelStyle,
-                        fontSize = fontSize,
-                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                        softWrap = false,
-                        maxLines = 1,
-                    )
-                }
-            }
-        }
-    }
 }
 
 internal fun toolFolder(path: String) =

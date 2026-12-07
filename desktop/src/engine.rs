@@ -1,7 +1,9 @@
+mod acp;
 mod antigravity;
 pub mod attachments;
 mod claude;
 mod codex;
+mod grok;
 mod materials;
 mod operations;
 mod process;
@@ -19,12 +21,20 @@ pub type HelperCapability = materials::HelperCapability;
 pub fn helper_capability(provider: Provider) -> HelperCapability {
     materials::helper_capability(provider)
 }
+pub use grok::home as grok_home;
 pub use operations::{SessionAction, occurrences, search, session_action};
 pub use process::{detected_cli_path, recovered_cli_path, validate_cli_path};
 
 pub fn ensure_cli_available(provider: Provider) -> Result<(), String> {
     process::ensure_cli_available(provider)
         .map_err(|error| format!("{} 不可用：{error}", provider.label()))
+}
+
+pub fn available_providers() -> Vec<Provider> {
+    Provider::ALL
+        .into_iter()
+        .filter(|provider| ensure_cli_available(*provider).is_ok())
+        .collect()
 }
 pub fn codex_session(id: &str) -> Result<Session, String> {
     codex::read_session(id)
@@ -60,16 +70,18 @@ pub enum Provider {
     Codex,
     Claude,
     Antigravity,
+    Grok,
 }
 
 impl Provider {
-    pub const ALL: [Self; 3] = [Self::Codex, Self::Claude, Self::Antigravity];
+    pub const ALL: [Self; 4] = [Self::Codex, Self::Claude, Self::Antigravity, Self::Grok];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Codex => "Codex",
             Self::Claude => "Claude Code",
             Self::Antigravity => "Antigravity",
+            Self::Grok => "Grok Build",
         }
     }
 
@@ -106,6 +118,7 @@ pub fn quota(provider: Provider) -> Result<Quota, String> {
         Provider::Codex => codex::quota(),
         Provider::Claude => claude::quota(),
         Provider::Antigravity => antigravity::quota(),
+        Provider::Grok => grok::quota(),
     }
 }
 
@@ -256,6 +269,17 @@ pub struct ModelCatalog {
     pub collaboration_modes: Vec<CollaborationMode>,
 }
 
+impl ModelCatalog {
+    pub(crate) fn sort_grok_efforts(&mut self) {
+        let order = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "ultracode"];
+        for model in &mut self.models {
+            model.reasoning_efforts.sort_by_key(|effort| {
+                order.iter().position(|id| *id == effort.id).unwrap_or(order.len())
+            });
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CollaborationMode {
@@ -325,10 +349,12 @@ pub struct Message {
 
 pub const HANDOFF_USER_MARKER: &str = "\n\n[用户最新消息]\n";
 pub(crate) const ROUTED_TASK_HEADER: &str = "[Naro 子任务路由]";
+const PROJECT_ROOTS_HEADER: &str = "[Naro 项目目录]";
 
 pub fn strip_handoff_preamble(mut text: &str) -> &str {
     while (text.starts_with("[Naro 跨引擎会话交接]") || text.starts_with("[Naro 跨引擎进展同步]")
-        || text.starts_with(ROUTED_TASK_HEADER))
+        || text.starts_with(ROUTED_TASK_HEADER)
+        || text.starts_with(PROJECT_ROOTS_HEADER))
         && let Some((_, rest)) = text.split_once(HANDOFF_USER_MARKER)
     {
         text = rest;
@@ -649,6 +675,7 @@ pub fn inventory(provider: Provider) -> Result<Inventory, String> {
         Provider::Codex => codex::inventory(),
         Provider::Claude => claude::inventory(),
         Provider::Antigravity => antigravity::inventory(),
+        Provider::Grok => grok::inventory(),
     }?;
     result
         .sessions
@@ -661,6 +688,7 @@ pub fn transcript(session: &Session) -> Result<Transcript, String> {
         Provider::Codex => codex::transcript(session),
         Provider::Claude => claude::transcript(session),
         Provider::Antigravity => antigravity::transcript(session),
+        Provider::Grok => grok::transcript(session),
     }
 }
 
@@ -669,6 +697,7 @@ pub fn models(provider: Provider) -> Result<ModelCatalog, String> {
         Provider::Codex => codex::models(),
         Provider::Claude => claude::models(),
         Provider::Antigravity => antigravity::models(),
+        Provider::Grok => grok::models(),
     }
 }
 
@@ -680,6 +709,7 @@ pub fn validate_permission_mode(provider: Provider, mode: Option<&str>) -> Resul
             Provider::Antigravity => {
                 !mode.is_empty() && mode.len() <= 128 && !mode.chars().any(char::is_control)
             }
+            Provider::Grok => grok::permission_mode(mode).is_some(),
         };
         if !supported {
             return Err("此引擎不支持所选权限模式".into());
@@ -723,6 +753,7 @@ fn run_with_history(
         Provider::Codex => codex::run(request, turn, persist_history),
         Provider::Claude => claude::run(request, turn, persist_history),
         Provider::Antigravity => antigravity::run(request, turn),
+        Provider::Grok => grok::run(request, turn),
     }
 }
 

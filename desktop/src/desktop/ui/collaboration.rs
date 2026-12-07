@@ -1195,6 +1195,7 @@ fn provider_color(provider: Provider, _palette: Palette) -> Color32 {
         Provider::Claude => Color32::from_rgb(217, 119, 87),
         Provider::Codex => Color32::from_rgb(16, 163, 127),
         Provider::Antigravity => Color32::from_rgb(66, 133, 244),
+        Provider::Grok => Color32::from_rgb(137, 114, 190),
     }
 }
 

@@ -94,7 +94,7 @@ pub fn helper_permission_options(
                 options.permission_mode = Some("read-only".into());
                 options.approval_policy = Some("on-request".into());
             }
-            Provider::Antigravity => {
+            Provider::Antigravity | Provider::Grok => {
                 options.permission_mode = Some("plan".into());
             }
         }

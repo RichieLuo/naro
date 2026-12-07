@@ -47,6 +47,7 @@ pub fn session_action(session: &Session, action: &SessionAction) -> Result<Value
         Provider::Codex => codex::session_action(session, action),
         Provider::Claude => claude::session_action(session, action),
         Provider::Antigravity => Err("Antigravity ACP 1.5.18 does not advertise this session control; no local history was modified".into()),
+        Provider::Grok => Err("Grok Build 不支持此原生会话操作。".into()),
     }
 }
 

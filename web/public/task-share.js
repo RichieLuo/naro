@@ -18,7 +18,7 @@ function element(tag, text = "", className = "") {
 }
 
 const monitor = createRoutingMonitor({element, readOnly:true,
-  engines:{codex:{label:"Codex"}, claude:{label:"Claude"}, antigravity:{label:"Antigravity"}},
+  engines:{codex:{label:"Codex"}, claude:{label:"Claude"}, antigravity:{label:"Antigravity"}, grok:{label:"Grok Build"}},
   modelDisplay:(_provider, model) => model || "默认模型",
   t:(text, values = {}) => text.replace(/\{(\w+)\}/g, (_key, name) => values[name] ?? ""),
 });

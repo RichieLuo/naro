@@ -66,6 +66,7 @@ fn auto_cli_executable(provider: Provider, path: &OsStr) -> Option<PathBuf> {
         Provider::Codex => "codex",
         Provider::Claude => "claude",
         Provider::Antigravity => "agy",
+        Provider::Grok => "grok",
     };
     std::env::var_os(format!("NAROLINK_{}_CLI", name.to_ascii_uppercase()))
         .map(PathBuf::from)
@@ -75,7 +76,11 @@ fn auto_cli_executable(provider: Provider, path: &OsStr) -> Option<PathBuf> {
             if cfg!(windows) && provider == Provider::Antigravity {
                 return executable_on_path(name, home.data_local_dir().join("agy/bin").as_os_str());
             }
-            executable_on_path(name, home.home_dir().join(".local/bin").as_os_str())
+            executable_on_path(name, home.home_dir().join(".local/bin").as_os_str()).or_else(|| {
+                (cfg!(windows) && provider == Provider::Grok)
+                    .then(|| executable_on_path(name, super::grok::home().join("bin").as_os_str()))
+                    .flatten()
+            })
         })
 }
 
@@ -152,7 +157,8 @@ fn command_for_executable(
         let package = match provider {
             Provider::Codex => "node_modules/@openai/codex/bin/codex.js",
             Provider::Claude => "node_modules/@anthropic-ai/claude-code/cli.js",
-            _ => return Err("请选择 Antigravity 的原生 agy.exe 文件".into()),
+            Provider::Antigravity => return Err("请选择 Antigravity 的原生 agy.exe 文件".into()),
+            Provider::Grok => return Err("请选择 Grok Build 的原生 grok.exe 文件".into()),
         };
         let script = parent.join(package);
         if script.is_file() {

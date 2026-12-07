@@ -16,6 +16,8 @@ fn settings_layout_is_compact_and_aligned() {
         Provider::Antigravity,
         "/Users/richie/.local/bin/agy".into(),
     );
+    page.cli_paths
+        .insert(Provider::Grok, "/Users/richie/.local/bin/grok".into());
     page.proxy_address = "http://127.0.0.1:7897/".into();
 
     let mut cli_section_rect = Rect::NOTHING;
@@ -54,7 +56,7 @@ fn settings_layout_is_compact_and_aligned() {
                         settings_section(
                             ui,
                             "CLI 网络代理",
-                            Some("用于 Codex、Claude Code 和 Antigravity。留空时沿用启动环境。"),
+                            Some("用于本机 AI CLI。留空时沿用启动环境。"),
                             |ui| {
                                 proxy_settings(ui, page, Language::Chinese);
                             },
@@ -107,17 +109,19 @@ fn settings_layout_is_compact_and_aligned() {
     let codex_x = text_x("/Users/richie/.local/bin/codex");
     let claude_x = text_x("/Users/richie/.local/bin/claude");
     let agy_x = text_x("/Users/richie/.local/bin/agy");
+    let grok_x = text_x("/Users/richie/.local/bin/grok");
     let proxy_x = text_x("http://127.0.0.1:7897/");
     assert!(
         (codex_x - claude_x).abs() <= 1.
             && (codex_x - agy_x).abs() <= 1.
+            && (codex_x - grok_x).abs() <= 1.
             && (codex_x - proxy_x).abs() <= 1.,
-        "CLI and proxy input fields should align vertically: codex={codex_x:.1} claude={claude_x:.1} agy={agy_x:.1} proxy={proxy_x:.1}"
+        "CLI and proxy input fields should align vertically: codex={codex_x:.1} claude={claude_x:.1} agy={agy_x:.1} grok={grok_x:.1} proxy={proxy_x:.1}"
     );
 
     // Compact vertical footprint for CLI paths + proxy sections combined.
     assert!(
-        total_height < 360.,
+        total_height < 420.,
         "CLI + proxy settings should stay compact, got {total_height:.1}px"
     );
     assert!(
@@ -1470,7 +1474,7 @@ mod quota_tests {
                 cache_read_tokens: 388_600_000,
                 cache_write_tokens: 0,
             }),
-            providers: [
+            providers: vec![
                 engine::usage::ProviderUsage {
                     provider: Provider::Codex,
                     counts: Some(TokenCounts {
@@ -1506,10 +1510,10 @@ mod quota_tests {
         let empty_window = engine::usage::UsageWindow {
             period: UsagePeriod::Week,
             total: None,
-            providers: window.providers.clone().map(|mut provider| {
+            providers: window.providers.clone().into_iter().map(|mut provider| {
                 provider.counts = None;
                 provider
-            }),
+            }).collect(),
         };
 
         for language in Language::ALL {
@@ -1611,8 +1615,16 @@ mod quota_tests {
                 .find(|(text, _)| text == account_label)
                 .unwrap()
                 .1;
+            let tokens_rect = labels
+                .iter()
+                .find(|(text, _)| text == language.text("Token 用量"))
+                .unwrap()
+                .1;
+            assert!(account_rect.right() < tokens_rect.left());
             render(click(account_rect.center()));
             assert!(showing_account.get());
+            render(click(tokens_rect.center()));
+            assert!(!showing_account.get());
         }
     }
 }
@@ -2714,6 +2726,7 @@ fn model_combobox_selects_without_closing_the_panel() {
                         ui.add_space(offset);
                         let result = ModelPicker {
                             provider: Provider::Codex,
+                            available_providers: &Provider::ALL,
                             catalog: Some(&catalog),
                             catalog_entry: None,
                             model: Some(&selected),

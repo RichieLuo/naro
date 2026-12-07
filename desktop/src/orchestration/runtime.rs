@@ -96,7 +96,8 @@ fn parse_agent_provider(raw: Option<&str>, default: Provider) -> Result<Provider
         "claude" | "claude-code" | "claudecode" => Ok(Provider::Claude),
         "codex" => Ok(Provider::Codex),
         "antigravity" | "agy" => Ok(Provider::Antigravity),
-        other => Err(format!("未知引擎 `{other}`，支持：claude、codex、antigravity")),
+        "grok" | "grok-build" => Ok(Provider::Grok),
+        other => Err(format!("未知引擎 `{other}`，支持：claude、codex、antigravity、grok")),
     }
 }
 
@@ -207,10 +208,7 @@ impl Orchestrator {
     }
 
     pub fn available_providers(&self) -> Vec<Provider> {
-        Provider::ALL
-            .into_iter()
-            .filter(|p| engine::ensure_cli_available(*p).is_ok())
-            .collect()
+        engine::available_providers()
     }
 
     pub fn list_snapshots(&self) -> Result<Vec<RunSnapshot>, String> {
@@ -1920,6 +1918,7 @@ fn provider_label_key(p: Provider) -> &'static str {
         Provider::Codex => "codex",
         Provider::Claude => "claude",
         Provider::Antigravity => "antigravity",
+        Provider::Grok => "grok",
     }
 }
 

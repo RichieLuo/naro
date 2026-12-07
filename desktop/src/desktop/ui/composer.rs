@@ -425,8 +425,10 @@ impl Desktop {
         let routing_dropdown_was_open = routing_dropdown_open;
         let mut updated_routing = None;
         let mut open_routing = false;
+        let available_providers = self.available_engines();
         let picker = ModelPicker {
             provider,
+            available_providers: &available_providers,
             catalog,
             catalog_entry: self.model_catalog_entry(provider),
             model: model_id,

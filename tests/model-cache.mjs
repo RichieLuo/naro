@@ -146,6 +146,30 @@ async function assertWarm(page) {
   assert.doesNotMatch(await page.locator("#model-summary").textContent(), /正在读取/);
 }
 
+test("Grok effort slider orders cached and refreshed tiers from low to high", async t => {
+  const unsorted = {default_model: "grok-4.7", models: [{id: "grok-4.7", label: "Grok 4.7",
+    default_reasoning_effort: "high",
+    reasoning_efforts: ["xhigh", "high", "medium", "low"].map(id => ({id, label: id}))}]};
+  const f = await fixture(t, {seed: {[cacheKey("grok")]: unsorted}});
+  f.held.add("grok");
+  const {page} = f;
+  page.setDefaultTimeout(6_000);
+  await f.open();
+  await page.locator("#open-settings").click();
+  await page.locator("#default-session-model").click();
+  const panel = page.locator("#default-session-model-options");
+  await panel.getByRole("combobox", {name: "引擎", exact: true}).click();
+  await panel.getByRole("option", {name: "Grok Build", exact: true}).click();
+  await panel.getByRole("combobox", {name: "模型", exact: true}).click();
+  await panel.getByRole("option", {name: "Grok 4.7", exact: true}).click();
+  const labels = panel.locator("[data-effort]");
+  const ids = () => labels.evaluateAll(choices => choices.map(choice => choice.dataset.effort));
+  assert.deepEqual(await ids(), ["low", "medium", "high", "xhigh"]);
+  assert.equal(await panel.locator('[data-effort="high"]').getAttribute("aria-pressed"), "true");
+  await f.release("grok", {data: unsorted});
+  assert.deepEqual(await ids(), ["low", "medium", "high", "xhigh"]);
+});
+
 test("default session model applies to new chats on the configured computer", async t => {
   const f = await fixture(t);
   const {page} = f;

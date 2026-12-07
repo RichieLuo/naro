@@ -41,7 +41,6 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
@@ -735,7 +734,7 @@ fun ConversationScreen(
                             if (stop) "停止回复"
                             else if (state.run.isBlank()) "发送"
                             else if (
-                                sendMode == "steer" &&
+                                sendMode == "steer" && state.provider != "grok" &&
                                     state.provider ==
                                         state.snapshot.s("provider").ifBlank {
                                             state.snapshot.s("active_provider")
@@ -884,7 +883,7 @@ private fun ChatWelcome(greeting: String, modifier: Modifier) {
         verticalArrangement = Arrangement.spacedBy(18.dp, Alignment.CenterVertically),
     ) {
         Image(
-            painterResource(R.drawable.naro_brand),
+            NaroTheme.brandPainter(),
             null,
             Modifier.size(52.dp).clip(RoundedCornerShape(14.dp)),
         )

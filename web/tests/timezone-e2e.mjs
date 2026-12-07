@@ -83,6 +83,7 @@ async function verifyTimes(browser, width) {
     if (mobile) await page.locator("#open-drawer").click();
     await expectTime(".session-date", initialZone, sessionFormat);
     await page.locator("#open-quota").click();
+    await page.locator('[data-usage-section="tokens"]').click();
     await expectTime("#token-updated", initialZone, updatedFormat, "最近更新 {time}");
     const tokenDetails = page.locator("#token-details");
     const tokens = tokenDetails.locator(".token-total");

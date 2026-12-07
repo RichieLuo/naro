@@ -591,6 +591,43 @@ fn conversation_attention_for_unbound_run_tracks_approval_and_failure_independen
 }
 
 #[test]
+fn pending_question_is_reported_in_activity_attention() {
+    let service = Service::default();
+    let connection = rusqlite::Connection::open_in_memory().unwrap();
+    store::init_schema(&connection).unwrap();
+    *service.0.store.lock().unwrap() = Some(connection);
+    let run = Arc::new(test_run(PathBuf::from("/tmp")));
+    let id = uuid::Uuid::new_v4().to_string();
+    {
+        let mut state = run.edit(false);
+        state.info.run.id.clone_from(&id);
+        state.questions.push_back(PendingQuestion {
+            request_id: serde_json::json!(1),
+            display: QuestionRequest {
+                id: "question-1".into(),
+                questions: vec![Question {
+                    id: "q".into(),
+                    header: "Deployment".into(),
+                    text: "Deploy to staging?".into(),
+                    options: vec![],
+                    multiple: false,
+                    allow_custom: true,
+                    secret: false,
+                }],
+            },
+            reply: Box::new(|_| Ok(())),
+            task_index: None,
+        });
+    }
+    service.0.runs.lock().unwrap().insert(id.clone(), run.clone());
+    let attention = service.activity().attention.pop().unwrap();
+    assert_eq!(attention.run_id, id);
+    let question = attention.pending_question.unwrap();
+    assert_eq!(question.question_id, "question-1");
+    assert_eq!(question.prompt.as_deref(), Some("Deploy to staging?"));
+}
+
+#[test]
 fn run_activity_status_tracks_pending_input_without_exposing_contents() {
     let run = test_run(PathBuf::new());
     let activity = || serde_json::to_value(run.activity_status()).unwrap();

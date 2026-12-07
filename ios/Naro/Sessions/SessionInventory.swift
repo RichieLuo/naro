@@ -97,7 +97,7 @@ struct NaroSessionGroup: Identifiable {
 
 @MainActor @Observable
 final class SessionInventory {
-    static let providers = ["codex", "claude", "antigravity"]
+    static let providers = ["codex", "claude", "antigravity", "grok"]
     let client: NaroClient
 
     private var workspaceIssue: String?
@@ -151,6 +151,7 @@ final class SessionInventory {
         case "codex": "Codex"
         case "claude": short ? "Claude" : "Claude Code"
         case "antigravity": "Antigravity"
+        case "grok": short ? "Grok" : "Grok Build"
         default: provider
         }
     }
@@ -413,7 +414,14 @@ final class SessionInventory {
             let value = data.isEmpty ? JSON.null : try JSONDecoder().decode(JSON.self, from: data)
             let projects = value["projects"].array.compactMap(NaroProject.init)
             let rows = value["conversations"].array.compactMap(NaroSessionRow.init)
-            return WorkspaceReply(includesArchived: includeArchived, projects: projects, rows: rows)
+            let availableProviders: [String]? = {
+                if let items = value["available_engines"].optionalArray {
+                    return items.compactMap(\.optionalString).filter { SessionInventory.providers.contains($0) }
+                }
+                return nil
+            }()
+            return WorkspaceReply(includesArchived: includeArchived, projects: projects, rows: rows,
+                                  availableProviders: availableProviders)
         } catch {
             let status = (error as? NaroProblem)?.status
             return WorkspaceReply(includesArchived: includeArchived, problem: error.localizedDescription,
@@ -469,6 +477,9 @@ final class SessionInventory {
             projects = []
             allRows = []
             sessionsByID = [:]
+        }
+        if let availableProviders = reply.availableProviders {
+            client.availableProviders = availableProviders
         }
         guard let loadedProjects = reply.projects else { return }
         let projectPins = sidebarPins(.project)
@@ -544,6 +555,7 @@ final class SessionInventory {
         let includesArchived: Bool
         var projects: [NaroProject]?
         var rows: [NaroSessionRow] = []
+        var availableProviders: [String]?
         var problem: String?
         var accessDenied = false
     }

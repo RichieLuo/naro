@@ -1,6 +1,6 @@
 use crate::engine::attachments::ImageFileVersion;
 use std::{
-    fs::File,
+    fs::{File, Metadata},
     io::Read,
     path::{Path, PathBuf},
 };
@@ -38,14 +38,7 @@ impl TextFile {
 }
 
 pub(crate) fn read_file(path: &Path) -> LoadResult {
-    // Reject directories and special files before open (e.g. FIFOs can block).
-    let metadata = std::fs::metadata(path).map_err(file_error)?;
-    if metadata.is_dir() {
-        return Err("这是文件夹，请使用“在文件夹中显示”。");
-    }
-    if !metadata.is_file() {
-        return Err("仅支持预览普通文件。");
-    }
+    let metadata = regular_file_metadata(path)?;
     if metadata.len() > MAX_FILE_BYTES {
         return Err("文件超过 2 MiB，暂不支持在应用内预览。");
     }
@@ -69,6 +62,18 @@ pub(crate) fn read_file(path: &Path) -> LoadResult {
         return Err("此文件是二进制文件，暂不支持预览。");
     }
     Ok(TextFile::from_text(text, path))
+}
+
+pub(crate) fn regular_file_metadata(path: &Path) -> Result<Metadata, &'static str> {
+    // Check before opening the file because opening a FIFO can block.
+    let metadata = std::fs::metadata(path).map_err(file_error)?;
+    if metadata.is_dir() {
+        return Err("这是文件夹，请使用“在文件夹中显示”。");
+    }
+    if !metadata.is_file() {
+        return Err("仅支持预览普通文件。");
+    }
+    Ok(metadata)
 }
 
 fn file_error(error: std::io::Error) -> &'static str {

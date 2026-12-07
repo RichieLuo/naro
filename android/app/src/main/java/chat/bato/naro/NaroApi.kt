@@ -1,5 +1,8 @@
 package chat.bato.naro
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import java.io.IOException
 import java.net.HttpCookie
 import java.net.HttpURLConnection
@@ -60,6 +63,9 @@ internal constructor(
     private val onRejected: (NaroApi) -> Unit = {},
 ) {
     val address = link.address
+    internal var availableEngines by mutableStateOf<List<String>?>(null)
+    internal val activeEngines: List<String>
+        get() = availableEngines ?: chatEngines
     internal val sidebarPins get() = vault.sidebarPins
     private val key = "cookie:$address"
     private val credential

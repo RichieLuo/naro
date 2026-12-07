@@ -5,7 +5,7 @@ import Observation
 @MainActor
 @Observable
 final class ModelCatalogCache {
-    static let providers = ["codex", "claude", "antigravity"]
+    static let providers = ["codex", "claude", "antigravity", "grok"]
     private static var shared: [String: ModelCatalogCache] = [:]
 
     static func forScope(_ scope: String?) -> ModelCatalogCache {
@@ -30,7 +30,9 @@ final class ModelCatalogCache {
         self.defaults = defaults
         if let key = storageKey, let data = defaults.data(forKey: key), data.count <= 2 * 1024 * 1024,
            let saved = try? JSONDecoder().decode([String: JSON].self, from: data) {
-            catalogs = saved.filter { Self.providers.contains($0.key) && Self.normalized($0.value) != nil }
+            for (provider, value) in saved where Self.providers.contains(provider) {
+                catalogs[provider] = Self.normalized(value, provider: provider)
+            }
         }
     }
 
@@ -64,7 +66,7 @@ final class ModelCatalogCache {
                 let response = try await read()
                 try Task.checkCancellation()
                 guard revision == self.generation else { throw CancellationError() }
-                guard let catalog = Self.normalized(response) else { throw CatalogError.invalidResponse }
+                guard let catalog = Self.normalized(response, provider: provider) else { throw CatalogError.invalidResponse }
                 if self.catalogs[provider] != catalog {
                     self.catalogs[provider] = catalog
                     self.persist()
@@ -107,10 +109,23 @@ final class ModelCatalogCache {
         defaults.set(data, forKey: key)
     }
 
-    private static func normalized(_ response: JSON) -> JSON? {
+    private static let grokEffortOrder = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "ultracode"]
+
+    private static func normalized(_ response: JSON, provider: String) -> JSON? {
         let catalog: JSON = response == .list(response.array) ? ["models": response] : response
         guard catalog["models"] == .list(catalog["models"].array) else { return nil }
-        return catalog
+        guard provider == "grok" else { return catalog }
+        func rank(_ choice: JSON) -> Int {
+            grokEffortOrder.firstIndex(of: choice["id"].string) ?? grokEffortOrder.count
+        }
+        var fields = catalog.object
+        fields["models"] = .list(catalog["models"].array.map { model in
+            guard model.contains("reasoning_efforts") else { return model }
+            var values = model.object
+            values["reasoning_efforts"] = .list(model["reasoning_efforts"].array.sorted { rank($0) < rank($1) })
+            return .record(values)
+        })
+        return .record(fields)
     }
 
     private enum CatalogError: LocalizedError {

@@ -3,10 +3,17 @@ use super::{
     Language, RemoteClient,
     chat_menu::ChatMenu,
     input, markdown,
+    remote::image_link_key,
     style::{Icon, Palette, SCROLL_SOURCE, show_side_panel},
     syntax,
+    thumbnails::{preview_pixels, preview_size_limit},
 };
-use crate::file_preview::{MAX_MARKDOWN_BYTES, TextFile, read_file};
+use crate::{
+    engine::attachments::ImageAttachment,
+    file_preview::{
+        MAX_MARKDOWN_BYTES, TextFile, read_file, regular_file_metadata, supported_image,
+    },
+};
 use eframe::egui::{
     self, Align, Align2, Button, FontId, Label, Layout, Margin, Rect, RichText, Stroke, TextEdit,
     Ui, pos2, vec2,
@@ -48,8 +55,8 @@ struct ParkedPreview {
 
 struct Preview {
     source: PreviewSource,
-    inbox: Receiver<Result<PreviewContent, String>>,
-    content: Option<Result<PreviewContent, String>>,
+    inbox: Receiver<Result<PreviewContent<egui::ColorImage>, String>>,
+    content: Option<Result<PreviewContent<egui::TextureHandle>, String>>,
     raw: bool,
     cache: CommonMarkCache,
 }
@@ -60,7 +67,12 @@ enum PreviewSource {
     Remote { client: RemoteClient, key: String },
 }
 
-struct PreviewContent {
+enum PreviewContent<Image> {
+    Text(TextPreview),
+    Image(Image),
+}
+
+struct TextPreview {
     file: TextFile,
     remote_name: Option<String>,
     file_links: BTreeMap<String, String>,
@@ -154,7 +166,7 @@ impl FileViewer {
             return false;
         };
         let mut back = false;
-        preview.poll();
+        preview.poll(ctx);
         let available = ctx.available_rect().width();
         let chat_width = (available * 0.46).clamp(360., 440.);
         let max_width = (available - chat_width).max(300.);
@@ -173,13 +185,23 @@ impl FileViewer {
             |ui| {
                 let language = Language::in_ui(ui);
                 let bounds = ui.max_rect();
-                let content = preview
-                    .content
-                    .as_ref()
-                    .and_then(|result| result.as_ref().ok());
+                let content = match &preview.content {
+                    Some(Ok(PreviewContent::Text(content))) => Some(content),
+                    _ => None,
+                };
                 let file = content.map(|content| &content.file);
                 let can_render =
                     file.is_some_and(|file| file.markdown && file.text.len() <= MAX_MARKDOWN_BYTES);
+                let name = match &preview.source {
+                    PreviewSource::Local { path, .. } => path
+                        .file_name()
+                        .unwrap_or(path.as_os_str())
+                        .to_string_lossy(),
+                    PreviewSource::Remote { .. } => content
+                        .and_then(|content| content.remote_name.as_deref())
+                        .unwrap_or_else(|| language.text("文件预览"))
+                        .into(),
+                };
                 ui.spacing_mut().item_spacing.y = 0.;
                 egui::Frame::new()
                     .fill(palette.canvas)
@@ -233,7 +255,9 @@ impl FileViewer {
                                     {
                                         back = true;
                                     }
-                                    let icon = if file.is_some_and(|file| file.markdown) {
+                                    let icon = if preview.source.is_image() {
+                                        Icon::Image
+                                    } else if file.is_some_and(|file| file.markdown) {
                                         Icon::Document
                                     } else {
                                         Icon::Code
@@ -241,19 +265,9 @@ impl FileViewer {
                                     let (rect, _) = ui
                                         .allocate_exact_size(vec2(16., 16.), egui::Sense::hover());
                                     icon.paint(ui.painter(), rect.center(), palette.accent);
-                                    let name = match &preview.source {
-                                        PreviewSource::Local { path, .. } => path
-                                            .file_name()
-                                            .unwrap_or(path.as_os_str())
-                                            .to_string_lossy(),
-                                        PreviewSource::Remote { .. } => content
-                                            .and_then(|content| content.remote_name.as_deref())
-                                            .unwrap_or_else(|| language.text("文件预览"))
-                                            .into(),
-                                    };
                                     ui.add(
                                         Label::new(
-                                            RichText::new(name)
+                                            RichText::new(name.as_ref())
                                                 .size(13.5)
                                                 .color(palette.ink)
                                                 .strong(),
@@ -342,7 +356,21 @@ impl FileViewer {
                                 ui.label(RichText::new(language.text(error)).color(palette.warn));
                             });
                     }
-                    Some(Ok(content)) => {
+                    Some(Ok(PreviewContent::Image(texture))) => {
+                        let size = texture.size_vec2();
+                        let available = ui.available_size() - vec2(32., 32.);
+                        let scale = (available.x.max(1.) / size.x)
+                            .min(available.y.max(1.) / size.y)
+                            .min(1.);
+                        ui.add_space(16.);
+                        ui.vertical_centered(|ui| {
+                            ui.add(
+                                egui::Image::new((texture.id(), size * scale))
+                                    .alt_text(name.as_ref()),
+                            );
+                        });
+                    }
+                    Some(Ok(PreviewContent::Text(content))) => {
                         let file = &content.file;
                         if file.markdown && !can_render {
                             egui::Frame::new()
@@ -448,9 +476,10 @@ impl Preview {
     fn new(ctx: &egui::Context, source: PreviewSource) -> Self {
         let (outbox, inbox) = mpsc::channel();
         let source_to_load = source.clone();
+        let image_size = preview_size_limit(ctx);
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = outbox.send(source_to_load.load());
+            let _ = outbox.send(source_to_load.load(image_size));
             ctx.request_repaint();
         });
         Self {
@@ -462,9 +491,18 @@ impl Preview {
         }
     }
 
-    fn poll(&mut self) {
+    fn poll(&mut self, ctx: &egui::Context) {
         match self.inbox.try_recv() {
-            Ok(result) => self.content = Some(result),
+            Ok(result) => {
+                self.content = Some(result.map(|content| match content {
+                    PreviewContent::Text(text) => PreviewContent::Text(text),
+                    PreviewContent::Image(image) => PreviewContent::Image(ctx.load_texture(
+                        "file preview image",
+                        image,
+                        egui::TextureOptions::default(),
+                    )),
+                }));
+            }
             Err(mpsc::TryRecvError::Disconnected) if self.content.is_none() => {
                 self.content = Some(Err("无法读取文件，请刷新重试。".into()));
             }
@@ -474,24 +512,43 @@ impl Preview {
 }
 
 impl PreviewSource {
-    fn load(self) -> Result<PreviewContent, String> {
+    fn is_image(&self) -> bool {
         match self {
-            Self::Local { path, .. } => read_file(&path)
-                .map(PreviewContent::local)
-                .map_err(str::to_owned),
-            Self::Remote { client, key } => {
-                let preview = client.file_preview(&key)?;
-                Ok(PreviewContent {
-                    file: TextFile::from_text(preview.text, Path::new(&preview.name)),
-                    remote_name: Some(preview.name),
-                    file_links: preview.file_links,
-                })
-            }
+            Self::Local { path, .. } => supported_image(path),
+            Self::Remote { key, .. } => image_link_key(key).is_some(),
         }
+    }
+
+    fn load(self, image_size: [u32; 2]) -> Result<PreviewContent<egui::ColorImage>, String> {
+        let image = match self {
+            Self::Local { path, .. } if supported_image(&path) => {
+                regular_file_metadata(&path)?;
+                ImageAttachment::from_file(path)
+            }
+            Self::Local { path, .. } => {
+                return Ok(PreviewContent::Text(TextPreview::local(read_file(&path)?)));
+            }
+            Self::Remote { client, key } => {
+                if let Some(key) = image_link_key(&key) {
+                    ImageAttachment::from_bytes("image", &client.preview(key)?)
+                } else {
+                    let preview = client.file_preview(&key)?;
+                    return Ok(PreviewContent::Text(TextPreview {
+                        file: TextFile::from_text(preview.text, Path::new(&preview.name)),
+                        remote_name: Some(preview.name),
+                        file_links: preview.file_links,
+                    }));
+                }
+            }
+        };
+        image
+            .and_then(|image| Ok(preview_pixels(&image, image_size)?))
+            .map(PreviewContent::Image)
+            .map_err(|_| "原图不存在或暂时无法预览".into())
     }
 }
 
-impl PreviewContent {
+impl TextPreview {
     fn local(file: TextFile) -> Self {
         Self {
             file,
@@ -615,6 +672,7 @@ mod tests {
     use super::*;
     use crate::file_preview::{LoadResult, tests::TestDirectory};
     use egui::{Event, Pos2, Rect, vec2};
+    use std::time::{Duration, Instant};
 
     fn loaded_viewer(path: PathBuf, result: LoadResult) -> FileViewer {
         let (_, inbox) = mpsc::channel();
@@ -625,7 +683,11 @@ mod tests {
                     workspace: PathBuf::new(),
                 },
                 inbox,
-                content: Some(result.map(PreviewContent::local).map_err(str::to_owned)),
+                content: Some(
+                    result
+                        .map(|file| PreviewContent::Text(TextPreview::local(file)))
+                        .map_err(str::to_owned),
+                ),
                 raw: false,
                 cache: CommonMarkCache::default(),
             }),
@@ -660,6 +722,15 @@ mod tests {
                 _ => None,
             })
             .unwrap_or_else(|| panic!("missing {label:?}"))
+    }
+
+    fn wait_for_preview(ctx: &egui::Context, preview: &mut Preview) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while preview.content.is_none() {
+            preview.poll(ctx);
+            assert!(Instant::now() < deadline, "file preview did not load");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn button(pos: Pos2, button: egui::PointerButton, pressed: bool) -> Event {
@@ -885,6 +956,72 @@ mod tests {
         }
     }
 
+    #[test]
+    fn clicking_a_markdown_image_link_shows_the_image_in_the_side_panel() {
+        let dir = TestDirectory::new();
+        let image = dir.0.join("preview image.PNG");
+        image::RgbaImage::from_pixel(720, 360, image::Rgba([23, 67, 95, 255]))
+            .save_with_format(&image, image::ImageFormat::Png)
+            .unwrap();
+        let url = url::Url::from_file_path(image).unwrap();
+        let reply = format!("[Open full image]({url})");
+        let ctx = egui::Context::default();
+        let mut viewer = FileViewer::default();
+        let mut cache = CommonMarkCache::default();
+        let mut chat = |viewer: &mut FileViewer, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 700.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        if let Some(path) = markdown::render(ui, &mut cache, &reply, &dir.0) {
+                            viewer.open(ctx, path, &dir.0);
+                        }
+                    });
+                },
+            )
+        };
+        let _ = chat(&mut viewer, vec![]);
+        let painted = chat(&mut viewer, vec![]);
+        let _ = chat(
+            &mut viewer,
+            click(text_position(&painted, "Open full image")),
+        );
+        let preview = viewer
+            .preview
+            .as_mut()
+            .expect("image link opens the preview");
+        wait_for_preview(&ctx, preview);
+        let Some(Ok(PreviewContent::Image(texture))) = &preview.content else {
+            panic!("preview should load the file as an image");
+        };
+        assert_eq!(texture.size(), [720, 360]);
+        let id = texture.id();
+        let output = frame(&ctx, &mut viewer, vec![]);
+        text_position(&output, "preview image.PNG");
+        text_position(&output, "Chat stays visible");
+        let bounds = ctx
+            .tessellate(output.shapes, output.pixels_per_point)
+            .iter()
+            .find_map(|shape| match &shape.primitive {
+                egui::epaint::Primitive::Mesh(mesh) if mesh.texture_id == id => {
+                    let bounds = mesh.calc_bounds();
+                    assert!(shape.clip_rect.contains_rect(bounds));
+                    Some(bounds)
+                }
+                _ => None,
+            })
+            .expect("side panel paints the image");
+        assert!(bounds.width() > 300.);
+        assert!(
+            (bounds.width() - 2. * bounds.height()).abs() <= 2.,
+            "image aspect ratio should survive pixel rounding: {bounds:?}"
+        );
+    }
+
     fn check_markdown_preview_navigation(source: &str, target: &str) {
         let dir = TestDirectory::new();
         let path = dir.file("notes.md", source);
@@ -1049,24 +1186,13 @@ mod tests {
         viewer.open(&ctx, old, &dir.0);
         viewer.open(&ctx, next.clone(), &dir.0);
         let preview = viewer.preview.as_mut().unwrap();
-        let result = preview
-            .inbox
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap();
-        preview.content = Some(result);
-        preview.poll();
+        wait_for_preview(&ctx, preview);
+        preview.poll(&ctx);
         assert!(matches!(&preview.source, PreviewSource::Local { path, .. } if path == &next));
-        assert_eq!(
-            preview
-                .content
-                .as_ref()
-                .unwrap()
-                .as_ref()
-                .unwrap()
-                .file
-                .text,
-            "new source"
-        );
+        let Some(Ok(PreviewContent::Text(content))) = &preview.content else {
+            panic!("replacement preview should show the new text file");
+        };
+        assert_eq!(content.file.text, "new source");
         viewer.preview = None;
         assert!(!viewer.is_open());
         frame(&ctx, &mut viewer, vec![]);

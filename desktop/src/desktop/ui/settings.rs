@@ -6,15 +6,17 @@ pub(in crate::desktop) enum SettingsTab {
     #[default]
     General,
     Session,
+    Notifications,
     Privacy,
     Cli,
     Updates,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::General,
         Self::Session,
+        Self::Notifications,
         Self::Privacy,
         Self::Cli,
         Self::Updates,
@@ -24,6 +26,7 @@ impl SettingsTab {
         match self {
             Self::General => "通用",
             Self::Session => "会话",
+            Self::Notifications => "通知",
             Self::Privacy => "登录与隐私",
             Self::Cli => "CLI",
             Self::Updates => "软件更新",
@@ -34,6 +37,7 @@ impl SettingsTab {
         match self {
             Self::General => Icon::Sliders,
             Self::Session => Icon::Chat,
+            Self::Notifications => Icon::Bell,
             Self::Privacy => Icon::ShieldCheck,
             Self::Cli => Icon::Terminal,
             Self::Updates => Icon::Refresh,
@@ -74,6 +78,7 @@ impl Desktop {
             },
         );
         let scope = self.model_catalog_scope();
+        let available_engines = self.available_engines();
         let model_key = self.new_session_model_key().to_owned();
         let defaults = self.new_session_defaults.get(&model_key);
         let mut default_engine = defaults.and_then(|defaults| defaults.engine);
@@ -83,6 +88,8 @@ impl Desktop {
         };
         let picker_provider = page.default_model_provider
             .or(default_engine)
+            .filter(|provider| available_engines.contains(provider))
+            .or_else(|| available_engines.first().copied())
             .unwrap_or(self.view.target_provider);
         let mut model_picker = None;
         let mut save = false;
@@ -273,13 +280,23 @@ impl Desktop {
                                             SettingsTab::Session => {
                                                 settings_card(ui, |ui| {
                                                     settings_row(ui, language.text("默认引擎"), None, |ui| {
+                                                        let selected_text = match default_engine {
+                                                            None => language.text("自动选择").to_owned(),
+                                                            Some(provider) if available_engines.contains(&provider) => {
+                                                                provider.label().to_owned()
+                                                            }
+                                                            Some(provider) => {
+                                                                format!("{} ({})", provider.label(), language.text("不可用"))
+                                                            }
+                                                        };
                                                         provider_combo(
-                                                            ui, default_engine,
+                                                            ui,
+                                                            default_engine,
                                                             egui::ComboBox::from_id_salt("default-session-engine")
-                                                                .selected_text(default_engine.map_or(language.text("自动选择"), Provider::label)),
+                                                                .selected_text(selected_text),
                                                             |ui| {
                                                                 ui.selectable_value(&mut default_engine, None, language.text("自动选择"));
-                                                                for provider in Provider::ALL {
+                                                                for &provider in &available_engines {
                                                                     let option = Button::selectable(
                                                                         default_engine == Some(provider),
                                                                         (provider_logo(ui, provider), provider.label()),
@@ -295,6 +312,7 @@ impl Desktop {
                                                     model_picker = Some(default_model_setting(
                                                         ui,
                                                         picker_provider,
+                                                        &available_engines,
                                                         &self.models,
                                                         self.model_catalogs.entry(&scope, picker_provider),
                                                         defaults.and_then(|defaults| defaults.models.get(&picker_provider)),
@@ -866,6 +884,87 @@ impl Desktop {
                                                     },
                                                 );
                                             }
+                                            SettingsTab::Notifications => {
+                                                let previous = self.notification_settings;
+                                                settings_card(ui, |ui| {
+                                                    let master_label = language.text("系统通知");
+                                                    settings_row(
+                                                        ui,
+                                                        master_label,
+                                                        Some(language.text(
+                                                            "当前焦点不在触发的会话内时，通过系统通知气泡提醒。",
+                                                        )),
+                                                        |ui| {
+                                                            settings_toggle(
+                                                                ui,
+                                                                &mut self.notification_settings.enabled,
+                                                                master_label,
+                                                            );
+                                                        },
+                                                    );
+                                                    settings_divider(ui);
+                                                    ui.add_enabled_ui(
+                                                        self.notification_settings.enabled,
+                                                        |ui| {
+                                                            let approval_label =
+                                                                language.text("需要权限审批时通知");
+                                                            settings_row(
+                                                                ui,
+                                                                approval_label,
+                                                                Some(language.text(
+                                                                    "会话请求执行命令、修改文件等权限审批时弹出系统提示。",
+                                                                )),
+                                                                |ui| {
+                                                                    settings_toggle(
+                                                                        ui,
+                                                                        &mut self.notification_settings.approval,
+                                                                        approval_label,
+                                                                    );
+                                                                },
+                                                            );
+                                                            settings_divider(ui);
+                                                            let question_label =
+                                                                language.text("需要回答问题时通知");
+                                                            settings_row(
+                                                                ui,
+                                                                question_label,
+                                                                Some(language.text(
+                                                                    "会话提出问题并等待你回答时弹出系统提示。",
+                                                                )),
+                                                                |ui| {
+                                                                    settings_toggle(
+                                                                        ui,
+                                                                        &mut self.notification_settings.question,
+                                                                        question_label,
+                                                                    );
+                                                                },
+                                                            );
+                                                        },
+                                                    );
+                                                    settings_divider(ui);
+                                                    settings_row(
+                                                        ui,
+                                                        language.text("测试通知"),
+                                                        Some(language.text(
+                                                            "发送一条系统通知气泡，检查当前系统的通知权限与显示效果。",
+                                                        )),
+                                                        |ui| {
+                                                            if settings_secondary_button(
+                                                                ui,
+                                                                language.text("发送测试通知"),
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                self.notifications
+                                                                    .send_test(language);
+                                                            }
+                                                        },
+                                                    );
+                                                });
+                                                if self.notification_settings != previous {
+                                                    self.notification_settings_dirty = true;
+                                                }
+                                            }
                                             SettingsTab::Privacy => {
                                                 let acct = self.gateway.remote_account();
                                                 settings_section(
@@ -1242,7 +1341,7 @@ impl Desktop {
                                                     ui,
                                                     language.text("CLI 网络代理"),
                                                     Some(language.text(
-                                                        "用于 Codex、Claude Code 和 Antigravity。留空时沿用启动环境。",
+                                                        "用于本机 AI CLI。留空时沿用启动环境。",
                                                     )),
                                                     |ui| {
                                                         save = proxy_settings(ui, page, language);
@@ -1528,6 +1627,7 @@ pub(super) fn settings_page_header(ui: &mut Ui, title: &str) {
 fn default_model_setting(
     ui: &mut Ui,
     provider: Provider,
+    available_providers: &[Provider],
     catalogs: &HashMap<Provider, ModelCatalog>,
     entry: Option<&CachedModelCatalog>,
     saved: Option<&ModelSelection>,
@@ -1535,6 +1635,7 @@ fn default_model_setting(
     let language = Language::in_ui(ui);
     let picker = ModelPicker {
         provider,
+        available_providers,
         catalog: catalogs.get(&provider),
         catalog_entry: entry,
         model: saved.and_then(|saved| saved.model.as_deref()),

@@ -60,13 +60,13 @@ class ConversationParityTest {
 
         for (scale in listOf(1f, 2f)) {
             screen.runOnIdle { fontScale.value = scale }
-            val buttons = chatEngines.map { screen.onNode(hasText(chatEngine(it)) and hasClickAction()) }
-            val widths = buttons.map { it.fetchSemanticsNode().boundsInRoot.width }
-            assertEquals(widths.max(), widths.min(), 1f)
-            for ((provider, button) in chatEngines.zip(buttons)) {
+            for (provider in chatEngines) {
+                val current = chatEngine(selected.value)
+                assertFullName(current)
+                screen.onNode(hasText(current) and hasClickAction()).performClick()
                 val name = chatEngine(provider)
-                assertFullName(name)
-                button.performClick().assertIsSelected()
+                screen.onAllNodes(hasText(name) and hasClickAction()).onLast().performClick()
+                screen.runOnIdle { assertEquals(provider, selected.value) }
                 assertFullName(name)
             }
         }

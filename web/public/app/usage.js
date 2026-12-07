@@ -3,6 +3,7 @@ export function createUsageModule({
   $,
   api,
   button,
+  createDropdown,
   chatPageVisible,
   closeComposerSettings,
   closePicker,
@@ -15,6 +16,7 @@ export function createUsageModule({
   narrowLayout,
   notice,
   providers,
+  getAvailableProviders,
   reducedMotion,
   restoreChatPage,
   saveChatPage,
@@ -57,7 +59,9 @@ export function createUsageModule({
     ++tokenRequest;
     if (entering) {
       saveChatPage();
-      quotaProvider = getView().provider;
+      const available = getAvailableProviders();
+      const current = getView().provider;
+      quotaProvider = available.includes(current) ? current : (available[0] ?? current);
       drawer(false);
       closePicker();
       closeComposerSettings();
@@ -319,16 +323,27 @@ export function createUsageModule({
 
   async function loadQuota(force = false) {
     const request = ++quotaRequest;
+    const available = getAvailableProviders();
+    const status = $("quota-status");
+    renderQuotaEnginePicker(available);
+    if (!available.length) {
+      setUsageRefreshing(false);
+      $("quota-updated").hidden = true;
+      $("quota-details").replaceChildren();
+      notice(status, "未检测到可用 CLI，请在 Naro 桌面端安装或配置 CLI 路径。");
+      renderQuotaReset();
+      return;
+    }
+    if (!available.includes(quotaProvider)) {
+      quotaProvider = available[0];
+      renderQuotaEnginePicker(available);
+    }
     const selected = quotaProvider;
     const path = "/quotas/" + selected;
-    const status = $("quota-status");
     const cached = usageReports.get(path)?.value;
     const resetting = selected === "codex" && quotaResetAttempt?.pending;
     const pending = resetting ? null : refreshUsageReport(path, force);
     setUsageRefreshing(pending && (!cached || force));
-    for (const choice of $("quota-engines").children) {
-      choice.setAttribute("aria-pressed", String(choice.value === selected));
-    }
     quotaLoadFailed = false;
     renderAccountQuota(cached);
     renderUsageUpdated("quota-updated", path);
@@ -484,20 +499,38 @@ export function createUsageModule({
   }
 
 
-  for (const id of providers) {
-    const choice = button(engines[id].label, "provider-choice", () => {
-      if (id === quotaProvider) return;
-      quotaProvider = id;
-      loadQuota();
+  const quotaEngineDropdown = createDropdown("quota-engine-choice", id => {
+    if (!id || id === quotaProvider) return;
+    quotaProvider = id;
+    loadQuota();
+  }, () => quotaPage);
+  quotaEngineDropdown.trigger.setAttribute("aria-label", t("选择额度引擎"));
+  $("quota-engines").replaceChildren(quotaEngineDropdown.node);
+
+  function renderQuotaEnginePicker(available = getAvailableProviders()) {
+    quotaEngineDropdown.trigger.setAttribute("aria-label", t("选择额度引擎"));
+    if (!available.length) {
+      quotaEngineDropdown.node.hidden = true;
+      quotaEngineDropdown.close();
+      return;
+    }
+    quotaEngineDropdown.node.hidden = false;
+    quotaEngineDropdown.render(quotaProvider, {
+      choices: available.map(id => [id, engines[id].label, id]),
+      placeholder: engines[quotaProvider]?.label ?? t("选择引擎"),
+      fallbackProvider: engines[quotaProvider] ? quotaProvider : null,
     });
-    setProviderLogo(choice, id);
-    choice.value = id;
-    $("quota-engines").append(choice);
+  }
+  renderQuotaEnginePicker();
+
+  function onAvailableEnginesChanged() {
+    renderQuotaEnginePicker();
+    if (usageSection === "quota") void loadQuota();
   }
   $("open-quota").addEventListener("click", event => {
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
-    history.pushState({quotaEntry: true}, "", "#usage");
+    history.pushState({quotaEntry: true}, "", event.currentTarget.hash);
     syncQuotaPage();
   });
   const usageSections = [...$("usage-tabs").querySelectorAll("[role=tab]")];
@@ -604,5 +637,6 @@ export function createUsageModule({
     onLanguageChanged,
     onTimeZoneChanged,
     onPairedChanged,
+    onAvailableEnginesChanged,
   };
 }

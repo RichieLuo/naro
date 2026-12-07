@@ -41,6 +41,7 @@ fn invite_input_accepts_only_valid_v2_invite_links() {
 
 #[test]
 fn remote_wire_preserves_work_and_never_converts_host_files_into_local_paths() {
+    let image_link = format!("/api/previews/{FILE_KEY}");
     let transcript: RemoteTranscript = serde_json::from_value(json!({
         "model": "chosen", "reasoning_effort": "ultra",
         "agents": [{"id": "child", "name": "Runner", "status": "complete"}],
@@ -56,7 +57,12 @@ fn remote_wire_preserves_work_and_never_converts_host_files_into_local_paths() {
             "work": {"images": ["/private/output.png"]},
             "rendered": {
                 "previews": [{"name": "output.png", "url": "/api/previews/0123"}],
-                "file_links": {(LINK_TARGET): FILE_KEY, "other.md": "../../logout"}
+                "file_links": {
+                    (LINK_TARGET): FILE_KEY,
+                    "output.png": image_link,
+                    "other.md": "../../logout",
+                    "unsafe.png": "/api/previews/../../logout"
+                }
             }
         }]
     }))
@@ -76,7 +82,10 @@ fn remote_wire_preserves_work_and_never_converts_host_files_into_local_paths() {
     assert_eq!(transcript.messages[1].work.remote_previews.len(), 1);
     assert_eq!(
         transcript.messages[1].work.remote_file_links,
-        BTreeMap::from([(LINK_TARGET.into(), FILE_KEY.into())])
+        BTreeMap::from([
+            (LINK_TARGET.into(), FILE_KEY.into()),
+            ("output.png".into(), image_link),
+        ])
     );
 
     let live: LiveSnapshot = serde_json::from_value(json!({

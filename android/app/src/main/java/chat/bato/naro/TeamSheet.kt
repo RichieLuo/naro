@@ -25,7 +25,7 @@ import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
 
-private val engines = listOf("claude", "codex", "antigravity")
+private val engines = listOf("claude", "codex", "antigravity", "grok")
 
 private suspend fun teamRecords(
     api: NaroApi,
@@ -203,11 +203,14 @@ private fun TeamProfiles(
     var revision by remember { mutableIntStateOf(0) }
     var error by remember { mutableStateOf("") }
     val jobs = rememberCoroutineScope()
+    val availableEngines = api.activeEngines
     fun fresh(): JSONObject {
         val used = profiles.map { it.s("provider") }
         val next =
-            engines.firstOrNull { it != provider && it !in used }
-                ?: engines.first { it != provider }
+            availableEngines.firstOrNull { it != provider && it !in used }
+                ?: availableEngines.firstOrNull { it != provider }
+                ?: availableEngines.firstOrNull()
+                ?: engines.first()
         return chatJson(
             "id" to UUID.randomUUID().toString(),
             "provider" to next,
@@ -238,7 +241,7 @@ private fun TeamProfiles(
                 scope = previous.s("scope").ifBlank { "session" }
             }
             coroutineScope {
-                engines
+                availableEngines
                     .map { engine ->
                         async {
                             val refresh = if (revision > 0) "&refresh=true" else ""
@@ -360,6 +363,7 @@ private fun TeamProfiles(
                     TeamMember(
                         profile,
                         catalogs[profile.s("provider")],
+                        availableEngines,
                         profiles.size > 1,
                         onRemove = { profiles.removeAt(index) },
                         onChange = { profiles[index] = it },
@@ -407,6 +411,7 @@ private fun TeamProfiles(
 private fun TeamMember(
     profile: JSONObject,
     catalog: JSONObject?,
+    availableEngines: List<String>,
     removable: Boolean,
     onRemove: () -> Unit,
     onChange: (JSONObject) -> Unit,
@@ -444,7 +449,7 @@ private fun TeamMember(
                     onClick = onRemove,
                 )
         }
-        TeamChoice(tr("引擎"), engine, engines.map { it to chatEngine(it) }, showEngineLogos = true) {
+        TeamChoice(tr("引擎"), engine, availableEngines.map { it to chatEngine(it) }, showEngineLogos = true) {
             if (engine != it)
                 change(
                     "provider",

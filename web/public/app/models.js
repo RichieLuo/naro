@@ -23,6 +23,7 @@ export function createModelsModule({
   getRoutingConfig,
   resolveSessionRouting,
   providers,
+  getAvailableProviders,
   renderControls,
   renderRun,
   selectTargetProvider,
@@ -50,11 +51,18 @@ export function createModelsModule({
   const defaultPanel = $("default-session-model-panel");
   let permissionWrite = Promise.resolve();
 
-  function modelCatalog(value) {
+  const grokEffortOrder = new Map(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "ultracode"]
+    .map((id, index) => [id, index]));
+
+  function modelCatalog(value, provider) {
     const catalog = Array.isArray(value) ? {models: value} : value;
     if (!Array.isArray(catalog?.models) ||
         !catalog.models.every(model => model && typeof model.id === "string")) return null;
-    return catalog;
+    if (provider !== "grok") return catalog;
+    const rank = choice => grokEffortOrder.get(choice?.id) ?? grokEffortOrder.size;
+    return {...catalog, models: catalog.models.map(model => Array.isArray(model.reasoning_efforts)
+      ? {...model, reasoning_efforts: [...model.reasoning_efforts].sort((a, b) => rank(a) - rank(b))}
+      : model)};
   }
 
   function restoreModelCatalogs() {
@@ -64,7 +72,7 @@ export function createModelsModule({
     for (const id of providers) {
       if (models.has(id)) continue;
       try {
-        const catalog = modelCatalog(JSON.parse(localStorage.getItem(modelCatalogKey(id))));
+        const catalog = modelCatalog(JSON.parse(localStorage.getItem(modelCatalogKey(id))), id);
         if (catalog) models.set(id, catalog);
       } catch {}
     }
@@ -105,7 +113,7 @@ export function createModelsModule({
     const request = api("/models/" + id + "?settings=true&refresh=true", undefined,
       {quiet: Boolean(previous) || activeTargetProvider(getView()) !== id}).then(catalog => {
       if (pending !== modelRequests) return;
-      const listing = modelCatalog(catalog);
+      const listing = modelCatalog(catalog, id);
       if (!listing) throw new Error("无法读取模型列表。");
       modelChecked.add(id);
       modelRetryAt.delete(id);
@@ -605,32 +613,18 @@ export function createModelsModule({
     return (catalog?.models || []).filter(model => model.id && model.id.toLowerCase() !== "default");
   }
 
-  function renderEnginePicker(options, {
-    engine, problem, needsReselect, requireSelection, onEngine,
-  }) {
-    const engineSection = element("div", "", "model-section model-engine-section");
-    engineSection.append(element("h3", t("引擎")));
-    const engineList = element("div", "", "model-engine-list");
-    for (const option of providers) {
-      const choice = button(engines[option].label, "model-engine-choice", () => onEngine(option));
-      setProviderLogo(choice, option);
-      choice.dataset.engine = option;
-      choice.dataset.choice = "engine:" + option;
-      choice.setAttribute("aria-pressed", String(option === engine));
-      engineList.append(choice);
-    }
-    engineSection.append(engineList);
-    options.append(engineSection);
-    if (problem) options.append(element("p", t(problem), "model-hint model-error"));
-    if (needsReselect) {
-      options.append(element("p", t("模型「{model}」当前不可用，请重新选择模型。", {model: needsReselect}), "model-hint model-reselect"));
-    } else if (requireSelection) {
-      options.append(element("p", t("请重新选择模型"), "model-hint model-reselect"));
-    }
-  }
-
   function createModelPicker(options, controlId, onModel, {automatic = false, viewport} = {}) {
-    const engineOptions = element("div", "", "model-options");
+    let onEngineHandler = null;
+    const engineSection = element("div", "", "model-section model-engine-section");
+    const engineLabel = element("h3");
+    engineLabel.id = controlId + "-engine-label";
+    const engineChoice = createDropdown(controlId + "-engine", value => onEngineHandler?.(value), viewport);
+    engineChoice.trigger.dataset.choice = "engine";
+    engineChoice.trigger.setAttribute("aria-labelledby", engineLabel.id);
+    engineChoice.list.setAttribute("aria-labelledby", engineLabel.id);
+    engineSection.append(engineLabel, engineChoice.node);
+
+    const engineHints = element("div", "", "model-options");
     const section = element("div", "", "model-section model-list-section");
     const label = element("h3");
     label.id = controlId + "-label";
@@ -641,21 +635,52 @@ export function createModelsModule({
     section.append(label, choice.node);
 
     const details = element("div", "", "model-options model-picker-details");
-    options.append(engineOptions, section, details);
+    options.append(engineSection, engineHints, section, details);
 
-    function render({choices, id, ...enginePicker}) {
-      engineOptions.replaceChildren();
-      renderEnginePicker(engineOptions, enginePicker);
+    function render({choices, id, engine, problem, needsReselect, requireSelection, onEngine}) {
+      onEngineHandler = onEngine;
+      const available = getAvailableProviders();
+      setText(engineLabel, t("引擎"));
+      engineHints.replaceChildren();
+      if (!available.length) {
+        engineChoice.node.hidden = true;
+        engineChoice.close();
+        engineHints.append(element("p", t("未检测到可用 CLI，请在 Naro 桌面端安装或配置 CLI 路径。"), "model-hint model-error"));
+      } else {
+        engineChoice.node.hidden = false;
+        const engineEntries = available.map(option => [option, engines[option].label, option]);
+        const unavailablePlaceholder = engines[engine]
+          ? `${engines[engine].label} (${t("不可用")})`
+          : t("选择引擎");
+        engineChoice.render(engine, {
+          choices: engineEntries,
+          placeholder: unavailablePlaceholder,
+          fallbackProvider: engines[engine] ? engine : null,
+        });
+      }
+      if (problem) engineHints.append(element("p", t(problem), "model-hint model-error"));
+      if (needsReselect) {
+        engineHints.append(element("p", t("模型「{model}」当前不可用，请重新选择模型。", {model: needsReselect}), "model-hint model-reselect"));
+      } else if (requireSelection) {
+        engineHints.append(element("p", t("请重新选择模型"), "model-hint model-reselect"));
+      }
       details.replaceChildren();
       const models = new Map(choices.map(model => [model.id, model.label || model.id]));
       if (id && !models.has(id)) models.set(id, id);
       const entries = [...models];
       if (automatic) entries.unshift(["", t("自动选择")]);
-      section.hidden = !entries.length;
+      section.hidden = !available.length || !entries.length;
       setText(label, t("模型"));
       choice.render(id ?? (automatic ? "" : null), {choices: entries, placeholder: t("选择模型")});
     }
-    return {render, close: choice.close, details};
+    return {
+      render,
+      close() {
+        engineChoice.close();
+        choice.close();
+      },
+      details,
+    };
   }
 
   function readNewSessionDefaults() {
@@ -683,12 +708,29 @@ export function createModelsModule({
 
   function renderDefaultModelSettings() {
     const defaults = readNewSessionDefaults();
-    renderDefaultEngineChoice(defaults.engine ?? "", {disabled: !getPaired()});
+    const available = getAvailableProviders();
+    const defaultEngineChoices = [
+      ["", t("自动选择")],
+      ...available.map(id => [id, engines[id].label, id]),
+    ];
+    const savedEngine = defaults.engine ?? "";
+    const unavailableEnginePlaceholder = savedEngine && engines[savedEngine]
+      ? `${engines[savedEngine].label} (${t("不可用")})`
+      : t("自动选择");
+    renderDefaultEngineChoice(savedEngine, {
+      disabled: !getPaired(),
+      choices: defaultEngineChoices,
+      placeholder: unavailableEnginePlaceholder,
+      fallbackProvider: savedEngine && engines[savedEngine] ? savedEngine : null,
+    });
     setText($("default-session-model-value"), t("模型和思考强度"));
     defaultTrigger.disabled = !getPaired();
     if (!getPaired()) closeDefaultModelSettings();
     if (defaultPanel.hidden) return;
 
+    if (available.length && !available.includes(defaultPickerEngine)) {
+      defaultPickerEngine = available[0];
+    }
     const engine = defaultPickerEngine;
     const catalog = models.get(engine);
     const loading = modelLoading.has(engine);
@@ -703,7 +745,7 @@ export function createModelsModule({
     const effort = efforts.find(item => item.id === saved?.effort)
       ?? efforts.find(item => item.id === selected?.default_reasoning_effort);
     const problem = modelErrors.get(engine);
-    const key = JSON.stringify([getLanguage(), engine, catalog, id, saved?.effort, loading, problem]);
+    const key = JSON.stringify([getLanguage(), available, engine, catalog, id, saved?.effort, loading, problem]);
     if (defaultPanelKey === key) return;
     defaultPanelKey = key;
     const options = $("default-session-model-options");
@@ -759,7 +801,9 @@ export function createModelsModule({
       closeDefaultModelSettings();
       return;
     }
-    defaultPickerEngine = readNewSessionDefaults().engine ?? activeTargetProvider(getView());
+    const available = getAvailableProviders();
+    const preferred = readNewSessionDefaults().engine ?? activeTargetProvider(getView());
+    defaultPickerEngine = available.includes(preferred) ? preferred : (available[0] ?? preferred);
     defaultPanel.hidden = false;
     defaultTrigger.setAttribute("aria-expanded", "true");
     void loadModels(defaultPickerEngine);
@@ -839,7 +883,8 @@ export function createModelsModule({
       routingConfig.active_group_id || "",
       groups.map(({id, name, rules = []}) => [id, name, rules.filter(rule => rule.enabled !== false).length]),
     ];
-    const key = JSON.stringify([getLanguage(), engine, catalog, id, needsReselect,
+    const available = getAvailableProviders();
+    const key = JSON.stringify([getLanguage(), available, engine, catalog, id, needsReselect,
       problem, getView().busy, routingKey]);
     if (modelPanelKey === key) {
       updateEffortSelection(options.querySelector(".model-effort"), effort?.id);

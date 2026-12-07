@@ -6,7 +6,7 @@ impl Desktop {
         let greeting = self.view.welcome_greeting(&mut self.next_welcome_greeting);
         ui.vertical_centered(|ui| {
             ui.add(
-                egui::Image::new((self.brand.id(), egui::Vec2::splat(52.)))
+                egui::Image::new((self.brand.texture_id(ui), egui::Vec2::splat(52.)))
                     .corner_radius(14.),
             );
             ui.add_space(12.);

@@ -105,7 +105,15 @@ private fun DefaultSessionModelSetting(api: NaroApi) {
     val catalogs = remember { mutableStateMapOf<String, JSONObject>() }
     var defaults by remember { mutableStateOf(NewSessionDefaults.load(context, api)) }
     var open by remember { mutableStateOf(false) }
-    var provider by remember { mutableStateOf(defaults.engine ?: "codex") }
+    val available = api.activeEngines
+    var provider by remember {
+        mutableStateOf(
+            defaults.engine?.takeIf { it in available }
+                ?: available.firstOrNull()
+                ?: defaults.engine
+                ?: "codex",
+        )
+    }
     val saved = defaults.configs[provider]
     val title = tr("引擎默认配置")
     fun update(value: NewSessionDefaults) {
@@ -115,7 +123,7 @@ private fun DefaultSessionModelSetting(api: NaroApi) {
 
     SettingsChoice(
         tr("默认引擎"), "defaultEngine", defaults.engine.orEmpty(),
-        listOf("" to tr("自动选择")) + chatEngines.map { it to chatEngine(it) },
+        listOf("" to tr("自动选择")) + available.map { it to chatEngine(it) },
         showEngineLogos = true,
         onChoose = { update(defaults.copy(engine = it.ifBlank { null })) },
     )
@@ -127,7 +135,10 @@ private fun DefaultSessionModelSetting(api: NaroApi) {
             .clip(RoundedCornerShape(13.dp))
             .background(colors.ink.copy(alpha = if (colors.dark) .09f else .05f))
             .clickable {
-                provider = defaults.engine ?: "codex"
+                provider = defaults.engine?.takeIf { it in available }
+                    ?: available.firstOrNull()
+                    ?: defaults.engine
+                    ?: "codex"
                 open = true
             }
             .testTag("settings.defaultModel")
@@ -182,6 +193,7 @@ private fun DefaultSessionModelSetting(api: NaroApi) {
                 automatic = true,
                 loading = loading,
                 error = error,
+                availableProviders = available,
             )
             if (saved != null && efforts.isNotEmpty()) {
                 val selected = saved.effort?.takeIf { id -> efforts.any { it.s("id") == id } }
@@ -259,8 +271,11 @@ internal fun SettingsDropdown(
                 EngineLogo(selected, Modifier.testTag("dropdown.selected.engine.$selected"))
                 Spacer(Modifier.width(6.dp))
             }
+            val selectedLabel = options.firstOrNull { it.first == selected }?.second
+                ?: if (showEngineLogos && selected.isNotBlank()) "${sidebarEngineName(selected)} (${tr("不可用")})"
+                else selected.ifBlank { placeholder }
             Text(
-                options.firstOrNull { it.first == selected }?.second ?: selected.ifBlank { placeholder },
+                selectedLabel,
                 Modifier.weight(1f),
                 fontSize = 14.sp,
                 fontWeight = FontWeight.SemiBold,

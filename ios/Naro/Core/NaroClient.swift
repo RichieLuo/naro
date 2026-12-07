@@ -53,6 +53,8 @@ final class NaroClient {
     @ObservationIgnored private let session: URLSession
     @ObservationIgnored private let attachmentSession: URLSession
     private(set) var modelCatalogs: ModelCatalogCache
+    var availableProviders: [String]?
+    var activeProviders: [String] { availableProviders ?? SessionInventory.providers }
     private static let usagePaths = ["/usage"] + ModelCatalogCache.providers.map { "/quotas/\($0)" }
     private var usageReports: [String: UsageSnapshot] = [:]
     @ObservationIgnored private var usageStorageKey: String?

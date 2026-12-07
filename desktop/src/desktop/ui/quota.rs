@@ -117,15 +117,80 @@ impl Desktop {
     }
 
     pub(super) fn quota_content(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        let provider = self.quota_provider;
-        let providers = Provider::ALL.map(|choice| (choice, choice.label()));
-        let next_provider = segmented_bar_with_logos(ui, provider, &providers, Some);
-        ui.add_space(10.);
-        let (reset_credits, can_reset) =
-            render_quota_data(ui, self.usage_cache.current().quotas.get(&provider));
-        if provider == Provider::Codex {
-            self.quota_reset_controls(ui, ctx, reset_credits, can_reset);
+        let palette = Palette::of(ui);
+        let language = Language::in_ui(ui);
+        let available = self.available_engines();
+        if available.is_empty() {
+            ui.add(
+                Label::new(
+                    RichText::new(language.text("未检测到可用 CLI，请在设置中配置 CLI 路径。"))
+                        .color(palette.muted)
+                        .size(13.),
+                )
+                .wrap(),
+            );
+            return;
         }
+        let mut provider = self.quota_provider;
+        if !available.contains(&provider) {
+            provider = available[0];
+            self.quota_provider = provider;
+            self.load_quota(ctx, provider, false);
+        }
+        const QUOTA_BODY_HEIGHT: f32 = 304.;
+        let mut next_provider = None;
+        let total_width = ui.available_width();
+        let rail_width = 136.0_f32.min((total_width * 0.34).max(112.));
+        let divider_gap = 14.0_f32;
+        let detail_width = (total_width - rail_width - divider_gap).max(180.);
+        ui.horizontal_top(|ui| {
+            let left = ui
+                .allocate_ui_with_layout(
+                    vec2(rail_width, QUOTA_BODY_HEIGHT),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_min_height(QUOTA_BODY_HEIGHT);
+                        next_provider = model_picker::provider_rail(
+                            ui,
+                            ui.id().with("quota-engine-rail"),
+                            provider,
+                            &available,
+                            QUOTA_BODY_HEIGHT,
+                        );
+                    },
+                )
+                .response
+                .rect;
+            ui.add_space(divider_gap);
+            let right = ui
+                .allocate_ui_with_layout(
+                    vec2(detail_width, QUOTA_BODY_HEIGHT),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt(ui.id().with("quota-detail-scroll"))
+                            .max_height(QUOTA_BODY_HEIGHT)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                let (reset_credits, can_reset) = render_quota_data(
+                                    ui,
+                                    self.usage_cache.current().quotas.get(&provider),
+                                );
+                                if provider == Provider::Codex {
+                                    self.quota_reset_controls(ui, ctx, reset_credits, can_reset);
+                                }
+                            });
+                    },
+                )
+                .response
+                .rect;
+            let divider_x = left.right() + divider_gap * 0.5;
+            let top = left.top().min(right.top());
+            let bottom = top + QUOTA_BODY_HEIGHT;
+            ui.painter()
+                .vline(divider_x, top..=bottom, egui::Stroke::new(1., palette.line));
+        });
         if let Some(provider) = next_provider {
             self.quota_provider = provider;
             self.load_quota(ctx, provider, false);
@@ -291,7 +356,7 @@ pub(super) fn usage_section_tabs(ui: &mut Ui, showing_account_quota: &mut bool) 
     );
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 20.;
-        for (account, label) in [(false, "Token 用量"), (true, "账号额度")] {
+        for (account, label) in [(true, "账号额度"), (false, "Token 用量")] {
             let selected = *showing_account_quota == account;
             let text = language.text(label);
             let font = FontId::proportional(14.);
@@ -415,6 +480,7 @@ pub(super) fn provider_accent(ui: &Ui, palette: Palette, provider: Provider) -> 
             }
         }
         Provider::Antigravity => palette.online,
+        Provider::Grok => Color32::from_rgb(137, 114, 190),
     }
 }
 

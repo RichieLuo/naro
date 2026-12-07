@@ -266,11 +266,19 @@ struct NaroSettingsView: View {
     private func field(_ field: Field, title: String, hint: String? = nil) -> some View {
         let value = selectedID(field)
         let choice = choices(field).first { $0.id == value }
+        let displayValue: String = {
+            if let choice { return choice.title }
+            if field == .defaultEngine, value != "automatic" {
+                return "\(SessionInventory.providerName(value)) (\(language("不可用")))"
+            }
+            return value
+        }()
+        let displayProvider = choice?.provider ?? (field == .defaultEngine && value != "automatic" ? value : nil)
         return VStack(alignment: .leading, spacing: 8) {
             Text(title).font(.system(size: 14, weight: .semibold))
             SettingsDropdownButton(
-                title: title, value: choice?.title ?? value, identifier: "settings." + field.rawValue,
-                expanded: expanded == field, provider: choice?.provider
+                title: title, value: displayValue, identifier: "settings." + field.rawValue,
+                expanded: expanded == field, provider: displayProvider
             ) {
                 expanded = expanded == field ? nil : field
             }
@@ -291,7 +299,7 @@ struct NaroSettingsView: View {
         case .appearance:
             NaroAppearance.allCases.map { SettingsDropdownChoice(id: $0.rawValue, title: $0.title(language)) }
         case .defaultEngine:
-            [SettingsDropdownChoice(id: "automatic", title: language("自动选择"))] + SessionInventory.providers.map {
+            [SettingsDropdownChoice(id: "automatic", title: language("自动选择"))] + (directory.client?.activeProviders ?? SessionInventory.providers).map {
                 SettingsDropdownChoice(id: $0, title: SessionInventory.providerName($0), provider: $0)
             }
         case .effortDisplay:
@@ -338,7 +346,7 @@ private struct DefaultSessionModelSettings: View {
     let client: NaroClient
     @Binding var defaults: NewSessionDefaults
     @State private var showingPicker = false
-    @State private var modelMenuExpanded = false
+    @State private var expandedDropdown: ModelPickerDropdown?
     @State private var panelHeight: CGFloat = 220
     @State private var provider = "codex"
     @State private var request: UUID?
@@ -378,7 +386,7 @@ private struct DefaultSessionModelSettings: View {
                 .font(.system(size: 13))
                 .foregroundStyle(palette.muted)
         }
-        .sheet(isPresented: $showingPicker, onDismiss: { modelMenuExpanded = false }) {
+        .sheet(isPresented: $showingPicker, onDismiss: { expandedDropdown = nil }) {
             let picker = modelPicker
             ScrollView {
                 panelContent(picker)
@@ -395,7 +403,7 @@ private struct DefaultSessionModelSettings: View {
             .presentationDragIndicator(.visible)
             .presentationContentInteraction(.scrolls)
             .accessibilityAction(.escape) {
-                if modelMenuExpanded { modelMenuExpanded = false }
+                if expandedDropdown != nil { expandedDropdown = nil }
                 else { showingPicker = false }
             }
             .task(id: provider) { await loadModels() }
@@ -404,10 +412,11 @@ private struct DefaultSessionModelSettings: View {
 
     private var modelPicker: ConversationModelPicker {
         ConversationModelPicker(
-            provider: provider, catalog: client.modelCatalogs.catalogs[provider],
+            provider: provider, availableProviders: client.activeProviders,
+            catalog: client.modelCatalogs.catalogs[provider],
             selectedModel: saved?.model,
             modelsLoading: request != nil, error: error,
-            dropdownExpanded: $modelMenuExpanded, allowsAutomatic: true, identifier: "settings.defaultModel",
+            expandedDropdown: $expandedDropdown, allowsAutomatic: true, identifier: "settings.defaultModel",
             onProvider: {
                 provider = $0
                 error = ""
@@ -517,6 +526,7 @@ struct SettingsDropdownMenu: ViewModifier {
     let selection: String?
     var optionIdentifier: String? = nil
     var prefersUpward = false
+    var anchorFrame: CGRect? = nil
     var onDismiss: (() -> Void)? = nil
     let onChoose: (String) -> Void
 
@@ -525,10 +535,10 @@ struct SettingsDropdownMenu: ViewModifier {
     func body(content: Content) -> some View {
         content
             .overlayPreferenceValue(SettingsFieldBounds.self) { anchors in
-                if let identifier, let anchor = anchors[identifier] {
+                if let identifier {
                     GeometryReader { proxy in
-                        let bounds = proxy[anchor]
-                        if bounds.maxY > 0 && bounds.minY < proxy.size.height {
+                        if let bounds = anchors[identifier].map({ proxy[$0] }) ?? anchorFrame,
+                           bounds.maxY > 0 && bounds.minY < proxy.size.height {
                             if let onDismiss {
                                 Color.clear
                                     .contentShape(Rectangle())

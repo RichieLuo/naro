@@ -109,6 +109,7 @@ fn active_workspace_refresh_preserves_archive_and_prefers_restored_rows() {
     let mut snapshot = WorkspaceSnapshot {
         projects: vec![project("restored", false)],
         conversations: vec![conversation("restored", false)],
+        available_engines: None,
     };
 
     snapshot.retain_cached_archive(&mut projects, &mut conversations);
@@ -211,11 +212,11 @@ fn usage_reports_restore_after_restart_and_stay_with_their_pairing() {
         windows: UsagePeriod::ALL.map(|period| engine::usage::UsageWindow {
             period,
             total: None,
-            providers: Provider::ALL.map(|provider| engine::usage::ProviderUsage {
+            providers: Provider::ALL.into_iter().map(|provider| engine::usage::ProviderUsage {
                 provider,
                 counts: None,
                 partial: false,
-            }),
+            }).collect(),
         }),
     };
     cache.complete(|usage| &mut usage.tokens, id, Ok(report));

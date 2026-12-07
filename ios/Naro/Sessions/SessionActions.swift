@@ -53,7 +53,7 @@ struct SessionActionsMenu: View {
                 }
                 .sheet(isPresented: $contextPresented) {
                     SessionContextSheet(
-                        context: context, canCompact: !unavailable && target.provider != "antigravity",
+                        context: context, canCompact: !unavailable && ["codex", "claude"].contains(target.provider),
                         onCommand: onCommand
                     )
                 }

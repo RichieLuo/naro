@@ -697,7 +697,7 @@ final class NaroSmokeTests: XCTestCase {
         models.tap()
         let engines = app.segmentedControls["conversation.modelPanel.engine"]
         XCTAssertTrue(engines.waitForExistence(timeout: 5))
-        XCTAssertEqual(engines.buttons.allElementsBoundByIndex.map(\.label), ["Codex", "Claude Code", "Antigravity"])
+        XCTAssertEqual(engines.buttons.allElementsBoundByIndex.map(\.label), ["Codex", "Claude Code", "Antigravity", "Grok Build"])
         let codex = engines.buttons["conversation.modelPanel.engine.codex"]
         if !codex.isSelected { codex.tap() }
         XCTAssertTrue(codex.isSelected)
@@ -753,15 +753,23 @@ final class NaroSmokeTests: XCTestCase {
             app.launch()
             XCTAssertTrue(app.buttons["home.sessions"].waitForExistence(timeout: 10))
             openSidebarItem("sessions.usage", in: app)
-            app.buttons["usage.page.quota"].tap()
+            let quotaTab = app.buttons["usage.page.quota"]
+            let tokensTab = app.buttons["usage.page.tokens"]
+            XCTAssertLessThan(quotaTab.frame.midX, tokensTab.frame.midX)
+            XCTAssertTrue(quotaTab.isSelected)
+            tokensTab.tap()
+            XCTAssertTrue(tokensTab.isSelected)
+            quotaTab.tap()
+            XCTAssertTrue(quotaTab.isSelected)
 
             let picker = app.segmentedControls["usage.provider"]
             XCTAssertTrue(picker.waitForExistence(timeout: 5))
             let codex = picker.buttons["usage.provider.codex"]
             let claude = picker.buttons["usage.provider.claude"]
             let antigravity = picker.buttons["usage.provider.antigravity"]
-            XCTAssertEqual([codex.label, claude.label, antigravity.label],
-                           ["Codex", "Claude Code", "Antigravity"])
+            let grok = picker.buttons["usage.provider.grok"]
+            XCTAssertEqual([codex.label, claude.label, antigravity.label, grok.label],
+                           ["Codex", "Claude Code", "Antigravity", "Grok Build"])
             if !codex.isSelected { codex.tap() }
             XCTAssertTrue(codex.isSelected)
             XCTAssertTrue(app.staticTexts["Other model"].waitForExistence(timeout: 8))
@@ -795,10 +803,15 @@ final class NaroSmokeTests: XCTestCase {
         app.launch()
         XCTAssertTrue(app.buttons["home.sessions"].waitForExistence(timeout: 10))
         openSidebarItem("sessions.usage", in: app)
+        let quotaTab = app.buttons["usage.page.quota"]
+        let tokensTab = app.buttons["usage.page.tokens"]
+        let codexQuota = app.buttons["usage.provider.codex"]
         let tokens = app.descendants(matching: .any)["usage.total"].firstMatch
         let loading = app.descendants(matching: .any)["usage.loading"].firstMatch
         let quota = app.staticTexts["Other model"].firstMatch
         let updated = app.staticTexts["usage.updated"].firstMatch
+        XCTAssertTrue(quotaTab.isSelected)
+        tokensTab.tap()
         XCTAssertTrue(tokens.waitForExistence(timeout: 10))
         XCTAssertTrue(updated.waitForExistence(timeout: 4))
         let tokenValue = tokens.label
@@ -807,8 +820,9 @@ final class NaroSmokeTests: XCTestCase {
         if !emptyEngine.isHittable { app.swipeUp() }
         XCTAssertTrue(emptyEngine.isHittable)
         XCTAssertFalse(app.staticTexts["暂无 Token 记录。"].exists)
-        if !app.buttons["usage.page.quota"].isHittable { app.swipeDown() }
-        app.buttons["usage.page.quota"].tap()
+        if !quotaTab.isHittable { app.swipeDown() }
+        quotaTab.tap()
+        if !codexQuota.isSelected { codexQuota.tap() }
         XCTAssertTrue(quota.waitForExistence(timeout: 8))
         let resetTime = Date(timeIntervalSince1970: 1796154084).formatted(
             Date.FormatStyle(locale: Locale(identifier: "zh-CN"), timeZone: .current).month().day().hour().minute()
@@ -831,19 +845,22 @@ final class NaroSmokeTests: XCTestCase {
         app.launch()
         XCTAssertTrue(app.buttons["home.sessions"].waitForExistence(timeout: 10))
         openSidebarItem("sessions.usage", in: app)
+        XCTAssertTrue(quotaTab.isSelected)
+        if !codexQuota.isSelected { codexQuota.tap() }
+        XCTAssertTrue(quota.waitForExistence(timeout: 4))
+        XCTAssertFalse(loading.exists)
+        XCTAssertEqual(updated.label, quotaDate)
+        tokensTab.tap()
         XCTAssertTrue(tokens.waitForExistence(timeout: 4))
         XCTAssertFalse(loading.exists)
         XCTAssertEqual(tokens.label, tokenValue)
         XCTAssertEqual(updated.label, tokenDate)
-        app.buttons["usage.page.quota"].tap()
-        XCTAssertTrue(quota.waitForExistence(timeout: 4))
-        XCTAssertFalse(loading.exists)
-        XCTAssertEqual(updated.label, quotaDate)
 
         func heldRequests() async throws -> [String] {
             var held: [String] = []
             for _ in 0..<30 {
-                held = try await control("usage/held")
+                let requests: [String] = try await control("usage/held")
+                held = requests.filter { $0 == "usage" || $0 == "quotas/codex" }
                 if held.count >= 2 { break }
                 try await Task.sleep(for: .milliseconds(100))
             }
@@ -852,11 +869,10 @@ final class NaroSmokeTests: XCTestCase {
         // Disk-restored cache must trigger automatic revalidation, not skip the load.
         let automaticRequests = try await heldRequests()
         XCTAssertEqual(automaticRequests, ["quotas/codex", "usage"])
-        app.buttons["usage.page.tokens"].tap()
         app.buttons["刷新用量"].tap()
         XCTAssertTrue(tokens.exists)
         XCTAssertFalse(loading.exists)
-        app.buttons["usage.page.quota"].tap()
+        quotaTab.tap()
         app.buttons["刷新额度"].tap()
         XCTAssertTrue(quota.exists)
         XCTAssertFalse(loading.exists)
@@ -1344,6 +1360,7 @@ final class NaroSmokeTests: XCTestCase {
         capture("04-git", app)
         app.buttons["关闭"].tap()
         openSidebarItem("sessions.usage", in: app)
+        app.buttons["usage.page.tokens"].tap()
         let tokens = app.descendants(matching: .any)["usage.total"].firstMatch
         XCTAssertTrue(tokens.waitForExistence(timeout: 10))
         capture("05-usage", app)

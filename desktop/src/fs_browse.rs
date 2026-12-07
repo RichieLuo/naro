@@ -378,6 +378,12 @@ pub fn list_agents(provider: Provider, cwd: Option<&Path>) -> AgentsResponse {
                 dirs.push((config.join("agents"), "user"));
             }
         }
+        Provider::Grok => {
+            if let Some(cwd) = cwd.filter(|path| path.is_absolute() && path.is_dir()) {
+                dirs.push((cwd.join(".grok").join("agents"), "project"));
+            }
+            dirs.push((crate::engine::grok_home().join("agents"), "user"));
+        }
         Provider::Antigravity => {
             if let Some(cwd) = cwd.filter(|path| path.is_absolute() && path.is_dir()) {
                 dirs.push((cwd.join(".agents").join("agents"), "project"));

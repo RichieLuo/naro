@@ -12,7 +12,8 @@ const conversations = [
   {id: "codex", title: "OpenAI conversation", last_provider: "codex", updated_at: 1733270400, pinned: true},
   {id: "claude", title: "Claude conversation", last_provider: "claude"},
   {id: "antigravity", title: "Antigravity conversation", last_provider: "antigravity"},
-  {id: "linked", title: "Multiple providers", last_provider: "claude", linked_providers: ["claude", "codex", "antigravity", "claude"], updated_at: 1733270400},
+  {id: "grok", title: "Grok Build conversation", last_provider: "grok"},
+  {id: "linked", title: "Multiple providers", last_provider: "claude", linked_providers: ["claude", "codex", "antigravity", "grok", "claude"], updated_at: 1733270400},
 ].map(session => ({...session, project_id: "project", cwd: "/workspace"}));
 const server = createServer(async (req, res) => {
   const pathname = new URL(req.url, "http://localhost").pathname;
@@ -48,7 +49,7 @@ try {
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
     await page.goto(origin);
-    const providers = ["codex", "claude", "antigravity"];
+    const providers = ["codex", "claude", "antigravity", "grok"];
     async function checkMarks(scope, expected) {
       const logos = scope.locator("img.provider-logo");
       await logos.first().waitFor();
@@ -58,22 +59,15 @@ try {
         assert.equal(await logo.getAttribute("aria-hidden"), "true");
       }
     }
-    async function checkEngineChoices(scope) {
-      const choices = await scope.locator("button").evaluateAll(buttons => buttons.map(button => {
-        const name = [...button.childNodes].find(node => node.nodeType === Node.TEXT_NODE && node.textContent.trim());
-        const range = document.createRange();
-        range.selectNodeContents(name);
-        const label = range.getBoundingClientRect();
-        const bounds = button.getBoundingClientRect();
-        return {
-          name: name.textContent,
-          width: bounds.width,
-          fits: range.getClientRects().length === 1 && label.left >= bounds.left && label.right <= bounds.right,
-        };
-      }));
-      assert.deepEqual(choices.map(choice => choice.name), ["Codex", "Claude Code", "Antigravity"]);
-      assert.ok(choices.every(choice => choice.fits), JSON.stringify(choices));
-      assert.ok(choices.every(choice => Math.abs(choice.width - choices[0].width) <= 1));
+    async function checkEngineDropdown(trigger, options, expected) {
+      await trigger.click();
+      await checkMarks(options, expected);
+      const names = await options.locator('[role="option"]').evaluateAll(items =>
+        items.map(item => item.textContent.trim())
+      );
+      assert.deepEqual(names, expected.map(id => ({
+        codex: "Codex", claude: "Claude Code", antigravity: "Antigravity", grok: "Grok Build",
+      }[id])));
     }
     const greetings = [
       "想让什么跑起来？", "来，把点子做成第一版。", "卡住了？一起看看。",
@@ -105,12 +99,12 @@ try {
     await page.locator("#draft-directory-close").click();
     assert.equal(await page.locator("#models .provider-logo").count(), 0);
     await page.locator("#models").click();
-    const engines = page.locator("#model-options .model-engine-list");
-    await checkMarks(engines, providers);
-    const claude = engines.getByRole("button", {name: "Claude Code", exact: true});
-    await claude.click();
-    assert.equal(await claude.getAttribute("aria-pressed"), "true");
-    await checkEngineChoices(engines);
+    const engineTrigger = page.locator("#conversation-model-choice-engine");
+    const engineOptions = page.locator("#conversation-model-choice-engine-options");
+    await checkMarks(engineTrigger, ["codex"]);
+    await checkEngineDropdown(engineTrigger, engineOptions, providers);
+    await engineOptions.getByRole("option", {name: "Claude Code", exact: true}).click();
+    await checkMarks(engineTrigger, ["claude"]);
     const conversationModel = page.locator("#conversation-model-choice");
     await conversationModel.getByText("Logo model").waitFor();
     await conversationModel.click();
@@ -139,7 +133,7 @@ try {
       assert.equal(await item.locator(".session-date").count(), session.updated_at ? 1 : 0);
       for (const provider of expected) {
         const logo = item.locator(`img[data-provider="${provider}"]`);
-        const label = {codex: "Codex", claude: "Claude Code", antigravity: "Antigravity"}[provider];
+        const label = {codex: "Codex", claude: "Claude Code", antigravity: "Antigravity", grok: "Grok Build"}[provider];
         assert.equal(await logo.getAttribute("title"), label);
         assert.ok((await item.getAttribute("aria-label")).includes(label));
         await logo.evaluate(image => image.decode());
@@ -150,7 +144,7 @@ try {
         const titleBounds = await item.locator("strong").boundingBox();
         assert.ok(bounds.y > titleBounds.y + titleBounds.height, "Logo occupies the subtitle line");
       }
-      assert.ok(!(await item.locator(".session-subtitle").textContent()).match(/Claude|Codex|Antigravity/));
+      assert.ok(!(await item.locator(".session-subtitle").textContent()).match(/Claude|Codex|Antigravity|Grok/));
     }
     const attention = page.locator("#attention-list .session");
     await attention.locator('img[data-provider="claude"]').waitFor();
@@ -164,9 +158,12 @@ try {
     assert.equal(await options.getByRole("option", {name: "自动选择"}).locator(".provider-logo").count(), 0);
     await defaultEngine.press("End");
     await defaultEngine.press("Enter");
-    await checkMarks(defaultEngine, ["antigravity"]);
+    await checkMarks(defaultEngine, ["grok"]);
     await page.locator("#default-session-model").click();
-    await checkMarks(page.locator("#default-session-model-panel .model-engine-list"), providers);
+    const defaultEngineTrigger = page.locator("#default-session-model-choice-engine");
+    const defaultEngineOptions = page.locator("#default-session-model-choice-engine-options");
+    await checkEngineDropdown(defaultEngineTrigger, defaultEngineOptions, providers);
+    await defaultEngineTrigger.press("Escape");
     const defaultModel = page.locator("#default-session-model-choice");
     const defaultModels = page.locator("#default-session-model-choice-options");
     await defaultModels.locator('[data-value="logo-model"]').waitFor({state: "attached"});
@@ -177,10 +174,10 @@ try {
     await page.locator(width === 390 ? "#back-settings" : "#settings-close").click();
     for (const theme of ["dark", "light"]) {
       await page.evaluate(theme => window.naroAppearance.set(theme), theme);
-      for (const provider of ["codex", "claude", "antigravity"]) {
+      for (const provider of providers) {
         const logo = page.locator(`#session-list img[data-provider="${provider}"]`).first();
         const filter = await logo.evaluate(image => getComputedStyle(image).filter);
-        assert.equal(filter, provider === "codex" && theme === "dark" ? "invert(1)" : "none");
+        assert.equal(filter, ["codex", "grok"].includes(provider) && theme === "dark" ? "invert(1)" : "none");
       }
     }
     // The shell includes all marks, so they remain available without a network.
@@ -189,16 +186,16 @@ try {
       if (!navigator.serviceWorker.controller) await new Promise(resolve => navigator.serviceWorker.addEventListener("controllerchange", resolve, {once: true}));
     });
     await page.context().setOffline(true);
-    for (const logo of ["claude", "openai", "antigravity"]) {
+    for (const logo of ["claude", "openai", "antigravity", "grok"]) {
       assert.equal(await page.evaluate(async logo => (await fetch(`/providers/${logo}.png`)).ok, logo), true);
     }
     await page.context().setOffline(false);
     await page.goto(origin + "/#quota");
-    const quotaEngines = page.locator("#quota-engines");
-    await checkMarks(quotaEngines, providers);
-    await quotaEngines.getByRole("button", {name: "Claude Code", exact: true}).click();
-    await quotaEngines.locator('[value="claude"][aria-pressed="true"]').waitFor();
-    await checkEngineChoices(quotaEngines);
+    const quotaEngineTrigger = page.locator("#quota-engine-choice");
+    const quotaEngineOptions = page.locator("#quota-engine-choice-options");
+    await checkEngineDropdown(quotaEngineTrigger, quotaEngineOptions, providers);
+    await quotaEngineOptions.getByRole("option", {name: "Claude Code", exact: true}).click();
+    await checkMarks(quotaEngineTrigger, ["claude"]);
     assert.deepEqual(errors, []);
     await page.close();
     console.log(`Chrome ${width}px: greeting rotation, draft directory, engine switch, provider logos and offline cache passed`);

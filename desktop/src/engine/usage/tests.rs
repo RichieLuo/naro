@@ -40,6 +40,30 @@ fn write_rows(path: &Path, rows: &[Value]) {
 }
 
 #[test]
+fn grok_counts_completed_turns_once_with_cached_input_included() {
+    let fixture = Fixture::new();
+    let now = now();
+    let completed = json!({
+        "timestamp_us": (now - NANOS_PER_SECOND) / 1000,
+        "params": {"update": {
+            "sessionUpdate": "turn_completed", "prompt_id": "shared-turn",
+            "usage": {"inputTokens": 150, "outputTokens": 23, "cachedReadTokens": 90, "cacheCreationTokens": 7}
+        }}
+    });
+    for name in ["original", "fork"] {
+        let session = fixture.0.join(name);
+        fs::create_dir(&session).unwrap();
+        write_rows(&session.join("updates.jsonl"), std::slice::from_ref(&completed));
+    }
+    let report = UsageCache::default().collect(now, [vec![], vec![], vec![], vec![fixture.0.clone()]]);
+    let grok = report.windows[0].providers.iter().find(|row| row.provider == Provider::Grok).unwrap();
+    assert_eq!(grok.counts, Some(TokenCounts {
+        input_tokens: 150, output_tokens: 23, cache_read_tokens: 90, cache_write_tokens: 7,
+    }));
+    assert_eq!(report.windows[0].total, grok.counts);
+}
+
+#[test]
 fn codex_prefers_request_records_and_counts_legacy_snapshots_once() {
     let temp = Fixture::new();
     let at = now();
@@ -70,7 +94,7 @@ fn codex_prefers_request_records_and_counts_legacy_snapshots_once() {
     );
     write_rows(&temp.0.join("rollout-old.jsonl"), &[old.clone(), old]);
     write_rows(&temp.0.join("rollout-fork.jsonl"), &[record]);
-    let report = UsageCache::default().collect(at, [vec![temp.0.clone()], vec![], vec![]]);
+    let report = UsageCache::default().collect(at, [vec![temp.0.clone()], vec![], vec![], vec![]]);
     let counts = report.windows[0].providers[0].counts.unwrap();
     assert_eq!(
         counts,
@@ -105,7 +129,7 @@ fn claude_merges_content_blocks_and_updates_when_a_log_grows() {
         &[row("m1", at - DAY / 2, 4), row("old", at - 40 * DAY, 500)],
     );
     let mut cache = UsageCache::default();
-    let mut load = || cache.collect(at, [vec![], vec![temp.0.clone()], vec![]]);
+    let mut load = || cache.collect(at, [vec![], vec![temp.0.clone()], vec![], vec![]]);
     assert_eq!(load().windows[0].total.unwrap().total(), 74);
     write_rows(
         &file,
@@ -169,7 +193,7 @@ fn antigravity_reads_timestamped_step_requests_without_double_counting_copies() 
         db.execute("INSERT INTO steps VALUES (?1)", [&metadata])
             .unwrap();
     }
-    let report = UsageCache::default().collect(at, [vec![], vec![], vec![temp.0.clone()]]);
+    let report = UsageCache::default().collect(at, [vec![], vec![], vec![temp.0.clone()], vec![]]);
     let provider = &report.windows[0].providers[2];
     assert!(!provider.partial);
     assert_eq!(

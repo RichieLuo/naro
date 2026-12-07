@@ -1,9 +1,14 @@
 import SwiftUI
 
+enum ModelPickerDropdown: Equatable {
+    case engine
+    case model
+}
+
 struct ConversationModelPanel: View {
     @Environment(\.naroLanguage) private var language
     @Environment(\.colorScheme) private var colorScheme
-    @State private var modelMenuExpanded = false
+    @State private var expandedDropdown: ModelPickerDropdown?
     let model: ConversationModel
     let maxHeight: CGFloat
     let viewportHeight: CGFloat
@@ -14,9 +19,10 @@ struct ConversationModelPanel: View {
 
     var body: some View {
         let picker = ConversationModelPicker(
-            provider: model.targetProvider, catalog: model.catalog, selectedModel: model.selectedModel,
+            provider: model.targetProvider, availableProviders: model.client.activeProviders,
+            catalog: model.catalog, selectedModel: model.selectedModel,
             modelsLoading: model.modelsLoading, error: model.targetModelError,
-            dropdownExpanded: $modelMenuExpanded, needsModelReselect: model.needsModelReselect,
+            expandedDropdown: $expandedDropdown, needsModelReselect: model.needsModelReselect,
             onProvider: { provider in Task { await model.selectTargetProvider(provider) } },
             onModel: { if let id = $0 { model.chooseModel(id) } },
             onRefresh: { Task { await model.loadModels(refresh: true) } }
@@ -29,7 +35,7 @@ struct ConversationModelPanel: View {
     }
 
     private func dismiss() {
-        if modelMenuExpanded { modelMenuExpanded = false }
+        if expandedDropdown != nil { expandedDropdown = nil }
         else { onDismiss() }
     }
 
@@ -65,11 +71,12 @@ struct ConversationModelPicker: View {
     @Environment(\.colorScheme) private var colorScheme
 
     let provider: String
+    var availableProviders: [String] = SessionInventory.providers
     let catalog: JSON?
     let selectedModel: String?
     let modelsLoading: Bool
     let error: String
-    @Binding var dropdownExpanded: Bool
+    @Binding var expandedDropdown: ModelPickerDropdown?
     var needsModelReselect: String? = nil
     var allowsAutomatic = false
     var identifier = "conversation"
@@ -78,6 +85,7 @@ struct ConversationModelPicker: View {
     let onRefresh: () -> Void
 
     private var palette: NaroWorkspacePalette { NaroWorkspacePalette(colorScheme) }
+    private var engineDropdownID: String { identifier + ".modelPanel.engine" }
     private var dropdownID: String { identifier + ".modelDropdown" }
 
     var body: some View {
@@ -91,13 +99,13 @@ struct ConversationModelPicker: View {
                 sectionTitle(language("引擎"))
                 ProviderPicker(
                     title: language("引擎"),
-                    selection: Binding(get: { provider }, set: { nextProvider in
-                        dropdownExpanded = false
-                        onProvider(nextProvider)
-                    }),
-                    identifier: identifier + ".modelPanel.engine"
-                )
-                .padding(.horizontal, 3)
+                    selection: provider,
+                    identifier: engineDropdownID,
+                    expanded: expandedDropdown == .engine,
+                    providers: availableProviders
+                ) {
+                    expandedDropdown = expandedDropdown == .engine ? nil : .engine
+                }
             }
             if !error.isEmpty {
                 Text(language(error))
@@ -117,9 +125,9 @@ struct ConversationModelPicker: View {
                     let choice = choices.first { $0.id == selection }
                     SettingsDropdownButton(
                         title: language("模型"), value: choice?.title ?? language("选择模型"),
-                        identifier: dropdownID, expanded: dropdownExpanded
+                        identifier: dropdownID, expanded: expandedDropdown == .model
                     ) {
-                        dropdownExpanded.toggle()
+                        expandedDropdown = expandedDropdown == .model ? nil : .model
                     }
                 }
             }
@@ -193,18 +201,43 @@ struct ConversationModelPicker: View {
     }
 
     func dropdownMenu(language: NaroLanguage, prefersUpward: Bool = false) -> SettingsDropdownMenu {
-        SettingsDropdownMenu(
-            identifier: dropdownExpanded ? dropdownID : nil,
-            choices: dropdownExpanded ? modelChoices(language: language) : [],
-            selection: selection,
-            optionIdentifier: identifier + ".model",
-            prefersUpward: prefersUpward,
-            onDismiss: { dropdownExpanded = false },
-            onChoose: { id in
-                dropdownExpanded = false
-                onModel(id.isEmpty ? nil : id)
-            }
-        )
+        switch expandedDropdown {
+        case .engine:
+            SettingsDropdownMenu(
+                identifier: engineDropdownID,
+                choices: ProviderPicker.choices(for: availableProviders),
+                selection: provider,
+                optionIdentifier: engineDropdownID,
+                prefersUpward: prefersUpward,
+                onDismiss: { expandedDropdown = nil },
+                onChoose: { nextProvider in
+                    expandedDropdown = nil
+                    if nextProvider != provider { onProvider(nextProvider) }
+                }
+            )
+        case .model:
+            SettingsDropdownMenu(
+                identifier: dropdownID,
+                choices: modelChoices(language: language),
+                selection: selection,
+                optionIdentifier: identifier + ".model",
+                prefersUpward: prefersUpward,
+                onDismiss: { expandedDropdown = nil },
+                onChoose: { id in
+                    expandedDropdown = nil
+                    onModel(id.isEmpty ? nil : id)
+                }
+            )
+        case nil:
+            SettingsDropdownMenu(
+                identifier: nil,
+                choices: [],
+                selection: nil,
+                prefersUpward: prefersUpward,
+                onDismiss: { expandedDropdown = nil },
+                onChoose: { _ in }
+            )
+        }
     }
 }
 

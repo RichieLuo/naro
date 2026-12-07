@@ -471,14 +471,20 @@ private fun ChatInline(
                             val label = token.substring(1, at)
                             val href = token.substring(at + 2, token.length - 1)
                             val key = links.s(Uri.decode(href)).ifBlank { links.s(href) }
+                            val previewKey = key.removePrefix("/api/previews/")
+                            val preview =
+                                when {
+                                    previewKey.length != 64 ||
+                                        previewKey.any { it !in "0123456789abcdefABCDEF" } -> null
+                                    previewKey == key -> "/api/file-previews/$key"
+                                    else -> key
+                                }
                             val uri = Uri.parse(href)
-                            val local =
-                                key.length == 64 && key.all { it in "0123456789abcdefABCDEF" }
                             val external =
                                 uri.scheme in listOf("https", "http") &&
                                     uri.host != null &&
                                     uri.userInfo == null
-                            if (local || external)
+                            if (preview != null || external)
                                 withLink(
                                     LinkAnnotation.Clickable(
                                         href,
@@ -490,7 +496,7 @@ private fun ChatInline(
                                                 )
                                         ),
                                     ) {
-                                        if (local) onFile("/api/file-previews/$key")
+                                        if (preview != null) onFile(preview)
                                         else runCatching { handler.openUri(href) }
                                     }
                                 ) {

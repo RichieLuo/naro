@@ -603,7 +603,7 @@ export function createSessionSurfaces({
           finally { refresh.disabled = false; }
         }); body.append(refresh);
       }
-      sessionFooter(state,target.provider !== "antigravity" && !sessionUnavailable(target) ? "压缩上下文" : null,
+      sessionFooter(state,(target.provider === "codex" || target.provider === "claude") && !sessionUnavailable(target) ? "压缩上下文" : null,
         () => stageNativeCommand(state,"/compact"));
     } else if (state.kind === "setup") {
       const configuration = {...draftConfiguration(target)};

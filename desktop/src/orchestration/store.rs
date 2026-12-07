@@ -14,6 +14,7 @@ fn provider_str(p: Provider) -> &'static str {
         Provider::Codex => "codex",
         Provider::Claude => "claude",
         Provider::Antigravity => "antigravity",
+        Provider::Grok => "grok",
     }
 }
 
@@ -21,6 +22,7 @@ fn parse_provider(s: &str) -> Provider {
     match s {
         "claude" => Provider::Claude,
         "antigravity" => Provider::Antigravity,
+        "grok" => Provider::Grok,
         _ => Provider::Codex,
     }
 }

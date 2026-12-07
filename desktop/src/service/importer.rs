@@ -111,7 +111,16 @@ impl Service {
             return Ok(conv);
         }
         let native = candidate.to_native_session();
-        let transcript = engine::transcript(&native).unwrap_or_else(|_| Transcript::default());
+        let transcript = match engine::transcript(&native) {
+            Ok(transcript) => transcript,
+            Err(error) if candidate.provider == Provider::Grok => return Err(error),
+            Err(_) => Transcript::default(),
+        };
+        let model = if candidate.provider == Provider::Grok {
+            candidate.model.as_deref().or(transcript.model.as_deref())
+        } else {
+            candidate.model.as_deref()
+        };
         let project = self.ensure_project_for_import(&candidate.cwd, None)?;
         self.import_conversation_with_turns(
             &project.id,
@@ -121,7 +130,7 @@ impl Service {
             candidate.named,
             candidate.provider,
             &candidate.native_session_id,
-            candidate.model.as_deref(),
+            model,
             candidate.updated_at,
             &transcript,
         )

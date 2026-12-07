@@ -52,6 +52,11 @@ async function expectTheme(page, theme, preference) {
   assert.equal(await page.locator('meta[name="theme-color"]').getAttribute("content"), theme === "dark" ? "#000000" : "#ffffff");
   assert.equal(await page.locator("body").evaluate(node => getComputedStyle(node).backgroundColor),
     theme === "dark" ? "rgb(0, 0, 0)" : "rgb(255, 255, 255)");
+  const logos = await page.locator(".naro-brand").evaluateAll(images => images.map(image => ({
+    source: image.getAttribute("src"),
+    dark: getComputedStyle(image).content.includes("/icons/brand-dark.png"),
+  })));
+  assert.deepEqual(logos, Array(3).fill({source: "/icons/192.png", dark: theme === "dark"}));
 }
 async function verifyDarkSurfaces(page) {
   await page.locator("#compose-action[data-glass-host]").waitFor({state: "visible"});
@@ -99,10 +104,14 @@ async function verifyGlassFallback(browser) {
     await page.locator("#open-drawer").click();
     await page.locator("#open-quota").click();
     const usageTab = page.locator("#shows-token-usage");
-    await usageTab.focus();
-    await usageTab.press("ArrowRight");
-    assert.equal(await page.locator("#shows-account-quota").getAttribute("aria-selected"), "true");
+    const quotaTab = page.locator("#shows-account-quota");
+    assert.equal(await quotaTab.getAttribute("aria-selected"), "true");
     assert.equal(await page.locator("#account-quota").isVisible(), true);
+    await quotaTab.press("End");
+    assert.equal(await usageTab.getAttribute("aria-selected"), "true");
+    assert.equal(await page.locator("#token-usage").isVisible(), true);
+    await usageTab.press("Home");
+    assert.equal(await quotaTab.getAttribute("aria-selected"), "true");
   } finally {
     await context.close();
   }
@@ -267,6 +276,9 @@ try {
       });
       await page.goto(origin);
       await page.locator("#workspace").waitFor({state: "visible"});
+      const darkLogo = await page.request.get(origin + "/icons/brand-dark.png");
+      assert.equal(darkLogo.status(), 200);
+      assert.equal(darkLogo.headers()["content-type"], "image/png");
       await expectTheme(page, "dark", "system");
       await verifyDarkSurfaces(page);
       await verifyContrast(page);

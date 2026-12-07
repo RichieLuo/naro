@@ -1,4 +1,7 @@
+use super::notifications::NotificationTarget;
 use crate::engine::attachments::{ImageAttachment, MAX_IMAGE_SOURCE_BYTES};
+use block2::{DynBlock, RcBlock};
+use eframe::egui;
 use objc2::{
     MainThreadMarker, msg_send,
     rc::{Retained, autoreleasepool},
@@ -11,8 +14,26 @@ use objc2_app_kit::{
     NSUnderlineStyleAttributeName,
 };
 use objc2_foundation::{NSArray, NSAttributedString, NSRange, NSString, NSURL};
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{Mutex, OnceLock, mpsc::Sender},
+};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+#[link(name = "UserNotifications", kind = "framework")]
+unsafe extern "C" {}
+
+const UN_AUTH_OPTIONS: usize = (1 << 1) | (1 << 2); // Sound | Alert
+const UN_PRESENTATION_OPTIONS: usize = (1 << 1) | (1 << 3) | (1 << 4); // Sound | List | Banner
+
+struct NotificationBridge {
+    ctx: egui::Context,
+    on_click: Sender<NotificationTarget>,
+}
+
+static NOTIFICATION_BRIDGE: OnceLock<Mutex<Option<NotificationBridge>>> = OnceLock::new();
+static NOTIFICATION_DELEGATE: OnceLock<usize> = OnceLock::new();
 
 pub(super) fn pick_attachments(directory: &Path, title: &str, add: &str) -> Option<Vec<PathBuf>> {
     let mtm = MainThreadMarker::new()?;
@@ -139,4 +160,233 @@ fn translated_key_text(value: &AnyObject) -> Option<usize> {
         return None;
     }
     Some(text.length())
+}
+
+fn has_bundle_identifier() -> bool {
+    let Some(bundle_cls) = AnyClass::get(c"NSBundle") else {
+        return false;
+    };
+    // SAFETY: NSBundle.mainBundle and bundleIdentifier are standard Foundation selectors.
+    unsafe {
+        let bundle: *mut AnyObject = msg_send![bundle_cls, mainBundle];
+        if bundle.is_null() {
+            return false;
+        }
+        let identifier: *mut NSString = msg_send![bundle, bundleIdentifier];
+        !identifier.is_null()
+    }
+}
+
+pub(super) fn install_notification_center(
+    ctx: egui::Context,
+    on_click: Sender<NotificationTarget>,
+) {
+    let bridge = NOTIFICATION_BRIDGE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = bridge.lock() {
+        *guard = Some(NotificationBridge { ctx, on_click });
+    }
+    if !has_bundle_identifier() || MainThreadMarker::new().is_none() {
+        return;
+    }
+    let Some(center_cls) = AnyClass::get(c"UNUserNotificationCenter") else {
+        return;
+    };
+    let delegate_ptr = *NOTIFICATION_DELEGATE.get_or_init(|| {
+        let delegate_cls = AnyClass::get(c"NaroNotificationDelegate").unwrap_or_else(|| {
+            let superclass = AnyClass::get(c"NSObject").expect("NSObject class");
+            let mut builder =
+                ClassBuilder::new(c"NaroNotificationDelegate", superclass).expect("delegate class");
+            // SAFETY: Method signatures match UNUserNotificationCenterDelegate optional methods.
+            unsafe {
+                builder.add_method(
+                    sel!(userNotificationCenter:willPresentNotification:withCompletionHandler:),
+                    notification_will_present as extern "C-unwind" fn(_, _, _, _, _),
+                );
+                builder.add_method(
+                    sel!(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:),
+                    notification_did_receive as extern "C-unwind" fn(_, _, _, _, _),
+                );
+            }
+            builder.register()
+        });
+        // SAFETY: Alloc/init an NSObject subclass with no ivars and keep it alive for the app lifetime.
+        unsafe {
+            let raw: *mut AnyObject = msg_send![delegate_cls, alloc];
+            let initialized: *mut AnyObject = msg_send![raw, init];
+            initialized as usize
+        }
+    });
+    if delegate_ptr == 0 {
+        return;
+    }
+    // SAFETY: Called on the main thread inside a valid app bundle; delegate stays alive forever.
+    unsafe {
+        let center: *mut AnyObject = msg_send![center_cls, currentNotificationCenter];
+        if !center.is_null() {
+            let _: () = msg_send![center, setDelegate: delegate_ptr as *mut AnyObject];
+        }
+    }
+}
+
+extern "C-unwind" fn notification_will_present(
+    _: &AnyObject,
+    _: Sel,
+    _: *mut AnyObject,
+    _: *mut AnyObject,
+    completion: *mut DynBlock<dyn Fn(usize)>,
+) {
+    if !completion.is_null() {
+        // SAFETY: UserNotifications passes a valid Objective-C completion block.
+        unsafe {
+            (*completion).call((UN_PRESENTATION_OPTIONS,));
+        }
+    }
+}
+
+extern "C-unwind" fn notification_did_receive(
+    _: &AnyObject,
+    _: Sel,
+    _: *mut AnyObject,
+    response: *mut AnyObject,
+    completion: *mut DynBlock<dyn Fn()>,
+) {
+    if let Some(mtm) = MainThreadMarker::new() {
+        #[allow(deprecated)]
+        NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+    }
+    if !response.is_null() {
+        // SAFETY: response is a UNNotificationResponse with notification.request.identifier.
+        let identifier = unsafe {
+            let notification: *mut AnyObject = msg_send![response, notification];
+            let request: *mut AnyObject = if notification.is_null() {
+                std::ptr::null_mut()
+            } else {
+                msg_send![notification, request]
+            };
+            let id: *mut NSString = if request.is_null() {
+                std::ptr::null_mut()
+            } else {
+                msg_send![request, identifier]
+            };
+            (!id.is_null()).then(|| (*id).to_string())
+        };
+        if let Some(identifier) = identifier
+            && let Some(target) = super::notifications::decode_notification_identifier(&identifier)
+            && let Some(bridge) = NOTIFICATION_BRIDGE.get()
+            && let Ok(guard) = bridge.lock()
+            && let Some(bridge) = guard.as_ref()
+        {
+            let _ = bridge.on_click.send(target);
+            bridge.ctx.request_repaint();
+        }
+    }
+    if !completion.is_null() {
+        // SAFETY: UserNotifications passes a valid Objective-C completion block.
+        unsafe {
+            (*completion).call(());
+        }
+    }
+}
+
+pub(super) fn send_notification(identifier: &str, title: &str, subtitle: &str, body: &str) {
+    if has_bundle_identifier()
+        && let Some(center_cls) = AnyClass::get(c"UNUserNotificationCenter")
+    {
+        let identifier = identifier.to_owned();
+        let title = title.to_owned();
+        let subtitle = subtitle.to_owned();
+        let body = body.to_owned();
+        let completion = RcBlock::new(move |granted: Bool, _error: *mut AnyObject| {
+            if !granted.as_bool() {
+                return;
+            }
+            autoreleasepool(|_| {
+                let Some(content_cls) = AnyClass::get(c"UNMutableNotificationContent") else {
+                    return;
+                };
+                let Some(sound_cls) = AnyClass::get(c"UNNotificationSound") else {
+                    return;
+                };
+                let Some(request_cls) = AnyClass::get(c"UNNotificationRequest") else {
+                    return;
+                };
+                let Some(center_cls) = AnyClass::get(c"UNUserNotificationCenter") else {
+                    return;
+                };
+                // SAFETY: Standard UserNotifications API calls with valid NSString arguments.
+                unsafe {
+                    let content_alloc: *mut AnyObject = msg_send![content_cls, alloc];
+                    let content: *mut AnyObject = msg_send![content_alloc, init];
+                    if content.is_null() {
+                        return;
+                    }
+                    let ns_title = NSString::from_str(&title);
+                    let _: () = msg_send![content, setTitle: &*ns_title];
+                    if !subtitle.is_empty() {
+                        let ns_subtitle = NSString::from_str(&subtitle);
+                        let _: () = msg_send![content, setSubtitle: &*ns_subtitle];
+                    }
+                    let ns_body = NSString::from_str(&body);
+                    let _: () = msg_send![content, setBody: &*ns_body];
+                    let sound: *mut AnyObject = msg_send![sound_cls, defaultSound];
+                    if !sound.is_null() {
+                        let _: () = msg_send![content, setSound: sound];
+                    }
+                    let ns_id = NSString::from_str(&identifier);
+                    let trigger: *mut AnyObject = std::ptr::null_mut();
+                    let request: *mut AnyObject = msg_send![
+                        request_cls,
+                        requestWithIdentifier: &*ns_id,
+                        content: content,
+                        trigger: trigger
+                    ];
+                    let _: () = msg_send![content, release];
+                    if !request.is_null() {
+                        let center: *mut AnyObject = msg_send![center_cls, currentNotificationCenter];
+                        if !center.is_null() {
+                            let nil_handler: *const AnyObject = std::ptr::null();
+                            let _: () = msg_send![
+                                center,
+                                addNotificationRequest: request,
+                                withCompletionHandler: nil_handler
+                            ];
+                        }
+                    }
+                }
+            });
+        });
+        // SAFETY: Requesting authorization and passing a valid RcBlock completion handler.
+        unsafe {
+            let center: *mut AnyObject = msg_send![center_cls, currentNotificationCenter];
+            if !center.is_null() {
+                let _: () = msg_send![
+                    center,
+                    requestAuthorizationWithOptions: UN_AUTH_OPTIONS,
+                    completionHandler: &*completion
+                ];
+            }
+        }
+        return;
+    }
+
+    // Fallback when running outside a .app bundle (e.g. `cargo run`).
+    let title = title.to_owned();
+    let subtitle = subtitle.to_owned();
+    let body = body.to_owned();
+    let _ = std::thread::Builder::new()
+        .name("naro-notify".into())
+        .spawn(move || {
+            let script = if subtitle.is_empty() {
+                "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv) sound name \"default\"\nend run"
+            } else {
+                "on run argv\ndisplay notification (item 3 of argv) with title (item 1 of argv) subtitle (item 2 of argv) sound name \"default\"\nend run"
+            };
+            let mut command = Command::new("osascript");
+            command.arg("-e").arg(script).arg("--").arg(&title);
+            if !subtitle.is_empty() {
+                command.arg(&subtitle);
+            }
+            command.arg(&body);
+            let _ = command.output();
+        });
 }

@@ -204,7 +204,7 @@ fun SessionSidebar(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Image(
-                painterResource(R.drawable.naro_brand),
+                NaroTheme.brandPainter(),
                 null,
                 Modifier.size(34.dp).clip(RoundedCornerShape(10.dp)),
             )

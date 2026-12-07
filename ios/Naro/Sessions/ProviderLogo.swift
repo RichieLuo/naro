@@ -9,7 +9,7 @@ struct ProviderLogo: View {
     var body: some View {
         if let asset = Self.asset(for: provider) {
             Image(asset)
-                .renderingMode(provider == "codex" ? .template : .original)
+                .renderingMode(["codex", "grok"].contains(provider) ? .template : .original)
                 .resizable()
                 .scaledToFit()
                 .frame(width: size, height: size)
@@ -24,6 +24,7 @@ struct ProviderLogo: View {
         case "codex": "ProviderOpenAI"
         case "claude": "ProviderClaude"
         case "antigravity": "ProviderAntigravity"
+        case "grok": "ProviderGrok"
         default: nil
         }
     }
@@ -31,48 +32,45 @@ struct ProviderLogo: View {
 
 struct ProviderPicker: View {
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.displayScale) private var displayScale
-    @Environment(\.layoutDirection) private var layoutDirection
+    @Environment(\.naroLanguage) private var language
     let title: String
-    @Binding var selection: String
+    let selection: String
     let identifier: String
+    let expanded: Bool
+    var providers: [String] = SessionInventory.providers
+    let onTap: () -> Void
 
     var body: some View {
-        Picker(title, selection: $selection) {
-            ForEach(SessionInventory.providers, id: \.self) { provider in
-                label(for: provider)
-                    .tag(provider)
-                    .accessibilityIdentifier(identifier + "." + provider)
-            }
-        }
-        .pickerStyle(.segmented)
-        .accessibilityIdentifier(identifier)
-    }
-
-    @ViewBuilder
-    private func label(for provider: String) -> some View {
-        let name = SessionInventory.providerName(provider)
-        if let image = segmentImage(for: provider, name: name) {
-            Image(uiImage: image)
-                .renderingMode(.original)
-                .accessibilityLabel(name)
+        let palette = NaroWorkspacePalette(colorScheme)
+        if providers.isEmpty {
+            Text(language("未检测到可用 CLI，请在 Naro 桌面端安装或配置 CLI 路径。"))
+                .font(.system(size: 13))
+                .foregroundStyle(palette.danger)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityIdentifier(identifier + ".empty")
         } else {
-            Text(name)
+            let available = providers.contains(selection)
+            let caption = available
+                ? SessionInventory.providerName(selection)
+                : "\(SessionInventory.providerName(selection)) (\(language("不可用")))"
+            SettingsDropdownButton(
+                title: title,
+                value: caption,
+                identifier: identifier,
+                expanded: expanded,
+                provider: selection,
+                onTap: onTap
+            )
         }
     }
 
-    private func segmentImage(for provider: String, name: String) -> UIImage? {
-        // The system control takes one image or one title per segment.
-        let renderer = ImageRenderer(content: HStack(spacing: 4) {
-            ProviderLogo(provider: provider, size: 12)
-            Text(name)
-                .font(.system(size: 13, weight: selection == provider ? .semibold : .medium))
-                .foregroundStyle(.primary)
+    static func choices(for providers: [String]) -> [SettingsDropdownChoice] {
+        providers.map {
+            SettingsDropdownChoice(
+                id: $0,
+                title: SessionInventory.providerName($0),
+                provider: $0
+            )
         }
-        .fixedSize()
-        .environment(\.colorScheme, colorScheme)
-        .environment(\.layoutDirection, layoutDirection))
-        renderer.scale = displayScale
-        return renderer.uiImage?.withRenderingMode(.alwaysOriginal)
     }
 }

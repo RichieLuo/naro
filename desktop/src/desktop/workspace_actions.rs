@@ -330,6 +330,7 @@ impl Desktop {
 
     pub(super) fn reload_workspace(&mut self, ctx: &egui::Context) {
         self.workspace_epoch += 1;
+        self.notifications.reset_workspace();
         self.collaborations = collaboration::Collaborations::default();
         self.view.helper_authorization = collaboration::Draft::default();
         self.view.helper_forms = ui::HelperForms::default();
@@ -340,6 +341,11 @@ impl Desktop {
         self.workspace_loading = false;
         self.workspace_manual_refresh = false;
         self.workspace_error = None;
+        self.available_engines = if self.remote.is_none() {
+            Some(engine::available_providers())
+        } else {
+            None
+        };
         let scope = self.model_catalog_scope();
         self.model_catalogs.activate(&scope);
         self.models = self.model_catalogs.catalogs(&scope);
@@ -420,12 +426,19 @@ impl Desktop {
         if self.remote.is_some() {
             return;
         }
-        let provider = self.view.target_provider;
+        let available = self.available_engines();
+        let provider = if available.contains(&self.view.target_provider) {
+            self.view.target_provider
+        } else {
+            available.first().copied().unwrap_or(self.view.target_provider)
+        };
         let state = self.cli_import.get_or_insert_with(CliImportState::default);
         state.provider = provider;
         state.report = None;
         state.error = None;
-        self.scan_cli_import(ctx, provider);
+        if !available.is_empty() {
+            self.scan_cli_import(ctx, provider);
+        }
     }
 
     pub(super) fn scan_cli_import(&mut self, ctx: &egui::Context, provider: Provider) {
@@ -840,12 +853,19 @@ impl Desktop {
         }
     }
 
+    pub(super) fn available_engines(&self) -> Vec<Provider> {
+        self.available_engines
+            .clone()
+            .unwrap_or_else(|| Provider::ALL.to_vec())
+    }
+
     pub(super) fn refresh_cli_settings(&mut self, ctx: &egui::Context) {
         self.service.invalidate_cli_catalogs();
         // CLI settings are always local, even when edited while viewing a remote.
         // Dropping request IDs also rejects completions from the old CLI/configuration.
         self.model_catalogs.invalidate(&ModelCatalogScope::Local);
         if self.remote.is_none() {
+            self.available_engines = Some(engine::available_providers());
             self.catalog_epoch += 1;
             self.workspace_loading = false;
             self.models.clear();

@@ -547,6 +547,15 @@ fn routes(web: Web) -> Router {
             }),
         )
         .route(
+            "/icons/brand-dark.png",
+            get(|| async {
+                asset(
+                    "image/png",
+                    include_bytes!("../../web/public/icons/brand-dark.png"),
+                )
+            }),
+        )
+        .route(
             "/providers/claude.png",
             get(|| async { asset("image/png", include_bytes!("../../web/public/providers/claude.png")) }),
         )
@@ -557,6 +566,10 @@ fn routes(web: Web) -> Router {
         .route(
             "/providers/antigravity.png",
             get(|| async { asset("image/png", include_bytes!("../../web/public/providers/antigravity.png")) }),
+        )
+        .route(
+            "/providers/grok.png",
+            get(|| async { asset("image/png", include_bytes!("../../web/public/providers/grok.png")) }),
         )
         .route("/api/access", get(access))
         .route("/api/activity", get(activity))

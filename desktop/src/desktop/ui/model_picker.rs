@@ -4,6 +4,7 @@ use crate::engine::ReasoningChoice;
 /// Renders model controls and reports changes for the caller to apply to its own settings.
 pub(super) struct ModelPicker<'a> {
     pub provider: Provider,
+    pub available_providers: &'a [Provider],
     pub catalog: Option<&'a ModelCatalog>,
     pub catalog_entry: Option<&'a CachedModelCatalog>,
     pub model: Option<&'a str>,
@@ -167,7 +168,12 @@ impl ModelPicker<'_> {
             .frame(popup(palette, Margin::same(12)))
             .close_behavior(close_behavior)
             .show(|ui| {
-                ui.set_width(300.);
+                let popup_width = if self.available_providers.is_empty() {
+                    300.
+                } else {
+                    420.0_f32.min((ui.ctx().content_rect().width() - 32.).max(320.))
+                };
+                ui.set_width(popup_width);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(heading).strong().size(15.));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -184,127 +190,222 @@ impl ModelPicker<'_> {
                             .clicked();
                     });
                 });
-                if let Some(provider) = provider_buttons(ui, self.provider) {
-                    result.change = Some(ModelPickerChange::Provider(provider));
-                }
-                if pending && self.catalog.is_none() {
-                    ui.label(
-                        RichText::new(language.text("正在读取模型…"))
-                            .color(palette.muted)
-                            .size(12.),
-                    );
-                } else if !pending && let Some(problem) = model_error {
+                ui.add_space(4.);
+                let mut combo_popup_id = None;
+                if self.available_providers.is_empty() {
                     ui.add(
                         Label::new(
-                            RichText::new(language.text(problem))
+                            RichText::new(language.text("未检测到可用 CLI，请在设置中配置 CLI 路径。"))
                                 .color(palette.warn)
                                 .size(12.),
                         )
                         .wrap(),
                     );
-                }
-                if let Some(missing) = needs_reselect {
-                    let message = language.format(
-                        "模型「{model}」当前不可用，请重新选择模型。",
-                        &[("model", missing)],
-                    );
-                    ui.add(Label::new(RichText::new(message).color(palette.warn).size(12.)).wrap());
-                } else if conversation && !pending && !choices.is_empty() && selected.is_none() {
-                    ui.add(
-                        Label::new(
-                            RichText::new(language.text("请重新选择模型"))
-                                .color(palette.warn)
-                                .size(12.),
-                        )
-                        .wrap(),
-                    );
-                }
-                ui.label(
-                    RichText::new(language.text("模型"))
-                        .color(palette.muted)
-                        .size(12.),
-                );
-                let empty_choice = match self.mode {
-                    ModelPickerMode::DefaultSession => Some(language.text("自动选择")),
-                    ModelPickerMode::ScheduledTask => Some(default_label),
-                    ModelPickerMode::Conversation { .. } => None,
-                };
-                let combo = egui::ComboBox::from_id_salt(dropdown_id)
-                    .width(ui.available_width())
-                    .height(200.)
-                    .selected_text(selected_label.as_str())
-                    .truncate()
-                    .show_ui(ui, |ui| {
-                        if let Some(label) = empty_choice
-                            && ui.selectable_label(self.model.is_none(), label).clicked()
-                        {
-                            return Some(None);
-                        }
-                        if let Some(id) = self.model.filter(|_| selected.is_none()) {
-                            let _ = ui.selectable_label(true, id);
-                        }
-                        for choice in choices {
-                            let active = self.model == Some(choice.id.as_str());
-                            if ui.selectable_label(active, &choice.label).clicked() {
-                                return Some(Some(choice.id.clone()));
-                            }
-                        }
-                        None
-                    });
-                let combo_popup_id = egui::Popup::default_response_id(&combo.response);
-                dropdown_open = egui::ComboBox::is_open(ui.ctx(), combo.response.id);
-                if dropdown_open {
-                    ui.ctx().set_sublayer(
-                        ui.layer_id(),
-                        egui::LayerId::new(egui::Order::Foreground, combo_popup_id),
-                    );
-                }
-                if let Some(id) = combo.inner.flatten()
-                    .filter(|id| !session_defaults || id.as_deref() != self.model)
-                {
-                    let retained_effort = selected_effort
-                        .filter(|_| !(scheduled || session_defaults) || self.reasoning_effort.is_some())
-                        .filter(|effort| {
-                            choices.iter().any(|model| {
-                                Some(&model.id) == id.as_ref()
-                                    && model.reasoning_choice(Some(&effort.id)).is_some()
+                    dropdown_open = false;
+                } else {
+                    let rail_width = 132.0_f32;
+                    let divider_gap = 12.0_f32;
+                    let detail_width = (popup_width - rail_width - divider_gap).max(176.);
+                    ui.horizontal_top(|ui| {
+                        let left = ui
+                            .vertical(|ui| {
+                                ui.set_width(rail_width);
+                                if let Some(provider) = provider_rail(
+                                    ui,
+                                    trigger.id.with("engine-rail"),
+                                    self.provider,
+                                    self.available_providers,
+                                    240.,
+                                ) {
+                                    result.change = Some(ModelPickerChange::Provider(provider));
+                                }
                             })
-                        })
-                        .map(|effort| effort.id.clone());
-                    result.change = Some(ModelPickerChange::Model {
-                        id,
-                        retained_effort,
+                            .response
+                            .rect;
+                        ui.add_space(divider_gap);
+                        let right = ui
+                            .vertical(|ui| {
+                                ui.set_width(detail_width);
+                                if pending && self.catalog.is_none() {
+                                    ui.label(
+                                        RichText::new(language.text("正在读取模型…"))
+                                            .color(palette.muted)
+                                            .size(12.),
+                                    );
+                                } else if !pending && let Some(problem) = model_error {
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(language.text(problem))
+                                                .color(palette.warn)
+                                                .size(12.),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                if let Some(missing) = needs_reselect {
+                                    let message = language.format(
+                                        "模型「{model}」当前不可用，请重新选择模型。",
+                                        &[("model", missing)],
+                                    );
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(message).color(palette.warn).size(12.),
+                                        )
+                                        .wrap(),
+                                    );
+                                } else if conversation
+                                    && !pending
+                                    && !choices.is_empty()
+                                    && selected.is_none()
+                                {
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(language.text("请重新选择模型"))
+                                                .color(palette.warn)
+                                                .size(12.),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                ui.label(
+                                    RichText::new(language.text("模型"))
+                                        .color(palette.muted)
+                                        .size(12.),
+                                );
+                                let empty_choice = match self.mode {
+                                    ModelPickerMode::DefaultSession => Some(language.text("自动选择")),
+                                    ModelPickerMode::ScheduledTask => Some(default_label),
+                                    ModelPickerMode::Conversation { .. } => None,
+                                };
+                                let model_trigger = {
+                                    let mut atoms = egui::Atoms::new((
+                                        RichText::new(selected_label.as_str()).color(palette.ink),
+                                        Atom::grow(),
+                                    ));
+                                    atoms.push_right(Icon::Down.atom());
+                                    let button = Button::new(atoms)
+                                        .min_size(vec2(ui.available_width(), 30.))
+                                        .corner_radius(8)
+                                        .truncate()
+                                        .selected(dropdown_open)
+                                        .atom_ui(ui);
+                                    Icon::Down.paint_in(ui, &button, palette.muted);
+                                    button.response
+                                };
+                                if model_trigger.clicked() {
+                                    dropdown_open = !dropdown_open;
+                                }
+                                let popup_id = dropdown_id.with("popup");
+                                combo_popup_id = Some(popup_id);
+                                let screen = ui.ctx().content_rect();
+                                let space_below = (screen.bottom() - model_trigger.rect.bottom() - 16.).max(0.);
+                                let space_above = (model_trigger.rect.top() - screen.top() - 16.).max(0.);
+                                let open_up = space_below < 240. && space_above > space_below;
+                                let available_space = if open_up { space_above } else { space_below };
+                                let menu_height = available_space.clamp(160., 320.);
+                                let mut picked_model: Option<Option<String>> = None;
+                                if dropdown_open {
+                                    ui.ctx().set_sublayer(
+                                        ui.layer_id(),
+                                        egui::LayerId::new(egui::Order::Foreground, popup_id),
+                                    );
+                                }
+                                egui::Popup::menu(&model_trigger)
+                                    .id(popup_id)
+                                    .open_bool(&mut dropdown_open)
+                                    .align(if open_up {
+                                        egui::RectAlign::TOP_START
+                                    } else {
+                                        egui::RectAlign::BOTTOM_START
+                                    })
+                                    .gap(4.)
+                                    .width(model_trigger.rect.width())
+                                    .frame(popup(palette, Margin::same(6)))
+                                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                    .show(|ui| {
+                                        ui.set_width((model_trigger.rect.width() - 12.).max(140.));
+                                        egui::ScrollArea::vertical()
+                                            .id_salt(dropdown_id.with("scroll"))
+                                            .max_height(menu_height)
+                                            .min_scrolled_height(menu_height)
+                                            .auto_shrink([false, true])
+                                            .show(ui, |ui| {
+                                                ui.spacing_mut().item_spacing.y = 2.;
+                                                if let Some(label) = empty_choice
+                                                    && model_row(ui, label, self.model.is_none())
+                                                {
+                                                    picked_model = Some(None);
+                                                }
+                                                if let Some(id) = self.model.filter(|_| selected.is_none()) {
+                                                    let _ = model_row(ui, id, true);
+                                                }
+                                                for choice in choices {
+                                                    let active = self.model == Some(choice.id.as_str());
+                                                    if model_row(ui, &choice.label, active) {
+                                                        picked_model = Some(Some(choice.id.clone()));
+                                                    }
+                                                }
+                                            });
+                                    });
+                                if picked_model.is_some() {
+                                    dropdown_open = false;
+                                }
+                                if let Some(id) = picked_model
+                                    .filter(|id| !session_defaults || id.as_deref() != self.model)
+                                {
+                                    let retained_effort = selected_effort
+                                        .filter(|_| !(scheduled || session_defaults) || self.reasoning_effort.is_some())
+                                        .filter(|effort| {
+                                            choices.iter().any(|model| {
+                                                Some(&model.id) == id.as_ref()
+                                                    && model.reasoning_choice(Some(&effort.id)).is_some()
+                                            })
+                                        })
+                                        .map(|effort| effort.id.clone());
+                                    result.change = Some(ModelPickerChange::Model {
+                                        id,
+                                        retained_effort,
+                                    });
+                                }
+                                if let Some(model) = selected {
+                                    if let Some(effort) =
+                                        effort_track(ui, &model.reasoning_efforts, selected_effort)
+                                        && result.change.is_none()
+                                    {
+                                        result.change = Some(ModelPickerChange::Effort {
+                                            model: model.id.clone(),
+                                            effort: Some(effort.id.clone()),
+                                        });
+                                    }
+                                    if scheduled
+                                        && self.reasoning_effort.is_some()
+                                        && ui.button(language.text("使用默认强度")).clicked()
+                                        && result.change.is_none()
+                                    {
+                                        result.change = Some(ModelPickerChange::Effort {
+                                            model: model.id.clone(),
+                                            effort: None,
+                                        });
+                                    }
+                                }
+                            })
+                            .response
+                            .rect;
+                        let divider_x = left.right() + divider_gap * 0.5;
+                        let top = left.top().min(right.top());
+                        let bottom = left.bottom().max(right.bottom());
+                        ui.painter().vline(divider_x, top..=bottom, egui::Stroke::new(1., palette.line));
                     });
-                }
-                if let Some(model) = selected {
-                    if let Some(effort) =
-                        effort_track(ui, &model.reasoning_efforts, selected_effort)
-                        && result.change.is_none()
-                    {
-                        result.change = Some(ModelPickerChange::Effort {
-                            model: model.id.clone(),
-                            effort: Some(effort.id.clone()),
-                        });
-                    }
-                    if scheduled
-                        && self.reasoning_effort.is_some()
-                        && ui.button(language.text("使用默认强度")).clicked()
-                        && result.change.is_none()
-                    {
-                        result.change = Some(ModelPickerChange::Effort {
-                            model: model.id.clone(),
-                            effort: None,
-                        });
-                    }
                 }
                 if dropdown_open {
                     *footer_dropdown_open = false;
                 }
                 footer(ui, footer_dropdown_open);
-                if *footer_dropdown_open
-                    || matches!(result.change, Some(ModelPickerChange::Provider(_)))
+                if (*footer_dropdown_open
+                    || matches!(result.change, Some(ModelPickerChange::Provider(_))))
+                    && let Some(popup_id) = combo_popup_id
                 {
-                    egui::Popup::close_id(ui.ctx(), combo_popup_id);
+                    egui::Popup::close_id(ui.ctx(), popup_id);
                     dropdown_open = false;
                 }
             });
@@ -393,40 +494,58 @@ fn speed_button(ui: &mut Ui, fast: bool) -> bool {
     clicked
 }
 
-fn provider_buttons(ui: &mut Ui, provider: Provider) -> Option<Provider> {
+pub(super) fn provider_rail(
+    ui: &mut Ui,
+    scroll_id: egui::Id,
+    provider: Provider,
+    available_providers: &[Provider],
+    max_height: f32,
+) -> Option<Provider> {
     let palette = Palette::of(ui);
     let language = Language::in_ui(ui);
-    ui.label(
-        RichText::new(language.text("引擎"))
-            .color(palette.muted)
-            .size(12.),
-    );
-    ui.horizontal(|ui| {
-        let count = Provider::ALL.len() as f32;
-        let width = (ui.available_width() - (count - 1.) * ui.spacing().item_spacing.x) / count;
-        let mut chosen = None;
-        for option in Provider::ALL {
-            let active = option == provider;
-            let button = ui.add(
-                Button::new((
-                    provider_logo(ui, option),
-                    RichText::new(option.label()).size(12.).color(if active {
-                        palette.accent
-                    } else {
-                        palette.ink
-                    }),
-                ))
-                .min_size(vec2(width, 28.))
-                .truncate()
-                .selected(active),
-            );
-            if button.clicked() && !active {
-                chosen = Some(option);
+    let mut chosen = None;
+    egui::ScrollArea::vertical()
+        .id_salt(scroll_id)
+        .max_height(max_height)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            let width = ui.available_width();
+            ui.spacing_mut().item_spacing.y = 4.;
+            if !available_providers.contains(&provider) {
+                let text = RichText::new(format!("{} ({})", provider.label(), language.text("不可用")))
+                    .size(12.5)
+                    .color(palette.muted);
+                let atoms = egui::Atoms::new((provider_logo(ui, provider), text, Atom::grow()));
+                ui.add_enabled(
+                    false,
+                    Button::new(atoms)
+                        .min_size(vec2(width, 30.))
+                        .corner_radius(8)
+                        .truncate()
+                        .selected(true),
+                );
             }
-        }
-        chosen
-    })
-    .inner
+            for &option in available_providers {
+                let active = option == provider;
+                let text = RichText::new(option.label()).size(12.5).color(if active {
+                    palette.accent
+                } else {
+                    palette.ink
+                });
+                let atoms = egui::Atoms::new((provider_logo(ui, option), text, Atom::grow()));
+                let button = ui.add(
+                    Button::new(atoms)
+                        .min_size(vec2(width, 30.))
+                        .corner_radius(8)
+                        .truncate()
+                        .selected(active),
+                );
+                if button.clicked() && !active {
+                    chosen = Some(option);
+                }
+            }
+        });
+    chosen
 }
 
 pub(super) fn model_row(ui: &mut Ui, label: &str, selected: bool) -> bool {

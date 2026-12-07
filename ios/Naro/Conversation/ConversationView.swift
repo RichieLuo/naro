@@ -1266,7 +1266,7 @@ struct ConversationView: View {
         let status = waiting ? (steering ? "正在引导" : "队列中") : (steering ? "引导未确认" : "未发送")
         let entryProvider = entry["provider"].optionalString ?? model.activeRunProvider
         let entryModel = entry["model"].optionalString
-        let canSteer = entryProvider == model.activeRunProvider
+        let canSteer = entryProvider != "grok" && entryProvider == model.activeRunProvider
         let detail = [
             SessionInventory.providerName(entryProvider),
             entryModel,

@@ -144,6 +144,14 @@ pub(crate) fn classify_intent(
             timeout,
             cancel,
         ),
+        Provider::Grok => grok::generate_structured_with_usage(
+            model,
+            &instructions,
+            output_schema,
+            &input,
+            timeout,
+            cancel,
+        ),
     };
     let duration_ms = started.elapsed().as_millis() as u64;
     match output {

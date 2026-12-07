@@ -1,4 +1,4 @@
-use super::{Approval, RunSummary, Service, Snapshot, Status};
+use super::{Approval, QuestionRequest, RunSummary, Service, Snapshot, Status};
 use crate::{
     engine::{
         self, Message, Provider, Role, Transcript,
@@ -28,6 +28,7 @@ pub fn provider_key(provider: Provider) -> &'static str {
         Provider::Codex => "codex",
         Provider::Claude => "claude",
         Provider::Antigravity => "antigravity",
+        Provider::Grok => "grok",
     }
 }
 
@@ -36,6 +37,7 @@ pub fn parse_provider(value: &str) -> Option<Provider> {
         "codex" => Some(Provider::Codex),
         "claude" => Some(Provider::Claude),
         "antigravity" => Some(Provider::Antigravity),
+        "grok" => Some(Provider::Grok),
         _ => None,
     }
 }
@@ -106,6 +108,8 @@ pub struct NaroConversation {
 pub struct WorkspaceSnapshot {
     pub projects: Vec<NaroProject>,
     pub conversations: Vec<NaroConversation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_engines: Option<Vec<Provider>>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -217,8 +221,10 @@ pub struct SessionAttention {
     pub unread_reply: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unread_error: Option<AttentionError>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_approval: Option<AttentionApproval>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_question: Option<AttentionQuestion>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -231,6 +237,16 @@ pub struct AttentionError {
 pub struct AttentionApproval {
     pub run_id: String,
     pub approval_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct AttentionQuestion {
+    pub run_id: String,
+    pub question_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -242,7 +258,35 @@ pub struct AttentionRead {
 }
 
 impl SessionAttention {
-    pub(super) fn for_approval(run: &RunSummary, approval: &Approval) -> Self {
+    pub(super) fn for_pending(
+        run: &RunSummary,
+        approval: Option<&Approval>,
+        question: Option<&QuestionRequest>,
+    ) -> Self {
+        let pending_approval = approval.map(|approval| {
+            let title = approval.title.trim();
+            AttentionApproval {
+                run_id: run.id.clone(),
+                approval_id: approval.id.clone(),
+                title: (!title.is_empty()).then(|| title.to_owned()),
+            }
+        });
+        let pending_question = question.map(|question| {
+            let prompt = question.questions.first().and_then(|item| {
+                let text = item.text.trim();
+                if !text.is_empty() {
+                    Some(text.to_owned())
+                } else {
+                    let header = item.header.trim();
+                    (!header.is_empty()).then(|| header.to_owned())
+                }
+            });
+            AttentionQuestion {
+                run_id: run.id.clone(),
+                question_id: question.id.clone(),
+                prompt,
+            }
+        });
         Self {
             conversation_id: run.conversation_id.clone(),
             provider: run.provider,
@@ -250,10 +294,8 @@ impl SessionAttention {
             title: run.title.clone(),
             unread_reply: None,
             unread_error: None,
-            pending_approval: Some(AttentionApproval {
-                run_id: run.id.clone(),
-                approval_id: approval.id.clone(),
-            }),
+            pending_approval,
+            pending_question,
         }
     }
 }
@@ -547,6 +589,7 @@ impl Service {
         Ok(WorkspaceSnapshot {
             projects,
             conversations,
+            available_engines: Some(crate::engine::available_providers()),
         })
     }
 
@@ -1793,6 +1836,7 @@ impl Service {
                     unread_reply: row.get(4).map_err(|_| DB_ERROR)?,
                     unread_error,
                     pending_approval: None,
+                    pending_question: None,
                 },
             );
         }

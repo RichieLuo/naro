@@ -25,6 +25,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
+private const val tokenUsagePage = 0
+private const val accountQuotaPage = 1
+
 @Composable
 internal fun UsageScreen(api: NaroApi, initial: String, onBack: () -> Unit) {
     val p = NaroTheme.colors
@@ -37,13 +40,21 @@ internal fun UsageScreen(api: NaroApi, initial: String, onBack: () -> Unit) {
     val scope = rememberCoroutineScope()
     val prefs = LocalContext.current.getSharedPreferences("naro.quota-reset", Context.MODE_PRIVATE)
     val key = api.cacheScope
-    var page by rememberSaveable { mutableIntStateOf(0) }
+    var page by rememberSaveable { mutableIntStateOf(accountQuotaPage) }
     var period by rememberSaveable { mutableIntStateOf(0) }
+    val availableProviders = api.activeEngines
     var engine by rememberSaveable {
         mutableIntStateOf(sidebarProviders.indexOf(initial).coerceAtLeast(0))
     }
+    LaunchedEffect(availableProviders) {
+        val current = sidebarProviders.getOrNull(engine)
+        if (availableProviders.isNotEmpty() && current !in availableProviders) {
+            val next = sidebarProviders.indexOf(availableProviders.first())
+            if (next >= 0) engine = next
+        }
+    }
     val provider = sidebarProviders[engine]
-    val endpoint = if (page == 0) "/api/usage" else "/api/quotas/$provider"
+    val endpoint = if (page == tokenUsagePage) "/api/usage" else "/api/quotas/$provider"
     val cache = remember(api, key) {
         mutableStateMapOf<String, UsageSnapshot>().apply { putAll(api.cachedUsageReports(key)) }
     }
@@ -58,8 +69,9 @@ internal fun UsageScreen(api: NaroApi, initial: String, onBack: () -> Unit) {
     var notice by remember { mutableStateOf("") }
     val foreground = LocalAppActive.current
     val codexResetting = endpoint == "/api/quotas/codex" && resetting
-    LaunchedEffect(api, key, endpoint, refresh, foreground, codexResetting) {
+    LaunchedEffect(api, key, endpoint, refresh, foreground, codexResetting, availableProviders) {
         if (!foreground || codexResetting) return@LaunchedEffect
+        if (page == accountQuotaPage && availableProviders.isEmpty()) return@LaunchedEffect
         val force = refresh != handledRefresh
         handledRefresh = refresh
         // A shared request may have finished while this view was inactive.
@@ -98,7 +110,7 @@ internal fun UsageScreen(api: NaroApi, initial: String, onBack: () -> Unit) {
                 val codex = "/api/quotas/codex"
                 val outdated = api.invalidateCodexQuota(key)
                 if (outdated == null) cache.remove(codex) else cache[codex] = outdated
-                if (page == 1 && sidebarProviders[engine] == "codex") refresh++
+                if (page == accountQuotaPage && sidebarProviders[engine] == "codex") refresh++
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -126,14 +138,18 @@ internal fun UsageScreen(api: NaroApi, initial: String, onBack: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             ToolCard {
-                ToolSegments(listOf(tr("Token 用量"), tr("账号额度")), page) { page = it }
-                if (page == 0)
+                val tabs = listOf(accountQuotaPage to tr("账号额度"), tokenUsagePage to tr("Token 用量"))
+                ToolSegments(tabs.map { it.second }, tabs.indexOfFirst { it.first == page }) {
+                    page = tabs[it].first
+                }
+                if (page == tokenUsagePage)
                     ToolSegments(listOf(tr("最近 24 小时"), tr("最近 7 天"), tr("最近 30 天")), period) {
                         period = it
                     }
                 else
-                    EngineSegments(provider, quota = true) {
-                        engine = sidebarProviders.indexOf(it)
+                    EngineSegments(provider, quota = true, providers = availableProviders) {
+                        val next = sidebarProviders.indexOf(it)
+                        if (next >= 0) engine = next
                     }
             }
             if (error.isNotEmpty()) Text(error, color = p.danger)
@@ -152,7 +168,7 @@ internal fun UsageScreen(api: NaroApi, initial: String, onBack: () -> Unit) {
                         strokeWidth = 2.dp,
                     )
                 }
-            if (report != null && page == 0) {
+            if (report != null && page == tokenUsagePage) {
                 val window =
                     report.toolObjects("windows").firstOrNull {
                         it.toolString("period") == listOf("24h", "7d", "30d")[period]
@@ -348,5 +364,6 @@ private fun engineColor(id: String) =
     when (id) {
         "codex" -> NaroTheme.colors.green
         "claude" -> Color(0xffe59342)
+        "grok" -> Color(0xff8972be)
         else -> Color(0xff3287d2)
     }

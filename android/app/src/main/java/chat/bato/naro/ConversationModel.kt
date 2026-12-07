@@ -42,13 +42,14 @@ internal fun chatJson(vararg pairs: Pair<String, Any?>) =
 
 internal fun segmentChat(value: String): String = Uri.encode(value)
 
-internal val chatEngines = listOf("codex", "claude", "antigravity")
+internal val chatEngines = listOf("codex", "claude", "antigravity", "grok")
 
 internal fun chatEngine(id: String) =
     when (id) {
         "codex" -> "Codex"
         "claude" -> "Claude Code"
         "antigravity" -> "Antigravity"
+        "grok" -> "Grok Build"
         else -> id
     }
 
@@ -156,8 +157,20 @@ internal data class NewSessionDefaults(
 internal fun JSONObject?.availableChatModels() =
     rows("models").filter { it.s("id").isNotBlank() && !it.s("id").equals("default", true) }
 
-internal suspend fun NaroApi.chatModelCatalog(provider: String, refresh: Boolean = false): JSONObject =
-    get("/api/models/$provider?settings=true" + if (refresh) "&refresh=true" else "")
+internal suspend fun NaroApi.chatModelCatalog(provider: String, refresh: Boolean = false): JSONObject {
+    val catalog = get("/api/models/$provider?settings=true" + if (refresh) "&refresh=true" else "")
+    if (provider == "grok") {
+        val order = listOf("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "ultracode")
+        for (model in catalog.rows("models")) {
+            val efforts = model.rows("reasoning_efforts")
+            if (efforts.size < 2) continue
+            model.put("reasoning_efforts", JSONArray(efforts.sortedBy { choice ->
+                order.indexOf(choice.s("id")).takeIf { it >= 0 } ?: order.size
+            }))
+        }
+    }
+    return catalog
+}
 
 private val welcomeGreetings = listOf(
     "想让什么跑起来？",
@@ -962,7 +975,7 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
         if (msg.runId.isNotEmpty()) {
             val active = snapshot.s("provider").ifBlank { snapshot.s("active_provider").ifBlank { baseProvider } }
             val mode =
-                if (behavior == "steer" && msg.engine == active && !msg.draft.withdrawn) "steer"
+                if (behavior == "steer" && msg.engine != "grok" && msg.engine == active && !msg.draft.withdrawn) "steer"
                 else "queue"
             body.put("mode", mode)
             if (mode == "queue") body.put("options", msg.options)

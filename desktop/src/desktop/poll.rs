@@ -2,6 +2,9 @@ use super::*;
 
 impl Desktop {
     pub(super) fn poll(&mut self, ctx: &egui::Context) {
+        for target in self.notifications.drain_clicked() {
+            self.open_notification_target(ctx, target);
+        }
         while let Ok((workspace, event)) = self.inbox.try_recv() {
             match event {
                 Update::Submitted(message_id, result) => self.finish_submission(message_id, result),
@@ -271,6 +274,7 @@ impl Desktop {
                             entry.unread_reply.is_some()
                                 || entry.unread_error.is_some()
                                 || entry.pending_approval.is_some()
+                                || entry.pending_question.is_some()
                         });
                     } else {
                         self.attention_read_retry = Instant::now() + Duration::from_millis(1500);
@@ -464,6 +468,25 @@ impl Desktop {
                             self.workspace_archive_loaded |= includes_archived;
                             self.projects = snapshot.projects;
                             self.conversations = snapshot.conversations;
+                            self.available_engines = snapshot.available_engines;
+                            if let Some(available) = &self.available_engines
+                                && let Some(&first) = available.first()
+                            {
+                                if !available.contains(&self.quota_provider) {
+                                    self.quota_provider = first;
+                                }
+                                if self.view.id.is_none()
+                                    && !self.view.busy()
+                                    && !available.contains(&self.view.target_provider)
+                                {
+                                    self.view.target_provider = first;
+                                }
+                                if let Some(state) = &mut self.cli_import
+                                    && !available.contains(&state.provider)
+                                {
+                                    state.provider = first;
+                                }
+                            }
                             self.merge_confirmed_local_conversations();
                             self.conversation_search.query.clear();
                         }
@@ -924,6 +947,20 @@ impl Desktop {
             .active_attention()
             .and_then(|entry| entry.unread_reply.clone());
         self.attention = activity.attention;
+        let conversation_visible = ctx
+            .input(|input| input.focused && input.viewport().minimized != Some(true))
+            && self.settings_page.is_none()
+            && !self.scheduled_tasks.open
+            && !self.pair_dialog
+            && !self.quota_dialog
+            && !self.privacy_dialog;
+        let view = &self.view;
+        self.notifications.process_attention(
+            self.notification_settings,
+            self.language,
+            &self.attention,
+            |entry| conversation_visible && Self::matches_attention_view(view, entry),
+        );
         let new_reply = self
             .active_attention()
             .and_then(|entry| entry.unread_reply.as_ref());

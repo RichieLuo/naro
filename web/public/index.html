@@ -31,7 +31,7 @@
   </svg>
   <section class="gate" id="gate">
     <form class="pair-card" id="pair-form">
-      <img src="/icons/192.png" width="60" height="60" alt="">
+      <img class="naro-brand" src="/icons/192.png" width="60" height="60" alt="">
       <h1>Naro</h1>
       <p id="pair-instructions">扫描电脑「设备连接」中的二维码，或输入配对码。</p>
 
@@ -93,7 +93,7 @@
       <div class="rail-resizer" id="rail-resizer" role="separator" tabindex="0" aria-orientation="vertical"
         aria-controls="rail" aria-label="调整侧栏宽度" title="调整侧栏宽度" data-i18n-attrs="aria-label title"></div>
       <div class="brand">
-        <img src="/icons/192.png" width="34" height="34" alt="">
+        <img class="naro-brand" src="/icons/192.png" width="34" height="34" alt="">
         <div>Naro</div>
         <div class="sidebar-actions" id="sidebar-actions" data-naro-glass-group>
           <button id="new-chat" class="new-chat" type="button" aria-label="新建会话" data-i18n-attrs="aria-label"><span class="plus-mark" aria-hidden="true"></span><span class="new-chat-label" data-i18n>新建会话</span></button>
@@ -140,7 +140,7 @@
       </div>
       <footer class="rail-footer">
         <div class="rail-actions">
-          <a class="rail-action" id="open-quota" href="#usage">
+          <a class="rail-action" id="open-quota" href="#quota">
             <svg class="rail-action-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M3.25 13V8.75M8 13V3.25M12.75 13V6.25"/>
             </svg>
@@ -225,7 +225,7 @@
             </div>
             <div class="column">
               <section class="welcome" id="new-view">
-                <img src="/icons/192.png" width="52" height="52" alt="">
+                <img class="naro-brand" src="/icons/192.png" width="52" height="52" alt="">
                 <h1 id="welcome-greeting"></h1>
               </section>
               <p class="notice" id="history-notice" role="status" hidden></p>
@@ -347,7 +347,7 @@
       <header class="topbar page-topbar">
         <button class="page-back" id="back-quota" data-naro-glass-button type="button"><span class="chevron" aria-hidden="true"></span><span data-i18n>返回会话</span></button>
         <h1 id="quota-heading" tabindex="-1" data-i18n>用量</h1>
-        <button class="icon refresh-button" id="refresh-quota" data-naro-glass-button type="button" aria-label="刷新用量" title="刷新用量">
+        <button class="icon refresh-button" id="refresh-quota" data-naro-glass-button type="button" aria-label="刷新额度" title="刷新额度">
           <svg class="refresh-mark" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M16.5 8a6.8 6.8 0 0 0-11.3-2.8L3.5 7M3.5 3.5V7H7M3.5 12a6.8 6.8 0 0 0 11.3 2.8l1.7-1.8M16.5 16.5V13H13"/>
           </svg>
@@ -356,10 +356,10 @@
       <div class="quota-scroll" id="quota-scroll">
         <div class="quota-content">
           <div class="usage-tabs" id="usage-tabs" role="tablist" aria-label="用量" data-i18n-attrs="aria-label">
-            <button class="provider-choice" id="shows-token-usage" type="button" role="tab" data-usage-section="tokens" aria-controls="token-usage" aria-selected="true"><span class="usage-tab-highlight" aria-hidden="true"></span><span data-i18n>Token 用量</span></button>
-            <button class="provider-choice" id="shows-account-quota" type="button" role="tab" data-usage-section="quota" aria-controls="account-quota" aria-selected="false" tabindex="-1"><span class="usage-tab-highlight" aria-hidden="true"></span><span data-i18n>账号额度</span></button>
+            <button class="provider-choice" id="shows-account-quota" type="button" role="tab" data-usage-section="quota" aria-controls="account-quota" aria-selected="true"><span class="usage-tab-highlight" aria-hidden="true"></span><span data-i18n>账号额度</span></button>
+            <button class="provider-choice" id="shows-token-usage" type="button" role="tab" data-usage-section="tokens" aria-controls="token-usage" aria-selected="false" tabindex="-1"><span class="usage-tab-highlight" aria-hidden="true"></span><span data-i18n>Token 用量</span></button>
           </div>
-          <div id="token-usage" role="tabpanel" aria-labelledby="shows-token-usage">
+          <div id="token-usage" role="tabpanel" aria-labelledby="shows-token-usage" hidden>
             <div class="engine-grid quota-engines" id="token-periods" role="group" aria-label="统计时段" data-i18n-attrs="aria-label">
               <button class="provider-choice" type="button" value="24h" aria-pressed="true" data-i18n>最近 24 小时</button>
               <button class="provider-choice" type="button" value="7d" aria-pressed="false" data-i18n>最近 7 天</button>
@@ -370,8 +370,8 @@
             <div class="token-details" id="token-details"></div>
             <p class="token-scope" data-i18n>统计所连接电脑上的 CLI 历史。输入含缓存读取和写入。</p>
           </div>
-          <div id="account-quota" role="tabpanel" aria-labelledby="shows-account-quota" hidden>
-            <div class="engine-grid quota-engines" id="quota-engines" role="group" aria-label="选择额度引擎" data-i18n-attrs="aria-label"></div>
+          <div id="account-quota" role="tabpanel" aria-labelledby="shows-account-quota">
+            <div class="quota-engines" id="quota-engines"></div>
             <p class="token-scope" id="quota-updated" hidden></p>
             <p class="rail-notice" id="quota-status" role="status" hidden></p>
             <div class="quota-details" id="quota-details"></div>
@@ -490,9 +490,6 @@
             </button>
             <div class="settings-options" id="default-session-engine-options" role="listbox" aria-labelledby="default-session-engine-label" hidden>
               <div class="picker-option" id="default-session-engine-automatic" role="option" data-value="" aria-selected="true" data-i18n>自动选择</div>
-              <div class="picker-option" id="default-session-engine-codex" role="option" data-value="codex" data-provider="codex" aria-selected="false">Codex</div>
-              <div class="picker-option" id="default-session-engine-claude" role="option" data-value="claude" data-provider="claude" aria-selected="false">Claude Code</div>
-              <div class="picker-option" id="default-session-engine-antigravity" role="option" data-value="antigravity" data-provider="antigravity" aria-selected="false">Antigravity</div>
             </div>
           </div>
         </div>
@@ -548,7 +545,7 @@
         <div class="settings-field">
           <label data-i18n>任务模型路由</label>
           <button class="secondary account-action" id="settings-routing" type="button" aria-haspopup="dialog" aria-controls="routing-dialog" data-i18n>配置路由组</button>
-          <p data-i18n>按意图或事件在 Codex、Claude Code 和 Antigravity 之间自动选择本轮执行模型。可在会话模型面板单独开关。</p>
+          <p data-i18n>按意图或事件自动选择本轮执行模型。可在会话模型面板单独开关。</p>
         </div>
       </section>
       <section class="settings-group" id="account-settings-group" aria-labelledby="privacy-settings-heading">

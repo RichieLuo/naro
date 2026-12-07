@@ -57,6 +57,7 @@ struct JSON: Codable, Equatable, Sendable, ExpressibleByNilLiteral, ExpressibleB
     var int: Int { optionalInt ?? 0 }
     var double: Double { optionalDouble ?? 0 }
     var array: [JSON] { if case .list(let items) = value { return items }; return [] }
+    var optionalArray: [JSON]? { if case .list(let items) = value { return items }; return nil }
     var object: [String: JSON] { if case .record(let fields) = value { return fields }; return [:] }
 
     subscript(_ key: String) -> JSON { object[key] ?? .null }

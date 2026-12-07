@@ -216,15 +216,20 @@ struct FileMarkup {
         }
     }
 
-    private static func link(_ href: String) -> URL? {
-        if href.hasPrefix("/api/file-previews/") || href.hasPrefix("/api/previews/") {
-            let kind = href.hasPrefix("/api/file-previews/") ? "file" : "image"
-            let key = href.split(separator: "/").last ?? ""
-            guard key.utf8.count == 64, key.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
-                return nil
-            }
-            return URL(string: "naro-preview://" + kind + href)
+    static func previewURL(_ href: String) -> URL? {
+        let file = "/api/file-previews/"
+        let image = "/api/previews/"
+        let prefix = href.hasPrefix(file) ? file : image
+        guard href.hasPrefix(prefix) else { return nil }
+        let key = href.dropFirst(prefix.count)
+        guard key.utf8.count == 64, key.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+            return nil
         }
+        return URL(string: "naro-preview://" + (prefix == file ? "file" : "image") + href)
+    }
+
+    private static func link(_ href: String) -> URL? {
+        if let url = previewURL(href) { return url }
         guard let components = URLComponents(string: href), let scheme = components.scheme,
               ["http", "https"].contains(scheme.lowercased()), components.host != nil,
               components.user == nil, components.password == nil else { return nil }

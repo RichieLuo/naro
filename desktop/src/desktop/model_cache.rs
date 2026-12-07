@@ -55,11 +55,14 @@ impl ModelCatalogCache {
         let mut cache: Self = storage
             .and_then(|storage| eframe::get_value(storage, MODEL_CATALOG_STORAGE_KEY))
             .unwrap_or_default();
-        for entry in cache.scopes.values_mut().flat_map(HashMap::values_mut) {
+        for (&provider, entry) in cache.scopes.values_mut().flat_map(HashMap::iter_mut) {
             entry.catalog = entry
                 .serialized
                 .as_deref()
                 .and_then(|json| remote::decode_model_catalog(json).ok());
+            if provider == Provider::Grok && let Some(catalog) = &mut entry.catalog {
+                catalog.sort_grok_efforts();
+            }
             // Canonicalize once, rather than decoding persisted JSON on every opening.
             entry.serialized = entry
                 .catalog
@@ -141,7 +144,10 @@ impl ModelCatalogCache {
         }
         let request = entry.request.take()?;
         match result {
-            Ok(catalog) => {
+            Ok(mut catalog) => {
+                if provider == Provider::Grok {
+                    catalog.sort_grok_efforts();
+                }
                 entry.error = None;
                 let serialized = serde_json::to_string(&catalog).ok()?;
                 if entry.serialized.as_ref() == Some(&serialized) {

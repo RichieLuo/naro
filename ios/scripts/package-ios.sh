@@ -39,7 +39,8 @@ mv "$app" "$staging/Payload/Naro.app"
 ditto -c -k --norsrc --keepParent "$staging/Payload" "$staging/Naro.ipa"
 
 output=$(mktemp -d "$packages/naro.XXXXXX")
-ipa="$output/Naro-$version-$build-unsigned.ipa"
+timestamp=$(date +%Y%m%d%H%M%S)
+ipa="$output/Naro-$version-$build-unsigned-$timestamp.ipa"
 mv "$staging/Naro.ipa" "$ipa"
 printf 'IPA: %s\n' "$ipa" >&2
 

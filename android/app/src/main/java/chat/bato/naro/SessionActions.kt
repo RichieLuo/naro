@@ -379,7 +379,7 @@ private fun SessionContextSheet(
                 Text(context.toolString(field).ifBlank { tr("引擎未报告") })
             }
         }
-        if (!busy && target.provider != "antigravity") {
+        if (!busy && target.provider in listOf("codex", "claude")) {
             ToolAction(tr("压缩上下文"), !loadingContext) {
                 close()
                 onCommand("/compact")

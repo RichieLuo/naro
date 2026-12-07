@@ -13,6 +13,7 @@ mod input;
 #[cfg(target_os = "macos")]
 mod macos;
 mod markdown;
+mod notifications;
 mod remote;
 mod style;
 mod syntax;
@@ -73,12 +74,23 @@ pub fn run(service: Service, gateway: Gateway, startup: update::Startup) -> efra
     let brand_bytes = include_bytes!("../assets/narolink-macos.png");
     #[cfg(not(target_os = "windows"))]
     let brand_bytes = include_bytes!("../../web/public/icons/192.png");
+    #[cfg(target_os = "windows")]
+    let dark_brand_bytes = include_bytes!("../assets/naro-brand-dark-windows.png");
+    #[cfg(not(target_os = "windows"))]
+    let dark_brand_bytes = include_bytes!("../../web/public/icons/brand-dark.png");
     let logo = image::load_from_memory(brand_bytes)
         .expect("bundled Naro logo")
         .into_rgba8();
     let brand = egui::ColorImage::from_rgba_unmultiplied(
         [logo.width() as usize, logo.height() as usize],
         logo.as_raw(),
+    );
+    let dark_logo = image::load_from_memory(dark_brand_bytes)
+        .expect("bundled dark Naro logo")
+        .into_rgba8();
+    let dark_brand = egui::ColorImage::from_rgba_unmultiplied(
+        [dark_logo.width() as usize, dark_logo.height() as usize],
+        dark_logo.as_raw(),
     );
     // eframe sets the Dock icon at runtime, including when Naro runs outside an app bundle.
     #[cfg(target_os = "macos")]
@@ -123,9 +135,12 @@ pub fn run(service: Service, gateway: Gateway, startup: update::Startup) -> efra
             #[cfg(target_os = "macos")]
             macos::install_ime_workaround(cc);
             style::setup(&cc.egui_ctx);
-            let brand = cc
-                .egui_ctx
-                .load_texture("narolink", brand, Default::default());
+            let brand = BrandTextures {
+                light: cc.egui_ctx.load_texture("narolink", brand, Default::default()),
+                dark: cc
+                    .egui_ctx
+                    .load_texture("naro-brand-dark", dark_brand, Default::default()),
+            };
             let mut app = Desktop::new(
                 service,
                 gateway,
@@ -284,6 +299,9 @@ struct Desktop {
     appearance: style::Appearance,
     show_effort_text: bool,
     send_mode: SendMode,
+    notification_settings: notifications::NotificationSettings,
+    notification_settings_dirty: bool,
+    notifications: notifications::NotificationCenter,
     epoch: u64,
     folder: PathBuf,
     search: String,
@@ -301,6 +319,7 @@ struct Desktop {
     quota_dialog: bool,
     showing_account_quota: bool,
     quota_provider: Provider,
+    available_engines: Option<Vec<Provider>>,
     usage_cache: UsageCache,
     token_period: UsagePeriod,
     codex_quota_reset: CodexQuotaReset,
@@ -345,9 +364,24 @@ struct Desktop {
     #[cfg(not(target_os = "macos"))]
     attachment_picker: Option<(egui::Id, egui_file_dialog::FileDialog)>,
     thumbnails: thumbnails::Thumbnails,
-    brand: egui::TextureHandle,
+    brand: BrandTextures,
     #[cfg(target_os = "windows")]
     windows_title_bar: Option<Rc<windows::TitleBar>>,
+}
+
+struct BrandTextures {
+    light: egui::TextureHandle,
+    dark: egui::TextureHandle,
+}
+
+impl BrandTextures {
+    fn texture_id(&self, ui: &egui::Ui) -> egui::TextureId {
+        if ui.visuals().dark_mode {
+            self.dark.id()
+        } else {
+            self.light.id()
+        }
+    }
 }
 
 impl Desktop {
@@ -355,7 +389,7 @@ impl Desktop {
         service: Service,
         gateway: Gateway,
         cc: &eframe::CreationContext<'_>,
-        brand: egui::TextureHandle,
+        brand: BrandTextures,
         clipboard: Rc<input::ComposerClipboard>,
         updates: DesktopUpdates,
         restart: Rc<Cell<Option<update::Restart>>>,
@@ -384,6 +418,11 @@ impl Desktop {
         let models = model_catalogs.catalogs(&ModelCatalogScope::Local);
         let scheduler = crate::scheduler::Scheduler::start(service.clone());
         let scheduler_error = scheduler.as_ref().err().cloned();
+        let initial_available_engines = engine::available_providers();
+        let initial_provider = initial_available_engines
+            .first()
+            .copied()
+            .unwrap_or(Provider::Codex);
         let mut app = Self {
             service,
             scheduler: scheduler.ok(),
@@ -431,7 +470,7 @@ impl Desktop {
             permission_serial: 0,
             recent_run: None,
             title_revision: 0,
-            view: View::new(Provider::Codex),
+            view: View::new(initial_provider),
             next_welcome_greeting: cc
                 .storage
                 .and_then(|storage| eframe::get_value(storage, "next_welcome_greeting"))
@@ -479,6 +518,14 @@ impl Desktop {
                 .storage
                 .and_then(|storage| eframe::get_value(storage, "send_mode"))
                 .unwrap_or_default(),
+            notification_settings: cc
+                .storage
+                .and_then(|storage| {
+                    eframe::get_value(storage, notifications::NOTIFICATION_SETTINGS_KEY)
+                })
+                .unwrap_or_default(),
+            notification_settings_dirty: false,
+            notifications: notifications::NotificationCenter::new(cc),
             epoch: 0,
             folder: cc
                 .storage
@@ -498,8 +545,9 @@ impl Desktop {
             device_tab: ui::DeviceTab::default(),
             pairing_qr: None,
             quota_dialog: false,
-            showing_account_quota: false,
-            quota_provider: Provider::Codex,
+            showing_account_quota: true,
+            quota_provider: initial_provider,
+            available_engines: Some(initial_available_engines),
             usage_cache: UsageCache::restore(cc.storage),
             token_period: UsagePeriod::default(),
             codex_quota_reset: CodexQuotaReset::default(),
@@ -602,12 +650,23 @@ impl eframe::App for Desktop {
         self.clipboard.editor.set(None);
         self.language.apply(ctx);
         self.paint(ctx);
-        if (self.model_catalogs.dirty || self.usage_cache.dirty || self.sidebar_pins_dirty)
+        if (self.model_catalogs.dirty
+            || self.usage_cache.dirty
+            || self.sidebar_pins_dirty
+            || self.notification_settings_dirty)
             && let Some(storage) = frame.storage_mut()
         {
             self.model_catalogs.persist(storage);
             self.usage_cache.persist(storage);
             self.persist_sidebar_pins(storage);
+            if self.notification_settings_dirty {
+                eframe::set_value(
+                    storage,
+                    notifications::NOTIFICATION_SETTINGS_KEY,
+                    &self.notification_settings,
+                );
+                self.notification_settings_dirty = false;
+            }
             storage.flush();
         }
     }
@@ -623,6 +682,12 @@ impl eframe::App for Desktop {
         let effort_display = if self.show_effort_text { "text" } else { "color" };
         storage.set_string("effort_display", effort_display.to_owned());
         eframe::set_value(storage, "send_mode", &self.send_mode);
+        eframe::set_value(
+            storage,
+            notifications::NOTIFICATION_SETTINGS_KEY,
+            &self.notification_settings,
+        );
+        self.notification_settings_dirty = false;
         eframe::set_value(storage, "new_session_defaults", &self.new_session_defaults);
         eframe::set_value(storage, "next_welcome_greeting", &self.next_welcome_greeting);
         let (preferences, folder) = match &self.local_view {

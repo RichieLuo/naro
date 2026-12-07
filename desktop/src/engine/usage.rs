@@ -100,7 +100,7 @@ pub struct UsageReport {
 pub struct UsageWindow {
     pub period: UsagePeriod,
     pub total: Option<TokenCounts>,
-    pub providers: [ProviderUsage; 3],
+    pub providers: Vec<ProviderUsage>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -182,19 +182,23 @@ impl UsageCache {
         self.collect(now, Provider::ALL.map(roots))
     }
 
-    fn collect(&mut self, now: i64, roots: [Vec<PathBuf>; 3]) -> UsageReport {
+    fn collect(&mut self, now: i64, roots: [Vec<PathBuf>; Provider::ALL.len()]) -> UsageReport {
         let mut visited = HashSet::new();
-        let scans: [Totals; 3] = std::array::from_fn(|index| {
+        let scans: [_; Provider::ALL.len()] = std::array::from_fn(|index| {
             self.scan(Provider::ALL[index], &roots[index], now, &mut visited)
         });
         self.files.retain(|path, _| visited.contains(path));
         UsageReport {
             windows: std::array::from_fn(|index| {
-                let providers = std::array::from_fn(|i| ProviderUsage {
-                    provider: Provider::ALL[i],
-                    counts: scans[i].windows[index],
-                    partial: scans[i].partial,
-                });
+                let providers: Vec<_> = Provider::ALL
+                    .into_iter()
+                    .zip(&scans)
+                    .map(|(provider, scan)| ProviderUsage {
+                        provider,
+                        counts: scan.windows[index],
+                        partial: scan.partial,
+                    })
+                    .collect();
                 let mut total = None;
                 for counts in providers.iter().filter_map(|provider| provider.counts) {
                     total.get_or_insert_with(TokenCounts::default).add(counts);
@@ -215,7 +219,7 @@ impl UsageCache {
         now: i64,
         visited: &mut HashSet<PathBuf>,
     ) -> Totals {
-        // Keep all three scans within the relay's request timeout. Codex rollouts
+        // Keep the scans within the relay's request timeout. Codex rollouts
         // tend to be larger because they also contain tool output.
         let budget = if provider == Provider::Codex { 12 } else { 6 };
         let deadline = Instant::now() + Duration::from_secs(budget);
@@ -280,6 +284,7 @@ fn roots(provider: Provider) -> Vec<PathBuf> {
             vec![codex.join("sessions"), codex.join("archived_sessions")]
         }
         Provider::Claude => super::claude::projects().into_iter().collect(),
+        Provider::Grok => vec![super::grok::home().join("sessions")],
         Provider::Antigravity => std::env::var_os("ANTIGRAVITY_DATA_DIR")
             .filter(|path| !path.is_empty())
             .map(|path| vec![PathBuf::from(path).join("conversations")])
@@ -334,6 +339,7 @@ impl Discover {
                 }
                 Provider::Claude => extension == Some("jsonl"),
                 Provider::Antigravity => matches!(extension, Some("db" | "pb")),
+                Provider::Grok => entry.file_name() == "updates.jsonl",
             };
             if kind.is_file() && accepted {
                 match FileVersion::read(&path, self.provider) {
@@ -424,6 +430,7 @@ fn read_jsonl(path: &Path, provider: Provider, deadline: Instant) -> Result<Read
         if relevant && let Ok(row) = serde_json::from_slice::<Value>(&line) {
             let record = match provider {
                 Provider::Codex => codex.record(&row),
+                Provider::Grok => grok_record(&row),
                 _ => claude_record(&row),
             };
             usage.records.extend(record);
@@ -443,6 +450,34 @@ fn request_id(value: &Value) -> Option<RecordId> {
         .as_str()
         .filter(|id| !id.is_empty() && id.len() <= 512)?;
     Some(RecordId::Request(id.to_owned()))
+}
+
+fn grok_record(row: &Value) -> Option<Record> {
+    let update = &row["params"]["update"];
+    if update["sessionUpdate"] != "turn_completed" {
+        return None;
+    }
+    let usage = &update["usage"];
+    let counts = TokenCounts {
+        // ACP PromptUsage inputTokens includes both cached and uncached input.
+        input_tokens: usage["inputTokens"].as_u64()?,
+        output_tokens: usage["outputTokens"].as_u64()?,
+        cache_read_tokens: number(usage, "cachedReadTokens"),
+        cache_write_tokens: number(usage, "cacheCreationTokens"),
+    };
+    if counts.total() == 0 {
+        return None;
+    }
+    let at = row["timestamp_us"]
+        .as_i64()
+        .and_then(|time| time.checked_mul(1000))
+        .or_else(|| row["timestamp"].as_i64()?.checked_mul(NANOS_PER_SECOND))?;
+    Some(Record {
+        at,
+        counts,
+        id: request_id(&update["prompt_id"])
+            .or_else(|| request_id(&row["params"]["_meta"]["eventId"])),
+    })
 }
 
 fn number(value: &Value, field: &str) -> u64 {

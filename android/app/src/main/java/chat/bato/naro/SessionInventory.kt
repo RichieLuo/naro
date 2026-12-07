@@ -204,6 +204,9 @@ internal class SidebarInventory(
         try {
             val response = api.get(if (includeArchived) "/api/workspace?archived=true" else "/api/workspace")
             if (serial != loadSerial) return
+            if (response.has("available_engines") && !response.isNull("available_engines")) {
+                api.availableEngines = response.toolStrings("available_engines").filter { it in chatEngines }
+            }
             val projectPins = sidebarPins(SidebarPin.Project)
             conversationPins = sidebarPins(SidebarPin.Conversation)
             projects = response.toolObjects("projects").filterNot { it.optBoolean("archived") }.map { item ->

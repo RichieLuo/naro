@@ -28,9 +28,10 @@ struct ConversationHelperAuthorizationView: View {
 
     private func defaultNextProvider() -> String {
         let used = Set(authorization.profiles.map(\.provider))
-        let order = ["claude", "codex", "antigravity"]
+        let order = model.client.activeProviders
         return order.first { $0 != model.destination.provider && !used.contains($0) }
             ?? order.first { $0 != model.destination.provider }
+            ?? order.first
             ?? "claude"
     }
 
@@ -244,7 +245,7 @@ private struct ConversationHelperProfileEditor: View {
             .accessibilityIdentifier("collaboration.profile.\(profile.id)")
 
             ConversationHelperChoices(
-                title: language("引擎"), options: ["claude", "codex", "antigravity"].map {
+                title: language("引擎"), options: store.client.activeProviders.map {
                     .init(id: $0, label: SessionInventory.providerName($0))
                 }, selection: profile.provider, identifier: "collaboration.profile.provider", showsProviderLogos: true
             ) { profile.selectProvider($0) }

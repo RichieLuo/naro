@@ -63,8 +63,8 @@ struct ChatMarkdown: View {
         }
         .textSelection(.enabled)
         .environment(\.openURL, OpenURLAction { url in
-            if url.scheme == "naro-preview", let resource = url.host {
-                onFile?("/api/file-previews/\(resource)")
+            if url.scheme == "naro-preview", url.host == "file" || url.host == "image" {
+                onFile?(url.path)
                 return .handled
             }
             if ["https", "http"].contains(url.scheme?.lowercased() ?? ""), url.host != nil,
@@ -83,8 +83,9 @@ struct ChatMarkdown: View {
             guard let link else { continue }
             let label = link.relativeString.removingPercentEncoding ?? link.relativeString
             let key = links[label] ?? links[link.relativeString]
-            if let key, key.count == 64, key.allSatisfy(\.isHexDigit) {
-                value[range].link = URL(string: "naro-preview://\(key)")
+            if let key,
+               let preview = FileMarkup.previewURL(key.hasPrefix("/") ? key : "/api/file-previews/\(key)") {
+                value[range].link = preview
             } else if !["https", "http"].contains(link.scheme?.lowercased() ?? "")
                         || link.host == nil || link.user != nil || link.password != nil {
                 value[range].link = nil

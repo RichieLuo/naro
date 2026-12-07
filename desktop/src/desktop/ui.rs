@@ -70,11 +70,12 @@ fn provider_logo_texture(ctx: &egui::Context, provider: Provider) -> egui::Textu
         Provider::Codex => include_bytes!("../../../web/public/providers/openai.png"),
         Provider::Claude => include_bytes!("../../../web/public/providers/claude.png"),
         Provider::Antigravity => include_bytes!("../../../web/public/providers/antigravity.png"),
+        Provider::Grok => include_bytes!("../../../web/public/providers/grok.png"),
     };
     let mut image = image::load_from_memory(bytes)
         .expect("bundled provider logo")
         .into_rgba8();
-    if provider == Provider::Codex {
+    if matches!(provider, Provider::Codex | Provider::Grok) {
         // White RGB preserves the template's alpha when tinted for either theme.
         for pixel in image.pixels_mut() {
             pixel.0[..3].fill(255);
@@ -97,7 +98,7 @@ fn provider_logo_texture(ctx: &egui::Context, provider: Provider) -> egui::Textu
 
 fn provider_logo_tint(ui: &Ui, provider: Provider) -> Color32 {
     match provider {
-        Provider::Codex => Palette::of(ui).ink,
+        Provider::Codex | Provider::Grok => Palette::of(ui).ink,
         _ => Color32::WHITE,
     }
 }

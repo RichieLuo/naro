@@ -15,8 +15,15 @@ const engines = {
   codex: {label: "Codex", short: "Codex", steering: true},
   claude: {label: "Claude Code", short: "Claude", steering: true},
   antigravity: {label: "Antigravity", short: "Antigravity", steering: true},
+  grok: {label: "Grok Build", short: "Grok", steering: false},
 };
 const providers = Object.keys(engines);
+let availableEngines = null;
+function getAvailableProviders() {
+  return Array.isArray(availableEngines)
+    ? availableEngines.filter(id => providers.includes(id))
+    : providers;
+}
 const $ = id => document.getElementById(id);
 const devicePath = /^\/devices\/[\da-f]{32}\/$/;
 const deviceScope = devicePath.test(location.pathname) ? location.pathname : "/";
@@ -1973,6 +1980,13 @@ async function refreshHistories(manual = false) {
     if (epoch === inventoryEpoch) {
       const projects = data.projects || [];
       const conversations = data.conversations || [];
+      if (Array.isArray(data.available_engines)) {
+        availableEngines = data.available_engines.filter(id => providers.includes(id));
+        if (availableEngines.length && isNewView(view) && !view.targetProviderSelected && !availableEngines.includes(view.targetProvider)) {
+          view.targetProvider = availableEngines[0];
+          view.provider = availableEngines[0];
+        }
+      }
       workspaceData = {
         projects: includeArchived ? projects : preserveArchivedRows(projects, workspaceData.projects),
         conversations: includeArchived ? conversations : preserveArchivedRows(conversations, workspaceData.conversations),
@@ -2003,6 +2017,11 @@ async function refreshHistories(manual = false) {
     $("refresh").disabled = false;
     $("refresh").classList.remove("is-spinning");
     renderSidebar();
+    if (updated) {
+      renderModels();
+      renderDefaultModelSettings();
+      usageUI.onAvailableEnginesChanged();
+    }
     if (updated && !$("search-results").hidden) void searchNativeMessages();
   }
 }
@@ -4363,16 +4382,18 @@ function bindDropdown(trigger, choose, viewport = () => settingsPage.hidden ? se
     const option = event.target.closest('[role="option"]');
     if (option) commit(option);
   });
-  function render(value, {disabled = trigger.disabled, choices, placeholder = ""} = {}) {
+  function render(value, {disabled = trigger.disabled, choices, placeholder = "", fallbackProvider = null} = {}) {
     if (disabled) close();
-    if (choices && (choices.length !== options.length || choices.some(([id, label], index) =>
-      options[index].dataset.value !== id || options[index].textContent !== label))) {
+    if (choices && (choices.length !== options.length || choices.some(([id, label, provider], index) =>
+      options[index].dataset.value !== id || options[index].textContent !== label || (options[index].dataset.provider || "") !== (provider || "")))) {
       close();
-      options = choices.map(([id, label], index) => {
+      options = choices.map(([id, label, provider], index) => {
         const option = element("div", label, "picker-option");
         option.id = `${trigger.id}-${index}`;
         option.dataset.value = id;
+        if (provider) option.dataset.provider = provider;
         option.setAttribute("role", "option");
+        decorateOption(option);
         return option;
       });
       list.replaceChildren(...options);
@@ -4383,7 +4404,7 @@ function bindDropdown(trigger, choose, viewport = () => settingsPage.hidden ? se
     const selected = options[selectedIndex];
     for (const option of options) option.setAttribute("aria-selected", String(option === selected));
     setText(caption, selected?.textContent ?? placeholder);
-    setProviderLogo(trigger, selected?.dataset.provider);
+    setProviderLogo(trigger, selected?.dataset.provider ?? fallbackProvider);
     trigger.toggleAttribute("data-placeholder", !selected);
     if (selected?.lang) caption.lang = selected.lang;
     else caption.removeAttribute("lang");
@@ -5454,6 +5475,7 @@ const {
   defaultSessionModelKey,
   notice,
   providers,
+  getAvailableProviders,
   setProviderLogo,
   onCatalogChanged() {
     view.renderedHistory = null;
@@ -5509,6 +5531,7 @@ const usageUI = createUsageModule({
   $,
   api,
   button,
+  createDropdown,
   chatPageVisible,
   closeComposerSettings,
   closePicker,
@@ -5524,6 +5547,7 @@ const usageUI = createUsageModule({
   narrowLayout,
   notice,
   providers,
+  getAvailableProviders,
   reducedMotion,
   restoreChatPage,
   saveChatPage,

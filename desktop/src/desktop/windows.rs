@@ -15,12 +15,17 @@ use windows_sys::Win32::{
         Input::KeyboardAndMouse::{
             ReleaseCapture, SetCapture, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent,
         },
-        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+        Shell::{
+            DefSubclassProc, NIF_ICON, NIF_INFO, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
+            NIM_MODIFY, NOTIFYICONDATAW, RemoveWindowSubclass, SetWindowSubclass,
+            Shell_NotifyIconW,
+        },
         WindowsAndMessaging::{
             GetClientRect, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
-            HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsZoomed, SM_CXFRAME, SM_CYFRAME,
-            WM_CAPTURECHANGED, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_NCHITTEST,
-            WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
+            HTMAXBUTTON, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDI_APPLICATION, IsZoomed,
+            LoadIconW, SM_CXFRAME, SM_CYFRAME, WM_CAPTURECHANGED, WM_LBUTTONUP, WM_MOUSEMOVE,
+            WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCMOUSELEAVE,
+            WM_NCMOUSEMOVE,
         },
     },
 };
@@ -308,4 +313,74 @@ fn hit_test(hwnd: HWND, lparam: LPARAM, title_bar: &TitleBar) -> u32 {
     } else {
         HTCLIENT
     }
+}
+
+const NOTIFY_ICON_ID: u32 = 1;
+
+pub(super) struct DesktopNotifier {
+    hwnd: HWND,
+    added: Cell<bool>,
+}
+
+impl DesktopNotifier {
+    pub(super) fn new(cc: &eframe::CreationContext<'_>) -> Option<Self> {
+        let handle = cc.window_handle().ok()?;
+        let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+            return None;
+        };
+        Some(Self {
+            hwnd: handle.hwnd.get() as HWND,
+            added: Cell::new(false),
+        })
+    }
+
+    pub(super) fn send(&self, title: &str, body: &str) {
+        // SAFETY: NOTIFYICONDATAW is a POD Win32 struct initialized with cbSize and valid UTF-16 buffers.
+        unsafe {
+            let mut data: NOTIFYICONDATAW = std::mem::zeroed();
+            data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+            data.hWnd = self.hwnd;
+            data.uID = NOTIFY_ICON_ID;
+            data.uFlags = NIF_ICON | NIF_TIP | NIF_INFO;
+            data.hIcon = LoadIconW(ptr::null_mut(), IDI_APPLICATION);
+            data.dwInfoFlags = NIIF_INFO;
+            write_wide(&mut data.szTip, "Naro");
+            write_wide(&mut data.szInfoTitle, title);
+            write_wide(&mut data.szInfo, body);
+            let message = if self.added.get() {
+                NIM_MODIFY
+            } else {
+                NIM_ADD
+            };
+            if Shell_NotifyIconW(message, &data) != 0 {
+                self.added.set(true);
+            } else if self.added.get() && Shell_NotifyIconW(NIM_ADD, &data) != 0 {
+                self.added.set(true);
+            }
+        }
+    }
+}
+
+impl Drop for DesktopNotifier {
+    fn drop(&mut self) {
+        if !self.added.get() {
+            return;
+        }
+        // SAFETY: Removing the tray icon previously registered for this HWND.
+        unsafe {
+            let mut data: NOTIFYICONDATAW = std::mem::zeroed();
+            data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+            data.hWnd = self.hwnd;
+            data.uID = NOTIFY_ICON_ID;
+            Shell_NotifyIconW(NIM_DELETE, &data);
+        }
+    }
+}
+
+fn write_wide<const N: usize>(buffer: &mut [u16; N], text: &str) {
+    let limit = N.saturating_sub(1);
+    for (slot, unit) in buffer.iter_mut().take(limit).zip(text.encode_utf16()) {
+        *slot = unit;
+    }
+    buffer[limit] = 0;
 }

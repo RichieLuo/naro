@@ -229,9 +229,7 @@ impl Thumbnails {
         {
             PreviewState::Loading(None)
         } else {
-            let max_side = ui.input(|input| input.max_texture_side as u32);
-            let limit = max_side.min(MAX_PREVIEW_EDGE);
-            PreviewState::Loading(Some(([limit, limit], source.load())))
+            PreviewState::Loading(Some((preview_size_limit(ui.ctx()), source.load())))
         };
         self.preview = Some(ImagePreview {
             key,
@@ -487,30 +485,42 @@ fn poll_texture(
 fn load_image(
     ctx: &egui::Context,
     load: ImageLoader,
-    [width, height]: [u32; 2],
+    size: [u32; 2],
 ) -> Receiver<ImageLoad<ColorImage>> {
     let ctx = ctx.clone();
     let (outbox, inbox) = mpsc::channel();
     std::thread::spawn(move || {
         let image = load().and_then(|image| {
-            let decoded =
-                image::load_from_memory_with_format(image.png_bytes(), image::ImageFormat::Png)
-                    .map_err(|_| ImageLoadError::Unavailable)?;
-            let pixels = if decoded.width() > width || decoded.height() > height {
-                decoded.thumbnail(width, height)
-            } else {
-                decoded
-            }
-            .into_rgba8();
-            Ok(ColorImage::from_rgba_unmultiplied(
-                [pixels.width() as usize, pixels.height() as usize],
-                pixels.as_raw(),
-            ))
+            preview_pixels(&image, size).map_err(|_| ImageLoadError::Unavailable)
         });
         let _ = outbox.send(image);
         ctx.request_repaint();
     });
     inbox
+}
+
+pub(super) fn preview_size_limit(ctx: &egui::Context) -> [u32; 2] {
+    let edge = ctx
+        .input(|input| input.max_texture_side as u32)
+        .min(MAX_PREVIEW_EDGE);
+    [edge, edge]
+}
+
+pub(super) fn preview_pixels(
+    image: &ImageAttachment,
+    [width, height]: [u32; 2],
+) -> image::ImageResult<ColorImage> {
+    let decoded = image::load_from_memory_with_format(image.png_bytes(), image::ImageFormat::Png)?;
+    let pixels = if decoded.width() > width || decoded.height() > height {
+        decoded.thumbnail(width, height)
+    } else {
+        decoded
+    }
+    .into_rgba8();
+    Ok(ColorImage::from_rgba_unmultiplied(
+        [pixels.width() as usize, pixels.height() as usize],
+        pixels.as_raw(),
+    ))
 }
 
 #[cfg(test)]

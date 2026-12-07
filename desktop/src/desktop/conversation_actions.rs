@@ -161,20 +161,68 @@ impl Desktop {
         }
     }
 
+    pub(super) fn matches_attention_view(view: &View, entry: &SessionAttention) -> bool {
+        if !entry.conversation_id.is_empty() {
+            view.id.as_deref() == Some(entry.conversation_id.as_str())
+        } else {
+            [
+                view.run.as_deref(),
+                view.last_finished.as_deref(),
+                view.attention_run.as_deref(),
+            ]
+            .into_iter()
+            .any(|id| id == Some(entry.run_id.as_str()))
+        }
+    }
+
     pub(super) fn active_attention(&self) -> Option<&SessionAttention> {
-        self.attention.iter().find(|entry| {
-            if !entry.conversation_id.is_empty() {
-                self.view.id.as_deref() == Some(entry.conversation_id.as_str())
-            } else {
-                [
-                    self.view.run.as_deref(),
-                    self.view.last_finished.as_deref(),
-                    self.view.attention_run.as_deref(),
-                ]
-                .into_iter()
-                .any(|id| id == Some(entry.run_id.as_str()))
-            }
-        })
+        self.attention
+            .iter()
+            .find(|entry| Self::matches_attention_view(&self.view, entry))
+    }
+
+    pub(super) fn open_notification_target(
+        &mut self,
+        ctx: &egui::Context,
+        target: notifications::NotificationTarget,
+    ) {
+        self.settings_page = None;
+        self.scheduled_tasks.open = false;
+        self.pair_dialog = false;
+        self.quota_dialog = false;
+        self.privacy_dialog = false;
+        if let Some(entry) = self
+            .attention
+            .iter()
+            .find(|entry| {
+                (!target.conversation_id.is_empty()
+                    && entry.conversation_id == target.conversation_id)
+                    || (!target.run_id.is_empty() && entry.run_id == target.run_id)
+            })
+            .cloned()
+        {
+            self.open_attention(ctx, entry);
+            return;
+        }
+        if !target.conversation_id.is_empty()
+            && let Some(conv) = self
+                .conversations
+                .iter()
+                .find(|c| c.id == target.conversation_id)
+                .cloned()
+        {
+            self.open(ctx, conv);
+            return;
+        }
+        if !target.run_id.is_empty()
+            && let Some(run) = self
+                .running
+                .iter()
+                .find(|run| run.id == target.run_id)
+                .cloned()
+        {
+            self.open_run(ctx, run);
+        }
     }
 
     pub(super) fn acknowledge_visible_attention(&mut self, ctx: &egui::Context) {

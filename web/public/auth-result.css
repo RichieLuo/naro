@@ -23,6 +23,8 @@
     --failure-ink: #ff94a1;
     --failure-fill: #3b242d;
   }
+
+  .auth-result-brand img { content: url("/icons/brand-dark.png"); }
 }
 
 body {

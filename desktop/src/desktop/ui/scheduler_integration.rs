@@ -148,6 +148,7 @@ impl Desktop {
         let mut open_conversation_id: Option<String> = None;
         let mut refresh_workspace = false;
 
+        let available_providers = self.available_engines();
         for action in scheduler::show_scheduler_page(
             ctx,
             header,
@@ -156,6 +157,7 @@ impl Desktop {
             &projects,
             &conversations,
             &self.model_catalogs,
+            &available_providers,
             &routing_groups,
             default_provider,
             &default_folder,

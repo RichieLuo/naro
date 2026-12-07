@@ -1193,7 +1193,7 @@ final class ConversationModel {
         ]
         do {
             if let activeRun {
-                let mode = (targetEngine == activeRunProvider && behavior == "steer" && !outgoing.withdrawn) ? "steer" : "queue"
+                let mode = (targetEngine != "grok" && targetEngine == activeRunProvider && behavior == "steer" && !outgoing.withdrawn) ? "steer" : "queue"
                 var payload = message
                 payload["mode"] = .text(mode)
                 payload["provider"] = .text(targetEngine)
