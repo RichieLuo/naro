@@ -1466,19 +1466,26 @@ code.step-text { font-size: .78rem; }
   box-shadow: inset 0 1px 1px #ffffff38;
   transition: width 280ms var(--ease-spring);
 }
-.effort-particles { position: absolute; inset: 0; }
-.effort-particle {
-  position: absolute; top: var(--particle-y); left: 100%;
-  width: var(--particle-size); height: var(--particle-size); border-radius: 50%;
-  background: #fff; box-shadow: 0 0 3px #ffffffa6;
-  animation: effort-flow var(--effort-flow-time, 4s) linear infinite;
-  animation-delay: calc(var(--particle-phase) * var(--effort-flow-time, 4s));
+.effort-particles {
+  position: absolute; inset: 0;
+  mask-image: linear-gradient(to right, transparent, #000 min(14px, 50%), #000 max(calc(100% - 10px), 50%), transparent);
+}
+.effort-particle-strip {
+  --particle-tile: 70px;
+  position: absolute; inset: 0 calc(-1 * var(--particle-tile)) 0 0;
+  /* Five dots spaced 14px apart, clipped to the filled width. */
+  background-image:
+    radial-gradient(circle at 7px 25%, #fffd 1px, #fff6 1.5px, transparent 3.5px),
+    radial-gradient(circle at 21px 59%, #fffd .5px, #fff6 1px, transparent 2.5px),
+    radial-gradient(circle at 35px 38%, #fffd .5px, #fff6 1px, transparent 2.5px),
+    radial-gradient(circle at 49px 73%, #fffd .5px, #fff6 1px, transparent 2.5px),
+    radial-gradient(circle at 63px 46%, #fffd .5px, #fff6 1px, transparent 2.5px);
+  background-size: var(--particle-tile) 100%;
+  /* Move one tile at 24px/s before applying the width-based playback rate. */
+  animation: effort-flow 2.916667s linear infinite;
 }
 @keyframes effort-flow {
-  0% { left: 100%; opacity: 0; transform: scale(.6); }
-  12% { opacity: .85; transform: scale(1); }
-  80% { opacity: .7; }
-  100% { left: 0%; opacity: 0; transform: scale(.5); }
+  to { transform: translateX(calc(-1 * var(--particle-tile))); }
 }
 .effort-thumb {
   position: absolute; z-index: 1; top: 13px; left: clamp(14px, var(--effort-position), calc(100% - 14px)); width: 26px; height: 26px;
@@ -1797,6 +1804,7 @@ code.step-text { font-size: .78rem; }
   .running-spinner { transform: none; }
   .loading-spinner, .icon.is-spinning > .refresh-mark, .connection::before { animation: none; }
   .composer-effort-wave > span { animation: none; }
+  .effort-particles { display: none; }
 }
 
 /* Native controls use the same restrained surfaces as the existing pickers. */

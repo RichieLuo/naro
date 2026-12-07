@@ -432,7 +432,6 @@ export function createModelsModule({
     ["--effort-dark", "--effort-color", "--effort-light"].forEach((name, part) => {
       section.style.setProperty(name, effortPalettes[palette][part]);
     });
-    section.style.setProperty("--effort-flow-time", `${5.6 - palette * .6}s`);
     section.classList.toggle("has-selection", index >= 0);
     const caption = section.querySelector(".effort-value-label");
     if (caption) setText(caption, index >= 0 ? choices[index].textContent.replace("✓", "").trim() : "—");
@@ -458,12 +457,18 @@ export function createModelsModule({
     rail.setAttribute("aria-hidden", "true");
     const fill = element("span", "", "effort-fill");
     const particles = element("span", "", "effort-particles");
-    for (let index = 0; index < 22; index++) {
-      const particle = element("span", "", "effort-particle");
-      particle.style.setProperty("--particle-y", `${18 + (index * 37 % 65)}%`);
-      particle.style.setProperty("--particle-size", `${index % 5 === 0 ? 2.8 : 1.5}px`);
-      particle.style.setProperty("--particle-phase", -index / 22);
-      particles.append(particle);
+    const strip = element("span", "", "effort-particle-strip");
+    particles.append(strip);
+    if ("ResizeObserver" in window) {
+      new ResizeObserver(([{contentRect}], observer) => {
+        if (!particles.isConnected) {
+          observer.disconnect();
+          return;
+        }
+        // Adjust the speed without resetting the strip's current position.
+        const playbackRate = 1 + 2 * Math.min(contentRect.width / 300, 1);
+        strip.getAnimations?.()[0]?.updatePlaybackRate?.(playbackRate);
+      }).observe(particles);
     }
     fill.append(particles);
     rail.append(fill);

@@ -388,10 +388,7 @@ struct ConversationEffortControl: View {
                     colors
                         .animation(colorAnimation, value: paletteIndex)
                         .overlay {
-                            ConversationEffortParticles(
-                                duration: 5.6 - Double(paletteIndex) * 0.6,
-                                hasFill: progress > 0
-                            )
+                            ConversationEffortParticles(hasFill: progress > 0)
                         }
                         .clipShape(Capsule())
                         .frame(width: fillWidth, height: 22)
@@ -574,46 +571,49 @@ private struct ConversationEffortParticles: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     @State private var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
-    @State private var startedAt = Date.now
+    @State private var motion = (time: Date.now, distance: CGFloat.zero, speed: CGFloat(24))
 
-    let duration: TimeInterval
+    private static let spacing: CGFloat = 14
+    private static let patternCount = 22
+
     let hasFill: Bool
+
+    private func distance(at time: Date) -> CGFloat {
+        let elapsed = max(0, time.timeIntervalSince(motion.time))
+        return (motion.distance + elapsed * motion.speed)
+            .truncatingRemainder(dividingBy: Self.spacing * CGFloat(Self.patternCount))
+    }
 
     var body: some View {
         let paused = !hasFill || reduceMotion || lowPower || scenePhase != .active
         TimelineView(.animation(minimumInterval: 1.0 / 30, paused: paused)) { timeline in
             Canvas { context, size in
                 guard !paused, size.width > 1 else { return }
-                let elapsed = timeline.date.timeIntervalSince(startedAt) / duration
-                for index in 0..<22 {
-                    let lap = elapsed + Double(index) / 22
-                    let phase = lap - floor(lap)
+                let distance = distance(at: timeline.date)
+                let firstX = Self.spacing - distance.truncatingRemainder(dividingBy: Self.spacing)
+                let firstIndex = Int(distance / Self.spacing) + 1
+                for (slot, x) in stride(from: firstX, to: size.width, by: Self.spacing).enumerated() {
+                    let index = (firstIndex + slot) % Self.patternCount
                     let radius = CGFloat(index % 5 == 0 ? 1.4 : 0.75)
                     let center = CGPoint(
-                        x: size.width * (1 - phase) + radius,
-                        y: size.height * Double(18 + index * 37 % 65) / 100 + radius
+                        x: x,
+                        y: size.height * CGFloat(18 + index * 37 % 65) / 100
                     )
-                    let opacity: Double
-                    let scale: CGFloat
-                    if phase < 0.12 {
-                        let arrival = phase / 0.12
-                        opacity = 0.85 * arrival
-                        scale = 0.6 + 0.4 * arrival
-                    } else {
-                        opacity = phase < 0.80 ? 0.85 - 0.15 * (phase - 0.12) / 0.68 : 0.7 * (1 - phase) / 0.2
-                        scale = 1 - 0.5 * (phase - 0.12) / 0.88
-                    }
-                    let scaledRadius = radius * scale
-                    let dot = CGRect(x: center.x - scaledRadius, y: center.y - scaledRadius,
-                                     width: scaledRadius * 2, height: scaledRadius * 2)
+                    let opacity = 0.85 * min(x / 14, (size.width - x) / 10, 1)
+                    let dot = CGRect(x: center.x - radius, y: center.y - radius,
+                                     width: radius * 2, height: radius * 2)
                     context.fill(
                         Path(ellipseIn: dot.insetBy(dx: -3, dy: -3)),
                         with: .radialGradient(Gradient(colors: [.white.opacity(opacity * 0.65), .clear]),
-                                              center: center, startRadius: scaledRadius, endRadius: scaledRadius + 3)
+                                              center: center, startRadius: radius, endRadius: radius + 3)
                     )
                     context.fill(Path(ellipseIn: dot), with: .color(.white.opacity(opacity)))
                 }
             }
+        }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+            let time = Date.now
+            motion = (time, distance(at: time), 24 + 48 * min(width / 300, 1))
         }
         .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)) { _ in
             lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled

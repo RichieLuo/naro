@@ -773,6 +773,55 @@ mod effort_tests {
     }
 
     #[test]
+    fn effort_particles_keep_their_spacing_and_move_faster_in_a_longer_fill() {
+        let choices = ["low", "medium", "high", "xhigh", "max", "ultra"].map(ReasoningChoice::from);
+        let sample = |index: usize| {
+            let ctx = egui::Context::default();
+            setup(&ctx);
+            [0., 0.05].map(|time| {
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(360., 400.))),
+                        time: Some(time),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            ui.set_width(300.);
+                            effort_track(ui, &choices, Some(&choices[index]));
+                        });
+                    },
+                );
+                output
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::Shape::Circle(circle)
+                            if circle.radius <= 1.4 && circle.fill.a() > 100 =>
+                        {
+                            Some(circle.center.x)
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert!(sample(0)[0].is_empty());
+        let [short, short_after] = sample(1);
+        let [full, full_after] = sample(5);
+        assert!((3..=5).contains(&short.len()), "short fill: {short:?}");
+        assert!(full.len() >= short.len() * 4, "full fill: {full:?}");
+        for frame in [&short, &full] {
+            for pair in frame.windows(2) {
+                assert!((pair[1] - pair[0] - 14.).abs() < 0.1);
+            }
+        }
+        let short_travel = short[0] - short_after[0];
+        let full_travel = full[0] - full_after[0];
+        assert!(short_travel > 0. && full_travel > short_travel);
+    }
+
+    #[test]
     fn effort_meter_animates_and_reply_text_stays_around_work() {
         let ctx = egui::Context::default();
         setup(&ctx);

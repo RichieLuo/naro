@@ -1,6 +1,87 @@
 use super::*;
 
 #[test]
+fn switching_devices_restores_each_workspace_inventory_including_empty_and_archived() {
+    let project = |id: &str, archived| NaroProject {
+        id: id.into(),
+        name: id.into(),
+        root_path: PathBuf::from("/fixture").join(id),
+        extra_roots: Vec::new(),
+        pinned: false,
+        archived,
+        created_at: 0,
+        updated_at: 0,
+    };
+    let conversation = |id: &str, archived: bool| -> NaroConversation {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "title": id, "project_id": id, "cwd": "/fixture",
+            "last_provider": "codex", "archived": archived, "created_at": 0, "updated_at": 0
+        }))
+        .unwrap()
+    };
+    let mut projects = vec![project("local", false)];
+    let mut conversations = vec![conversation("local", false)];
+    let mut projects_loaded = true;
+    let mut archive_loaded = false;
+    let mut remote_a = WorkspaceInventory::default();
+    let mut remote_b = WorkspaceInventory::default();
+
+    // Enter a device for the first time: it cannot show the local device's rows.
+    remote_a.swap_with(
+        &mut projects, &mut conversations, &mut projects_loaded, &mut archive_loaded,
+    );
+    assert!(projects.is_empty() && conversations.is_empty());
+    assert!(!projects_loaded && !archive_loaded);
+    projects = vec![project("remote-a", false), project("remote-a-archive", true)];
+    conversations = vec![
+        conversation("remote-a", false),
+        conversation("remote-a-archive", true),
+    ];
+    projects_loaded = true;
+    archive_loaded = true;
+
+    // A second device successfully returns an empty list, which is still cached.
+    remote_b.swap_with(
+        &mut projects, &mut conversations, &mut projects_loaded, &mut archive_loaded,
+    );
+    assert!(projects.is_empty() && conversations.is_empty());
+    assert!(!projects_loaded && !archive_loaded);
+    projects_loaded = true;
+
+    // Returning immediately restores A's active and archived rows and loaded flags.
+    remote_b.swap_with(
+        &mut projects, &mut conversations, &mut projects_loaded, &mut archive_loaded,
+    );
+    assert_eq!(
+        projects.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+        ["remote-a", "remote-a-archive"]
+    );
+    assert_eq!(
+        conversations.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+        ["remote-a", "remote-a-archive"]
+    );
+    assert!(projects_loaded && archive_loaded);
+
+    // Return to local, then back to A after a simulated background update.
+    projects[0].name = "refreshed".into();
+    remote_a.swap_with(
+        &mut projects, &mut conversations, &mut projects_loaded, &mut archive_loaded,
+    );
+    assert_eq!(projects[0].id, "local");
+    assert_eq!(conversations[0].id, "local");
+    assert!(projects_loaded && !archive_loaded);
+    remote_a.swap_with(
+        &mut projects, &mut conversations, &mut projects_loaded, &mut archive_loaded,
+    );
+    assert_eq!(projects[0].name, "refreshed");
+    remote_b.swap_with(
+        &mut projects, &mut conversations, &mut projects_loaded, &mut archive_loaded,
+    );
+    assert!(projects.is_empty() && conversations.is_empty());
+    assert!(projects_loaded && !archive_loaded);
+}
+
+#[test]
 fn active_workspace_refresh_preserves_archive_and_prefers_restored_rows() {
     let project = |id: &str, archived| NaroProject {
         id: id.into(),

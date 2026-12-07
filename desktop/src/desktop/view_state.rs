@@ -4,6 +4,30 @@ pub(super) struct SavedView {
     pub(super) view: View,
     pub(super) folder: PathBuf,
     pub(super) model_preferences: HashMap<Provider, ModelSelection>,
+    pub(super) inventory: WorkspaceInventory,
+}
+
+#[derive(Default)]
+pub(super) struct WorkspaceInventory {
+    projects: Vec<NaroProject>,
+    conversations: Vec<NaroConversation>,
+    projects_loaded: bool,
+    archive_loaded: bool,
+}
+
+impl WorkspaceInventory {
+    pub(super) fn swap_with(
+        &mut self,
+        projects: &mut Vec<NaroProject>,
+        conversations: &mut Vec<NaroConversation>,
+        projects_loaded: &mut bool,
+        archive_loaded: &mut bool,
+    ) {
+        std::mem::swap(&mut self.projects, projects);
+        std::mem::swap(&mut self.conversations, conversations);
+        std::mem::swap(&mut self.projects_loaded, projects_loaded);
+        std::mem::swap(&mut self.archive_loaded, archive_loaded);
+    }
 }
 
 pub(super) fn conversation_request(

@@ -278,7 +278,7 @@ private fun EffortRail(
                         },
                 ) {
                     if (LocalAppActive.current && progress > 0f) {
-                        EffortParticles(5600 - paletteIndex * 600)
+                        EffortParticles()
                     }
                 }
             }
@@ -294,25 +294,46 @@ private fun EffortRail(
     }
 }
 
+private const val particleSpacing = 14f
+private const val particlePatternCount = 22
+private const val particleClockSeconds = 10
+
+private class EffortParticleMotion {
+    private var previousTick = 0f
+    private var distance = 0f
+
+    fun advance(tick: Float, speed: Float): Float {
+        val elapsed = (tick - previousTick + particleClockSeconds) % particleClockSeconds
+        previousTick = tick
+        distance = (distance + elapsed * speed) % (particleSpacing * particlePatternCount)
+        return distance
+    }
+}
+
 @Composable
-private fun BoxScope.EffortParticles(durationMillis: Int) {
-    val phase by rememberInfiniteTransition(label = "effort particles").animateFloat(
+private fun BoxScope.EffortParticles() {
+    val motion = remember { EffortParticleMotion() }
+    val tick by rememberInfiniteTransition(label = "effort particles").animateFloat(
         initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(durationMillis, easing = LinearEasing)),
-        label = "particle position",
+        targetValue = particleClockSeconds.toFloat(),
+        animationSpec = infiniteRepeatable(tween(particleClockSeconds * 1000, easing = LinearEasing)),
+        label = "particle clock",
     )
     Canvas(Modifier.matchParentSize()) {
-        for (index in 0 until 22) {
-            val lap = (phase + index / 22f) % 1f
-            val opacity = .85f * minOf(lap / .12f, (1f - lap) / .2f, 1f)
+        val speed = 24f + 48f * (size.width.toDp().value / 300f).coerceAtMost(1f)
+        val distance = motion.advance(tick, speed)
+        val spacing = particleSpacing.dp.toPx()
+        var x = spacing - (distance % particleSpacing).dp.toPx()
+        var slot = (distance / particleSpacing).toInt() + 1
+        while (x < size.width) {
+            val index = slot % particlePatternCount
+            val opacity = .85f * minOf(x / spacing, (size.width - x) / 10.dp.toPx(), 1f)
             val radius = if (index % 5 == 0) 1.4.dp.toPx() else .75.dp.toPx()
-            val center = Offset(
-                size.width * (1f - lap),
-                size.height * (18 + index * 37 % 65) / 100f,
-            )
+            val center = Offset(x, size.height * (18 + index * 37 % 65) / 100f)
             drawCircle(Color.White.copy(alpha = opacity * .18f), radius + 1.dp.toPx(), center)
             drawCircle(Color.White.copy(alpha = opacity), radius, center)
+            x += spacing
+            slot++
         }
     }
 }

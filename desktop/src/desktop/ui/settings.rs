@@ -425,65 +425,67 @@ impl Desktop {
                                                         );
                                                         settings_divider(ui);
                                                         egui::Frame::new()
-                                                            .inner_margin(Margin::symmetric(0, 10))
+                                                            .inner_margin(Margin::symmetric(0, 12))
                                                             .show(ui, |ui| {
                                                                 ui.set_width(ui.available_width());
                                                                 let mut switch_to_group: Option<String> = None;
                                                                 let mut create_group = false;
                                                                 let mut duplicate_group = false;
                                                                 let mut delete_current_group = false;
-                                                                ui.horizontal_wrapped(|ui| {
-                                                                    let active_global = page.routing_config.active_group_id.clone();
-                                                                    for (idx, group) in page.routing_config.groups.iter().enumerate() {
-                                                                        let is_selected = idx == selected_group_idx;
-                                                                        let is_global = active_global.as_deref() == Some(group.id.as_str());
-                                                                        let text = if is_global {
-                                                                            format!("★ {}", group.name)
-                                                                        } else {
-                                                                            group.name.clone()
-                                                                        };
-                                                                        let btn = Button::new(
-                                                                            RichText::new(text).size(12.5).color(if is_selected {
-                                                                                palette.canvas
+                                                                ui.scope(|ui| {
+                                                                    ui.spacing_mut().item_spacing = vec2(8., 8.);
+                                                                    ui.horizontal_wrapped(|ui| {
+                                                                        let active_global = page.routing_config.active_group_id.clone();
+                                                                        for (idx, group) in page.routing_config.groups.iter().enumerate() {
+                                                                            let is_selected = idx == selected_group_idx;
+                                                                            let is_global = active_global.as_deref() == Some(group.id.as_str());
+                                                                            let text = if is_global {
+                                                                                format!("★ {}", group.name)
                                                                             } else {
-                                                                                palette.ink
-                                                                            }),
-                                                                        )
-                                                                        .fill(if is_selected {
-                                                                            palette.accent
-                                                                        } else {
-                                                                            palette.soft
-                                                                        })
-                                                                        .corner_radius(12);
-                                                                        if ui.add(btn).clicked() && !is_selected {
-                                                                            switch_to_group = Some(group.id.clone());
-                                                                        }
-                                                                    }
-                                                                    if ui.small_button(language.text("+ 新建路由组")).clicked() {
-                                                                        create_group = true;
-                                                                    }
-                                                                    if ui.add_enabled(!page.routing_saving, Button::new(language.text("导入 JSON")).small()).clicked() {
-                                                                        page.routing_import = Some(Default::default());
-                                                                        page.routing_feedback = None;
-                                                                    }
-                                                                    if ui.small_button(language.text("导出 JSON")).clicked() {
-                                                                        let mut group = page.routing_config.groups[selected_group_idx].clone();
-                                                                        export_routing_group = Some(match page.routing_timeout_text.trim().parse::<u64>() {
-                                                                            Ok(timeout) => {
-                                                                                group.classifier.timeout_ms = timeout;
-                                                                                group.export_json()
+                                                                                group.name.clone()
+                                                                            };
+                                                                            if routing_group_tab(ui, &text, is_selected).clicked() && !is_selected {
+                                                                                switch_to_group = Some(group.id.clone());
                                                                             }
-                                                                            Err(_) => Err("分类超时请输入有效的毫秒整数。".into()),
-                                                                        });
-                                                                    }
-                                                                    if ui.small_button(language.text("复制当前组")).clicked() {
-                                                                        duplicate_group = true;
-                                                                    }
-                                                                    if page.routing_config.groups.len() > 1
-                                                                        && ui.small_button(language.text("删除当前组")).clicked()
-                                                                    {
-                                                                        delete_current_group = true;
-                                                                    }
+                                                                        }
+                                                                    });
+                                                                });
+                                                                ui.add_space(10.);
+                                                                ui.scope(|ui| {
+                                                                    ui.spacing_mut().item_spacing = vec2(8., 8.);
+                                                                    ui.horizontal_wrapped(|ui| {
+                                                                        if settings_tint_button(ui, language.text("+ 新建路由组")).clicked() {
+                                                                            create_group = true;
+                                                                        }
+                                                                        if ui
+                                                                            .add_enabled_ui(!page.routing_saving, |ui| {
+                                                                                settings_secondary_button(ui, language.text("导入 JSON"))
+                                                                            })
+                                                                            .inner
+                                                                            .clicked()
+                                                                        {
+                                                                            page.routing_import = Some(Default::default());
+                                                                            page.routing_feedback = None;
+                                                                        }
+                                                                        if settings_secondary_button(ui, language.text("导出 JSON")).clicked() {
+                                                                            let mut group = page.routing_config.groups[selected_group_idx].clone();
+                                                                            export_routing_group = Some(match page.routing_timeout_text.trim().parse::<u64>() {
+                                                                                Ok(timeout) => {
+                                                                                    group.classifier.timeout_ms = timeout;
+                                                                                    group.export_json()
+                                                                                }
+                                                                                Err(_) => Err("分类超时请输入有效的毫秒整数。".into()),
+                                                                            });
+                                                                        }
+                                                                        if settings_secondary_button(ui, language.text("复制当前组")).clicked() {
+                                                                            duplicate_group = true;
+                                                                        }
+                                                                        if page.routing_config.groups.len() > 1
+                                                                            && settings_danger_button(ui, language.text("删除当前组")).clicked()
+                                                                        {
+                                                                            delete_current_group = true;
+                                                                        }
+                                                                    });
                                                                 });
                                                                 if switch_to_group.is_some() || create_group || duplicate_group {
                                                                     if let Ok(ms) = page.routing_timeout_text.trim().parse::<u64>() {
@@ -1775,6 +1777,80 @@ pub(super) fn settings_danger_button(ui: &mut Ui, label: &str) -> egui::Response
                 .min_size(vec2(0., 28.)),
         )
     })
+}
+
+fn settings_secondary_button(ui: &mut Ui, label: &str) -> egui::Response {
+    let palette = Palette::of(ui);
+    ui.add(
+        Button::new(RichText::new(label).size(12.5).color(palette.ink))
+            .corner_radius(7)
+            .min_size(vec2(0., 28.)),
+    )
+}
+
+fn settings_tint_button(ui: &mut Ui, label: &str) -> egui::Response {
+    let palette = Palette::of(ui);
+    ui.scope(|ui| {
+        let widgets = &mut ui.visuals_mut().widgets;
+        for (widget, fill, border) in [
+            (&mut widgets.inactive, palette.tint, palette.tint_line),
+            (&mut widgets.hovered, palette.accent_soft, palette.tint_line),
+            (&mut widgets.active, palette.accent_soft, palette.accent),
+        ] {
+            widget.weak_bg_fill = fill;
+            widget.bg_fill = fill;
+            widget.bg_stroke = Stroke::new(1., border);
+        }
+        ui.add(
+            Button::new(
+                RichText::new(label)
+                    .size(12.5)
+                    .strong()
+                    .color(palette.accent),
+            )
+            .corner_radius(7)
+            .min_size(vec2(0., 28.)),
+        )
+    })
+    .inner
+}
+
+fn routing_group_tab(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
+    let palette = Palette::of(ui);
+    ui.scope(|ui| {
+        ui.spacing_mut().button_padding = vec2(12., 5.);
+        if selected {
+            solid(ui, palette.accent, palette.accent_hover, |ui| {
+                ui.add(
+                    Button::new(
+                        RichText::new(label)
+                            .size(12.5)
+                            .strong()
+                            .color(palette.on_accent),
+                    )
+                    .corner_radius(14)
+                    .min_size(vec2(0., 28.)),
+                )
+            })
+        } else {
+            let widgets = &mut ui.visuals_mut().widgets;
+            for (widget, fill, border) in [
+                (&mut widgets.inactive, palette.soft, palette.line),
+                (&mut widgets.hovered, palette.tint, palette.tint_line),
+                (&mut widgets.active, palette.accent_soft, palette.tint_line),
+            ] {
+                widget.weak_bg_fill = fill;
+                widget.bg_fill = fill;
+                widget.bg_stroke = Stroke::new(1., border);
+            }
+            ui.add(
+                Button::new(RichText::new(label).size(12.5).color(palette.ink))
+                    .corner_radius(14)
+                    .min_size(vec2(0., 28.)),
+            )
+        }
+    })
+    .inner
 }
 
 pub(super) fn settings_toggle(ui: &mut Ui, on: &mut bool, label: &str) -> egui::Response {

@@ -275,6 +275,7 @@ impl Desktop {
                 view,
                 folder: PathBuf::new(),
                 model_preferences: HashMap::new(),
+                inventory: WorkspaceInventory::default(),
             }
         };
         if self.can_switch_workspace() {
@@ -282,6 +283,8 @@ impl Desktop {
             let saved = self
                 .inactive_devices
                 .remove(&address)
+                // A fresh pairing must not inherit the previous pairing's cached view.
+                .filter(|(previous, _)| previous.usage_scope() == remote.usage_scope())
                 .map_or_else(|| new_view(self), |(_, saved)| saved);
             let inactive = self.replace_view(saved);
             if let Some(previous) = self.remote.replace(remote) {
@@ -308,6 +311,12 @@ impl Desktop {
         self.view.helper_forms = ui::HelperForms::default();
         saved.view.helper_authorization = collaboration::Draft::default();
         saved.view.helper_forms = ui::HelperForms::default();
+        saved.inventory.swap_with(
+            &mut self.projects,
+            &mut self.conversations,
+            &mut self.workspace_projects_loaded,
+            &mut self.workspace_archive_loaded,
+        );
         SavedView {
             view: std::mem::replace(&mut self.view, saved.view),
             folder: std::mem::replace(&mut self.folder, saved.folder),
@@ -315,6 +324,7 @@ impl Desktop {
                 &mut self.model_preferences,
                 saved.model_preferences,
             ),
+            inventory: saved.inventory,
         }
     }
 
@@ -325,11 +335,10 @@ impl Desktop {
         self.view.helper_forms = ui::HelperForms::default();
         self.catalog_epoch += 1;
         self.begin_navigation();
-        self.projects.clear();
-        self.conversations.clear();
+        // replace_view has already restored this device's last successful inventory.
+        // Keep it visible while refresh_inventory revalidates it in the background.
         self.workspace_loading = false;
-        self.workspace_projects_loaded = false;
-        self.workspace_archive_loaded = false;
+        self.workspace_manual_refresh = false;
         self.workspace_error = None;
         let scope = self.model_catalog_scope();
         self.model_catalogs.activate(&scope);

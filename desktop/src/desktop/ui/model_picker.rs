@@ -531,6 +531,47 @@ fn paint_effort_capsule(painter: &egui::Painter, rect: Rect, colors: [Color32; 3
     );
 }
 
+fn paint_effort_particles(ui: &Ui, id: egui::Id, fill: Rect) {
+    const SPACING: f32 = 14.;
+    const PATTERN_COUNT: usize = 22;
+    let width = fill.width();
+    let speed = 24. + 48. * (width / 300.).min(1.);
+    let now = ui.input(|input| input.time);
+    let distance = ui.data_mut(|data| {
+        let (last_time, distance) = data.get_temp_mut_or(id, (now, 0.0_f32));
+        let elapsed = (now - *last_time).clamp(0., 0.1) as f32;
+        *last_time = now;
+        *distance = (*distance + elapsed * speed) % (SPACING * PATTERN_COUNT as f32);
+        *distance
+    });
+    let offset = distance % SPACING;
+    let first_index = (distance / SPACING) as usize;
+    let capsule_radius = fill.height().min(width) / 2.;
+    let painter = ui.painter();
+    for slot in 1..=((width + offset) / SPACING) as usize {
+        let index = (first_index + slot) % PATTERN_COUNT;
+        let x = slot as f32 * SPACING - offset;
+        let center = egui::pos2(
+            fill.left() + x,
+            fill.top() + fill.height() * (0.18 + (index * 37 % 65) as f32 * 0.01),
+        );
+        let radius = if index % 5 == 0 { 1.4 } else { 0.75 };
+        let capsule_center = egui::pos2(
+            center
+                .x
+                .max(fill.left() + capsule_radius)
+                .min(fill.right() - capsule_radius),
+            fill.center().y,
+        );
+        if center.distance(capsule_center) + radius < capsule_radius - 0.5 {
+            let alpha = ((x / 14.).min((width - x) / 10.).min(1.) * 215.) as u8;
+            painter.circle_filled(center, radius + 1.2, Color32::from_white_alpha(alpha / 8));
+            painter.circle_filled(center, radius, Color32::from_white_alpha(alpha));
+        }
+    }
+    ui.ctx().request_repaint_after(Duration::from_millis(33));
+}
+
 pub(super) fn effort_track<'a>(
     ui: &mut Ui,
     choices: &'a [ReasoningChoice],
@@ -594,35 +635,14 @@ pub(super) fn effort_track<'a>(
         let fill = Rect::from_min_max(track.min, egui::pos2(fill_right, track.bottom()));
         if fill.width() > 0.5 {
             paint_effort_capsule(painter, fill, colors);
-        }
-        let time = ui.input(|input| input.time);
-        let duration = 5.6 - f64::from(gradient) * 0.6;
-        for index in 0..22 {
-            let phase = (index as f64 / 22. - time / duration).rem_euclid(1.) as f32;
-            let center = egui::pos2(
-                fill.left() + fill.width() * phase,
-                fill.top() + fill.height() * (0.18 + (index * 37 % 65) as f32 * 0.01),
-            );
-            let radius = if index % 5 == 0 { 1.4 } else { 0.75 };
-            let capsule_center = egui::pos2(
-                center
-                    .x
-                    .clamp(fill.left() + 11., fill.right().max(fill.left() + 22.) - 11.),
-                fill.center().y,
-            );
-            if center.distance(capsule_center) + radius < 10.5 {
-                let alpha = ((phase / 0.12).min((1. - phase) / 0.2).min(1.) * 215.) as u8;
-                painter.circle_filled(center, radius + 1.2, Color32::from_white_alpha(alpha / 8));
-                painter.circle_filled(center, radius, Color32::from_white_alpha(alpha));
+            if ui.is_rect_visible(fill) {
+                paint_effort_particles(ui, id.with("effort_particles"), fill);
             }
         }
         let center = egui::pos2(thumb_x, track.center().y);
         painter.circle_filled(center, 16., colors[1].gamma_multiply(0.09));
         painter.circle_filled(center + vec2(0., 2.), 13., Color32::from_black_alpha(18));
         painter.circle(center, 13., palette.paper, Stroke::new(1., palette.line));
-        if ui.is_rect_visible(rect) {
-            ui.ctx().request_repaint_after(Duration::from_millis(33));
-        }
     }
     let mut picked = None;
     for (index, choice) in choices.iter().enumerate() {
