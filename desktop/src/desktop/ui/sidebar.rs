@@ -1259,6 +1259,9 @@ impl Desktop {
         let mut pin_change = None;
         let mut open_dialog: Option<ActionBody> = None;
 
+        let scroll = &mut ui.spacing_mut().scroll;
+        scroll.active_handle_opacity = 0.20;
+        scroll.interact_handle_opacity = 0.35;
         let viewport_top = ui.available_rect_before_wrap().top();
         egui::ScrollArea::vertical()
             .scroll_source(SCROLL_SOURCE)
