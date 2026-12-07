@@ -2715,6 +2715,7 @@ fn model_combobox_selects_in_inline_and_popup_panels() {
             vec2(800., 600.)
         };
         let scroll_offset = std::cell::Cell::new(0.);
+        let inline_height = std::cell::Cell::new(0.);
         let ctx = egui::Context::default();
         setup(&ctx);
         let logo_ids = Provider::ALL.map(|provider| provider_logo_texture(&ctx, provider).id());
@@ -2771,7 +2772,11 @@ fn model_combobox_selects_in_inline_and_popup_panels() {
                                 .vertical_scroll_offset(scroll_offset.get())
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
-                                    show_picker(ui);
+                                    let panel = ui.scope(|ui| {
+                                        ui.set_max_height(120.);
+                                        show_picker(ui);
+                                    });
+                                    inline_height.set(panel.response.rect.height());
                                     ui.add_space(540.);
                                 });
                         } else {
@@ -2786,6 +2791,13 @@ fn model_combobox_selects_in_inline_and_popup_panels() {
         let frame = if inline {
             assert!(text_position(&frame, "引擎默认配置").is_some());
             assert!(text_position(&frame, "Codex · Model One · high").is_none());
+            for provider in Provider::ALL {
+                assert!(
+                    text_position(&frame, provider.label()).is_some(),
+                    "{} should be visible in the inline panel",
+                    provider.label(),
+                );
+            }
             frame
         } else {
             assert_eq!(logo_indices(&frame), [0; Provider::ALL.len()]);
@@ -2816,10 +2828,12 @@ fn model_combobox_selects_in_inline_and_popup_panels() {
         assert!(text_position(&frame, "Model Two").is_some());
         assert!(text_position(&frame, "Model One").is_none());
         if inline {
-            let _ = draw(click_label(&frame, Provider::Claude.label()));
+            let height_with_effort = inline_height.get();
+            let _ = draw(click_label(&frame, Provider::Grok.label()));
             let frame = draw(vec![]);
             assert!(text_position(&frame, "引擎默认配置").is_some());
             assert!(text_position(&frame, "自动选择").is_some());
+            assert!((inline_height.get() - height_with_effort).abs() <= 1.);
             let _ = draw(click_label(&frame, Provider::Codex.label()));
             let frame = draw(vec![]);
             assert!(text_position(&frame, "Model Two").is_some());

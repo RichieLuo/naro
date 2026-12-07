@@ -1,6 +1,10 @@
 use super::*;
 use crate::engine::ReasoningChoice;
 
+const MODEL_LABEL_FONT_SIZE: f32 = 12.;
+const MODEL_BUTTON_HEIGHT: f32 = 30.;
+const EFFORT_TRACK_HEIGHT: f32 = 94.;
+
 /// Renders model controls and reports changes for the caller to apply to its own settings.
 pub(super) struct ModelPicker<'a> {
     pub provider: Provider,
@@ -235,13 +239,26 @@ impl ModelPicker<'_> {
                     let left = ui
                         .vertical(|ui| {
                             ui.set_width(rail_width);
-                            if let Some(provider) = provider_rail(
-                                ui,
-                                picker_id.with("engine-rail"),
-                                self.provider,
-                                self.available_providers,
-                                240.,
-                            ) {
+                            let next_provider = if session_defaults {
+                                let label_height = ui.fonts_mut(|fonts| {
+                                    fonts.row_height(&FontId::proportional(MODEL_LABEL_FONT_SIZE))
+                                });
+                                let height = label_height
+                                    + MODEL_BUTTON_HEIGHT
+                                    + EFFORT_TRACK_HEIGHT
+                                    + 2. * ui.spacing().item_spacing.y;
+                                ui.set_height(height);
+                                provider_buttons(ui, self.provider, self.available_providers)
+                            } else {
+                                provider_rail(
+                                    ui,
+                                    picker_id.with("engine-rail"),
+                                    self.provider,
+                                    self.available_providers,
+                                    240.,
+                                )
+                            };
+                            if let Some(provider) = next_provider {
                                 result.change = Some(ModelPickerChange::Provider(provider));
                             }
                         })
@@ -300,7 +317,7 @@ impl ModelPicker<'_> {
                             ui.label(
                                 RichText::new(language.text("模型"))
                                     .color(palette.muted)
-                                    .size(12.),
+                                    .size(MODEL_LABEL_FONT_SIZE),
                             );
                             let empty_choice = match self.mode {
                                 ModelPickerMode::DefaultSession => Some(language.text("自动选择")),
@@ -314,7 +331,7 @@ impl ModelPicker<'_> {
                                 ));
                                 atoms.push_right(Icon::Down.atom());
                                 let button = Button::new(atoms)
-                                    .min_size(vec2(ui.available_width(), 30.))
+                                    .min_size(vec2(ui.available_width(), MODEL_BUTTON_HEIGHT))
                                     .corner_radius(8)
                                     .truncate()
                                     .selected(dropdown_open)
@@ -552,50 +569,57 @@ pub(super) fn provider_rail(
     available_providers: &[Provider],
     max_height: f32,
 ) -> Option<Provider> {
-    let palette = Palette::of(ui);
-    let language = Language::in_ui(ui);
-    let mut chosen = None;
     egui::ScrollArea::vertical()
         .id_salt(scroll_id)
         .max_height(max_height)
         .auto_shrink([false, true])
-        .show(ui, |ui| {
-            let width = ui.available_width();
-            ui.spacing_mut().item_spacing.y = 4.;
-            if !available_providers.contains(&provider) {
-                let text = RichText::new(format!("{} ({})", provider.label(), language.text("不可用")))
-                    .size(12.5)
-                    .color(palette.muted);
-                let atoms = egui::Atoms::new((provider_logo(ui, provider), text, Atom::grow()));
-                ui.add_enabled(
-                    false,
-                    Button::new(atoms)
-                        .min_size(vec2(width, 30.))
-                        .corner_radius(8)
-                        .truncate()
-                        .selected(true),
-                );
-            }
-            for &option in available_providers {
-                let active = option == provider;
-                let text = RichText::new(option.label()).size(12.5).color(if active {
-                    palette.accent
-                } else {
-                    palette.ink
-                });
-                let atoms = egui::Atoms::new((provider_logo(ui, option), text, Atom::grow()));
-                let button = ui.add(
-                    Button::new(atoms)
-                        .min_size(vec2(width, 30.))
-                        .corner_radius(8)
-                        .truncate()
-                        .selected(active),
-                );
-                if button.clicked() && !active {
-                    chosen = Some(option);
-                }
-            }
+        .show(ui, |ui| provider_buttons(ui, provider, available_providers))
+        .inner
+}
+
+fn provider_buttons(
+    ui: &mut Ui,
+    provider: Provider,
+    available_providers: &[Provider],
+) -> Option<Provider> {
+    let palette = Palette::of(ui);
+    let language = Language::in_ui(ui);
+    let width = ui.available_width();
+    ui.spacing_mut().item_spacing.y = 4.;
+    if !available_providers.contains(&provider) {
+        let text = RichText::new(format!("{} ({})", provider.label(), language.text("不可用")))
+            .size(12.5)
+            .color(palette.muted);
+        let atoms = egui::Atoms::new((provider_logo(ui, provider), text, Atom::grow()));
+        ui.add_enabled(
+            false,
+            Button::new(atoms)
+                .min_size(vec2(width, 30.))
+                .corner_radius(8)
+                .truncate()
+                .selected(true),
+        );
+    }
+    let mut chosen = None;
+    for &option in available_providers {
+        let active = option == provider;
+        let text = RichText::new(option.label()).size(12.5).color(if active {
+            palette.accent
+        } else {
+            palette.ink
         });
+        let atoms = egui::Atoms::new((provider_logo(ui, option), text, Atom::grow()));
+        let button = ui.add(
+            Button::new(atoms)
+                .min_size(vec2(width, 30.))
+                .corner_radius(8)
+                .truncate()
+                .selected(active),
+        );
+        if button.clicked() && !active {
+            chosen = Some(option);
+        }
+    }
     chosen
 }
 
@@ -752,7 +776,7 @@ pub(super) fn effort_track<'a>(
         return None;
     }
     let language = Language::in_ui(ui);
-    let (id, rect) = ui.allocate_space(vec2(ui.available_width(), 94.));
+    let (id, rect) = ui.allocate_space(vec2(ui.available_width(), EFFORT_TRACK_HEIGHT));
     let slot = rect.width() / choices.len() as f32;
     let selected_index = choices
         .iter()
