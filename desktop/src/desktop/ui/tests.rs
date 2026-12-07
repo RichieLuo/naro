@@ -2659,7 +2659,7 @@ fn expanded_work_panel_renders_thinking_markdown() {
 }
 
 #[test]
-fn model_combobox_selects_without_closing_the_panel() {
+fn model_combobox_selects_in_inline_and_popup_panels() {
     use super::model_picker::{ModelPicker, ModelPickerChange, ModelPickerMode};
 
     let catalog = ModelCatalog {
@@ -2677,9 +2677,12 @@ fn model_combobox_selects_without_closing_the_panel() {
     };
     let text_position = |frame: &egui::FullOutput, label: &str| {
         frame.shapes.iter().find_map(|clipped| {
-            let egui::Shape::Text(text) = &clipped.shape else { return None };
+            let egui::Shape::Text(text) = &clipped.shape else {
+                return None;
+            };
             let bounds = text.visual_bounding_rect();
-            (text.galley.text() == label && clipped.clip_rect.contains_rect(bounds)).then_some(bounds.center())
+            (text.galley.text() == label && clipped.clip_rect.contains_rect(bounds))
+                .then_some(bounds.center())
         })
     };
     let click_label = |frame: &egui::FullOutput, label: &str| {
@@ -2694,11 +2697,24 @@ fn model_combobox_selects_without_closing_the_panel() {
         events
     };
 
-    for (mode, prefix, automatic, offset) in [
-        (ModelPickerMode::DefaultSession, "Codex · ", Some("自动选择"), 50.),
-        (ModelPickerMode::Conversation { show_effort_text: true }, "", None, 490.),
-        (ModelPickerMode::ScheduledTask, "", Some("默认模型"), 390.),
+    for (mode, automatic, offset) in [
+        (ModelPickerMode::DefaultSession, Some("自动选择"), 50.),
+        (
+            ModelPickerMode::Conversation {
+                show_effort_text: true,
+            },
+            None,
+            490.,
+        ),
+        (ModelPickerMode::ScheduledTask, Some("默认模型"), 390.),
     ] {
+        let inline = matches!(mode, ModelPickerMode::DefaultSession);
+        let size = if inline {
+            vec2(392., 548.)
+        } else {
+            vec2(800., 600.)
+        };
+        let scroll_offset = std::cell::Cell::new(0.);
         let ctx = egui::Context::default();
         setup(&ctx);
         let logo_ids = Provider::ALL.map(|provider| provider_logo_texture(&ctx, provider).id());
@@ -2714,31 +2730,52 @@ fn model_combobox_selects_without_closing_the_panel() {
             counts
         };
         let mut selected = "one".to_owned();
+        let mut provider = Provider::Codex;
         let mut draw = |events| {
             ctx.run(
                 egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800., 600.))),
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
                     events,
                     ..Default::default()
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        ui.add_space(offset);
-                        let result = ModelPicker {
-                            provider: Provider::Codex,
-                            available_providers: &Provider::ALL,
-                            catalog: Some(&catalog),
-                            catalog_entry: None,
-                            model: Some(&selected),
-                            reasoning_effort: Some("high"),
-                            fast_mode: None,
-                            needs_reselect: None,
-                            mode,
-                        }
-                        .show(ui);
-                        if let Some(ModelPickerChange::Model { id, retained_effort }) = result.change {
-                            selected = id.expect("Expected an explicit model");
-                            assert_eq!(retained_effort.as_deref(), Some("high"));
+                        let mut show_picker = |ui: &mut Ui| {
+                            ui.add_space(offset);
+                            let result = ModelPicker {
+                                provider,
+                                available_providers: &Provider::ALL,
+                                catalog: Some(&catalog),
+                                catalog_entry: None,
+                                model: (provider == Provider::Codex).then_some(selected.as_str()),
+                                reasoning_effort: Some("high"),
+                                fast_mode: None,
+                                needs_reselect: None,
+                                mode,
+                            }
+                            .show(ui);
+                            match result.change {
+                                Some(ModelPickerChange::Model {
+                                    id,
+                                    retained_effort,
+                                }) => {
+                                    selected = id.expect("Expected an explicit model");
+                                    assert_eq!(retained_effort.as_deref(), Some("high"));
+                                }
+                                Some(ModelPickerChange::Provider(next)) => provider = next,
+                                _ => {}
+                            }
+                        };
+                        if inline {
+                            egui::ScrollArea::vertical()
+                                .vertical_scroll_offset(scroll_offset.get())
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    show_picker(ui);
+                                    ui.add_space(540.);
+                                });
+                        } else {
+                            show_picker(ui);
                         }
                     });
                 },
@@ -2746,9 +2783,15 @@ fn model_combobox_selects_without_closing_the_panel() {
         };
 
         let frame = draw(vec![]);
-        assert_eq!(logo_indices(&frame), [0; Provider::ALL.len()]);
-        let _ = draw(click_label(&frame, &format!("{prefix}Model One · high")));
-        let frame = draw(vec![]);
+        let frame = if inline {
+            assert!(text_position(&frame, "引擎默认配置").is_some());
+            assert!(text_position(&frame, "Codex · Model One · high").is_none());
+            frame
+        } else {
+            assert_eq!(logo_indices(&frame), [0; Provider::ALL.len()]);
+            let _ = draw(click_label(&frame, "Model One · high"));
+            draw(vec![])
+        };
         let engine_logo_indices = logo_indices(&frame);
         assert!(engine_logo_indices.iter().all(|count| *count > 0));
         let model_position = text_position(&frame, "Model One");
@@ -2756,17 +2799,46 @@ fn model_combobox_selects_without_closing_the_panel() {
         let frame = draw(vec![]);
         assert_eq!(logo_indices(&frame), engine_logo_indices);
         assert_eq!(text_position(&frame, "Model One"), model_position);
-        assert_eq!(text_position(&frame, "自动选择").is_some(), automatic == Some("自动选择"));
-        assert_eq!(text_position(&frame, "默认模型").is_some(), automatic == Some("默认模型"));
-        assert!(text_position(&frame, "Model Two").is_some(), "dropdown clipped at offset {offset}");
+        assert_eq!(
+            text_position(&frame, "自动选择").is_some(),
+            automatic == Some("自动选择")
+        );
+        assert_eq!(
+            text_position(&frame, "默认模型").is_some(),
+            automatic == Some("默认模型")
+        );
+        assert!(
+            text_position(&frame, "Model Two").is_some(),
+            "dropdown clipped at offset {offset}"
+        );
         let _ = draw(click_label(&frame, "Model Two"));
         let frame = draw(vec![]);
-        assert!(text_position(&frame, &format!("{prefix}Model Two · high")).is_some());
         assert!(text_position(&frame, "Model Two").is_some());
         assert!(text_position(&frame, "Model One").is_none());
-        let _ = draw(click_label(&frame, &format!("{prefix}Model Two · high")));
-        let frame = draw(vec![]);
-        assert!(text_position(&frame, "Model Two").is_none());
+        if inline {
+            let _ = draw(click_label(&frame, Provider::Claude.label()));
+            let frame = draw(vec![]);
+            assert!(text_position(&frame, "引擎默认配置").is_some());
+            assert!(text_position(&frame, "自动选择").is_some());
+            let _ = draw(click_label(&frame, Provider::Codex.label()));
+            let frame = draw(vec![]);
+            assert!(text_position(&frame, "Model Two").is_some());
+
+            let _ = draw(click_label(&frame, "Model Two"));
+            let frame = draw(vec![]);
+            assert!(text_position(&frame, "Model One").is_some());
+            scroll_offset.set(400.);
+            let frame = draw(vec![]);
+            assert!(text_position(&frame, "Model One").is_none());
+            scroll_offset.set(0.);
+            let frame = draw(vec![]);
+            assert!(text_position(&frame, "Model Two").is_some());
+            assert!(text_position(&frame, "Model One").is_none());
+        } else {
+            let _ = draw(click_label(&frame, "Model Two · high"));
+            let frame = draw(vec![]);
+            assert!(text_position(&frame, "Model Two").is_none());
+        }
     }
 }
 

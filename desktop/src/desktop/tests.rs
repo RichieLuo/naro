@@ -349,8 +349,12 @@ fn model_catalog_cache_restores_immediately_and_validates_all_providers_once_per
     for provider in Provider::ALL {
         let id = cache.start(&scope, provider, false).unwrap();
         assert!(cache.start(&scope, provider, false).is_none());
+        let mut catalog = test_catalog(provider.label());
+        if provider == Provider::Codex {
+            catalog.models[0].default_fast_mode = Some(true);
+        }
         assert_eq!(
-            cache.complete(&scope, provider, id, Ok(test_catalog(provider.label()))),
+            cache.complete(&scope, provider, id, Ok(catalog)),
             Some(true)
         );
         assert!(

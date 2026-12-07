@@ -289,6 +289,7 @@ function rpc(frame) {
           return reply(frame,{...codexConfigPermissions,thread:{id:untitledSessionId}});
         }
         if (params.model !== "model-two" || params.projectId || params.approvalPolicy !== "never" ||
+            params.serviceTier !== "default" ||
             params.sandbox !== "read-only" || params.environments.length ||
             params.config.mcp_servers.fixture.enabled !== false || params.config["features.shell_tool"] !== false) {
           throw new Error("Codex title request must use an isolated thread and the same model");
@@ -310,7 +311,7 @@ function rpc(frame) {
       } : null});
     case "model/list": return reply(frame,{data:[{id:"model-two",model:"model-two",displayName:"Model Two",
       supportedReasoningEfforts:[{reasoningEffort:"medium"},{reasoningEffort:"high"}],
-      defaultReasoningEffort:"medium",serviceTiers:[{id:"priority"}],
+      defaultReasoningEffort:"medium",serviceTiers:[{id:"priority"}],defaultServiceTier:"priority",
     }, {id:"model-listed-default",displayName:"Model Listed Default",isDefault:true,
       supportedReasoningEfforts:[{reasoningEffort:"low"},{reasoningEffort:"medium"}],defaultReasoningEffort:"low"}]});
     case "collaborationMode/list": return reply(frame,{data:[{mode:"plan",name:"Plan"},{mode:"default",name:"Default"}]});
@@ -353,7 +354,8 @@ function rpc(frame) {
       if (params.cwd !== cwd || !applied || codexSettings?.approvalPolicy !== approval || codexSettings?.approvalsReviewer !== reviewer) {
         throw new Error("Codex sandbox or approval settings were not applied");
       }
-      if (params.effort !== (queued ? "medium" : "high") || params.serviceTier !== (queued ? "default" : "priority")) {
+      const tier = queued || prompt === "start a conversation in the project" ? "default" : "priority";
+      if (params.effort !== (queued ? "medium" : "high") || params.serviceTier !== tier || codexSettings?.serviceTier !== tier) {
         throw new Error("Codex model options were not applied");
       }
       assert.equal(params.summary,existsSync(path.join(root,"codex-summary-disabled")) ? "none" : "detailed");

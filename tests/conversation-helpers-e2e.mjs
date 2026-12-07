@@ -244,7 +244,7 @@ function nativeOptions(rows, helper, selected) {
     assert.equal(turns.length, helper.attempts.length);
     for (const turn of turns) {
       assert.equal(turn.params.effort ?? null, selected.reasoning_effort);
-      assert.equal(turn.params.serviceTier ?? null, selected.fast_mode === null ? null : selected.fast_mode ? 'priority' : 'default');
+      assert.equal(turn.params.serviceTier, selected.fast_mode ? 'priority' : 'default');
       assert.equal(turn.params.sandboxPolicy.type, selected.read_only ? 'readOnly' : 'workspaceWrite');
       assert.equal(turn.params.approvalPolicy, selected.read_only ? 'never' : 'on-request');
       if (selected.model) assert.equal(turn.params.model, selected.model);
@@ -252,6 +252,7 @@ function nativeOptions(rows, helper, selected) {
     const opened = rows.filter(row => row.kind === 'codex_open' && row.session_id === helper.session_id);
     for (const entry of opened) {
       assert.equal(entry.has_bridge, false);
+      assert.equal(entry.params.serviceTier, selected.fast_mode ? 'priority' : 'default');
       if (selected.read_only) {
         assert.deepEqual(entry.params.dynamicTools, []);
         assert.deepEqual(entry.params.config.mcp_servers, {});

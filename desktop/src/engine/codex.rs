@@ -15,6 +15,8 @@ const STEERING_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_SANDBOX: &str = "workspace-write";
 const DEFAULT_PERMISSION_MODE: &str = "request-approval";
 const AUTO_REVIEWER: &str = "auto_review";
+const STANDARD_SERVICE_TIER: &str = "default";
+const FAST_SERVICE_TIER: &str = "priority";
 
 #[derive(Clone, Copy)]
 struct PermissionOverrides<'a> {
@@ -1616,14 +1618,6 @@ fn diff_counts(diff: &str, kind: Option<&str>) -> (usize, usize) {
     }
 }
 
-fn fast_service_tier(tier: &Value) -> Option<bool> {
-    match tier.as_str() {
-        Some("priority" | "fast") => Some(true),
-        Some("default" | "standard") => Some(false),
-        _ => None,
-    }
-}
-
 pub(super) fn models() -> Result<ModelCatalog, String> {
     let cancel = AtomicBool::new(false);
     let mut rpc = connect(&current_workspace(), &cancel, Some("read-only"), HANDSHAKE)?;
@@ -1653,9 +1647,9 @@ pub(super) fn models() -> Result<ModelCatalog, String> {
                         .as_array()
                         .is_some_and(|tiers| tiers.iter().any(|tier| tier == "fast"))
                         || row["serviceTiers"].as_array().is_some_and(|tiers| {
-                            tiers
-                                .iter()
-                                .any(|tier| fast_service_tier(&tier["id"]) == Some(true))
+                            tiers.iter().any(|tier| {
+                                matches!(tier["id"].as_str(), Some(FAST_SERVICE_TIER | "fast"))
+                            })
                         });
                     Some(Model {
                         id: id.into(),
@@ -1671,11 +1665,7 @@ pub(super) fn models() -> Result<ModelCatalog, String> {
                             .as_str()
                             .map(str::to_owned),
                         fast_mode,
-                        default_fast_mode: fast_mode
-                            .then_some(&row["defaultServiceTier"])
-                            .and_then(|tier| {
-                                fast_service_tier(tier).or_else(|| tier.is_null().then_some(false))
-                            }),
+                        default_fast_mode: fast_mode.then_some(false),
                     })
                 }),
         );
@@ -1700,9 +1690,6 @@ pub(super) fn models() -> Result<ModelCatalog, String> {
                     .any(|choice| choice.id == effort)
             {
                 model.default_reasoning_effort = Some(effort.to_owned());
-            }
-            if model.fast_mode && !config["service_tier"].is_null() {
-                model.default_fast_mode = fast_service_tier(&config["service_tier"]);
             }
         }
     }
@@ -1811,6 +1798,7 @@ pub(super) fn generate_structured_with_usage(
         .collect::<serde_json::Map<_, _>>();
     let mut params = json!({
         "cwd":cwd, "ephemeral":true, "sandbox":"read-only", "approvalPolicy":"never",
+        "serviceTier":STANDARD_SERVICE_TIER,
         "baseInstructions":instructions, "environments":[], "dynamicTools":[],
         "runtimeWorkspaceRoots":[], "selectedCapabilityRoots":[],
         "config":{
@@ -1984,8 +1972,14 @@ pub(super) fn run(request: &TurnRequest, turn: &Turn<'_>, persist_history: bool)
         request.session_id.as_deref(),
         helper_bridge.as_ref(),
     )?;
+    let service_tier = if request.options.fast_mode == Some(true) {
+        FAST_SERVICE_TIER
+    } else {
+        STANDARD_SERVICE_TIER
+    };
     let mut params = json!({
         "cwd":request.cwd,
+        "serviceTier":service_tier,
         "developerInstructions":"Work in the user's selected local workspace. Follow the configured permissions."
     });
     if !persist_history {
@@ -2129,7 +2123,8 @@ pub(super) fn run(request: &TurnRequest, turn: &Turn<'_>, persist_history: bool)
     }
     turn.send(Event::Activity("正在提交消息给 Codex".into()));
     let mut params = json!({
-        "threadId":id,"cwd":request.cwd,"input":user_input(&attachments::with_local_files(&request.prompt, &request.local_files), turn.images)
+        "threadId":id,"cwd":request.cwd,"serviceTier":service_tier,
+        "input":user_input(&attachments::with_local_files(&request.prompt, &request.local_files), turn.images)
     });
     let ask_approval = if let Some(settings) = overrides {
         params["sandboxPolicy"] = match settings.sandbox {
@@ -2183,9 +2178,6 @@ pub(super) fn run(request: &TurnRequest, turn: &Turn<'_>, persist_history: bool)
             "mode":mode,
             "settings":{"model":model,"reasoning_effort":effort,"developer_instructions":null}
         });
-    }
-    if let Some(fast) = request.options.fast_mode {
-        params["serviceTier"] = json!(if fast { "priority" } else { "default" });
     }
     turn.send(Event::Activity("正在等待 Codex 回复".into()));
     let mut output = Output {

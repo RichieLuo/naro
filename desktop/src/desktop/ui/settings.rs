@@ -1390,7 +1390,13 @@ impl Desktop {
             self.new_session_defaults.entry(model_key.clone()).or_default().engine = default_engine;
         }
         if let Some(picker) = model_picker {
-            if picker.opened || picker.refresh {
+            if picker.refresh
+                || (available_engines.contains(&picker_provider)
+                    && self
+                        .model_catalogs
+                        .entry(&scope, picker_provider)
+                        .is_none_or(|entry| !entry.validation_started))
+            {
                 self.load_models(ctx, picker_provider, picker.refresh);
             }
             match picker.change {
@@ -1632,7 +1638,6 @@ fn default_model_setting(
     entry: Option<&CachedModelCatalog>,
     saved: Option<&ModelSelection>,
 ) -> ModelPickerResponse {
-    let language = Language::in_ui(ui);
     let picker = ModelPicker {
         provider,
         available_providers,
@@ -1644,20 +1649,10 @@ fn default_model_setting(
         needs_reselect: None,
         mode: ModelPickerMode::DefaultSession,
     };
-    settings_row(
-        ui,
-        language.text("引擎默认配置"),
-        Some(language.text("分别设置每个引擎的模型和思考强度。")),
-        |ui| {
-            let width = (ui.available_width() * 0.56).min(245.);
-            ui.allocate_ui_with_layout(
-                vec2(width, 34.),
-                Layout::right_to_left(Align::Center),
-                |ui| picker.show(ui),
-            )
-            .inner
-        },
-    )
+    egui::Frame::new()
+        .inner_margin(Margin::symmetric(0, 12))
+        .show(ui, |ui| picker.show(ui))
+        .inner
 }
 
 pub(super) fn settings_card(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {

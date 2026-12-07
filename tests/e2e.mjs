@@ -732,7 +732,7 @@ try {
       {id: "high", label: provider === "antigravity" ? "High" : "high"});
     assert.equal(model.fast_mode, provider !== "antigravity");
     assert.equal(model.default_reasoning_effort,provider === "antigravity" ? "medium" : "high");
-    assert.equal(model.default_fast_mode,{codex:true,claude:false,antigravity:undefined}[provider]);
+    assert.equal(model.default_fast_mode,{codex:false,claude:false,antigravity:undefined}[provider]);
     const catalog = await json(phone.get("/api/models/"+provider+"?settings=true"));
     assert.equal(catalog.models[0].id,model.id);
     assert.equal(catalog.default_model,"model-two");
@@ -1200,7 +1200,7 @@ try {
   }
 
   const newRequest = {provider:"codex",project_id:projectId,cwd:workspace,model:"model-two",
-    reasoning_effort:"high",fast_mode:true,prompt:"start a conversation in the project",images,
+    reasoning_effort:"high",prompt:"start a conversation in the project",images,
     permission_mode:await json(phone.get(permissions))};
   const rejectedMessageId = randomUUID();
   const invalid = await json(phone.post("/api/runs",{...newRequest,cwd:root,client_message_id:rejectedMessageId}));

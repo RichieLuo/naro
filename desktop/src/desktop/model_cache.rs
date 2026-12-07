@@ -60,8 +60,16 @@ impl ModelCatalogCache {
                 .serialized
                 .as_deref()
                 .and_then(|json| remote::decode_model_catalog(json).ok());
-            if provider == Provider::Grok && let Some(catalog) = &mut entry.catalog {
-                catalog.sort_grok_efforts();
+            if let Some(catalog) = &mut entry.catalog {
+                match provider {
+                    Provider::Codex => {
+                        for model in &mut catalog.models {
+                            model.default_fast_mode = model.fast_mode.then_some(false);
+                        }
+                    }
+                    Provider::Grok => catalog.sort_grok_efforts(),
+                    _ => {}
+                }
             }
             // Canonicalize once, rather than decoding persisted JSON on every opening.
             entry.serialized = entry
