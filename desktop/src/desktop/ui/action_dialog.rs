@@ -236,7 +236,8 @@ pub(super) fn show_approval_details(
 pub(super) enum ActionDialogChoice {
     RenameConversation { id: String, name: String },
     DeleteConversation { id: String },
-    RenameProject { id: String, name: String },
+    SaveProject { id: String, name: String, roots: Vec<PathBuf> },
+    AskDeleteProject { id: String, name: String, conversation_count: usize },
     DeleteProject { id: String },
     Command(String),
     SaveTurnSettings(StartupDraft),
@@ -254,7 +255,7 @@ pub(super) fn action_dialog_header(ui: &mut Ui, dialog: &ActionDialog) -> bool {
     let title_size = 20.;
     let text_height = ui.fonts_mut(|fonts| fonts.row_height(&FontId::proportional(title_size)));
     let icon = match &dialog.body {
-        ActionBody::RenameConversation { .. } | ActionBody::RenameProject { .. } => Icon::Pencil,
+        ActionBody::RenameConversation { .. } | ActionBody::EditProject { .. } => Icon::Pencil,
         ActionBody::DeleteConversation { .. } | ActionBody::DeleteProject { .. } => Icon::Close,
         ActionBody::Context => Icon::Usage,
         ActionBody::TaskShare { .. } => Icon::Devices,
@@ -319,6 +320,7 @@ pub(super) fn action_dialog_footer(
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let mut choice = None;
                 let mut dismiss = "关闭";
+                let mut remove_project = None;
                 match &dialog.body {
                     ActionBody::RenameConversation {
                         conversation_id,
@@ -353,17 +355,26 @@ pub(super) fn action_dialog_footer(
                             });
                         }
                     }
-                    ActionBody::RenameProject { project_id, name } => {
+                    ActionBody::EditProject {
+                        project_id,
+                        name,
+                        roots,
+                        conversation_count,
+                        ..
+                    } => {
                         dismiss = "取消";
                         let valid = !name.trim().is_empty()
                             && name.len() <= 256
-                            && !name.chars().any(char::is_control);
+                            && !name.chars().any(char::is_control)
+                            && !roots.is_empty();
                         if action_dialog_primary(ui, language.text("保存"), !busy && valid) {
-                            choice = Some(ActionDialogChoice::RenameProject {
+                            choice = Some(ActionDialogChoice::SaveProject {
                                 id: project_id.clone(),
                                 name: name.trim().into(),
+                                roots: roots.clone(),
                             });
                         }
+                        remove_project = Some((project_id.clone(), name.clone(), *conversation_count));
                     }
                     ActionBody::DeleteProject { project_id, .. } => {
                         dismiss = "取消";
@@ -429,6 +440,22 @@ pub(super) fn action_dialog_footer(
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.add(egui::Spinner::new().size(14.).color(palette.accent));
                         ui.label(RichText::new(language.text("正在处理…")).color(palette.muted));
+                    });
+                } else if let Some((id, name, conversation_count)) = remove_project {
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        let button = solid(ui, palette.danger.gamma_multiply(0.18), palette.danger.gamma_multiply(0.28), |ui| {
+                            ui.add_enabled(
+                                !busy,
+                                Button::new(
+                                    RichText::new(language.text("移除本地项目")).strong().color(palette.danger),
+                                )
+                                .min_size(vec2(80., 36.))
+                                .corner_radius(10),
+                            )
+                        });
+                        if button.clicked() {
+                            choice = Some(ActionDialogChoice::AskDeleteProject { id, name, conversation_count });
+                        }
                     });
                 }
                 choice
@@ -967,16 +994,25 @@ impl Desktop {
                 self.action_dialog = Some(dialog);
                 self.submit_delete_conversation(ctx, id);
             }
-            Some(ActionDialogChoice::RenameProject { id, name }) => {
+            Some(ActionDialogChoice::SaveProject { id, name, roots }) => {
                 self.action_dialog = Some(dialog);
                 self.submit_project_patch(
                     ctx,
                     id,
                     ProjectPatch {
                         name: Some(name),
+                        roots: Some(roots),
                         ..Default::default()
                     },
                 );
+            }
+            Some(ActionDialogChoice::AskDeleteProject { id, name, conversation_count }) => {
+                dialog.body = ActionBody::DeleteProject {
+                    project_id: id,
+                    name,
+                    conversation_count,
+                };
+                self.action_dialog = Some(dialog);
             }
             Some(ActionDialogChoice::DeleteProject { id }) => {
                 self.action_dialog = Some(dialog);
@@ -1010,12 +1046,15 @@ impl Desktop {
                 let title = if title.is_empty() { language.text("未命名会话") } else { title.as_str() };
                 ui.label(language.format("「{title}」将从 Naro 中删除。", &[("title", title)]));
             }
-            ActionBody::RenameProject { name, .. } => {
+            ActionBody::EditProject { name, roots, input, .. } => {
                 let edit =
                     action_dialog_field(ui, language.text("项目名称"), TextEdit::singleline(name));
                 if !ui.memory(|memory| memory.areas().visible_last_frame(&ui.layer_id())) && !busy {
                     edit.request_focus();
                 }
+                ui.add_space(4.);
+                ui.label(RichText::new(language.text("源文件夹")).size(13.).color(palette.muted));
+                project_roots_editor(ui, palette, language, roots, input, self.remote.is_some());
             }
             ActionBody::DeleteProject {
                 name,
@@ -1408,5 +1447,166 @@ impl Desktop {
         } else if do_import {
             self.run_cli_import(ctx);
         }
+    }
+}
+
+
+/// Editable folder list for a project; the first entry is the primary folder.
+fn project_roots_editor(
+    ui: &mut Ui,
+    palette: Palette,
+    language: Language,
+    roots: &mut Vec<PathBuf>,
+    input: &mut String,
+    remote: bool,
+) {
+    const ROW: f32 = 42.;
+    const MAX_ROOTS: usize = 16;
+    let mut remove = None;
+    let mut promote = None;
+    let count = roots.len();
+    egui::Frame::new()
+        .fill(palette.canvas)
+        .stroke(egui::Stroke::new(1., palette.line))
+        .corner_radius(12)
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing = vec2(8., 0.);
+            ui.set_width(ui.available_width());
+            for (index, path) in roots.iter().enumerate() {
+                if index > 0 {
+                    let y = ui.cursor().top();
+                    ui.painter().hline(
+                        ui.max_rect().x_range(),
+                        y,
+                        egui::Stroke::new(1., palette.line),
+                    );
+                }
+                let name = path
+                    .file_name()
+                    .and_then(|value| value.to_str())
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| path.display().to_string());
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width(), ROW),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        ui.add_space(8.);
+                        ui.add_enabled_ui(count > 1, |ui| {
+                            if Icon::Close
+                                .button(ui, language.text("移除文件夹"), palette.muted)
+                                .clicked()
+                            {
+                                remove = Some(index);
+                            }
+                        });
+                        if index == 0 {
+                            egui::Frame::new()
+                                .stroke(egui::Stroke::new(1., palette.line))
+                                .corner_radius(8)
+                                .inner_margin(Margin::symmetric(10, 4))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(language.text("主要"))
+                                            .size(13.)
+                                            .color(palette.muted),
+                                    );
+                                });
+                        } else if ui
+                            .add(
+                                Button::new(
+                                    RichText::new(language.text("设为主要"))
+                                        .size(13.)
+                                        .color(palette.muted),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            promote = Some(index);
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add_space(12.);
+                            let (rect, _) =
+                                ui.allocate_exact_size(vec2(18., 18.), egui::Sense::hover());
+                            Icon::Folder.paint(ui.painter(), rect.center(), palette.muted);
+                            ui.add(
+                                Label::new(RichText::new(name).color(palette.ink)).truncate(),
+                            )
+                            .on_hover_text(path.display().to_string());
+                        });
+                    },
+                );
+            }
+            let y = ui.cursor().top();
+            ui.painter()
+                .hline(ui.max_rect().x_range(), y, egui::Stroke::new(1., palette.line));
+            let can_add = roots.len() < MAX_ROOTS;
+            if remote {
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width(), ROW),
+                    Layout::right_to_left(Align::Center),
+                    |ui| {
+                        ui.add_space(8.);
+                        let path = PathBuf::from(input.trim());
+                        let valid = can_add && path.is_absolute() && !roots.contains(&path);
+                        if ui
+                            .add_enabled(valid, Button::new(language.text("添加文件夹")))
+                            .clicked()
+                        {
+                            roots.push(path);
+                            input.clear();
+                        }
+                        ui.add(
+                            TextEdit::singleline(input)
+                                .hint_text(input::hint_text(language.text("目标电脑上的文件夹绝对路径")))
+                                .desired_width(f32::INFINITY),
+                        );
+                    },
+                );
+            } else {
+                let (rect, response) = ui.allocate_exact_size(
+                    vec2(ui.available_width(), ROW),
+                    if can_add { egui::Sense::click() } else { egui::Sense::hover() },
+                );
+                if can_add && response.hovered() {
+                    ui.painter().rect_filled(
+                        rect,
+                        egui::CornerRadius { sw: 12, se: 12, ..Default::default() },
+                        palette.soft,
+                    );
+                }
+                Icon::Plus.paint(
+                    ui.painter(),
+                    egui::pos2(rect.left() + 21., rect.center().y),
+                    palette.muted,
+                );
+                ui.painter().text(
+                    egui::pos2(rect.left() + 40., rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    language.text("添加文件夹"),
+                    FontId::proportional(14.),
+                    if can_add { palette.ink } else { palette.muted },
+                );
+                if can_add && response.clicked() {
+                    let mut picker =
+                        rfd::FileDialog::new().set_title(language.text("添加文件夹"));
+                    if let Some(dir) = roots.first().filter(|dir| dir.is_dir()) {
+                        picker = picker.set_directory(dir);
+                    }
+                    if let Some(path) = picker.pick_folder()
+                        && !roots.contains(&path)
+                    {
+                        roots.push(path);
+                    }
+                }
+            }
+        });
+    if let Some(index) = promote {
+        let path = roots.remove(index);
+        roots.insert(0, path);
+    }
+    if let Some(index) = remove {
+        roots.remove(index);
     }
 }

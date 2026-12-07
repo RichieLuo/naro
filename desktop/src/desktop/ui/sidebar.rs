@@ -764,9 +764,54 @@ impl Desktop {
                     self.new_view(ctx, None, None);
                 }
 
-                ui.add_space(5.);
-                if ui.add_sized([width, 32.], Button::new(language.text("定时任务"))).clicked() {
+                ui.add_space(4.);
+                let enabled_schedules = self.enabled_scheduled_task_count();
+                let sched_btn = Button::new((
+                    Icon::Clock.atom(),
+                    RichText::new(language.text("定时任务"))
+                        .size(13.)
+                        .color(palette.ink),
+                    Atom::grow(),
+                ))
+                .corner_radius(8)
+                .min_size(vec2(width, 32.))
+                .frame_when_inactive(false)
+                .atom_ui(ui);
+                Icon::Clock.paint_in(
+                    ui,
+                    &sched_btn,
+                    if sched_btn.response.hovered() {
+                        palette.accent
+                    } else {
+                        palette.muted
+                    },
+                );
+                if enabled_schedules > 0 {
+                    let badge_text = enabled_schedules.to_string();
+                    let galley = ui.painter().layout_no_wrap(
+                        badge_text,
+                        FontId::proportional(11.),
+                        palette.accent,
+                    );
+                    let badge_w = (galley.size().x + 12.).max(20.);
+                    let badge_rect = Rect::from_center_size(
+                        egui::pos2(
+                            sched_btn.response.rect.right() - badge_w / 2. - 8.,
+                            sched_btn.response.rect.center().y,
+                        ),
+                        vec2(badge_w, 18.),
+                    );
+                    ui.painter()
+                        .rect_filled(badge_rect, 9., palette.tint);
+                    ui.painter().galley(
+                        badge_rect.center() - galley.size() / 2.,
+                        galley,
+                        palette.accent,
+                    );
+                }
+                if sched_btn.response.clicked() {
                     self.scheduled_tasks.open = true;
+                    ctx.memory_mut(|memory| memory.stop_text_input());
                 }
                 ui.add_space(8.);
                 let search_id = egui::Id::new("sidebar search");
@@ -1212,8 +1257,6 @@ impl Desktop {
         let mut new_in_project: Option<(PathBuf, String)> = None;
         let mut conv_patch: Option<(String, ConversationPatch)> = None;
         let mut pin_change = None;
-        let mut project_roots_change: Option<(String, Vec<PathBuf>)> = None;
-        let mut project_primary_change: Option<(String, PathBuf)> = None;
         let mut open_dialog: Option<ActionBody> = None;
 
         let viewport_top = ui.available_rect_before_wrap().top();
@@ -1638,10 +1681,15 @@ impl Desktop {
                                         Some((project.root_path.clone(), project.id.clone()));
                                     ui.close();
                                 }
-                                if ui.button(language.text("重命名项目")).clicked() {
-                                    open_dialog = Some(ActionBody::RenameProject {
+                                if ui.button(language.text("编辑项目")).clicked() {
+                                    open_dialog = Some(ActionBody::EditProject {
                                         project_id: project.id.clone(),
                                         name: project.name.clone(),
+                                        roots: std::iter::once(project.root_path.clone())
+                                            .chain(project.extra_roots.iter().cloned())
+                                            .collect(),
+                                        input: String::new(),
+                                        conversation_count: row_count,
                                     });
                                     ui.close();
                                 }
@@ -1653,38 +1701,6 @@ impl Desktop {
                                 if ui.button(language.text(pin_label)).clicked() {
                                     pin_change = Some((SidebarPin::Project, project.id.clone(), !project.pinned));
                                     ui.close();
-                                }
-                                ui.separator();
-                                if ui.button(language.text("添加文件夹…")).clicked() {
-                                    if let Some(path) = rfd::FileDialog::new()
-                                        .set_title(language.text("添加文件夹…"))
-                                        .pick_folder()
-                                    {
-                                        let mut roots = project.extra_roots.clone();
-                                        roots.push(path);
-                                        project_roots_change = Some((project.id.clone(), roots));
-                                    }
-                                    ui.close();
-                                }
-                                for (index, extra) in project.extra_roots.iter().enumerate() {
-                                    let name = extra
-                                        .file_name()
-                                        .map(|n| n.to_string_lossy().into_owned())
-                                        .unwrap_or_else(|| extra.display().to_string());
-                                    let label = format!("{} {name}", language.text("移除文件夹"));
-                                    let primary_label =
-                                        format!("{} {name}", language.text("设为主文件夹"));
-                                    if ui.button(primary_label).clicked() {
-                                        project_primary_change =
-                                            Some((project.id.clone(), extra.clone()));
-                                        ui.close();
-                                    }
-                                    if ui.button(label).on_hover_text(extra.display().to_string()).clicked() {
-                                        let mut roots = project.extra_roots.clone();
-                                        roots.remove(index);
-                                        project_roots_change = Some((project.id.clone(), roots));
-                                        ui.close();
-                                    }
                                 }
                                 ui.separator();
                                 if ui
@@ -1727,26 +1743,6 @@ impl Desktop {
         }
         if let Some((id, patch)) = conv_patch {
             self.submit_conversation_patch(ctx, id, patch);
-        }
-        if let Some((id, primary)) = project_primary_change {
-            self.submit_project_patch(
-                ctx,
-                id,
-                ProjectPatch {
-                    primary_root: Some(primary),
-                    ..Default::default()
-                },
-            );
-        }
-        if let Some((id, roots)) = project_roots_change {
-            self.submit_project_patch(
-                ctx,
-                id,
-                ProjectPatch {
-                    extra_roots: Some(roots),
-                    ..Default::default()
-                },
-            );
         }
         if let Some((kind, id, pinned)) = pin_change {
             self.set_sidebar_pin(kind, id, pinned);

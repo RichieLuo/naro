@@ -216,9 +216,14 @@ pub(super) enum ActionBody {
         conversation_id: String,
         title: String,
     },
-    RenameProject {
+    EditProject {
         project_id: String,
         name: String,
+        /// Ordered folder list; the first entry is the primary folder.
+        roots: Vec<PathBuf>,
+        /// Path being typed when the folder picker is unavailable (remote hosts).
+        input: String,
+        conversation_count: usize,
     },
     DeleteProject {
         project_id: String,
@@ -241,7 +246,7 @@ impl ActionBody {
         match self {
             Self::RenameConversation { .. } => "重命名会话",
             Self::DeleteConversation { .. } => "删除会话",
-            Self::RenameProject { .. } => "重命名项目",
+            Self::EditProject { .. } => "编辑项目",
             Self::DeleteProject { .. } => "移除项目",
             Self::Context => "上下文用量",
             Self::TaskShare { .. } => "任务分享",

@@ -412,6 +412,12 @@ impl Desktop {
             self.paint_cli_import_dialog(ctx);
             return;
         }
+        if self.scheduled_tasks.open {
+            self.chat_menu.hide(ctx);
+            self.files.hide_menu(ctx);
+            self.paint_scheduler_page(ctx, &header);
+            return;
+        }
         // Keep both the chat and right panel readable on smaller windows. The session
         // list returns when the panel closes or the window is widened.
         let show_sidebar = !(self.files.is_open() || self.git.is_open() || self.tree.is_open())
@@ -501,7 +507,6 @@ impl Desktop {
         }
         self.paint_action_dialog(ctx);
         self.paint_cli_import_dialog(ctx);
-        self.paint_scheduler(ctx);
         if let Some(command) = self.git.show_diff_modal(ctx) {
             self.handle_git_command(ctx, command);
         }

@@ -404,6 +404,8 @@ pub(super) enum Icon {
     Terminal,
     Blocked,
     GitBranch,
+    Clock,
+    Play,
 }
 
 impl Icon {
@@ -832,6 +834,16 @@ impl Icon {
                 painter.circle_stroke(point(3.5, -2.5), 1.8, stroke);
                 line((-3.5, -2.2), (-3.5, 2.2));
                 path(&[(3.5, -0.7), (3.5, 1.2), (1.8, 2.5), (-1.8, 2.5)]);
+            }
+            Self::Clock => {
+                painter.circle_stroke(c, 5.6, stroke);
+                path(&[(0., -3.1), (0., 0.2), (2.4, 1.8)]);
+            }
+            Self::Play => {
+                painter.add(egui::Shape::closed_line(
+                    vec![point(-3.2, -4.6), point(4.8, 0.), point(-3.2, 4.6)],
+                    stroke,
+                ));
             }
             Self::Left => path(&[(1.8, -3.8), (-2., 0.), (1.8, 3.8)]),
             Self::Chat => {

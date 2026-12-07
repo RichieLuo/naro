@@ -111,11 +111,9 @@ pub struct WorkspaceSnapshot {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct ProjectPatch {
     pub name: Option<String>,
+    /// Complete ordered folder list; the first entry is the primary folder.
     #[serde(default)]
-    pub extra_roots: Option<Vec<PathBuf>>,
-    /// Promotes one of the bound folders to primary; the old primary becomes an extra folder.
-    #[serde(default)]
-    pub primary_root: Option<PathBuf>,
+    pub roots: Option<Vec<PathBuf>>,
     pub pinned: Option<bool>,
     pub archived: Option<bool>,
 }
@@ -658,29 +656,34 @@ impl Service {
             }
             project.name = engine::short(name, 120);
         }
-        if let Some(roots) = patch.extra_roots.as_ref() {
-            project.extra_roots = normalize_extra_roots(&project.root_path, roots)?;
-        }
-        if let Some(primary) = patch.primary_root.as_ref()
-            && *primary != project.root_path
-        {
-            let Some(index) = project.extra_roots.iter().position(|r| r == primary) else {
-                return Err("主文件夹必须是项目已绑定的文件夹".into());
+        if let Some(roots) = patch.roots.as_ref() {
+            let Some(primary) = roots.first() else {
+                return Err("项目至少需要一个文件夹".into());
             };
-            let taken = conn
-                .query_row(
-                    "SELECT 1 FROM projects WHERE root_path = ?1 AND id != ?2",
-                    params![primary.to_string_lossy(), &project.id],
-                    |_| Ok(()),
-                )
-                .optional()
-                .map_err(|_| DB_ERROR)?
-                .is_some();
-            if taken {
-                return Err("该文件夹已是另一个项目的主文件夹".into());
+            let primary = if primary == &project.root_path {
+                primary.clone()
+            } else {
+                if !primary.is_absolute() || !primary.is_dir() {
+                    return Err(format!("文件夹不存在或不是绝对路径：{}", primary.display()));
+                }
+                resolve_project_root(primary)
+            };
+            if primary != project.root_path {
+                let taken = conn
+                    .query_row(
+                        "SELECT 1 FROM projects WHERE root_path = ?1 AND id != ?2",
+                        params![primary.to_string_lossy(), &project.id],
+                        |_| Ok(()),
+                    )
+                    .optional()
+                    .map_err(|_| DB_ERROR)?
+                    .is_some();
+                if taken {
+                    return Err("该文件夹已是另一个项目的主文件夹".into());
+                }
             }
-            let old = std::mem::replace(&mut project.root_path, primary.clone());
-            project.extra_roots[index] = old;
+            project.extra_roots = normalize_extra_roots(&primary, &roots[1..])?;
+            project.root_path = primary;
         }
         if let Some(pinned) = patch.pinned {
             project.pinned = pinned;

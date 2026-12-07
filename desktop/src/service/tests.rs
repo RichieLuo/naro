@@ -2032,6 +2032,49 @@ fn run_multi_engine_acceptance(root: &Path) {
 }
 
 #[test]
+fn project_roots_patch_sets_primary_and_extra_folders() {
+    let dir = tempfile::tempdir().unwrap();
+    let make = |name: &str| {
+        let path = dir.path().join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::canonicalize(path).unwrap()
+    };
+    let (app, ops, other) = (make("app"), make("server-ops"), make("other"));
+    let service = Service::default();
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    store::init_schema(&conn).unwrap();
+    *service.0.store.lock().unwrap() = Some(conn);
+    let project = service.ensure_project(&app, None).unwrap();
+    let patch = |roots: Vec<PathBuf>| ProjectPatch {
+        roots: Some(roots),
+        ..Default::default()
+    };
+
+    let updated = service
+        .update_project(&project.id, &patch(vec![app.clone(), ops.clone()]))
+        .unwrap();
+    assert_eq!(updated.root_path, app);
+    assert_eq!(updated.extra_roots, vec![ops.clone()]);
+
+    let swapped = service
+        .update_project(&project.id, &patch(vec![ops.clone(), app.clone()]))
+        .unwrap();
+    assert_eq!(swapped.root_path, ops);
+    assert_eq!(swapped.extra_roots, vec![app.clone()]);
+    assert_eq!(service.project(&project.id).unwrap().unwrap().root_path, ops);
+
+    let second = service.ensure_project(&other, None).unwrap();
+    assert!(service
+        .update_project(&project.id, &patch(vec![other.clone(), ops.clone()]))
+        .is_err());
+    assert_eq!(second.root_path, other);
+    assert!(service.update_project(&project.id, &patch(vec![])).is_err());
+    assert!(service
+        .update_project(&project.id, &patch(vec![ops, dir.path().join("missing")]))
+        .is_err());
+}
+
+#[test]
 fn naro_store_resolves_git_worktree_to_main_project_root_and_supports_crud() {
     let dir = tempfile::tempdir().unwrap();
     let main_repo = dir.path().join("my-repo");
@@ -2068,8 +2111,7 @@ fn naro_store_resolves_git_worktree_to_main_project_root_and_supports_crud() {
                 name: Some("Renamed Repo".into()),
                 pinned: Some(true),
                 archived: None,
-                extra_roots: None,
-                primary_root: None,
+                roots: None,
             },
         )
         .unwrap();
