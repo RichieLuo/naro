@@ -247,6 +247,8 @@ pub(super) enum ActionBody {
         roots: Vec<PathBuf>,
         /// Path being typed when the folder picker is unavailable (remote hosts).
         input: String,
+        /// Pending async result from the native folder picker.
+        picking: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
         conversation_count: usize,
     },
     DeleteProject {

@@ -1694,6 +1694,7 @@ impl Desktop {
                                             .chain(project.extra_roots.iter().cloned())
                                             .collect(),
                                         input: String::new(),
+                                        picking: None,
                                         conversation_count: row_count,
                                     });
                                     ui.close();

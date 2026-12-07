@@ -427,8 +427,12 @@ pub(super) fn action_dialog_footer(
                     ActionBody::Context => {}
                 }
                 let dismiss = if dialog.pending { "关闭" } else { dismiss };
+                let picking = matches!(
+                    &dialog.body,
+                    ActionBody::EditProject { picking: Some(_), .. }
+                );
                 let dismiss_button = ui.add_enabled(
-                    !confirmation || !busy,
+                    (!confirmation || !busy) && !picking,
                     Button::new(language.text(dismiss))
                         .min_size(vec2(72., 36.))
                         .corner_radius(10),
@@ -913,8 +917,15 @@ impl Desktop {
         let Some(mut dialog) = self.action_dialog.take() else {
             return;
         };
+        if let ActionBody::EditProject { roots, picking, .. } = &mut dialog.body {
+            poll_picked_folder(roots, picking);
+        }
         let palette = Palette::from_context(ctx);
-        let busy = dialog.pending || self.action_pending;
+        let picking_folder = matches!(
+            &dialog.body,
+            ActionBody::EditProject { picking: Some(_), .. }
+        );
+        let busy = dialog.pending || self.action_pending || picking_folder;
         let screen = ctx.content_rect();
         let confirmation = matches!(&dialog.body, ActionBody::DeleteConversation { .. });
         let width: f32 = if confirmation { 350. } else { 436. };
@@ -951,14 +962,14 @@ impl Desktop {
                     })
                     .inner;
                 let footer = action_dialog_footer(ui, &dialog, busy);
-                if close {
+                if close && !picking_folder {
                     Some(ActionDialogChoice::Close)
                 } else {
                     footer.or(choice)
                 }
             });
 
-        if modal.should_close() && (!confirmation || !busy) {
+        if modal.should_close() && (!confirmation || !busy) && !picking_folder {
             self.restore_composer_focus = true;
             return;
         }
@@ -1046,7 +1057,7 @@ impl Desktop {
                 let title = if title.is_empty() { language.text("未命名会话") } else { title.as_str() };
                 ui.label(language.format("「{title}」将从 Naro 中删除。", &[("title", title)]));
             }
-            ActionBody::EditProject { name, roots, input, .. } => {
+            ActionBody::EditProject { name, roots, input, picking, .. } => {
                 let edit =
                     action_dialog_field(ui, language.text("项目名称"), TextEdit::singleline(name));
                 if !ui.memory(|memory| memory.areas().visible_last_frame(&ui.layer_id())) && !busy {
@@ -1054,7 +1065,15 @@ impl Desktop {
                 }
                 ui.add_space(4.);
                 ui.label(RichText::new(language.text("源文件夹")).size(13.).color(palette.muted));
-                project_roots_editor(ui, palette, language, roots, input, self.remote.is_some());
+                project_roots_editor(
+                    ui,
+                    palette,
+                    language,
+                    roots,
+                    input,
+                    picking,
+                    self.remote.is_some(),
+                );
             }
             ActionBody::DeleteProject {
                 name,
@@ -1475,6 +1494,29 @@ impl Desktop {
 }
 
 
+const PROJECT_MAX_ROOTS: usize = 16;
+
+fn poll_picked_folder(
+    roots: &mut Vec<PathBuf>,
+    picking: &mut Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
+) {
+    let Some(rx) = picking else {
+        return;
+    };
+    match rx.try_recv() {
+        Ok(Some(path)) => {
+            *picking = None;
+            if !roots.contains(&path) && roots.len() < PROJECT_MAX_ROOTS {
+                roots.push(path);
+            }
+        }
+        Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+            *picking = None;
+        }
+        Err(std::sync::mpsc::TryRecvError::Empty) => {}
+    }
+}
+
 /// Editable folder list for a project; the first entry is the primary folder.
 fn project_roots_editor(
     ui: &mut Ui,
@@ -1482,10 +1524,10 @@ fn project_roots_editor(
     language: Language,
     roots: &mut Vec<PathBuf>,
     input: &mut String,
+    picking: &mut Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
     remote: bool,
 ) {
     const ROW: f32 = 42.;
-    const MAX_ROOTS: usize = 16;
     let mut remove = None;
     let mut promote = None;
     let count = roots.len();
@@ -1525,17 +1567,21 @@ fn project_roots_editor(
                             }
                         });
                         if index == 0 {
-                            egui::Frame::new()
-                                .stroke(egui::Stroke::new(1., palette.line))
-                                .corner_radius(8)
-                                .inner_margin(Margin::symmetric(10, 4))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new(language.text("主要"))
-                                            .size(13.)
-                                            .color(palette.muted),
-                                    );
-                                });
+                            let galley = ui.painter().layout_no_wrap(
+                                language.text("主要").to_owned(),
+                                FontId::proportional(12.),
+                                palette.accent,
+                            );
+                            let (rect, _) = ui.allocate_exact_size(
+                                vec2(galley.size().x + 16., 22.),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect_filled(rect, 11, palette.tint);
+                            ui.painter().galley(
+                                rect.center() - galley.size() / 2.,
+                                galley,
+                                palette.accent,
+                            );
                         } else if ui
                             .add(
                                 Button::new(
@@ -1565,7 +1611,7 @@ fn project_roots_editor(
             let y = ui.cursor().top();
             ui.painter()
                 .hline(ui.max_rect().x_range(), y, egui::Stroke::new(1., palette.line));
-            let can_add = roots.len() < MAX_ROOTS;
+            let can_add = roots.len() < PROJECT_MAX_ROOTS;
             if remote {
                 ui.allocate_ui_with_layout(
                     vec2(ui.available_width(), ROW),
@@ -1612,17 +1658,12 @@ fn project_roots_editor(
                     FontId::proportional(14.),
                     if can_add { palette.ink } else { palette.muted },
                 );
-                if can_add && response.clicked() {
-                    let mut picker =
-                        rfd::FileDialog::new().set_title(language.text("添加文件夹"));
-                    if let Some(dir) = roots.first().filter(|dir| dir.is_dir()) {
-                        picker = picker.set_directory(dir);
-                    }
-                    if let Some(path) = picker.pick_folder()
-                        && !roots.contains(&path)
-                    {
-                        roots.push(path);
-                    }
+                if can_add && picking.is_none() && response.clicked() {
+                    *picking = start_pick_folder(
+                        ui.ctx(),
+                        roots.first().map(PathBuf::as_path),
+                        language.text("添加文件夹"),
+                    );
                 }
             }
         });
@@ -1632,5 +1673,74 @@ fn project_roots_editor(
     }
     if let Some(index) = remove {
         roots.remove(index);
+    }
+}
+
+fn start_pick_folder(
+    ctx: &egui::Context,
+    directory: Option<&Path>,
+    title: &str,
+) -> Option<std::sync::mpsc::Receiver<Option<PathBuf>>> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::desktop::macos::pick_folder(ctx, directory, title)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        let title = title.to_owned();
+        let directory = directory.filter(|dir| dir.is_dir()).map(Path::to_path_buf);
+        std::thread::Builder::new()
+            .name("naro-folder-picker".into())
+            .spawn(move || {
+                let mut picker = rfd::FileDialog::new().set_title(&title);
+                if let Some(dir) = directory {
+                    picker = picker.set_directory(dir);
+                }
+                let _ = tx.send(picker.pick_folder());
+                ctx.request_repaint();
+            })
+            .ok()?;
+        Some(rx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poll_picked_folder_appends_unique_paths_and_clears_on_cancel() {
+        let mut roots = vec![PathBuf::from("/work/naro-link")];
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut picking = Some(rx);
+
+        poll_picked_folder(&mut roots, &mut picking);
+        assert!(picking.is_some());
+
+        tx.send(Some(PathBuf::from("/work/server-ops"))).unwrap();
+        poll_picked_folder(&mut roots, &mut picking);
+        assert!(picking.is_none());
+        assert_eq!(
+            roots,
+            vec![
+                PathBuf::from("/work/naro-link"),
+                PathBuf::from("/work/server-ops"),
+            ]
+        );
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        picking = Some(rx);
+        tx.send(Some(PathBuf::from("/work/server-ops"))).unwrap();
+        poll_picked_folder(&mut roots, &mut picking);
+        assert!(picking.is_none());
+        assert_eq!(roots.len(), 2);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        picking = Some(rx);
+        tx.send(None).unwrap();
+        poll_picked_folder(&mut roots, &mut picking);
+        assert!(picking.is_none());
     }
 }
