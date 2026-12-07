@@ -1468,8 +1468,26 @@ fn render_work_step_details<'a>(
                     StepStatus::Failed => (language.text("未成功"), palette.danger),
                     StepStatus::Interrupted => (language.text("已中断"), palette.warn),
                 };
+                let kind_color = match step.kind {
+                    StepKind::Reasoning | StepKind::Thinking => palette.accent,
+                    StepKind::Command => palette.added,
+                    _ => palette.tint_line,
+                };
+                let dot_color = match step.status {
+                    StepStatus::Running => palette.accent,
+                    StepStatus::Failed => palette.danger,
+                    StepStatus::Interrupted => palette.warn,
+                    StepStatus::Complete => kind_color,
+                };
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(label).size(13.).strong().color(palette.muted));
+                    let (dot, _) = ui.allocate_exact_size(vec2(8., 8.), egui::Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 3.5, dot_color);
+                    let label_color = if step.kind.is_thinking() {
+                        palette.accent
+                    } else {
+                        palette.ink
+                    };
+                    ui.label(RichText::new(label).size(13.).strong().color(label_color));
                     ui.label(RichText::new(status).size(12.).color(color));
                 });
                 if step.text.is_empty() {
@@ -1481,11 +1499,35 @@ fn render_work_step_details<'a>(
                         render_document(ui, cache, files, &step.text, links);
                     });
                 } else {
-                    let mut text = RichText::new(&step.text).size(13.);
-                    if step.kind == StepKind::Command {
-                        text = text.monospace();
-                    }
-                    ui.add(Label::new(text).wrap().selectable(true));
+                    // Tool output and commands are code-like: soften the ink and set them
+                    // on a tinted card instead of near-black body text.
+                    let code_color = lerp_color(palette.ink, palette.paper, 0.35);
+                    ui.add_space(3.);
+                    egui::Frame::new()
+                        .fill(palette.soft)
+                        .stroke(Stroke::new(1., palette.line))
+                        .corner_radius(8)
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            egui::ScrollArea::vertical()
+                                .scroll_source(SCROLL_SOURCE)
+                                .id_salt(("work step output", &step.id))
+                                .max_height(150.)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(&step.text)
+                                                .monospace()
+                                                .size(12.5)
+                                                .color(code_color),
+                                        )
+                                        .wrap()
+                                        .selectable(true),
+                                    );
+                                });
+                        });
                 }
             }
         });

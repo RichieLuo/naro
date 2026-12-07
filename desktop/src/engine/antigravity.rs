@@ -5,13 +5,40 @@ use super::acp::{cancel_permission, native_tool_step, prompt_blocks, update_tool
 use super::attachments::{HistoryImage, InlineImage, MAX_ENCODED_IMAGE_BYTES, UserAttachment};
 use super::work::{Agent, AgentStatus, MAX_STEP_TEXT, Step, StepStatus};
 use super::*;
+use similar::{DiffTag, TextDiff};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 const CONTROL: Duration = Duration::from_secs(18);
+const TURBO_PERMISSION_MODE: &str = "turbo";
+
+fn turbo_permission_choice() -> PermissionChoice {
+    PermissionChoice::new(
+        TURBO_PERMISSION_MODE,
+        "Turbo",
+        "关闭终端沙箱并自动批准所有工具权限请求，显式拒绝规则仍生效。",
+    )
+}
+
+fn acp_args<'a>(session: Option<&str>, agent: Option<&'a str>, turbo: bool) -> Vec<&'a str> {
+    let mut options = vec!["acp", "--process-per-session", "--disable-telemetry"];
+    if turbo {
+        options.push("--dangerously-skip-permissions");
+    } else {
+        options.push("--sandbox");
+    }
+    if let Some(agent) = agent {
+        options.extend(["--agent", agent]);
+    }
+    if session.is_some_and(cache::uses_app_storage) {
+        options.extend(["--app-data-dir", "antigravity"]);
+    }
+    options
+}
 
 fn connect(cwd: &Path, cancel: &AtomicBool, session: Option<&str>) -> Result<Rpc, String> {
-    connect_with_agent(cwd, cancel, session, None)
+    connect_with_agent(cwd, cancel, session, None, false)
 }
 
 fn connect_with_agent(
@@ -19,19 +46,9 @@ fn connect_with_agent(
     cancel: &AtomicBool,
     session: Option<&str>,
     agent: Option<&str>,
+    turbo: bool,
 ) -> Result<Rpc, String> {
-    let mut options = vec![
-        "acp",
-        "--process-per-session",
-        "--disable-telemetry",
-        "--sandbox",
-    ];
-    if let Some(agent) = agent {
-        options.extend(["--agent", agent]);
-    }
-    if session.is_some_and(cache::uses_app_storage) {
-        options.extend(["--app-data-dir", "antigravity"]);
-    }
+    let options = acp_args(session, agent, turbo);
     let mut rpc = Rpc::start(Provider::Antigravity, cwd, &options, true)?;
     let response = rpc.control("initialize", json!({
         "protocolVersion":1,"clientInfo":{"name":"narolink","version":env!("CARGO_PKG_VERSION")},
@@ -414,34 +431,14 @@ impl ThoughtStream {
                     return None;
                 }
                 let path = content["path"].as_str()?;
-                let old = content["oldText"].as_str().unwrap_or_default();
+                let old = content["oldText"].as_str();
                 let new = content["newText"].as_str()?;
-                let key = json!([update["toolCallId"], path, old, new]).to_string();
+                let key =
+                    json!([update["toolCallId"], path, old.unwrap_or_default(), new]).to_string();
                 if !self.edits.insert(key) {
                     return None;
                 }
-                let mut diff = format!(
-                    "--- {path}\n+++ {path}\n@@ -1,{} +1,{} @@\n",
-                    old.lines().count(),
-                    new.lines().count()
-                );
-                for line in old.lines() {
-                    diff.push('-');
-                    diff.push_str(line);
-                    diff.push('\n');
-                }
-                for line in new.lines() {
-                    diff.push('+');
-                    diff.push_str(line);
-                    diff.push('\n');
-                }
-                Some(work::FileChange {
-                    path: cut(path, 1024).into(),
-                    added: new.lines().count(),
-                    removed: old.lines().count(),
-                    truncated: diff.len() > work::MAX_DIFF_TEXT,
-                    diff: cut(&diff, work::MAX_DIFF_TEXT).into(),
-                })
+                file_change(path, old, new)
             })
             .take(128)
             .collect()
@@ -465,6 +462,40 @@ impl ThoughtStream {
         let mut step = self.active.take()?;
         step.status = StepStatus::Complete;
         Some(step)
+    }
+}
+
+fn file_change(path: &str, before: Option<&str>, after: &str) -> Option<work::FileChange> {
+    let diff = TextDiff::from_lines(
+        normalize_line_endings(before.unwrap_or_default()),
+        normalize_line_endings(after),
+    );
+    let (added, removed) = diff
+        .ops()
+        .iter()
+        .map(|op| op.as_tag_tuple())
+        .filter(|(tag, _, _)| *tag != DiffTag::Equal)
+        .fold((0, 0), |(added, removed), (_, old, new)| {
+            (added + new.len(), removed + old.len())
+        });
+    if added == 0 && removed == 0 && before.is_some() {
+        return None;
+    }
+    let diff = diff.unified_diff().header(path, path).to_string();
+    Some(work::FileChange {
+        path: cut(path, 1024).into(),
+        added,
+        removed,
+        truncated: diff.len() > work::MAX_DIFF_TEXT,
+        diff: cut(&diff, work::MAX_DIFF_TEXT).into(),
+    })
+}
+
+fn normalize_line_endings(text: &str) -> Cow<'_, str> {
+    if text.contains("\r\n") {
+        Cow::Owned(text.replace("\r\n", "\n"))
+    } else {
+        Cow::Borrowed(text)
     }
 }
 
@@ -520,7 +551,7 @@ fn speed_value(option: Option<&Value>, fast: bool) -> Option<&str> {
         })
 }
 
-fn permission_modes(config: &Value) -> Vec<PermissionChoice> {
+fn native_permission_modes(config: &Value) -> Vec<PermissionChoice> {
     let modes = config_option(config, "mode");
     if modes.is_some() {
         return option_values(modes)
@@ -547,6 +578,48 @@ fn permission_modes(config: &Value) -> Vec<PermissionChoice> {
             ))
         })
         .collect()
+}
+
+fn permission_modes(config: &Value) -> Vec<PermissionChoice> {
+    let mut modes = native_permission_modes(config);
+    if !modes.iter().any(|choice| choice.id == TURBO_PERMISSION_MODE) {
+        modes.push(turbo_permission_choice());
+    }
+    modes
+}
+
+fn current_acp_mode(config: &Value) -> Option<&str> {
+    config_option(config, "mode")
+        .and_then(|option| option["currentValue"].as_str())
+        .or_else(|| config["modes"]["currentModeId"].as_str())
+}
+
+fn set_acp_mode(
+    rpc: &mut Rpc,
+    config: &Value,
+    session_id: &str,
+    mode: &str,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    if let Some(option) = config_option(config, "mode") {
+        if option["currentValue"] != mode {
+            let config_id = option["id"]
+                .as_str()
+                .ok_or("Antigravity 执行模式配置格式无效")?;
+            rpc.control(
+                "session/set_config_option",
+                json!({"sessionId":session_id,"configId":config_id,"value":mode}),
+                cancel,
+            )?;
+        }
+    } else if config["modes"]["currentModeId"] != mode {
+        rpc.control(
+            "session/set_mode",
+            json!({"sessionId":session_id,"modeId":mode}),
+            cancel,
+        )?;
+    }
+    Ok(())
 }
 
 pub(super) fn quota() -> Result<Quota, String> {
@@ -845,58 +918,15 @@ pub(super) fn generate_structured_with_usage(
     let mut usage = crate::routing::ClassifierUsage::default();
     loop {
         let mut frame = receive(&process, cancel, Some(deadline))?;
-        if let Some(u) = frame.get("usage").or_else(|| frame.get("token_usage")) {
-            if let Some(input) = u["input_tokens"]
-                .as_u64()
-                .or_else(|| u["inputTokens"].as_u64())
-                .or_else(|| u["prompt_tokens"].as_u64())
-            {
-                usage.input_tokens = Some(input);
-            }
-            if let Some(output) = u["output_tokens"]
-                .as_u64()
-                .or_else(|| u["outputTokens"].as_u64())
-                .or_else(|| u["completion_tokens"].as_u64())
-            {
-                usage.output_tokens = Some(output);
-            }
-            if let Some(total) = u["total_tokens"]
-                .as_u64()
-                .or_else(|| u["totalTokens"].as_u64())
-            {
-                usage.total_tokens = Some(total);
-            }
-        }
-        if let Some(text) = frame["delta"].as_str()
-            .or_else(|| frame["text"].as_str())
-            .or_else(|| frame["content"]["text"].as_str())
+        update_classifier_usage(&mut usage, &frame);
+        if let Some(text) = extract_structured_stream_text(&frame)
+            && accumulated.len() < 16 * 1024
         {
-            if accumulated.len() < 16 * 1024 {
-                accumulated.push_str(text);
-            }
+            accumulated.push_str(text);
         }
         let is_result = frame["event"] == "result" || frame["type"] == "result";
         if is_result {
-            if frame["is_error"] == true || frame["error"].is_string() || frame["error"].is_object()
-            {
-                return Err("Antigravity 生成失败".into());
-            }
-            let structured = frame["structured_output"].take();
-            let value = if structured.is_object() {
-                structured
-            } else if let Some(text) = frame["result"]
-                .as_str()
-                .or_else(|| frame["response"].as_str())
-                .or_else(|| frame["output"].as_str())
-            {
-                classify::parse_json_object_text(text)
-                    .or_else(|| classify::parse_json_object_text(&accumulated))
-                    .ok_or("Antigravity 返回格式无效")?
-            } else if let Some(parsed) = classify::parse_json_object_text(&accumulated) {
-                parsed
-            } else {
-                return Err("Antigravity 未返回生成结果".into());
-            };
+            let value = parse_structured_result_frame(&mut frame, &accumulated)?;
             if usage.total_tokens.is_none()
                 && let (Some(i), Some(o)) = (usage.input_tokens, usage.output_tokens)
             {
@@ -910,17 +940,97 @@ pub(super) fn generate_structured_with_usage(
     }
 }
 
+fn update_classifier_usage(usage: &mut crate::routing::ClassifierUsage, frame: &Value) {
+    let source = frame
+        .get("usage")
+        .or_else(|| frame.get("token_usage"))
+        .or_else(|| frame["result"].get("usage"))
+        .or_else(|| frame["result"].get("token_usage"))
+        .or_else(|| frame["step_update"].get("usage"))
+        .or_else(|| frame["step_update"].get("token_usage"));
+    let Some(u) = source.filter(|v| v.is_object()) else {
+        return;
+    };
+    if let Some(input) = u["input_tokens"]
+        .as_u64()
+        .or_else(|| u["inputTokens"].as_u64())
+        .or_else(|| u["prompt_tokens"].as_u64())
+    {
+        usage.input_tokens = Some(input);
+    }
+    if let Some(output) = u["output_tokens"]
+        .as_u64()
+        .or_else(|| u["outputTokens"].as_u64())
+        .or_else(|| u["completion_tokens"].as_u64())
+    {
+        usage.output_tokens = Some(output);
+    }
+    if let Some(total) = u["total_tokens"]
+        .as_u64()
+        .or_else(|| u["totalTokens"].as_u64())
+    {
+        usage.total_tokens = Some(total);
+    }
+}
+
+fn extract_structured_stream_text(frame: &Value) -> Option<&str> {
+    frame["delta"]
+        .as_str()
+        .or_else(|| frame["text"].as_str())
+        .or_else(|| frame["content"]["text"].as_str())
+        .or_else(|| frame["step_update"]["text_delta"].as_str())
+}
+
+fn parse_structured_result_frame(frame: &mut Value, accumulated: &str) -> Result<Value, String> {
+    let is_error = frame["is_error"] == true
+        || frame["error"].is_string()
+        || frame["error"].is_object()
+        || frame["result"]["is_error"] == true
+        || frame["result"]["error"].is_string()
+        || frame["result"]["error"].is_object()
+        || frame["result"]["status"]
+            .as_str()
+            .is_some_and(|status| !status.eq_ignore_ascii_case("success"));
+    if is_error {
+        return Err("Antigravity 生成失败".into());
+    }
+    let structured = if frame["structured_output"].is_object() {
+        frame["structured_output"].take()
+    } else if frame["result"]["structured_output"].is_object() {
+        frame["result"]["structured_output"].take()
+    } else {
+        Value::Null
+    };
+    if structured.is_object() {
+        return Ok(structured);
+    }
+    if let Some(text) = frame["result"]
+        .as_str()
+        .or_else(|| frame["result"]["response"].as_str())
+        .or_else(|| frame["result"]["output"].as_str())
+        .or_else(|| frame["response"].as_str())
+        .or_else(|| frame["output"].as_str())
+    {
+        return classify::parse_json_object_text(text)
+            .or_else(|| classify::parse_json_object_text(accumulated))
+            .ok_or_else(|| "Antigravity 返回格式无效".into());
+    }
+    classify::parse_json_object_text(accumulated).ok_or_else(|| "Antigravity 未返回生成结果".into())
+}
+
 pub(super) fn run(request: &TurnRequest, turn: &Turn<'_>) -> Result<(), String> {
     let helper_bridge = request
         .helper_tools
         .as_ref()
         .map(crate::orchestration_bridge::McpBridge::new)
         .transpose()?;
+    let turbo = request.options.permission_mode.as_deref() == Some(TURBO_PERMISSION_MODE);
     let mut rpc = connect_with_agent(
         &request.cwd,
         turn.cancel,
         request.session_id.as_deref(),
         request.agent.as_deref(),
+        turbo,
     )?;
     let mcp_servers = helper_bridge
         .as_ref()
@@ -1008,31 +1118,31 @@ pub(super) fn run(request: &TurnRequest, turn: &Turn<'_>) -> Result<(), String> 
             .into(),
         });
     }
-    if let Some(mode) = request.options.permission_mode.as_deref() {
-        if !permission_modes(&config)
-            .iter()
-            .any(|option| option.id == mode)
-        {
-            return Err("Antigravity 的此会话不支持所选执行模式".into());
-        }
-        if let Some(option) = config_option(&config, "mode") {
-            if option["currentValue"] != mode {
-                let config_id = option["id"]
-                    .as_str()
-                    .ok_or("Antigravity 执行模式配置格式无效")?;
-                rpc.control(
-                    "session/set_config_option",
-                    json!({"sessionId":session_id,"configId":config_id,"value":mode}),
-                    turn.cancel,
-                )?;
-            }
-        } else if config["modes"]["currentModeId"] != mode {
-            rpc.control(
-                "session/set_mode",
-                json!({"sessionId":session_id,"modeId":mode}),
+    if turbo {
+        let native = native_permission_modes(&config);
+        if native.iter().any(|option| option.id == TURBO_PERMISSION_MODE) {
+            set_acp_mode(
+                &mut rpc,
+                &config,
+                &session_id,
+                TURBO_PERMISSION_MODE,
                 turn.cancel,
             )?;
+        } else if current_acp_mode(&config) == Some("plan")
+            && let Some(fallback) = ["default", "auto"]
+                .into_iter()
+                .find(|candidate| native.iter().any(|option| option.id == *candidate))
+        {
+            set_acp_mode(&mut rpc, &config, &session_id, fallback, turn.cancel)?;
         }
+        turn.send(Event::PermissionMode(turbo_permission_choice()));
+    } else if let Some(mode) = request.options.permission_mode.as_deref() {
+        let native = native_permission_modes(&config);
+        let Some(choice) = native.into_iter().find(|option| option.id == mode) else {
+            return Err("Antigravity 的此会话不支持所选执行模式".into());
+        };
+        set_acp_mode(&mut rpc, &config, &session_id, mode, turn.cancel)?;
+        turn.send(Event::PermissionMode(choice));
     }
     let effective_prompt = if let Some(conn) = request.helper_tools.as_ref()
         && helper_bridge.is_some()
@@ -1469,6 +1579,46 @@ fn ask(rpc: &Rpc, turn: &Turn<'_>, id: &Value, schema: &Value) -> Result<(), Str
 #[cfg(test)]
 mod native_diff_tests {
     use super::*;
+
+    #[test]
+    fn acp_edit_counts_changed_lines_in_full_file_snapshots() {
+        let before: Vec<_> = (1..=2851).map(|line| format!("line {line}")).collect();
+        let mut after = before.clone();
+        after.splice(
+            2000..2004,
+            (1..=24).map(|line| format!("second edit {line}")),
+        );
+        after.splice(150..152, (1..=24).map(|line| format!("first edit {line}")));
+        let update = json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "edit", "status": "completed",
+            "content": [{
+                "type": "diff", "path": "/project/file.txt",
+                "oldText": format!("{}\r\n", before.join("\r\n")),
+                "newText": format!("{}\n", after.join("\n")),
+            }],
+        });
+        let changes = ThoughtStream::new("test".into()).changes(&update);
+        assert_eq!(changes.len(), 1);
+        let change = &changes[0];
+        assert_eq!((change.added, change.removed), (48, 6));
+        assert!(!change.truncated);
+        assert!(
+            change
+                .diff
+                .contains(" line 150\n-line 151\n-line 152\n+first edit 1\n")
+        );
+        assert!(change.diff.contains("-line 2004\n+second edit 1\n"));
+        assert!(!change.diff.contains("line 500\n"));
+    }
+
+    #[test]
+    fn acp_edit_ignores_line_ending_only_changes() {
+        assert!(file_change("file.txt", Some("same\r\n"), "same\n").is_none());
+        assert!(file_change("file.txt", Some("same\n"), "same").is_some());
+        let empty_file = file_change("new.txt", None, "").unwrap();
+        assert_eq!((empty_file.added, empty_file.removed), (0, 0));
+    }
+
     #[test]
     fn acp_edits_deduplicate_replayed_status_updates_but_keep_distinct_edits() {
         let mut stream = ThoughtStream::new("test".into());
@@ -1689,5 +1839,131 @@ mod empty_tool_evidence_tests {
             StepStatus::Complete,
         );
         assert!(native_tool_has_evidence(&exit_only));
+    }
+}
+
+#[cfg(test)]
+mod structured_output_tests {
+    use super::*;
+
+    #[test]
+    fn parses_nested_agy_stream_json_result_and_usage() {
+        let step_frame = json!({
+            "event": "step_update",
+            "step_update": {
+                "step_type": "agent_response",
+                "text_delta": "{\"rule_id\":\"simple\"}\n",
+                "usage": {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120}
+            }
+        });
+        let mut usage = crate::routing::ClassifierUsage::default();
+        update_classifier_usage(&mut usage, &step_frame);
+        assert_eq!(extract_structured_stream_text(&step_frame), Some("{\"rule_id\":\"simple\"}\n"));
+        assert_eq!(usage.total_tokens, Some(120));
+
+        let mut result_frame = json!({
+            "event": "result",
+            "result": {
+                "status": "SUCCESS",
+                "response": "{\"rule_id\":\"simple\"}\n",
+                "structured_output": {"rule_id": "simple", "tasks": []},
+                "usage": {"input_tokens": 10696, "output_tokens": 53, "total_tokens": 10749}
+            }
+        });
+        update_classifier_usage(&mut usage, &result_frame);
+        let parsed = parse_structured_result_frame(&mut result_frame, "").unwrap();
+        assert_eq!(parsed["rule_id"], "simple");
+        assert_eq!(usage.input_tokens, Some(10696));
+        assert_eq!(usage.output_tokens, Some(53));
+        assert_eq!(usage.total_tokens, Some(10749));
+    }
+
+    #[test]
+    fn parses_nested_response_text_and_rejects_error_status() {
+        let mut response_only = json!({
+            "event": "result",
+            "result": {
+                "status": "SUCCESS",
+                "response": "```json\n{\"rule_id\":\"hard\"}\n```"
+            }
+        });
+        let parsed = parse_structured_result_frame(&mut response_only, "").unwrap();
+        assert_eq!(parsed["rule_id"], "hard");
+
+        let mut error_frame = json!({
+            "event": "result",
+            "result": {
+                "status": "ERROR",
+                "response": "{\"rule_id\":\"simple\"}"
+            }
+        });
+        assert!(parse_structured_result_frame(&mut error_frame, "").is_err());
+    }
+
+    #[test]
+    fn keeps_flat_result_frame_compatibility() {
+        let mut flat = json!({
+            "type": "result",
+            "structured_output": {"rule_id": "flat-rule"}
+        });
+        let parsed = parse_structured_result_frame(&mut flat, "").unwrap();
+        assert_eq!(parsed["rule_id"], "flat-rule");
+    }
+}
+
+#[cfg(test)]
+mod turbo_permission_tests {
+    use super::*;
+
+    #[test]
+    fn acp_args_switches_sandbox_to_dangerously_skip_permissions_in_turbo() {
+        let standard = acp_args(None, Some("reviewer"), false);
+        assert!(standard.contains(&"--sandbox"));
+        assert!(!standard.contains(&"--dangerously-skip-permissions"));
+        assert!(standard.windows(2).any(|pair| pair == ["--agent", "reviewer"]));
+
+        let turbo = acp_args(None, Some("reviewer"), true);
+        assert!(!turbo.contains(&"--sandbox"));
+        assert!(turbo.contains(&"--dangerously-skip-permissions"));
+        assert!(turbo.windows(2).any(|pair| pair == ["--agent", "reviewer"]));
+    }
+
+    #[test]
+    fn permission_modes_appends_turbo_without_duplicating_native_modes() {
+        let config = json!({
+            "configOptions": [{
+                "id": "mode",
+                "category": "mode",
+                "currentValue": "default",
+                "options": [
+                    {"value": "default", "name": "Default"},
+                    {"value": "accept-edits", "name": "Accept edits"},
+                    {"value": "auto", "name": "Auto"},
+                    {"value": "plan", "name": "Plan"},
+                ],
+            }],
+        });
+        let native = native_permission_modes(&config);
+        assert_eq!(native.len(), 4);
+        assert!(!native.iter().any(|choice| choice.id == "turbo"));
+
+        let catalog_modes = permission_modes(&config);
+        assert_eq!(catalog_modes.len(), 5);
+        assert_eq!(catalog_modes.last().unwrap().id, "turbo");
+        assert_eq!(catalog_modes.last().unwrap().label, "Turbo");
+
+        let with_native_turbo = json!({
+            "configOptions": [{
+                "id": "mode",
+                "category": "mode",
+                "currentValue": "turbo",
+                "options": [
+                    {"value": "default", "name": "Default"},
+                    {"value": "turbo", "name": "Turbo"},
+                ],
+            }],
+        });
+        let deduped = permission_modes(&with_native_turbo);
+        assert_eq!(deduped.iter().filter(|choice| choice.id == "turbo").count(), 1);
     }
 }

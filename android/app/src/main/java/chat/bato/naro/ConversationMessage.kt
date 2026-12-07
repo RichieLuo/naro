@@ -11,6 +11,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalUriHandler
@@ -233,34 +236,57 @@ private fun ChatWorkSteps(
         }
     var expanded by rememberSaveable { mutableStateOf(false) }
     val p = NaroTheme.colors
+    val pill = RoundedCornerShape(50)
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Row(
-            Modifier.clickable(role = Role.Button) { expanded = !expanded }
-                .heightIn(min = 44.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        Box(
+            Modifier.heightIn(min = 44.dp).clickable(role = Role.Button) { expanded = !expanded },
+            contentAlignment = Alignment.CenterStart,
         ) {
-            ChatIcon(if (expanded) "down" else "right", p.muted, 12.dp)
-            ChatLabel(tr(summary), 13, color = p.muted)
-            if (steps.size > 1)
+            Row(
+                Modifier.clip(pill)
+                    .border(1.dp, p.line, pill)
+                    .padding(start = 10.dp, end = 10.dp, top = 5.dp, bottom = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                ChatIcon(if (expanded) "down" else "right", p.muted, 12.dp)
+                if (running != null)
+                    CircularProgressIndicator(
+                        Modifier.size(12.dp),
+                        color = p.accent,
+                        strokeWidth = 1.5.dp,
+                    )
                 ChatLabel(
-                    tr("{count} 项").replace("{count}", steps.size.toString()),
-                    12,
-                    color = p.muted,
+                    tr(summary),
+                    13,
+                    bold = true,
+                    color = if (running != null) p.ink else p.muted,
                 )
+                if (steps.size > 1)
+                    ChatLabel(
+                        tr("{count} 项").replace("{count}", steps.size.toString()),
+                        12,
+                        color = p.muted,
+                        modifier =
+                            Modifier.clip(pill)
+                                .background(p.soft)
+                                .padding(horizontal = 7.dp, vertical = 1.dp),
+                    )
+            }
         }
         if (expanded) {
             Column(
                 Modifier.fillMaxWidth()
                     .heightIn(max = 200.dp)
                     .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 11.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(5.dp),
+                    .drawBehind {
+                        val x = 1.dp.toPx()
+                        drawLine(p.line, Offset(x, 0f), Offset(x, size.height), 2.dp.toPx())
+                    }
+                    .padding(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                steps.forEachIndexed { index, step ->
-                    if (index > 0) HorizontalDivider(color = p.line)
-                    ChatWorkStep(step, links, term, onFile)
-                }
+                steps.forEach { step -> ChatWorkStep(step, links, term, onFile) }
             }
         }
     }
@@ -291,25 +317,52 @@ private fun ChatWorkStep(
             "interrupted" -> "已中断" to p.muted
             else -> value to p.muted
         }
-    Row(
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        ChatLabel(tr(label), 13, true)
-        if (status.isNotEmpty()) ChatLabel(tr(status), 12, color = color)
-    }
-    val text = step.s("text")
-    if (step.isThinkingStep()) ChatMarkdown(text, links, term, onFile)
-    else if (text.isNotEmpty())
-        SelectionContainer {
-            Text(
-                chatHighlight(text, term, p),
-                fontFamily = if (kind == "command") FontFamily.Monospace else FontFamily.Default,
-                fontSize = 13.sp,
-                lineHeight = 19.sp,
-                color = p.ink,
-            )
+    val dot =
+        when (step.s("status")) {
+            "running" -> p.accent
+            "failed" -> p.danger
+            "interrupted" -> p.warning
+            else -> if (step.isThinkingStep()) p.accent else if (kind == "command") p.online else p.tintLine
         }
+    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(Modifier.size(8.dp).clip(CircleShape).background(dot))
+            ChatLabel(tr(label), 13, true, color = if (step.isThinkingStep()) p.accent else p.ink)
+            if (status.isNotEmpty())
+                ChatLabel(
+                    tr(status),
+                    11,
+                    color = color,
+                    modifier =
+                        Modifier.clip(RoundedCornerShape(50))
+                            .background(if (step.s("status") == "failed") p.dangerSurface else p.soft)
+                            .padding(horizontal = 7.dp, vertical = 1.dp),
+                )
+        }
+        val text = step.s("text")
+        if (step.isThinkingStep()) ChatMarkdown(text, links, term, onFile)
+        else if (text.isNotEmpty()) {
+            // Tool output and commands are code-like: soften the ink and sit them on a tinted card.
+            val shape = RoundedCornerShape(10.dp)
+            SelectionContainer {
+                Text(
+                    chatHighlight(text, term, p),
+                    Modifier.fillMaxWidth()
+                        .clip(shape)
+                        .background(p.soft)
+                        .border(1.dp, p.line, shape)
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 12.sp,
+                    lineHeight = 18.sp,
+                    color = androidx.compose.ui.graphics.lerp(p.ink, p.paper, .35f),
+                )
+            }
+        }
+    }
 }
 
 @Composable

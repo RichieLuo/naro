@@ -659,7 +659,8 @@ fun ConversationScreen(
                                 "manual",
                                 "default" -> "lock"
                                 "full-access",
-                                "bypassPermissions" -> "unlock"
+                                "bypassPermissions",
+                                "turbo" -> "unlock"
                                 "approve-for-me",
                                 "auto" -> "shield"
                                 else -> "permissions"

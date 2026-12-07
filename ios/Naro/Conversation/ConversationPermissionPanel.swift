@@ -36,7 +36,7 @@ struct ConversationPermissionPresentation {
     var icon: String {
         switch activeMode?["id"].optionalString ?? selectedMode?["id"].optionalString {
         case nil, "request-approval", "manual", "default": "lock"
-        case "full-access", "bypassPermissions": "lock.open"
+        case "full-access", "bypassPermissions", "turbo": "lock.open"
         case "approve-for-me", "auto": "checkmark.shield"
         case "acceptEdits", "accept-edits": "pencil.line"
         case "plan": "list.bullet.clipboard"

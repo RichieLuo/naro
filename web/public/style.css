@@ -1058,24 +1058,79 @@ img.provider-logo { width: 14px; height: 14px; }
 :is(.turn-work, .turn-plan) > summary { width: fit-content; padding: .32rem 0; transition: color var(--t-fast) var(--ease-out); }
 :is(.turn-work, .turn-plan) > summary:hover { color: var(--ink); }
 .turn-work summary, .turn-plan summary, .turn-changes summary, .file-change summary { cursor: pointer; }
+.turn-work > summary {
+  display: flex; align-items: center; gap: .42rem; list-style: none; user-select: none;
+  padding: .3rem .65rem .3rem .5rem; border: 1px solid var(--line); border-radius: 999px;
+  background: var(--canvas); transition: color var(--t-fast) var(--ease-out), background var(--t-fast) var(--ease-out), border-color var(--t-fast) var(--ease-out);
+}
+.turn-work > summary::-webkit-details-marker { display: none; }
+.turn-work > summary::before {
+  content: ""; flex: none; width: .42rem; height: .42rem; margin-inline: .2rem .1rem;
+  border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor;
+  transform: translateY(-.1rem) rotate(-45deg); transition: transform var(--t-fast) var(--ease-out);
+}
+.turn-work[open] > summary::before { transform: translateY(-.14rem) rotate(45deg); }
+.turn-work > summary:hover { background: var(--soft); border-color: var(--tint-line); }
+.turn-work > summary .work-label { font-weight: 600; }
+.turn-work > summary .work-count {
+  margin: 0; padding: .02rem .45rem; border-radius: 999px; background: var(--soft); color: var(--muted);
+  font-size: .72rem; font-variant-numeric: tabular-nums;
+}
+.turn-work[data-state="running"] > summary { color: var(--ink); border-color: var(--tint-line); }
+.turn-work[data-state="running"] > summary::before {
+  width: .8rem; height: .8rem; margin-inline: .05rem; border: 1.5px solid var(--tint-line);
+  border-top-color: var(--accent); border-radius: 50%; transform: none; animation: running-spin .85s linear infinite;
+}
+.turn-work[data-state="running"] > summary .work-label {
+  background: linear-gradient(90deg, var(--muted) 20%, var(--ink) 50%, var(--muted) 80%) 0 0 / 200% 100%;
+  -webkit-background-clip: text; background-clip: text; color: transparent; animation: work-shimmer 2.2s linear infinite;
+}
+@keyframes work-shimmer { to { background-position: -200% 0; } }
+@media (prefers-reduced-motion: reduce) {
+  .turn-work[data-state="running"] > summary .work-label { animation: none; color: var(--ink); background: none; }
+}
 .plan-steps {
   display: grid; gap: .3rem; margin: .3rem 0 0; padding: .200px 0 .200px .75rem;
   list-style: none; border-inline-start: 2px solid var(--line); line-height: 1.5; overflow-wrap: anywhere;
 }
 .turn-steps {
-  max-height: 200px; overflow-y: auto; overscroll-behavior: contain; list-style: none;
-  margin: .3rem 0 0; padding: 0 .3rem 0 .75rem; border-inline-start: 2px solid var(--line);
+  max-height: 320px; overflow-y: auto; overscroll-behavior: contain; list-style: none;
+  margin: .5rem 0 0 .9rem; padding: .1rem .4rem .1rem 0; scrollbar-width: thin;
   animation: naro-reveal var(--t-fast) var(--ease-out) both;
 }
 .work-count { margin-inline-start: .45rem; font-size: .74rem; }
-.work-step { padding: .38rem 0 .5rem; }
-.work-step + .work-count { margin-inline-start: .45rem; font-size: .74rem; }
-.work-step { border-top: 1px solid var(--line); }
-.step-kind { font-weight: 650; }
-.step-status { margin-inline-start: .5rem; font-size: .76rem; }
+.work-step { position: relative; padding: 0 0 .85rem 1.35rem; border-inline-start: 2px solid var(--line); }
+.work-step:last-child { padding-bottom: .2rem; border-inline-start-color: transparent; }
+.work-step::before {
+  content: ""; position: absolute; inset-inline-start: -6px; top: .2rem; width: 10px; height: 10px; box-sizing: border-box;
+  border-radius: 50%; background: var(--canvas); border: 2px solid var(--tint-line);
+}
+.work-step[data-kind="reasoning"]::before, .work-step[data-kind="thinking"]::before { border-color: var(--accent); }
+.work-step[data-kind="command"]::before { border-color: var(--success); background: var(--success); }
+.work-step[data-status="running"]::before { background: var(--accent); border-color: var(--accent); animation: work-pulse 1.4s ease-in-out infinite; }
+.work-step[data-status="failed"]::before, .work-step[data-status="interrupted"]::before { border-color: var(--danger); background: var(--danger); }
+@keyframes work-pulse { 50% { box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 22%, transparent); } }
+@media (prefers-reduced-motion: reduce) { .work-step[data-status="running"]::before { animation: none; } }
+.step-kind { font-size: .78rem; font-weight: 650; letter-spacing: .02em; color: var(--ink); }
+.work-step[data-kind="reasoning"] .step-kind, .work-step[data-kind="thinking"] .step-kind { color: var(--accent); }
+.step-status {
+  margin-inline-start: .5rem; padding: .02rem .45rem; border-radius: 999px; background: var(--soft);
+  font-size: .7rem; font-weight: 500; color: var(--muted);
+}
+.step-status.complete { color: var(--success); }
 .step-status.running { color: var(--accent); }
-.step-status.failed { color: var(--danger); }
-.step-text { display: block; margin-top: .200px; color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; }
+.step-status.failed, .step-status.interrupted { color: var(--danger); background: var(--danger-surface); }
+.step-text { display: block; margin-top: .3rem; color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; }
+.work-step:is([data-kind="tool"], [data-kind="command"]) .step-text {
+  max-height: 9.5rem; overflow: auto; padding: .5rem .65rem; border: 1px solid var(--line); border-radius: 10px;
+  background: var(--soft); color: var(--muted); font: .76rem/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  scrollbar-width: thin; white-space: pre-wrap;
+}
+.work-step[data-kind="command"] .step-text { color: var(--step-code); }
+.turn-steps { --step-code: color-mix(in srgb, var(--ink) 66%, var(--canvas)); }
+.work-step:is([data-kind="tool"], [data-kind="command"]) .step-text { color: var(--step-code); }
+.step-text :is(pre, code) { color: var(--step-code); }
+.step-text pre { background: var(--soft); }
 .step-text.rendered-message { white-space: normal; }
 .step-text.message-text { line-height: 1.55; }
 .step-text.message-text > :is(p, ul, ol, pre, .code-block, blockquote) { margin-block: .4em; }

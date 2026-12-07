@@ -406,14 +406,14 @@ struct ConversationMessage: View {
         case _ where entries.allSatisfy({ ["thinking", "reasoning"].contains($0["kind"].string) }): "思考"
         default: "工作过程"
         }
-        return WorkStepsPanel(heading: language(heading), count: entries.count) {
-            VStack(alignment: .leading, spacing: 0) {
-                ForEach(Array(entries.enumerated()), id: \.offset) { index, step in
-                    if index > 0 { palette.line.frame(height: 1) }
+        return WorkStepsPanel(heading: language(heading), count: entries.count, running: runningKind != nil) {
+            VStack(alignment: .leading, spacing: 14) {
+                ForEach(Array(entries.enumerated()), id: \.offset) { _, step in
                     workStep(step)
-                        .padding(.vertical, 6)
                 }
             }
+            .padding(.vertical, 6)
+            .padding(.leading, 4)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
@@ -421,26 +421,45 @@ struct ConversationMessage: View {
     private func workStep(_ step: JSON) -> some View {
         let kind = step["kind"].string
         let status = step["status"].string
+        let thinking = kind == "thinking" || kind == "reasoning"
         let label = ["thinking": "思考", "reasoning": "思考", "command": "命令", "tool": "工具"][kind] ?? "进度"
-        return VStack(alignment: .leading, spacing: 4) {
+        let dot: Color = switch status {
+        case "running": palette.accent
+        case "failed": palette.danger
+        case "interrupted": palette.warning
+        default: thinking ? palette.accent : kind == "command" ? palette.online : palette.tintLine
+        }
+        return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 7) {
-                Text(language(label)).font(.footnote.weight(.semibold))
+                Circle().fill(dot).frame(width: 8, height: 8)
+                Text(language(label))
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(thinking ? palette.accent : palette.ink)
                 if !status.isEmpty {
                     Text(language(statusName(status)))
-                        .font(.caption)
+                        .font(.caption2)
                         .foregroundStyle(status == "running" ? palette.accent : status == "failed" ? palette.danger : palette.muted)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 1)
+                        .background(status == "failed" ? palette.dangerSurface : palette.soft, in: Capsule())
                 }
                 if let exit = step["exit_code"].optionalInt, exit != 0 {
                     Text("\(exit)").font(.caption.monospacedDigit()).foregroundStyle(palette.muted)
                 }
             }
-            .foregroundStyle(palette.muted)
             if !step["text"].string.isEmpty {
-                if kind == "command" {
+                if kind == "command" || kind == "tool" {
+                    // Code-like output: softened ink on a tinted card instead of near-black text.
                     Text(step["text"].string)
-                        .font(.footnote.monospaced())
+                        .font(.caption.monospaced())
                         .lineSpacing(3)
+                        .foregroundStyle(palette.ink.opacity(0.7))
                         .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(palette.soft, in: RoundedRectangle(cornerRadius: 10))
+                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.line, lineWidth: 1))
                 } else {
                     markdown(step["text"].string, html: rendered["work_steps"][step["id"].string].optionalString)
                         .font(.footnote)
@@ -639,6 +658,7 @@ private struct WorkStepsPanel<Content: View>: View {
     @State private var visibleHeight: CGFloat = 200
     let heading: String
     let count: Int
+    let running: Bool
     @ViewBuilder let content: Content
 
     var body: some View {
@@ -652,14 +672,24 @@ private struct WorkStepsPanel<Content: View>: View {
                         .font(.system(size: 8, weight: .semibold))
                         .rotationEffect(.degrees(expanded ? 90 : 0))
                         .accessibilityHidden(true)
-                    Text(heading)
+                    if running {
+                        ProgressView().controlSize(.mini).accessibilityHidden(true)
+                    }
+                    Text(heading).fontWeight(.semibold)
                     if count > 1 {
-                        Text(language("{count} 项", ["count": String(count)])).font(.caption)
+                        Text(language("{count} 项", ["count": String(count)]))
+                            .font(.caption)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 1)
+                            .background(palette.soft, in: Capsule())
                     }
                 }
                 .font(.footnote)
-                .foregroundStyle(palette.muted)
-                .frame(minHeight: 30)
+                .foregroundStyle(running ? palette.ink : palette.muted)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .overlay(Capsule().stroke(palette.line, lineWidth: 1))
+                .frame(minHeight: 36)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)

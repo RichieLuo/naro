@@ -370,6 +370,7 @@
   "由 Claude Code 自动判断是否允许操作。": ["Claude Code automatically decides which actions to allow.", "Claude Code が操作を許可するか自動で判断します。"],
   "跳过权限检查": ["Bypass permissions", "権限チェックを省略"],
   "以运行 Naro 的账户权限使用已启用的工具。": ["Uses enabled tools with the permissions of the account running Naro.", "Naro を実行するアカウントの権限で有効なツールを使用します。"],
+  "关闭终端沙箱并自动批准所有工具权限请求，显式拒绝规则仍生效。": ["Disables the terminal sandbox and auto-approves all tool permission requests. Explicit deny rules still apply.", "ターミナルサンドボックスを無効にし、すべてのツール権限リクエストを自動承認します。明示的な拒否ルールは引き続き適用されます。"],
   "确认操作 · {title}": ["Confirm action · {title}", "操作の確認 · {title}"],
   "运行命令": ["Run command", "コマンドの実行"],
   "查看审批详情": ["View approval details", "承認の詳細を表示"],

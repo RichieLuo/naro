@@ -180,6 +180,7 @@ mod tests {
             (Provider::Antigravity, "default"),
             (Provider::Antigravity, "accept-edits"),
             (Provider::Antigravity, "auto"),
+            (Provider::Antigravity, "turbo"),
         ] {
             let options = helper_permission_options(provider, Some(mode), false).unwrap();
             assert_eq!(options.permission_mode.as_deref(), Some(mode));

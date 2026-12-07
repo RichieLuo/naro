@@ -552,7 +552,7 @@ export function createModelsModule({
   function permissionIcon(mode) {
     switch (mode) {
       case "request-approval": case "manual": case "default": return "lock";
-      case "full-access": case "bypassPermissions": return "unlock";
+      case "full-access": case "bypassPermissions": case "turbo": return "unlock";
       case "approve-for-me": case "auto": return "shield";
       case "acceptEdits": case "accept-edits": return "edit";
       case "plan": return "plan";

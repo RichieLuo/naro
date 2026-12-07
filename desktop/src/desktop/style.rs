@@ -413,7 +413,7 @@ impl Icon {
     pub(super) fn permission(mode: &str) -> Self {
         match mode {
             "request-approval" | "manual" | "default" => Self::Lock,
-            "full-access" | "bypassPermissions" => Self::Unlock,
+            "full-access" | "bypassPermissions" | "turbo" => Self::Unlock,
             "approve-for-me" | "auto" => Self::ShieldCheck,
             "acceptEdits" | "accept-edits" => Self::Pencil,
             "plan" => Self::Document,

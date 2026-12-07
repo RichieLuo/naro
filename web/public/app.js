@@ -2630,11 +2630,14 @@ function workSteps(steps, html, key, running, previous) {
     });
   }
   setText(summary.querySelector(".work-label"), t(label));
+  panel.dataset.state = current ? "running" : "idle";
   const count = summary.querySelector(".work-count");
   count.hidden = steps.length < 2;
   setText(count, count.hidden ? "" : t("{count} 项", {count: steps.length}));
   renderList(list, steps.map((step, index) => [step.id, [step, html[index]], previous => {
     const item = previous || element("li", "", "work-step");
+    item.dataset.kind = step.kind;
+    item.dataset.status = step.status || "";
     const status = workStatuses[step.status];
     const parts = [element("span", t(workLabels[step.kind] || "进度"), "step-kind")];
     if (status) parts.push(element("span", t(status) + (step.exit_code ? " · " + step.exit_code : ""), "step-status " + step.status));
