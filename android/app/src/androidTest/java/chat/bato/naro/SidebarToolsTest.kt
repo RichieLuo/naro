@@ -19,6 +19,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -35,6 +37,7 @@ import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
@@ -132,6 +135,11 @@ class SidebarToolsTest {
                 more.performClick()
                 app.onNodeWithText("恢复归档").assertIsEnabled()
                 app.onNodeWithText("归档").assertDoesNotExist()
+                app.onNodeWithText("恢复归档").performClick()
+                app.waitUntil(8000) {
+                    app.onAllNodesWithText("恢复归档").fetchSemanticsNodes().isEmpty() &&
+                        server.bodies["/api/conversations/linked"]?.contains("\"archived\":false") == true
+                }
             } finally {
                 app.runOnUiThread {
                     prefs.change("language", previousLanguage)
@@ -388,7 +396,7 @@ class SidebarToolsTest {
                 pins.assertCountEquals(3)
 
                 app.onNodeWithTag("sessions.row.conv:pinned-older").performTouchInput { longClick() }
-                app.onNodeWithText("取消置顶").assertIsDisplayed()
+                app.onNodeWithText("取消置顶").assertIsDisplayed().performClick()
                 app.onNodeWithText("确认").performClick()
                 rows[1].assert(SemanticsMatcher.keyNotDefined(
                     androidx.compose.ui.semantics.SemanticsProperties.StateDescription
@@ -406,6 +414,137 @@ class SidebarToolsTest {
                 assertEquals(true, reopened.session("codex", "pinned-newer")?.pinned)
                 assertFalse(server.requests.any { it.startsWith("PATCH ") })
             } finally {
+                app.runOnUiThread { prefs.change("language", previousLanguage) }
+            }
+        }
+    }
+
+    @Test
+    fun sidebarRenamesArchivesRestoresAndDeletesASession() {
+        SidebarServer().use { server ->
+            server.manageChats = true
+            val host = app.activity
+            val api = NaroApi(requireNotNull(PairingLink.parse(server.origin)), PairingVault(host), { null }, false)
+            val inventory = SidebarInventory(api)
+            val prefs = Preferences(host)
+            val previousLanguage = prefs.language
+            try {
+                app.activityRule.scenario.onActivity { activity ->
+                    prefs.change("language", "zh-CN")
+                    activity.setContent {
+                        NaroAppearance(prefs) {
+                            CompositionLocalProvider(LocalSessionInventory provides inventory) {
+                                SessionSidebar(api, null, {}, {}, {}, {}, {},
+                                    (activity.application as NaroApplication).directory)
+                            }
+                        }
+                    }
+                }
+                awaitText("Seed chat")
+                val row = app.onNodeWithTag("sessions.row.conv:linked")
+                fun choose(label: String) {
+                    row.assertIsDisplayed().performTouchInput { longClick() }
+                    app.onNodeWithText(label).performClick()
+                }
+                fun confirm(label: String) {
+                    app.onNode(hasText(label) and hasClickAction()).assertIsEnabled().performClick()
+                }
+                fun awaitHidden() {
+                    app.waitUntil(8000) { app.onAllNodesWithTag("sessions.row.conv:linked").fetchSemanticsNodes().isEmpty() }
+                }
+
+                choose("重命名")
+                val name = app.onNodeWithContentDescription("会话名称")
+                name.assertTextContains("Seed chat").performTextReplacement("  ")
+                app.onNode(hasText("保存") and hasClickAction()).assertIsNotEnabled()
+                confirm("取消")
+                awaitText("Seed chat")
+                assertFalse("PATCH /api/conversations/linked" in server.requests)
+
+                choose("重命名")
+                name.assertTextContains("Seed chat").performTextReplacement("  Revised session  ")
+                confirm("保存")
+                awaitText("Revised session")
+                choose("归档")
+                awaitHidden()
+                app.onNodeWithText("已归档").performClick()
+                awaitText("Revised session")
+                choose("恢复归档")
+                awaitHidden()
+                app.onNodeWithText("项目").performClick()
+                awaitText("Revised session")
+                choose("删除会话")
+                app.onNodeWithText("「Revised session」将从 Naro 中删除。").assertIsDisplayed()
+                confirm("取消")
+                row.assertIsDisplayed()
+                assertFalse("DELETE /api/conversations/linked" in server.requests)
+                choose("删除会话")
+                confirm("确认删除")
+                awaitHidden()
+                app.onNodeWithText("已归档").performClick()
+                awaitText("暂无归档会话")
+                assertEquals(3, server.requests.count { it == "PATCH /api/conversations/linked" })
+                assertTrue("DELETE /api/conversations/linked" in server.requests)
+            } finally {
+                app.runOnUiThread { prefs.change("language", previousLanguage) }
+            }
+        }
+    }
+
+    @Test
+    fun archivedTabShowsOneInitialSpinnerAndReusesTheLastList() {
+        SidebarServer().use { server ->
+            server.manageChats = true
+            server.archivedChatTitle = "Cached archive chat"
+            val host = app.activity
+            val api = NaroApi(requireNotNull(PairingLink.parse(server.origin)), PairingVault(host), { null }, false)
+            val prefs = Preferences(host)
+            val previousLanguage = prefs.language
+            val cold = CountDownLatch(1)
+            val refresh = CountDownLatch(1)
+            try {
+                app.activityRule.scenario.onActivity { activity ->
+                    prefs.change("language", "zh-CN")
+                    activity.setContent {
+                        NaroAppearance(prefs) {
+                            SessionSidebar(api, null, {}, {}, {}, {}, {},
+                                (activity.application as NaroApplication).directory)
+                        }
+                    }
+                }
+                awaitText("Seed chat")
+                app.waitUntil(8000) { "GET /api/activity" in server.requests }
+                // A title update causes an automatic inventory refresh before opening the archive.
+                runBlocking { api.patch("/api/conversations/linked", json("title" to "Active chat renamed")) }
+                awaitText("Active chat renamed")
+
+                val spinners = app.onAllNodes(SemanticsMatcher.expectValue(
+                    SemanticsProperties.ProgressBarRangeInfo, ProgressBarRangeInfo.Indeterminate,
+                ))
+                server.archiveGate = cold
+                app.onNodeWithText("已归档").performClick()
+                app.waitUntil(8000) { server.archiveRequests.get() > 0 }
+                spinners.assertCountEquals(1)
+                cold.countDown()
+                awaitText("Cached archive chat")
+
+                app.onNodeWithText("项目").performClick()
+                awaitText("Active chat renamed")
+                runBlocking { api.patch("/api/conversations/linked", json("title" to "Projects refreshed")) }
+                awaitText("Projects refreshed")
+
+                val previousRequests = server.archiveRequests.get()
+                server.archivedChatTitle = "Refreshed archive chat"
+                server.archiveGate = refresh
+                app.onNodeWithText("已归档").performClick()
+                app.waitUntil(8000) { server.archiveRequests.get() > previousRequests }
+                app.onNodeWithText("Cached archive chat").assertIsDisplayed()
+                spinners.assertCountEquals(0)
+                refresh.countDown()
+                awaitText("Refreshed archive chat")
+            } finally {
+                cold.countDown()
+                refresh.countDown()
                 app.runOnUiThread { prefs.change("language", previousLanguage) }
             }
         }
@@ -442,6 +581,62 @@ class SidebarToolsTest {
             first.assertIsNotDisplayed()
             list.performScrollToIndex(6)
             assertEquals(top, first.assertIsDisplayed().getUnclippedBoundsInRoot().top)
+        }
+    }
+
+    @Test
+    fun newConversationsRotateGreetingsAndAskForMissingDirectoryOnSend() {
+        SidebarServer().use { server ->
+            val activity = app.activity
+            val api = NaroApi(requireNotNull(PairingLink.parse(server.origin)), PairingVault(activity), { null }, false)
+            val prefs = Preferences(activity)
+            val language = prefs.language
+            try {
+                app.activityRule.scenario.onActivity { host ->
+                    prefs.change("language", "zh-CN")
+                    host.setContent {
+                        var draftEpoch by remember { mutableIntStateOf(0) }
+                        NaroAppearance(prefs) {
+                            ConversationScreen(api, null, {}, { if (it == "new") draftEpoch++ }, {}, "queue",
+                                draftEpoch = draftEpoch)
+                        }
+                    }
+                }
+                val greetings = listOf(
+                    "想让什么跑起来？", "来，把点子做成第一版。", "卡住了？一起看看。",
+                    "给我一句话，我们开工。", "有个大胆的想法？说来听听。",
+                    "这次想从哪儿落笔？", "最棘手的是哪一块？", "遇到报错了？从第一行看起。",
+                    "哪段代码值得再读一遍？", "换个写法试试？", "有张草图？一起做成原型。",
+                    "哪一步慢了？一起找原因。", "哪件重复的事可以自动做？", "先试个最小的办法。",
+                    "把需求摊开，我们理一理。", "要不要先写个测试？", "从你最想改的那处开始。",
+                    "想给项目添点什么？", "有个猜想？来验证一下。", "把没做完的接着做吧。",
+                )
+                val welcome = app.onNodeWithTag("conversation.welcome").assertIsDisplayed()
+                val first = welcome.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.Text]
+                    .single().text
+                val index = greetings.indexOf(first)
+                assertTrue(index >= 0)
+                for (offset in 1..greetings.size) {
+                    app.onNodeWithContentDescription("新建会话").performClick()
+                    welcome.assertTextEquals(greetings[(index + offset) % greetings.size])
+                }
+                app.onNodeWithText("工作目录").assertDoesNotExist()
+                app.onNodeWithText("引擎").assertDoesNotExist()
+
+                val composer = app.onNodeWithContentDescription("消息")
+                composer.performTextInput("Keep this draft")
+                app.onNodeWithContentDescription("发送").performClick()
+                awaitText("Mock Project")
+                app.onNodeWithText("Mock Project").performClick()
+                app.onNodeWithText("完成").performClick()
+                welcome.assertTextEquals(first)
+                composer.assertTextContains("Keep this draft")
+
+                app.onNodeWithTag("conversation.models").performClick()
+                app.onNodeWithText("Claude Code").assertIsDisplayed()
+            } finally {
+                app.activityRule.scenario.onActivity { prefs.change("language", language) }
+            }
         }
     }
 
@@ -542,6 +737,13 @@ class SidebarToolsTest {
                     DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT, Locale.SIMPLIFIED_CHINESE)
                         .apply { timeZone = zone.value }.format(Date(millis))
                 awaitText("9,000")
+                app.onNodeWithText("Claude Code").assertExists()
+                app.onAllNodesWithText("0").assertCountEquals(7)
+                app.onNodeWithText("暂无 Token 记录。").assertDoesNotExist()
+                app.onNodeWithText("部分 Token 记录暂不可用。").assertDoesNotExist()
+                app.onNodeWithText("最近 30 天").performClick()
+                app.onAllNodesWithText("0").assertCountEquals(10)
+                app.onNodeWithText("最近 24 小时").performClick()
                 app.waitUntil(5000) { count(paths[0]) == 1 }
                 val tokenDate = updatedLabel()
                 assertEquals("最近更新 ${localTime(1_000L)}", tokenDate)
@@ -607,6 +809,13 @@ class SidebarToolsTest {
                     api.cachedUsageReports(key)[paths[0]]!!.updated > successful.updated
                 }
                 app.onNodeWithText("9,000").assertIsDisplayed()
+
+                app.onNodeWithText("账号额度").performClick()
+                for (provider in listOf("claude", "antigravity")) {
+                    val segment = app.onNode(hasText(sidebarEngineName(provider)) and hasClickAction())
+                    segment.assertIsDisplayed().performClick().assertIsSelected()
+                    app.waitUntil(5000) { "GET /api/quotas/$provider" in server.requests }
+                }
             } finally {
                 server.usageGate?.countDown()
                 vault.write(cookieKey, null)
@@ -687,7 +896,39 @@ class SidebarToolsTest {
             assertFalse(server.requests.any { it.endsWith("/attention") })
             server.runSession = "linked"
             awaitText("Matching reply")
-            app.waitUntil(5000) { "POST /api/sessions/codex/linked/attention" in server.requests }
+            app.waitUntil(5000) { "POST /api/conversations/linked/attention" in server.requests }
+        }
+    }
+
+    @Test
+    fun reopeningUnreadConversationReadsSavedReplyAfterRunExpires() {
+        SidebarServer().use { server ->
+            val host = app.activity
+            val api = NaroApi(requireNotNull(PairingLink.parse(server.origin)), PairingVault(host), { null }, false)
+            val latestRevision = mutableIntStateOf(0)
+            var target by mutableStateOf(ConversationTarget("codex", "linked", "/fixture/code"))
+            server.longHistory = true
+            host.runOnUiThread {
+                host.setContent {
+                    NaroAppearance(Preferences(host)) {
+                        ConversationScreen(
+                            api, target, {}, {}, { target = it }, "queue",
+                            showLatestRevision = latestRevision.intValue,
+                        )
+                    }
+                }
+            }
+            awaitText("Saved reply 30")
+            app.onNode(hasScrollAction() and hasAnyDescendant(hasText("Saved reply 30")))
+                .performTouchInput { swipeDown() }
+            app.waitUntil(5000) { !app.onNodeWithText("Saved reply 30").isDisplayed() }
+            server.expiredReply = true
+            app.runOnIdle { latestRevision.intValue++ }
+            awaitText("Saved reply 31")
+            app.waitUntil(8000) {
+                server.bodies["/api/conversations/linked/attention"]
+                    ?.let { JSONObject(it).optString("unread_reply") } == "old"
+            }
         }
     }
 
@@ -830,10 +1071,19 @@ private class SidebarServer : Closeable {
     val bodies = java.util.concurrent.ConcurrentHashMap<String, String>()
     val requests = java.util.concurrent.CopyOnWriteArrayList<String>()
     @Volatile var runSession = "other-session"
+    @Volatile var longHistory = false
+    @Volatile var expiredReply = false
     @Volatile var activeChats = false
     @Volatile var pinnedChats = false
     @Volatile var brandedChats = false
     @Volatile var scrollableProjects = false
+    @Volatile var manageChats = false
+    @Volatile var archivedChatTitle: String? = null
+    @Volatile var archiveGate: CountDownLatch? = null
+    val archiveRequests = AtomicInteger()
+    private var chat = JSONObject("""{"id":"linked","title":"Seed chat","cwd":"/fixture/code","project_id":"proj","last_provider":"claude","archived":false}""")
+    private var deleted = false
+    private var titleRevision = 0
     private val worker =
         thread(isDaemon = true, name = "Naro sidebar fixture") {
             while (!socket.isClosed) {
@@ -865,11 +1115,14 @@ private class SidebarServer : Closeable {
                     val failedUsage = usage && usageFailure
                     val status =
                         if (failedUsage) "503 Service Unavailable"
+                        else if (path == "/api/runs/old" && expiredReply) "404 Not Found"
                         else if (
                             path in listOf("/api/git/action", "/api/fs/list") ||
                                 path == "/api/collaborations" && denyTeams
                         )
                             "403 Forbidden"
+                        else if (manageChats && request[0] == "DELETE" && path == "/api/conversations/linked")
+                            "204 No Content"
                         else "200 OK"
                     val bytes =
                         if (failedUsage) """{"error":"Usage temporarily unavailable"}""".toByteArray()
@@ -879,6 +1132,7 @@ private class SidebarServer : Closeable {
                                     .compress(Bitmap.CompressFormat.PNG, 100, data)
                                 data.toByteArray()
                             }
+                        else if (manageChats) managementResponse(request[0], request[1]).toByteArray()
                         else response(path).toByteArray()
                     it.getOutputStream().apply {
                         write(
@@ -892,10 +1146,52 @@ private class SidebarServer : Closeable {
             }
         }
 
+    private fun managementResponse(method: String, url: String): String {
+        val path = url.substringBefore('?')
+        val archived = chat.optBoolean("archived")
+        return when {
+            path == "/api/activity" -> """{"running":[],"attention":[],"title_revision":$titleRevision}"""
+            path == "/api/workspace" -> {
+                val includeArchived = url.endsWith("?archived=true")
+                if (includeArchived) {
+                    archiveRequests.incrementAndGet()
+                    archiveGate?.await(15, TimeUnit.SECONDS)
+                }
+                val rows = buildList {
+                    if (!deleted && (!archived || includeArchived)) add(chat)
+                    if (includeArchived) archivedChatTitle?.let { title ->
+                        add(json("id" to "archive-fixture", "title" to title, "project_id" to "proj",
+                            "last_provider" to "codex", "archived" to true))
+                    }
+                }.joinToString(",")
+                """{"projects":[{"id":"proj","name":"Mock Project","roots":["/fixture/code"]}],"conversations":[$rows]}"""
+            }
+            path == "/api/conversations/linked" && method == "PATCH" -> {
+                val patch = JSONObject(bodies.getValue(path))
+                patch.keys().forEach { key -> chat.put(key, patch.get(key)) }
+                titleRevision++
+                chat.toString()
+            }
+            path == "/api/conversations/linked" && method == "DELETE" -> {
+                deleted = true
+                titleRevision++
+                ""
+            }
+            else -> response(path)
+        }
+    }
+
     private fun response(path: String): String =
         when (path) {
             "/api/conversations/linked" ->
-                """{"transcript":{"messages":[{"role":"user","text":"请核对会话顶部按钮与菜单。"},{"role":"assistant","text":"已对齐按钮位置和会话操作。","work":{"context":{"used":24000,"limit":100000,"remaining":76000}}}]}}"""
+                if (longHistory) {
+                    val count = if (expiredReply) 31 else 30
+                    val messages = (1..count).joinToString(",") {
+                        """{"role":"user","text":"Prompt $it"},{"role":"assistant","text":"Saved reply $it"}"""
+                    }
+                    """{"transcript":{"messages":[$messages],"revision":"revision-$count"}}"""
+                } else
+                    """{"transcript":{"messages":[{"role":"user","text":"请核对会话顶部按钮与菜单。"},{"role":"assistant","text":"已对齐按钮位置和会话操作。","work":{"context":{"used":24000,"limit":100000,"remaining":76000}}}]}}"""
             "/api/workspace" ->
                 if (scrollableProjects) {
                     val projectIds = listOf("First", "Second")
@@ -919,7 +1215,7 @@ private class SidebarServer : Closeable {
             "/api/collaborations" ->
                 """[{"id":"team","helpers":[{"profile":{"provider":"codex"},"session_id":"helper"}]}]"""
             "/api/activity" ->
-                if (scrollableProjects) """{"running":[],"attention":[]}"""
+                if (scrollableProjects || longHistory && !expiredReply) """{"running":[],"attention":[]}"""
                 else {
                     val running = if (activeChats) {
                         """[{"provider":"claude","conversation_id":"linked","project_id":"proj","id":"known-run","title":"Seed chat"},{"provider":"codex","conversation_id":"new-chat","project_id":"proj","id":"new-run","title":"New running chat"}]"""
@@ -927,12 +1223,17 @@ private class SidebarServer : Closeable {
                     """{"attention":[{"provider":"codex","session_id":"linked","run_id":"old","unread_reply":"old"}],"running":$running}"""
                 }
             "/api/runs/old" ->
-                """{"id":"old","provider":"codex","session_id":"$runSession","status":"complete","output":"Matching reply"}"""
+                if (expiredReply) """{"error":"任务已经结束或不存在"}"""
+                else """{"id":"old","provider":"codex","session_id":"$runSession","status":"complete","output":"Matching reply"}"""
             "/api/search/codex" ->
                 """{"data":[{"thread":{"id":"found","name":"Found chat","cwd":"/fixture/code"},"snippet":"match"}]}"""
             "/api/sessions/codex/found/occurrences" -> """{"data":[{"turnId":"turn-1"}]}"""
             "/api/usage" ->
-                """{"windows":[{"period":"24h","total":{"input_tokens":8000,"output_tokens":1000}},{"period":"7d","total":{"input_tokens":11000,"output_tokens":1000}}]}"""
+                """{"windows":[
+                    {"period":"24h","total":{"input_tokens":8000,"output_tokens":1000},"providers":[{"provider":"claude","counts":null,"partial":true}]},
+                    {"period":"7d","total":{"input_tokens":11000,"output_tokens":1000}},
+                    {"period":"30d","total":null,"providers":[{"provider":"claude","counts":null}]}
+                ]}"""
             "/api/quotas/codex" ->
                 """{"limits":[{"name":"测试额度","windows":[{"label":"24 h","remaining_percent":60,"resets_at":$QUOTA_RESET_AT}]}]}"""
             "/api/file-previews/abc" ->

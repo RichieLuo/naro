@@ -133,9 +133,7 @@ struct ConversationCollaborationView: View {
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Circle()
-                    .fill(ConversationHelperLabels.engineColor(provider))
-                    .frame(width: 8, height: 8)
+                ProviderLogo(provider: provider, size: 16)
                 Text(name).font(.subheadline.weight(.semibold))
                 Text(modelName)
                     .font(.caption2)

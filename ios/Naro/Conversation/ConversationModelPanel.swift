@@ -3,59 +3,41 @@ import SwiftUI
 struct ConversationModelPanel: View {
     @Environment(\.naroLanguage) private var language
     @Environment(\.colorScheme) private var colorScheme
+    @State private var modelMenuExpanded = false
     let model: ConversationModel
     let maxHeight: CGFloat
+    let viewportHeight: CGFloat
+    var cornerRadius: CGFloat = 24
     let onDismiss: () -> Void
 
     private var palette: NaroWorkspacePalette { NaroWorkspacePalette(colorScheme) }
 
     var body: some View {
-        ConversationComposerPanel(maxHeight: maxHeight, onDismiss: onDismiss) {
-            contents
+        let picker = ConversationModelPicker(
+            provider: model.targetProvider, catalog: model.catalog, selectedModel: model.selectedModel,
+            modelsLoading: model.modelsLoading, error: model.targetModelError,
+            dropdownExpanded: $modelMenuExpanded, needsModelReselect: model.needsModelReselect,
+            onProvider: { provider in Task { await model.selectTargetProvider(provider) } },
+            onModel: { if let id = $0 { model.chooseModel(id) } },
+            onRefresh: { Task { await model.loadModels(refresh: true) } }
+        )
+        ConversationComposerPanel(maxHeight: maxHeight, cornerRadius: cornerRadius, onDismiss: dismiss) {
+            contents(picker)
         }
+        .frame(height: viewportHeight, alignment: .bottom)
+        .modifier(picker.dropdownMenu(language: language, prefersUpward: true))
     }
 
-    private var contents: some View {
-        let choices = modelChoices
-        let efforts = ConversationSettingOption.from(model.currentModel?["reasoning_efforts"] ?? .null)
-        let missingModel: String? = model.needsModelReselect
-            ?? (model.catalog != nil && !model.modelsLoading && !model.availableModels.isEmpty
-                && model.selectedModel != nil && model.currentModel == nil ? model.selectedModel : nil)
+    private func dismiss() {
+        if modelMenuExpanded { modelMenuExpanded = false }
+        else { onDismiss() }
+    }
+
+    private func contents(_ picker: ConversationModelPicker) -> some View {
+        let efforts = model.reasoningEfforts
+        let extra = max(0, ((cornerRadius - 24) * 0.32).rounded())
         return VStack(alignment: .leading, spacing: 11) {
-            header
-            VStack(alignment: .leading, spacing: 6) {
-                sectionTitle(language("引擎"))
-                HStack(spacing: 5) {
-                    ForEach(SessionInventory.providers, id: \.self, content: engineChoice)
-                }
-                .padding(.horizontal, 3)
-            }
-            if !model.targetModelError.isEmpty {
-                Text(language(model.targetModelError))
-                    .font(.system(size: 13))
-                    .foregroundStyle(palette.danger)
-                    .padding(.horizontal, 7)
-                    .accessibilityIdentifier("conversation.modelErrorNotice")
-            }
-            if let missingModel {
-                Text(language("模型「{model}」当前不可用，请重新选择模型。", ["model": missingModel]))
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(palette.danger)
-                    .padding(.horizontal, 7)
-                    .accessibilityIdentifier("conversation.modelReselectNotice")
-            } else if model.catalog != nil && !model.modelsLoading && !model.availableModels.isEmpty && model.currentModel == nil {
-                Text(language("请重新选择模型"))
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(palette.danger)
-                    .padding(.horizontal, 7)
-                    .accessibilityIdentifier("conversation.modelReselectNotice")
-            }
-            if !choices.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    sectionTitle(language("模型"))
-                    modelMenu(choices)
-                }
-            }
+            picker
             if !model.notice.isEmpty && model.notice != model.targetModelError {
                 Text(language(model.notice))
                     .font(.system(size: 13))
@@ -72,53 +54,97 @@ struct ConversationModelPanel: View {
                 )
             }
         }
-        .padding(.horizontal, 11)
-        .padding(.top, 6)
-        .padding(.bottom, 11)
+        .padding(.horizontal, 11 + extra)
+        .padding(.top, 6 + extra)
+        .padding(.bottom, 11 + extra)
+    }
+}
+
+struct ConversationModelPicker: View {
+    @Environment(\.naroLanguage) private var language
+    @Environment(\.colorScheme) private var colorScheme
+
+    let provider: String
+    let catalog: JSON?
+    let selectedModel: String?
+    let modelsLoading: Bool
+    let error: String
+    @Binding var dropdownExpanded: Bool
+    var needsModelReselect: String? = nil
+    var allowsAutomatic = false
+    var identifier = "conversation"
+    let onProvider: (String) -> Void
+    let onModel: (String?) -> Void
+    let onRefresh: () -> Void
+
+    private var palette: NaroWorkspacePalette { NaroWorkspacePalette(colorScheme) }
+    private var dropdownID: String { identifier + ".modelDropdown" }
+
+    var body: some View {
+        let choices = modelChoices(language: language)
+        let hasSelection = availableModels.contains { $0["id"].string == selectedModel }
+        let canValidate = catalog != nil && !modelsLoading && (allowsAutomatic || !availableModels.isEmpty)
+        let missingModel = needsModelReselect ?? (canValidate && !hasSelection ? selectedModel : nil)
+        return VStack(alignment: .leading, spacing: 11) {
+            header
+            VStack(alignment: .leading, spacing: 6) {
+                sectionTitle(language("引擎"))
+                ProviderPicker(
+                    title: language("引擎"),
+                    selection: Binding(get: { provider }, set: { nextProvider in
+                        dropdownExpanded = false
+                        onProvider(nextProvider)
+                    }),
+                    identifier: identifier + ".modelPanel.engine"
+                )
+                .padding(.horizontal, 3)
+            }
+            if !error.isEmpty {
+                Text(language(error))
+                    .font(.system(size: 13))
+                    .foregroundStyle(palette.danger)
+                    .padding(.horizontal, 7)
+                    .accessibilityIdentifier(identifier + ".modelErrorNotice")
+            }
+            if let missingModel {
+                reselectionNotice(language("模型「{model}」当前不可用，请重新选择模型。", ["model": missingModel]))
+            } else if canValidate && !hasSelection && !allowsAutomatic {
+                reselectionNotice(language("请重新选择模型"))
+            }
+            if !choices.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    sectionTitle(language("模型"))
+                    let choice = choices.first { $0.id == selection }
+                    SettingsDropdownButton(
+                        title: language("模型"), value: choice?.title ?? language("选择模型"),
+                        identifier: dropdownID, expanded: dropdownExpanded
+                    ) {
+                        dropdownExpanded.toggle()
+                    }
+                }
+            }
+        }
     }
 
-    private func engineChoice(_ provider: String) -> some View {
-        let selected = model.targetProvider == provider
-        return Button {
-            Task { await model.selectTargetProvider(provider) }
-        } label: {
-            Text(SessionInventory.providerName(provider))
-                .font(.system(size: 13, weight: selected ? .semibold : .medium))
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-                .foregroundStyle(selected ? palette.accent : palette.ink)
-                .frame(maxWidth: .infinity, minHeight: 34)
-                .padding(.horizontal, 6)
-                .background(
-                    selected
-                        ? palette.accent.opacity(colorScheme == .dark ? 0.24 : 0.15)
-                        : palette.ink.opacity(colorScheme == .dark ? 0.08 : 0.05),
-                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                )
-                .overlay {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(selected ? palette.tintLine : palette.line, lineWidth: 1)
-                }
-                .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(selected ? .isSelected : [])
-        .accessibilityIdentifier("conversation.modelPanel.engine.\(provider)")
+    private func reselectionNotice(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(palette.danger)
+            .padding(.horizontal, 7)
+            .accessibilityIdentifier(identifier + ".modelReselectNotice")
     }
 
     private var header: some View {
         HStack(spacing: 8) {
-            Text(language("模型设置"))
+            Text(language(allowsAutomatic ? "引擎默认配置" : "模型设置"))
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(palette.ink)
                 .accessibilityAddTraits(.isHeader)
-                .accessibilityIdentifier("conversation.modelPanelTitle")
+                .accessibilityIdentifier(identifier + ".modelPanelTitle")
             Spacer(minLength: 0)
-            Button {
-                Task { await model.loadModels(refresh: true) }
-            } label: {
+            Button(action: onRefresh) {
                 Group {
-                    if model.modelsLoading {
+                    if modelsLoading {
                         ProgressView().controlSize(.small)
                     } else {
                         Image(systemName: "arrow.triangle.2.circlepath")
@@ -130,9 +156,9 @@ struct ConversationModelPanel: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .disabled(model.modelsLoading)
+            .disabled(modelsLoading)
             .accessibilityLabel(language("刷新模型"))
-            .accessibilityIdentifier("conversation.refreshModels")
+            .accessibilityIdentifier(identifier + ".refreshModels")
         }
         .padding(.leading, 7)
     }
@@ -145,70 +171,47 @@ struct ConversationModelPanel: View {
             .accessibilityAddTraits(.isHeader)
     }
 
-    private struct ModelChoice: Identifiable {
-        let id: String
-        let label: String
-    }
+    private var availableModels: [JSON] { ConversationModel.availableModels(in: catalog) }
 
-    private var modelChoices: [ModelChoice] {
+    private var selection: String? { selectedModel ?? (allowsAutomatic ? "" : nil) }
+
+    private func modelChoices(language: NaroLanguage) -> [SettingsDropdownChoice] {
         var seen: Set<String> = []
-        var choices = model.availableModels.compactMap { item -> ModelChoice? in
+        var choices = availableModels.compactMap { item -> SettingsDropdownChoice? in
             let id = item["id"].string
             guard seen.insert(id).inserted else { return nil }
             let label = item["label"].string
-            return ModelChoice(id: id, label: label.isEmpty ? id : label)
+            return SettingsDropdownChoice(id: id, title: label.isEmpty ? id : label)
         }
-        if let id = model.selectedModel, !seen.contains(id) {
-            choices.append(ModelChoice(id: id, label: id))
+        if let id = selectedModel, !seen.contains(id) {
+            choices.append(SettingsDropdownChoice(id: id, title: id))
+        }
+        if allowsAutomatic {
+            choices.insert(SettingsDropdownChoice(id: "", title: language("自动选择")), at: 0)
         }
         return choices
     }
 
-    private func modelMenu(_ choices: [ModelChoice]) -> some View {
-        let selection = model.selectedModel
-        let title = choices.first { $0.id == selection }?.label ?? language("选择模型")
-        return Menu {
-            ForEach(choices) { choice in
-                Button {
-                    model.chooseModel(choice.id)
-                } label: {
-                    if choice.id == selection {
-                        Label(choice.label, systemImage: "checkmark")
-                    } else {
-                        Text(choice.label)
-                    }
-                }
-                .accessibilityIdentifier("conversation.model.\(choice.id)")
+    func dropdownMenu(language: NaroLanguage, prefersUpward: Bool = false) -> SettingsDropdownMenu {
+        SettingsDropdownMenu(
+            identifier: dropdownExpanded ? dropdownID : nil,
+            choices: dropdownExpanded ? modelChoices(language: language) : [],
+            selection: selection,
+            optionIdentifier: identifier + ".model",
+            prefersUpward: prefersUpward,
+            onDismiss: { dropdownExpanded = false },
+            onChoose: { id in
+                dropdownExpanded = false
+                onModel(id.isEmpty ? nil : id)
             }
-        } label: {
-            HStack(spacing: 8) {
-                Text(title)
-                    .font(.system(size: 14, weight: .semibold))
-                    .lineLimit(1)
-                    .foregroundStyle(palette.ink)
-                Spacer(minLength: 0)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(palette.accent)
-                    .accessibilityHidden(true)
-            }
-            .padding(.horizontal, 11)
-            .frame(minHeight: 44)
-            .background(palette.tint, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        }
-        .menuOrder(.fixed)
-        .buttonStyle(.plain)
-        .padding(.horizontal, 3)
-        .accessibilityLabel(language("模型"))
-        .accessibilityValue(title)
-        .accessibilityIdentifier("conversation.modelDropdown")
+        )
     }
 }
 
 struct ConversationComposerPanel<Content: View>: View {
     @Environment(\.colorScheme) private var colorScheme
     let maxHeight: CGFloat
+    var cornerRadius: CGFloat = 24
     let onDismiss: () -> Void
     @ViewBuilder let content: () -> Content
 
@@ -220,7 +223,7 @@ struct ConversationComposerPanel<Content: View>: View {
         }
         .frame(maxWidth: .infinity)
         .naroGlass(
-            in: RoundedRectangle(cornerRadius: 24, style: .continuous),
+            in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous),
             fallbackFill: palette.paper,
             fallbackStroke: palette.line
         )
@@ -235,12 +238,14 @@ struct ConversationSettingChoice: View {
     let label: String
     let selected: Bool
     var showsProgress = false
+    var provider: String? = nil
     let action: () -> Void
 
     var body: some View {
         let palette = NaroWorkspacePalette(colorScheme)
         Button(action: action) {
             HStack(spacing: 8) {
+                if let provider { ProviderLogo(provider: provider) }
                 Text(label).lineLimit(1)
                 Spacer(minLength: 0)
                 if showsProgress {
@@ -292,12 +297,12 @@ struct ConversationFastControl: View {
                 Image(systemName: isOn ? "bolt.fill" : "bolt")
                     .font(.system(size: 14.5, weight: .semibold))
                     .foregroundStyle(isOn ? palette.accent : palette.muted)
-                    .frame(width: 34, height: 34)
+                    .frame(width: 36, height: 36)
                     .background(
                         isOn ? palette.accent.opacity(colorScheme == .dark ? 0.22 : 0.14) : .clear,
                         in: Circle()
                     )
-                    .frame(width: 34, height: 44)
+                    .frame(width: 36, height: 44)
             }
             .contentShape(Rectangle())
         }
@@ -329,7 +334,7 @@ struct ConversationEffortControl: View {
     private var valueLabel: String { visibleIndex.map(label) ?? "—" }
 
     var body: some View {
-        let paletteIndex = effortPaletteIndex
+        let paletteIndex = Self.effortPaletteIndex(efforts, index: visibleIndex)
         let colors = Self.effortColors[paletteIndex]
         let valueColor = colors.primary.mixed(with: colorScheme == .dark ? 0xe6edf5 : 0x11161d, amount: 0.3)
         return VStack(spacing: 4) {
@@ -457,25 +462,36 @@ struct ConversationEffortControl: View {
         onChoose(efforts[index].id)
     }
 
-    private var effortPaletteIndex: Int {
-        guard let index = visibleIndex else { return 0 }
+    static func color(for efforts: [ConversationSettingOption], selection: String?) -> Color? {
+        guard let index = efforts.firstIndex(where: { $0.id == selection }) else { return nil }
+        return effortColors[effortPaletteIndex(efforts, index: index)].primary.color
+    }
+
+    private static func effortPaletteIndex(_ efforts: [ConversationSettingOption], index: Int?) -> Int {
+        guard let index else { return 0 }
         switch efforts[index].id {
         case "none", "minimal", "low": return 0
         case "medium": return 1
         case "high": return 2
         case "xhigh": return 3
         case "max": return 4
-        default: return Int((Double(index) / Double(max(efforts.count - 1, 1)) * 4).rounded())
+        case "ultra": return 5
+        case "ultracode": return 6
+        default:
+            let fraction = Double(index) / Double(max(efforts.count - 1, 1))
+            return Int((fraction * Double(effortColors.count - 1)).rounded())
         }
     }
 
-    // Keep the shared track colors and custom-tier mapping in sync with web/public/app.js.
+    // Keep the shared track colors and custom-tier mapping in sync with web/public/app/models.js.
     private static let effortColors = [
         ConversationEffortGradient(0x0d645d, 0x21a78d, 0x83e6c3),
         ConversationEffortGradient(0x164b91, 0x3484e5, 0x91cafa),
         ConversationEffortGradient(0x322173, 0x6450d6, 0xab9cf4),
         ConversationEffortGradient(0x4c1687, 0x8e2be4, 0xc290f9),
         ConversationEffortGradient(0x681580, 0xaf2deb, 0xe0a0fb),
+        ConversationEffortGradient(0x863300, 0xe87518, 0xffc480),
+        ConversationEffortGradient(0x890d3c, 0xdf3859, 0xff9a9f),
     ]
 }
 

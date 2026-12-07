@@ -10,7 +10,8 @@ const root = new URL("../public/", import.meta.url);
 const screenshots = process.env.NARO_UI_SCREENSHOTS;
 if (screenshots) await mkdir(screenshots, {recursive: true});
 
-const session = {provider: "codex", id: "parent", title: "Naro 检查", cwd: "/workspace/naro", updated: 1700000000};
+const project = {id: "naro", name: "naro", root_path: "/workspace/naro"};
+const session = {provider: "codex", id: "parent", project_id: project.id, title: "Naro 检查", cwd: project.root_path, updated: 1700000000};
 const legacy = {...session, id: "legacy", title: "旧版智能体"};
 const teamSession = {...session, id: "team", title: "已恢复智能体团队"};
 const agents = [
@@ -27,8 +28,8 @@ const reply = {role: "assistant", turn_id: "turn", text: "先检查。随后汇�
 let detailRequests = 0;
 let parentFinished = false;
 const streams = new Set();
-const run = {id: "test-run", session_id: session.id, provider: "codex", title: session.title, prompt: "实际进度", status: "running"};
-const quietRun = {...run, id: "quiet-run", session_id: teamSession.id, title: teamSession.title, prompt: "安装后重新核对"};
+const run = {id: "test-run", conversation_id: session.id, session_id: session.id, provider: "codex", title: session.title, prompt: "实际进度", status: "running"};
+const quietRun = {...run, id: "quiet-run", conversation_id: teamSession.id, session_id: teamSession.id, title: teamSession.title, prompt: "安装后重新核对"};
 const quietSnapshot = {...quietRun, replies: [{after: null, text: "正在核对安装结果。"}], follow_ups: []};
 const followUp = {after: "next", text: "接着核对。", work: {
   steps: [{id: "tool", kind: "tool", text: "读取目录", status: "complete", text_offset: 0},
@@ -52,6 +53,7 @@ const server = createServer(async (req, res) => {
   if (pathname.startsWith("/api/")) {
     let body;
     if (pathname === "/api/access") body = {paired: true, online: true, name: "测试电脑"};
+    else if (pathname === "/api/workspace") body = {projects: [project], conversations: [session, legacy, teamSession]};
     else if (pathname === "/api/activity") body = {running: parentFinished ? [quietRun] : [run, quietRun], finished: []};
     else if (pathname === "/api/runs/test-run/events" || pathname === "/api/runs/quiet-run/events") {
       res.writeHead(200, {"Content-Type": "text/event-stream", "Cache-Control": "no-cache"});
@@ -62,26 +64,26 @@ const server = createServer(async (req, res) => {
     } else if (pathname === "/api/runs/test-run") body = parentFinished ? finishedParent : snapshot;
     else if (pathname === "/api/runs/quiet-run") body = quietSnapshot;
     else if (pathname === "/api/sessions/codex") body = {sessions: [session, legacy, teamSession]};
-    else if (pathname === "/api/sessions/codex/parent") body = {session, active: parentFinished ? null : run,
+    else if (pathname === "/api/conversations/parent") body = {conversation: session, active: parentFinished ? null : run,
       transcript: parentFinished ? recordedParent : transcript([], "1")};
-    else if (pathname === "/api/sessions/codex/legacy") body = {session: legacy, active: null,
+    else if (pathname === "/api/conversations/legacy") body = {conversation: legacy, active: null,
       transcript: transcript([
         {role: "assistant", turn_id: "legacy-first", text: "已检查手机端。", work: {agents: [agents[0]],
           steps: [{id: "reasoning", kind: "reasoning", text: longOutput, status: "complete"}]}},
         {role: "assistant", turn_id: "legacy-last", text: "已委派整理工作。", work: {agents: [{...agents[1], id: "legacy-web"}]}},
       ], "2")};
-    else if (pathname === "/api/sessions/codex/team") body = {session: teamSession, active: quietRun, transcript: {
+    else if (pathname === "/api/conversations/team") body = {conversation: teamSession, active: quietRun, transcript: {
       ...transcript([{role: "assistant", turn_id: "install", text: "两位智能体参与本轮安装。",
         work: {agents: [agents[0], agents[2]]}}], "3"),
       agents,
     }};
-    else if (pathname === "/api/sessions/codex/parent/agents/ios") {
+    else if (pathname === "/api/conversations/parent/agents/ios") {
       detailRequests++;
       body = {agent: agents[0], elapsed_seconds: 6, messages: [
         {id: "task", role: "user", text: "核对手机界面。"},
         {id: "reply", role: "assistant", text: detailRequests > 1 ? "已看到更新。" : "正在核对可见状态。"},
       ]};
-    } else if (pathname === "/api/sessions/codex/legacy/agents/legacy-web") {
+    } else if (pathname === "/api/conversations/legacy/agents/legacy-web") {
       res.statusCode = 404;
       body = {error: "Not found"};
     } else if (pathname.startsWith("/api/sessions/")) body = {sessions: []};
@@ -174,12 +176,15 @@ try {
           await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
           const surface = button.firstElementChild;
           const style = getComputedStyle(surface);
-          return {target: button.offsetHeight, visual: surface.offsetHeight,
+          const canvas = surface.querySelector("canvas");
+          const painted = surface.hasAttribute("data-glass-ready") && canvas.width > 0 && canvas.height > 0 &&
+            canvas.getContext("2d").getImageData(Math.floor(canvas.width / 2), Math.floor(canvas.height / 2), 1, 1).data[3] > 0;
+          return {target: button.offsetHeight, visual: surface.offsetHeight, painted,
             blur: style.backdropFilter || style.webkitBackdropFilter,
             overlap: document.querySelector("#conversation").getBoundingClientRect().bottom - surface.getBoundingClientRect().top};
         });
         assert.ok(capsule.visual >= 27 && capsule.visual <= 31 && capsule.target >= 44);
-        assert.match(capsule.blur, /blur\(/);
+        assert.ok(capsule.painted || /blur\(/.test(capsule.blur), "the upstream canvas or its CSS fallback is visible");
         assert.ok(capsule.overlap > capsule.visual * .75, "the glass samples the scrolling conversation under the capsule");
         await capture(page, `${name}-${width}-activity`);
 

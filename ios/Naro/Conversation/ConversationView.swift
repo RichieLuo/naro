@@ -8,6 +8,8 @@ struct ConversationView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.naroEffortDisplay) private var effortDisplay
+    @AppStorage("naro.ios.next-welcome-greeting") private var nextWelcomeGreetingIndex = 0
     let client: NaroClient
     let inventory: SessionInventory?
     let target: ConversationTarget
@@ -16,17 +18,18 @@ struct ConversationView: View {
     @Binding var staged: ConversationStaging?
     var refreshRevision: Int
     var showLatestRevision: Int
+    let destination: SessionDestination
     let destinationTitle: String
     let canReadAttention: Bool
     let sidebarSwipeEnabled: Bool
     let onSidebarDrag: (ConversationSidebarDrag) -> Void
-    let onChooseDestination: () -> Void
-    let onChooseProvider: (String) -> Void
+    let onChooseDestination: (SessionDestination) -> Void
     let onSession: (JSON) -> Void
     let onContext: (ConversationContext) -> Void
 
     let model: ConversationModel
     @FocusState private var composing: Bool
+    @State private var keyboardVisible = false
     @State private var activeSheet: ConversationSheet?
     @State private var composerPanel: ComposerPanel?
     @State private var agentActivityScope: [ConversationAgent]?
@@ -64,12 +67,12 @@ struct ConversationView: View {
         model: ConversationModel, inventory: SessionInventory? = nil, target: ConversationTarget, running: [JSON], pendingBehavior: String,
         staged: Binding<ConversationStaging?> = .constant(nil), refreshRevision: Int = 0,
         showLatestRevision: Int = 0,
+        destination: SessionDestination,
         destinationTitle: String = "",
         canReadAttention: Bool = true,
         sidebarSwipeEnabled: Bool = false,
         onSidebarDrag: @escaping (ConversationSidebarDrag) -> Void = { _ in },
-        onChooseDestination: @escaping () -> Void = {},
-        onChooseProvider: @escaping (String) -> Void = { _ in },
+        onChooseDestination: @escaping (SessionDestination) -> Void,
         onSession: @escaping (JSON) -> Void = { _ in },
         onContext: @escaping (ConversationContext) -> Void = { _ in }
     ) {
@@ -82,23 +85,39 @@ struct ConversationView: View {
         self._staged = staged
         self.refreshRevision = refreshRevision
         self.showLatestRevision = showLatestRevision
+        self.destination = destination
         self.destinationTitle = destinationTitle
         self.canReadAttention = canReadAttention
         self.sidebarSwipeEnabled = sidebarSwipeEnabled
         self.onSidebarDrag = onSidebarDrag
         self.onChooseDestination = onChooseDestination
-        self.onChooseProvider = onChooseProvider
         self.onSession = onSession
         self.onContext = onContext
     }
 
     var body: some View {
+        GeometryReader { geometry in
+            let isPhone = UIDevice.current.userInterfaceIdiom == .phone
+            let bottomPadding = isPhone ? DeviceCorner.composerInset : 2
+            conversation(composerBottomPadding: bottomPadding)
+                .ignoresSafeArea(.container, edges: isPhone ? .bottom : [])
+        }
+    }
+
+    private func conversation(composerBottomPadding: CGFloat) -> some View {
         transcript
             .environment(client.modelCatalogs)
             .naroSafeAreaBar(edge: .bottom, spacing: 0) {
                 VStack(spacing: 0) {
                     agentPill
                     composer
+                }
+                .padding(.bottom, composerBottomPadding)
+            }
+            .background(alignment: .bottom) {
+                if effortDisplay == .color,
+                   let color = ConversationEffortControl.color(for: model.reasoningEfforts, selection: model.effectiveEffort) {
+                    ComposerEffortWave(color: color)
                 }
             }
             .foregroundStyle(palette.ink)
@@ -119,7 +138,7 @@ struct ConversationView: View {
                                 .contentShape(Rectangle())
                                 .onTapGesture { self.composerPanel = nil }
                                 .accessibilityHidden(true)
-                            composerPanelView(composerPanel, maxHeight: min(496, max(1, panelBottom - 8)))
+                            composerPanelView(composerPanel, viewportHeight: panelBottom)
                                 .frame(width: panelWidth)
                                 .frame(height: panelBottom, alignment: .bottom)
                                 .offset(x: composerPanel == .agents ? bounds.midX - panelWidth / 2 : bounds.minX)
@@ -186,6 +205,22 @@ struct ConversationView: View {
         .onChange(of: model.session, initial: true) { _, value in if let value { onSession(value) } }
         .onChange(of: staged) { _, _ in consumeStaging() }
         .onChange(of: composing) { _, focused in if focused { composerPanel = nil } }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { note in
+            guard UIDevice.current.userInterfaceIdiom == .phone else { return }
+            let frame = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect) ?? .zero
+            guard frame.height > 100 else { return }
+            let duration = (note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double) ?? 0.25
+            withAnimation(reduceMotion ? nil : .easeOut(duration: duration)) {
+                keyboardVisible = true
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { note in
+            guard keyboardVisible else { return }
+            let duration = (note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double) ?? 0.25
+            withAnimation(reduceMotion ? nil : .easeOut(duration: duration)) {
+                keyboardVisible = false
+            }
+        }
         .onChange(of: agentPanelAgents.isEmpty) { _, empty in
             if empty && composerPanel == .agents { composerPanel = nil }
         }
@@ -503,98 +538,70 @@ struct ConversationView: View {
     }
 
     private func emptyTranscript(viewportHeight: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
+        Group {
             if let preview = model.session?["preview"].optionalString, !preview.isEmpty {
-                Text(preview).foregroundStyle(.secondary).textSelection(.enabled)
+                Text(preview)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .padding(.vertical, 16)
             } else if model.newConversation {
                 newConversationWelcome
                     .frame(maxWidth: 408)
-                    .frame(maxWidth: .infinity)
-                    .padding(.top, viewportHeight < 260 ? 8 : min(76, viewportHeight * 0.12))
+                    .frame(maxWidth: .infinity, minHeight: viewportHeight * 0.75)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.vertical, model.newConversation ? 6 : 16)
+    }
+
+    private static let welcomeGreetings = [
+        "想让什么跑起来？",
+        "来，把点子做成第一版。",
+        "卡住了？一起看看。",
+        "给我一句话，我们开工。",
+        "有个大胆的想法？说来听听。",
+        "这次想从哪儿落笔？",
+        "最棘手的是哪一块？",
+        "遇到报错了？从第一行看起。",
+        "哪段代码值得再读一遍？",
+        "换个写法试试？",
+        "有张草图？一起做成原型。",
+        "哪一步慢了？一起找原因。",
+        "哪件重复的事可以自动做？",
+        "先试个最小的办法。",
+        "把需求摊开，我们理一理。",
+        "要不要先写个测试？",
+        "从你最想改的那处开始。",
+        "想给项目添点什么？",
+        "有个猜想？来验证一下。",
+        "把没做完的接着做吧。",
+    ]
+
+    private var nextGreetingIndex: Int {
+        Self.welcomeGreetings.indices.contains(nextWelcomeGreetingIndex) ? nextWelcomeGreetingIndex : 0
     }
 
     private var newConversationWelcome: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack(spacing: 12) {
-                Image("Brand")
-                    .resizable()
-                    .frame(width: 40, height: 40)
-                    .clipShape(.rect(cornerRadius: 11, style: .continuous))
-                    .shadow(color: palette.accent.opacity(colorScheme == .dark ? 0.28 : 0.16), radius: 12, y: 4)
-                    .accessibilityHidden(true)
-                Text(language("新建会话"))
-                    .font(.title.weight(.bold))
-                    .accessibilityAddTraits(.isHeader)
-            }
-            .padding(.bottom, 2)
-            VStack(alignment: .leading, spacing: 8) {
-                welcomeLabel(language("工作目录"))
-                destinationButton
-            }
-            VStack(alignment: .leading, spacing: 8) {
-                welcomeLabel(language("引擎"))
-                engineChoices
-            }
+        let greeting = Self.welcomeGreetings[model.welcomeGreetingIndex ?? nextGreetingIndex]
+        return VStack(spacing: 18) {
+            Image("Brand")
+                .resizable()
+                .frame(width: 52, height: 52)
+                .clipShape(.rect(cornerRadius: 14, style: .continuous))
+                .shadow(color: palette.accent.opacity(colorScheme == .dark ? 0.28 : 0.16), radius: 12, y: 4)
+                .accessibilityHidden(true)
+            Text(language(greeting))
+                .font(.title.weight(.semibold))
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityIdentifier("conversation.welcome")
         }
-        .disabled(model.submitting)
-    }
-
-    private func welcomeLabel(_ title: String) -> some View {
-        Text(title)
-            .font(.footnote.weight(.semibold))
-            .foregroundStyle(palette.muted)
-            .padding(.leading, 4)
-    }
-
-    private var destinationButton: some View {
-        let name = destinationTitle.isEmpty ? SessionInventory.folderName(model.cwd) : destinationTitle
-        return Button {
-            composing = false
-            onChooseDestination()
-        } label: {
-            HStack(spacing: 10) {
-                Image(systemName: "folder.fill")
-                    .font(.subheadline)
-                    .foregroundStyle(palette.accent)
-                Text(name.isEmpty ? language("选择项目或文件夹") : name)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(name.isEmpty ? palette.muted : palette.ink)
-                    .lineLimit(1)
-                Spacer(minLength: 0)
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(palette.muted)
-            }
-            .padding(.horizontal, 16)
-            .frame(minHeight: 48)
-            .naroGlass(
-                in: RoundedRectangle(cornerRadius: 16, style: .continuous),
-                interactive: true,
-                fallbackFill: palette.paper,
-                fallbackStroke: palette.line
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .onAppear {
+            guard model.welcomeGreetingIndex == nil else { return }
+            let index = nextGreetingIndex
+            model.welcomeGreetingIndex = index
+            nextWelcomeGreetingIndex = (index + 1) % Self.welcomeGreetings.count
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(language("工作目录"))
-        .accessibilityValue(name.isEmpty ? language("选择项目或文件夹") : name)
-        .accessibilityIdentifier("conversation.destination")
-    }
-
-    private var engineChoices: some View {
-        Picker(language("引擎"), selection: Binding(get: { model.destination.provider }, set: onChooseProvider)) {
-            ForEach(SessionInventory.providers, id: \.self) { provider in
-                Text(SessionInventory.providerName(provider))
-                    .tag(provider)
-                    .accessibilityIdentifier("conversation.engine." + provider)
-            }
-        }
-        .pickerStyle(.segmented)
-        .controlSize(.large)
     }
 
     @ViewBuilder
@@ -709,8 +716,25 @@ struct ConversationView: View {
         .accessibilityIdentifier("conversation.helpers")
     }
 
+    private var composerCornerRadius: CGFloat {
+        let isPhone = UIDevice.current.userInterfaceIdiom == .phone
+        if isPhone {
+            return keyboardVisible ? 26 : DeviceCorner.composerRadius
+        }
+        return 30
+    }
+
     private var composer: some View {
         @Bindable var model = model
+        // 手机上静止时输入框与屏幕圆角同心：半径 = 屏幕圆角 - 边距；打开输入法后离开屏幕底角，恢复 26pt 圆角。
+        let isPhone = UIDevice.current.userInterfaceIdiom == .phone
+        let phoneConcentric = isPhone && !keyboardVisible
+        let sideInset = isPhone ? DeviceCorner.composerInset : 18
+        let cornerRadius = composerCornerRadius
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        // 文字左上角离圆角弧线的斜向距离要和边上的留白接近，所以圆角越大，文字越往里缩。
+        let textInset = phoneConcentric ? max(0, (cornerRadius - (cornerRadius - 12) / 2.0.squareRoot()).rounded() - 18) : 0
+        let highlighted = composing || composerPanel != nil
         return VStack(alignment: .leading, spacing: 0) {
             if model.draft.withdrawn || !model.parkedDrafts.isEmpty {
                 HStack(spacing: 6) {
@@ -738,12 +762,12 @@ struct ConversationView: View {
                 axis: .vertical
             )
                 .foregroundStyle(palette.ink)
-                .font(.system(size: 16))
+                .font(.system(size: isPhone ? 17 : 16))
                 .lineLimit(2...5)
                 .focused($composing)
-                .padding(.horizontal, 8)
-                .padding(.top, 12)
-                .padding(.bottom, 11)
+                .padding(.horizontal, isPhone ? textInset : 4)
+                .padding(.top, isPhone ? 3 + textInset : 7)
+                .padding(.bottom, isPhone ? 8 - min(textInset, 4) : 6)
                 .accessibilityLabel(language("消息", "Message", "メッセージ"))
                 .accessibilityIdentifier("conversation.composer")
             HStack(spacing: 0) {
@@ -779,21 +803,24 @@ struct ConversationView: View {
                 .padding(.top, 5)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.top, 6)
-        .padding(.bottom, 6)
+        // 静止时底部 36pt 圆形按钮按 44pt 触控区居中，可见内边距 = 18 贴合大圆角；键盘弹起恢复 26pt 圆角时收紧到 14。
+        .padding(.horizontal, phoneConcentric ? 18 : (isPhone ? 14 : 12))
+        .padding(.top, phoneConcentric ? 12 : (isPhone ? 10 : 8))
+        .padding(.bottom, phoneConcentric ? 14 : (isPhone ? 10 : 8))
         .frame(maxWidth: 736)
+        .background {
+            if effortDisplay == .color { shape.fill(palette.paper) }
+        }
         .naroGlass(
-            in: RoundedRectangle(cornerRadius: 26, style: .continuous),
-            tint: composing || composerPanel != nil ? palette.accent.opacity(colorScheme == .dark ? 0.08 : 0.04) : nil,
+            in: shape,
+            tint: highlighted ? palette.accent.opacity(colorScheme == .dark ? 0.08 : 0.04) : nil,
             fallbackFill: palette.paper,
-            fallbackStroke: composing || composerPanel != nil ? palette.tintLine : palette.line
+            fallbackStroke: highlighted ? palette.tintLine : palette.line
         )
         .anchorPreference(key: ConversationComposerBounds.self, value: .bounds) { .init(composer: $0) }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, sideInset)
         .frame(maxWidth: .infinity)
         .padding(.top, 4)
-        .padding(.bottom, 6)
     }
 
     private var fastButton: some View {
@@ -820,9 +847,9 @@ struct ConversationView: View {
             Image(systemName: permission.icon)
                 .font(.system(size: 14.5, weight: .semibold))
                 .foregroundStyle(danger ? palette.danger : (expanded ? palette.accent : palette.muted))
-                .frame(width: 34, height: 34)
+                .frame(width: 36, height: 36)
                 .background(pillFill, in: Circle())
-                .frame(width: 34, height: 44)
+                .frame(width: 36, height: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -877,10 +904,17 @@ struct ConversationView: View {
         composerPanel = composerPanel == panel ? nil : panel
     }
 
-    @ViewBuilder private func composerPanelView(_ panel: ComposerPanel, maxHeight: CGFloat) -> some View {
+    @ViewBuilder private func composerPanelView(_ panel: ComposerPanel, viewportHeight: CGFloat) -> some View {
+        let maxHeight = min(496, max(1, viewportHeight - 8))
         switch panel {
         case .models:
-            ConversationModelPanel(model: model, maxHeight: maxHeight, onDismiss: { composerPanel = nil })
+            ConversationModelPanel(
+                model: model,
+                maxHeight: maxHeight,
+                viewportHeight: viewportHeight,
+                cornerRadius: UIDevice.current.userInterfaceIdiom == .phone ? composerCornerRadius : 24,
+                onDismiss: { composerPanel = nil }
+            )
         case .permissions:
             ConversationPermissionPanel(model: model, maxHeight: maxHeight, onDismiss: { composerPanel = nil })
         case .agents:
@@ -916,13 +950,14 @@ struct ConversationView: View {
             } label: {
                 Label(language("会话配置", "Session setup", "セッション設定"), systemImage: "slider.horizontal.3")
             }
+            .accessibilityIdentifier("conversation.setup")
         } label: {
             Image(systemName: "plus")
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(palette.ink)
-                .frame(width: 34, height: 34)
+                .frame(width: 36, height: 36)
                 .background(palette.ink.opacity(colorScheme == .dark ? 0.10 : 0.06), in: Circle())
-                .frame(width: 34, height: 44)
+                .frame(width: 36, height: 44)
                 .contentShape(Rectangle())
         }
         .accessibilityLabel(language("附件与会话配置", "Attachments and setup", "添付ファイルと設定"))
@@ -934,16 +969,14 @@ struct ConversationView: View {
             ? language("正在读取模型…")
             : (model.needsModelReselect != nil ? language("请重新选择模型") : language("选择模型"))
         let title = model.currentModel?["label"].optionalString ?? model.selectedModel ?? fallback
-        let effort = model.currentModel?["reasoning_efforts"].array.first {
-            $0["id"].string == model.effectiveEffort
-        }?["label"].optionalString
+        let effort = model.reasoningEfforts.first { $0.id == model.effectiveEffort }?.label
         let summary = [title, effort.map { language($0) }].compactMap { $0 }.joined(separator: " · ")
         let expanded = composerPanel == .models
         return Button {
             togglePanel(.models)
         } label: {
             HStack(spacing: 4) {
-                Text(summary)
+                Text(effortDisplay == .text ? summary : title)
                     .font(.system(size: 13.5, weight: .semibold))
                     .lineLimit(1)
                     .allowsTightening(true)
@@ -954,7 +987,7 @@ struct ConversationView: View {
             }
             .foregroundStyle(expanded ? palette.ink : palette.muted)
             .padding(.horizontal, 9)
-            .frame(height: 34)
+            .frame(height: 36)
             .background(
                 expanded
                     ? palette.accent.opacity(colorScheme == .dark ? 0.24 : 0.14)
@@ -973,19 +1006,24 @@ struct ConversationView: View {
     private var composeAction: some View {
         let stop = model.runID != nil && !model.draft.hasContent
         let inProgress = model.submitting || model.stopping
-        let foreground = stop ? palette.danger : (model.canSend ? palette.onAccent : palette.muted)
+        let chooseDestination = model.newConversation && model.needsWorkingDirectory && inventory != nil
+        let canSend = model.canSend || (chooseDestination && model.canSubmitDraft)
+        let foreground = stop ? palette.danger : (canSend ? palette.onAccent : palette.muted)
         let background = stop
             ? palette.danger.opacity(colorScheme == .dark ? 0.24 : 0.16)
-            : (model.canSend ? palette.accent : palette.ink.opacity(colorScheme == .dark ? 0.10 : 0.06))
+            : (canSend ? palette.accent : palette.ink.opacity(colorScheme == .dark ? 0.10 : 0.06))
         return Button {
             composerPanel = nil
             if stop {
                 Task { await model.stop() }
+            } else if chooseDestination {
+                composing = false
+                activeSheet = .destination
             } else {
                 composing = false
                 search = nil
                 scrollState.resume()
-                Task { await model.send(behavior: pendingBehavior) }
+                model.send(behavior: pendingBehavior)
             }
         } label: {
             Group {
@@ -1001,7 +1039,7 @@ struct ConversationView: View {
             .frame(width: 36, height: 36)
             .background(background, in: Circle())
             .overlay {
-                if model.canSend && !stop {
+                if canSend && !stop {
                     Circle()
                         .strokeBorder(.white.opacity(colorScheme == .dark ? 0.22 : 0.35), lineWidth: 0.75)
                 }
@@ -1010,7 +1048,7 @@ struct ConversationView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(inProgress || (!stop && !model.canSend))
+        .disabled(inProgress || (!stop && !canSend))
         .accessibilityLabel(language(stop ? "停止" : "发送"))
         .accessibilityIdentifier(stop ? "conversation.stop" : "conversation.send")
         .keyboardShortcut(stop ? nil : KeyboardShortcut(.return, modifiers: .command))
@@ -1243,7 +1281,10 @@ struct ConversationView: View {
             if !images.isEmpty {
                 ConversationImageStrip(client: client, references: images, anchor: .trailing) { showImage($0) }
             }
-            Text(detail)
+            HStack(spacing: 5) {
+                ProviderLogo(provider: entryProvider, size: 12)
+                Text(detail)
+            }
                 .font(.footnote)
                 .foregroundStyle(waiting ? Color.secondary : Color.orange)
             if waiting, !steering, model.runID != nil, !model.stopping {
@@ -1350,7 +1391,19 @@ struct ConversationView: View {
     private func sheet(_ sheet: ConversationSheet) -> some View {
         switch sheet {
         case .setup:
-            ConversationSetupSheet(model: model, inventory: inventory)
+            ConversationSetupSheet(model: model, inventory: inventory, destination: destination,
+                                   destinationTitle: destinationTitle, onChooseDestination: onChooseDestination)
+        case .destination:
+            if let inventory {
+                NavigationStack {
+                    SessionDestinationPicker(inventory: inventory, selection: destination, onChoose: onChooseDestination)
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button(language("取消")) { activeSheet = nil }
+                            }
+                        }
+                }
+            }
         case .question(let id, let request):
             ConversationQuestionSheet(id: id, request: request, submit: model.answer, draft: $questionDraft)
         case .approval(let approval, let mode):
@@ -1584,7 +1637,7 @@ private struct ConversationRunTurns {
 }
 
 private enum ConversationSheet: Identifiable {
-    case setup, helpers, helperActivity, question(String, JSON), file(String), agent(ConversationAgent)
+    case setup, destination, helpers, helperActivity, question(String, JSON), file(String), agent(ConversationAgent)
     case approval(JSON, String?)
 
     var isQuestion: Bool {
@@ -1595,6 +1648,7 @@ private enum ConversationSheet: Identifiable {
     var id: String {
         switch self {
         case .setup: "setup"
+        case .destination: "destination"
         case .helpers: "helpers"
         case .helperActivity: "helperActivity"
         case .question(let id, _): "question-\(id)"
@@ -1676,6 +1730,31 @@ private struct ApprovalDetailsSheet: View {
         }
         .presentationDetents([.medium, .large])
     }
+}
+
+/// 屏幕物理圆角（pt）。系统没有公开 API，按屏幕尺寸对照 iPhone 机型；未知机型取宽度最接近的机型。
+private enum DeviceCorner {
+    static let composerInset: CGFloat = 16
+
+    static var screenRadius: CGFloat {
+        let screen = UIApplication.shared.connectedScenes
+            .compactMap { ($0 as? UIWindowScene)?.screen }.first ?? UIScreen.main
+        let width = min(screen.bounds.width, screen.bounds.height)
+        let table: [(width: CGFloat, radius: CGFloat)] = [
+            (375, 39),     // X / XS / 11 Pro
+            (390, 47.33),  // 12 / 13 / 14 / 16e
+            (393, 55),     // 14 Pro / 15 / 16 / 15 Pro
+            (402, 62),     // 16 Pro / 17 / 17 Pro
+            (414, 41.5),   // XR / 11 / XS Max
+            (420, 62),     // Air
+            (428, 53.33),  // 12 / 13 Pro Max / 14 Plus
+            (430, 55),     // 14 Pro Max / 15 Plus / 15 Pro Max / 16 Plus
+            (440, 62),     // 16 Pro Max / 17 Pro Max
+        ]
+        return table.min { abs($0.width - width) < abs($1.width - width) }?.radius ?? 47.33
+    }
+
+    static var composerRadius: CGFloat { max(20, screenRadius - composerInset) }
 }
 
 private struct ConversationComposerBounds: PreferenceKey {
@@ -1776,5 +1855,84 @@ private extension UIImage {
         if header.count == 12, header.starts(with: [82, 73, 70, 70]),
            Array(header.suffix(4)) == [87, 69, 66, 80] { return "webp" }
         return nil
+    }
+}
+
+private struct ComposerEffortWave: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.colorScheme) private var colorScheme
+    let color: Color
+
+    var body: some View {
+        let moving = !reduceMotion && scenePhase == .active
+        let dark = colorScheme == .dark
+        GeometryReader { proxy in
+            let height = min(proxy.size.height, min(320, max(180, proxy.size.height * 0.38)))
+            TimelineView(.animation(minimumInterval: 1.0 / 24, paused: !moving)) { timeline in
+                let seconds = moving ? timeline.date.timeIntervalSinceReferenceDate : 0
+                Canvas { context, size in
+                    let longWave = phase(seconds, period: 61)
+                    let shortWave = phase(seconds, period: 47)
+                    let swell = phase(seconds, period: 73)
+
+                    context.drawLayer { layer in
+                        layer.addFilter(.blur(radius: height * 0.08))
+                        let wave = contour(in: size) { x in
+                            0.40
+                                - 0.16 * sin(x * 6.6 + longWave + 0.55)
+                                - 0.09 * sin(x * 13.7 - shortWave + 1.4)
+                                - 0.04 * sin(swell)
+                        }
+                        layer.fill(wave, with: .linearGradient(
+                            Gradient(colors: [.clear, color.opacity(dark ? 0.29 : 0.17)]),
+                            startPoint: CGPoint(x: 0, y: height * 0.05),
+                            endPoint: CGPoint(x: 0, y: height)
+                        ))
+                    }
+
+                    context.drawLayer { layer in
+                        layer.addFilter(.blur(radius: height * 0.06))
+                        let wave = contour(in: size) { x in
+                            0.66
+                                - 0.13 * sin(x * 5.4 - swell + 2.5)
+                                - 0.07 * sin(x * 14.0 + longWave + 0.4)
+                        }
+                        layer.fill(wave, with: .linearGradient(
+                            Gradient(colors: [.clear, color.opacity(dark ? 0.24 : 0.15)]),
+                            startPoint: CGPoint(x: 0, y: height * 0.30),
+                            endPoint: CGPoint(x: 0, y: height)
+                        ))
+                    }
+                }
+                .frame(height: height)
+                .frame(maxHeight: .infinity, alignment: .bottom)
+            }
+        }
+        .ignoresSafeArea(.container, edges: .bottom)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private func phase(_ seconds: TimeInterval, period: TimeInterval) -> Double {
+        seconds.truncatingRemainder(dividingBy: period) * 2 * .pi / period
+    }
+
+    private func contour(in size: CGSize, crest: (Double) -> Double) -> Path {
+        // Extend outside the canvas so the blur softens the crest and keeps the edges filled.
+        let inset = size.height * 0.3
+        let span = size.width + 2 * inset
+        let steps = 64
+        let bottom = size.height + inset
+        var path = Path()
+        path.move(to: CGPoint(x: -inset, y: bottom))
+        for step in 0...steps {
+            let x = span * CGFloat(step) / CGFloat(steps) - inset
+            let y = crest(x / max(1, size.width)) * size.height
+            path.addLine(to: CGPoint(x: x, y: y))
+        }
+        path.addLine(to: CGPoint(x: size.width + inset, y: bottom))
+        path.closeSubpath()
+        return path
     }
 }

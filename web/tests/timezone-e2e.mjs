@@ -9,13 +9,20 @@ const {chromium, webkit} = await import(process.env.PLAYWRIGHT_MODULE
 const root = new URL("../public/", import.meta.url);
 const instant = new Date("2026-12-02T17:30:00Z");
 const seconds = instant.getTime() / 1000;
+const codexCounts = {input_tokens: 140, output_tokens: 55, cache_read_tokens: 80};
+const emptyProviders = ["codex", "claude", "antigravity"].map(provider => ({provider, counts: null, partial: false}));
 const api = {
   "/api/access": {paired: true, online: true},
   "/api/activity": {running: [], finished: []},
   "/api/workspace": {projects: [], conversations: [
     {id: "session", title: "Timezone fixture", cwd: "/workspace/naro", updated_at: seconds},
   ]},
-  "/api/usage": {windows: [{period: "24h", providers: [], total: {input_tokens: 140, output_tokens: 55}}]},
+  "/api/usage": {windows: [
+    {period: "24h", total: codexCounts, providers: [
+      {provider: "codex", counts: codexCounts, partial: true}, ...emptyProviders.slice(1),
+    ]},
+    {period: "7d", total: null, providers: emptyProviders},
+  ]},
   "/api/quotas/codex": {limits: [{name: "Codex quota", windows: [
     {label: "5 小时", remaining_percent: 63, resets_at: seconds},
   ]}]},
@@ -77,6 +84,21 @@ async function verifyTimes(browser, width) {
     await expectTime(".session-date", initialZone, sessionFormat);
     await page.locator("#open-quota").click();
     await expectTime("#token-updated", initialZone, updatedFormat, "最近更新 {time}");
+    const tokenDetails = page.locator("#token-details");
+    const tokens = tokenDetails.locator(".token-total");
+    const metrics = tokenDetails.locator(".token-hero .token-metrics dd");
+    const claude = tokenDetails.locator(".token-provider-row").filter({hasText: "Claude Code"});
+    assert.equal(await tokens.getAttribute("title"), "195 Tokens");
+    assert.deepEqual(await metrics.allTextContents(), ["140", "55", "80", "0"]);
+    assert.equal(await claude.locator(".token-provider-total strong").textContent(), "0");
+    assert.deepEqual(await claude.locator(".token-metrics dd").allTextContents(), ["0", "0", "0", "0"]);
+    assert.equal(await tokenDetails.getByText(/Token 记录/).count(), 0);
+    await page.locator('#token-periods [value="7d"]').click();
+    assert.equal(await tokens.getAttribute("title"), "0 Tokens");
+    assert.deepEqual(await metrics.allTextContents(), ["0", "0", "0", "0"]);
+    assert.deepEqual(await tokenDetails.locator(".token-provider-total strong").allTextContents(), ["0", "0", "0"]);
+    assert.equal(await tokenDetails.locator(".token-share-bar").count(), 0);
+    await page.locator('#token-periods [value="24h"]').click();
     await page.locator('[data-usage-section="quota"]').click();
     await expectTime("#quota-updated", initialZone, updatedFormat, "最近更新 {time}");
     await expectTime("#quota-details time", initialZone, quotaFormat, "{time} 重置");

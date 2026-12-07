@@ -1,0 +1,773 @@
+/*! Tailwind CSS
+MIT License
+
+Copyright (c) Tailwind Labs, Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+/*! tailwindcss v4.3.3 | MIT License | https://tailwindcss.com */
+@layer properties;
+@layer theme, components, utilities;
+@layer theme {
+  :root, :host {
+    --color-sky-500: oklch(68.5% 0.169 237.323);
+    --color-blue-500: oklch(62.3% 0.214 259.815);
+    --color-blue-600: oklch(54.6% 0.245 262.881);
+    --color-neutral-900: oklch(20.5% 0 none);
+    --color-black: #000;
+    --color-white: #fff;
+    --spacing: 0.25rem;
+    --text-sm: 0.875rem;
+    --text-sm--line-height: calc(1.25 / 0.875);
+    --text-lg: 1.125rem;
+    --text-lg--line-height: calc(1.75 / 1.125);
+    --font-weight-medium: 500;
+    --font-weight-semibold: 600;
+    --radius-lg: 0.5rem;
+    --radius-2xl: 1rem;
+    --ease-out: cubic-bezier(0, 0, 0.2, 1);
+    --ease-in-out: cubic-bezier(0.4, 0, 0.2, 1);
+    --blur-md: 12px;
+    --default-transition-duration: 150ms;
+    --default-transition-timing-function: cubic-bezier(0.4, 0, 0.2, 1);
+  }
+}
+@layer utilities {
+  .pointer-events-none:where([data-glass-host], [data-glass-host] *) {
+    pointer-events: none;
+  }
+  .visible:where([data-glass-host], [data-glass-host] *) {
+    visibility: visible;
+  }
+  .sr-only:where([data-glass-host], [data-glass-host] *) {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border-width: 0;
+  }
+  .absolute:where([data-glass-host], [data-glass-host] *) {
+    position: absolute;
+  }
+  .relative:where([data-glass-host], [data-glass-host] *) {
+    position: relative;
+  }
+  .sticky:where([data-glass-host], [data-glass-host] *) {
+    position: sticky;
+  }
+  .-inset-px:where([data-glass-host], [data-glass-host] *) {
+    inset: -1px;
+  }
+  .inset-0:where([data-glass-host], [data-glass-host] *) {
+    inset: 0px;
+  }
+  .-z-10:where([data-glass-host], [data-glass-host] *) {
+    z-index: calc(10 * -1);
+  }
+  .col-start-1:where([data-glass-host], [data-glass-host] *) {
+    grid-column-start: 1;
+  }
+  .row-start-1:where([data-glass-host], [data-glass-host] *) {
+    grid-row-start: 1;
+  }
+  .mx-0\.5:where([data-glass-host], [data-glass-host] *) {
+    margin-inline: calc(var(--spacing) * 0.5);
+  }
+  .mx-2\.5:where([data-glass-host], [data-glass-host] *) {
+    margin-inline: calc(var(--spacing) * 2.5);
+  }
+  .my-0\.5:where([data-glass-host], [data-glass-host] *) {
+    margin-block: calc(var(--spacing) * 0.5);
+  }
+  .block:where([data-glass-host], [data-glass-host] *) {
+    display: block;
+  }
+  .flex:where([data-glass-host], [data-glass-host] *) {
+    display: flex;
+  }
+  .grid:where([data-glass-host], [data-glass-host] *) {
+    display: grid;
+  }
+  .hidden:where([data-glass-host], [data-glass-host] *) {
+    display: none;
+  }
+  .inline-flex:where([data-glass-host], [data-glass-host] *) {
+    display: inline-flex;
+  }
+  .size-44:where([data-glass-host], [data-glass-host] *) {
+    width: calc(var(--spacing) * 44);
+    height: calc(var(--spacing) * 44);
+  }
+  .h-3\.5:where([data-glass-host], [data-glass-host] *) {
+    height: calc(var(--spacing) * 3.5);
+  }
+  .h-4:where([data-glass-host], [data-glass-host] *) {
+    height: calc(var(--spacing) * 4);
+  }
+  .h-5:where([data-glass-host], [data-glass-host] *) {
+    height: calc(var(--spacing) * 5);
+  }
+  .h-7:where([data-glass-host], [data-glass-host] *) {
+    height: calc(var(--spacing) * 7);
+  }
+  .h-8:where([data-glass-host], [data-glass-host] *) {
+    height: calc(var(--spacing) * 8);
+  }
+  .h-10:where([data-glass-host], [data-glass-host] *) {
+    height: calc(var(--spacing) * 10);
+  }
+  .h-12:where([data-glass-host], [data-glass-host] *) {
+    height: calc(var(--spacing) * 12);
+  }
+  .h-16:where([data-glass-host], [data-glass-host] *) {
+    height: calc(var(--spacing) * 16);
+  }
+  .h-px:where([data-glass-host], [data-glass-host] *) {
+    height: 1px;
+  }
+  .w-0:where([data-glass-host], [data-glass-host] *) {
+    width: 0px;
+  }
+  .w-64:where([data-glass-host], [data-glass-host] *) {
+    width: calc(var(--spacing) * 64);
+  }
+  .w-max:where([data-glass-host], [data-glass-host] *) {
+    width: max-content;
+  }
+  .w-px:where([data-glass-host], [data-glass-host] *) {
+    width: 1px;
+  }
+  .min-w-7:where([data-glass-host], [data-glass-host] *) {
+    min-width: calc(var(--spacing) * 7);
+  }
+  .min-w-8:where([data-glass-host], [data-glass-host] *) {
+    min-width: calc(var(--spacing) * 8);
+  }
+  .min-w-10:where([data-glass-host], [data-glass-host] *) {
+    min-width: calc(var(--spacing) * 10);
+  }
+  .shrink-0:where([data-glass-host], [data-glass-host] *) {
+    flex-shrink: 0;
+  }
+  .grow:where([data-glass-host], [data-glass-host] *) {
+    flex-grow: 1;
+  }
+  .cursor-pointer:where([data-glass-host], [data-glass-host] *) {
+    cursor: pointer;
+  }
+  .flex-col:where([data-glass-host], [data-glass-host] *) {
+    flex-direction: column;
+  }
+  .items-center:where([data-glass-host], [data-glass-host] *) {
+    align-items: center;
+  }
+  .items-stretch:where([data-glass-host], [data-glass-host] *) {
+    align-items: stretch;
+  }
+  .justify-center:where([data-glass-host], [data-glass-host] *) {
+    justify-content: center;
+  }
+  .gap-1\.5:where([data-glass-host], [data-glass-host] *) {
+    gap: calc(var(--spacing) * 1.5);
+  }
+  .gap-2:where([data-glass-host], [data-glass-host] *) {
+    gap: calc(var(--spacing) * 2);
+  }
+  .gap-2\.5:where([data-glass-host], [data-glass-host] *) {
+    gap: calc(var(--spacing) * 2.5);
+  }
+  .justify-self-start:where([data-glass-host], [data-glass-host] *) {
+    justify-self: flex-start;
+  }
+  .overflow-hidden:where([data-glass-host], [data-glass-host] *) {
+    overflow: hidden;
+  }
+  .rounded:where([data-glass-host], [data-glass-host] *) {
+    border-radius: 0.25rem;
+  }
+  .rounded-\[16px\]:where([data-glass-host], [data-glass-host] *) {
+    border-radius: 16px;
+  }
+  .rounded-\[20px\]:where([data-glass-host], [data-glass-host] *) {
+    border-radius: 20px;
+  }
+  .rounded-\[24px\]:where([data-glass-host], [data-glass-host] *) {
+    border-radius: 24px;
+  }
+  .rounded-\[28px\]:where([data-glass-host], [data-glass-host] *) {
+    border-radius: 28px;
+  }
+  .rounded-\[inherit\]:where([data-glass-host], [data-glass-host] *) {
+    border-radius: inherit;
+  }
+  .rounded-full:where([data-glass-host], [data-glass-host] *) {
+    border-radius: calc(infinity * 1px);
+  }
+  .rounded-lg:where([data-glass-host], [data-glass-host] *) {
+    border-radius: var(--radius-lg);
+  }
+  .rounded-t-2xl:where([data-glass-host], [data-glass-host] *) {
+    border-top-left-radius: var(--radius-2xl);
+    border-top-right-radius: var(--radius-2xl);
+  }
+  .border:where([data-glass-host], [data-glass-host] *) {
+    border-style: var(--tw-border-style);
+    border-width: 1px;
+  }
+  .border-black\/10:where([data-glass-host], [data-glass-host] *) {
+    border-color: color-mix(in srgb, #000 10%, transparent);
+    @supports (color: color-mix(in lab, red, red)) {
+      border-color: color-mix(in oklab, var(--color-black) 10%, transparent);
+    }
+  }
+  .border-transparent:where([data-glass-host], [data-glass-host] *) {
+    border-color: transparent;
+  }
+  .bg-\[var\(--action\)\]:where([data-glass-host], [data-glass-host] *) {
+    background-color: var(--action);
+  }
+  .bg-blue-500:where([data-glass-host], [data-glass-host] *) {
+    background-color: var(--color-blue-500);
+  }
+  .bg-blue-600:where([data-glass-host], [data-glass-host] *) {
+    background-color: var(--color-blue-600);
+  }
+  .bg-current:where([data-glass-host], [data-glass-host] *) {
+    background-color: currentcolor;
+  }
+  .bg-sky-500:where([data-glass-host], [data-glass-host] *) {
+    background-color: var(--color-sky-500);
+  }
+  .bg-white:where([data-glass-host], [data-glass-host] *) {
+    background-color: var(--color-white);
+  }
+  .bg-white\/\(--glass-card-tint\):where([data-glass-host], [data-glass-host] *) {
+    background-color: #fff;
+    @supports (color: color-mix(in lab, red, red)) {
+      background-color: color-mix(in oklab, var(--color-white) var(--glass-card-tint), transparent);
+    }
+  }
+  .bg-white\/60:where([data-glass-host], [data-glass-host] *) {
+    background-color: color-mix(in srgb, #fff 60%, transparent);
+    @supports (color: color-mix(in lab, red, red)) {
+      background-color: color-mix(in oklab, var(--color-white) 60%, transparent);
+    }
+  }
+  .p-0\.5:where([data-glass-host], [data-glass-host] *) {
+    padding: calc(var(--spacing) * 0.5);
+  }
+  .p-1:where([data-glass-host], [data-glass-host] *) {
+    padding: var(--spacing);
+  }
+  .p-4:where([data-glass-host], [data-glass-host] *) {
+    padding: calc(var(--spacing) * 4);
+  }
+  .p-5:where([data-glass-host], [data-glass-host] *) {
+    padding: calc(var(--spacing) * 5);
+  }
+  .px-3:where([data-glass-host], [data-glass-host] *) {
+    padding-inline: calc(var(--spacing) * 3);
+  }
+  .px-3\.5:where([data-glass-host], [data-glass-host] *) {
+    padding-inline: calc(var(--spacing) * 3.5);
+  }
+  .px-4:where([data-glass-host], [data-glass-host] *) {
+    padding-inline: calc(var(--spacing) * 4);
+  }
+  .px-4\.5:where([data-glass-host], [data-glass-host] *) {
+    padding-inline: calc(var(--spacing) * 4.5);
+  }
+  .px-5:where([data-glass-host], [data-glass-host] *) {
+    padding-inline: calc(var(--spacing) * 5);
+  }
+  .px-6:where([data-glass-host], [data-glass-host] *) {
+    padding-inline: calc(var(--spacing) * 6);
+  }
+  .px-8:where([data-glass-host], [data-glass-host] *) {
+    padding-inline: calc(var(--spacing) * 8);
+  }
+  .ps-\[var\(--glass-gap\,0\.5em\)\]:where([data-glass-host], [data-glass-host] *) {
+    padding-inline-start: var(--glass-gap,0.5em);
+  }
+  .text-lg:where([data-glass-host], [data-glass-host] *) {
+    font-size: var(--text-lg);
+    line-height: var(--tw-leading, var(--text-lg--line-height));
+  }
+  .text-sm:where([data-glass-host], [data-glass-host] *) {
+    font-size: var(--text-sm);
+    line-height: var(--tw-leading, var(--text-sm--line-height));
+  }
+  .text-\[13px\]:where([data-glass-host], [data-glass-host] *) {
+    font-size: 13px;
+  }
+  .text-\[15px\]:where([data-glass-host], [data-glass-host] *) {
+    font-size: 15px;
+  }
+  .font-medium:where([data-glass-host], [data-glass-host] *) {
+    --tw-font-weight: var(--font-weight-medium);
+    font-weight: var(--font-weight-medium);
+  }
+  .font-semibold:where([data-glass-host], [data-glass-host] *) {
+    --tw-font-weight: var(--font-weight-semibold);
+    font-weight: var(--font-weight-semibold);
+  }
+  .whitespace-nowrap:where([data-glass-host], [data-glass-host] *) {
+    white-space: nowrap;
+  }
+  .text-\[color\:var\(--action-ink\)\]:where([data-glass-host], [data-glass-host] *) {
+    color: var(--action-ink);
+  }
+  .text-neutral-900:where([data-glass-host], [data-glass-host] *) {
+    color: var(--color-neutral-900);
+  }
+  .text-white:where([data-glass-host], [data-glass-host] *) {
+    color: var(--color-white);
+  }
+  .opacity-20:where([data-glass-host], [data-glass-host] *) {
+    opacity: 20%;
+  }
+  .opacity-70:where([data-glass-host], [data-glass-host] *) {
+    opacity: 70%;
+  }
+  .shadow:where([data-glass-host], [data-glass-host] *) {
+    --tw-shadow: 0 1px 3px 0 var(--tw-shadow-color, rgb(0 0 0 / 0.1)), 0 1px 2px -1px var(--tw-shadow-color, rgb(0 0 0 / 0.1));
+    box-shadow: var(--tw-inset-shadow), var(--tw-inset-ring-shadow), var(--tw-ring-offset-shadow), var(--tw-ring-shadow), var(--tw-shadow);
+  }
+  .shadow-sm:where([data-glass-host], [data-glass-host] *) {
+    --tw-shadow: 0 1px 3px 0 var(--tw-shadow-color, rgb(0 0 0 / 0.1)), 0 1px 2px -1px var(--tw-shadow-color, rgb(0 0 0 / 0.1));
+    box-shadow: var(--tw-inset-shadow), var(--tw-inset-ring-shadow), var(--tw-ring-offset-shadow), var(--tw-ring-shadow), var(--tw-shadow);
+  }
+  .outline:where([data-glass-host], [data-glass-host] *) {
+    outline-style: var(--tw-outline-style);
+    outline-width: 1px;
+  }
+  .blur:where([data-glass-host], [data-glass-host] *) {
+    --tw-blur: blur(8px);
+    filter: var(--tw-blur,) var(--tw-brightness,) var(--tw-contrast,) var(--tw-grayscale,) var(--tw-hue-rotate,) var(--tw-invert,) var(--tw-saturate,) var(--tw-sepia,) var(--tw-drop-shadow,);
+  }
+  .backdrop-blur-\(--glass-card-blur\):where([data-glass-host], [data-glass-host] *) {
+    --tw-backdrop-blur: blur(var(--glass-card-blur));
+    -webkit-backdrop-filter: var(--tw-backdrop-blur,) var(--tw-backdrop-brightness,) var(--tw-backdrop-contrast,) var(--tw-backdrop-grayscale,) var(--tw-backdrop-hue-rotate,) var(--tw-backdrop-invert,) var(--tw-backdrop-opacity,) var(--tw-backdrop-saturate,) var(--tw-backdrop-sepia,);
+    backdrop-filter: var(--tw-backdrop-blur,) var(--tw-backdrop-brightness,) var(--tw-backdrop-contrast,) var(--tw-backdrop-grayscale,) var(--tw-backdrop-hue-rotate,) var(--tw-backdrop-invert,) var(--tw-backdrop-opacity,) var(--tw-backdrop-saturate,) var(--tw-backdrop-sepia,);
+  }
+  .backdrop-blur-md:where([data-glass-host], [data-glass-host] *) {
+    --tw-backdrop-blur: blur(var(--blur-md));
+    -webkit-backdrop-filter: var(--tw-backdrop-blur,) var(--tw-backdrop-brightness,) var(--tw-backdrop-contrast,) var(--tw-backdrop-grayscale,) var(--tw-backdrop-hue-rotate,) var(--tw-backdrop-invert,) var(--tw-backdrop-opacity,) var(--tw-backdrop-saturate,) var(--tw-backdrop-sepia,);
+    backdrop-filter: var(--tw-backdrop-blur,) var(--tw-backdrop-brightness,) var(--tw-backdrop-contrast,) var(--tw-backdrop-grayscale,) var(--tw-backdrop-hue-rotate,) var(--tw-backdrop-invert,) var(--tw-backdrop-opacity,) var(--tw-backdrop-saturate,) var(--tw-backdrop-sepia,);
+  }
+  .backdrop-saturate-150:where([data-glass-host], [data-glass-host] *) {
+    --tw-backdrop-saturate: saturate(150%);
+    -webkit-backdrop-filter: var(--tw-backdrop-blur,) var(--tw-backdrop-brightness,) var(--tw-backdrop-contrast,) var(--tw-backdrop-grayscale,) var(--tw-backdrop-hue-rotate,) var(--tw-backdrop-invert,) var(--tw-backdrop-opacity,) var(--tw-backdrop-saturate,) var(--tw-backdrop-sepia,);
+    backdrop-filter: var(--tw-backdrop-blur,) var(--tw-backdrop-brightness,) var(--tw-backdrop-contrast,) var(--tw-backdrop-grayscale,) var(--tw-backdrop-hue-rotate,) var(--tw-backdrop-invert,) var(--tw-backdrop-opacity,) var(--tw-backdrop-saturate,) var(--tw-backdrop-sepia,);
+  }
+  .transition:where([data-glass-host], [data-glass-host] *) {
+    transition-property: color, background-color, border-color, outline-color, text-decoration-color, fill, stroke, --tw-gradient-from, --tw-gradient-via, --tw-gradient-to, opacity, box-shadow, transform, translate, scale, rotate, filter, -webkit-backdrop-filter, backdrop-filter, display, content-visibility, overlay, pointer-events;
+    transition-timing-function: var(--tw-ease, var(--default-transition-timing-function));
+    transition-duration: var(--tw-duration, var(--default-transition-duration));
+  }
+  .transition-\[padding\]:where([data-glass-host], [data-glass-host] *) {
+    transition-property: padding;
+    transition-timing-function: var(--tw-ease, var(--default-transition-timing-function));
+    transition-duration: var(--tw-duration, var(--default-transition-duration));
+  }
+  .transition-\[width\,opacity\]:where([data-glass-host], [data-glass-host] *) {
+    transition-property: width,opacity;
+    transition-timing-function: var(--tw-ease, var(--default-transition-timing-function));
+    transition-duration: var(--tw-duration, var(--default-transition-duration));
+  }
+  .transition-\[width\]:where([data-glass-host], [data-glass-host] *) {
+    transition-property: width;
+    transition-timing-function: var(--tw-ease, var(--default-transition-timing-function));
+    transition-duration: var(--tw-duration, var(--default-transition-duration));
+  }
+  .transition-opacity:where([data-glass-host], [data-glass-host] *) {
+    transition-property: opacity;
+    transition-timing-function: var(--tw-ease, var(--default-transition-timing-function));
+    transition-duration: var(--tw-duration, var(--default-transition-duration));
+  }
+  .duration-\[320ms\]:where([data-glass-host], [data-glass-host] *) {
+    --tw-duration: 320ms;
+    transition-duration: 320ms;
+  }
+  .ease-\[cubic-bezier\(0\.4\,0\,0\.6\,1\)\]:where([data-glass-host], [data-glass-host] *) {
+    --tw-ease: cubic-bezier(0.4,0,0.6,1);
+    transition-timing-function: cubic-bezier(0.4,0,0.6,1);
+  }
+  .ease-in-out:where([data-glass-host], [data-glass-host] *) {
+    --tw-ease: var(--ease-in-out);
+    transition-timing-function: var(--ease-in-out);
+  }
+  .ease-out:where([data-glass-host], [data-glass-host] *) {
+    --tw-ease: var(--ease-out);
+    transition-timing-function: var(--ease-out);
+  }
+  .outline-none:where([data-glass-host], [data-glass-host] *) {
+    --tw-outline-style: none;
+    outline-style: none;
+  }
+  .select-none:where([data-glass-host], [data-glass-host] *) {
+    -webkit-user-select: none;
+    user-select: none;
+  }
+  .focus-visible\:ring-2:focus-visible:where([data-glass-host], [data-glass-host] *) {
+    --tw-ring-shadow: var(--tw-ring-inset,) 0 0 0 calc(2px + var(--tw-ring-offset-width)) var(--tw-ring-color, currentcolor);
+    box-shadow: var(--tw-inset-shadow), var(--tw-inset-ring-shadow), var(--tw-ring-offset-shadow), var(--tw-ring-shadow), var(--tw-shadow);
+  }
+  .focus-visible\:ring-\[\#3291FF\]:focus-visible:where([data-glass-host], [data-glass-host] *) {
+    --tw-ring-color: #3291FF;
+  }
+  .focus-visible\:ring-offset-2:focus-visible:where([data-glass-host], [data-glass-host] *) {
+    --tw-ring-offset-width: 2px;
+    --tw-ring-offset-shadow: var(--tw-ring-inset,) 0 0 0 var(--tw-ring-offset-width) var(--tw-ring-offset-color);
+  }
+  .disabled\:pointer-events-none:disabled:where([data-glass-host], [data-glass-host] *) {
+    pointer-events: none;
+  }
+  .disabled\:cursor-not-allowed:disabled:where([data-glass-host], [data-glass-host] *) {
+    cursor: not-allowed;
+  }
+  .disabled\:opacity-40:disabled:where([data-glass-host], [data-glass-host] *) {
+    opacity: 40%;
+  }
+  .aria-disabled\:pointer-events-none[aria-disabled="true"]:where([data-glass-host], [data-glass-host] *) {
+    pointer-events: none;
+  }
+  .aria-disabled\:opacity-40[aria-disabled="true"]:where([data-glass-host], [data-glass-host] *) {
+    opacity: 40%;
+  }
+  .data-\[glass-tone\=dark\]\:text-white[data-glass-tone="dark"]:where([data-glass-host], [data-glass-host] *) {
+    color: var(--color-white);
+  }
+  .data-\[glass-tone\=light\]\:text-neutral-900[data-glass-tone="light"]:where([data-glass-host], [data-glass-host] *) {
+    color: var(--color-neutral-900);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .motion-reduce\:transition-none {
+      transition-property: none;
+    }
+  }
+  @media (width >= 40rem) {
+    .sm\:\[--glass-open\:1\] {
+      --glass-open: 1;
+    }
+  }
+  .dark\:border-white\/15:where([data-theme=dark], [data-theme=dark] *):where([data-glass-host], [data-glass-host] *) {
+    border-color: color-mix(in srgb, #fff 15%, transparent);
+    @supports (color: color-mix(in lab, red, red)) {
+      border-color: color-mix(in oklab, var(--color-white) 15%, transparent);
+    }
+  }
+  .dark\:border-white\/45:where([data-theme=dark], [data-theme=dark] *):where([data-glass-host], [data-glass-host] *) {
+    border-color: color-mix(in srgb, #fff 45%, transparent);
+    @supports (color: color-mix(in lab, red, red)) {
+      border-color: color-mix(in oklab, var(--color-white) 45%, transparent);
+    }
+  }
+  .dark\:bg-\[\#282828\]\/\(--glass-card-tint-dark\):where([data-theme=dark], [data-theme=dark] *):where([data-glass-host], [data-glass-host] *) {
+    background-color: #282828;
+    @supports (color: color-mix(in lab, red, red)) {
+      background-color: color-mix(in oklab, #282828 var(--glass-card-tint-dark), transparent);
+    }
+  }
+  .dark\:bg-white\/10:where([data-theme=dark], [data-theme=dark] *):where([data-glass-host], [data-glass-host] *) {
+    background-color: color-mix(in srgb, #fff 10%, transparent);
+    @supports (color: color-mix(in lab, red, red)) {
+      background-color: color-mix(in oklab, var(--color-white) 10%, transparent);
+    }
+  }
+  .dark\:text-white:where([data-theme=dark], [data-theme=dark] *):where([data-glass-host], [data-glass-host] *) {
+    color: var(--color-white);
+  }
+  .\[\&_svg\]\:size-3\.5 svg:where([data-glass-host], [data-glass-host] *) {
+    width: calc(var(--spacing) * 3.5);
+    height: calc(var(--spacing) * 3.5);
+  }
+  .\[\&_svg\]\:size-4 svg:where([data-glass-host], [data-glass-host] *) {
+    width: calc(var(--spacing) * 4);
+    height: calc(var(--spacing) * 4);
+  }
+  .\[\&_svg\]\:size-5 svg:where([data-glass-host], [data-glass-host] *) {
+    width: calc(var(--spacing) * 5);
+    height: calc(var(--spacing) * 5);
+  }
+  .\[\&_svg\]\:size-\[18px\] svg:where([data-glass-host], [data-glass-host] *) {
+    width: 18px;
+    height: 18px;
+  }
+  .\[\&_svg\]\:shrink-0 svg:where([data-glass-host], [data-glass-host] *) {
+    flex-shrink: 0;
+  }
+}
+@property --tw-border-style {
+  syntax: "*";
+  inherits: false;
+  initial-value: solid;
+}
+@property --tw-font-weight {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-shadow {
+  syntax: "*";
+  inherits: false;
+  initial-value: 0 0 #0000;
+}
+@property --tw-shadow-color {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-shadow-alpha {
+  syntax: "<percentage>";
+  inherits: false;
+  initial-value: 100%;
+}
+@property --tw-inset-shadow {
+  syntax: "*";
+  inherits: false;
+  initial-value: 0 0 #0000;
+}
+@property --tw-inset-shadow-color {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-inset-shadow-alpha {
+  syntax: "<percentage>";
+  inherits: false;
+  initial-value: 100%;
+}
+@property --tw-ring-color {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-ring-shadow {
+  syntax: "*";
+  inherits: false;
+  initial-value: 0 0 #0000;
+}
+@property --tw-inset-ring-color {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-inset-ring-shadow {
+  syntax: "*";
+  inherits: false;
+  initial-value: 0 0 #0000;
+}
+@property --tw-ring-inset {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-ring-offset-width {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
+@property --tw-ring-offset-color {
+  syntax: "*";
+  inherits: false;
+  initial-value: #fff;
+}
+@property --tw-ring-offset-shadow {
+  syntax: "*";
+  inherits: false;
+  initial-value: 0 0 #0000;
+}
+@property --tw-outline-style {
+  syntax: "*";
+  inherits: false;
+  initial-value: solid;
+}
+@property --tw-blur {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-brightness {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-contrast {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-grayscale {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-hue-rotate {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-invert {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-opacity {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-saturate {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-sepia {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-drop-shadow {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-drop-shadow-color {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-drop-shadow-alpha {
+  syntax: "<percentage>";
+  inherits: false;
+  initial-value: 100%;
+}
+@property --tw-drop-shadow-size {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-backdrop-blur {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-backdrop-brightness {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-backdrop-contrast {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-backdrop-grayscale {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-backdrop-hue-rotate {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-backdrop-invert {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-backdrop-opacity {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-backdrop-saturate {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-backdrop-sepia {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-duration {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-ease {
+  syntax: "*";
+  inherits: false;
+}
+@layer properties {
+  @supports ((-webkit-hyphens: none) and (not (margin-trim: inline))) or ((-moz-orient: inline) and (not (color:rgb(from red r g b)))) {
+    *, ::before, ::after, ::backdrop {
+      --tw-border-style: solid;
+      --tw-font-weight: initial;
+      --tw-shadow: 0 0 #0000;
+      --tw-shadow-color: initial;
+      --tw-shadow-alpha: 100%;
+      --tw-inset-shadow: 0 0 #0000;
+      --tw-inset-shadow-color: initial;
+      --tw-inset-shadow-alpha: 100%;
+      --tw-ring-color: initial;
+      --tw-ring-shadow: 0 0 #0000;
+      --tw-inset-ring-color: initial;
+      --tw-inset-ring-shadow: 0 0 #0000;
+      --tw-ring-inset: initial;
+      --tw-ring-offset-width: 0px;
+      --tw-ring-offset-color: #fff;
+      --tw-ring-offset-shadow: 0 0 #0000;
+      --tw-outline-style: solid;
+      --tw-blur: initial;
+      --tw-brightness: initial;
+      --tw-contrast: initial;
+      --tw-grayscale: initial;
+      --tw-hue-rotate: initial;
+      --tw-invert: initial;
+      --tw-opacity: initial;
+      --tw-saturate: initial;
+      --tw-sepia: initial;
+      --tw-drop-shadow: initial;
+      --tw-drop-shadow-color: initial;
+      --tw-drop-shadow-alpha: 100%;
+      --tw-drop-shadow-size: initial;
+      --tw-backdrop-blur: initial;
+      --tw-backdrop-brightness: initial;
+      --tw-backdrop-contrast: initial;
+      --tw-backdrop-grayscale: initial;
+      --tw-backdrop-hue-rotate: initial;
+      --tw-backdrop-invert: initial;
+      --tw-backdrop-opacity: initial;
+      --tw-backdrop-saturate: initial;
+      --tw-backdrop-sepia: initial;
+      --tw-duration: initial;
+      --tw-ease: initial;
+    }
+  }
+}
+
+
+
+[data-glass-tempo=quick]{--glass-swap-time:.25s;--glass-swap-ease:cubic-bezier(0.23,1,0.32,1);--glass-letter-time:.25s;--glass-letter-ease:cubic-bezier(0.23,1,0.32,1)}
+[data-glass-tempo=default]{--glass-swap-time:.38s;--glass-swap-ease:cubic-bezier(.2,.8,.2,1);--glass-letter-time:.4s;--glass-letter-ease:ease-out}
+/* Layered, so a utility class on the host (absolute, fixed) still wins over relative. */
+@layer components{:where([data-glass-host]){position:relative;isolation:isolate}}
+/* Unlayered on purpose: once the glass draws, it must beat the host's own fill utilities. */
+/* No grey flash on a tap: the glass answers the press itself. */
+[data-glass-host],[data-glass-anchor]{-webkit-tap-highlight-color:transparent}
+[data-glass-host][data-glass-ready]{background:transparent!important;border-color:transparent!important;box-shadow:none!important;-webkit-backdrop-filter:none!important;backdrop-filter:none!important}
+@keyframes glass-marquee{to{transform:translateX(-50%)}}
+[data-glass-marquee]{animation:glass-marquee var(--glass-marquee-duration,5s) linear infinite}
+/* Swapped labels and icons rise from a soft blur; a check draws itself in. */
+@keyframes glass-in{from{opacity:0;filter:blur(3px);transform:translateY(4px)}}
+[data-glass-in]{animation:glass-in var(--glass-swap-time,.38s) var(--glass-swap-ease,cubic-bezier(.2,.8,.2,1)) both}
+/* What a button says changes letter by letter, each letter out of a blur and the dark (GlassSwap). */
+@keyframes glass-letter{from{opacity:0;filter:blur(10px) brightness(0)}}
+[data-glass-letter]{animation:glass-letter var(--glass-letter-time,.4s) var(--glass-letter-ease,ease-out) both;animation-delay:calc(var(--glass-c,0) * .01s)}
+@keyframes glass-draw{from{stroke-dashoffset:25}}
+[data-glass-draw]{stroke-dasharray:25;animation:glass-draw .42s cubic-bezier(.65,0,.35,1) .12s both}
+@keyframes glass-spin{to{transform:rotate(1turn)}}
+[data-glass-spin]{animation:glass-spin .8s linear infinite}
+[data-glass-ready] [data-glass-fallback]{visibility:hidden}
+/* A hidden fallback stops moving too. Its marquee ran on unseen, on the main thread, and made the browser work out the page's layers again on every frame of anything else on the page. */
+[data-glass-ready] [data-glass-fallback] [data-glass-marquee]{animation:none}
+/* Reduced motion keeps what is not movement: a swap fades, a spinner breathes instead of turning. */
+@keyframes glass-fade{from{opacity:0}}
+@keyframes glass-breathe{50%{opacity:.35}}
+@media (prefers-reduced-motion:reduce){[data-glass-marquee],[data-glass-draw]{animation:none}[data-glass-in],[data-glass-letter]{animation:glass-fade .15s ease-out both}[data-glass-spin]{animation:glass-breathe 1.6s ease-in-out infinite}}

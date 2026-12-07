@@ -45,6 +45,10 @@ pub struct NaroProject {
     pub id: String,
     pub name: String,
     pub root_path: PathBuf,
+    /// Additional folders (e.g. shared server resources) every conversation in
+    /// the project can see, alongside `root_path`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_roots: Vec<PathBuf>,
     #[serde(default)]
     pub pinned: bool,
     #[serde(default)]
@@ -107,6 +111,11 @@ pub struct WorkspaceSnapshot {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct ProjectPatch {
     pub name: Option<String>,
+    #[serde(default)]
+    pub extra_roots: Option<Vec<PathBuf>>,
+    /// Promotes one of the bound folders to primary; the old primary becomes an extra folder.
+    #[serde(default)]
+    pub primary_root: Option<PathBuf>,
     pub pinned: Option<bool>,
     pub archived: Option<bool>,
 }
@@ -272,6 +281,13 @@ pub struct ConversationSearchResponse {
     pub hits: Vec<ConversationSearchHit>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ConversationSearchScope {
+    Active,
+    All,
+    Archived,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ConversationOccurrence {
     pub turn_seq: i64,
@@ -348,6 +364,24 @@ fn resolve_worktree_main_root(worktree_dir: &Path, dot_git_file: &Path) -> Optio
         return common_git.parent().map(Path::to_path_buf);
     }
     None
+}
+
+/// Validates and de-duplicates a project's additional folders.
+pub fn normalize_extra_roots(root: &Path, roots: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    if roots.len() > 15 {
+        return Err("一个项目最多绑定 15 个额外文件夹".into());
+    }
+    let mut out: Vec<PathBuf> = Vec::new();
+    for path in roots {
+        if !path.is_absolute() || !path.is_dir() {
+            return Err(format!("文件夹不存在或不是绝对路径：{}", path.display()));
+        }
+        let path = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        if path != root && !out.contains(&path) {
+            out.push(path);
+        }
+    }
+    Ok(out)
 }
 
 pub fn default_project_name(root_path: &Path) -> String {
@@ -490,6 +524,7 @@ fn migrate_columns(conn: &Connection) -> rusqlite::Result<()> {
     ensure_column(conn, "conversations", "default_reasoning_effort", "TEXT")?;
     ensure_column(conn, "conversations", "default_fast_mode", "INTEGER")?;
     ensure_column(conn, "conversation_turns", "routing_json", "TEXT")?;
+    ensure_column(conn, "projects", "extra_roots_json", "TEXT NOT NULL DEFAULT '[]'")?;
     Ok(())
 }
 
@@ -599,6 +634,7 @@ impl Service {
             id,
             name,
             root_path: root,
+            extra_roots: Vec::new(),
             pinned: false,
             archived: false,
             created_at: now,
@@ -622,6 +658,30 @@ impl Service {
             }
             project.name = engine::short(name, 120);
         }
+        if let Some(roots) = patch.extra_roots.as_ref() {
+            project.extra_roots = normalize_extra_roots(&project.root_path, roots)?;
+        }
+        if let Some(primary) = patch.primary_root.as_ref()
+            && *primary != project.root_path
+        {
+            let Some(index) = project.extra_roots.iter().position(|r| r == primary) else {
+                return Err("主文件夹必须是项目已绑定的文件夹".into());
+            };
+            let taken = conn
+                .query_row(
+                    "SELECT 1 FROM projects WHERE root_path = ?1 AND id != ?2",
+                    params![primary.to_string_lossy(), &project.id],
+                    |_| Ok(()),
+                )
+                .optional()
+                .map_err(|_| DB_ERROR)?
+                .is_some();
+            if taken {
+                return Err("该文件夹已是另一个项目的主文件夹".into());
+            }
+            let old = std::mem::replace(&mut project.root_path, primary.clone());
+            project.extra_roots[index] = old;
+        }
         if let Some(pinned) = patch.pinned {
             project.pinned = pinned;
         }
@@ -629,14 +689,17 @@ impl Service {
             project.archived = archived;
         }
         project.updated_at = engine::unix_time(SystemTime::now());
+        let extra_json = serde_json::to_string(&project.extra_roots).map_err(|_| DB_ERROR)?;
         conn.execute(
-            "UPDATE projects SET name = ?2, pinned = ?3, archived = ?4, updated_at = ?5 WHERE id = ?1",
+            "UPDATE projects SET name = ?2, pinned = ?3, archived = ?4, updated_at = ?5, extra_roots_json = ?6, root_path = ?7 WHERE id = ?1",
             params![
                 &project.id,
                 &project.name,
                 i64::from(project.pinned),
                 i64::from(project.archived),
                 project.updated_at,
+                extra_json,
+                project.root_path.to_string_lossy(),
             ],
         )
         .map_err(|_| DB_ERROR)?;
@@ -824,6 +887,15 @@ impl Service {
         conversation_id: &str,
         patch: &ConversationPatch,
     ) -> Result<NaroConversation, String> {
+        let _guard = if patch.archived.is_some() {
+            let guard = self.reserve_conversation(conversation_id)?;
+            if self.active_run(conversation_id).is_some() {
+                return Err("运行结束后可用".into());
+            }
+            Some(guard)
+        } else {
+            None
+        };
         let db = self.db()?;
         let conn = db.as_ref().unwrap();
         let Some(mut record) = load_conversation_record(conn, conversation_id)? else {
@@ -929,28 +1001,33 @@ impl Service {
     }
 
     pub fn delete_conversation(&self, conversation_id: &str) -> Result<(), String> {
+        let _guard = self.reserve_conversation(conversation_id)?;
         if self.active_run(conversation_id).is_some() {
             return Err("会话正在运行，请先停止后再删除".into());
         }
         {
-            let db = self.db()?;
-            let conn = db.as_ref().unwrap();
-            let deleted = conn
+            let mut db = self.db()?;
+            let tx = db.as_mut().unwrap().transaction().map_err(|_| DB_ERROR)?;
+            let deleted = tx
                 .execute("DELETE FROM conversations WHERE id = ?1", [conversation_id])
                 .map_err(|_| DB_ERROR)?;
             if deleted == 0 {
                 return Err("找不到该会话".into());
             }
-            let _ = conn.execute(
+            tx.execute(
                 "DELETE FROM conversation_attention WHERE conversation_id = ?1",
                 [conversation_id],
-            );
-            let _ = conn.execute(
+            )
+            .map_err(|_| DB_ERROR)?;
+            tx.execute(
                 "DELETE FROM conversation_permissions WHERE scope = ?1",
                 [conversation_id],
-            );
+            )
+            .map_err(|_| DB_ERROR)?;
+            tx.commit().map_err(|_| DB_ERROR)?;
         }
         self.notify_task_share_change();
+        self.0.title_revision.fetch_add(1, std::sync::atomic::Ordering::Release);
         self.forget_transcript(conversation_id);
         remove_conversation_attachments(conversation_id);
         Ok(())
@@ -1421,7 +1498,7 @@ impl Service {
     pub fn search_conversations(
         &self,
         query: &str,
-        include_archived: bool,
+        scope: ConversationSearchScope,
         limit: usize,
     ) -> Result<ConversationSearchResponse, String> {
         let term = query.trim();
@@ -1436,7 +1513,7 @@ impl Service {
             .into_iter()
             .map(|p| (p.id, p.name))
             .collect();
-        let conversations = load_conversations(conn, None, include_archived)?;
+        let conversations = load_conversations(conn, None, scope != ConversationSearchScope::Active)?;
         let mut stmt = conn
             .prepare(
                 "SELECT turn_seq, user_text, assistant_text
@@ -1446,7 +1523,10 @@ impl Service {
             )
             .map_err(|_| DB_ERROR)?;
         let mut hits = Vec::new();
-        for conv in conversations {
+        for conv in conversations
+            .into_iter()
+            .filter(|conv| scope != ConversationSearchScope::Archived || conv.archived)
+        {
             let mut matched_turns = 0usize;
             let mut snippet = None;
             if conv.title.to_lowercase().contains(&needle) {
@@ -1671,8 +1751,10 @@ impl Service {
             .as_ref()
             .unwrap()
             .prepare(
-                "SELECT conversation_id, run_id, title, provider, unread_reply, error_run_id, error_message
-                 FROM conversation_attention",
+                "SELECT a.conversation_id, a.run_id, COALESCE(c.title, a.title), a.provider,
+                        a.unread_reply, a.error_run_id, a.error_message
+                 FROM conversation_attention a LEFT JOIN conversations c ON c.id = a.conversation_id
+                 WHERE c.archived = 0 OR a.conversation_id LIKE 'run:%'",
             )
             .map_err(|_| DB_ERROR)?;
         let mut rows = query.query([]).map_err(|_| DB_ERROR)?;
@@ -1871,7 +1953,7 @@ impl Service {
 
 fn load_project(conn: &Connection, project_id: &str) -> Result<Option<NaroProject>, String> {
     conn.query_row(
-        "SELECT id, name, root_path, pinned, archived, created_at, updated_at
+        "SELECT id, name, root_path, pinned, archived, created_at, updated_at, extra_roots_json
          FROM projects WHERE id = ?1",
         [project_id],
         row_to_project,
@@ -1882,10 +1964,10 @@ fn load_project(conn: &Connection, project_id: &str) -> Result<Option<NaroProjec
 
 fn load_projects(conn: &Connection, include_archived: bool) -> Result<Vec<NaroProject>, String> {
     let sql = if include_archived {
-        "SELECT id, name, root_path, pinned, archived, created_at, updated_at
+        "SELECT id, name, root_path, pinned, archived, created_at, updated_at, extra_roots_json
          FROM projects ORDER BY pinned DESC, updated_at DESC, name COLLATE NOCASE ASC"
     } else {
-        "SELECT id, name, root_path, pinned, archived, created_at, updated_at
+        "SELECT id, name, root_path, pinned, archived, created_at, updated_at, extra_roots_json
          FROM projects WHERE archived = 0 ORDER BY pinned DESC, updated_at DESC, name COLLATE NOCASE ASC"
     };
     let mut stmt = conn.prepare(sql).map_err(|_| DB_ERROR)?;
@@ -1904,6 +1986,10 @@ fn row_to_project(row: &rusqlite::Row<'_>) -> rusqlite::Result<NaroProject> {
         archived: row.get::<_, i64>(4)? != 0,
         created_at: row.get(5)?,
         updated_at: row.get(6)?,
+        extra_roots: row
+            .get::<_, Option<String>>(7)?
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default(),
     })
 }
 

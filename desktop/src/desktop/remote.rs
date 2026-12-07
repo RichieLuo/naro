@@ -14,7 +14,8 @@ use crate::{
     file_preview::MAX_FILE_BYTES,
     service::{
         Activity, AttentionRead, ConversationOccurrencesResponse, ConversationPatch,
-        ConversationSearchResponse, FollowUpRequest, NaroConversation, NaroProject,
+        ConversationSearchResponse, ConversationSearchScope, FollowUpRequest, NaroConversation,
+        NaroProject,
         PermissionTarget, ProjectPatch, RunSummary, SendMode, SessionAttention, Snapshot,
         WorkspaceSnapshot,
     },
@@ -361,7 +362,7 @@ impl RemoteClient {
     }
 
     pub fn workspace_snapshot(&self, include_archived: bool) -> Result<WorkspaceSnapshot, String> {
-        read_json(send(
+        read_json(send_with_access_status(
             self.get(&["workspace"])
                 .query(&[("archived", include_archived)]),
         )?)
@@ -675,12 +676,15 @@ impl RemoteClient {
     pub fn search_conversations(
         &self,
         query: &str,
-        archived: bool,
+        scope: ConversationSearchScope,
     ) -> Result<ConversationSearchResponse, String> {
         read_json(send(
             self.get(&["conversations", "search"])
                 .query(&[("q", query)])
-                .query(&[("archived", archived)]),
+                .query(&[
+                    ("archived", scope != ConversationSearchScope::Active),
+                    ("archived_only", scope == ConversationSearchScope::Archived),
+                ]),
         )?)
     }
 

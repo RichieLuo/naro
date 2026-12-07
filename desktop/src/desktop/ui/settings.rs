@@ -1,3 +1,4 @@
+use super::model_picker::{ModelPicker, ModelPickerChange, ModelPickerMode, ModelPickerResponse};
 use super::*;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -72,9 +73,18 @@ impl Desktop {
                 self.header_drag_area(ui);
             },
         );
+        let scope = self.model_catalog_scope();
+        let model_key = self.new_session_model_key().to_owned();
+        let defaults = self.new_session_defaults.get(&model_key);
+        let mut default_engine = defaults.and_then(|defaults| defaults.engine);
+        let original_engine = default_engine;
         let Some(page) = &mut self.settings_page else {
             return;
         };
+        let picker_provider = page.default_model_provider
+            .or(default_engine)
+            .unwrap_or(self.view.target_provider);
+        let mut model_picker = None;
         let mut save = false;
         let mut save_paths = false;
         let mut routing_save_global: Option<Option<String>> = None;
@@ -262,6 +272,51 @@ impl Desktop {
                                             }
                                             SettingsTab::Session => {
                                                 settings_card(ui, |ui| {
+                                                    settings_row(ui, language.text("默认引擎"), None, |ui| {
+                                                        provider_combo(
+                                                            ui, default_engine,
+                                                            egui::ComboBox::from_id_salt("default-session-engine")
+                                                                .selected_text(default_engine.map_or(language.text("自动选择"), Provider::label)),
+                                                            |ui| {
+                                                                ui.selectable_value(&mut default_engine, None, language.text("自动选择"));
+                                                                for provider in Provider::ALL {
+                                                                    let option = Button::selectable(
+                                                                        default_engine == Some(provider),
+                                                                        (provider_logo(ui, provider), provider.label()),
+                                                                    );
+                                                                    if ui.add(option).clicked() {
+                                                                        default_engine = Some(provider);
+                                                                    }
+                                                                }
+                                                            },
+                                                        );
+                                                    });
+                                                    settings_divider(ui);
+                                                    model_picker = Some(default_model_setting(
+                                                        ui,
+                                                        picker_provider,
+                                                        &self.models,
+                                                        self.model_catalogs.entry(&scope, picker_provider),
+                                                        defaults.and_then(|defaults| defaults.models.get(&picker_provider)),
+                                                    ));
+                                                    settings_divider(ui);
+                                                    settings_row(
+                                                        ui,
+                                                        language.text("思考强度显示"),
+                                                        None,
+                                                        |ui| {
+                                                            settings_segmented(
+                                                                ui,
+                                                                "effort-display",
+                                                                &mut self.show_effort_text,
+                                                                &[
+                                                                    (false, language.text("颜色")),
+                                                                    (true, language.text("文字")),
+                                                                ],
+                                                            );
+                                                        },
+                                                    );
+                                                    settings_divider(ui);
                                                     settings_row(
                                                         ui,
                                                         language.text("回复期间的发送方式"),
@@ -1230,6 +1285,41 @@ impl Desktop {
                             });
                     });
             });
+        if default_engine != original_engine {
+            self.new_session_defaults.entry(model_key.clone()).or_default().engine = default_engine;
+        }
+        if let Some(picker) = model_picker {
+            if picker.opened || picker.refresh {
+                self.load_models(ctx, picker_provider, picker.refresh);
+            }
+            match picker.change {
+                Some(ModelPickerChange::Provider(provider)) => {
+                    if let Some(page) = &mut self.settings_page {
+                        page.default_model_provider = Some(provider);
+                    }
+                    self.load_models(ctx, provider, false);
+                }
+                Some(ModelPickerChange::Model { id, retained_effort }) => {
+                    let models = &mut self.new_session_defaults.entry(model_key).or_default().models;
+                    if let Some(model) = id {
+                        models.insert(picker_provider, ModelSelection {
+                            model: Some(model),
+                            reasoning_effort: retained_effort,
+                            fast_mode: None,
+                        });
+                    } else {
+                        models.remove(&picker_provider);
+                    }
+                }
+                Some(ModelPickerChange::Effort { model, effort }) => {
+                    self.new_session_defaults.entry(model_key).or_default().models.insert(
+                        picker_provider,
+                        ModelSelection { model: Some(model), reasoning_effort: effort, fast_mode: None },
+                    );
+                }
+                _ => {}
+            }
+        }
         let mut import_routing_group = false;
         if let Some(page) = &mut self.settings_page {
             if let Some(result) = export_routing_group {
@@ -1431,6 +1521,40 @@ pub(super) fn settings_page_header(ui: &mut Ui, title: &str) {
     let palette = Palette::of(ui);
     ui.label(RichText::new(title).size(20.).strong().color(palette.ink));
     ui.add_space(16.);
+}
+
+fn default_model_setting(
+    ui: &mut Ui,
+    provider: Provider,
+    catalogs: &HashMap<Provider, ModelCatalog>,
+    entry: Option<&CachedModelCatalog>,
+    saved: Option<&ModelSelection>,
+) -> ModelPickerResponse {
+    let language = Language::in_ui(ui);
+    let picker = ModelPicker {
+        provider,
+        catalog: catalogs.get(&provider),
+        catalog_entry: entry,
+        model: saved.and_then(|saved| saved.model.as_deref()),
+        reasoning_effort: saved.and_then(|saved| saved.reasoning_effort.as_deref()),
+        fast_mode: None,
+        needs_reselect: None,
+        mode: ModelPickerMode::DefaultSession,
+    };
+    settings_row(
+        ui,
+        language.text("引擎默认配置"),
+        Some(language.text("分别设置每个引擎的模型和思考强度。")),
+        |ui| {
+            let width = (ui.available_width() * 0.56).min(245.);
+            ui.allocate_ui_with_layout(
+                vec2(width, 34.),
+                Layout::right_to_left(Align::Center),
+                |ui| picker.show(ui),
+            )
+            .inner
+        },
+    )
 }
 
 pub(super) fn settings_card(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
@@ -1778,11 +1902,12 @@ pub(super) fn cli_path_settings(ui: &mut Ui, page: &mut SettingsPage, language: 
                             Layout::left_to_right(Align::Center),
                             |ui| {
                                 ui.set_min_size(vec2(SETTINGS_FIELD_LABEL_WIDTH, 28.));
-                                ui.label(
+                                ui.add(AtomLayout::new((
+                                    provider_logo(ui, provider),
                                     RichText::new(provider.label())
                                         .size(13.5)
                                         .color(palette.ink),
-                                );
+                                )));
                             },
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

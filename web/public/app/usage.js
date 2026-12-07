@@ -19,6 +19,7 @@ export function createUsageModule({
   restoreChatPage,
   saveChatPage,
   setText,
+  setProviderLogo,
   settingsDialog,
   syncRunningSpinners,
   t,
@@ -70,8 +71,10 @@ export function createUsageModule({
     if (open) {
       $("token-usage").hidden = section !== "tokens";
       $("account-quota").hidden = section !== "quota";
-      for (const choice of $("usage-tabs").children) {
-        choice.setAttribute("aria-pressed", String(choice.dataset.usageSection === section));
+      for (const choice of usageSections) {
+        const selected = choice.dataset.usageSection === section;
+        choice.setAttribute("aria-selected", String(selected));
+        choice.tabIndex = selected ? 0 : -1;
       }
       labelUsageRefresh();
       $("quota-scroll").scrollTop = 0;
@@ -211,40 +214,29 @@ export function createUsageModule({
       details.replaceChildren();
       return;
     }
-    const grandTotal = period.total ? period.total.input_tokens + period.total.output_tokens : 0;
-    const anyPartial = period.providers.some(provider => provider.partial);
+    const grandTotal = tokenTotal(period.total);
 
     const hero = element("section", "", "token-hero");
-    const heroHead = element("div", "", "token-hero-head");
-    heroHead.append(element("h2", t("总消耗")));
-    if (anyPartial) {
-      heroHead.append(element("p", t("部分 Token 记录暂不可用。"), "token-note"));
-    }
-    hero.append(heroHead);
-    if (period.total) {
-      const total = element("strong", formatTokenCount(grandTotal), "token-total");
-      total.title = quotaAmount.format(grandTotal) + " Tokens";
-      total.append(element("small", "Tokens"));
-      hero.append(total);
-      if (grandTotal > 0) {
-        const bar = element("div", "", "token-share-bar");
-        bar.setAttribute("aria-hidden", "true");
-        for (const provider of period.providers) {
-          const count = provider.counts ? provider.counts.input_tokens + provider.counts.output_tokens : 0;
-          if (count <= 0) continue;
-          const seg = element("span", "", "token-share-seg");
-          seg.dataset.provider = provider.provider;
-          seg.style.flex = String(count);
-          const share = formatTokenShare(count, grandTotal);
-          seg.title = `${engines[provider.provider].label} · ${quotaAmount.format(count)} Tokens (${share})`;
-          bar.append(seg);
-        }
-        hero.append(bar);
+    const total = element("strong", formatTokenCount(grandTotal), "token-total");
+    total.title = quotaAmount.format(grandTotal) + " Tokens";
+    total.append(element("small", "Tokens"));
+    hero.append(element("h2", t("总消耗")), total);
+    if (grandTotal > 0) {
+      const bar = element("div", "", "token-share-bar");
+      bar.setAttribute("aria-hidden", "true");
+      for (const provider of period.providers) {
+        const count = tokenTotal(provider.counts);
+        if (count <= 0) continue;
+        const seg = element("span", "", "token-share-seg");
+        seg.dataset.provider = provider.provider;
+        seg.style.flex = String(count);
+        const share = formatTokenShare(count, grandTotal);
+        seg.title = `${engines[provider.provider].label} · ${quotaAmount.format(count)} Tokens (${share})`;
+        bar.append(seg);
       }
-      hero.append(element("div", "", "token-hero-divider"), tokenMetricsList(period.total));
-    } else {
-      hero.append(element("p", t("暂无 Token 记录。"), "token-note"));
+      hero.append(bar);
     }
+    hero.append(element("div", "", "token-hero-divider"), tokenMetricsList(period.total));
 
     const sectionTitle = element("h2", t("各引擎明细"), "token-section-title");
     const breakdown = element("section", "", "token-breakdown");
@@ -252,6 +244,10 @@ export function createUsageModule({
       breakdown.append(tokenProviderRow(provider, grandTotal));
     }
     details.replaceChildren(hero, sectionTitle, breakdown);
+  }
+
+  function tokenTotal(counts) {
+    return (counts?.input_tokens ?? 0) + (counts?.output_tokens ?? 0);
   }
 
   function formatTokenCount(count) {
@@ -273,10 +269,11 @@ export function createUsageModule({
   function tokenMetricsList(counts) {
     const metrics = element("dl", "", "token-metrics");
     const fields = [
-      ["输入 Token", counts.input_tokens], ["输出 Token", counts.output_tokens],
-      ["缓存读取", counts.cache_read_tokens], ["缓存写入", counts.cache_write_tokens],
+      ["输入 Token", "input_tokens"], ["输出 Token", "output_tokens"],
+      ["缓存读取", "cache_read_tokens"], ["缓存写入", "cache_write_tokens"],
     ];
-    for (const [name, count] of fields) {
+    for (const [name, field] of fields) {
+      const count = counts?.[field] ?? 0;
       const item = element("div");
       const value = element("dd", formatTokenCount(count), count === 0 ? "is-zero" : "");
       value.title = quotaAmount.format(count) + " Tokens";
@@ -288,46 +285,35 @@ export function createUsageModule({
 
   function tokenProviderRow(provider, grandTotal) {
     const row = element("div", "", "token-provider-row");
-    const counts = provider.counts;
-    const count = counts ? counts.input_tokens + counts.output_tokens : null;
+    const count = tokenTotal(provider.counts);
     const head = element("div", "", "token-provider-head");
     const name = element("span", "", "token-provider-name");
-    const dot = element("span", "", count && count > 0 ? "token-dot" : "token-dot is-empty");
+    const dot = element("span", "", count > 0 ? "token-dot" : "token-dot is-empty");
     dot.dataset.provider = provider.provider;
     dot.setAttribute("aria-hidden", "true");
     name.append(dot, engines[provider.provider].label);
-    head.append(name);
-
-    if (count !== null) {
-      const right = element("span", "", "token-provider-total");
-      const share = formatTokenShare(count, grandTotal);
-      if (share) right.append(element("span", share, "token-share-pill"));
-      const value = element("strong", formatTokenCount(count), count === 0 ? "is-zero" : "");
-      value.title = quotaAmount.format(count) + " Tokens";
-      right.append(value, element("small", "Tokens"));
-      head.append(right);
-    } else {
-      head.append(element("span", t("暂无 Token 记录。"), "token-note"));
-    }
+    setProviderLogo(name, provider.provider);
+    const right = element("span", "", "token-provider-total");
+    const share = formatTokenShare(count, grandTotal);
+    if (share) right.append(element("span", share, "token-share-pill"));
+    const value = element("strong", formatTokenCount(count), count === 0 ? "is-zero" : "");
+    value.title = quotaAmount.format(count) + " Tokens";
+    right.append(value, element("small", "Tokens"));
+    head.append(name, right);
     row.append(head);
 
-    if (counts) {
-      if (grandTotal > 0) {
-        const bar = element("div", "", "token-row-bar");
-        bar.setAttribute("aria-hidden", "true");
-        if (count > 0) {
-          const fill = element("div", "", "token-row-bar-fill");
-          fill.dataset.provider = provider.provider;
-          fill.style.width = `${Math.max(1.2, (count / grandTotal) * 100)}%`;
-          bar.append(fill);
-        }
-        row.append(bar);
+    if (grandTotal > 0) {
+      const bar = element("div", "", "token-row-bar");
+      bar.setAttribute("aria-hidden", "true");
+      if (count > 0) {
+        const fill = element("div", "", "token-row-bar-fill");
+        fill.dataset.provider = provider.provider;
+        fill.style.width = `${Math.max(1.2, (count / grandTotal) * 100)}%`;
+        bar.append(fill);
       }
-      row.append(tokenMetricsList(counts));
+      row.append(bar);
     }
-    if (provider.partial) {
-      row.append(element("p", t("部分 Token 记录暂不可用。"), "token-note"));
-    }
+    row.append(tokenMetricsList(provider.counts));
     return row;
   }
 
@@ -504,6 +490,7 @@ export function createUsageModule({
       quotaProvider = id;
       loadQuota();
     });
+    setProviderLogo(choice, id);
     choice.value = id;
     $("quota-engines").append(choice);
   }
@@ -513,11 +500,21 @@ export function createUsageModule({
     history.pushState({quotaEntry: true}, "", "#usage");
     syncQuotaPage();
   });
-  for (const choice of $("usage-tabs").children) {
+  const usageSections = [...$("usage-tabs").querySelectorAll("[role=tab]")];
+  for (const [index, choice] of usageSections.entries()) {
     choice.addEventListener("click", () => {
       const hash = choice.dataset.usageSection === "tokens" ? "#usage" : "#quota";
       history.replaceState(history.state, "", hash);
       syncQuotaPage();
+    });
+    choice.addEventListener("keydown", event => {
+      const last = usageSections.length - 1;
+      const next = {"ArrowLeft": (index + last) % usageSections.length,
+        "ArrowRight": (index + 1) % usageSections.length, Home: 0, End: last}[event.key];
+      if (next === undefined) return;
+      event.preventDefault();
+      usageSections[next].focus();
+      usageSections[next].click();
     });
   }
   for (const choice of $("token-periods").children) {

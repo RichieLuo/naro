@@ -42,11 +42,13 @@ struct NaroSessionRow: Identifiable, Sendable {
     var pinned: Bool
     let archived: Bool
     let bindingKeys: [String]
+    var sending = false
     var id: String { choice.target.id }
 
-    init(choice: SessionChoice) {
+    init(choice: SessionChoice, updated: Date? = nil, sending: Bool = false) {
         self.choice = choice
-        updated = nil
+        self.updated = updated
+        self.sending = sending
         pinned = false
         archived = choice.archived
         bindingKeys = []
@@ -108,10 +110,22 @@ final class SessionInventory {
     @ObservationIgnored private var deferListUpdates = false
     @ObservationIgnored private var deferredWorkspace: WorkspaceReply?
     private var sessionsByID: [String: SessionChoice] = [:]
+    private var mutatingSessions: Set<String> = []
+    private var projectsLoaded = false
+    private var archiveLoaded = false
     private(set) var loading = false
+    private(set) var showingArchive = false
+    private(set) var listRevision = 0
+    private var listLoaded: Bool { showingArchive ? archiveLoaded : projectsLoaded }
+    var loadingInitialList: Bool { loading && !listLoaded }
     private var allRows: [NaroSessionRow] = []
+    private var localConversations: [String: ConversationModel] = [:]
     private var conversationPins: Set<String> = []
-    var rows: [NaroSessionRow] { allRows }
+    var rows: [NaroSessionRow] {
+        let local = localConversations.values.compactMap(\.localSessionRow).filter { sessionsByID[$0.id] == nil }
+        return local.sorted { ($0.updated ?? .distantPast) > ($1.updated ?? .distantPast) }
+            + allRows.filter { !$0.archived }
+    }
     private(set) var projects: [NaroProject] = []
     private(set) var running: [JSON] = []
     private(set) var activityRequestedAt: ContinuousClock.Instant?
@@ -150,7 +164,19 @@ final class SessionInventory {
     }
 
     func session(provider: String, id: String) -> SessionChoice? {
-        sessionsByID["conv:\(id)"] ?? sessionsByID[id]
+        sessionsByID["conv:\(id)"] ?? sessionsByID[id] ??
+            localConversations.values.first { $0.sessionID == id }?.localSessionRow?.choice
+    }
+
+    func retainLocalConversation(_ model: ConversationModel) {
+        localConversations[model.destination.id] = model
+    }
+
+    func localConversation(for target: ConversationTarget) -> ConversationModel? {
+        if let id = target.sessionID {
+            return localConversations.values.first { $0.sessionID == id }
+        }
+        return localConversations[target.id]
     }
 
     func attention(for target: ConversationTarget, runID: String? = nil) -> SessionAttention? {
@@ -166,9 +192,10 @@ final class SessionInventory {
 
     func unlistedAttention(provider: String, query: String, runningIDs: Set<String>) -> [SessionChoice] {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let localIDs = Set(localConversations.values.compactMap { $0.localSessionRow?.id })
         return attentionByID.values.filter { item in
             (provider == "all" || item.provider == provider) && sessionsByID[item.id] == nil
-                && !runningIDs.contains(item.id)
+                && !localIDs.contains(item.id) && !runningIDs.contains(item.id)
                 && (term.isEmpty || item.title.localizedCaseInsensitiveContains(term)
                     || Self.providerName(item.provider).localizedCaseInsensitiveContains(term))
         }.sorted { ($0.title, $0.id) < ($1.title, $1.id) }.map(\.choice)
@@ -193,7 +220,8 @@ final class SessionInventory {
         guard let id = run["id"].optionalString, !id.isEmpty,
               let provider = run["provider"].optionalString else { return nil }
         let convID = [run["conversation_id"].string, run["session_id"].string].first { !$0.isEmpty }
-        let known = convID.flatMap { session(provider: provider, id: $0)?.target }
+        let choice = convID.flatMap { session(provider: provider, id: $0) }
+        let known = choice?.target
         var target = known ?? ConversationTarget(
             id: convID.map { "conv:\($0)" } ?? "run:\(id)",
             provider: provider,
@@ -207,7 +235,7 @@ final class SessionInventory {
         }
         target.initialRunID = id
         target.activeProvider = provider
-        return SessionChoice(target: target)
+        return SessionChoice(target: target, archived: choice?.archived ?? false)
     }
 
     func isNativeBusy(_ target: ConversationTarget) -> Bool {
@@ -227,7 +255,9 @@ final class SessionInventory {
 
     func groups(query: String, running: [SessionChoice]) -> [NaroSessionGroup] {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let unlisted = running.filter { sessionsByID[$0.target.id] == nil }.map { choice in
+        let rows = showingArchive ? allRows.filter(\.archived) : self.rows
+        let listedIDs = Set(rows.map(\.id))
+        let unlisted = running.filter { !showingArchive && !$0.archived && !listedIDs.contains($0.target.id) }.map { choice in
             var row = NaroSessionRow(choice: choice)
             row.pinned = choice.target.sessionID.map(conversationPins.contains) ?? false
             return row
@@ -263,7 +293,7 @@ final class SessionInventory {
                 groups.append(NaroSessionGroup(id: id, project: project, path: root, rows: [row]))
             }
         }
-        for project in projects {
+        for project in projects where !showingArchive {
             let id = "project:" + project.id
             guard slot[id] == nil, let root = project.roots.first,
                   term.isEmpty || project.name.localizedCaseInsensitiveContains(term) else { continue }
@@ -307,9 +337,16 @@ final class SessionInventory {
         inventoryRevision += 1
         let revision = inventoryRevision
         loading = true
+        workspaceIssue = nil
         defer { if revision == inventoryRevision { loading = false } }
-        let reply = await Self.fetchWorkspace(client: client)
+        var reply = await Self.fetchWorkspace(client: client, includeArchived: showingArchive)
         guard revision == inventoryRevision, !Task.isCancelled else { return }
+        if reply.accessDenied {
+            deferredWorkspace = nil
+            applyWorkspace(reply)
+            return
+        }
+        if !force && listLoaded { reply.problem = nil }
         if deferListUpdates {
             if reply.projects == nil, var pending = deferredWorkspace {
                 pending.problem = reply.problem
@@ -322,15 +359,65 @@ final class SessionInventory {
         }
     }
 
-    private nonisolated static func fetchWorkspace(client: NaroClient) async -> WorkspaceReply {
+    func showArchive(_ show: Bool) async {
+        guard showingArchive != show else { return }
+        showingArchive = show
+        deferredWorkspace = nil
+        await refresh()
+    }
+
+    func isMutating(_ target: ConversationTarget) -> Bool {
+        target.sessionID.map(mutatingSessions.contains) ?? false
+    }
+
+    func mutateSession(_ target: ConversationTarget, method: String, body: [String: JSON]?) async throws -> JSON {
+        guard let id = target.sessionID, !id.isEmpty else { throw NaroProblem("找不到该会话") }
+        guard mutatingSessions.insert(id).inserted else { throw NaroProblem("正在处理…") }
+        defer { mutatingSessions.remove(id) }
+        let response = try await client.request("/conversations/\(NaroClient.segment(id))", method: method, body: body)
+        if method == "DELETE" {
+            applySessionChange(id: id, row: nil)
+        } else if let row = NaroSessionRow(response) {
+            applySessionChange(id: id, row: row)
+        }
+        return response
+    }
+
+    private func applySessionChange(id: String, row: NaroSessionRow?) {
+        inventoryRevision += 1
+        loading = false
+        deferredWorkspace = nil
+        let key = "conv:" + id
+        allRows.removeAll { $0.id == key }
+        if var row {
+            row.pinned = conversationPins.contains(id)
+            allRows.append(row)
+            allRows.sort { ($0.updated ?? .distantPast) > ($1.updated ?? .distantPast) }
+            sessionsByID[key] = row.choice
+            if row.archived {
+                attentionByID[key] = nil
+                attentionByID[id] = nil
+            }
+        } else {
+            sessionsByID[key] = nil
+            attentionByID[key] = nil
+            attentionByID[id] = nil
+        }
+        localConversations = localConversations.filter { $0.value.sessionID != id }
+        attentionRevision += 1
+    }
+
+    private nonisolated static func fetchWorkspace(client: NaroClient, includeArchived: Bool) async -> WorkspaceReply {
         do {
-            let (data, _) = try await client.data("/workspace", query: [:])
+            let (data, _) = try await client.data("/workspace", query: includeArchived ? ["archived": "true"] : [:])
             let value = data.isEmpty ? JSON.null : try JSONDecoder().decode(JSON.self, from: data)
             let projects = value["projects"].array.compactMap(NaroProject.init)
             let rows = value["conversations"].array.compactMap(NaroSessionRow.init)
-            return WorkspaceReply(projects: projects, rows: rows)
+            return WorkspaceReply(includesArchived: includeArchived, projects: projects, rows: rows)
         } catch {
-            return WorkspaceReply(problem: error.localizedDescription)
+            let status = (error as? NaroProblem)?.status
+            return WorkspaceReply(includesArchived: includeArchived, problem: error.localizedDescription,
+                                  accessDenied: status == 401 || status == 403)
         }
     }
 
@@ -376,10 +463,17 @@ final class SessionInventory {
 
     private func applyWorkspace(_ reply: WorkspaceReply) {
         workspaceIssue = reply.problem
+        if reply.accessDenied {
+            projectsLoaded = false
+            archiveLoaded = false
+            projects = []
+            allRows = []
+            sessionsByID = [:]
+        }
         guard let loadedProjects = reply.projects else { return }
         let projectPins = sidebarPins(.project)
         conversationPins = sidebarPins(.conversation)
-        projects = loadedProjects.map { project in
+        projects = loadedProjects.filter { !$0.archived }.map { project in
             var project = project
             project.pinned = projectPins.contains(project.id)
             return project
@@ -388,7 +482,9 @@ final class SessionInventory {
             return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
         }
         var seen = Set<String>()
-        allRows = reply.rows
+        let returnedIDs = Set(reply.rows.map(\.id))
+        let cachedArchive = reply.includesArchived ? [] : allRows.filter { $0.archived && !returnedIDs.contains($0.id) }
+        allRows = (reply.rows + cachedArchive)
             .map { row in
                 var row = row
                 row.pinned = row.choice.target.sessionID.map(conversationPins.contains) ?? false
@@ -396,7 +492,14 @@ final class SessionInventory {
             }
             .sorted { ($0.updated ?? .distantPast) > ($1.updated ?? .distantPast) }
             .filter { seen.insert($0.id).inserted }
+        projectsLoaded = true
+        if reply.includesArchived { archiveLoaded = true }
         sessionsByID = Dictionary(uniqueKeysWithValues: allRows.map { ($0.id, $0.choice) })
+        localConversations = localConversations.filter { _, model in
+            guard let id = model.sessionID else { return true }
+            return sessionsByID["conv:\(id)"] == nil
+        }
+        listRevision += 1
     }
 
     func poll() async {
@@ -412,6 +515,11 @@ final class SessionInventory {
             if attention != attentionByID { attentionByID = attention }
         }
         let next = activity["running"].array
+        let completed = activity["finished"].array
+        if !localConversations.isEmpty {
+            let summaries = next + completed
+            for model in localConversations.values { model.observeLocalSubmission(summaries) }
+        }
         let oldOrder = running.map { $0["id"].string }
         let byID = Dictionary(next.map { ($0["id"].string, $0) }, uniquingKeysWith: { first, _ in first })
         let oldIDs = Set(oldOrder)
@@ -422,7 +530,6 @@ final class SessionInventory {
         }
         if ordered != running { running = ordered }
         activityRequestedAt = requestedAt
-        let completed = activity["finished"].array
         if completed != finished { finished = completed }
         let newest = completed.first?["id"].optionalString
         let titles = activity["title_revision"].int
@@ -434,8 +541,10 @@ final class SessionInventory {
     }
 
     private struct WorkspaceReply: Sendable {
+        let includesArchived: Bool
         var projects: [NaroProject]?
         var rows: [NaroSessionRow] = []
         var problem: String?
+        var accessDenied = false
     }
 }

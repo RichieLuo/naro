@@ -5,6 +5,7 @@ export function createRoutingModule({
   $,
   api,
   button,
+  createDropdown,
   element,
   engines,
   loadModels,
@@ -17,6 +18,8 @@ export function createRoutingModule({
   onConfigChanged,
 }) {
   const MAX_GROUP_JSON_BYTES = 256 * 1024;
+  const ruleModelPickers = [];
+  const pickerViewport = () => $("routing-dialog").querySelector(".routing-body");
   let configRevision = 0;
   let state = {
     config: {
@@ -201,43 +204,20 @@ export function createRoutingModule({
     return {provider: "codex", model: ""};
   }
 
-  function populateModelSelect(select, selectedProvider, selectedModel, {allowEmpty = false, emptyLabel = "选择模型"} = {}) {
-    select.replaceChildren();
+  function renderModelDropdown(picker, selectedProvider, selectedModel, {allowEmpty = false} = {}) {
     const selectedKey = encodeTarget(selectedProvider, selectedModel);
-    if (allowEmpty || !selectedKey) {
-      const placeholder = element("option", t(emptyLabel));
-      placeholder.value = "";
-      placeholder.selected = !selectedKey;
-      if (!allowEmpty) {
-        placeholder.disabled = true;
-        placeholder.dataset.placeholder = "";
-      }
-      select.append(placeholder);
-    }
-    let foundSelected = false;
+    const choices = allowEmpty ? [["", t("未配置（回退会话默认）")]] : [];
     for (const group of allAvailableModels()) {
-      if (!group.models.length) continue;
-      const optgroup = document.createElement("optgroup");
-      optgroup.label = group.engineLabel;
       for (const item of group.models) {
         const key = encodeTarget(item.provider, item.id);
-        const option = element("option", `${group.engineLabel} · ${item.label}`);
-        option.value = key;
-        if (key === selectedKey) {
-          option.selected = true;
-          foundSelected = true;
-        }
-        optgroup.append(option);
+        choices.push([key, `${group.engineLabel} · ${item.label}`]);
       }
-      select.append(optgroup);
     }
-    if (selectedKey && !foundSelected) {
+    if (selectedKey && !choices.some(([key]) => key === selectedKey)) {
       const engineLabel = engines[selectedProvider]?.label || selectedProvider;
-      const fallback = element("option", `${engineLabel} · ${selectedModel} (${t("当前不可用")})`);
-      fallback.value = selectedKey;
-      fallback.selected = true;
-      select.append(fallback);
+      choices.push([selectedKey, `${engineLabel} · ${selectedModel} (${t("当前不可用")})`]);
     }
+    picker.render(selectedKey, {choices, placeholder: t("选择模型")});
   }
 
   function intentOptionValue(rule) {
@@ -262,7 +242,6 @@ export function createRoutingModule({
     const detailHeading = $("routing-detail-heading");
     const groupNameInput = $("routing-group-name");
     const delGroupBtn = $("routing-del-group");
-    const classifierSelect = $("routing-classifier-model");
     const timeoutInput = $("routing-timeout");
     const splitTasksInput = $("routing-split-tasks");
     const list = $("routing-rules-list");
@@ -323,14 +302,14 @@ export function createRoutingModule({
       groupNameInput.value = group.name || "";
     }
 
-    populateModelSelect(classifierSelect, group.classifier.provider, group.classifier.model, {
-      allowEmpty: true,
-      emptyLabel: "未配置（回退会话默认）",
-    });
+    classifierPicker.trigger.setAttribute("aria-label", t("意图判断模型"));
+    classifierPicker.list.setAttribute("aria-label", t("意图判断模型"));
+    renderModelDropdown(classifierPicker, group.classifier.provider, group.classifier.model, {allowEmpty: true});
     if (document.activeElement !== timeoutInput) {
       timeoutInput.value = String(group.classifier.timeout_ms || 12000);
     }
 
+    for (const picker of ruleModelPickers.splice(0)) picker.close();
     list.replaceChildren();
     if (!group.rules.length) {
       list.append(element("p", t("当前路由组尚未添加规则。点击「添加规则」开始配置。"), "model-hint"));
@@ -425,20 +404,21 @@ export function createRoutingModule({
       const arrow = element("span", "→", "routing-arrow");
       arrow.setAttribute("aria-hidden", "true");
 
-      const modelSelect = element("select", "", "routing-model-select");
-      modelSelect.setAttribute("aria-label", t("目标模型"));
-      populateModelSelect(modelSelect, rule.provider, rule.model, {
-        allowEmpty: false,
-        emptyLabel: "选择模型",
-      });
-      modelSelect.addEventListener("change", () => {
-        const decoded = decodeTarget(modelSelect.value);
+      const picker = createDropdown("routing-rule-model-" + index, value => {
+        const decoded = decodeTarget(value);
         if (decoded.provider && decoded.model) {
           rule.provider = decoded.provider;
           rule.model = decoded.model;
+          renderModelDropdown(picker, rule.provider, rule.model);
           void saveCurrentGroup();
         }
-      });
+      }, pickerViewport);
+      picker.node.classList.add("routing-model-picker");
+      picker.trigger.classList.add("routing-model-select");
+      picker.trigger.setAttribute("aria-label", t("目标模型"));
+      picker.list.setAttribute("aria-label", t("目标模型"));
+      renderModelDropdown(picker, rule.provider, rule.model);
+      ruleModelPickers.push(picker);
 
       const removeBtn = button("×", "icon routing-rule-delete", () => {
         group.rules.splice(index, 1);
@@ -449,7 +429,7 @@ export function createRoutingModule({
       removeBtn.setAttribute("aria-label", t("删除规则"));
       removeBtn.title = t("删除规则");
 
-      mainLine.append(enableToggle, intentSelect, arrow, modelSelect, removeBtn);
+      mainLine.append(enableToggle, intentSelect, arrow, picker.node, removeBtn);
       row.append(mainLine);
 
       if (state.editingCustomRuleIndex === index) {
@@ -826,14 +806,6 @@ export function createRoutingModule({
       renderDialog();
       void deleteGroupById(group.id);
     });
-    $("routing-classifier-model")?.addEventListener("change", event => {
-      const group = currentDraftGroup();
-      if (!group) return;
-      const decoded = decodeTarget(event.target.value);
-      group.classifier.provider = decoded.provider;
-      group.classifier.model = decoded.model;
-      void saveCurrentGroup();
-    });
     $("routing-timeout")?.addEventListener("change", event => {
       const group = currentDraftGroup();
       if (!group) return;
@@ -924,6 +896,17 @@ export function createRoutingModule({
       };
     }
   }
+
+  const classifierPicker = createDropdown("routing-classifier-model", value => {
+    const group = currentDraftGroup();
+    if (!group) return;
+    const decoded = decodeTarget(value);
+    group.classifier.provider = decoded.provider;
+    group.classifier.model = decoded.model;
+    renderModelDropdown(classifierPicker, decoded.provider, decoded.model, {allowEmpty: true});
+    void saveCurrentGroup();
+  }, pickerViewport);
+  $("routing-classifier-picker").append(classifierPicker.node);
 
   const monitor = createRoutingMonitor({element, button, engines, modelDisplay, t});
 

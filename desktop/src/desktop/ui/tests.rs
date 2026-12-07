@@ -1,4 +1,4 @@
-use super::model_picker::{effort_palette_index, effort_track, model_dropdown};
+use super::model_picker::{effort_palette_index, effort_track};
 use super::*;
 use crate::engine::ReasoningChoice;
 
@@ -744,6 +744,35 @@ mod effort_tests {
     }
 
     #[test]
+    fn effort_slider_paints_distinct_upper_tier_gradients() {
+        for (id, expected_color) in [
+            ("xhigh", Color32::from_rgb(76, 22, 135)),
+            ("max", Color32::from_rgb(104, 21, 128)),
+            ("ultra", Color32::from_rgb(134, 51, 0)),
+            ("ultracode", Color32::from_rgb(137, 13, 60)),
+        ] {
+            let ctx = egui::Context::default();
+            setup(&ctx);
+            let choices = [id.into()];
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    effort_track(ui, &choices, choices.first());
+                });
+            });
+            let first_color = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Mesh(mesh) if mesh.vertices.len() > 100 => {
+                    Some(mesh.vertices[0].color)
+                }
+                _ => None,
+            });
+            assert_eq!(first_color, Some(expected_color), "{id}");
+        }
+        assert_eq!(effort_palette_index("custom", 0, 3), 0);
+        assert_eq!(effort_palette_index("custom", 1, 3), 3);
+        assert_eq!(effort_palette_index("custom", 2, 3), 6);
+    }
+
+    #[test]
     fn effort_meter_animates_and_reply_text_stays_around_work() {
         let ctx = egui::Context::default();
         setup(&ctx);
@@ -1425,6 +1454,14 @@ mod quota_tests {
                 },
             ],
         };
+        let empty_window = engine::usage::UsageWindow {
+            period: UsagePeriod::Week,
+            total: None,
+            providers: window.providers.clone().map(|mut provider| {
+                provider.counts = None;
+                provider
+            }),
+        };
 
         for language in Language::ALL {
             let ctx = egui::Context::default();
@@ -1451,7 +1488,12 @@ mod quota_tests {
                                 period.set(next);
                             }
                             ui.add_space(10.);
-                            render_token_usage_window(ui, &window);
+                            let selected = if period.get() == empty_window.period {
+                                &empty_window
+                            } else {
+                                &window
+                            };
+                            render_token_usage_window(ui, selected);
                             false
                         });
                     },
@@ -1509,6 +1551,10 @@ mod quota_tests {
                 .1;
             render(click(week_rect.center()));
             assert_eq!(period.get(), UsagePeriod::Week);
+            let empty_output = render(vec![]);
+            assert!(empty_output.shapes.iter().any(|shape| matches!(
+                &shape.shape, egui::Shape::Text(text) if text.galley.text() == "0 Tokens"
+            )));
 
             let account_label = language.text("账号额度");
             let account_rect = labels
@@ -2551,135 +2597,115 @@ fn expanded_work_panel_renders_thinking_markdown() {
     assert!(!labels.clone().any(|text| text.contains("**")));
 }
 
-#[cfg(test)]
 #[test]
-fn model_dropdown_inside_popup_menu_selects_option_and_collapses() {
-    let ctx = egui::Context::default();
-    setup(&ctx);
-    let screen = Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800., 600.)));
-    let models = vec![
-        crate::engine::Model {
-            id: "gpt-5.4".into(),
-            label: "GPT-5.4".into(),
-            reasoning_efforts: vec![],
-            default_reasoning_effort: None,
-            fast_mode: false,
-            default_fast_mode: None,
-        },
-        crate::engine::Model {
-            id: "gpt-5.4-mini".into(),
-            label: "GPT-5.4 Mini".into(),
-            reasoning_efforts: vec![],
-            default_reasoning_effort: None,
-            fast_mode: false,
-            default_fast_mode: None,
-        },
-    ];
-    let mut selected = "gpt-5.4".to_string();
-    let mut dropdown_open = false;
-    let mut trigger_rect = Rect::NOTHING;
-    let mut dropdown_trigger_rect = Rect::NOTHING;
-    let mut panel_height = 0.0_f32;
-    let mut panel_still_open = false;
+fn model_combobox_selects_without_closing_the_panel() {
+    use super::model_picker::{ModelPicker, ModelPickerChange, ModelPickerMode};
 
-    let run = |ctx: &egui::Context,
-               events: Vec<egui::Event>,
-               selected: &mut String,
-               dropdown_open: &mut bool,
-               trigger_rect: &mut Rect,
-               dropdown_trigger_rect: &mut Rect,
-               panel_height: &mut f32,
-               panel_still_open: &mut bool| {
-        let _ = ctx.run(
-            egui::RawInput {
-                screen_rect: screen,
-                events,
-                ..Default::default()
-            },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    let trigger = ui.button("模型设置");
-                    *trigger_rect = trigger.rect;
-                    let dropdown_id = ui.make_persistent_id("test-composer-model-dropdown");
-                    let close_behavior = if *dropdown_open {
-                        egui::PopupCloseBehavior::IgnoreClicks
-                    } else {
-                        egui::PopupCloseBehavior::CloseOnClickOutside
-                    };
-                    let popup = egui::Popup::menu(&trigger);
-                    *panel_still_open = popup.is_open();
-                    if let Some(inner) = popup.close_behavior(close_behavior).show(|ui| {
-                        ui.set_width(300.);
-                        let label = models
-                            .iter()
-                            .find(|m| m.id == *selected)
-                            .map(|m| m.label.as_str())
-                            .unwrap_or(selected.as_str());
-                        let before = ui.cursor().min;
-                        if let Some(Some(chosen)) = model_dropdown(
-                            ui,
-                            dropdown_id,
-                            dropdown_open,
-                            label,
-                            Some(selected.as_str()),
-                            &models,
-                            None,
-                        ) {
-                            *selected = chosen;
+    let catalog = ModelCatalog {
+        models: [("one", "Model One"), ("two", "Model Two")]
+            .map(|(id, label)| crate::engine::Model {
+                id: id.into(),
+                label: label.into(),
+                reasoning_efforts: vec![ReasoningChoice::from("high")],
+                default_reasoning_effort: Some("high".into()),
+                fast_mode: false,
+                default_fast_mode: None,
+            })
+            .to_vec(),
+        ..Default::default()
+    };
+    let text_position = |frame: &egui::FullOutput, label: &str| {
+        frame.shapes.iter().find_map(|clipped| {
+            let egui::Shape::Text(text) = &clipped.shape else { return None };
+            let bounds = text.visual_bounding_rect();
+            (text.galley.text() == label && clipped.clip_rect.contains_rect(bounds)).then_some(bounds.center())
+        })
+    };
+    let click_label = |frame: &egui::FullOutput, label: &str| {
+        let pos = text_position(frame, label).unwrap_or_else(|| panic!("Missing label: {label}"));
+        let mut events = vec![egui::Event::PointerMoved(pos)];
+        events.extend([true, false].map(|pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }));
+        events
+    };
+
+    for (mode, prefix, automatic, offset) in [
+        (ModelPickerMode::DefaultSession, "Codex · ", Some("自动选择"), 50.),
+        (ModelPickerMode::Conversation { show_effort_text: true }, "", None, 490.),
+        (ModelPickerMode::ScheduledTask, "", Some("默认模型"), 390.),
+    ] {
+        let ctx = egui::Context::default();
+        setup(&ctx);
+        let logo_ids = Provider::ALL.map(|provider| provider_logo_texture(&ctx, provider).id());
+        let logo_indices = |frame: &egui::FullOutput| {
+            let mut counts = [0; Provider::ALL.len()];
+            for clipped in ctx.tessellate(frame.shapes.clone(), frame.pixels_per_point) {
+                if let egui::epaint::Primitive::Mesh(mesh) = clipped.primitive
+                    && let Some(index) = logo_ids.iter().position(|id| *id == mesh.texture_id)
+                {
+                    counts[index] += mesh.indices.len();
+                }
+            }
+            counts
+        };
+        let mut selected = "one".to_owned();
+        let mut draw = |events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800., 600.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.add_space(offset);
+                        let result = ModelPicker {
+                            provider: Provider::Codex,
+                            catalog: Some(&catalog),
+                            catalog_entry: None,
+                            model: Some(&selected),
+                            reasoning_effort: Some("high"),
+                            fast_mode: None,
+                            needs_reselect: None,
+                            mode,
                         }
-                        *dropdown_trigger_rect = Rect::from_min_size(before, vec2(300., 32.));
-                    }) {
-                        *panel_height = inner.response.rect.height();
-                    }
-                });
-            },
-        );
-    };
+                        .show(ui);
+                        if let Some(ModelPickerChange::Model { id, retained_effort }) = result.change {
+                            selected = id.expect("Expected an explicit model");
+                            assert_eq!(retained_effort.as_deref(), Some("high"));
+                        }
+                    });
+                },
+            )
+        };
 
-    let click = |pos: egui::Pos2| {
-        vec![
-            egui::Event::PointerMoved(pos),
-            egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed: true,
-                modifiers: egui::Modifiers::NONE,
-            },
-            egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed: false,
-                modifiers: egui::Modifiers::NONE,
-            },
-        ]
-    };
-
-    // Open model settings popup
-    run(&ctx, vec![], &mut selected, &mut dropdown_open, &mut trigger_rect, &mut dropdown_trigger_rect, &mut panel_height, &mut panel_still_open);
-    run(&ctx, click(trigger_rect.center()), &mut selected, &mut dropdown_open, &mut trigger_rect, &mut dropdown_trigger_rect, &mut panel_height, &mut panel_still_open);
-    run(&ctx, vec![], &mut selected, &mut dropdown_open, &mut trigger_rect, &mut dropdown_trigger_rect, &mut panel_height, &mut panel_still_open);
-    assert!(panel_still_open);
-    assert!(!dropdown_open);
-    let closed_panel_height = panel_height;
-
-    // Click dropdown trigger to open floating menu without growing the parent panel
-    run(&ctx, click(dropdown_trigger_rect.center()), &mut selected, &mut dropdown_open, &mut trigger_rect, &mut dropdown_trigger_rect, &mut panel_height, &mut panel_still_open);
-    run(&ctx, vec![], &mut selected, &mut dropdown_open, &mut trigger_rect, &mut dropdown_trigger_rect, &mut panel_height, &mut panel_still_open);
-    assert!(dropdown_open);
-    assert_eq!(
-        panel_height, closed_panel_height,
-        "opening the model dropdown must not expand the parent model settings panel"
-    );
-
-    // Click the second model row inside the floating menu
-    let second_row = egui::pos2(
-        dropdown_trigger_rect.center().x,
-        dropdown_trigger_rect.bottom() + 48.,
-    );
-    run(&ctx, click(second_row), &mut selected, &mut dropdown_open, &mut trigger_rect, &mut dropdown_trigger_rect, &mut panel_height, &mut panel_still_open);
-    assert_eq!(selected, "gpt-5.4-mini");
-    assert!(!dropdown_open);
-    assert!(panel_still_open);
+        let frame = draw(vec![]);
+        assert_eq!(logo_indices(&frame), [0; Provider::ALL.len()]);
+        let _ = draw(click_label(&frame, &format!("{prefix}Model One · high")));
+        let frame = draw(vec![]);
+        let engine_logo_indices = logo_indices(&frame);
+        assert!(engine_logo_indices.iter().all(|count| *count > 0));
+        let model_position = text_position(&frame, "Model One");
+        let _ = draw(click_label(&frame, "Model One"));
+        let frame = draw(vec![]);
+        assert_eq!(logo_indices(&frame), engine_logo_indices);
+        assert_eq!(text_position(&frame, "Model One"), model_position);
+        assert_eq!(text_position(&frame, "自动选择").is_some(), automatic == Some("自动选择"));
+        assert_eq!(text_position(&frame, "默认模型").is_some(), automatic == Some("默认模型"));
+        assert!(text_position(&frame, "Model Two").is_some(), "dropdown clipped at offset {offset}");
+        let _ = draw(click_label(&frame, "Model Two"));
+        let frame = draw(vec![]);
+        assert!(text_position(&frame, &format!("{prefix}Model Two · high")).is_some());
+        assert!(text_position(&frame, "Model Two").is_some());
+        assert!(text_position(&frame, "Model One").is_none());
+        let _ = draw(click_label(&frame, &format!("{prefix}Model Two · high")));
+        let frame = draw(vec![]);
+        assert!(text_position(&frame, "Model Two").is_none());
+    }
 }
 
 #[test]

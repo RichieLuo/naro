@@ -7,7 +7,10 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -21,10 +24,14 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -37,9 +44,12 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -47,6 +57,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -152,6 +165,7 @@ fun ConversationScreen(
     sendMode: String,
     visible: Boolean = true,
     draftEpoch: Int = 0,
+    showLatestRevision: Int = 0,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -165,7 +179,7 @@ fun ConversationScreen(
             ViewModelProvider(activity)[ChatSessionsViewModel::class.java]
         }
     val state =
-        remember(api, api.cacheScope, session?.provider, session?.id, session?.liveId, draftEpoch) {
+        remember(api, api.cacheScope, session?.provider, session?.id, session?.liveId, session?.localId, draftEpoch) {
             sessions.conversation(api, context, session, draftEpoch)
         }
     LaunchedEffect(state, session?.title) {
@@ -176,6 +190,7 @@ fun ConversationScreen(
     LaunchedEffect(
         state,
         state.id,
+        state.localCreatedAt,
         state.run,
         state.title,
         state.cwd,
@@ -203,6 +218,8 @@ fun ConversationScreen(
     }
     key(state) {
         val palette = NaroTheme.colors
+        val sessionArchived = LocalSessionInventory.current?.session(state.baseProvider, state.id)?.target?.archived
+            ?: (session?.archived == true)
         val displayedHelpers =
             state.helpers ?: teamReusable(state.baseProvider, state.id, state.run)
         val accessRevision = LocalSessionInventory.current?.teamAccessRevision ?: 0
@@ -220,6 +237,14 @@ fun ConversationScreen(
         val list = rememberLazyListState()
         val density = LocalDensity.current
         val scrollPolicy = remember { ChatScrollPolicy() }
+        var positionedRevision by remember { mutableIntStateOf(showLatestRevision) }
+        LaunchedEffect(showLatestRevision) {
+            if (positionedRevision != showLatestRevision) {
+                positionedRevision = showLatestRevision
+                scrollPolicy.resume()
+                list.requestScrollToItem(0)
+            }
+        }
         val scrollInput =
             remember(scrollPolicy) {
                 object : NestedScrollConnection {
@@ -333,8 +358,20 @@ fun ConversationScreen(
             if (gallery != null) gallery = null
             else if (sheet.isNotBlank()) sheet = "" else panel = ""
         }
+        val efforts = state.choice.availableChatEfforts()
+        val effortIndex = efforts.indexOfFirst { it.s("id") == state.effectiveEffort }
+        val effortLabel = efforts.getOrNull(effortIndex).s("label")
+        val showEffortText = LocalPrefs.current.effortDisplay == "text"
+        val wave =
+            if (!showEffortText && effortIndex >= 0)
+                composerEffortWave(effortTierColor(efforts, effortIndex), palette.dark, visible && foreground)
+            else Modifier
         Column(
-            Modifier.fillMaxSize().background(palette.background).topSafeDrawingPadding(),
+            Modifier.fillMaxSize()
+                .background(palette.background)
+                .then(wave)
+                .topSafeDrawingPadding()
+                .navigationBarsPadding(),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Row(
@@ -350,15 +387,20 @@ fun ConversationScreen(
                     onOpenSidebar()
                 }
                 Column(Modifier.weight(1f).padding(horizontal = 7.dp)) {
+                    val isDraft = state.fresh && state.localCreatedAt == 0L
                     ChatLabel(
-                        if (state.fresh) "Naro"
+                        if (isDraft) "Naro"
                         else
                             state.title.ifBlank { if (state.id.isBlank()) "Naro" else tr("未命名会话") },
                         16,
                         true,
                         lines = 1,
                     )
-                    if (!state.fresh)
+                    if (!isDraft) Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        EngineLogo(state.baseProvider)
                         ChatLabel(
                             listOf(chatEngine(state.baseProvider), chatFolder(state.cwd))
                                 .filter { it.isNotBlank() }
@@ -367,13 +409,14 @@ fun ConversationScreen(
                             color = palette.muted,
                             lines = 1,
                         )
+                    }
                 }
                 if (state.cwd.isNotBlank())
                     ConversationToolbarButton("git", tr("Git 管理")) { onOpenTools("git") }
                 if (state.id.isNotBlank())
                     SessionActionMenu(
                         api,
-                        state.toTarget().copy(archived = session?.archived == true),
+                        state.toTarget().copy(archived = sessionArchived),
                         state.run.isNotBlank() || state.sending,
                         { next -> if (next == null) onOpenTools("new") else latestSession(next) },
                         { command -> state.restoreDraft(ChatDraft(command, emptyList())) },
@@ -401,19 +444,14 @@ fun ConversationScreen(
                 Modifier.weight(1f).widthIn(max = 760.dp).fillMaxWidth().sidebarTranscript(closed)
             ) {
                 val height = maxHeight
-                if (state.fresh && visibleTurns.isEmpty())
+                if (state.fresh && state.localCreatedAt == 0L && visibleTurns.isEmpty())
                     Column(
                         Modifier.fillMaxSize()
                             .verticalScroll(rememberScrollState())
                             .padding(horizontal = 16.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
-                        Spacer(
-                            Modifier.height(
-                                18.dp + if (height < 260.dp) 8.dp else minOf(76.dp, height * .12f)
-                            )
-                        )
-                        ChatWelcome(state) { show("destination") }
+                        ChatWelcome(state.welcomeGreeting, Modifier.heightIn(min = height * .75f))
                     }
                 else {
                     LazyColumn(
@@ -520,6 +558,7 @@ fun ConversationScreen(
                     .fillMaxWidth()
                     .padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 6.dp)
                     .clip(composerShape)
+                    // The effort wave is drawn behind this opaque surface.
                     .background(palette.paper)
                     .border(
                         1.dp,
@@ -656,17 +695,8 @@ fun ConversationScreen(
                         state.choice.s("label").ifBlank {
                             state.selectedModel.ifBlank { tr("选择模型") }
                         }
-                    val effortLabel =
-                        state.choice
-                            .rows("reasoning_efforts")
-                            .firstOrNull { it.s("id") == state.effectiveEffort }
-                            .s("label")
+                    val localizedEffort = effortLabel.takeIf { it.isNotBlank() }?.let { tr(it) }
                     val modelsExpanded = panel == "models"
-                    val chevronRotation by animateFloatAsState(
-                        targetValue = if (modelsExpanded) 180f else 0f,
-                        animationSpec = tween(150),
-                        label = "Model chevron rotation",
-                    )
                     Row(
                         Modifier.weight(1f)
                             .heightIn(min = 36.dp)
@@ -674,34 +704,32 @@ fun ConversationScreen(
                             .background(if (modelsExpanded) palette.tint else palette.soft)
                             .testTag("conversation.models")
                             .clickable(role = Role.Button) { toggle("models") }
+                            .semantics {
+                                if (!showEffortText && localizedEffort != null) stateDescription = localizedEffort
+                            }
                             .padding(horizontal = 6.dp),
                         horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         ChatLabel(
-                            listOf(
-                                    modelLabel,
-                                    effortLabel.takeIf { it.isNotBlank() }?.let { tr(it) },
-                                )
-                                .filterNotNull()
-                                .joinToString(" · "),
+                            if (showEffortText && localizedEffort != null) "$modelLabel · $localizedEffort"
+                            else modelLabel,
                             13,
                             true,
                             palette.muted,
                             modifier = Modifier.weight(1f, fill = false),
                             lines = 1,
                         )
-                        ChatIcon(
-                            "down",
+                        DropdownChevron(
+                            modelsExpanded,
                             if (modelsExpanded) palette.accent else palette.muted,
-                            14.dp,
-                            modifier = Modifier.rotate(chevronRotation),
                         )
                     }
                     Spacer(Modifier.width(5.dp))
                     val stop =
                         state.run.isNotBlank() && state.draft.isBlank() && state.images.isEmpty()
-                    val active = if (stop) !state.acting else state.canSend
+                    val chooseDestination = state.fresh && state.localCreatedAt == 0L && state.needsWorkingDirectory
+                    val active = if (stop) !state.acting else state.canSend || (chooseDestination && state.canSubmitDraft)
                     val label =
                         tr(
                             if (stop) "停止回复"
@@ -727,6 +755,8 @@ fun ConversationScreen(
                                 panel = ""
                                 if (stop)
                                     scope.launch { state.stop() }
+                                else if (chooseDestination)
+                                    show("destination")
                                 else {
                                     focus.clearFocus()
                                     scrollPolicy.resume()
@@ -781,80 +811,91 @@ fun ConversationScreen(
     }
 }
 
+private data class ComposerWaveCrest(
+    val center: Float,
+    val width: Float,
+    val height: Float,
+    val strength: Float,
+    val initialPhase: Float,
+    val periodMillis: Int,
+)
+
+private val composerWaveCrests = listOf(
+    ComposerWaveCrest(center = .12f, width = .39f, height = .93f, strength = .87f, initialPhase = .10f, periodMillis = 43_000),
+    ComposerWaveCrest(center = .49f, width = .36f, height = .66f, strength = .63f, initialPhase = .43f, periodMillis = 57_000),
+    ComposerWaveCrest(center = .87f, width = .42f, height = 1.08f, strength = 1f, initialPhase = .71f, periodMillis = 67_000),
+)
+
 @Composable
-private fun ChatWelcome(state: ChatState, onDestination: () -> Unit) {
-    val p = NaroTheme.colors
-    Column(
-        Modifier.widthIn(max = 408.dp).fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(18.dp),
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Image(
-                painterResource(R.drawable.naro_brand),
-                null,
-                Modifier.size(40.dp).clip(RoundedCornerShape(11.dp)),
+private fun composerEffortWave(color: Color, dark: Boolean, moving: Boolean): Modifier {
+    val transition = if (moving) rememberInfiniteTransition(label = "Composer wave") else null
+    val phases = composerWaveCrests.mapIndexed { index, crest ->
+        transition?.animateFloat(
+            initialValue = crest.initialPhase,
+            targetValue = crest.initialPhase + 1f,
+            animationSpec = infiniteRepeatable(tween(crest.periodMillis, easing = LinearEasing)),
+            label = "Wave crest $index",
+        )
+    }
+    return Modifier.drawWithCache {
+        val height = (size.height * .34f).coerceIn(160.dp.toPx(), 290.dp.toPx())
+        val clear = color.copy(alpha = 0f)
+        val wash = Brush.verticalGradient(
+            colors = listOf(clear, color.copy(alpha = if (dark) .19f else .14f)),
+            startY = size.height - height * .62f,
+            endY = size.height,
+        )
+        val brushes = composerWaveCrests.map { crest ->
+            val alpha = crest.strength * if (dark) .34f else .27f
+            Brush.radialGradient(
+                0f to color.copy(alpha = alpha),
+                .38f to color.copy(alpha = alpha * .62f),
+                .72f to color.copy(alpha = alpha * .18f),
+                1f to clear,
+                center = Offset.Zero,
+                radius = height,
             )
-            ChatLabel(tr("新建会话"), 28, true)
         }
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            ChatLabel(tr("工作目录"), 13, true, p.muted, Modifier.padding(start = 4.dp))
-            Row(
-                Modifier.fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(p.soft)
-                    .clickable(role = Role.Button, onClick = onDestination)
-                    .padding(horizontal = 16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                ChatIcon("folder", p.accent)
-                ChatLabel(
-                    chatFolder(state.cwd).ifBlank { tr("选择项目或文件夹") },
-                    15,
-                    color = if (state.cwd.isBlank()) p.muted else p.ink,
-                    modifier = Modifier.weight(1f),
-                    lines = 1,
-                )
-                ChatIcon("chevrons", p.muted)
+        onDrawBehind {
+            clipRect {
+                drawRect(wash, topLeft = Offset(0f, size.height - height), size = Size(size.width, height))
+                composerWaveCrests.forEachIndexed { index, crest ->
+                    val phase = (phases[index]?.value ?: crest.initialPhase) * (2 * PI)
+                    val center = size.width * (crest.center + .07f * sin(phase).toFloat())
+                    val width = size.width * (crest.width + .05f * sin(phase + .8).toFloat())
+                    val rise = crest.height + .13f * cos(phase).toFloat()
+                    withTransform({
+                        translate(center, size.height)
+                        scale(width / height, rise, pivot = Offset.Zero)
+                    }) {
+                        drawCircle(brushes[index], radius = height, center = Offset.Zero)
+                    }
+                }
             }
-        }
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            ChatLabel(tr("引擎"), 13, true, p.muted, Modifier.padding(start = 4.dp))
-            ChatEnginePicker(state.provider, welcome = true, onSelect = state::chooseProvider)
         }
     }
 }
 
 @Composable
-internal fun ChatEnginePicker(
-    provider: String,
-    welcome: Boolean = false,
-    onSelect: (String) -> Unit,
-) {
-    val p = NaroTheme.colors
-    val shape = if (welcome) CircleShape else RoundedCornerShape(10.dp)
-    Row(
-        Modifier.fillMaxWidth()
-            .clip(shape)
-            .background(p.soft)
-            .padding(2.dp)
+private fun ChatWelcome(greeting: String, modifier: Modifier) {
+    Column(
+        modifier.widthIn(max = 408.dp).fillMaxWidth().padding(vertical = 12.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(18.dp, Alignment.CenterVertically),
     ) {
-        chatEngines.forEach { key ->
-            val chosen = key == provider
-            Box(
-                Modifier.weight(1f)
-                    .height(if (welcome) 44.dp else 34.dp)
-                    .clip(shape)
-                    .background(if (chosen) p.tint else Color.Transparent)
-                    .clickable { onSelect(key) },
-                contentAlignment = Alignment.Center,
-            ) {
-                ChatLabel(chatEngine(key), 13, chosen, if (chosen) p.ink else p.muted, lines = 1)
-            }
-        }
+        Image(
+            painterResource(R.drawable.naro_brand),
+            null,
+            Modifier.size(52.dp).clip(RoundedCornerShape(14.dp)),
+        )
+        Text(
+            tr(greeting),
+            Modifier.testTag("conversation.welcome").semantics { heading() },
+            color = NaroTheme.colors.ink,
+            fontSize = 28.sp,
+            lineHeight = 36.sp,
+            fontWeight = FontWeight.SemiBold,
+            textAlign = TextAlign.Center,
+        )
     }
 }

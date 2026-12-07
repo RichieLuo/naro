@@ -140,3 +140,15 @@ Windows（x64 MSVC Rust、Visual Studio Build Tools、[Inno Setup 6](https://jrs
 ```
 
 安装包和桌面更新文件均输出到 `desktop/dist/`。本地直接打包使用 `Cargo.toml` 的版本；只有 GitHub 标签工作流会在临时目录中自动同步标签版本。
+
+### iOS IPA
+
+在本机使用 Xcode 和已配置的 `publish-ipa` 命令打包：
+
+```sh
+sh ios/scripts/package-ios.sh
+# 也可指定构建号
+sh ios/scripts/package-ios.sh 46
+```
+
+脚本生成无签名 IPA，保存到 `ios/build/packages/`，上传成功后打印 HTTPS 下载链接。上传失败时，可用 `publish-ipa naro /path/to/Naro.ipa` 重传本地文件。已发布的包在 [Naro IPA 下载目录](https://www.naro.chat/download/naro/)。

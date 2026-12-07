@@ -166,6 +166,7 @@ pub fn worker_tool_definitions() -> Value {
 
 pub fn tool_definitions_for(role: ToolRole) -> Value {
     match role {
+        ToolRole::Browser => Value::Array(crate::browser_bridge::definitions()),
         ToolRole::Coordinator => coordinator_tool_definitions(),
         ToolRole::Worker => worker_tool_definitions(),
     }
@@ -173,6 +174,7 @@ pub fn tool_definitions_for(role: ToolRole) -> Value {
 
 pub fn is_allowed_tool(role: ToolRole, name: &str) -> bool {
     match role {
+        ToolRole::Browser => crate::browser_bridge::operation(name).is_some(),
         ToolRole::Coordinator => matches!(
             name,
             "naro_worker_start"

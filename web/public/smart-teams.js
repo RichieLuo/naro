@@ -249,7 +249,9 @@ export function createConversationHelpers({api, getConversation, openConversatio
       const engWrap = el("div", "", "orch-engine-list");
       engWrap.append(el("span", "可调度引擎：", "orch-muted"));
       for (const eng of engines) {
-        engWrap.append(el("span", eng.label || eng.id, `orch-engine-pill orch-engine-${eng.id}`));
+        const label = el("span", eng.label || eng.id, `orch-engine-pill orch-engine-${eng.id}`);
+        label.dataset.providerMark = eng.id;
+        engWrap.append(label);
       }
       body.append(engWrap);
     }
@@ -402,6 +404,7 @@ export function createConversationHelpers({api, getConversation, openConversatio
         const titleBtn = btn(d.title || "Worker", () => openWorkerSession(snap, d), "orch-worker-title");
         titleBtn.title = "点击直接进入该 Worker 的实时对话";
         const engPill = el("span", ENGINE_LABELS[d.provider] || d.provider, `orch-engine-pill orch-engine-${d.provider}`);
+        engPill.dataset.providerMark = d.provider;
         top.append(dot, titleBtn, engPill);
         if (d.worktree_branch) {
           top.append(el("code", d.worktree_branch, "orch-branch-pill"));

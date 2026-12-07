@@ -19,6 +19,65 @@ fn catalog_uses_concrete_display_names_for_resolved_aliases() {
 }
 
 #[test]
+fn catalog_adds_ultra_only_when_the_cli_reports_it_available() {
+    let mut model = Model {
+        id: "opus".into(),
+        label: "Opus".into(),
+        reasoning_efforts: ["high", "xhigh", "max"].map(ReasoningChoice::from).to_vec(),
+        default_reasoning_effort: None,
+        fast_mode: false,
+        default_fast_mode: None,
+    };
+    apply_catalog_effort(&mut model, &json!({
+        "model":"sonnet", "effort":"high", "ultracodeAvailable":true,
+    }));
+    assert_eq!(model.reasoning_efforts.len(), 3);
+    assert!(model.default_reasoning_effort.is_none());
+
+    apply_catalog_effort(&mut model, &json!({
+        "model":"opus", "effort":"xhigh", "ultracodeAvailable":false,
+    }));
+    assert_eq!(model.reasoning_efforts.len(), 3);
+    assert_eq!(model.default_reasoning_effort.as_deref(), Some("xhigh"));
+
+    apply_catalog_effort(&mut model, &json!({
+        "model":"opus", "effort":"max", "ultracodeAvailable":true, "ultracode":false,
+    }));
+    assert_eq!(model.reasoning_efforts.last().unwrap().id, "ultra");
+    assert_eq!(model.reasoning_efforts.last().unwrap().label, "Ultra");
+    assert_eq!(model.default_reasoning_effort.as_deref(), Some("max"));
+
+    apply_catalog_effort(&mut model, &json!({
+        "model":"opus", "effort":"xhigh", "ultracodeAvailable":true, "ultracode":true,
+    }));
+    assert_eq!(model.reasoning_efforts.len(), 4);
+    assert_eq!(model.default_reasoning_effort.as_deref(), Some("ultra"));
+}
+
+#[test]
+fn ultra_launch_uses_max_with_ultracode_and_explicit_lower_efforts_turn_it_off() {
+    let mut options: ModelOptions = serde_json::from_value(json!({"fast_mode": true})).unwrap();
+    assert_eq!(turn_settings(Some(&options), false), (json!({"fastMode":true}), None));
+
+    options.reasoning_effort = Some("ultra".into());
+    assert_eq!(
+        turn_settings(Some(&options), false),
+        (json!({"fastMode":true,"ultracode":true}), Some("max"))
+    );
+
+    let (isolated, effort) = turn_settings(Some(&options), true);
+    assert_eq!(effort, Some("max"));
+    assert_eq!(isolated["ultracode"], false);
+    assert_eq!(isolated["permissions"]["deny"], json!(["*"]));
+
+    options.reasoning_effort = Some("max".into());
+    assert_eq!(
+        turn_settings(Some(&options), false),
+        (json!({"fastMode":true,"ultracode":false}), Some("max"))
+    );
+}
+
+#[test]
 fn streams_thinking_and_tools_without_repeating_text_or_exposing_signatures() {
     let cancel = AtomicBool::new(false);
     let work = RefCell::new(Work::default());

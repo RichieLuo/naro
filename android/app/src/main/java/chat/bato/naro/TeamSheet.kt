@@ -413,6 +413,7 @@ private fun TeamMember(
 ) {
     val p = NaroTheme.colors
     val engine = profile.s("provider")
+    val name = profile.s("name")
     val fallback = "" to tr("跟随 CLI 默认", "Use CLI default", "CLI のデフォルトに従う")
     fun change(key: String, value: Any?, reset: List<String> = emptyList()) {
         val next = JSONObject(profile.toString()).put(key, value)
@@ -426,9 +427,13 @@ private fun TeamMember(
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            EngineLogo(engine, contentDescription = chatEngine(engine).takeIf { name.isNotBlank() })
             Text(
-                profile.s("name").ifBlank { chatEngine(engine) },
+                name.ifBlank { chatEngine(engine) },
                 Modifier.weight(1f),
                 fontWeight = FontWeight.SemiBold,
             )
@@ -439,7 +444,7 @@ private fun TeamMember(
                     onClick = onRemove,
                 )
         }
-        TeamChoice(tr("引擎"), engine, engines.map { it to chatEngine(it) }) {
+        TeamChoice(tr("引擎"), engine, engines.map { it to chatEngine(it) }, showEngineLogos = true) {
             if (engine != it)
                 change(
                     "provider",
@@ -520,6 +525,7 @@ private fun TeamChoice(
     label: String,
     selected: String,
     options: List<Pair<String, String>>,
+    showEngineLogos: Boolean = false,
     onPick: (String) -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
@@ -534,6 +540,10 @@ private fun TeamChoice(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(label, Modifier.weight(1f), fontSize = 14.sp)
+        if (showEngineLogos && selected in chatEngines) {
+            EngineLogo(selected)
+            Spacer(Modifier.width(6.dp))
+        }
         Text(
             (options.find { it.first == selected }?.second ?: selected) +
                 if (expanded) "  ⌃" else "  ⌄",
@@ -549,8 +559,13 @@ private fun TeamChoice(
                         expanded = false
                         onPick(id)
                     }
-                    .padding(10.dp)
+                    .padding(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
+                if (showEngineLogos && id in chatEngines) {
+                    EngineLogo(id)
+                    Spacer(Modifier.width(6.dp))
+                }
                 Text(name, Modifier.weight(1f), fontSize = 14.sp)
                 if (selected == id) Text("✓", color = p.accent)
             }
@@ -740,6 +755,8 @@ private fun TeamResult(
 ) {
     val p = NaroTheme.colors
     val profile = helper.optJSONObject("profile")
+    val engine = profile.s("provider")
+    val name = profile.s("name")
     val status = helper.s("status")
     val label =
         when (status) {
@@ -763,8 +780,9 @@ private fun TeamResult(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            EngineLogo(engine, contentDescription = chatEngine(engine).takeIf { name.isNotBlank() })
             Text(
-                profile.s("name").ifEmpty { chatEngine(profile.s("provider")) },
+                name.ifEmpty { chatEngine(engine) },
                 fontWeight = FontWeight.SemiBold,
             )
             Text(

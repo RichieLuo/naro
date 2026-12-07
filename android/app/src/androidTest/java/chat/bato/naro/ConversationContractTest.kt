@@ -10,12 +10,17 @@ import java.io.Closeable
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -150,6 +155,69 @@ class ConversationContractTest {
     }
 
     @Test
+    fun savedDefaultModelOnlyInitializesNewConversations(): Unit = runBlocking {
+        val catalog = chatJson("default_model" to "engine-default", "models" to JSONArray(listOf(
+            chatJson("id" to "engine-default"), chatJson("id" to "saved-model", "reasoning_efforts" to JSONArray(listOf(chatJson("id" to "high")))),
+        )))
+        var sent: JSONObject? = null
+        ChatFixture { path, body ->
+            when {
+                path.startsWith("/api/models/") -> Reply(data = catalog)
+                path.startsWith("/api/permissions/") -> Reply(data = JSONObject.NULL)
+                path == "/api/runs" -> {
+                    sent = body
+                    Reply(data = chatJson("id" to "r-default", "provider" to "claude", "model" to "saved-model"))
+                }
+                else -> Reply(404)
+            }
+        }.use { host ->
+            withContext(Dispatchers.Main) {
+                val target = ConversationTarget("codex", "", "/work", projectId = "project")
+                val draft = host.chat(context, target)
+                val api = draft.api
+                val prefsContext = draft.context
+                val saved = NewSessionDefaults("claude", mapOf(
+                    "claude" to NewSessionModel("saved-model", "high"),
+                    "codex" to NewSessionModel("engine-default"),
+                ))
+                NewSessionDefaults.save(prefsContext, api, saved)
+                assertEquals("codex", draft.provider)
+                val next = ChatState(api, prefsContext, target)
+                next.loadCatalog(true)
+                assertEquals("claude", next.provider)
+                assertEquals("saved-model", next.selectedModel)
+                assertEquals("high", next.effort)
+                next.chooseProvider("codex")
+                assertEquals("engine-default", next.selectedModel)
+                next.chooseProvider("claude")
+                assertEquals("saved-model", next.selectedModel)
+                next.chooseModel("engine-default")
+                assertEquals(saved, NewSessionDefaults.load(prefsContext, api))
+
+                val newDraft = ChatState(api, prefsContext, target)
+                newDraft.draft = "Use the saved model"
+                newDraft.send("queue")
+                assertNotNull(newDraft.notice, sent)
+                assertEquals("claude", sent.s("provider"))
+                assertEquals("saved-model", sent.s("model"))
+                assertEquals("high", sent.s("reasoning_effort"))
+                assertEquals("project", sent.s("project_id"))
+
+                val existing = ChatState(api, prefsContext, target.copy(id = "session"))
+                existing.history = chatJson("model" to "recorded-model")
+                assertEquals("codex", existing.provider)
+                assertEquals("recorded-model", existing.selectedModel)
+
+                NewSessionDefaults.save(prefsContext, api, NewSessionDefaults())
+                val automatic = ChatState(api, prefsContext, target)
+                automatic.loadCatalog(true)
+                assertEquals("codex", automatic.provider)
+                assertEquals("engine-default", automatic.selectedModel)
+            }
+        }
+    }
+
+    @Test
     fun effortSurvivesFirstSendRunBindingAndReopen(): Unit = runBlocking {
         val efforts = JSONArray(listOf(chatJson("id" to "medium"), chatJson("id" to "ultra")))
         val catalog = chatJson(
@@ -256,6 +324,83 @@ class ConversationContractTest {
                     assertEquals("claude", s.provider)
                 }
             }
+    }
+
+    @Test
+    fun firstSendStaysInProjectWhenSwitchingAndRetrying(): Unit = runBlocking {
+        val first = CompletableDeferred<JSONObject>()
+        val retry = CompletableDeferred<JSONObject>()
+        val reject = CountDownLatch(1)
+        val accept = CountDownLatch(1)
+        val project = chatJson("id" to "project", "name" to "Project", "root_path" to "/work")
+        val existing = chatJson("id" to "other", "title" to "Other chat", "project_id" to "project", "cwd" to "/work")
+        val saved = chatJson("id" to "saved", "title" to "New chat", "project_id" to "project", "cwd" to "/work")
+        ChatFixture { path, body ->
+            when (path) {
+                "/api/workspace" -> Reply(data = chatJson(
+                    "projects" to JSONArray(listOf(project)),
+                    "conversations" to JSONArray(if (accept.count == 0L) listOf(existing, saved) else listOf(existing)),
+                ))
+                "/api/permissions/codex" -> Reply(data = JSONObject.NULL)
+                "/api/runs" -> {
+                    if (first.complete(body)) {
+                        check(reject.await(10, TimeUnit.SECONDS))
+                        Reply(400, chatJson("error" to "First send rejected"))
+                    } else {
+                        retry.complete(body)
+                        check(accept.await(10, TimeUnit.SECONDS))
+                        Reply(data = chatJson(
+                            "id" to "run", "conversation_id" to "saved", "project_id" to "project",
+                            "provider" to "codex", "title" to "New chat",
+                        ))
+                    }
+                }
+                else -> Reply(404)
+            }
+        }.use { host ->
+            withContext(Dispatchers.Main) {
+                try {
+                    val api = host.chat(context, null).api
+                    val store = ChatSessionsViewModel()
+                    val inventory = SidebarInventory(
+                        api, localSessions = { store.localSessions(api.cacheScope) },
+                        onWorkspaceLoaded = { store.confirmLocalSessions(api.cacheScope, it) },
+                    )
+                    inventory.load(false)
+                    val chat = store.conversation(api, context, ConversationTarget("codex", "", "/work", projectId = "project"), 1)
+                    chat.draft = "New chat"
+                    chat.images += listOf(ChatImage("before.png", data = byteArrayOf(1)), ChatImage("after.png", data = byteArrayOf(2)))
+                    store.send(chat, "queue")
+                    val original = withTimeout(5_000) { first.await() }
+                    val row = inventory.groups("all", "").single().rows.first()
+                    assertTrue(row.sending)
+                    assertEquals("project", row.target.projectId)
+                    val other = inventory.session("codex", "other")!!.target
+                    assertNotSame(chat, store.conversation(api, context, other, 1))
+                    assertSame(chat, store.conversation(api, context, row.target, 2))
+
+                    reject.countDown()
+                    withTimeout(5_000) { while (chat.sending) delay(10) }
+                    assertEquals("First send rejected", chat.outgoing.single().error)
+                    assertEquals("New chat", chat.outgoing.single().draft.text)
+                    assertArrayEquals(byteArrayOf(2), chat.outgoing.single().draft.images.last().data)
+                    store.send(chat, "queue", chat.outgoing.single())
+                    val retried = withTimeout(5_000) { retry.await() }
+                    assertEquals(original.s("client_message_id"), retried.s("client_message_id"))
+                    assertEquals(2, retried.rows("images").size)
+                    store.conversation(api, context, other, 2)
+                    accept.countDown()
+                    withTimeout(5_000) { while (chat.sending) delay(10) }
+                    inventory.load(false)
+                    assertEquals(setOf("conv:other", "conv:saved"), inventory.groups("all", "").single().rows.map { it.key }.toSet())
+                    assertSame(chat, store.conversation(api, context, inventory.session("codex", "saved")!!.target, 2))
+                    assertEquals(1, chat.turns().count { it.text == "New chat" })
+                } finally {
+                    reject.countDown()
+                    accept.countDown()
+                }
+            }
+        }
     }
 
     @Test

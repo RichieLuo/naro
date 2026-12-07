@@ -19,72 +19,55 @@ struct SessionDestinationPicker: View {
     }
 
     var body: some View {
-        NavigationStack {
-            Form {
-                Section(language("引擎")) {
-                    ForEach(SessionInventory.providers, id: \.self) { provider in
-                        Button {
-                            working.provider = provider
-                        } label: {
-                            option(SessionInventory.providerName(provider), icon: providerIcon(provider),
-                                   selected: working.provider == provider)
-                        }
-                        .accessibilityIdentifier("destination.engine." + provider)
+        Form {
+            Section(language("项目或文件夹", "Project or folder", "プロジェクトまたはフォルダ")) {
+                NavigationLink {
+                    SessionLocationPicker(inventory: inventory, working: $working, custom: $custom)
+                } label: {
+                    Label {
+                        Text(destinationLabel).foregroundStyle(Color.primary)
+                    } icon: {
+                        Image(systemName: "folder").foregroundStyle(Color.secondary)
                     }
+                    .lineLimit(2)
                 }
-
-                Section(language("项目或文件夹", "Project or folder", "プロジェクトまたはフォルダ")) {
-                    NavigationLink {
-                        SessionLocationPicker(inventory: inventory, working: $working, custom: $custom)
-                    } label: {
-                        Label {
-                            Text(destinationLabel).foregroundStyle(Color.primary)
-                        } icon: {
-                            Image(systemName: "folder").foregroundStyle(Color.secondary)
+                .accessibilityIdentifier("destination.location")
+                if let project = matchingProject, project.roots.count > 1 {
+                    Picker(language("项目目录", "Project folder", "プロジェクトフォルダ"), selection: $working.cwd) {
+                        ForEach(project.roots, id: \.self) { path in
+                            Text(path).tag(path)
                         }
-                        .lineLimit(2)
                     }
-                    .accessibilityIdentifier("destination.location")
-                    if let project = matchingProject, project.roots.count > 1 {
-                        Picker(language("项目目录", "Project folder", "プロジェクトフォルダ"), selection: $working.cwd) {
-                            ForEach(project.roots, id: \.self) { path in
-                                Text(path).tag(path)
-                            }
-                        }
-                        .tint(Color.secondary)
-                        .accessibilityIdentifier("destination.root")
-                    }
-                    if custom {
-                        TextField(
-                            language("电脑上的文件夹路径"), text: $working.cwd,
-                            prompt: Text(language("电脑上的文件夹路径")).foregroundColor(palette.placeholder),
-                            axis: .vertical
-                        )
-                            .foregroundStyle(palette.ink)
-                            .textContentType(.URL)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .accessibilityIdentifier("destination.path")
-                    }
+                    .tint(Color.secondary)
+                    .accessibilityIdentifier("destination.root")
+                }
+                if custom {
+                    TextField(
+                        language("电脑上的文件夹路径"), text: $working.cwd,
+                        prompt: Text(language("电脑上的文件夹路径")).foregroundColor(palette.placeholder),
+                        axis: .vertical
+                    )
+                    .foregroundStyle(palette.ink)
+                    .textContentType(.URL)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .accessibilityIdentifier("destination.path")
                 }
             }
-            .navigationTitle(language("新建会话"))
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(language("取消")) { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(language("完成", "Done", "完了")) {
-                        working.cwd = working.cwd.trimmingCharacters(in: .whitespacesAndNewlines)
-                        onChoose(working)
-                        dismiss()
-                    }
-                    .accessibilityIdentifier("destination.done")
-                }
-            }
-            .onChange(of: inventory.projects, initial: true) { _, _ in normalizeProject() }
         }
+        .navigationTitle(language("工作目录"))
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button(language("完成", "Done", "完了")) {
+                    working.cwd = working.cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+                    onChoose(working)
+                    dismiss()
+                }
+                .accessibilityIdentifier("destination.done")
+            }
+        }
+        .onChange(of: inventory.projects, initial: true) { _, _ in normalizeProject() }
         .tint(Color.primary)
     }
 
@@ -103,32 +86,6 @@ struct SessionDestinationPicker: View {
         guard let project = matchingProject, !project.roots.contains(working.cwd),
               let root = project.roots.first else { return }
         working.cwd = root
-    }
-
-    private func option(_ title: String, icon: String, selected: Bool) -> some View {
-        HStack {
-            Label {
-                Text(title).foregroundStyle(Color.primary)
-            } icon: {
-                Image(systemName: icon).foregroundStyle(Color.secondary)
-            }
-            Spacer()
-            if selected {
-                Image(systemName: "checkmark").foregroundStyle(Color.accentColor)
-                    .fontWeight(.semibold)
-            }
-        }
-        .frame(minHeight: 31)
-        .contentShape(Rectangle())
-        .accessibilityAddTraits(selected ? .isSelected : [])
-    }
-
-    private func providerIcon(_ provider: String) -> String {
-        switch provider {
-        case "codex": "terminal"
-        case "claude": "asterisk"
-        default: "sparkle"
-        }
     }
 }
 

@@ -224,10 +224,7 @@ private struct ConversationHelperProfileEditor: View {
         let models = ConversationHelperModelChoice.from(catalog)
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Circle()
-                    .fill(ConversationHelperLabels.engineColor(profile.provider))
-                    .frame(width: 9, height: 9)
-                    .accessibilityHidden(true)
+                ProviderLogo(provider: profile.provider, size: 16)
                 Text(profile.displayName)
                     .font(.subheadline.weight(.semibold))
                     .accessibilityAddTraits(.isHeader)
@@ -249,7 +246,7 @@ private struct ConversationHelperProfileEditor: View {
             ConversationHelperChoices(
                 title: language("引擎"), options: ["claude", "codex", "antigravity"].map {
                     .init(id: $0, label: SessionInventory.providerName($0))
-                }, selection: profile.provider, identifier: "collaboration.profile.provider"
+                }, selection: profile.provider, identifier: "collaboration.profile.provider", showsProviderLogos: true
             ) { profile.selectProvider($0) }
 
             ConversationHelperChoices(
@@ -324,6 +321,7 @@ private struct ConversationHelperChoices: View {
     let options: [ConversationSettingOption]
     let selection: String
     let identifier: String
+    var showsProviderLogos = false
     let onChoose: (String) -> Void
 
     var body: some View {
@@ -334,6 +332,7 @@ private struct ConversationHelperChoices: View {
                 HStack(spacing: 8) {
                     Text(title).foregroundStyle(palette.ink)
                     Spacer(minLength: 0)
+                    if showsProviderLogos { ProviderLogo(provider: selection) }
                     Text(selectedLabel).lineLimit(1)
                     Image(systemName: expanded ? "chevron.up" : "chevron.down")
                         .font(.system(size: 10, weight: .semibold))
@@ -353,7 +352,10 @@ private struct ConversationHelperChoices: View {
 
             if expanded {
                 ForEach(options) { option in
-                    ConversationSettingChoice(label: option.label, selected: option.id == selection) {
+                    ConversationSettingChoice(
+                        label: option.label, selected: option.id == selection,
+                        provider: showsProviderLogos ? option.id : nil
+                    ) {
                         onChoose(option.id)
                         expanded = false
                     }

@@ -13,6 +13,7 @@
   <script src="/theme.js"></script>
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/smart-teams.css">
+  <link rel="stylesheet" href="/vendor/liquid-glass.css">
   <script type="module" src="/app.js"></script>
 </head>
 <body>
@@ -36,10 +37,10 @@
 
       <div class="auth-login-section" id="auth-login-section" hidden>
         <div class="oauth-buttons">
-          <a class="secondary oauth-btn" id="login-google" href="/api/auth/login/google" hidden data-i18n>使用 Google 继续</a>
-          <a class="secondary oauth-btn" id="login-github" href="/api/auth/login/github" hidden data-i18n>使用 GitHub 继续</a>
-          <a class="secondary oauth-btn" id="login-apple" href="/api/auth/login/apple" hidden data-i18n>使用 Apple 继续</a>
-          <a class="secondary oauth-btn" id="login-x" href="/api/auth/login/x" hidden data-i18n>使用 X 继续</a>
+          <a class="secondary oauth-btn" id="login-google" data-naro-glass-button href="/api/auth/login/google" hidden><span data-i18n>使用 Google 继续</span></a>
+          <a class="secondary oauth-btn" id="login-github" data-naro-glass-button href="/api/auth/login/github" hidden><span data-i18n>使用 GitHub 继续</span></a>
+          <a class="secondary oauth-btn" id="login-apple" data-naro-glass-button href="/api/auth/login/apple" hidden><span data-i18n>使用 Apple 继续</span></a>
+          <a class="secondary oauth-btn" id="login-x" data-naro-glass-button href="/api/auth/login/x" hidden><span data-i18n>使用 X 继续</span></a>
           <p class="auth-privacy-note" id="oauth-empty-note" hidden data-i18n>当前中继服务器未配置任何登录方式。</p>
         </div>
         <div class="auth-footer">
@@ -64,23 +65,23 @@
           <button class="secondary" id="pair-verify-cancel" type="button" data-i18n>取消</button>
         </div>
         <div id="remote-invite-controls" hidden>
-          <button class="primary" id="gate-scan-remote" type="button" aria-haspopup="dialog" aria-controls="scan-dialog" data-i18n>扫码连接</button>
+          <button class="primary" id="gate-scan-remote" data-naro-glass-button="primary" type="button" aria-haspopup="dialog" aria-controls="scan-dialog"><span data-i18n>扫码连接</span></button>
           <label for="invite-input" data-i18n>或粘贴完整邀请链接</label>
           <input id="invite-input" name="invite-input" autocomplete="off" spellcheck="false" placeholder="https://…/devices/…/#invite=v2.…" data-i18n-attrs="placeholder">
-          <button class="secondary" id="invite-submit" type="button" data-i18n>申请配对连接</button>
+          <button class="secondary" id="invite-submit" data-naro-glass-button type="button"><span data-i18n>申请配对连接</span></button>
         </div>
       </div>
 
       <div class="local-pair-section" id="local-pair-section">
-        <button class="primary" id="gate-scan" type="button" aria-haspopup="dialog" aria-controls="scan-dialog" data-i18n>扫码连接</button>
+        <button class="primary" id="gate-scan" data-naro-glass-button="primary" type="button" aria-haspopup="dialog" aria-controls="scan-dialog"><span data-i18n>扫码连接</span></button>
         <label id="pair-label" for="pair-code" data-i18n>配对码</label>
         <input id="pair-code" name="pair-code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{8}" maxlength="8" placeholder="8 位数字" data-i18n-attrs="placeholder">
-        <button class="secondary" id="pair-submit" data-i18n>连接电脑</button>
+        <button class="secondary" id="pair-submit" data-naro-glass-button><span data-i18n>连接电脑</span></button>
       </div>
 
       <div class="gate-actions" id="gate-actions">
-        <button class="secondary" id="gate-devices" type="button" aria-haspopup="dialog" aria-controls="device-dialog" data-i18n>设备列表</button>
-        <button class="secondary" id="gate-settings" type="button" aria-haspopup="dialog" aria-controls="settings-dialog" data-i18n>设置</button>
+        <button class="secondary" id="gate-devices" data-naro-glass-button type="button" aria-haspopup="dialog" aria-controls="device-dialog"><span data-i18n>设备列表</span></button>
+        <button class="secondary" id="gate-settings" data-naro-glass-button type="button" aria-haspopup="dialog" aria-controls="settings-dialog"><span data-i18n>设置</span></button>
       </div>
       <p class="notice" id="pair-notice" role="status" hidden></p>
     </form>
@@ -94,10 +95,12 @@
       <div class="brand">
         <img src="/icons/192.png" width="34" height="34" alt="">
         <div>Naro</div>
-        <button class="icon mobile-only" id="open-session-search" type="button" aria-label="搜索会话" aria-controls="session-search" aria-expanded="false" data-i18n-attrs="aria-label"><span class="search-mark" aria-hidden="true"></span></button>
-        <button class="icon mobile-only" id="close-drawer" type="button" aria-label="返回会话" data-i18n-attrs="aria-label"><span class="sidebar-back" aria-hidden="true">←</span></button>
+        <div class="sidebar-actions" id="sidebar-actions" data-naro-glass-group>
+          <button id="new-chat" class="new-chat" type="button" aria-label="新建会话" data-i18n-attrs="aria-label"><span class="plus-mark" aria-hidden="true"></span><span class="new-chat-label" data-i18n>新建会话</span></button>
+          <button class="icon mobile-only" id="open-session-search" type="button" aria-label="搜索会话" aria-controls="session-search" aria-expanded="false" data-i18n-attrs="aria-label"><span class="search-mark" aria-hidden="true"></span></button>
+          <button class="icon mobile-only" id="close-drawer" type="button" aria-label="返回会话" data-i18n-attrs="aria-label"><span class="sidebar-back" aria-hidden="true">←</span></button>
+        </div>
       </div>
-      <button id="new-chat" class="new-chat" type="button"><span class="plus-mark" aria-hidden="true"></span><span data-i18n>新建会话</span></button>
       <div class="rail-search-row">
         <div class="search-field">
           <span class="search-mark" aria-hidden="true"></span>
@@ -115,7 +118,10 @@
       </nav>
       <div class="filters" id="filters" aria-label="筛选引擎" data-i18n-attrs="aria-label" hidden></div>
       <div class="rail-title">
-        <h2 data-i18n>项目</h2>
+        <div class="rail-scopes" role="group" aria-label="会话列表" data-i18n-attrs="aria-label">
+          <button id="show-projects" type="button" aria-pressed="true" aria-controls="session-list" data-i18n>项目</button>
+          <button id="show-archive" type="button" aria-pressed="false" aria-controls="session-list" data-i18n>已归档</button>
+        </div>
         <button id="refresh" class="icon refresh-button" type="button" aria-label="刷新历史" title="刷新历史" data-i18n-attrs="aria-label title">
           <svg class="refresh-mark" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M16.5 8a6.8 6.8 0 0 0-11.3-2.8L3.5 7M3.5 3.5V7H7M3.5 12a6.8 6.8 0 0 0 11.3 2.8l1.7-1.8M16.5 16.5V13H13"/>
@@ -141,8 +147,17 @@
             <span data-i18n>用量</span>
           </a>
           <button class="rail-action" id="open-settings" type="button" aria-haspopup="dialog" aria-controls="settings-dialog">
-            <svg class="rail-action-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M2.5 5h11M6 3v4M2.5 11h11M10 9v4"/>
+            <svg class="rail-action-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round" aria-hidden="true">
+              <path d="
+                M6.05 3.29 Q6.54 3.09 6.65 2.64 L6.9 1.66 Q7 1.25 7.43 1.25 L8.57 1.25 Q9 1.25 9.1 1.66 L9.35 2.64 Q9.46 3.09 9.95 3.29
+                Q10.44 3.5 10.84 3.26 L11.71 2.74 Q12.07 2.52 12.37 2.82 L13.18 3.63 Q13.48 3.93 13.26 4.29 L12.74 5.16 Q12.5 5.56 12.71 6.05
+                Q12.91 6.54 13.36 6.65 L14.34 6.9 Q14.75 7 14.75 7.43 L14.75 8.57 Q14.75 9 14.34 9.1 L13.36 9.35 Q12.91 9.46 12.71 9.95
+                Q12.5 10.44 12.74 10.84 L13.26 11.71 Q13.48 12.07 13.18 12.37 L12.37 13.18 Q12.07 13.48 11.71 13.26 L10.84 12.74 Q10.44 12.5 9.95 12.71
+                Q9.46 12.91 9.35 13.36 L9.1 14.34 Q9 14.75 8.57 14.75 L7.43 14.75 Q7 14.75 6.9 14.34 L6.65 13.36 Q6.54 12.91 6.05 12.71
+                Q5.56 12.5 5.16 12.74 L4.29 13.26 Q3.93 13.48 3.63 13.18 L2.82 12.37 Q2.52 12.07 2.74 11.71 L3.26 10.84 Q3.5 10.44 3.29 9.95
+                Q3.09 9.46 2.64 9.35 L1.66 9.1 Q1.25 9 1.25 8.57 L1.25 7.43 Q1.25 7 1.66 6.9 L2.64 6.65 Q3.09 6.54 3.29 6.05
+                Q3.5 5.56 3.26 5.16 L2.74 4.29 Q2.52 3.93 2.82 3.63 L3.63 2.82 Q3.93 2.52 4.29 2.74 L5.16 3.26 Q5.56 3.5 6.05 3.29 Z"/>
+              <circle cx="8" cy="8" r="2.1"/>
             </svg>
             <span data-i18n>设置</span>
           </button>
@@ -154,8 +169,8 @@
       </footer>
     </aside>
     <main class="main" id="chat-page">
-      <header class="topbar">
-        <button class="icon mobile-only" id="open-drawer" type="button" aria-label="打开会话列表" aria-controls="rail" aria-expanded="false" data-i18n-attrs="aria-label"><span class="menu-mark" aria-hidden="true"></span></button>
+      <header class="topbar" id="conversation-topbar">
+        <button class="icon mobile-only" id="open-drawer" data-naro-glass-button type="button" aria-label="打开会话列表" aria-controls="rail" aria-expanded="false" data-i18n-attrs="aria-label"><span class="menu-mark" aria-hidden="true"></span></button>
         <div class="conversation-header-tabs">
           <div class="conversation-tabs" id="conversation-tabs" aria-label="会话视图" data-i18n-attrs="aria-label">
             <div class="conversation-tab-item" id="chat-tab-item">
@@ -186,17 +201,19 @@
             </div>
           </details>
         </div>
-        <button class="git-trigger" id="git-toggle" type="button" aria-label="Git 管理" aria-controls="git-drawer" aria-expanded="false" hidden data-i18n-attrs="aria-label">
-          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <circle cx="4.5" cy="3.5" r="1.75"/>
-            <circle cx="4.5" cy="12.5" r="1.75"/>
-            <circle cx="11.5" cy="5.5" r="1.75"/>
-            <path d="M4.5 5.25v5.5M11.5 7.25v1.6A1.9 1.9 0 0 1 9.6 10.75H6.25"/>
-          </svg>
-          <span class="git-trigger-label" id="git-toggle-label">Git</span>
-        </button>
-        <button class="icon session-more" id="session-more" type="button" aria-label="更多会话操作" aria-haspopup="dialog" aria-controls="session-menu" aria-expanded="false" hidden data-i18n-attrs="aria-label"><span class="more-mark" aria-hidden="true">⋯</span></button>
-        <button class="icon mobile-only" id="quick-new" type="button" aria-label="新建会话" data-i18n-attrs="aria-label"><span class="plus-mark" aria-hidden="true"></span></button>
+        <div class="conversation-actions" id="conversation-actions" data-naro-glass-group>
+          <button class="git-trigger" id="git-toggle" type="button" aria-label="Git 管理" aria-controls="git-drawer" aria-expanded="false" hidden data-i18n-attrs="aria-label">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="4.5" cy="3.5" r="1.75"/>
+              <circle cx="4.5" cy="12.5" r="1.75"/>
+              <circle cx="11.5" cy="5.5" r="1.75"/>
+              <path d="M4.5 5.25v5.5M11.5 7.25v1.6A1.9 1.9 0 0 1 9.6 10.75H6.25"/>
+            </svg>
+            <span class="git-trigger-label" id="git-toggle-label">Git</span>
+          </button>
+          <button class="icon session-more" id="session-more" type="button" aria-label="更多会话操作" aria-haspopup="dialog" aria-controls="session-menu" aria-expanded="false" hidden data-i18n-attrs="aria-label"><span class="more-mark" aria-hidden="true">⋯</span></button>
+          <button class="icon mobile-only" id="quick-new" type="button" aria-label="新建会话" data-i18n-attrs="aria-label"><span class="plus-mark" aria-hidden="true"></span></button>
+        </div>
       </header>
       <div class="conversation-panes" id="conversation-panes">
         <div class="conversation-group" id="chat-group">
@@ -208,27 +225,8 @@
             </div>
             <div class="column">
               <section class="welcome" id="new-view">
-                <h1 data-i18n>新建会话</h1>
-                <label for="project-select" id="project-label" data-i18n>工作目录</label>
-                <button class="picker-trigger" id="project-select" type="button" data-label="project-label"
-                  aria-haspopup="dialog" aria-controls="destination-picker" aria-expanded="false" aria-labelledby="project-label project-value">
-                  <span class="folder-mark" aria-hidden="true"></span><span id="project-value" data-i18n>选择项目或文件夹</span>
-                  <span class="chevron" aria-hidden="true"></span>
-                </button>
-                <div id="project-root-row" hidden>
-                  <label for="project-root" id="root-label" data-i18n>项目文件夹</label>
-                  <button class="picker-trigger" id="project-root" type="button" data-label="root-label"
-                    aria-haspopup="dialog" aria-controls="destination-picker" aria-expanded="false" aria-labelledby="root-label root-value">
-                    <span class="folder-mark" aria-hidden="true"></span><span id="root-value"></span>
-                    <span class="chevron" aria-hidden="true"></span>
-                  </button>
-                </div>
-                <div id="custom-project" hidden>
-                  <label for="directory" data-i18n>电脑上的文件夹路径</label>
-                  <input id="directory" placeholder="输入文件夹路径" spellcheck="false" data-i18n-attrs="placeholder">
-                </div>
-                <h2 id="engine-heading" data-i18n>引擎</h2>
-                <div class="engine-grid" id="new-engines" role="group" aria-labelledby="engine-heading"></div>
+                <img src="/icons/192.png" width="52" height="52" alt="">
+                <h1 id="welcome-greeting"></h1>
               </section>
               <p class="notice" id="history-notice" role="status" hidden></p>
               <div class="messages" id="messages"></div>
@@ -247,16 +245,19 @@
           </div>
         </div>
       </div>
+      <div class="composer-effort-wave" aria-hidden="true">
+        <span></span><span></span><span></span>
+      </div>
       <div class="composer-wrap" id="composer-wrap">
-        <section class="message-queue" id="message-queue" aria-labelledby="message-queue-title" hidden>
+        <section class="message-queue" id="message-queue" data-naro-glass-card aria-labelledby="message-queue-title" hidden>
           <h2 id="message-queue-title" data-i18n>发送队列</h2>
           <ul id="pending-messages"></ul>
         </section>
         <div class="agent-overview" id="agent-overview" hidden>
           <button class="agent-pill" id="agent-toggle" type="button" aria-expanded="false" aria-controls="agent-popover">
-            <span class="agent-pill-surface"><svg class="agent-mark" aria-hidden="true"><use href="#agent-symbol"/></svg><span id="agent-count"></span></span>
+            <span class="agent-pill-surface" id="agent-badge" data-naro-glass-button><svg class="agent-mark" aria-hidden="true"><use href="#agent-symbol"/></svg><span id="agent-count"></span></span>
           </button>
-          <section class="agent-popover" id="agent-popover" aria-labelledby="agent-popover-title" hidden>
+          <section class="agent-popover" id="agent-popover" data-naro-glass-card aria-labelledby="agent-popover-title" hidden>
             <h2 id="agent-popover-title" data-i18n>智能体</h2>
             <ul class="agent-list" id="agent-overview-list"></ul>
           </section>
@@ -284,15 +285,28 @@
           </div>
           <div class="compose-actions">
             <input id="image-files" type="file" accept="image/png,image/jpeg,image/gif,image/webp,.png,.jpg,.jpeg,.gif,.webp" multiple hidden>
-            <button class="image-button" id="add-images" type="button" aria-label="添加图片" title="添加图片" data-i18n-attrs="aria-label title">
+            <button class="image-button" id="add-images" type="button" aria-label="添加图片" title="添加图片" data-i18n-attrs="aria-label title" hidden>
               <span class="plus-mark" aria-hidden="true"></span><span class="image-label" data-i18n>图片</span>
             </button>
+            <button class="image-button" id="compose-tools" data-naro-glass-button type="button" aria-label="附件与会话配置" title="附件与会话配置"
+              aria-controls="compose-tools-panel" aria-expanded="false" data-i18n-attrs="aria-label title">
+              <span class="plus-mark" aria-hidden="true"></span>
+            </button>
+            <section class="model-panel compose-tools-panel" id="compose-tools-panel" role="group"
+              aria-label="附件与会话配置" data-i18n-attrs="aria-label" data-naro-glass-card hidden>
+              <div class="model-panel-scroll">
+                <button class="compose-tool-option" id="draft-add-images" type="button" data-i18n>添加图片</button>
+                <button class="compose-tool-option" id="open-draft-directory" type="button" data-i18n>工作目录</button>
+              </div>
+            </section>
             <button class="permission-trigger" id="permissions" type="button" aria-label="权限" aria-haspopup="dialog" aria-controls="permission-panel" aria-expanded="false" hidden data-i18n-attrs="aria-label">
               <span class="model-status-icon" id="permission-icon" aria-hidden="true"></span>
             </button>
-            <section class="model-panel permission-panel" id="permission-panel" role="dialog" aria-labelledby="permission-heading" hidden>
-              <div class="model-panel-header"><h2 id="permission-heading" data-i18n>权限</h2></div>
-              <div id="permission-options" class="model-options"></div>
+            <section class="model-panel permission-panel" id="permission-panel" data-naro-glass-card role="dialog" aria-labelledby="permission-heading" hidden>
+              <div class="model-panel-scroll">
+                <div class="model-panel-header"><h2 id="permission-heading" data-i18n>权限</h2></div>
+                <div id="permission-options" class="model-options"></div>
+              </div>
             </section>
             <button class="smart-team-trigger" id="collaboration-configure" type="button" aria-haspopup="dialog" aria-controls="collaboration-dialog" aria-pressed="true" aria-label="智能编排" title="智能编排" hidden>
               <svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7" cy="6.5" r="2.5"/><path d="M2.5 15.5v-1a4.5 4.5 0 0 1 9 0v1M13.2 4.2a2.4 2.4 0 0 1 0 4.6M14.7 10.3a4.2 4.2 0 0 1 2.8 4v1.2"/></svg>
@@ -304,22 +318,24 @@
                 <path d="M9.5 1.5 3.9 9h3.6l-1 5.5 6.1-8H9z"/>
               </svg>
             </button>
-            <button class="model-trigger" id="models" type="button" aria-label="模型设置" aria-haspopup="dialog" aria-controls="model-panel" aria-expanded="false" data-i18n-attrs="aria-label">
+            <button class="model-trigger" id="models" data-naro-glass-button type="button" aria-label="模型设置" aria-haspopup="dialog" aria-controls="model-panel" aria-expanded="false" data-i18n-attrs="aria-label">
               <span id="model-summary" data-i18n>选择模型</span>
               <span class="chevron" aria-hidden="true"></span>
             </button>
-            <section class="model-panel" id="model-panel" role="dialog" aria-labelledby="model-heading" hidden>
-              <div class="model-panel-header">
-                <h2 id="model-heading" data-i18n>模型设置</h2>
-                <button class="icon refresh-button refresh-models" type="button" id="refresh-models" aria-label="刷新模型" title="刷新模型" data-i18n-attrs="aria-label title">
-                  <svg class="refresh-mark" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M16.5 8a6.8 6.8 0 0 0-11.3-2.8L3.5 7M3.5 3.5V7H7M3.5 12a6.8 6.8 0 0 0 11.3 2.8l1.7-1.8M16.5 16.5V13H13"/>
-                  </svg>
-                </button>
+            <section class="model-panel" id="model-panel" data-naro-glass-card role="dialog" aria-labelledby="model-heading" hidden>
+              <div class="model-panel-scroll">
+                <div class="model-panel-header">
+                  <h2 id="model-heading" data-i18n>模型设置</h2>
+                  <button class="icon refresh-button refresh-models" type="button" id="refresh-models" aria-label="刷新模型" title="刷新模型" data-i18n-attrs="aria-label title">
+                    <svg class="refresh-mark" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M16.5 8a6.8 6.8 0 0 0-11.3-2.8L3.5 7M3.5 3.5V7H7M3.5 12a6.8 6.8 0 0 0 11.3 2.8l1.7-1.8M16.5 16.5V13H13"/>
+                    </svg>
+                  </button>
+                </div>
+                <div id="model-options" class="model-options"></div>
               </div>
-              <div id="model-options" class="model-options"></div>
             </section>
-            <button class="primary compose-action" id="compose-action" type="submit" disabled>
+            <button class="primary compose-action" id="compose-action" data-naro-glass-button="primary" type="submit" disabled>
               <span class="send-mark" id="compose-action-icon" aria-hidden="true"></span><span id="compose-action-label" data-i18n>发送</span>
             </button>
           </div>
@@ -329,9 +345,9 @@
     </main>
     <main class="quota-page" id="quota-page" aria-labelledby="quota-heading" hidden>
       <header class="topbar page-topbar">
-        <button class="page-back" id="back-quota" type="button"><span class="chevron" aria-hidden="true"></span><span data-i18n>返回会话</span></button>
+        <button class="page-back" id="back-quota" data-naro-glass-button type="button"><span class="chevron" aria-hidden="true"></span><span data-i18n>返回会话</span></button>
         <h1 id="quota-heading" tabindex="-1" data-i18n>用量</h1>
-        <button class="icon refresh-button" id="refresh-quota" type="button" aria-label="刷新用量" title="刷新用量">
+        <button class="icon refresh-button" id="refresh-quota" data-naro-glass-button type="button" aria-label="刷新用量" title="刷新用量">
           <svg class="refresh-mark" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M16.5 8a6.8 6.8 0 0 0-11.3-2.8L3.5 7M3.5 3.5V7H7M3.5 12a6.8 6.8 0 0 0 11.3 2.8l1.7-1.8M16.5 16.5V13H13"/>
           </svg>
@@ -339,11 +355,11 @@
       </header>
       <div class="quota-scroll" id="quota-scroll">
         <div class="quota-content">
-          <div class="usage-tabs" id="usage-tabs" role="group" aria-label="用量" data-i18n-attrs="aria-label">
-            <button class="provider-choice" type="button" data-usage-section="tokens" aria-controls="token-usage" aria-pressed="true" data-i18n>Token 用量</button>
-            <button class="provider-choice" type="button" data-usage-section="quota" aria-controls="account-quota" aria-pressed="false" data-i18n>账号额度</button>
+          <div class="usage-tabs" id="usage-tabs" role="tablist" aria-label="用量" data-i18n-attrs="aria-label">
+            <button class="provider-choice" id="shows-token-usage" type="button" role="tab" data-usage-section="tokens" aria-controls="token-usage" aria-selected="true"><span class="usage-tab-highlight" aria-hidden="true"></span><span data-i18n>Token 用量</span></button>
+            <button class="provider-choice" id="shows-account-quota" type="button" role="tab" data-usage-section="quota" aria-controls="account-quota" aria-selected="false" tabindex="-1"><span class="usage-tab-highlight" aria-hidden="true"></span><span data-i18n>账号额度</span></button>
           </div>
-          <div id="token-usage">
+          <div id="token-usage" role="tabpanel" aria-labelledby="shows-token-usage">
             <div class="engine-grid quota-engines" id="token-periods" role="group" aria-label="统计时段" data-i18n-attrs="aria-label">
               <button class="provider-choice" type="button" value="24h" aria-pressed="true" data-i18n>最近 24 小时</button>
               <button class="provider-choice" type="button" value="7d" aria-pressed="false" data-i18n>最近 7 天</button>
@@ -354,7 +370,7 @@
             <div class="token-details" id="token-details"></div>
             <p class="token-scope" data-i18n>统计所连接电脑上的 CLI 历史。输入含缓存读取和写入。</p>
           </div>
-          <div id="account-quota" hidden>
+          <div id="account-quota" role="tabpanel" aria-labelledby="shows-account-quota" hidden>
             <div class="engine-grid quota-engines" id="quota-engines" role="group" aria-label="选择额度引擎" data-i18n-attrs="aria-label"></div>
             <p class="token-scope" id="quota-updated" hidden></p>
             <p class="rail-notice" id="quota-status" role="status" hidden></p>
@@ -397,7 +413,7 @@
               <path d="M16.5 8a6.8 6.8 0 0 0-11.3-2.8L3.5 7M3.5 3.5V7H7M3.5 12a6.8 6.8 0 0 0 11.3 2.8l1.7-1.8M16.5 16.5V13H13"/>
             </svg>
           </button>
-          <button class="icon" id="git-close" type="button" aria-label="关闭 Git 面板" title="关闭 Git 面板" data-i18n-attrs="aria-label title"><span class="close-mark" aria-hidden="true"></span></button>
+          <button class="icon" id="git-close" data-naro-glass-button type="button" aria-label="关闭 Git 面板" title="关闭 Git 面板" data-i18n-attrs="aria-label title"><span class="close-mark" aria-hidden="true"></span></button>
         </div>
       </header>
       <div class="git-subbar">
@@ -420,7 +436,7 @@
 
   <main class="settings-page" id="settings-page" aria-labelledby="settings-page-heading" hidden>
     <header class="topbar page-topbar">
-      <button class="page-back" id="back-settings" type="button"><span class="chevron" aria-hidden="true"></span><span data-i18n>返回</span></button>
+      <button class="page-back" id="back-settings" data-naro-glass-button type="button"><span class="chevron" aria-hidden="true"></span><span data-i18n>返回</span></button>
       <h1 id="settings-page-heading" tabindex="-1" data-i18n>设置</h1>
     </header>
     <div class="settings-scroll" id="settings-scroll"></div>
@@ -428,7 +444,7 @@
   <dialog class="app-dialog" id="settings-dialog" aria-labelledby="settings-heading">
     <header class="picker-header">
       <h2 id="settings-heading" data-i18n>设置</h2>
-      <button class="icon" id="settings-close" type="button" aria-label="关闭" data-i18n-attrs="aria-label"><span class="close-mark" aria-hidden="true"></span></button>
+      <button class="icon" id="settings-close" data-naro-glass-button type="button" aria-label="关闭" data-i18n-attrs="aria-label"><span class="close-mark" aria-hidden="true"></span></button>
     </header>
     <div class="settings-content" id="settings-content">
       <section class="settings-group" aria-labelledby="general-settings-heading">
@@ -465,6 +481,56 @@
       </section>
       <section class="settings-group" aria-labelledby="conversation-settings-heading">
         <h3 id="conversation-settings-heading" data-i18n>会话</h3>
+        <div class="settings-field">
+          <label id="default-session-engine-label" for="default-session-engine" data-i18n>默认引擎</label>
+          <div class="settings-dropdown">
+            <button class="picker-trigger" id="default-session-engine" type="button" role="combobox" aria-expanded="false"
+              aria-controls="default-session-engine-options" aria-labelledby="default-session-engine-label" disabled>
+              <span id="default-session-engine-value" data-i18n>自动选择</span><span class="chevron" aria-hidden="true"></span>
+            </button>
+            <div class="settings-options" id="default-session-engine-options" role="listbox" aria-labelledby="default-session-engine-label" hidden>
+              <div class="picker-option" id="default-session-engine-automatic" role="option" data-value="" aria-selected="true" data-i18n>自动选择</div>
+              <div class="picker-option" id="default-session-engine-codex" role="option" data-value="codex" data-provider="codex" aria-selected="false">Codex</div>
+              <div class="picker-option" id="default-session-engine-claude" role="option" data-value="claude" data-provider="claude" aria-selected="false">Claude Code</div>
+              <div class="picker-option" id="default-session-engine-antigravity" role="option" data-value="antigravity" data-provider="antigravity" aria-selected="false">Antigravity</div>
+            </div>
+          </div>
+        </div>
+        <div class="settings-field">
+          <label id="default-session-model-label" for="default-session-model" data-i18n>引擎默认配置</label>
+          <div class="settings-dropdown">
+            <button class="picker-trigger" id="default-session-model" type="button" aria-expanded="false"
+              aria-controls="default-session-model-panel" aria-labelledby="default-session-model-label default-session-model-value"
+              aria-describedby="default-session-model-help" disabled>
+              <span id="default-session-model-value"></span><span class="chevron" aria-hidden="true"></span>
+            </button>
+          </div>
+          <div class="settings-model-panel" id="default-session-model-panel" hidden>
+            <div class="model-panel-header">
+              <h4 data-i18n>模型设置</h4>
+              <button class="icon refresh-button refresh-models" type="button" id="refresh-default-models" aria-label="刷新模型" title="刷新模型" data-i18n-attrs="aria-label title">
+                <svg class="refresh-mark" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M16.5 8a6.8 6.8 0 0 0-11.3-2.8L3.5 7M3.5 3.5V7H7M3.5 12a6.8 6.8 0 0 0 11.3 2.8l1.7-1.8M16.5 16.5V13H13"/>
+                </svg>
+              </button>
+            </div>
+            <div class="model-options" id="default-session-model-options"></div>
+          </div>
+          <p id="default-session-model-help" data-i18n>分别设置每个引擎的模型和思考强度。</p>
+        </div>
+        <div class="settings-field">
+          <label id="effort-display-label" for="effort-display" data-i18n>思考强度显示</label>
+          <div class="settings-dropdown">
+            <button class="picker-trigger" id="effort-display" type="button" role="combobox" aria-expanded="false"
+              aria-controls="effort-display-options" aria-labelledby="effort-display-label">
+              <span id="effort-display-value" data-i18n>颜色</span><span class="chevron" aria-hidden="true"></span>
+            </button>
+            <div class="settings-options" id="effort-display-options" role="listbox" aria-labelledby="effort-display-label" hidden>
+              <div class="picker-option" id="effort-display-color" role="option" data-value="color" aria-selected="true" data-i18n>颜色</div>
+              <div class="picker-option" id="effort-display-text" role="option" data-value="text" aria-selected="false" data-i18n>文字</div>
+            </div>
+          </div>
+        </div>
         <div class="settings-field">
           <label id="send-mode-label" for="send-mode" data-i18n>回复期间的发送方式</label>
           <div class="settings-dropdown">
@@ -544,7 +610,7 @@
           <div class="routing-classifier-grid">
             <div class="settings-field">
               <label for="routing-classifier-model" data-i18n>意图判断模型</label>
-              <select id="routing-classifier-model" class="model-select" aria-label="意图判断模型"></select>
+              <div id="routing-classifier-picker"></div>
               <p class="model-hint" data-i18n>独立于当前会话引擎，只根据最新消息、近期上下文和候选规则返回规则 ID 或无匹配。</p>
             </div>
             <div class="settings-field routing-timeout-field">
@@ -610,7 +676,7 @@
   <dialog class="app-dialog" id="device-dialog" aria-labelledby="device-heading">
     <header class="picker-header">
       <h2 id="device-heading" data-i18n>设备列表</h2>
-      <button class="icon" id="device-close" type="button" aria-label="关闭" data-i18n-attrs="aria-label"><span class="close-mark" aria-hidden="true"></span></button>
+      <button class="icon" id="device-close" data-naro-glass-button type="button" aria-label="关闭" data-i18n-attrs="aria-label"><span class="close-mark" aria-hidden="true"></span></button>
     </header>
     <button class="primary" id="device-scan" type="button" aria-haspopup="dialog" aria-controls="scan-dialog" data-i18n>扫码连接</button>
     <nav class="saved-devices" id="saved-devices" aria-label="设备列表" data-i18n-attrs="aria-label"></nav>
@@ -625,7 +691,7 @@
   <dialog class="app-dialog" id="scan-dialog" aria-labelledby="scan-heading">
     <header class="picker-header">
       <h2 id="scan-heading" data-i18n>扫码连接</h2>
-      <button class="icon" id="scan-close" type="button" aria-label="关闭" data-i18n-attrs="aria-label"><span class="close-mark" aria-hidden="true"></span></button>
+      <button class="icon" id="scan-close" data-naro-glass-button type="button" aria-label="关闭" data-i18n-attrs="aria-label"><span class="close-mark" aria-hidden="true"></span></button>
     </header>
     <div class="scan-preview" aria-hidden="true">
       <video id="scan-video" autoplay muted playsinline></video>
@@ -633,11 +699,37 @@
     </div>
     <p class="scan-status" id="scan-status" role="status"></p>
   </dialog>
-  <dialog class="destination-picker" id="destination-picker" aria-labelledby="picker-heading">
+  <dialog class="app-dialog draft-directory" id="draft-directory" aria-labelledby="draft-directory-heading">
+    <header class="picker-header">
+      <h2 id="draft-directory-heading" data-i18n>工作目录</h2>
+      <button class="icon" id="draft-directory-close" data-naro-glass-button type="button" aria-label="关闭" data-i18n-attrs="aria-label"><span class="close-mark" aria-hidden="true"></span></button>
+    </header>
+    <div>
+      <label for="project-select" id="project-label" data-i18n>项目或文件夹</label>
+      <button class="picker-trigger" id="project-select" type="button" data-naro-glass-button data-label="project-label"
+        aria-haspopup="dialog" aria-controls="destination-picker" aria-expanded="false" aria-labelledby="project-label project-value">
+        <span class="folder-mark" aria-hidden="true"></span><span id="project-value" data-i18n>选择项目或文件夹</span>
+        <span class="chevron" aria-hidden="true"></span>
+      </button>
+      <div id="project-root-row" hidden>
+        <label for="project-root" id="root-label" data-i18n>项目文件夹</label>
+        <button class="picker-trigger" id="project-root" type="button" data-naro-glass-button data-label="root-label"
+          aria-haspopup="dialog" aria-controls="destination-picker" aria-expanded="false" aria-labelledby="root-label root-value">
+          <span class="folder-mark" aria-hidden="true"></span><span id="root-value"></span>
+          <span class="chevron" aria-hidden="true"></span>
+        </button>
+      </div>
+      <div id="custom-project" hidden>
+        <label for="directory" data-i18n>电脑上的文件夹路径</label>
+        <input id="directory" placeholder="输入文件夹路径" spellcheck="false" data-i18n-attrs="placeholder">
+      </div>
+    </div>
+  </dialog>
+  <dialog class="destination-picker" id="destination-picker" data-naro-glass-card aria-labelledby="picker-heading">
     <div class="picker-body">
       <header class="picker-header">
         <h2 id="picker-heading"></h2>
-        <button class="icon" id="picker-close" type="button" aria-label="关闭" data-i18n-attrs="aria-label"><span class="close-mark" aria-hidden="true"></span></button>
+        <button class="icon" id="picker-close" data-naro-glass-button type="button" aria-label="关闭" data-i18n-attrs="aria-label"><span class="close-mark" aria-hidden="true"></span></button>
       </header>
       <div class="search-field picker-search" id="picker-search-row" hidden>
         <span class="search-mark" aria-hidden="true"></span>
@@ -669,9 +761,11 @@
       <div id="file-preview-content"></div>
     </div>
   </dialog>
-  <dialog class="session-menu" id="session-menu" aria-labelledby="session-menu-title">
-    <div class="session-menu-header"><h2 id="session-menu-title" data-i18n>会话</h2><button class="icon" id="session-menu-close" type="button" aria-label="关闭" data-i18n-attrs="aria-label">×</button></div>
-    <div class="session-menu-list" id="session-menu-list"></div>
+  <dialog class="session-menu" id="session-menu" data-naro-glass-card aria-labelledby="session-menu-title">
+    <div class="session-menu-scroll">
+      <div class="session-menu-header"><h2 id="session-menu-title" data-i18n>会话</h2><button class="icon" id="session-menu-close" type="button" data-naro-glass-button aria-label="关闭" data-i18n-attrs="aria-label">×</button></div>
+      <div class="session-menu-list" id="session-menu-list"></div>
+    </div>
   </dialog>
   <dialog class="app-dialog session-dialog" id="session-dialog" aria-labelledby="session-dialog-title">
     <form class="session-form" id="session-form">
@@ -688,7 +782,7 @@
         <h2 id="agent-detail-title" tabindex="-1"></h2>
         <p id="agent-detail-context"></p>
       </div>
-      <button class="icon" id="agent-detail-close" type="button" aria-label="关闭" data-i18n-attrs="aria-label"><span class="close-mark" aria-hidden="true"></span></button>
+      <button class="icon" id="agent-detail-close" data-naro-glass-button type="button" aria-label="关闭" data-i18n-attrs="aria-label"><span class="close-mark" aria-hidden="true"></span></button>
     </header>
     <div class="agent-detail-body" id="agent-detail-body">
       <div class="agent-detail-progress" id="agent-detail-progress"></div>

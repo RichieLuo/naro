@@ -446,3 +446,9 @@ pub(super) struct ParkedOutgoing {
     pub(super) submission: Option<uuid::Uuid>,
 }
 
+pub(super) struct LocalConversation {
+    pub(super) scope: ModelCatalogScope,
+    pub(super) folder: PathBuf,
+    pub(super) view: View,
+}
+

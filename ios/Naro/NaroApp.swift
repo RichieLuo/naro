@@ -5,6 +5,7 @@ import UIKit
 struct NaroApp: App {
     @AppStorage("naro.ios.language") private var language = NaroLanguage.chinese
     @AppStorage("naro.ios.appearance") private var appearance = NaroAppearance.system
+    @AppStorage("naro.ios.effort-display") private var effortDisplay = NaroEffortDisplay.color
     @AppStorage("naro.ios.send-mode") private var pendingBehavior = "queue"
     @Environment(\.scenePhase) private var scenePhase
     @State private var timeZone = TimeZone.current
@@ -33,13 +34,16 @@ struct NaroApp: App {
                 }
                 .navigationDestination(isPresented: $showSettings) {
                     NaroSettingsView(
-                        language: $language, appearance: $appearance, pendingBehavior: $pendingBehavior,
+                        language: $language, appearance: $appearance,
+                        effortDisplay: $effortDisplay, pendingBehavior: $pendingBehavior,
                         directory: directory
                     )
+                    .id(directory.client?.address)
                 }
             }
             .tint(Color("AccentColor"))
             .environment(\.naroLanguage, language)
+            .environment(\.naroEffortDisplay, effortDisplay)
             .environment(\.locale, language.locale)
             .environment(\.timeZone, timeZone)
             .preferredColorScheme(appearance.colorScheme)
@@ -130,3 +134,24 @@ enum NaroAppearance: String, CaseIterable, Identifiable {
     }
 }
 
+enum NaroEffortDisplay: String, CaseIterable {
+    case color, text
+
+    func title(_ language: NaroLanguage) -> String {
+        switch self {
+        case .color: language("颜色")
+        case .text: language("文字")
+        }
+    }
+}
+
+private struct NaroEffortDisplayKey: EnvironmentKey {
+    static let defaultValue = NaroEffortDisplay.color
+}
+
+extension EnvironmentValues {
+    var naroEffortDisplay: NaroEffortDisplay {
+        get { self[NaroEffortDisplayKey.self] }
+        set { self[NaroEffortDisplayKey.self] = newValue }
+    }
+}

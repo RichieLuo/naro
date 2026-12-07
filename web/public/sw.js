@@ -1,4 +1,4 @@
-const cacheName = "narolink-shell-v155";
+const cacheName = "narolink-shell-v178";
 const shell = [
   "/",
   "/theme.js",
@@ -28,6 +28,8 @@ const shell = [
   "/providers/antigravity.png",
   "/qr-worker.js",
   "/vendor/jsqr.js",
+  "/vendor/liquid-glass.css",
+  "/vendor/liquid-glass.js",
 ];
 self.addEventListener("install", event => {
   event.waitUntil(caches.open(cacheName).then(cache => cache.addAll(shell)).then(() => self.skipWaiting()));

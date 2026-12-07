@@ -41,7 +41,7 @@ struct ConnectedHome: View {
     @State private var sidebar: SessionSidebarPresentation
 
     private enum Route: String, Identifiable {
-        case destination, devices, usage, git, workspace
+        case devices, usage, git, workspace
         var id: Self { self }
     }
 
@@ -64,7 +64,8 @@ struct ConnectedHome: View {
         let inventory = saved?.inventory ?? SessionInventory(client: client)
         _inventory = State(initialValue: inventory)
         _sidebar = State(initialValue: SessionSidebarPresentation(inventory: inventory, open: directory.openingSessionsFor == client.address))
-        let destination = inventory.defaultDestination(provider: "codex")
+        let configured = NewSessionDefaults.load(for: client.address)
+        let destination = inventory.defaultDestination(provider: configured.engine ?? "codex")
         let target = saved?.target ?? ConversationTarget(
             id: UUID().uuidString, provider: destination.provider, cwd: destination.cwd, projectID: destination.projectID
         )
@@ -83,12 +84,12 @@ struct ConnectedHome: View {
             model: conversation, inventory: inventory, target: target, running: inventory.running, pendingBehavior: pendingBehavior,
             staged: $staged, refreshRevision: refreshRevision,
             showLatestRevision: showLatestRevision,
+            destination: destination,
             destinationTitle: projectTitle,
             canReadAttention: !sidebar.isOpen && route == nil && !settingsPresented,
             sidebarSwipeEnabled: !sidebar.isOpen && route == nil && !settingsPresented,
             onSidebarDrag: { sidebar.handleDrag($0, opening: true) },
-            onChooseDestination: { route = .destination },
-            onChooseProvider: changeProvider,
+            onChooseDestination: applyDestination,
             onSession: { session in
                 inventory.remember(SessionDestination(
                     provider: conversation.destination.provider,
@@ -222,6 +223,7 @@ struct ConnectedHome: View {
     private var sidebarOverlay: some View {
         SessionSidebarOverlay(sidebar: SessionSidebar(
             inventory: inventory, directory: directory, current: effective, presentation: sidebar,
+            currentBusy: context.busy || conversation.submitting,
             onClose: { setSidebar(open: false, feedback: true) },
             onSelect: { choice in
                 if choice.turnID == nil, choice.searchTerm == nil,
@@ -235,6 +237,7 @@ struct ConnectedHome: View {
                 startNew(destination)
                 setSidebar(open: false)
             },
+            onSessionAction: handleSessionAction,
             onUsage: { openSidebarTool(.usage) },
             onSettings: openSettings,
             onDevices: { openSidebarTool(.devices) }
@@ -262,11 +265,12 @@ struct ConnectedHome: View {
     private var effective: ConversationTarget {
         var selection = target
         selection.provider = conversation.destination.provider
-        selection.sessionID = context.sessionID ?? target.sessionID
+        selection.sessionID = conversation.sessionID ?? target.sessionID
         if !context.cwd.isEmpty { selection.cwd = context.cwd }
         selection.projectID = context.session?["project_id"].optionalString ?? target.projectID
         let indexedTitle = selection.sessionID.flatMap { inventory.session(provider: selection.provider, id: $0)?.target.title }
-        selection.title = renamedTitle ?? indexedTitle ?? context.session?["title"].optionalString ?? target.title
+        selection.title = renamedTitle ?? indexedTitle ?? context.session?["title"].optionalString
+            ?? conversation.localConversationTitle ?? target.title
         return selection
     }
 
@@ -368,7 +372,8 @@ struct ConnectedHome: View {
     }
 
     private var header: some View {
-        let isDraft = effective.sessionID == nil && !context.busy && !target.id.hasPrefix("run:")
+        let isDraft = effective.sessionID == nil && conversation.localConversationTitle == nil
+            && !context.busy && !target.id.hasPrefix("run:")
         let engine = SessionInventory.providerName(effective.provider)
         let title = isDraft || effective.sessionID == nil && effective.title.isEmpty
             ? "Naro"
@@ -383,11 +388,14 @@ struct ConnectedHome: View {
                 .accessibilityAddTraits(.isHeader)
                 .accessibilityIdentifier("home.title")
             if !isDraft {
-                Text(detail)
-                    .font(.caption)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .foregroundStyle(palette.muted)
+                HStack(spacing: 4) {
+                    ProviderLogo(provider: effective.provider, size: 11)
+                    Text(detail)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .font(.caption)
+                .foregroundStyle(palette.muted)
             }
         }
         .frame(minWidth: 0, maxWidth: .infinity, minHeight: 44, alignment: .leading)
@@ -396,14 +404,6 @@ struct ConnectedHome: View {
 
     @ViewBuilder private func sheet(_ route: Route) -> some View {
         switch route {
-        case .destination:
-            SessionDestinationPicker(inventory: inventory, selection: destination) { next in
-                if effective.sessionID == nil && !context.busy {
-                    applyDestination(next)
-                } else {
-                    startNew(next)
-                }
-            }
         case .devices:
             DeviceList(directory: directory)
         case .usage:
@@ -428,13 +428,15 @@ struct ConnectedHome: View {
     }
 
     private func startNew(_ destination: SessionDestination) {
+        let configured = NewSessionDefaults.load(for: client.address)
+        let provider = configured.engine ?? destination.provider
         inventory.remember(destination)
         context = ConversationContext()
         archived = false
         renamedTitle = nil
         staged = nil
         openConversation(ConversationTarget(
-            id: UUID().uuidString, provider: destination.provider, cwd: destination.cwd, projectID: destination.projectID
+            id: UUID().uuidString, provider: provider, cwd: destination.cwd, projectID: destination.projectID
         ))
     }
 
@@ -442,7 +444,8 @@ struct ConnectedHome: View {
         _ target: ConversationTarget, client: NaroClient, directory: DeviceDirectory,
         inventory: SessionInventory, liveActivities: ConversationLiveActivities
     ) -> ConversationModel {
-        ConversationModel(client: client, target: target, onChange: { await inventory.poll() }, onLiveActivity: { [weak directory] event in
+        ConversationModel(client: client, target: target, inventory: inventory,
+                          onChange: { [weak inventory] in await inventory?.poll() }, onLiveActivity: { [weak directory] event in
             let hostName = directory?.devices.first { $0.address == client.address }?.name
             liveActivities.handle(event, client: client, hostName: hostName)
         }) {
@@ -453,6 +456,7 @@ struct ConnectedHome: View {
 
     private func openConversation(_ next: ConversationTarget) {
         func matches(_ model: ConversationModel) -> Bool {
+            if next.id == model.destination.id { return true }
             if let id = next.sessionID, !id.isEmpty, id == model.sessionID { return true }
             return model.destination.provider == next.provider
                 && (next.initialRunID.map { $0 == model.runID } ?? false)
@@ -461,7 +465,7 @@ struct ConnectedHome: View {
             target = next
             return
         }
-        let cached = recentConversations.last(where: matches)
+        let cached = inventory.localConversation(for: next) ?? recentConversations.last(where: matches)
         recentConversations.removeAll(where: matches)
         if conversation.sessionID != nil || conversation.runID != nil || conversation.submitting {
             recentConversations.append(conversation)
@@ -473,23 +477,12 @@ struct ConnectedHome: View {
         target = next
     }
 
-    private func changeProvider(_ provider: String) {
-        guard effective.sessionID == nil, !context.busy, provider != effective.provider else { return }
-        let current = destination
-        let project = current.projectID ?? inventory.uniqueProject(for: current.cwd)?.id
-        applyDestination(SessionDestination(provider: provider, cwd: current.cwd, projectID: project))
-    }
-
     private func applyDestination(_ next: SessionDestination) {
+        guard conversation.newConversation else { return }
         inventory.remember(next)
         var updated = target
-        updated.provider = next.provider
         updated.cwd = next.cwd
         updated.projectID = next.projectID
-        if updated == target {
-            conversation.setDestination(updated)
-            Task { await conversation.load() }
-        }
         target = updated
     }
 
@@ -508,17 +501,38 @@ struct ConnectedHome: View {
     }
 
     private var sessionMenu: some View {
-        SessionActionsMenu(
-            client: client, inventory: inventory, target: effective, archived: archived,
-            busy: context.busy || inventory.isNativeBusy(effective), context: context.usage,
-            onSelect: select, onNew: startNew,
-            onRename: { renamedTitle = $0 },
-            onArchiveChange: { archived = $0 },
+        let current = effective
+        let indexed = current.sessionID.flatMap { inventory.session(provider: current.provider, id: $0) }
+        return SessionActionsMenu(
+            inventory: inventory, target: current, archived: indexed?.archived ?? archived,
+            busy: context.busy || conversation.submitting, context: context.usage,
+            onAction: handleSessionAction,
             onCommand: { staged = ConversationStaging(prompt: $0) },
             onSetup: { staged = ConversationStaging(showSetup: true) },
-            onRefresh: { refreshRevision += 1 },
-            onNotice: { notice = $0 },
             onWorkspace: { route = .workspace }
         )
+    }
+
+    private func handleSessionAction(_ session: ConversationTarget, _ kind: SessionActionKind, _ result: JSON) {
+        guard let id = session.sessionID else { return }
+        let selected = effective.sessionID == id
+        switch kind {
+        case .rename:
+            if selected { renamedTitle = result["title"].optionalString }
+            notice = language("会话名称已更新")
+        case .archive, .delete:
+            if selected {
+                startNew(SessionDestination(provider: session.provider, cwd: session.cwd, projectID: session.projectID))
+            }
+            if kind == .delete {
+                recentConversations.removeAll { $0.sessionID == id }
+            }
+            notice = language(kind == .archive ? "会话已归档" : "会话已删除")
+        case .unarchive:
+            if selected { archived = false }
+            notice = language("会话已恢复")
+        case .context:
+            break
+        }
     }
 }

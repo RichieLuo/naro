@@ -825,6 +825,8 @@ struct ConversationImageStrip: View {
             }
         }
         .scrollIndicators(.hidden)
+        // Keep the transcript's sidebar swipe available when the thumbnails fit.
+        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
         .defaultScrollAnchor(anchor)
     }
 }

@@ -62,6 +62,9 @@ internal class Preferences(context: Context) {
     var appearance by mutableStateOf(store.getString("appearance", "system") ?: "system")
         private set
 
+    var effortDisplay by mutableStateOf(store.getString("effortDisplay", "color") ?: "color")
+        private set
+
     var sendMode by mutableStateOf(store.getString("sendMode", "queue") ?: "queue")
         private set
 
@@ -69,6 +72,7 @@ internal class Preferences(context: Context) {
         when (key) {
             "language" -> language = value
             "appearance" -> appearance = value
+            "effortDisplay" -> effortDisplay = value
             "sendMode" -> sendMode = value
         }
         store.edit().putString(key, value).apply()

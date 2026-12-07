@@ -26,6 +26,7 @@ internal fun ChatChoice(
     text: String,
     selected: Boolean = false,
     sub: String = "",
+    engine: String = "",
     onClick: () -> Unit,
 ) {
     val p = NaroTheme.colors
@@ -38,6 +39,8 @@ internal fun ChatChoice(
             .heightIn(min = 25.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        if (engine in chatEngines)
+            EngineLogo(engine, Modifier.padding(end = 7.dp), contentDescription = chatEngine(engine))
         Column(Modifier.weight(1f)) {
             ChatLabel(text, 14, selected)
             if (sub.isNotEmpty()) ChatLabel(sub, 12, color = p.muted)
@@ -48,63 +51,66 @@ internal fun ChatChoice(
 
 @Composable
 internal fun ChatModels(s: ChatState) {
-    val p = NaroTheme.colors
     val jobs = rememberCoroutineScope()
-    var choose by remember { mutableStateOf(false) }
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        ChatLabel(tr("模型设置"), 16, true, modifier = Modifier.weight(1f))
-        ChatGlyph("refresh", tr("刷新模型")) { jobs.launch { s.loadCatalog(false) } }
+    ChatModelPicker(
+        s.provider, s.catalog, s.selectedModel, s::chooseProvider,
+        onModel = { if (it != null) s.chooseModel(it) },
+        onRefresh = { jobs.launch { s.loadCatalog(false) } },
+        missing = s.needsModelReselect,
+    )
+    val efforts = s.choice.availableChatEfforts()
+    if (efforts.isNotEmpty()) {
+        HorizontalDivider(color = NaroTheme.colors.line)
+        ChatEffortControl(efforts, s.effectiveEffort, s::chooseEffort)
     }
-    ChatLabel(tr("引擎"), 13, true, p.muted)
-    ChatEnginePicker(s.provider, onSelect = s::chooseProvider)
-    if (s.models.isNotEmpty()) {
+}
+
+@Composable
+internal fun ChatModelPicker(
+    provider: String,
+    catalog: JSONObject?,
+    selected: String,
+    onProvider: (String) -> Unit,
+    onModel: (String?) -> Unit,
+    onRefresh: () -> Unit,
+    automatic: Boolean = false,
+    loading: Boolean = false,
+    error: String = "",
+    missing: String = "",
+) {
+    val p = NaroTheme.colors
+    val models = catalog.availableChatModels()
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        if (automatic) ChatLabel(tr("引擎"), 13, true, p.muted, Modifier.weight(1f))
+        else ChatLabel(tr("模型设置"), 16, true, modifier = Modifier.weight(1f))
+        ChatGlyph("refresh", tr("刷新模型"), enabled = !loading, onClick = onRefresh)
+    }
+    if (!automatic) ChatLabel(tr("引擎"), 13, true, p.muted)
+    EngineSegments(provider, onSelect = onProvider)
+    if (error.isNotEmpty()) ChatLabel(tr(error), 13, color = p.danger)
+    val unavailable = missing.ifBlank {
+        selected.takeIf { automatic && catalog != null && models.none { row -> row.s("id") == selected } }.orEmpty()
+    }
+    if (unavailable.isNotEmpty()) {
+        ChatLabel(
+            tr("模型「{model}」当前不可用，请重新选择模型。").replace("{model}", unavailable),
+            13, color = p.danger,
+        )
+    }
+    if (models.isNotEmpty() || automatic) {
         ChatLabel(tr("模型"), 13, true, p.muted)
-        Box {
-            Row(
-                Modifier.fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(p.tint)
-                    .clickable { choose = true }
-                    .padding(12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                ChatLabel(
-                    s.choice.s("label").ifBlank { s.selectedModel.ifBlank { tr("选择模型") } },
-                    14,
-                    true,
-                    modifier = Modifier.weight(1f),
-                )
-                ChatIcon("down", p.accent, 14.dp)
-            }
-            DropdownMenu(
-                choose,
-                { choose = false },
-                containerColor = p.paper,
-                modifier = Modifier.heightIn(max = 360.dp),
-            ) {
-                s.models.forEach { row ->
-                    DropdownMenuItem(
-                        text = {
-                            ChatLabel(
-                                row.s("label").ifBlank { row.s("id") },
-                                14,
-                                s.selectedModel == row.s("id"),
-                            )
-                        },
-                        onClick = {
-                            s.chooseModel(row.s("id"))
-                            choose = false
-                        },
-                    )
-                }
+        val choices = buildList {
+            if (automatic) add("" to tr("自动选择"))
+            models.forEach { row ->
+                val id = row.s("id")
+                add(id to row.s("label").ifBlank { id })
             }
         }
-    }
-    val efforts =
-        s.choice.rows("reasoning_efforts").filter { it.s("id").isNotEmpty() }.distinctBy { it.s("id") }
-    if (efforts.isNotEmpty()) {
-        HorizontalDivider(color = p.line)
-        ChatEffortControl(efforts, s.effectiveEffort, s::chooseEffort)
+        key(provider) {
+            SettingsDropdown(selected, choices, placeholder = tr("选择模型")) { id ->
+                onModel(id.takeIf(String::isNotEmpty))
+            }
+        }
     }
 }
 
@@ -169,7 +175,6 @@ internal fun ChatSheet(
 
 @Composable
 internal fun ChatDestination(s: ChatState, dismiss: () -> Unit) {
-    var engine by remember { mutableStateOf(s.provider) }
     var path by remember { mutableStateOf(s.cwd) }
     var project by remember { mutableStateOf(s.project) }
     var browse by remember { mutableStateOf(false) }
@@ -201,19 +206,14 @@ internal fun ChatDestination(s: ChatState, dismiss: () -> Unit) {
     }
     val p = NaroTheme.colors
     ChatSheet(
-        tr("新建会话"),
+        tr("工作目录"),
         dismiss,
         tr("完成", "Done", "完了"),
         {
-            s.chooseProvider(engine)
             s.destination(path.trim(), project)
             dismiss()
         },
     ) {
-        ChatLabel(tr("引擎"), 13, true, p.muted)
-        ChatEnginePicker(engine) {
-            engine = it
-        }
         ChatLabel(tr("项目或文件夹"), 13, true, p.muted)
         OutlinedTextField(
             path,
@@ -346,9 +346,14 @@ private fun ChatBrowse(
 @Composable
 internal fun ChatSetup(s: ChatState, dismiss: () -> Unit) {
     val p = NaroTheme.colors
+    var choosingDestination by remember { mutableStateOf(false) }
     var browse by remember { mutableStateOf("") }
     var availableAgents by remember { mutableStateOf(emptyList<JSONObject>()) }
     var agentError by remember { mutableStateOf("") }
+    if (choosingDestination) {
+        ChatDestination(s) { choosingDestination = false }
+        return
+    }
     if (browse.isNotBlank()) {
         ChatBrowse(s, s.cwd, browse == "dir", { browse = "" }) { path ->
             if (browse == "dir")
@@ -368,6 +373,11 @@ internal fun ChatSetup(s: ChatState, dismiss: () -> Unit) {
             }
     }
     ChatSheet(tr("会话配置"), dismiss, tr("完成", "Done", "完了"), dismiss) {
+        if (s.fresh && s.localCreatedAt == 0L) {
+            ChatChoice(tr("工作目录"), sub = s.cwd.ifBlank { tr("选择项目或文件夹") }) {
+                choosingDestination = true
+            }
+        }
         listOf(true, false).forEach { dir ->
             ChatLabel(tr(if (dir) "附加目录" else "文件上下文"), 13, true, p.muted)
             (if (dir) s.setupDirectories else s.setupFiles).forEach { path ->
@@ -415,12 +425,25 @@ internal fun ChatAgents(s: ChatState, agents: List<JSONObject>) {
     ChatLabel(tr("智能体"), 16, true)
     var detail by remember { mutableStateOf<JSONObject?>(null) }
     agents.forEach { a ->
-        ChatChoice(a.s("name").ifBlank { a.s("id") }, sub = a.s("status")) { detail = a }
+        ChatChoice(a.s("name").ifBlank { a.s("id") }, sub = a.s("status"), engine = a.s("provider")) {
+            detail = a
+        }
     }
     detail?.let { a ->
         ChatSheet(a.s("name").ifBlank { tr("智能体") }, { detail = null }) {
             listOf("description", "status", "provider", "model", "last_message", "result")
-                .forEach { key -> a.s(key).takeIf { it.isNotEmpty() }?.let { ChatLabel(it) } }
+                .forEach { key ->
+                    val value = a.s(key)
+                    if (value.isNotEmpty()) {
+                        if (key == "provider") Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            EngineLogo(value)
+                            ChatLabel(chatEngine(value))
+                        } else ChatLabel(value)
+                    }
+                }
         }
     }
 }

@@ -62,6 +62,7 @@ pub(super) struct RoutingImportDialog {
 #[derive(Default)]
 pub(super) struct SettingsPage {
     pub(super) tab: ui::SettingsTab,
+    pub(super) default_model_provider: Option<Provider>,
     pub(super) remote_file_access: bool,
     pub(super) remote_file_access_error: Option<String>,
     pub(super) remote_git_access: bool,
@@ -84,6 +85,18 @@ pub(super) struct SettingsPage {
     pub(super) routing_editing_custom_rule: Option<usize>,
     pub(super) routing_custom_label: String,
     pub(super) routing_custom_desc: String,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct LegacySessionModel {
+    pub(super) provider: Provider,
+    pub(super) model: String,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+pub(super) struct NewSessionDefaults {
+    pub(super) engine: Option<Provider>,
+    pub(super) models: HashMap<Provider, ModelSelection>,
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -220,6 +233,7 @@ pub(super) enum ActionBody {
         content: crate::service::task_share::ShareContent,
     },
     TurnSettings(StartupDraft),
+    DraftDirectory(String),
 }
 
 impl ActionBody {
@@ -232,6 +246,7 @@ impl ActionBody {
             Self::Context => "上下文用量",
             Self::TaskShare { .. } => "任务分享",
             Self::TurnSettings(_) => "本轮设置",
+            Self::DraftDirectory(_) => "工作目录",
         }
     }
 }
@@ -358,6 +373,7 @@ impl ConversationTabs {
 }
 
 pub(super) struct View {
+    welcome_greeting: Option<usize>,
     pub(super) provider: Provider,
     pub(super) target_provider: Provider,
     pub(super) target_provider_explicit: bool,
@@ -370,6 +386,7 @@ pub(super) struct View {
     pub(super) project_id: Option<String>,
     pub(super) session: Option<NaroConversation>,
     pub(super) id: Option<String>,
+    pub(super) local_id: Option<uuid::Uuid>,
     pub(super) run: Option<String>,
     pub(super) snapshot: Option<Snapshot>,
     pub(super) finished_turn_elapsed_ms: Option<u64>,
@@ -510,6 +527,7 @@ impl SendFailure {
 impl View {
     pub(super) fn new(provider: Provider) -> Self {
         Self {
+            welcome_greeting: None,
             provider,
             target_provider: provider,
             target_provider_explicit: false,
@@ -522,6 +540,7 @@ impl View {
             project_id: None,
             session: None,
             id: None,
+            local_id: None,
             run: None,
             snapshot: None,
             finished_turn_elapsed_ms: None,
@@ -590,10 +609,42 @@ impl View {
 
     pub(super) fn is_new(&self) -> bool {
         self.id.is_none()
+            && self.local_id.is_none()
             && self.run.is_none()
             && self.snapshot.is_none()
             && self.attention_run.is_none()
             && !self.pending()
+    }
+
+    pub(super) fn welcome_greeting(&mut self, next: &mut usize) -> &'static str {
+        const GREETINGS: [&str; 20] = [
+            "想让什么跑起来？",
+            "来，把点子做成第一版。",
+            "卡住了？一起看看。",
+            "给我一句话，我们开工。",
+            "有个大胆的想法？说来听听。",
+            "这次想从哪儿落笔？",
+            "最棘手的是哪一块？",
+            "遇到报错了？从第一行看起。",
+            "哪段代码值得再读一遍？",
+            "换个写法试试？",
+            "有张草图？一起做成原型。",
+            "哪一步慢了？一起找原因。",
+            "哪件重复的事可以自动做？",
+            "先试个最小的办法。",
+            "把需求摊开，我们理一理。",
+            "要不要先写个测试？",
+            "从你最想改的那处开始。",
+            "想给项目添点什么？",
+            "有个猜想？来验证一下。",
+            "把没做完的接着做吧。",
+        ];
+        let index = *self.welcome_greeting.get_or_insert_with(|| {
+            let index = *next % GREETINGS.len();
+            *next = (index + 1) % GREETINGS.len();
+            index
+        });
+        GREETINGS[index]
     }
 
     pub(super) fn visible_attention_read(&self, entry: &SessionAttention) -> AttentionRead {
@@ -619,6 +670,25 @@ impl View {
                 })
                 .map(|error| error.run_id.clone()),
         }
+    }
+
+    pub(super) fn select_initial_model(&mut self, catalog: &ModelCatalog) {
+        if let Some(saved) = self.selection.model.clone()
+            && !catalog.models.iter().any(|model| model.id == saved)
+        {
+            self.needs_model_reselect = Some(saved);
+            self.selection = ModelSelection::default();
+        } else {
+            self.selection.retain_supported(catalog);
+        }
+    }
+
+    pub(super) fn new_draft(provider: Provider, configured: Option<&NewSessionDefaults>) -> Self {
+        let mut view = Self::new(configured.and_then(|defaults| defaults.engine).unwrap_or(provider));
+        if let Some(model) = configured.and_then(|defaults| defaults.models.get(&view.target_provider)) {
+            view.selection = model.clone();
+        }
+        view
     }
 
     pub(super) fn selected_model<'a>(&'a self, catalog: Option<&'a ModelCatalog>) -> Option<&'a str> {
@@ -802,6 +872,25 @@ impl View {
         self.attention_run = None;
         self.unavailable_attention_reply = None;
         true
+    }
+
+    pub(super) fn observe_local_submission(
+        &mut self,
+        run: &RunSummary,
+    ) -> Option<(Provider, ModelOptions)> {
+        if self.local_id.is_none() || self.id.is_some() || run.conversation_id.is_empty() {
+            return None;
+        }
+        let message = self.outgoing.iter_mut().find(|message| {
+            Some(message.id) == run.client_message_id && !message.follow_up
+        })?;
+        message.accepted = true;
+        message.failure = None;
+        message.run = Some(run.id.clone());
+        let settings = (message.provider, message.options.clone());
+        self.track_run(run);
+        self.title = Some(run.title.clone());
+        Some(settings)
     }
 
     pub(super) fn has_draft(&self) -> bool {

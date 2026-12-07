@@ -4,14 +4,18 @@ export function createModelsModule({
   activeRunProviderOf,
   activeTargetProvider,
   api,
+  bindDropdown,
   button,
   composerNotice,
   composerSettings,
+  createDropdown,
+  showEffortText,
   element,
   engines,
   isNewView,
   modelCatalogKey,
   modelPreferenceKey,
+  defaultSessionModelKey,
   notice,
   onCatalogChanged,
   onOpenRouting,
@@ -25,6 +29,7 @@ export function createModelsModule({
   sessionSpeedKey,
   sessionEffortKey,
   setText,
+  setProviderLogo,
   t,
   getView,
   getPaired,
@@ -39,6 +44,10 @@ export function createModelsModule({
   const modelErrors = new Map();
   let modelPanelKey = "";
   let permissionPanelKey = "";
+  let defaultPanelKey = "";
+  let defaultPickerEngine = null;
+  const defaultTrigger = $("default-session-model");
+  const defaultPanel = $("default-session-model-panel");
   let permissionWrite = Promise.resolve();
 
   function modelCatalog(value) {
@@ -81,16 +90,16 @@ export function createModelsModule({
     if (active) {
       // A manual refresh can join the startup comparison without issuing another read.
       if (refresh) modelLoading.add(id);
-      if (activeTargetProvider(getView()) === id) renderModels();
+      renderCatalogUsers(id);
       return active;
     }
     if (!refresh && (modelChecked.has(id) || Date.now() < (modelRetryAt.get(id) ?? 0))) {
-      if (activeTargetProvider(getView()) === id) renderModels();
+      renderCatalogUsers(id);
       return Promise.resolve();
     }
     if (refresh || !previous) modelLoading.add(id);
     modelErrors.delete(id);
-    if (activeTargetProvider(getView()) === id) renderModels();
+    renderCatalogUsers(id);
     let changed = false;
     // Force only the startup comparison and explicit refresh, never session/panel opens.
     const request = api("/models/" + id + "?settings=true&refresh=true", undefined,
@@ -108,25 +117,32 @@ export function createModelsModule({
         try { localStorage.setItem(modelCatalogKey(id), JSON.stringify(listing)); } catch {}
       }
       if (changed) onCatalogChanged();
-      if (!previous && activeTargetProvider(getView()) === id && (isNewView(getView()) || activeTargetProvider(getView()) !== getView().provider)) {
-        retainSupportedModelSelection(getView(), listing, activeTargetProvider(getView()) !== getView().provider);
+      const target = getView();
+      const changedEngine = id !== target.provider;
+      if (!previous && activeTargetProvider(target) === id && (isNewView(target) || changedEngine)) {
+        retainSupportedModelSelection(target, listing, changedEngine || target.model === target.initialDefaultModel);
       }
     }).catch(problem => {
       if (pending !== modelRequests) return;
       if (previous) modelChecked.add(id);
       else {
         modelRetryAt.set(id, Date.now() + modelRetryDelay);
-        if (activeTargetProvider(getView()) === id) modelErrors.set(id, problem.message);
+        modelErrors.set(id, problem.message);
       }
     }).finally(() => {
       pending.delete(id);
       if (pending === modelRequests) {
         const visibleLoading = modelLoading.delete(id);
-        if (activeTargetProvider(getView()) === id && (changed || visibleLoading || modelErrors.has(id))) renderModels();
+        if (changed || visibleLoading || modelErrors.has(id)) renderCatalogUsers(id);
       }
     });
     pending.set(id, request);
     return request;
+  }
+
+  function renderCatalogUsers(id) {
+    if (activeTargetProvider(getView()) === id) renderModels();
+    if (defaultPickerEngine === id || readNewSessionDefaults().engine === id) renderDefaultModelSettings();
   }
 
   function selectedModel(target, catalog) {
@@ -190,10 +206,14 @@ export function createModelsModule({
     } catch {}
   }
 
-  function restoreModelPreference(target, validateLoaded = false) {
+  function restoreModelPreference(target, validateLoaded = false, configured = null) {
     const engine = activeTargetProvider(target);
     let saved;
-    try { saved = JSON.parse(localStorage.getItem(modelPreferenceKey(engine))); } catch {}
+    if (configured) saved = configured;
+    else {
+      try { saved = JSON.parse(localStorage.getItem(modelPreferenceKey(engine))); } catch {}
+    }
+    target.initialDefaultModel = configured?.model ?? null;
     target.model = typeof saved?.model === "string" && saved.model ? saved.model : null;
     target.effort = null;
     if (target.model) {
@@ -352,6 +372,7 @@ export function createModelsModule({
     const open = composerSettings.find(([, panel]) => !panel.hidden);
     if (!open) return false;
     const [trigger, panel] = open;
+    if (panel === $("model-panel")) conversationModelPicker.close();
     panel.hidden = true;
     trigger.setAttribute("aria-expanded", "false");
     if (restoreFocus) trigger.focus();
@@ -386,11 +407,14 @@ export function createModelsModule({
     ["#322173", "#6450d6", "#ab9cf4"],
     ["#4c1687", "#8e2be4", "#c290f9"],
     ["#681580", "#af2deb", "#e0a0fb"],
+    ["#863300", "#e87518", "#ffc480"],
+    ["#890d3c", "#df3859", "#ff9a9f"],
   ];
 
   function effortPaletteIndex(id, index, count) {
-    const known = {none: 0, minimal: 0, low: 0, medium: 1, high: 2, xhigh: 3, max: 4};
-    return Object.hasOwn(known, id) ? known[id] : Math.round(Math.max(index, 0) / Math.max(count - 1, 1) * 4);
+    const known = {none: 0, minimal: 0, low: 0, medium: 1, high: 2, xhigh: 3, max: 4, ultra: 5, ultracode: 6};
+    const lastColor = effortPalettes.length - 1;
+    return Object.hasOwn(known, id) ? known[id] : Math.round(Math.max(index, 0) / Math.max(count - 1, 1) * lastColor);
   }
 
   function updateEffortSelection(section, selected, preview = false) {
@@ -572,11 +596,182 @@ export function createModelsModule({
     if (restore) section.querySelector('[aria-pressed="true"]')?.focus({preventScroll: true});
   }
 
+  function catalogChoices(catalog) {
+    return (catalog?.models || []).filter(model => model.id && model.id.toLowerCase() !== "default");
+  }
+
+  function renderEnginePicker(options, {
+    engine, problem, needsReselect, requireSelection, onEngine,
+  }) {
+    const engineSection = element("div", "", "model-section model-engine-section");
+    engineSection.append(element("h3", t("引擎")));
+    const engineList = element("div", "", "model-engine-list");
+    for (const option of providers) {
+      const choice = button(engines[option].label, "model-engine-choice", () => onEngine(option));
+      setProviderLogo(choice, option);
+      choice.dataset.engine = option;
+      choice.dataset.choice = "engine:" + option;
+      choice.setAttribute("aria-pressed", String(option === engine));
+      engineList.append(choice);
+    }
+    engineSection.append(engineList);
+    options.append(engineSection);
+    if (problem) options.append(element("p", t(problem), "model-hint model-error"));
+    if (needsReselect) {
+      options.append(element("p", t("模型「{model}」当前不可用，请重新选择模型。", {model: needsReselect}), "model-hint model-reselect"));
+    } else if (requireSelection) {
+      options.append(element("p", t("请重新选择模型"), "model-hint model-reselect"));
+    }
+  }
+
+  function createModelPicker(options, controlId, onModel, {automatic = false, viewport} = {}) {
+    const engineOptions = element("div", "", "model-options");
+    const section = element("div", "", "model-section model-list-section");
+    const label = element("h3");
+    label.id = controlId + "-label";
+    const choice = createDropdown(controlId, onModel, viewport);
+    choice.trigger.dataset.choice = "model";
+    choice.trigger.setAttribute("aria-labelledby", label.id);
+    choice.list.setAttribute("aria-labelledby", label.id);
+    section.append(label, choice.node);
+
+    const details = element("div", "", "model-options model-picker-details");
+    options.append(engineOptions, section, details);
+
+    function render({choices, id, ...enginePicker}) {
+      engineOptions.replaceChildren();
+      renderEnginePicker(engineOptions, enginePicker);
+      details.replaceChildren();
+      const models = new Map(choices.map(model => [model.id, model.label || model.id]));
+      if (id && !models.has(id)) models.set(id, id);
+      const entries = [...models];
+      if (automatic) entries.unshift(["", t("自动选择")]);
+      section.hidden = !entries.length;
+      setText(label, t("模型"));
+      choice.render(id ?? (automatic ? "" : null), {choices: entries, placeholder: t("选择模型")});
+    }
+    return {render, close: choice.close, details};
+  }
+
+  function readNewSessionDefaults() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(defaultSessionModelKey));
+      if (saved?.configs) return {engine: providers.includes(saved.engine) ? saved.engine : null, configs: saved.configs};
+      if (providers.includes(saved?.provider) && typeof saved.model === "string" && saved.model.trim()) {
+        return {engine: saved.provider, configs: {[saved.provider]: {model: saved.model}}};
+      }
+    } catch {}
+    return {engine: null, configs: {}};
+  }
+
+  function saveNewSessionDefaults(defaults) {
+    localStorage.setItem(defaultSessionModelKey, JSON.stringify(defaults));
+    renderDefaultModelSettings();
+  }
+
+  function closeDefaultModelSettings() {
+    defaultModelPicker.close();
+    defaultPanel.hidden = true;
+    defaultTrigger.setAttribute("aria-expanded", "false");
+    defaultPickerEngine = null;
+  }
+
+  function renderDefaultModelSettings() {
+    const defaults = readNewSessionDefaults();
+    renderDefaultEngineChoice(defaults.engine ?? "", {disabled: !getPaired()});
+    setText($("default-session-model-value"), t("模型和思考强度"));
+    defaultTrigger.disabled = !getPaired();
+    if (!getPaired()) closeDefaultModelSettings();
+    if (defaultPanel.hidden) return;
+
+    const engine = defaultPickerEngine;
+    const catalog = models.get(engine);
+    const loading = modelLoading.has(engine);
+    const refresh = $("refresh-default-models");
+    refresh.disabled = loading;
+    refresh.classList.toggle("is-spinning", loading);
+    const choices = catalogChoices(catalog);
+    const saved = defaults.configs[engine];
+    const id = saved?.model ?? null;
+    const selected = choices.find(model => model.id === id);
+    const efforts = selected?.reasoning_efforts ?? [];
+    const effort = efforts.find(item => item.id === saved?.effort)
+      ?? efforts.find(item => item.id === selected?.default_reasoning_effort);
+    const problem = modelErrors.get(engine);
+    const key = JSON.stringify([getLanguage(), engine, catalog, id, saved?.effort, loading, problem]);
+    if (defaultPanelKey === key) return;
+    defaultPanelKey = key;
+    const options = $("default-session-model-options");
+    const focused = options.contains(document.activeElement) ? document.activeElement.dataset.choice : null;
+    defaultModelPicker.render({
+      engine, choices, id, problem,
+      needsReselect: catalog && !loading && id && !choices.some(model => model.id === id) ? id : null,
+      onEngine(value) {
+        if (value === engine) return;
+        defaultPickerEngine = value;
+        void loadModels(value);
+        renderDefaultModelSettings();
+      },
+    });
+    if (efforts.length) {
+      const setEffort = value => {
+        const next = readNewSessionDefaults();
+        next.configs[engine] = {model: id, effort: value};
+        saveNewSessionDefaults(next);
+      };
+      const section = modelChoices(t("思考强度"), efforts.map(item => [item.id, t(item.label)]),
+        effort?.id, setEffort, "model-effort");
+      enableEffortControl(section, efforts, effort?.id);
+      defaultModelPicker.details.append(section);
+    }
+    if (focused) {
+      [...options.querySelectorAll("[data-choice]")].find(control => control.dataset.choice === focused)?.focus({preventScroll: true});
+    }
+  }
+
+  const {render: renderDefaultEngineChoice} = bindDropdown($("default-session-engine"), engine => {
+    const defaults = readNewSessionDefaults();
+    defaults.engine = engine || null;
+    saveNewSessionDefaults(defaults);
+  });
+  const defaultModelPicker = createModelPicker($("default-session-model-options"), "default-session-model-choice", value => {
+    const engine = defaultPickerEngine;
+    const next = readNewSessionDefaults();
+    if (value) {
+      const model = catalogChoices(models.get(engine)).find(model => model.id === value);
+      if (!model) return;
+      const effort = next.configs[engine]?.effort;
+      next.configs[engine] = {model: value, effort: model.reasoning_efforts?.some(item => item.id === effort) ? effort : null};
+    } else delete next.configs[engine];
+    saveNewSessionDefaults(next);
+  }, {automatic: true});
+  const conversationModelPicker = createModelPicker($("model-options"), "conversation-model-choice", setModel, {
+    viewport: () => $("model-panel"),
+  });
+
+  defaultTrigger.addEventListener("click", () => {
+    if (!defaultPanel.hidden) {
+      closeDefaultModelSettings();
+      return;
+    }
+    defaultPickerEngine = readNewSessionDefaults().engine ?? activeTargetProvider(getView());
+    defaultPanel.hidden = false;
+    defaultTrigger.setAttribute("aria-expanded", "true");
+    void loadModels(defaultPickerEngine);
+    renderDefaultModelSettings();
+  });
+  $("refresh-default-models").addEventListener("click", () => {
+    if (defaultPickerEngine) void loadModels(defaultPickerEngine, true);
+  });
+  window.addEventListener("storage", event => {
+    if (event.key === defaultSessionModelKey) renderDefaultModelSettings();
+  });
+
   function renderModels() {
     const engine = activeTargetProvider(getView());
     const catalog = models.get(engine);
     renderPermissions(catalog);
-    const choices = (catalog?.models || []).filter(model => model.id && model.id.toLowerCase() !== "default");
+    const choices = catalogChoices(catalog);
     const id = selectedModel(getView(), catalog);
     const selected = choices.find(model => model.id === id);
     const efforts = selected?.reasoning_efforts || [];
@@ -601,7 +796,17 @@ export function createModelsModule({
       }
     }
     const summary = [label, effort && t(effort.label)].filter(Boolean).join(" · ");
-    setText($("model-summary"), summary);
+    const textMode = showEffortText();
+    const chat = $("chat-page");
+    if (!textMode && effort) {
+      const index = effortPaletteIndex(effort.id, efforts.indexOf(effort), efforts.length);
+      chat.style.setProperty("--composer-effort", effortPalettes[index][1]);
+    } else {
+      chat.style.removeProperty("--composer-effort");
+    }
+    chat.classList.toggle("has-effort-wave", !textMode && Boolean(effort));
+    const caption = textMode ? summary : label;
+    setText($("model-summary"), caption);
     const trigger = $("models");
     const speedToggle = $("model-speed");
     speedToggle.hidden = !selected?.fast_mode;
@@ -610,11 +815,10 @@ export function createModelsModule({
       speedToggle.title = t(fast ? "快速模式" : "标准速度");
       speedToggle.setAttribute("aria-label", t("快速模式"));
     }
+    const title = t("模型设置 · {summary}", {summary: caption});
     const description = t("模型设置 · {summary}", {summary});
-    if (trigger.title !== description) {
-      trigger.title = description;
-      trigger.setAttribute("aria-label", description);
-    }
+    if (trigger.title !== title) trigger.title = title;
+    if (trigger.getAttribute("aria-label") !== description) trigger.setAttribute("aria-label", description);
     if (getView().previewModelChange) renderRun();
     if ($("model-panel").hidden) return;
     const refresh = $("refresh-models");
@@ -639,53 +843,11 @@ export function createModelsModule({
     modelPanelKey = key;
     const restore = options.contains(document.activeElement);
     const focusedChoice = restore ? document.activeElement.dataset.choice : null;
-    const unique = new Map(choices.map(model => [model.id, model.label || model.id]));
-    if (id && !unique.has(id)) unique.set(id, id);
-    options.replaceChildren();
-    const engineSection = element("div", "", "model-section model-engine-section");
-    engineSection.append(element("h3", t("引擎")));
-    const engineList = element("div", "", "model-engine-list");
-    for (const option of providers) {
-      const choice = button(engines[option].label, "model-engine-choice", () => selectTargetProvider(option));
-      choice.dataset.engine = option;
-      choice.dataset.choice = "engine:" + option;
-      choice.setAttribute("aria-pressed", String(option === engine));
-      engineList.append(choice);
-    }
-    engineSection.append(engineList);
-    options.append(engineSection);
-    if (problem) options.append(element("p", t(problem), "model-hint model-error"));
-    if (needsReselect) {
-      options.append(element("p", t("模型「{model}」当前不可用，请重新选择模型。", {model: needsReselect}), "model-hint model-reselect"));
-    } else if (catalog && !loading && choices.length && !selected) {
-      options.append(element("p", t("请重新选择模型"), "model-hint model-reselect"));
-    }
-    if (unique.size) {
-      const section = element("div", "", "model-section model-list-section");
-      section.append(element("h3", t("模型")));
-      const select = element("select", "", "model-select");
-      select.dataset.choice = "model-select";
-      select.setAttribute("aria-label", t("模型"));
-      if (!id) {
-        const placeholder = element("option", t("选择模型"));
-        placeholder.value = "";
-        placeholder.dataset.placeholder = "";
-        placeholder.disabled = true;
-        placeholder.selected = true;
-        select.append(placeholder);
-      }
-      for (const [value, name] of unique) {
-        const option = element("option", name);
-        option.value = value;
-        option.selected = value === id;
-        select.append(option);
-      }
-      select.addEventListener("change", () => {
-        if (select.value) setModel(select.value);
-      });
-      section.append(select);
-      options.append(section);
-    }
+    conversationModelPicker.render({
+      engine, choices, id, problem, needsReselect,
+      requireSelection: Boolean(catalog && !loading && choices.length && !selected),
+      onEngine: selectTargetProvider,
+    });
     if (efforts.length) {
       const section = modelChoices(t("思考强度"), efforts.map(item => [item.id, t(item.label)]),
         effort?.id, value => {
@@ -697,10 +859,10 @@ export function createModelsModule({
           rememberModelPreference();
         }, "model-effort");
       enableEffortControl(section, efforts, effort?.id);
-      options.append(section);
+      conversationModelPicker.details.append(section);
     }
     if (selected && !efforts.length && !selected.fast_mode) {
-      options.append(element("p", t("此模型由引擎管理思考强度和速度。"), "model-hint"));
+      conversationModelPicker.details.append(element("p", t("此模型由引擎管理思考强度和速度。"), "model-hint"));
     }
     if (onChangeRouting || onOpenRouting) {
       const routingSection = element("div", "", "model-section model-routing-section");
@@ -758,11 +920,12 @@ export function createModelsModule({
         });
         routingSection.append(select);
       }
-      options.append(routingSection);
+      conversationModelPicker.details.append(routingSection);
     }
     if (restore) {
       const controls = [...options.querySelectorAll("button, select")];
-      (controls.find(control => control.dataset.choice === focusedChoice) || controls[0])?.focus();
+      (controls.find(control => control.dataset.choice === focusedChoice && !control.closest("[hidden]")) || controls[0])
+        ?.focus({preventScroll: true});
     }
   }
 
@@ -788,6 +951,9 @@ export function createModelsModule({
     savePermissionMode,
     selectedPermission,
     retainSupportedModelSelection,
+    readNewSessionDefaults,
+    renderDefaultModelSettings,
+    closeDefaultModelSettings,
     closeComposerSettings,
     renderPermissions,
     renderModels,

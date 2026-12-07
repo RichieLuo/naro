@@ -1632,7 +1632,7 @@ fn run_multi_engine_acceptance(root: &Path) {
 
     // Unified cross-engine full-text search finds turns across Codex / Claude / Antigravity!
     let search_hits = restarted
-        .search_conversations("Polish docs with Claude", false, 20)
+        .search_conversations("Polish docs with Claude", ConversationSearchScope::Active, 20)
         .unwrap();
     assert_eq!(search_hits.hits.len(), 1);
     assert_eq!(search_hits.hits[0].conversation.id, conv_id);
@@ -2068,6 +2068,8 @@ fn naro_store_resolves_git_worktree_to_main_project_root_and_supports_crud() {
                 name: Some("Renamed Repo".into()),
                 pinned: Some(true),
                 archived: None,
+                extra_roots: None,
+                primary_root: None,
             },
         )
         .unwrap();
@@ -2254,13 +2256,13 @@ fn naro_store_supports_chinese_english_full_text_search_occurrences_and_cascade_
         )
         .unwrap();
 
-    let zh_hits = service.search_conversations("登录态刷新", false, 10).unwrap();
+    let zh_hits = service.search_conversations("登录态刷新", ConversationSearchScope::Active, 10).unwrap();
     assert_eq!(zh_hits.hits.len(), 1);
     assert_eq!(zh_hits.hits[0].conversation.id, conv.id);
     assert_eq!(zh_hits.hits[0].project_name, "搜索测试");
 
     let en_hits = service
-        .search_conversations("refreshauthmiddleware", false, 10)
+        .search_conversations("refreshauthmiddleware", ConversationSearchScope::Active, 10)
         .unwrap();
     assert_eq!(en_hits.hits.len(), 1);
 
@@ -2270,7 +2272,13 @@ fn naro_store_supports_chinese_english_full_text_search_occurrences_and_cascade_
     assert_eq!(occ.occurrences.len(), 1);
     assert_eq!(occ.occurrences[0].turn_seq, 1);
 
-    // Archive hides from active search, shows in archived search.
+    let mut finished = snapshot();
+    finished.run.conversation_id = conv.id.clone();
+    finished.status = Status::Complete;
+    service.record_attention(&finished).unwrap();
+    assert_eq!(service.activity().attention.len(), 1);
+
+    // Archived conversations stay out of the active inventory and attention list.
     service
         .update_conversation(
             &conv.id,
@@ -2282,22 +2290,38 @@ fn naro_store_supports_chinese_english_full_text_search_occurrences_and_cascade_
         .unwrap();
     assert!(
         service
-            .search_conversations("登录态刷新", false, 10)
+            .search_conversations("登录态刷新", ConversationSearchScope::Active, 10)
             .unwrap()
             .hits
             .is_empty()
     );
     assert_eq!(
         service
-            .search_conversations("登录态刷新", true, 10)
+            .search_conversations("登录态刷新", ConversationSearchScope::Archived, 10)
             .unwrap()
             .hits
             .len(),
         1
     );
+    assert!(service.workspace_snapshot(false).unwrap().conversations.is_empty());
+    assert!(service.workspace_snapshot(true).unwrap().conversations[0].archived);
+    assert!(service.activity().attention.is_empty());
+    let restored = service.update_conversation(&conv.id, &ConversationPatch {
+        title: Some("重新命名的会话".into()),
+        archived: Some(false),
+        ..Default::default()
+    }).unwrap();
+    assert!(!restored.archived);
+    assert_eq!(service.workspace_snapshot(false).unwrap().conversations[0].title, restored.title);
+    assert_eq!(service.activity().attention[0].title, restored.title);
+    assert!(service.search_conversations("登录态刷新", ConversationSearchScope::Archived, 10).unwrap().hits.is_empty());
+    assert_eq!(service.transcript(&conv.id, false).unwrap().messages.len(), 2);
 
     // Cascade delete removes conversation, turns, and per-conversation permissions.
+    let revision = service.activity().title_revision;
     service.delete_conversation(&conv.id).unwrap();
+    assert!(service.activity().title_revision > revision);
+    assert!(service.workspace_snapshot(true).unwrap().conversations.is_empty());
     assert!(service.conversation(&conv.id).unwrap().is_none());
     let perm_rows: i64 = service
         .db()

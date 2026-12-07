@@ -159,6 +159,7 @@ internal fun PhoneSidebar(
                     Modifier.fillMaxSize()
                         .graphicsLayer { alpha = progress }
                         .background(colors.backdrop)
+                        .navigationBarsPadding()
                         .semantics { contentDescription = closeLabel }
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
@@ -181,6 +182,7 @@ internal fun PhoneSidebar(
                     .then(if (!open) Modifier.clearAndSetSemantics {} else Modifier)
                     .background(colors.paper)
                     .topSafeDrawingPadding()
+                    .navigationBarsPadding()
                     .pointerInput(Unit) { awaitPointerEventScope { while (true) awaitPointerEvent() } }
             ) {
                 panel()

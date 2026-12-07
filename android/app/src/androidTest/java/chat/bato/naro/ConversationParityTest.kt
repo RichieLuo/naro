@@ -5,22 +5,72 @@ import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import java.util.UUID
 import org.json.JSONArray
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 
 class ConversationParityTest {
     @get:Rule val screen = createAndroidComposeRule<MainActivity>()
+
+    @Test
+    fun engineNamesFitInOneLineInEqualWidthSegments() {
+        val selected = mutableStateOf("codex")
+        val fontScale = mutableStateOf(1f)
+        screen.runOnUiThread {
+            screen.activity.setContent {
+                NaroAppearance(Preferences(screen.activity)) {
+                    val density = Density(LocalDensity.current.density, fontScale.value)
+                    CompositionLocalProvider(LocalDensity provides density) {
+                        // The quota card leaves 258 dp for the picker on a 320 dp phone.
+                        Column(Modifier.width(258.dp)) {
+                            ChatModelPicker(selected.value, null, "", { selected.value = it }, {}, {})
+                        }
+                    }
+                }
+            }
+        }
+
+        fun assertFullName(name: String) {
+            val label = screen.onNodeWithText(name, useUnmergedTree = true).assertIsDisplayed()
+            val layouts = mutableListOf<TextLayoutResult>()
+            label.performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+            val layout = layouts.single()
+            val message = "$name at font scale ${fontScale.value}"
+            assertEquals(message, 1, layout.lineCount)
+            assertEquals(message, name.length, layout.getLineEnd(0, visibleEnd = true))
+            assertTrue(message, layout.getLineRight(0) <= label.fetchSemanticsNode().boundsInRoot.width + 1f)
+        }
+
+        for (scale in listOf(1f, 2f)) {
+            screen.runOnIdle { fontScale.value = scale }
+            val buttons = chatEngines.map { screen.onNode(hasText(chatEngine(it)) and hasClickAction()) }
+            val widths = buttons.map { it.fetchSemanticsNode().boundsInRoot.width }
+            assertEquals(widths.max(), widths.min(), 1f)
+            for ((provider, button) in chatEngines.zip(buttons)) {
+                val name = chatEngine(provider)
+                assertFullName(name)
+                button.performClick().assertIsSelected()
+                assertFullName(name)
+            }
+        }
+    }
 
     @Test
     fun fileChangesSummarizeHiddenFilesAndRevealEachDiff() {
@@ -131,6 +181,10 @@ class ConversationParityTest {
         }
         val rail = screen.onNodeWithTag("conversation.effort")
         val value = screen.onNodeWithTag("conversation.effortSelection")
+        chatEngines.forEach { provider ->
+            screen.onNodeWithTag("engine.picker.$provider", useUnmergedTree = true).assertIsDisplayed()
+        }
+        screen.onNodeWithTag("dropdown.selected.engine.codex", useUnmergedTree = true).assertDoesNotExist()
         value.assertTextEquals("medium")
         screen.onNode(hasText("medium") and hasClickAction()).assertIsSelected()
         screen.runOnIdle { assertEquals("", state.effort) }
@@ -144,7 +198,10 @@ class ConversationParityTest {
         screen.runOnIdle { assertEquals("high", state.effort) }
 
         screen.onNodeWithText("tiered-model").performClick()
+        screen.onNodeWithTag("dropdown.option.engine.codex", useUnmergedTree = true).assertDoesNotExist()
+        screen.onNode(hasText("tiered-model") and isSelected()).assertIsDisplayed()
         screen.onNodeWithText("single-tier").performClick()
+        screen.onNode(hasText("tiered-model") and isSelected()).assertDoesNotExist()
         value.assertTextEquals("—")
         rail.performTouchInput { click() }
         value.assertTextEquals("deep")

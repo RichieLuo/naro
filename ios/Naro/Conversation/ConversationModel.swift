@@ -1,6 +1,33 @@
 import Foundation
 import Observation
 
+struct NewSessionModel: Codable {
+    let model: String
+    var effort: String?
+}
+
+struct NewSessionDefaults: Codable {
+    var engine: String?
+    var configs: [String: NewSessionModel] = [:]
+
+    static func key(for address: URL) -> String {
+        "naro.ios.default-session-model." + address.absoluteString
+    }
+
+    static func load(for address: URL) -> Self {
+        decode(UserDefaults.standard.data(forKey: key(for: address)) ?? Data())
+    }
+
+    static func decode(_ data: Data) -> Self {
+        if let saved = try? JSONDecoder().decode(Self.self, from: data) { return saved }
+        struct Legacy: Decodable { let provider: String; let model: String }
+        if let old = try? JSONDecoder().decode(Legacy.self, from: data) {
+            return Self(engine: old.provider, configs: [old.provider: NewSessionModel(model: old.model)])
+        }
+        return Self()
+    }
+}
+
 struct ConversationTarget: Identifiable, Equatable {
     var id: String
     var provider: String
@@ -155,10 +182,14 @@ struct ConversationUnsentFollowUp: Identifiable {
 final class ConversationModel {
     let client: NaroClient
     private(set) var destination: ConversationTarget
+    @ObservationIgnored private weak var inventory: SessionInventory?
+    private var localConversationCreatedAt: Date?
+    private(set) var localConversationTitle: String?
     var sessionID: String?
     var session: JSON?
     var runID: String?
     var runModel: String?
+    var welcomeGreetingIndex: Int?
     var draft = ConversationDraft()
     var parkedDrafts: [ConversationDraft] = []
     var startupDraft: ConversationDraft?
@@ -179,6 +210,7 @@ final class ConversationModel {
     private var userSwitchedProvider = false
     private(set) var previewModelChange = false
     var model: String?
+    private var initialDefaultModel: String?
     var effort: String?
     private var fast: Bool?
     private var savedEfforts: [String: [String: String]] = [:]
@@ -249,11 +281,13 @@ final class ConversationModel {
     private let onLiveActivity: (ConversationLiveActivityEvent) -> Void
     private let onReplyCompleted: () -> Void
 
-    init(client: NaroClient, target: ConversationTarget, onChange: @escaping () async -> Void,
+    init(client: NaroClient, target: ConversationTarget, inventory: SessionInventory,
+         onChange: @escaping () async -> Void,
          onLiveActivity: @escaping (ConversationLiveActivityEvent) -> Void,
          onReplyCompleted: @escaping () -> Void) {
         self.client = client
         self.destination = target
+        self.inventory = inventory
         self.targetProvider = target.activeProvider ?? target.provider
         self.sessionID = target.sessionID
         self.runID = target.initialRunID
@@ -262,7 +296,7 @@ final class ConversationModel {
         self.onReplyCompleted = onReplyCompleted
         restoreSessionEfforts()
         if target.sessionID == nil && target.initialRunID == nil {
-            restoreModel()
+            restoreDraftModel(validateLoaded: false)
         } else {
             restoreSessionSpeed()
         }
@@ -290,10 +324,12 @@ final class ConversationModel {
         )
     }
 
-    var availableModels: [JSON] {
+    static func availableModels(in catalog: JSON?) -> [JSON] {
         let choices = catalog?["models"].array ?? []
         return choices.filter { !$0["id"].string.isEmpty && $0["id"].string.lowercased() != "default" }
     }
+
+    var availableModels: [JSON] { Self.availableModels(in: catalog) }
 
     var activeRunProvider: String {
         let live = snapshot?["provider"].optionalString ?? snapshot?["active_provider"].optionalString
@@ -334,6 +370,10 @@ final class ConversationModel {
         }) { return nil }
         return choice
     }
+    var reasoningEfforts: [ConversationSettingOption] {
+        ConversationSettingOption.from(currentModel?["reasoning_efforts"] ?? .null)
+    }
+
     var effectiveEffort: String? { configuredEffort ?? currentModel?["default_reasoning_effort"].optionalString }
     var supportsFast: Bool { currentModel?["fast_mode"].bool == true }
     private var configuredFast: Bool? {
@@ -345,11 +385,23 @@ final class ConversationModel {
     var permissions: [JSON] { catalog?["permission_modes"].array ?? [] }
     var effectivePermission: String? { permission ?? catalog?["default_permission_mode"].optionalString }
     var newConversation: Bool {
-        !submitting && runID == nil && sessionID == nil && snapshot == nil
+        localConversationCreatedAt == nil && !submitting && runID == nil && sessionID == nil && snapshot == nil
             && outgoingMessages.allSatisfy {
                 if case .failed = $0.delivery { return true }
                 return false
             }
+    }
+
+    var localSessionRow: NaroSessionRow? {
+        guard let createdAt = localConversationCreatedAt, let title = localConversationTitle else { return nil }
+        var target = destination
+        target.id = sessionID.map { "conv:" + $0 } ?? destination.id
+        target.sessionID = sessionID
+        target.title = session?["title"].optionalString ?? title
+        target.cwd = cwd
+        target.projectID = session?["project_id"].optionalString ?? destination.projectID
+        target.initialRunID = runID
+        return NaroSessionRow(choice: SessionChoice(target: target), updated: createdAt, sending: submitting && runID == nil)
     }
 
     private var outboxKey: ConversationOutboxKey {
@@ -367,11 +419,14 @@ final class ConversationModel {
         return (client.unsentFollowUps[outboxKey] ?? []).filter { $0.runID != current }
     }
 
-    var canSend: Bool {
-        draft.hasContent && (runID != nil || sessionID != nil || !cwd.isEmpty)
-            && !submitting && !stopping && acting == nil && !permissionLoading && !permissionWriting
+    var needsWorkingDirectory: Bool { runID == nil && sessionID == nil && cwd.isEmpty }
+
+    var canSubmitDraft: Bool {
+        draft.hasContent && !submitting && !stopping && acting == nil && !permissionLoading && !permissionWriting
             && !outgoingMessages.contains { $0.delivery == .sending && !$0.acknowledged && $0.startedRunID == nil }
     }
+
+    var canSend: Bool { canSubmitDraft && !needsWorkingDirectory }
 
     var hasPending: Bool {
         snapshot?["follow_ups"].array.contains { $0["delivery"].string != "sent" } == true
@@ -391,28 +446,24 @@ final class ConversationModel {
 
     func setDestination(_ target: ConversationTarget) {
         var value = target
-        if !newConversation {
-            value.sessionID = sessionID
-            value.provider = destination.provider
-        }
-        let providerChanged = destination.provider != value.provider
-        if providerChanged || (sessionID == nil && value.cwd != destination.cwd) {
+        value.provider = destination.provider
+        if !newConversation { value.sessionID = sessionID }
+        if sessionID == nil, value.cwd != destination.cwd {
             clearHelperAuthorization()
-        }
-        if value.cwd != destination.cwd, sessionID == nil, runID == nil {
-            setupsByLocation[destination.cwd] = draft.setup
-            draft.setup = setupsByLocation[value.cwd] ?? ConversationSetup()
+            if runID == nil {
+                setupsByLocation[destination.cwd] = draft.setup
+                draft.setup = setupsByLocation[value.cwd] ?? ConversationSetup()
+            }
         }
         let previousKey = outboxKey
         destination = value
         moveOutgoing(from: previousKey)
-        guard providerChanged else { return }
-        applyTargetProviderSwitch(value.provider, preferSavedModel: true)
     }
 
     private func applyTargetProviderSwitch(_ provider: String, preferSavedModel: Bool, validateLoaded: Bool = false) {
         targetProvider = provider
         if newConversation {
+            clearHelperAuthorization()
             let previousKey = outboxKey
             destination.provider = provider
             moveOutgoing(from: previousKey)
@@ -428,7 +479,10 @@ final class ConversationModel {
         modelsLoading = false
         modelsRequestRevision = nil
         notice = ""
-        if preferSavedModel { restoreModel(validateLoaded: validateLoaded) }
+        if preferSavedModel {
+            if newConversation { restoreDraftModel(validateLoaded: validateLoaded) }
+            else { restoreModel(validateLoaded: validateLoaded) }
+        }
         restoreSessionSpeed()
     }
 
@@ -533,20 +587,13 @@ final class ConversationModel {
             try Task.checkCancellation()
             guard revision == optionsRevision else { return }
             targetModelError = ""
+            if newConversation, let initialDefaultModel, model == initialDefaultModel, currentModel == nil {
+                validateModelSelection()
+                return
+            }
             guard response != previous else { return }
             if previous == nil, newConversation || targetProvider != destination.provider {
-                if let model, !availableModels.contains(where: { $0["id"].string == model }) {
-                    if targetProvider != destination.provider {
-                        needsModelReselect = model
-                    }
-                    self.model = nil
-                    effort = nil
-                    fast = nil
-                }
-                if let effort, !(currentModel?["reasoning_efforts"].array.contains { $0["id"].string == effort } ?? false) {
-                    self.effort = nil
-                }
-                if !supportsFast { fast = nil }
+                validateModelSelection(requireReselection: targetProvider != destination.provider)
             }
         } catch {
             if revision == optionsRevision, catalog == nil {
@@ -661,11 +708,10 @@ final class ConversationModel {
     func displayCompletedReply(_ id: String) async -> CompletedReplyDisplay {
         if completedReplyRunID == id { return .displayed }
         guard !submitting, runID == nil || runID == id else { return .unavailable }
-        if unavailableRunID == id {
-            return sessionID == nil ? .expiredUnbound : .unavailable
-        }
-        guard !retiredRunIDs.contains(id) else { return .unavailable }
         let selectedAt = runSelectedAt
+        if retiredRunIDs.contains(id) {
+            return await displaySavedReply(id, selectedAt: selectedAt)
+        }
         do {
             let value = try await client.request(runPath(id), quiet: true)
             guard !Task.isCancelled, !submitting, runID == nil || runID == id,
@@ -676,17 +722,25 @@ final class ConversationModel {
             applySnapshot(value)
             return .displayed
         } catch {
-            guard !Task.isCancelled, runSelectedAt == selectedAt, Self.status(error) == 404 else { return .unavailable }
+            guard !Task.isCancelled, runSelectedAt == selectedAt,
+                  let status = Self.status(error), status == 404 || status == 410 else { return .unavailable }
             if runID == id {
                 retireUnavailableRun(id, error: error)
                 return sessionID == nil ? .expiredUnbound : .unavailable
             }
-            guard sessionID != nil else { return .expiredUnbound }
-            guard !historyLoading else { return .unavailable }
-            guard await loadHistory(refresh: true), runSelectedAt == selectedAt else { return .unavailable }
-            completedReplyRunID = id
-            return .displayed
+            return await displaySavedReply(id, selectedAt: selectedAt)
         }
+    }
+
+    private func displaySavedReply(_ id: String, selectedAt: ContinuousClock.Instant?) async -> CompletedReplyDisplay {
+        guard sessionID != nil else { return .expiredUnbound }
+        guard !historyLoading, await loadHistory(refresh: true), !Task.isCancelled,
+              !submitting, runID == nil, runSelectedAt == selectedAt else { return .unavailable }
+        // While the expired run's partial snapshot remains on screen, its reply on disk
+        // has yet to match the displayed turn.
+        guard unavailableRunID != id || snapshot?["id"].optionalString != id else { return .unavailable }
+        completedReplyRunID = id
+        return .displayed
     }
 
     private func clearHistory() {
@@ -949,6 +1003,18 @@ final class ConversationModel {
 
     private var modelKey: String { "naro.ios.models.\(client.address.absoluteString).\(targetProvider)" }
 
+    private func restoreDraftModel(validateLoaded: Bool) {
+        if let configured = NewSessionDefaults.load(for: client.address).configs[targetProvider] {
+            initialDefaultModel = configured.model
+            model = configured.model
+            effort = configured.effort
+            if catalog != nil { validateModelSelection() }
+        } else {
+            initialDefaultModel = nil
+            restoreModel(validateLoaded: validateLoaded)
+        }
+    }
+
     private func restoreModel(validateLoaded: Bool = false) {
         needsModelReselect = nil
         if let data = UserDefaults.standard.data(forKey: modelKey),
@@ -957,18 +1023,20 @@ final class ConversationModel {
             effort = configuredEffort ?? preference.effort
             if sessionID == nil { fast = preference.fast }
         }
-        if validateLoaded, catalog != nil {
-            if let saved = model, !availableModels.contains(where: { $0["id"].string == saved }) {
-                needsModelReselect = saved
-                model = nil
-                effort = nil
-                fast = nil
-            } else {
-                if let effort, !(currentModel?["reasoning_efforts"].array.contains { $0["id"].string == effort } ?? false) {
-                    self.effort = nil
-                }
-                if !supportsFast { fast = nil }
+        if validateLoaded, catalog != nil { validateModelSelection() }
+    }
+
+    private func validateModelSelection(requireReselection: Bool = true) {
+        if let saved = model, currentModel == nil {
+            if requireReselection { needsModelReselect = saved }
+            model = nil
+            effort = nil
+            fast = nil
+        } else {
+            if let effort, !(currentModel?["reasoning_efforts"].array.contains { $0["id"].string == effort } ?? false) {
+                self.effort = nil
             }
+            if !supportsFast { fast = nil }
         }
     }
 
@@ -1036,7 +1104,7 @@ final class ConversationModel {
         insertDraft(parkedDrafts.removeFirst())
     }
 
-    func send(behavior: String) async {
+    func send(behavior: String) {
         guard canSend else { return }
         if needsModelReselect != nil && model == nil {
             notice = "请先在模型设置面板中重新选择可用模型。"
@@ -1070,27 +1138,29 @@ final class ConversationModel {
         client.conversationOutbox[key, default: []].append(attempt)
         previewModelChange = false
         submitting = true
+        if sessionID == nil, activeRun == nil, localConversationCreatedAt == nil {
+            localConversationCreatedAt = .now
+            localConversationTitle = String((outgoing.prompt.isEmpty ? outgoing.images.first?.name ?? "" : outgoing.prompt).prefix(120))
+            inventory?.retainLocalConversation(self)
+        }
         draft.clearContent()
         onLiveActivity(.submitted(
             messageID: attempt.id, provider: destination.provider, sessionID: sessionID, activeRunID: activeRun,
             taskTitle: activeRun == nil ? outgoing.prompt : snapshot?["prompt"].optionalString,
             sessionTitle: sessionID == nil ? nil : session?["title"].optionalString ?? destination.title
         ))
-        defer { submitting = false }
-        if !permissionLoaded, !(await loadPermission()) {
-            updateOutgoing(attempt.id, scope: scope) { $0.delivery = .failed(notice) }
-            if activeRun == nil { onLiveActivity(.rejected(messageID: attempt.id)) }
-            notice = ""
-            return
+        Task {
+            defer { submitting = false }
+            if !permissionLoaded, !(await loadPermission()) {
+                updateOutgoing(attempt.id, scope: scope) { $0.delivery = .failed(notice) }
+                if activeRun == nil { onLiveActivity(.rejected(messageID: attempt.id)) }
+                notice = ""
+                return
+            }
+            var options = initialOptions
+            options["permission_mode"] = (permission ?? (targetEngine == "codex" ? effectivePermission : nil)).map(JSON.text) ?? .null
+            await dispatchOutgoing(attempt: attempt, options: options, behavior: behavior, activeRun: activeRun, scope: scope, isRetry: false)
         }
-        let options: [String: JSON] = [
-            "model": initialOptions["model"] ?? .null,
-            "reasoning_effort": initialOptions["reasoning_effort"] ?? .null,
-            "fast_mode": initialOptions["fast_mode"] ?? .null,
-            "permission_mode": (permission ?? (targetEngine == "codex" ? effectivePermission : nil)).map(JSON.text) ?? .null,
-            "collaboration_mode": initialOptions["collaboration_mode"] ?? .null
-        ]
-        await dispatchOutgoing(attempt: attempt, options: options, behavior: behavior, activeRun: activeRun, scope: scope, isRetry: false)
     }
 
     func retryOutgoing(_ outgoing: ConversationOutgoing, behavior: String = "queue") async {
@@ -1151,24 +1221,15 @@ final class ConversationModel {
                 }
                 let historyCount = max(history.count, cachedHistoryReport?["messages"].array.count ?? 0)
                 let run = try await client.request("/runs", body: payload)
-                guard let id = run["id"].optionalString else { throw NaroProblem("电脑端响应无效") }
-                if sessionID == nil { startupDraft = outgoing }
-                localHistoryCount = historyCount
-                locallyStartedRun = id
-                updateOutgoing(attempt.id, scope: scope) { $0.startedRunID = id }
-                attach(run)
-                if sessionID == nil, let key = sessionEffortsKey {
-                    if let selected = outgoing.modelID, let choice = outgoing.effort,
-                       savedEfforts[targetEngine]?[selected] == nil {
-                        savedEfforts[targetEngine, default: [:]][selected] = choice
-                    }
-                    if !savedEfforts.isEmpty { UserDefaults.standard.set(savedEfforts, forKey: key) }
-                }
-                onLiveActivity(.accepted(messageID: attempt.id, run: run))
-                Task { await onChange() }
+                guard run["id"].optionalString != nil else { throw NaroProblem("电脑端响应无效") }
+                guard client.historyCacheScope == scope else { return }
+                acceptSubmittedRun(run, attempt: attempt, historyCount: historyCount)
             }
             if !isRetry, !draft.hasContent, !parkedDrafts.isEmpty { draft = parkedDrafts.removeFirst() }
         } catch {
+            if activeRun == nil, !outgoingMessages.contains(where: { $0.id == attempt.id && $0.startedRunID == nil }) {
+                return
+            }
             let status = Self.status(error)
             let unconfirmed = status == nil || status == 408 || status == 502 || status == 504
                 || (status == 503 && (error as? NaroProblem)?.offline != true)
@@ -1181,6 +1242,38 @@ final class ConversationModel {
                 onLiveActivity(.rejected(messageID: attempt.id))
             }
         }
+    }
+
+    private func acceptSubmittedRun(_ run: JSON, attempt: ConversationOutgoing, historyCount: Int) {
+        guard let id = run["id"].optionalString, !retiredRunIDs.contains(id),
+              outgoingMessages.contains(where: { $0.id == attempt.id && $0.startedRunID != id }) else { return }
+        let previousPermissionQuery = permissionQuery()
+        if sessionID == nil {
+            startupDraft = attempt.draft
+            let provider = attempt.targetProvider
+            if let model = attempt.draft.modelID, let effort = attempt.draft.effort, savedEfforts[provider]?[model] == nil {
+                savedEfforts[provider, default: [:]][model] = effort
+            }
+        }
+        localHistoryCount = historyCount
+        locallyStartedRun = id
+        updateOutgoing(attempt.id, scope: client.historyCacheScope) {
+            $0.startedRunID = id
+            $0.delivery = .sending
+        }
+        attach(run)
+        if sessionID == nil, let key = sessionEffortsKey, !savedEfforts.isEmpty {
+            UserDefaults.standard.set(savedEfforts, forKey: key)
+        }
+        bindInitialSession(run)
+        refreshPermission(ifChangedFrom: previousPermissionQuery)
+        onLiveActivity(.accepted(messageID: attempt.id, run: run))
+        Task { await onChange() }
+    }
+
+    func observeLocalSubmission(_ summaries: [JSON]) {
+        guard sessionID == nil, localConversationCreatedAt != nil else { return }
+        _ = attachMatchingOutgoingRun(summaries)
     }
 
     private func updateOutgoing(_ id: String, scope: String?, _ update: (inout ConversationOutgoing) -> Void) {
@@ -1200,22 +1293,23 @@ final class ConversationModel {
     }
 
     private func attachMatchingOutgoingRun(_ summaries: [JSON]) -> Bool {
-        guard let run = summaries.first(where: { summary in
-            guard let id = summary["id"].optionalString, !retiredRunIDs.contains(id) else { return false }
-            let token = summary["client_message_id"].optionalString
-            return outgoingMessages.contains { item in
-                item.followUpRunID == nil && (item.id == token || item.startedRunID == id)
+        for run in summaries {
+            guard let id = run["id"].optionalString, !retiredRunIDs.contains(id) else { continue }
+            let token = run["client_message_id"].optionalString
+            guard let attempt = outgoingMessages.first(where: {
+                $0.followUpRunID == nil && ($0.id == token || $0.startedRunID == id)
+            }) else { continue }
+            if attempt.startedRunID == id {
+                let previousPermissionQuery = permissionQuery()
+                attach(run)
+                bindInitialSession(run)
+                refreshPermission(ifChangedFrom: previousPermissionQuery)
+            } else {
+                acceptSubmittedRun(run, attempt: attempt, historyCount: history.count)
             }
-        }) else { return false }
-        localHistoryCount = history.count
-        locallyStartedRun = run["id"].optionalString
-        if let token = run["client_message_id"].optionalString {
-            let newlyAccepted = outgoingMessages.contains { $0.id == token && $0.startedRunID == nil }
-            updateOutgoing(token, scope: client.historyCacheScope) { $0.startedRunID = locallyStartedRun }
-            if newlyAccepted { onLiveActivity(.accepted(messageID: token, run: run)) }
+            return true
         }
-        attach(run)
-        return true
+        return false
     }
 
     private func reconcileOutgoing(_ value: JSON) {
@@ -1352,6 +1446,29 @@ final class ConversationModel {
         runModel = run["model"].optionalString
     }
 
+    private func bindInitialSession(_ value: JSON) {
+        guard sessionID == nil,
+              let id = [value["conversation_id"].string, value["session_id"].string].first(where: { !$0.isEmpty }) else { return }
+        adoptSessionIdentity(id, provider: value["provider"].optionalString ?? destination.provider)
+        if let original = startupDraft, let provider = original.targetProvider {
+            if provider == targetProvider, let model = selectedModel, let speed = fast, supportsFast {
+                saveSessionSpeed(.init(model: model, fast: speed), for: provider)
+            } else if let model = original.modelID, let speed = original.fast {
+                saveSessionSpeed(.init(model: model, fast: speed), for: provider)
+            }
+        }
+        var metadata = session?.object ?? [:]
+        metadata["id"] = .text(id)
+        metadata["last_provider"] = .text(destination.provider)
+        metadata["provider"] = .text(destination.provider)
+        metadata["cwd"] = .text(value["cwd"].optionalString ?? cwd)
+        metadata["title"] = value["title"].optionalString.map(JSON.text) ?? localConversationTitle.map(JSON.text)
+        if let projectID = value["project_id"].optionalString.flatMap({ $0.isEmpty ? nil : $0 }) ?? destination.projectID {
+            metadata["project_id"] = .text(projectID)
+        }
+        session = .record(metadata)
+    }
+
     private func runPath(_ id: String) -> String { "/runs/\(NaroClient.segment(id))" }
 
     func watch(_ id: String) async {
@@ -1443,26 +1560,7 @@ final class ConversationModel {
         reconcileOutgoing(value)
         runModel = value["model"].optionalString ?? runModel
         let resolvedConvID = value["conversation_id"].optionalString ?? value["session_id"].optionalString
-        if sessionID == nil, let convID = resolvedConvID {
-            adoptSessionIdentity(convID, provider: value["provider"].optionalString ?? destination.provider)
-            if let original = startupDraft, let provider = original.targetProvider {
-                if provider == targetProvider, let model = selectedModel, let speed = fast, supportsFast {
-                    saveSessionSpeed(.init(model: model, fast: speed), for: provider)
-                } else if let model = original.modelID, let speed = original.fast {
-                    saveSessionSpeed(.init(model: model, fast: speed), for: provider)
-                }
-            }
-            var metadata = session?.object ?? [:]
-            metadata["id"] = .text(convID)
-            metadata["last_provider"] = .text(destination.provider)
-            metadata["provider"] = .text(destination.provider)
-            metadata["cwd"] = .text(cwd)
-            metadata["title"] = value["title"]
-            if let projectID = value["project_id"].optionalString ?? destination.projectID {
-                metadata["project_id"] = .text(projectID)
-            }
-            session = .record(metadata)
-        }
+        bindInitialSession(value)
         followActiveProvider(value["provider"].optionalString ?? value["active_provider"].optionalString)
         refreshPermission(ifChangedFrom: previousPermissionQuery)
         if hadSession, var metadata = session?.object, !value["title"].string.isEmpty, metadata["title"] != value["title"] {

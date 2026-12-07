@@ -63,11 +63,14 @@ fun SessionSidebar(
     onOpenTools: (String) -> Unit,
     directory: DeviceDirectory,
     open: Boolean = true,
+    onSessionAction: (ConversationTarget, ConversationTarget?) -> Unit = { _, _ -> },
 ) {
     val p = NaroTheme.colors
     val inventory =
         LocalSessionInventory.current ?: remember(api.cacheScope) { SidebarInventory(api) }
     var pinAction by remember(api.cacheScope) { mutableStateOf<SidebarPinAction?>(null) }
+    var sessionAction by remember(api.cacheScope) { mutableStateOf<SideSession?>(null) }
+    val showingArchive = inventory.showingArchive
     val foreground = LocalAppActive.current
     LaunchedEffect(directory, foreground, open) { if (foreground && open) directory.refresh() }
     var query by rememberSaveable(api.cacheScope) { mutableStateOf("") }
@@ -80,16 +83,20 @@ fun SessionSidebar(
     val term = query.trim()
     var searching by remember { mutableStateOf(false) }
     val focus = LocalFocusManager.current
-    val expanded = remember(api.cacheScope) { mutableStateMapOf<String, Boolean>() }
-    var refresh by remember { mutableIntStateOf(0) }
-    var searchRequest by remember(term) { mutableIntStateOf(0) }
-    var archived by remember(term) { mutableStateOf(false) }
-    var cursor by remember(term, archived) { mutableStateOf("") }
-    var nextCursor by remember(term, archived) { mutableStateOf("") }
-    var hits by remember(term, archived) { mutableStateOf(emptyList<JSONObject>()) }
-    var searchBusy by remember(term) { mutableStateOf(false) }
-    var searchError by remember(term) { mutableStateOf("") }
-    LaunchedEffect(inventory, refresh, foreground) { if (foreground) inventory.load(refresh > 0) }
+    val expanded = remember(api.cacheScope) { mutableStateMapOf<Pair<Boolean, String>, Boolean>() }
+    var refresh by remember(inventory) { mutableIntStateOf(0) }
+    var pullRefresh by remember(inventory, showingArchive, foreground, inventory.refreshRequest) {
+        mutableStateOf<Int?>(null)
+    }
+    val refreshingByPull = pullRefresh == refresh
+    var searchRequest by remember(term, showingArchive) { mutableIntStateOf(0) }
+    var archived by remember(term, showingArchive) { mutableStateOf(false) }
+    var hits by remember(term, archived, showingArchive) { mutableStateOf(emptyList<JSONObject>()) }
+    var searchBusy by remember(term, showingArchive) { mutableStateOf(false) }
+    var searchError by remember(term, showingArchive) { mutableStateOf("") }
+    LaunchedEffect(inventory, refresh, foreground, showingArchive, inventory.refreshRequest) {
+        if (foreground) inventory.load(force = refreshingByPull)
+    }
     LaunchedEffect(inventory, foreground) {
         if (!foreground) return@LaunchedEffect
         var revision: String? = null
@@ -99,7 +106,7 @@ fun SessionSidebar(
             val hasNewConversation = inventory.activity.toolObjects("running").any { run ->
                 val id = run.toolString("conversation_id").ifBlank { run.toolString("session_id") }
                 run.toolString("id") !in previousRuns && id.isNotEmpty() &&
-                    inventory.session(run.toolString("provider"), id) == null
+                    !inventory.hasSavedSession(id)
             }
             val changed =
                 inventory.activity.optInt("title_revision").toString() +
@@ -109,7 +116,7 @@ fun SessionSidebar(
             delay(2200)
         }
     }
-    LaunchedEffect(api, term, searchRequest, archived) {
+    LaunchedEffect(api, term, searchRequest, archived, showingArchive, inventory.listRevision) {
         if (searchRequest == 0 || term.isBlank())
             return@LaunchedEffect
         searchBusy = true
@@ -120,12 +127,12 @@ fun SessionSidebar(
                     toolUrl(
                         "/api/conversations/search",
                         "q" to term,
-                        "archived" to archived.toString(),
+                        "archived" to (showingArchive || archived).toString(),
+                        "archived_only" to showingArchive.toString(),
                         "limit" to "50",
                     )
                 )
             hits = reply.toolObjects("hits")
-            nextCursor = ""
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -136,7 +143,6 @@ fun SessionSidebar(
     }
     fun startSearch() {
         focus.clearFocus()
-        cursor = ""
         searchRequest++
     }
     val runBySession by remember(inventory) {
@@ -155,10 +161,8 @@ fun SessionSidebar(
     val openGroups =
         groups.mapIndexedNotNull { index, group ->
             val open =
-                expanded[group.key]
-                    ?: (index == 0 || group.pinned || term.isNotEmpty() || group.rows.any {
-                        it.target.id.isNotEmpty() && it.target.id == selected?.id
-                    })
+                expanded[showingArchive to group.key]
+                    ?: (index == 0 || group.pinned || term.isNotEmpty() || group.rows.any { it.isSelected(selected) })
             group.key.takeIf { open }
         }.toSet()
     val attention =
@@ -166,13 +170,13 @@ fun SessionSidebar(
             inventory.activityRow(it, false).key
         }
     val known = inventory.sessions.map { it.key }.toSet()
-    val unlisted =
+    val unlisted = if (showingArchive) emptyList() else
         attention
             .filterKeys { it !in known && it !in runBySession }
             .values
             .map { inventory.activityRow(it, false) }
             .filter {
-                !inventory.memberIds.contains(it) &&
+                !it.target.archived && !inventory.memberIds.contains(it) &&
                     (term.isBlank() ||
                         it.target.title.contains(term, true) ||
                         it.target.provider.contains(term, true))
@@ -183,7 +187,10 @@ fun SessionSidebar(
     }
     val searchResults =
         hits.distinctBy { it.optJSONObject("conversation").toolString("id") }
-            .filter { it.optJSONObject("conversation").toolString("id").isNotEmpty() }
+            .filter {
+                val conv = it.optJSONObject("conversation")
+                conv.toolString("id").isNotEmpty() && (!showingArchive || conv?.optBoolean("archived") == true)
+            }
     Column(
         Modifier.fillMaxSize()
             .background(p.paper)
@@ -339,13 +346,24 @@ fun SessionSidebar(
         } else if (directory.issue.isNotEmpty()) {
             Text(pairingMessage(directory.issue), color = p.danger, fontSize = 13.sp)
         }
+        ToolSegments(listOf(tr("项目"), tr("已归档")), if (showingArchive) 1 else 0) { index ->
+            focus.clearFocus()
+            inventory.showingArchive = index == 1
+        }
+        val listState = key(showingArchive) { rememberLazyListState() }
         PullToRefreshBox(
-            inventory.loading && refresh > 0,
-            { if (!inventory.loading) refresh++ },
+            inventory.loading && refreshingByPull,
+            {
+                if (foreground && !inventory.loading) {
+                    refresh++
+                    pullRefresh = refresh
+                }
+            },
             Modifier.weight(1f),
         ) {
             LazyColumn(
                 Modifier.fillMaxSize().testTag("sessions.list"),
+                state = listState,
                 verticalArrangement = Arrangement.spacedBy(3.dp),
             ) {
                 if (term.isNotEmpty()) {
@@ -358,13 +376,13 @@ fun SessionSidebar(
                         }
                     }
                     if (searchRequest > 0) {
-                        item {
+                        if (!showingArchive) item {
                             Row(
                                 Modifier.fillMaxWidth().clickable { archived = !archived },
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 ToolLabel(
-                                    tr("仅搜索归档会话", "Search archived sessions", "アーカイブ済みの会話を検索")
+                                    tr("包含已归档会话")
                                 )
                                 Spacer(Modifier.weight(1f))
                                 Switch(archived, { archived = it })
@@ -380,11 +398,15 @@ fun SessionSidebar(
                                     .ifBlank { conv.toolString("preview") }
                                     .ifBlank { tr("未命名会话", "Untitled chat", "無題の会話") }
                             val projectName = hit.toolString("project_name")
+                            val searchRow = SideSession.from(conv)
                             val searchScope = rememberCoroutineScope()
                             Column(
                                 Modifier.fillMaxWidth()
                                     .clip(RoundedCornerShape(9.dp))
-                                    .clickable {
+                                    .combinedClickable(
+                                        onLongClickLabel = tr("更多会话操作"),
+                                        onLongClick = searchRow?.let { row -> { sessionAction = row } },
+                                    ) {
                                         searchScope.launch {
                                             val result =
                                                 try {
@@ -416,7 +438,7 @@ fun SessionSidebar(
                                                     activeProvider = provider,
                                                     turnId = turnId,
                                                     searchTerm = term,
-                                                    archived = conv?.optBoolean("archived", archived) == true,
+                                                    archived = conv?.optBoolean("archived") == true,
                                                 )
                                             )
                                         }
@@ -460,7 +482,7 @@ fun SessionSidebar(
                 if (warning != null) item { ToolLabel(warning) }
                 if (groups.isEmpty() && unlisted.isEmpty() && warning == null)
                     item {
-                        if (inventory.loading)
+                        if (inventory.loadingInitialList && !refreshingByPull && searchRequest == 0)
                             Box(
                                 Modifier.fillMaxWidth().padding(20.dp),
                                 contentAlignment = Alignment.Center,
@@ -471,9 +493,11 @@ fun SessionSidebar(
                                     strokeWidth = 2.dp,
                                 )
                             }
-                        else
+                        else if (!inventory.loadingInitialList)
                             ToolLabel(
-                                if (term.isEmpty())
+                                if (showingArchive && term.isEmpty())
+                                    tr("暂无归档会话")
+                                else if (term.isEmpty())
                                     tr("暂无本机项目或会话", "No projects or chats", "プロジェクトや会話がありません")
                                 else
                                     tr(
@@ -489,7 +513,7 @@ fun SessionSidebar(
                         val pinnedStatus = tr("已置顶")
                         val label = tr(if (group.pinned) "取消置顶" else "置顶项目")
                         val projectPin: (() -> Unit)? =
-                            if (group.projectId.isEmpty()) null
+                            if (showingArchive || group.projectId.isEmpty()) null
                             else ({
                                 pinAction = SidebarPinAction(SidebarPin.Project, group.projectId, label, !group.pinned)
                             })
@@ -501,7 +525,7 @@ fun SessionSidebar(
                                 Modifier.weight(1f)
                                     .clip(RoundedCornerShape(9.dp))
                                     .combinedClickable(
-                                        onClick = { expanded[group.key] = !open },
+                                        onClick = { expanded[showingArchive to group.key] = !open },
                                         onLongClickLabel = label,
                                         onLongClick = projectPin,
                                     )
@@ -542,16 +566,16 @@ fun SessionSidebar(
                                 }
                                 if (!open) {
                                     AttentionBadges(group.rows.mapNotNull { attention[it.key] })
-                                    if (group.rows.any { it.key in runBySession }) SidebarRunningIndicator()
+                                    if (group.rows.any { it.sending || it.key in runBySession }) SidebarRunningIndicator()
                                 }
                                 Text(group.rows.size.toString(), fontSize = 12.sp, color = p.muted)
                             }
-                            if (group.path.isNotEmpty())
+                            if (!showingArchive && group.path.isNotEmpty())
                                 ToolButton(
                                     "plus",
                                     tr("新建会话", "New chat", "新しい会話") + " · " + group.title,
                                     {
-                                        expanded[group.key] = true
+                                        expanded[showingArchive to group.key] = true
                                         val engine =
                                             selected?.activeProvider?.ifBlank { selected.provider } ?: "codex"
                                         onSelect(
@@ -570,12 +594,6 @@ fun SessionSidebar(
                         val (pinnedRows, otherRows) = group.rows.partition { it.pinned }
                         for (row in pinnedRows + otherRows) {
                             item(key = "row:" + row.key) {
-                                val label = tr(if (row.pinned) "取消置顶" else "置顶会话")
-                                val sessionPin: (() -> Unit)? =
-                                    if (row.target.id.isEmpty()) null
-                                    else ({
-                                        pinAction = SidebarPinAction(SidebarPin.Conversation, row.target.id, label, !row.pinned)
-                                    })
                                 Row(
                                     Modifier.fillMaxWidth()
                                         .padding(start = 10.dp)
@@ -588,8 +606,8 @@ fun SessionSidebar(
                                         selected,
                                         row.key in runBySession,
                                         attention[row.key],
-                                        longClickLabel = label,
-                                        onLongClick = sessionPin,
+                                        longClickLabel = tr("更多会话操作"),
+                                        onLongClick = if (row.target.id.isEmpty()) null else ({ sessionAction = row }),
                                     ) {
                                         choose(row)
                                     }
@@ -608,19 +626,38 @@ fun SessionSidebar(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 SidebarFooterButton(
-                    "usage",
                     tr("用量", "Usage", "使用量"),
                     { onOpenTools("usage") },
                     Modifier.weight(1f),
-                )
+                ) {
+                    ToolIcon("usage", p.muted, 16.dp)
+                }
                 SidebarFooterButton(
-                    "settings",
                     tr("设置", "Settings", "設定"),
                     onSettings,
                     Modifier.weight(1f),
-                )
+                ) {
+                    Icon(
+                        painterResource(R.drawable.sidebar_settings),
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                        tint = p.muted,
+                    )
+                }
             }
         }
+    }
+    sessionAction?.let { row ->
+        val known = inventory.session(row.target.provider, row.target.id) ?: row
+        val pinLabel = tr(if (known.pinned) "取消置顶" else "置顶会话")
+        SessionActionPopup(
+            api, known.target, known.sending || known.key in runBySession,
+            onMutation = { updated -> onSessionAction(known.target, updated) },
+            close = { sessionAction = null },
+            pin = pinLabel to {
+                pinAction = SidebarPinAction(SidebarPin.Conversation, known.target.id, pinLabel, !known.pinned)
+            },
+        )
     }
     pinAction?.let { action ->
         AlertDialog(
@@ -639,10 +676,10 @@ fun SessionSidebar(
 
 @Composable
 private fun SidebarFooterButton(
-    icon: String,
     label: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    icon: @Composable () -> Unit,
 ) {
     val p = NaroTheme.colors
     Row(
@@ -655,7 +692,7 @@ private fun SidebarFooterButton(
         horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        ToolIcon(icon, p.muted, 16.dp)
+        icon()
         Text(label, fontSize = 13.sp, color = p.ink, maxLines = 1)
     }
 }
@@ -673,9 +710,8 @@ private fun SideRow(
 ) {
     val p = NaroTheme.colors
     val pinnedStatus = tr("已置顶")
-    val active =
-        (selected?.id?.isNotEmpty() == true && selected.id == row.target.id) ||
-            (selected?.liveId?.isNotEmpty() == true && selected.liveId == row.target.liveId)
+    val sendingStatus = tr("发送中")
+    val active = row.isSelected(selected)
     Row(
         Modifier.fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
@@ -685,6 +721,7 @@ private fun SideRow(
             .semantics {
                 this.selected = active
                 if (row.pinned) stateDescription = pinnedStatus
+                if (row.sending) stateDescription = sendingStatus
             }
             .heightIn(min = 44.dp)
             .padding(horizontal = 8.dp, vertical = 4.dp),
@@ -735,7 +772,7 @@ private fun SideRow(
             }
         }
         AttentionBadges(listOfNotNull(attention))
-        if (running) SidebarRunningIndicator()
+        if (running || row.sending) SidebarRunningIndicator()
     }
 }
 
@@ -743,18 +780,11 @@ private fun SideRow(
 private fun SidebarProviderLogo(provider: String) {
     val p = NaroTheme.colors
     val name = sidebarEngineName(provider)
-    val resource = when (provider) {
-        "codex" -> R.drawable.provider_openai
-        "claude" -> R.drawable.provider_claude
-        "antigravity" -> R.drawable.provider_antigravity
-        else -> null
-    }
-    if (resource != null) {
-        Icon(
-            painterResource(resource),
+    if (provider in chatEngines) {
+        EngineLogo(
+            provider,
+            modifier = Modifier.testTag("sessions.provider.$provider"),
             contentDescription = name,
-            modifier = Modifier.size(14.dp).testTag("sessions.provider.$provider"),
-            tint = if (provider == "codex") p.ink else Color.Unspecified,
         )
     } else {
         Text(name, color = p.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -762,7 +792,7 @@ private fun SidebarProviderLogo(provider: String) {
 }
 
 @Composable
-private fun SidebarPinIcon(color: Color) {
+internal fun SidebarPinIcon(color: Color) {
     Canvas(Modifier.size(13.dp).clearAndSetSemantics { testTag = "sessions.pin" }) {
         val unit = size.width / 24f
         withTransform({ scale(unit, unit, Offset.Zero) }) {

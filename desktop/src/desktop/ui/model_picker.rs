@@ -1,5 +1,5 @@
 use super::*;
-use crate::engine::{Model, ReasoningChoice};
+use crate::engine::ReasoningChoice;
 
 /// Renders model controls and reports changes for the caller to apply to its own settings.
 pub(super) struct ModelPicker<'a> {
@@ -10,7 +10,14 @@ pub(super) struct ModelPicker<'a> {
     pub reasoning_effort: Option<&'a str>,
     pub fast_mode: Option<bool>,
     pub needs_reselect: Option<&'a str>,
-    pub allow_default: bool,
+    pub mode: ModelPickerMode,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ModelPickerMode {
+    Conversation { show_effort_text: bool },
+    ScheduledTask,
+    DefaultSession,
 }
 
 pub(super) enum ModelPickerChange {
@@ -56,7 +63,10 @@ impl ModelPicker<'_> {
         let pending = request.is_some();
         let manual_pending = request.is_some_and(|request| request.manual);
         let model_error = self.catalog_entry.and_then(|entry| entry.error.as_deref());
-        let follows_default = self.allow_default && self.model.is_none();
+        let scheduled = matches!(self.mode, ModelPickerMode::ScheduledTask);
+        let session_defaults = matches!(self.mode, ModelPickerMode::DefaultSession);
+        let conversation = matches!(self.mode, ModelPickerMode::Conversation { .. });
+        let follows_default = scheduled && self.model.is_none();
         let model_id = if follows_default {
             self.catalog
                 .and_then(|catalog| catalog.default_model.as_deref())
@@ -66,13 +76,13 @@ impl ModelPicker<'_> {
         let selected = choices
             .iter()
             .find(|model| Some(model.id.as_str()) == model_id);
-        let fast_model = selected.filter(|model| model.fast_mode);
+        let fast_model = selected.filter(|model| model.fast_mode && !session_defaults);
         let needs_reselect = self.needs_reselect.or_else(|| {
             self.model
                 .filter(|_| self.catalog.is_some() && !pending && selected.is_none())
         });
-        let selected_effort =
-            selected.and_then(|model| model.reasoning_choice(self.reasoning_effort));
+        let selected_effort = selected
+            .and_then(|model| model.reasoning_choice(self.reasoning_effort));
         let label = selected.map(|model| model.label.as_str()).or(model_id);
         let default_label = language.text("默认模型");
         let selected_label = if follows_default {
@@ -82,7 +92,7 @@ impl ModelPicker<'_> {
             )
         } else {
             label
-                .unwrap_or_else(|| language.text("选择模型"))
+                .unwrap_or_else(|| language.text(if session_defaults { "自动选择" } else { "选择模型" }))
                 .to_owned()
         };
         let caption = if pending && self.catalog.is_none() && model_id.is_none() {
@@ -94,7 +104,28 @@ impl ModelPicker<'_> {
         } else {
             selected_label.clone()
         };
-        let trigger = model_picker_button(ui, &caption, fast_model.is_some());
+        let heading = language.text(if session_defaults { "引擎默认配置" } else { "模型设置" });
+        let caption = if session_defaults { format!("{} · {caption}", self.provider.label()) } else { caption };
+        let caption = caption.as_str();
+        let hide_effort = matches!(
+            self.mode,
+            ModelPickerMode::Conversation {
+                show_effort_text: false
+            }
+        );
+        let visible_caption = if hide_effort && selected_effort.is_some() {
+            &selected_label
+        } else {
+            caption
+        };
+        let description = format!("{heading} · {caption}");
+        let trigger = model_picker_button(
+            ui,
+            visible_caption,
+            &description,
+            fast_model.is_some(),
+        )
+        .on_hover_text(format!("{heading} · {visible_caption}"));
         let mut result = ModelPickerResponse::default();
         if let Some(model) = fast_model {
             let fast = model.speed_choice(self.fast_mode).unwrap_or(false);
@@ -106,11 +137,21 @@ impl ModelPicker<'_> {
             }
         }
 
-        let panel = egui::Popup::menu(&trigger);
-        result.opened = trigger.clicked() && !panel.is_open();
+        // The model ComboBox uses egui's popup slot; keep the enclosing panel open independently.
+        let panel_id = egui::Popup::default_response_id(&trigger);
+        let (mut panel_open, mut dropdown_open) = ui
+            .data(|data| data.get_temp::<(bool, bool)>(panel_id))
+            .filter(|_| ui.ctx().read_response(panel_id).is_some())
+            .unwrap_or_default();
+        if trigger.clicked() {
+            panel_open = !panel_open;
+            result.opened = panel_open;
+            if panel_open {
+                egui::Popup::close_all(ui.ctx());
+            }
+        }
         let dropdown_id = trigger.id.with("model-dropdown");
-        let mut dropdown_open = ui.data(|d| d.get_temp::<bool>(dropdown_id).unwrap_or(false));
-        if result.opened || !panel.is_open() {
+        if !panel_open || result.opened {
             dropdown_open = false;
             *footer_dropdown_open = false;
         }
@@ -119,7 +160,8 @@ impl ModelPicker<'_> {
         } else {
             egui::PopupCloseBehavior::CloseOnClickOutside
         };
-        panel
+        egui::Popup::menu(&trigger)
+            .open_bool(&mut panel_open)
             .align(egui::RectAlign::TOP_END)
             .gap(7.)
             .frame(popup(palette, Margin::same(12)))
@@ -127,7 +169,7 @@ impl ModelPicker<'_> {
             .show(|ui| {
                 ui.set_width(300.);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(language.text("模型设置")).strong().size(15.));
+                    ui.label(RichText::new(heading).strong().size(15.));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         result.refresh = ui
                             .add_enabled_ui(!manual_pending, |ui| {
@@ -167,11 +209,7 @@ impl ModelPicker<'_> {
                         &[("model", missing)],
                     );
                     ui.add(Label::new(RichText::new(message).color(palette.warn).size(12.)).wrap());
-                } else if !self.allow_default
-                    && !pending
-                    && !choices.is_empty()
-                    && selected.is_none()
-                {
+                } else if conversation && !pending && !choices.is_empty() && selected.is_none() {
                     ui.add(
                         Label::new(
                             RichText::new(language.text("请重新选择模型"))
@@ -186,17 +224,46 @@ impl ModelPicker<'_> {
                         .color(palette.muted)
                         .size(12.),
                 );
-                if let Some(id) = model_dropdown(
-                    ui,
-                    dropdown_id,
-                    &mut dropdown_open,
-                    &selected_label,
-                    self.model,
-                    choices,
-                    self.allow_default.then_some(default_label),
-                ) {
+                let empty_choice = match self.mode {
+                    ModelPickerMode::DefaultSession => Some(language.text("自动选择")),
+                    ModelPickerMode::ScheduledTask => Some(default_label),
+                    ModelPickerMode::Conversation { .. } => None,
+                };
+                let combo = egui::ComboBox::from_id_salt(dropdown_id)
+                    .width(ui.available_width())
+                    .height(200.)
+                    .selected_text(selected_label.as_str())
+                    .truncate()
+                    .show_ui(ui, |ui| {
+                        if let Some(label) = empty_choice
+                            && ui.selectable_label(self.model.is_none(), label).clicked()
+                        {
+                            return Some(None);
+                        }
+                        if let Some(id) = self.model.filter(|_| selected.is_none()) {
+                            let _ = ui.selectable_label(true, id);
+                        }
+                        for choice in choices {
+                            let active = self.model == Some(choice.id.as_str());
+                            if ui.selectable_label(active, &choice.label).clicked() {
+                                return Some(Some(choice.id.clone()));
+                            }
+                        }
+                        None
+                    });
+                let combo_popup_id = egui::Popup::default_response_id(&combo.response);
+                dropdown_open = egui::ComboBox::is_open(ui.ctx(), combo.response.id);
+                if dropdown_open {
+                    ui.ctx().set_sublayer(
+                        ui.layer_id(),
+                        egui::LayerId::new(egui::Order::Foreground, combo_popup_id),
+                    );
+                }
+                if let Some(id) = combo.inner.flatten()
+                    .filter(|id| !session_defaults || id.as_deref() != self.model)
+                {
                     let retained_effort = selected_effort
-                        .filter(|_| !self.allow_default || self.reasoning_effort.is_some())
+                        .filter(|_| !(scheduled || session_defaults) || self.reasoning_effort.is_some())
                         .filter(|effort| {
                             choices.iter().any(|model| {
                                 Some(&model.id) == id.as_ref()
@@ -219,7 +286,7 @@ impl ModelPicker<'_> {
                             effort: Some(effort.id.clone()),
                         });
                     }
-                    if self.allow_default
+                    if scheduled
                         && self.reasoning_effort.is_some()
                         && ui.button(language.text("使用默认强度")).clicked()
                         && result.change.is_none()
@@ -234,7 +301,10 @@ impl ModelPicker<'_> {
                     *footer_dropdown_open = false;
                 }
                 footer(ui, footer_dropdown_open);
-                if *footer_dropdown_open {
+                if *footer_dropdown_open
+                    || matches!(result.change, Some(ModelPickerChange::Provider(_)))
+                {
+                    egui::Popup::close_id(ui.ctx(), combo_popup_id);
                     dropdown_open = false;
                 }
             });
@@ -242,7 +312,7 @@ impl ModelPicker<'_> {
             dropdown_open = false;
             *footer_dropdown_open = false;
         }
-        ui.data_mut(|d| d.insert_temp(dropdown_id, dropdown_open));
+        ui.data_mut(|d| d.insert_temp(panel_id, (panel_open, dropdown_open)));
         if result.change.is_some() {
             ui.ctx().request_repaint();
         }
@@ -252,11 +322,14 @@ impl ModelPicker<'_> {
 
 const SPEED_BUTTON_WIDTH: f32 = 36.;
 
-fn model_picker_button(ui: &mut Ui, caption: &str, has_speed: bool) -> egui::Response {
+fn model_picker_button(
+    ui: &mut Ui,
+    caption: &str,
+    description: &str,
+    has_speed: bool,
+) -> egui::Response {
     let palette = Palette::of(ui);
-    let language = Language::in_ui(ui);
-    let description = language.format("模型设置 · {summary}", &[("summary", caption)]);
-    let mut atoms = egui::Atoms::new(RichText::new(caption).color(palette.muted).size(12.5));
+    let mut atoms = Atoms::new(RichText::new(caption).color(palette.muted).size(12.5));
     atoms.push_right(Icon::Down.atom());
     let mut width = ui.available_width();
     if has_speed {
@@ -276,8 +349,8 @@ fn model_picker_button(ui: &mut Ui, caption: &str, has_speed: bool) -> egui::Res
         })
         .inner;
     trigger
-        .widget_info(|| WidgetInfo::labeled(WidgetType::Button, trigger.enabled(), &description));
-    trigger.on_hover_text(description)
+        .widget_info(|| WidgetInfo::labeled(WidgetType::Button, trigger.enabled(), description));
+    trigger
 }
 
 fn speed_button(ui: &mut Ui, fast: bool) -> bool {
@@ -335,12 +408,16 @@ fn provider_buttons(ui: &mut Ui, provider: Provider) -> Option<Provider> {
         for option in Provider::ALL {
             let active = option == provider;
             let button = ui.add(
-                Button::new(RichText::new(option.label()).size(12.).color(if active {
-                    palette.accent
-                } else {
-                    palette.ink
-                }))
+                Button::new((
+                    provider_logo(ui, option),
+                    RichText::new(option.label()).size(12.).color(if active {
+                        palette.accent
+                    } else {
+                        palette.ink
+                    }),
+                ))
                 .min_size(vec2(width, 28.))
+                .truncate()
                 .selected(active),
             );
             if button.clicked() && !active {
@@ -350,119 +427,6 @@ fn provider_buttons(ui: &mut Ui, provider: Provider) -> Option<Provider> {
         chosen
     })
     .inner
-}
-
-pub(super) fn model_dropdown(
-    ui: &mut Ui,
-    id: egui::Id,
-    open: &mut bool,
-    selected_label: &str,
-    model_id: Option<&str>,
-    choices: &[Model],
-    default_label: Option<&str>,
-) -> Option<Option<String>> {
-    let palette = Palette::of(ui);
-    let mut atoms = egui::Atoms::new((
-        RichText::new(selected_label).color(palette.ink).strong(),
-        Atom::grow(),
-    ));
-    atoms.push_right(Icon::Down.atom());
-    let trigger = Button::new(atoms)
-        .min_size(vec2(ui.available_width(), 32.))
-        .truncate()
-        .fill(palette.tint)
-        .stroke(Stroke::new(1., palette.tint_line))
-        .corner_radius(8)
-        .atom_ui(ui);
-    Icon::Down.paint_in(ui, &trigger, palette.accent);
-    let trigger_rect = trigger.response.rect;
-    let toggled = trigger.response.on_hover_text(selected_label).clicked();
-    if toggled {
-        *open = !*open;
-    }
-
-    let mut chosen = None;
-    if *open {
-        let screen = ui.ctx().content_rect();
-        let missing_selected = model_id.filter(|id| !choices.iter().any(|model| model.id == *id));
-        let row_count = choices.len()
-            + usize::from(missing_selected.is_some())
-            + usize::from(default_label.is_some());
-        let estimated_height = (row_count as f32 * 33. + 10.).min(200.);
-        let space_below = (screen.bottom() - trigger_rect.bottom() - 8.).max(0.);
-        let space_above = (trigger_rect.top() - screen.top() - 8.).max(0.);
-        let (menu_pos, max_height) =
-            if space_below >= estimated_height || space_below >= space_above {
-                (
-                    egui::pos2(trigger_rect.left(), trigger_rect.bottom() + 4.),
-                    space_below.min(200.).max(90.),
-                )
-            } else {
-                let max_h = space_above.min(200.).max(90.);
-                let height = estimated_height.min(max_h);
-                (
-                    egui::pos2(
-                        trigger_rect.left(),
-                        (trigger_rect.top() - height - 4.).max(screen.top() + 4.),
-                    ),
-                    max_h,
-                )
-            };
-        let menu_width = (trigger_rect.width() - 8.).max(0.);
-        let area = egui::Area::new(id.with("menu"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(menu_pos)
-            .constrain_to(screen);
-        if ui.layer_id().order == area.layer().order {
-            // The menu can overlap the effort track inside the model popup.
-            ui.ctx().set_sublayer(ui.layer_id(), area.layer());
-        }
-        let area = area.show(ui.ctx(), |ui| {
-            popup(palette, Margin::same(4))
-                .show(ui, |ui| {
-                    ui.set_width(menu_width);
-                    egui::ScrollArea::vertical()
-                        .scroll_source(SCROLL_SOURCE)
-                        .max_height(max_height)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            if let Some(label) = default_label
-                                && model_row(ui, label, model_id.is_none())
-                            {
-                                chosen = Some(None);
-                                *open = false;
-                            }
-                            if let Some(id) = missing_selected
-                                && model_row(ui, id, true)
-                            {
-                                *open = false;
-                            }
-                            for model in choices {
-                                let active = model_id == Some(model.id.as_str());
-                                if model_row(ui, &model.label, active) {
-                                    chosen = Some(Some(model.id.clone()));
-                                    *open = false;
-                                }
-                            }
-                        });
-                })
-                .response
-        });
-        let menu_rect = area.response.rect;
-        if !toggled && *open {
-            let escape = ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
-            let clicked_outside = ui.ctx().input(|i| {
-                i.pointer.any_pressed()
-                    && i.pointer
-                        .interact_pos()
-                        .is_some_and(|pos| !menu_rect.contains(pos) && !trigger_rect.contains(pos))
-            });
-            if escape || clicked_outside {
-                *open = false;
-            }
-        }
-    }
-    chosen
 }
 
 pub(super) fn model_row(ui: &mut Ui, label: &str, selected: bool) -> bool {
@@ -482,7 +446,7 @@ pub(super) fn model_row(ui: &mut Ui, label: &str, selected: bool) -> bool {
     button.response.on_hover_text(label).clicked()
 }
 
-const EFFORT_PALETTES: [[Color32; 3]; 5] = [
+pub(super) const EFFORT_PALETTES: [[Color32; 3]; 7] = [
     [
         Color32::from_rgb(13, 100, 93),
         Color32::from_rgb(33, 167, 141),
@@ -508,6 +472,16 @@ const EFFORT_PALETTES: [[Color32; 3]; 5] = [
         Color32::from_rgb(175, 45, 235),
         Color32::from_rgb(224, 160, 251),
     ],
+    [
+        Color32::from_rgb(134, 51, 0),
+        Color32::from_rgb(232, 117, 24),
+        Color32::from_rgb(255, 196, 128),
+    ],
+    [
+        Color32::from_rgb(137, 13, 60),
+        Color32::from_rgb(223, 56, 89),
+        Color32::from_rgb(255, 154, 159),
+    ],
 ];
 
 pub(super) fn effort_palette_index(id: &str, index: usize, count: usize) -> usize {
@@ -517,7 +491,13 @@ pub(super) fn effort_palette_index(id: &str, index: usize, count: usize) -> usiz
         "high" => 2,
         "xhigh" => 3,
         "max" => 4,
-        _ => (index as f32 / count.saturating_sub(1).max(1) as f32 * 4.).round() as usize,
+        "ultra" => 5,
+        "ultracode" => 6,
+        _ => {
+            let last_choice = count.saturating_sub(1);
+            let position = index.min(last_choice) as f32 / last_choice.max(1) as f32;
+            (position * (EFFORT_PALETTES.len() - 1) as f32).round() as usize
+        }
     }
 }
 
@@ -574,8 +554,9 @@ pub(super) fn effort_track<'a>(
     let gradient = ui
         .ctx()
         .animate_value_with_time(id.with("palette"), palette_index as f32, 0.28);
-    let from = (gradient.floor() as usize).min(4);
-    let to = (from + 1).min(4);
+    let last_palette = EFFORT_PALETTES.len() - 1;
+    let from = (gradient.floor() as usize).min(last_palette);
+    let to = (from + 1).min(last_palette);
     let colors = std::array::from_fn(|index| {
         lerp_color(
             EFFORT_PALETTES[from][index],

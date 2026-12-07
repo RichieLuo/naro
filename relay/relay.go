@@ -589,10 +589,19 @@ func (d *desktop) canRouteSharedPairing(path, userID string, body json.RawMessag
 }
 
 func (r *relay) browser(w http.ResponseWriter, req *http.Request, deviceID, scope string) {
+	prefix := strings.TrimSuffix(scope, "/")
+	path := strings.TrimPrefix(req.URL.Path, prefix)
+	conversationID, conversationRoute := strings.CutPrefix(path, "/api/conversations/")
+	conversationRoute = conversationRoute && conversationID != "" && !strings.Contains(conversationID, "/")
+	deleteConversation := req.Method == http.MethodDelete && conversationRoute
 	read := req.Method == http.MethodGet || req.Method == http.MethodHead
 	post := req.Method == http.MethodPost
-	if !read && !post && req.Method != http.MethodPatch {
-		w.Header().Set("Allow", "GET, HEAD, POST, PATCH")
+	if !read && !post && req.Method != http.MethodPatch && !deleteConversation {
+		allow := "GET, HEAD, POST, PATCH"
+		if conversationRoute {
+			allow += ", DELETE"
+		}
+		w.Header().Set("Allow", allow)
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
@@ -600,9 +609,6 @@ func (r *relay) browser(w http.ResponseWriter, req *http.Request, deviceID, scop
 		fail(w, http.StatusForbidden, "请求来源不匹配")
 		return
 	}
-
-	prefix := strings.TrimSuffix(scope, "/")
-	path := strings.TrimPrefix(req.URL.Path, prefix)
 
 	// Strictly enforce user login FIRST before checking device existence or online status.
 	sess, _, authenticated := r.authenticateUser(req)
@@ -832,7 +838,7 @@ func (r *relay) browser(w http.ResponseWriter, req *http.Request, deviceID, scop
 		}
 		// The server starts its write deadline at the request headers, before the upload.
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(relayWriteTimeout))
-		if !json.Valid(data) {
+		if !(deleteConversation && len(data) == 0) && !json.Valid(data) {
 			observation.result(http.StatusBadRequest, "rejected")
 			fail(w, http.StatusBadRequest, "JSON 内容无效")
 			return
@@ -1105,6 +1111,8 @@ func (r *relay) static(w http.ResponseWriter, req *http.Request, name string) {
 		"task-share.js":           "text/javascript; charset=utf-8",
 		"smart-teams.js":          "text/javascript; charset=utf-8", "smart-teams.css": "text/css; charset=utf-8",
 		"theme.js": "text/javascript; charset=utf-8", "qr-worker.js": "text/javascript; charset=utf-8", "vendor/jsqr.js": "text/javascript; charset=utf-8",
+		"vendor/liquid-glass.css": "text/css; charset=utf-8",
+		"vendor/liquid-glass.js":  "text/javascript; charset=utf-8",
 		"i18n.json":            "application/json; charset=utf-8",
 		"manifest.webmanifest": "application/manifest+json", "sw.js": "text/javascript; charset=utf-8",
 		"icons/180.png": "image/png", "icons/192.png": "image/png", "icons/512.png": "image/png",

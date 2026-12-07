@@ -61,6 +61,85 @@ const COMPOSER_MAX_EDITOR_HEIGHT: f32 = 172.;
 const ACTION_DIALOG_INSET: i8 = 22;
 const APPROVAL_DETAILS: &str = "approval details";
 
+fn provider_logo_texture(ctx: &egui::Context, provider: Provider) -> egui::TextureHandle {
+    let key = egui::Id::new(("provider logo", provider));
+    if let Some(texture) = ctx.data(|data| data.get_temp::<egui::TextureHandle>(key)) {
+        return texture;
+    }
+    let bytes: &[u8] = match provider {
+        Provider::Codex => include_bytes!("../../../web/public/providers/openai.png"),
+        Provider::Claude => include_bytes!("../../../web/public/providers/claude.png"),
+        Provider::Antigravity => include_bytes!("../../../web/public/providers/antigravity.png"),
+    };
+    let mut image = image::load_from_memory(bytes)
+        .expect("bundled provider logo")
+        .into_rgba8();
+    if provider == Provider::Codex {
+        // White RGB preserves the template's alpha when tinted for either theme.
+        for pixel in image.pixels_mut() {
+            pixel.0[..3].fill(255);
+        }
+    }
+    let image = egui::ColorImage::from_rgba_unmultiplied(
+        [image.width() as usize, image.height() as usize],
+        image.as_raw(),
+    );
+    let texture = ctx.load_texture(
+        format!("provider logo {provider:?}"),
+        image,
+        // A 96px mark is displayed at 14pt. Bilinear filtering alone skips
+        // fine strokes at that reduction; trilinear mipmaps prefilter them.
+        egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
+    );
+    ctx.data_mut(|data| data.insert_temp(key, texture.clone()));
+    texture
+}
+
+fn provider_logo_tint(ui: &Ui, provider: Provider) -> Color32 {
+    match provider {
+        Provider::Codex => Palette::of(ui).ink,
+        _ => Color32::WHITE,
+    }
+}
+
+fn provider_logo(ui: &Ui, provider: Provider) -> egui::Image<'static> {
+    let texture = provider_logo_texture(ui.ctx(), provider);
+    egui::Image::new((texture.id(), vec2(14., 14.))).tint(provider_logo_tint(ui, provider))
+}
+
+fn paint_provider_logo(ui: &Ui, provider: Provider, rect: Rect) {
+    ui.painter().image(
+        provider_logo_texture(ui.ctx(), provider).id(),
+        rect,
+        Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+        provider_logo_tint(ui, provider),
+    );
+}
+
+fn provider_combo<R>(
+    ui: &mut Ui,
+    provider: Option<Provider>,
+    combo: egui::ComboBox,
+    options: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    let Some(provider) = provider else {
+        return combo.show_ui(ui, options);
+    };
+    ui.horizontal(|ui| {
+        let rtl = ui.layout().prefer_right_to_left();
+        let logo = provider_logo(ui, provider);
+        if !rtl {
+            ui.add(logo.clone());
+        }
+        let response = combo.show_ui(ui, options);
+        if rtl {
+            ui.add(logo);
+        }
+        response
+    })
+    .inner
+}
+
 fn format_local_time(date: chrono::DateTime<chrono::Utc>) -> String {
     date.with_timezone(&chrono::Local)
         .format("%Y-%m-%d %H:%M")
@@ -365,6 +444,7 @@ impl Desktop {
 
         let chat_bounds = ctx.available_rect();
         let editor_max_height = (chat_bounds.height() * 0.3).min(COMPOSER_MAX_EDITOR_HEIGHT);
+        let wave = self.composer_effort_wave(ctx, chat_bounds);
         let composer = egui::TopBottomPanel::bottom("composer")
             .show_separator_line(false)
             .frame(
@@ -373,8 +453,17 @@ impl Desktop {
                     .inner_margin(Margin::symmetric(20, 16)),
             )
             .show(ctx, |ui| {
+                let background = wave.as_ref().map(|_| {
+                    let painter = ui.painter().clone();
+                    let slot = painter.add(egui::Shape::Noop);
+                    (painter, slot)
+                });
                 centered(ui, COLUMN, |ui| self.composer(ui, ctx, editor_max_height));
+                background
             });
+        if let (Some(wave), Some((painter, slot))) = (&wave, composer.inner) {
+            painter.with_clip_rect(composer.response.rect).set(slot, wave.clone());
+        }
         if (composer.response.rect.bottom() - chat_bounds.bottom()).abs() > 0.5 {
             ctx.request_repaint();
         }
@@ -394,7 +483,7 @@ impl Desktop {
         {
             self.view.unavailable_attention_reply = Some(reply.clone());
         }
-        let conversation_visible = self.paint_conversation_panes(ctx, has_routing_tab);
+        let conversation_visible = self.paint_conversation_panes(ctx, has_routing_tab, wave);
         let snapshot = self.view.snapshot.as_ref();
         show_approval_details(
             ctx,
@@ -450,6 +539,7 @@ impl Desktop {
             return false;
         }
         let empty = self.view.is_new();
+        let welcome_offset = (ui.available_height() * 0.375 - 51.).max(0.);
         self.chat_menu.begin(ui);
         let reset_scroll = std::mem::take(&mut self.view.reset_chat_scroll);
         let chat = show_chat_scroll(
@@ -459,8 +549,8 @@ impl Desktop {
             !empty || !self.view.outgoing.is_empty(),
             |ui| {
                 if empty {
-                    ui.add_space((ui.available_height() * 0.19).clamp(24., 104.));
-                    centered(ui, 450., |ui| self.new_session_form(ui, ctx));
+                    ui.add_space(welcome_offset);
+                    centered(ui, 450., |ui| self.new_session_welcome(ui));
                     if !self.view.outgoing.is_empty() {
                         ui.add_space(20.);
                         centered(ui, COLUMN, |ui| {
@@ -602,11 +692,12 @@ impl Desktop {
                         });
                 }
                 if self.view.title.is_some() && !compact {
-                    ui.label(
+                    ui.add(AtomLayout::new((
+                        provider_logo(ui, self.view.provider),
                         RichText::new(self.view.provider.label())
                             .color(palette.muted)
                             .size(11.5),
-                    );
+                    )));
                     let (dot, _) = ui.allocate_exact_size(vec2(4., 4.), egui::Sense::hover());
                     ui.painter().circle_filled(dot.center(), 2., palette.accent);
                 }

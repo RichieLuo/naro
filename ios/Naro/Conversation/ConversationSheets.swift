@@ -7,11 +7,9 @@ struct ConversationSetupSheet: View {
     @Environment(\.dismiss) private var dismiss
     let model: ConversationModel
     let inventory: SessionInventory?
-
-    init(model: ConversationModel, inventory: SessionInventory? = nil) {
-        self.model = model
-        self.inventory = inventory
-    }
+    let destination: SessionDestination
+    let destinationTitle: String
+    let onChooseDestination: (SessionDestination) -> Void
 
     private var fileSearchRoots: [String] {
         var roots: [String] = []
@@ -32,6 +30,17 @@ struct ConversationSetupSheet: View {
         )
         return NavigationStack {
             Form {
+                if model.newConversation, let inventory {
+                    Section(language("工作目录")) {
+                        NavigationLink {
+                            SessionDestinationPicker(inventory: inventory, selection: destination, onChoose: onChooseDestination)
+                        } label: {
+                            Label(destinationTitle.isEmpty ? language("选择项目或文件夹") : destinationTitle, systemImage: "folder")
+                                .foregroundStyle(.primary)
+                        }
+                        .accessibilityIdentifier("setup.destination")
+                    }
+                }
                 Section {
                     ForEach(model.draft.setup.directoryList, id: \.self) { path in
                         selectedPathRow(
@@ -148,6 +157,7 @@ struct ConversationSetupSheet: View {
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button(language("完成", "Done", "完了")) { dismiss() }
+                        .accessibilityIdentifier("setup.done")
                 }
             }
         }

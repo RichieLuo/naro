@@ -3,14 +3,14 @@
 
 use super::{
     Language, ModelCatalogCache, ModelCatalogScope, ModelSelection, Provider, action_dialog_field,
-    action_dialog_primary,
-    model_picker::{ModelPicker, ModelPickerChange},
+    action_dialog_primary, provider_logo,
+    model_picker::{ModelPicker, ModelPickerChange, ModelPickerMode},
 };
 use crate::{
     engine::ModelCatalog,
     routing::{RoutingGroup, SessionRoutingMode},
 };
-use eframe::egui::{self, Align, Button, Layout, RichText, TextEdit, Ui, vec2};
+use eframe::egui::{self, Align, AtomLayout, Button, Layout, RichText, TextEdit, Ui, vec2};
 
 pub(in crate::desktop) struct ScheduledTask {
     pub id: String,
@@ -102,7 +102,7 @@ impl SchedulerState {
             reasoning_effort: self.selection.reasoning_effort.as_deref(),
             fast_mode: self.selection.fast_mode,
             needs_reselect: None,
-            allow_default: true,
+            mode: ModelPickerMode::ScheduledTask,
         };
         ui.label(Language::in_ui(ui).text("模型设置"));
         let picked = ui
@@ -228,7 +228,10 @@ pub(in crate::desktop) fn show_scheduler(
                         ui.group(|ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal_wrapped(|ui| {
-                                ui.strong(task.provider.label());
+                                ui.add(AtomLayout::new((
+                                    provider_logo(ui, task.provider),
+                                    RichText::new(task.provider.label()).strong(),
+                                )));
                                 ui.label(format!(
                                     "{} {}",
                                     task.interval_minutes,

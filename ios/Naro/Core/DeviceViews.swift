@@ -423,7 +423,7 @@ private struct DeviceRows: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(directory.connecting || directory.cloudRefreshing)
+        .disabled(directory.connecting)
         .accessibilityIdentifier("devices.saved." + row.device.address.lastPathComponent)
     }
 

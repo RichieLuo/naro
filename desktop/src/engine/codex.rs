@@ -176,6 +176,7 @@ fn helper_mcp_config(bridge: &crate::orchestration_bridge::McpBridge) -> Value {
     config["tools"] = json!(
         names
             .into_iter()
+            .filter(|name| crate::browser_bridge::operation(name).is_none())
             .map(|name| (name, json!({"approval_mode":"approve"})))
             .collect::<serde_json::Map<_, _>>()
     );
@@ -3073,6 +3074,28 @@ mod tests {
         let mut params = ordinary.clone();
         add_helper_tools(&mut params, &request);
         assert_eq!(params, ordinary);
+    }
+
+    #[test]
+    fn browser_tools_follow_cli_approval_policy() {
+        let bridge =
+            crate::orchestration_bridge::McpBridge::new(&crate::orchestration::ToolConnection {
+                endpoint: "http://127.0.0.1:9/tools".into(),
+                token: "test".into(),
+                role: crate::orchestration::ToolRole::Browser,
+                instructions: String::new(),
+            })
+            .unwrap();
+        let config = helper_mcp_config(&bridge);
+        let enabled = config["enabled_tools"].as_array().unwrap();
+        assert_eq!(enabled.len(), 6);
+        assert!(
+            enabled
+                .iter()
+                .all(|name| crate::browser_bridge::operation(name.as_str().unwrap()).is_some())
+        );
+        assert_eq!(config["tools"], json!({}));
+        assert!(config.get("default_tools_approval_mode").is_none());
     }
 
     #[test]

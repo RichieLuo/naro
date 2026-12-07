@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh">
+  <meta charset="utf-8" /><title>Naro 浏览器桥接</title>
+  <h2>Naro 浏览器桥接</h2>
+  <p id="status">未连接</p>
+  <form id="connect">
+    <label
+      >本机 Naro 端口
+      <input id="port" type="number" min="1" max="65535" value="4318" required
+    /></label>
+    <p>
+      <label
+        >额外开放的页面元素 ID（空格分隔，可留空）<input
+          id="ids"
+          maxlength="1024"
+          autocomplete="off" /></label
+      ><br /><small
+        >只填写公开测试文本或测试控件的 ID。公开文本会发送给智能体。</small
+      >
+    </p>
+    <details>
+      <summary>预设测试输入值（可选）</summary>
+      <p>
+        <label
+          >每行填写「选择器=测试值」<br /><textarea
+            id="fixtures"
+            maxlength="4096"
+            placeholder="quantity=3"
+            spellcheck="false"
+            autocomplete="off"
+          ></textarea>
+        </label>
+      </p>
+    </details>
+    <p>
+      <label
+        >一次性配对票据 <input id="ticket" autocomplete="off" required
+      /></label>
+    </p>
+    <button>授权当前站点与页面</button>
+  </form>
+  <p><button id="manage">打开 Naro 本机授权页</button></p>
+  <p id="site"></p>
+  <button id="revoke" hidden>撤销连接</button>
+  <section id="decision" hidden>
+    <p id="question"></p>
+    <label id="field" hidden
+      >测试输入值 <input id="value" maxlength="256" autocomplete="off"
+    /></label>
+    <p>
+      <button id="approve">确认这一次操作</button>
+      <button id="deny">拒绝</button>
+    </p>
+  </section>
+  <script src="popup.js" type="module"></script>
+</html>

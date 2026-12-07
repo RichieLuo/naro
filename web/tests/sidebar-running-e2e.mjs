@@ -149,12 +149,23 @@ try {
         assert.equal(await recentRow.count(), 1);
         assert.equal(await existingRow.locator(".running-spinner").count(), 0);
 
-        // Start in the selected project with another engine and hold the catalog
-        // response so the row must first be rendered from the accepted run.
+        // Delay the first POST, switch chats, and reject it. Retrying should
+        // keep the same local row until the project catalog confirms it.
         const prompt = "Start in the selected project";
         const submitted = {...newRun, id: "submitted-run", conversation_id: "submitted", title: prompt};
         let snapshot = {...submitted, prompt, status: "running", replies: [], follow_ups: []};
-        await page.route("**/api/runs", route => route.fulfill({json: submitted}));
+        const rejectSend = Promise.withResolvers();
+        const acceptRetry = Promise.withResolvers();
+        let sends = 0;
+        await page.route("**/api/runs", async route => {
+          if (++sends === 1) {
+            await rejectSend.promise;
+            await route.fulfill({status: 400, json: {error: "The test host rejected this message"}});
+          } else {
+            await acceptRetry.promise;
+            await route.fulfill({json: submitted});
+          }
+        });
         await page.route("**/api/runs/submitted-run*", route => route.fulfill({json: snapshot}));
         await project.locator("button.project-new").click();
         await page.locator("#models").click();
@@ -176,21 +187,49 @@ try {
           const submittedRow = project.locator(".session").filter({hasText: prompt});
           await submittedRow.locator(".running-spinner").waitFor();
           assert.equal(await submittedRow.getAttribute("aria-current"), "true");
+          assert.match(await submittedRow.getAttribute("aria-label"), /发送中/);
           assert.equal(await shortcuts.count(), 0);
+          await existingRow.click();
+          const bubble = page.locator(".message.user").filter({hasText: prompt});
+          assert.equal(await bubble.count(), 0);
+          if (mobile) await page.locator("#open-drawer").click();
+          await submittedRow.click();
+          await bubble.getByText("发送中", {exact: true}).waitFor();
+          if (mobile) await page.locator("#open-drawer").click();
+          await existingRow.click();
+          rejectSend.resolve();
+          if (mobile) await page.locator("#open-drawer").click();
+          await submittedRow.click();
+          await bubble.getByText("发送失败", {exact: true}).waitFor();
+          assert.equal(await bubble.count(), 1);
+
+          const retry = page.waitForRequest(req => req.method() === "POST" && req.url().endsWith("/api/runs"));
+          await bubble.locator(".message-retry").click();
+          assert.equal((await retry).postDataJSON().client_message_id, (await request).postDataJSON().client_message_id);
+          if (mobile) await page.locator("#open-drawer").click();
+          await existingRow.click();
+          acceptRetry.resolve();
           await Promise.race([pendingCatalog.promise, page.waitForTimeout(5000).then(() => {
             throw new Error("Starting the run did not refresh the project catalog");
           })]);
           conversations = [...conversations, {...recent, id: submitted.conversation_id, title: prompt}];
           running = [submitted];
           releaseCatalog.resolve();
+          if (mobile) await page.locator("#open-drawer").click();
           await page.waitForFunction(() => !document.getElementById("refresh").disabled);
           assert.equal(await submittedRow.count(), 1);
           await submittedRow.locator(".running-spinner").waitFor();
+          await submittedRow.click();
+          await bubble.waitFor();
+          assert.equal(await bubble.count(), 1);
+          if (mobile) await page.locator("#open-drawer").click();
           snapshot = {...snapshot, status: "complete"};
           running = [];
           await submittedRow.locator(".running-spinner").waitFor({state: "detached"});
           assert.equal(await submittedRow.count(), 1);
         } finally {
+          rejectSend.resolve();
+          acceptRetry.resolve();
           releaseCatalog.resolve();
         }
 

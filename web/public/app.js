@@ -24,7 +24,23 @@ const devicePrefix = deviceScope.slice(0, -1);
 const devicesKey = "narolink.devices";
 const convIdOf = item => item?.conversation_id || item?.session_id || null;
 const bySession = (session, view) => Boolean(session?.id && session.id === view.sessionId);
-const isNewView = view => !view.sessionId && !view.run && !view.snapshot && !view.attentionRun;
+const isNewView = view => !view.localSession && !view.sessionId && !view.run && !view.snapshot && !view.attentionRun;
+const welcomeGreetings = [
+  "想让什么跑起来？", "来，把点子做成第一版。", "卡住了？一起看看。",
+  "给我一句话，我们开工。", "有个大胆的想法？说来听听。",
+  "这次想从哪儿落笔？", "最棘手的是哪一块？", "遇到报错了？从第一行看起。",
+  "哪段代码值得再读一遍？", "换个写法试试？", "有张草图？一起做成原型。",
+  "哪一步慢了？一起找原因。", "哪件重复的事可以自动做？", "先试个最小的办法。",
+  "把需求摊开，我们理一理。", "要不要先写个测试？", "从你最想改的那处开始。",
+  "想给项目添点什么？", "有个猜想？来验证一下。", "把没做完的接着做吧。",
+];
+const welcomeGreetingKey = "narolink.next-welcome-greeting";
+function nextWelcomeGreeting() {
+  const stored = Number(localStorage.getItem(welcomeGreetingKey));
+  const index = Number.isInteger(stored) && stored >= 0 && stored < welcomeGreetings.length ? stored : 0;
+  localStorage.setItem(welcomeGreetingKey, String((index + 1) % welcomeGreetings.length));
+  return welcomeGreetings[index];
+}
 const emptyView = provider => ({
   provider, targetProvider: provider, targetProviderSelected: false, needsModelReselect: null,
   previewModelChange: false, routingMode: "inherit", routingGroupId: null,
@@ -53,6 +69,7 @@ let histories = new Map();
 const projectsOpen = new Map();
 const recoveredWithdrawals = new Map();
 const outgoingMessages = new Map();
+const localConversations = new Map();
 let running = [];
 const finishedRuns = new Set();
 let attention = new Map();
@@ -73,11 +90,14 @@ let pendingKey = "";
 const folderKey = "narolink.last-folder" + devicePrefix;
 const projectKey = "narolink.last-project" + devicePrefix;
 const modelPreferenceKey = id => "narolink.model-preference" + devicePrefix + ":" + id;
+const defaultSessionModelKey = "narolink.default-session-model:" + deviceScope;
 const sessionEffortKey = (provider, sessionId, engine, model) =>
   "narolink.session-effort" + devicePrefix + ":" + JSON.stringify([provider, sessionId, engine, model]);
 const sessionSpeedKey = (provider, sessionId, engine) =>
   "narolink.session-speed" + devicePrefix + ":" + JSON.stringify([provider, sessionId, engine]);
 const modelCatalogKey = id => "narolink.model-catalog:v1:" + deviceScope + ":" + id;
+const effortDisplayKey = "narolink.effort-display";
+let effortDisplay = localStorage.getItem(effortDisplayKey) === "text" ? "text" : "color";
 const sendModeKey = "narolink.send-mode";
 let sendMode = localStorage.getItem(sendModeKey) === "steer" ? "steer" : "queue";
 const languageKey = "narolink.language";
@@ -94,7 +114,11 @@ const notices = new Map();
 const narrowLayout = matchMedia("(max-width: 740px)");
 const settingsLayout = matchMedia("(max-width: 740px), (pointer: coarse) and (max-height: 600px)");
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
-const composerSettings = [[$("models"), $("model-panel")], [$("permissions"), $("permission-panel")]];
+const composerSettings = [
+  [$("models"), $("model-panel")], [$("permissions"), $("permission-panel")],
+  [$("compose-tools"), $("compose-tools-panel")],
+];
+const directoryDialog = $("draft-directory");
 const picker = $("destination-picker");
 const questionDialog = $("question-dialog");
 const deviceDialog = $("device-dialog");
@@ -434,7 +458,7 @@ const settingsDialog = $("settings-dialog");
 const settingsPage = $("settings-page");
 const settingsContent = $("settings-content");
 const settingsScroll = $("settings-scroll");
-let dismissSettingsMenu = null;
+let dismissDropdown = null;
 let chatScroll = null;
 let deviceName = savedDevices().get(deviceScope) || "";
 let questionForm = null;
@@ -487,7 +511,9 @@ function applyLanguage(selected) {
   for (const [node, name, source] of staticAttributes) node.setAttribute(name, t(source));
   renderLanguageChoice(language);
   renderSendModeChoice(sendMode);
+  renderEffortDisplayChoice(effortDisplay);
   renderAppearanceChoice(window.naroAppearance.preference);
+  renderDefaultModelSettings();
   renderAccountSettings();
   for (const [node, source] of notices) setText(node, t(source));
   renderPairInstructions();
@@ -723,6 +749,11 @@ async function switchDevice(path, hash) {
       cwd: view.cwd, location: view.location, prompt: $("prompt").value, withdrawn: view.editingWithdrawn,
       turnSettings: view.turnSettings, collaborationMode: view.collaborationMode,
       targetProviderSelected: Boolean(view.targetProviderSelected), attentionRun: view.attentionRun, title: view.title};
+    if (isNewView(view) || !view.sessionId && !view.run && view.localSession) {
+      const {model, effort, fast, fastModel, needsModelReselect, initialDefaultModel} = view;
+      state.modelSelection = {model, effort, fast, fastModel, needsModelReselect, initialDefaultModel};
+      state.greeting = view.greeting;
+    }
     state.files = await storeFiles(view.files);
     state.otherDrafts = await Promise.all(view.otherDrafts.map(storeDraft));
     state.outgoing = await Promise.all(outgoingFor(view).filter(entry => entry.label).map(async ({draftId, ...entry}) => ({
@@ -751,7 +782,7 @@ async function restoreDeviceView() {
     if (state.session) void openSession(state.session, state.run);
     else if (state.run) openRunning(state.run);
     else if (state.attentionRun) openAttention({provider: state.provider, run_id: state.attentionRun, title: state.title});
-    else startNew(state.provider, state.cwd, state.location?.startsWith("project:") ? state.location.slice(8) : null);
+    else startNew(state.provider, state.cwd, state.location?.startsWith("project:") ? state.location.slice(8) : null, state);
     if (providers.includes(state.target) && (state.targetProviderSelected || activeTargetProvider(view) !== state.target)) {
       selectTargetProvider(state.target);
       view.targetProviderSelected = state.targetProviderSelected ?? true;
@@ -768,10 +799,15 @@ async function restoreDeviceView() {
       entry.draftId = view.draftId;
       entry.draft.files = restoreFiles(entry.draft.files);
       outgoingMessages.set(entry.id, entry);
+      rememberLocalConversation(view, entry, state.cwd, state.location?.startsWith("project:") ? state.location.slice(8) : null);
     }
     view.files = restoreFiles(state.files || []);
     view.otherDrafts = (state.otherDrafts || []).map(draft => ({...draft, files: restoreFiles(draft.files)}));
     view.editingWithdrawn = Boolean(state.withdrawn);
+    if (view.localSession) {
+      renderHeader();
+      renderSidebar();
+    }
     renderDraftFiles();
     renderRun();
     renderControls();
@@ -806,7 +842,12 @@ function showDevices() {
   $("disconnect").hidden = !paired;
   notice($("device-notice"), "");
   deviceDialog.showModal();
-  if (remoteRelayMode) void loadCloudAccount().then(() => { if (deviceDialog.open) render(); });
+  if (remoteRelayMode) {
+    const previous = cloudAccount;
+    void loadCloudAccount().then(account => {
+      if (deviceDialog.open && account !== previous) render();
+    });
+  }
 }
 
 function connectionAddress(value) {
@@ -953,7 +994,7 @@ function setPaired(value, name, owned = true, clientId) {
     resetRemoteFileAccess();
     stopWatchingRun();
     drawer(false);
-    closePicker();
+    closeDraftDirectory();
     if (settingsDialog.open) settingsDialog.close();
     if (filePreviewDialog.open) filePreviewDialog.close();
     closeAgentOverview();
@@ -963,7 +1004,14 @@ function setPaired(value, name, owned = true, clientId) {
     $("quota-details").replaceChildren();
     ++inventoryEpoch;
     historyLoading = false;
-    clearFiles(view);
+    workspaceData = emptyWorkspaceData;
+    sidebarArchived = false;
+    $("show-projects").setAttribute("aria-pressed", "true");
+    $("show-archive").setAttribute("aria-pressed", "false");
+    $("refresh").disabled = false;
+    $("refresh").classList.remove("is-spinning");
+    for (const target of new Set([view, ...localConversations.values()])) clearFiles(target);
+    localConversations.clear();
     for (const entry of outgoingMessages.values()) releaseFiles(entry.draft.files);
     outgoingMessages.clear();
     for (const {draft} of recoveredWithdrawals.values()) releaseFiles(draft.files);
@@ -980,6 +1028,7 @@ function setPaired(value, name, owned = true, clientId) {
     ++attentionVersion;
     renderQuestion();
   }
+  renderDefaultModelSettings();
 }
 
 function chatPageVisible() {
@@ -1043,22 +1092,28 @@ function sessionProviders(session) {
 
 function providerMarks(providers) {
   const marks = element("span", "", "session-providers");
-  const logos = {codex: "openai", claude: "claude", antigravity: "antigravity"};
-  for (const provider of providers) {
-    const label = engines[provider]?.label || provider;
-    const logo = logos[provider];
-    const mark = element(logo ? "img" : "span", logo ? "" : label, "provider-logo");
-    mark.title = label;
-    mark.dataset.provider = provider;
-    if (logo) {
-      mark.src = `/providers/${logo}.png`;
-      mark.alt = "";
-      mark.width = mark.height = 14;
-      mark.setAttribute("aria-hidden", "true");
-    }
-    marks.append(mark);
-  }
+  for (const provider of providers) marks.append(providerLogo(provider) ?? element("span", provider));
   return marks;
+}
+
+function providerLogo(provider) {
+  if (!Object.hasOwn(engines, provider)) return null;
+  const mark = element("img", "", "provider-logo");
+  mark.title = engines[provider].label;
+  mark.dataset.provider = provider;
+  mark.src = "/providers/" + (provider === "codex" ? "openai" : provider) + ".png";
+  mark.alt = "";
+  mark.width = mark.height = 14;
+  mark.setAttribute("aria-hidden", "true");
+  return mark;
+}
+
+function setProviderLogo(node, provider) {
+  const mark = node.querySelector(":scope > .provider-logo");
+  if (mark?.dataset.provider === provider) return;
+  const next = providerLogo(provider);
+  if (mark) mark.remove();
+  if (next) node.prepend(next);
 }
 
 function sidebarPin(className) {
@@ -1106,14 +1161,15 @@ function attentionMarks(kinds) {
   return marks;
 }
 
-function updateSessionRowStatus(row, title, subtitle, status, isRunning) {
+function updateSessionRowStatus(row, title, subtitle, status, isRunning, isSending = false) {
   const kinds = attentionMarksFor(status);
   const labels = kinds.map(kind => t(attentionLabels[kind]));
   if (row.querySelector(".session-pin")) labels.unshift(t("已置顶"));
   if (isRunning) labels.push(t("正在运行"));
+  if (isSending) labels.push(t("发送中"));
   const meta = row.querySelector(".session-meta");
   meta.firstElementChild.replaceWith(attentionMarks(kinds));
-  meta.hidden = !kinds.length && !isRunning;
+  meta.hidden = !kinds.length && !isRunning && !isSending;
   row.setAttribute("aria-label", [title, subtitle, ...labels].filter(Boolean).join(" · "));
 }
 
@@ -1410,11 +1466,10 @@ function renderFilters() {
   $("filters").hidden = true;
 }
 
-function selectTargetProvider(next, {closePanel = false} = {}) {
+function selectTargetProvider(next) {
   view.targetProviderSelected = true;
   const current = activeTargetProvider(view);
   if (current === next) return;
-  if (closePanel) closeComposerSettings();
   view.targetProvider = next;
   view.previewModelChange = true;
   if (isNewView(view) && !view.busy) {
@@ -1422,30 +1477,22 @@ function selectTargetProvider(next, {closePanel = false} = {}) {
     view.provider = next;
   }
   if (next !== "codex") view.collaborationMode = null;
-  restoreModelPreference(view, true);
+  restoreModelPreference(view, true, isNewView(view) ? readNewSessionDefaults().configs[next] : null);
   restoreSessionSpeed(view);
   restorePermissionMode(view);
   renderHeader();
-  if (isNewView(view)) {
-    renderEngineChoices();
-    renderDestinations();
-  }
+  if (isNewView(view)) renderDestinations();
   renderControls();
   loadModels(next);
 }
 
-function renderEngineChoices() {
-  $("new-engines").replaceChildren(...providers.map(id => {
-    const node = button(engines[id].label, "provider-choice", () => {
-      if (view.busy || id === activeTargetProvider(view)) return;
-      selectTargetProvider(id, {closePanel: true});
-    });
-    node.setAttribute("aria-pressed", String(id === activeTargetProvider(view)));
-    return node;
-  }));
-}
+const emptyWorkspaceData = {projects: [], conversations: [], error: "", projectsLoaded: false, archiveLoaded: false};
+let workspaceData = emptyWorkspaceData;
+let sidebarArchived = false;
 
-let workspaceData = {projects: [], conversations: [], error: ""};
+function workspaceListLoaded() {
+  return sidebarArchived ? workspaceData.archiveLoaded : workspaceData.projectsLoaded;
+}
 
 const sidebarPinKeys = {
   projects: "narolink.sidebar-pins:v1:" + deviceScope + ":projects",
@@ -1516,8 +1563,9 @@ function normalizeProject(project) {
   };
 }
 
-function sessionListing() {
-  const rows = workspaceData.conversations.map(normalizeConversation).sort((a, b) => b.updated - a.updated);
+function sessionListing(archived = false) {
+  const rows = workspaceData.conversations.filter(conv => Boolean(conv.archived) === archived)
+    .map(normalizeConversation).sort((a, b) => b.updated - a.updated);
   return {owners: new Map(), rows};
 }
 
@@ -1529,8 +1577,8 @@ function folderName(path) {
   return path?.split(/[\\/]/).filter(Boolean).at(-1) || "";
 }
 
-function nativeProjects() {
-  return workspaceData.projects.map(normalizeProject)
+function nativeProjects(includeArchived = false) {
+  return workspaceData.projects.filter(project => includeArchived || !project.archived).map(normalizeProject)
     .sort((a, b) => (b.updated_at ?? 0) - (a.updated_at ?? 0)
       || (a.name || "").localeCompare(b.name || "", undefined, {sensitivity: "base"}));
 }
@@ -1632,6 +1680,18 @@ function closePicker(restoreFocus = false) {
   if (restoreFocus) trigger.focus({preventScroll: true});
 }
 
+function openDraftDirectory() {
+  if (!isNewView(view) || directoryDialog.open) return;
+  closeComposerSettings();
+  renderDestinations();
+  directoryDialog.showModal();
+}
+
+function closeDraftDirectory() {
+  closePicker();
+  if (directoryDialog.open) directoryDialog.close();
+}
+
 function chooseDestination(trigger, value) {
   const custom = trigger.id === "project-select" && value === "custom";
   closePicker(!custom);
@@ -1679,7 +1739,8 @@ function renderDestinations() {
 }
 
 function renderSidebar() {
-  const {rows: sessions} = sessionListing();
+  $("session-list").setAttribute("aria-label", t(sidebarArchived ? "已归档" : "本机历史"));
+  const {rows: sessions} = sessionListing(sidebarArchived);
   renderNativeSearch();
   const mobile = narrowLayout.matches;
   const query = $("session-search").value.trim().toLowerCase();
@@ -1689,23 +1750,32 @@ function renderSidebar() {
     const key = attentionKey(task.provider, convIdOf(task), task.id);
     runningBySession.set(key, task);
   }
-  const inventoryKeys = new Set(sessions.map(sessionKey));
+  const listedIds = new Set(workspaceData.conversations.map(session => session.id));
+  if (!sidebarArchived) {
+    for (const target of localConversations.values()) {
+      if (!target.workspaceConfirmed && !listedIds.has(target.sessionId)) {
+        sessions.unshift({...target.localSession, id: target.sessionId, localTarget: target});
+      }
+    }
+  }
+  const inventoryKeys = new Set(sessions.filter(session => session.id || session.pendingRun).map(sessionKey));
   const sidebarAttention = new Map(attention);
-  const otherAttention = [...attention].filter(([key, item]) =>
-    !inventoryKeys.has(key) && !runningBySession.has(key) &&
+  const otherAttention = sidebarArchived ? [] : [...attention].filter(([key, item]) =>
+    !listedIds.has(convIdOf(item)) && !inventoryKeys.has(key) && !runningBySession.has(key) &&
     (!query || item.title.toLowerCase().includes(query)));
-  const catalog = nativeProjects();
+  const catalog = nativeProjects(sidebarArchived);
   const native = new Map(catalog.map(project => [project.id, project]));
   const errors = workspaceData.error ? [t(workspaceData.error)] : [];
   const projects = new Map();
-  for (const project of catalog) {
-    const key = "project:" + project.id;
-    projects.set(key, {project, path: project.roots[0] || "", rows: []});
-  }
-  for (const [key, task] of runningBySession) {
-    if (!inventoryKeys.has(key)) {
-      sessions.push(normalizeConversation({id: convIdOf(task), provider: task.provider,
-        title: task.title, project_id: task.project_id, cwd: task.cwd || "", pendingRun: task}));
+  if (!sidebarArchived) {
+    for (const project of catalog) {
+      projects.set("project:" + project.id, {project, path: project.roots[0] || "", rows: []});
+    }
+    for (const [key, task] of runningBySession) {
+      if (!inventoryKeys.has(key) && !listedIds.has(convIdOf(task))) {
+        sessions.push(normalizeConversation({id: convIdOf(task), provider: task.provider,
+          title: task.title, project_id: task.project_id, cwd: task.cwd || "", pendingRun: task}));
+      }
     }
   }
   for (const session of sessions) {
@@ -1726,9 +1796,10 @@ function renderSidebar() {
     }
   }
   const empty = !projects.size && !otherAttention.length;
-  $("inventory-loading").hidden = !historyLoading || !empty || errors.length > 0;
-  notice($("inventory-notice"), errors[0] || (empty && !historyLoading &&
-    (query ? "没有匹配的项目或会话" : "暂无本机项目或会话")));
+  const loadingInitialList = historyLoading && !workspaceListLoaded();
+  $("inventory-loading").hidden = !loadingInitialList || !empty || errors.length > 0;
+  notice($("inventory-notice"), errors[0] || (empty && !loadingInitialList &&
+    (query ? "没有匹配的项目或会话" : sidebarArchived ? "暂无归档会话" : "暂无本机项目或会话")));
   const names = new Map();
   for (const {project, path} of projects.values()) {
     const name = project?.name || folderName(path);
@@ -1740,22 +1811,24 @@ function renderSidebar() {
   const pinnedProjects = projectEntries.filter(([, group]) => group.project?.pinned);
   const otherProjects = projectEntries.filter(([, group]) => !group.project?.pinned);
   const groups = [...pinnedProjects, ...otherProjects].map(([key, {project, path, rows}], index) => {
+    const expansionKey = sidebarArchived ? "archive:" + key : key;
     const name = project?.name || folderName(path);
     const paths = names.get(name);
     const kind = paths.get(path) > 1 ? t(project ? (mobile ? "项目" : "Codex 项目") : "目录会话") : "";
     const description = [kind, path].filter(Boolean).join(" · ");
-    const current = session => session.id ? bySession(session, view) : session.pendingRun?.id === view.run;
+    const current = session => session.localTarget === view ||
+      (session.id ? bySession(session, view) : Boolean(session.pendingRun && session.pendingRun.id === view.run));
     const active = rows.some(current);
-    const expanded = projectsOpen.get(key) ?? (index === 0 || project?.pinned || active || Boolean(query));
+    const expanded = projectsOpen.get(expansionKey) ?? (index === 0 || project?.pinned || active || Boolean(query));
     const statuses = [...new Set(rows.flatMap(session => attentionMarksFor(sidebarAttention.get(sessionKey(session)))))];
-    const hasRunning = !expanded && rows.some(session => runningBySession.has(sessionKey(session)));
+    const hasRunning = !expanded && rows.some(session => session.localTarget?.sending || runningBySession.has(sessionKey(session)));
     const group = element("section", "", "project");
     const list = element("div", "", "project-sessions");
     list.id = "project-sessions-" + index;
     list.hidden = !expanded;
     const projectTitle = name || path || t("会话");
     const header = button("", "project-heading", () => {
-      projectsOpen.set(key, list.hidden);
+      projectsOpen.set(expansionKey, list.hidden);
       renderSidebar();
       $(list.id)?.previousElementSibling?.querySelector(".project-heading")?.focus({preventScroll: true});
     });
@@ -1786,9 +1859,11 @@ function renderSidebar() {
     const otherRows = rows.filter(session => !session.pinned);
     list.append(...[...pinnedRows, ...otherRows].map(session => {
       const task = runningBySession.get(sessionKey(session));
-      const row = button("", task ? "session running" : "session", () => {
-        projectsOpen.set(key, true);
-        if (session.pendingRun) openRunning(session.pendingRun);
+      const sending = Boolean(session.localTarget?.sending && !task);
+      const row = button("", task || sending ? "session running" : "session", () => {
+        projectsOpen.set(expansionKey, true);
+        if (session.localTarget) openLocalConversation(session.localTarget, task);
+        else if (session.pendingRun) openRunning(session.pendingRun);
         else openSession(session, task);
       });
       row.setAttribute("aria-current", String(current(session)));
@@ -1809,15 +1884,15 @@ function renderSidebar() {
       copy.append(details);
       const meta = element("span", "", "session-meta");
       meta.append(attentionMarks([]));
-      if (task) meta.append(runningSpinner());
+      if (task || sending) meta.append(runningSpinner());
       row.append(copy, meta);
       const status = sidebarAttention.get(sessionKey(session));
-      updateSessionRowStatus(row, session.title, subtitle, status, Boolean(task));
+      updateSessionRowStatus(row, session.title, subtitle, status, Boolean(task), sending);
       return row;
     }));
     const heading = element("div", "", "project-bar");
     heading.append(header);
-    if (path) {
+    if (path && !sidebarArchived) {
       const newChat = button("", "project-new", () => {
         projectsOpen.set(key, true);
         startNew(activeTargetProvider(view), project?.roots[0] || path, project?.id);
@@ -1831,7 +1906,7 @@ function renderSidebar() {
       newChat.append(element("span", "", "plus-mark"));
       heading.append(newChat);
     }
-    if (project?.id) {
+    if (project?.id && !sidebarArchived) {
       const actions = element("details", "", "project-actions");
       actions.setAttribute("name", "sidebar-project-actions");
       const trigger = element("summary", "", "project-new");
@@ -1878,19 +1953,38 @@ function renderSidebar() {
   }
 }
 
-async function refreshHistories() {
+function preserveArchivedRows(rows, cached) {
+  const returnedIds = new Set(rows.map(row => row.id));
+  return rows.concat(cached.filter(row => row.archived && !returnedIds.has(row.id)));
+}
+
+async function refreshHistories(manual = false) {
+  if (!paired) return;
   const epoch = ++inventoryEpoch;
+  const includeArchived = sidebarArchived;
   historyLoading = true;
+  if (workspaceData.error) workspaceData = {...workspaceData, error: ""};
   $("refresh").disabled = true;
-  $("refresh").classList.add("is-spinning");
+  $("refresh").classList.toggle("is-spinning", manual && workspaceListLoaded());
   renderSidebar();
+  let updated = false;
   try {
-    const data = await api("/workspace");
+    const data = await api(includeArchived ? "/workspace?archived=true" : "/workspace");
     if (epoch === inventoryEpoch) {
-      workspaceData = {projects: data.projects || [], conversations: data.conversations || [], error: ""};
+      const projects = data.projects || [];
+      const conversations = data.conversations || [];
+      workspaceData = {
+        projects: includeArchived ? projects : preserveArchivedRows(projects, workspaceData.projects),
+        conversations: includeArchived ? conversations : preserveArchivedRows(conversations, workspaceData.conversations),
+        error: "",
+        projectsLoaded: true,
+        archiveLoaded: includeArchived || workspaceData.archiveLoaded,
+      };
+      updated = true;
+      releaseConfirmedLocalConversations();
       if (view.sessionId && !view.busy) {
-        const conv = workspaceData.conversations.find(item => item.id === view.sessionId);
-        if (conv && conv.title !== view.data?.title) {
+        const conv = conversations.find(item => item.id === view.sessionId);
+        if (conv && (conv.title !== view.data?.title || Boolean(conv.archived) !== Boolean(view.data?.archived))) {
           view.data = normalizeConversation(conv);
           renderHeader();
         }
@@ -1898,7 +1992,10 @@ async function refreshHistories() {
     }
   } catch (problem) {
     if (epoch === inventoryEpoch) {
-      workspaceData = {...workspaceData, error: problem.message};
+      if (problem.status === 403) workspaceData = emptyWorkspaceData;
+      if (manual || !workspaceListLoaded()) {
+        workspaceData = {...workspaceData, error: problem.message};
+      }
     }
   }
   if (epoch === inventoryEpoch) {
@@ -1906,18 +2003,40 @@ async function refreshHistories() {
     $("refresh").disabled = false;
     $("refresh").classList.remove("is-spinning");
     renderSidebar();
+    if (updated && !$("search-results").hidden) void searchNativeMessages();
   }
 }
 
-function startNew(engine, path = null, projectId = null) {
+function applySessionChange(target, updated) {
+  const id = target.sessionId;
+  const conversations = workspaceData.conversations.filter(conv => conv.id !== id);
+  if (updated) conversations.push(updated);
+  workspaceData = {...workspaceData, conversations};
+  if (!updated || updated.archived) {
+    ++attentionVersion;
+    attention.delete(attentionKey(target.provider, id));
+  }
+  if (!updated) {
+    forgetHistory(target);
+    for (const [key, local] of localConversations) {
+      if (local.sessionId === id) {
+        clearFiles(local);
+        localConversations.delete(key);
+      }
+    }
+  }
+}
+
+function startNew(engine, path = null, projectId = null, restored = null) {
   closeComposerSettings();
-  closePicker();
-  rememberVisibleRun(view);
-  stopWatchingRun();
-  provider = engine;
-  clearFiles(view);
-  view = emptyView(engine);
-  restoreModelPreference(view);
+  leaveConversation();
+  const defaults = restored ? null : readNewSessionDefaults();
+  provider = defaults?.engine ?? engine;
+  const configured = defaults?.configs[provider];
+  view = emptyView(provider);
+  if (welcomeGreetings.includes(restored?.greeting)) view.greeting = restored.greeting;
+  if (restored?.modelSelection) Object.assign(view, restored.modelSelection);
+  else restoreModelPreference(view, Boolean(configured), configured);
   restorePermissionMode(view);
   view.cwd = path ?? (localStorage.getItem(folderKey) || "");
   const lastProject = path === null ? localStorage.getItem(projectKey) : null;
@@ -1928,20 +2047,80 @@ function startNew(engine, path = null, projectId = null) {
   drawer(false);
   paint();
   conversation.scrollTop = 0;
-  loadModels(engine);
+  loadModels(provider);
 }
 
 function startNewFromCurrent() {
-  if (view.data) startNew(view.provider, view.data.cwd, view.data.project_id);
+  const current = view.data || view.localSession;
+  if (current) startNew(view.provider, current.cwd, current.project_id);
   else startNew(view.provider);
 }
 
-async function openSession(session, task = null) {
-  closeComposerSettings();
+function rememberLocalConversation(target, entry, directory, projectId) {
+  if (target.sessionId || target.run || target.localSession) return;
+  const owners = nativeProjects().filter(project => project.roots.includes(directory));
+  const project = projectId || (owners.length === 1 ? owners[0].id : null);
+  target.localSession = {
+    title: [...(entry.prompt || entry.draft.files[0]?.file.name || "")].slice(0, 120).join(""),
+    provider: entry.targetProvider, cwd: directory, project_id: project,
+    updated: Math.floor(Date.now() / 1000), editor: "",
+  };
+  localConversations.set(target.draftId, target);
+}
+
+function releaseConfirmedLocalConversations(leaving = null) {
+  if (!localConversations.size) return;
+  const confirmed = new Set(workspaceData.conversations.map(session => session.id));
+  for (const [id, target] of localConversations) {
+    if (confirmed.has(target.sessionId)) target.workspaceConfirmed = true;
+    if ((target !== view || target === leaving) && !target.sending && !target.withdrawing &&
+        !target.localSession.editor && !target.files.length && !target.otherDrafts.length &&
+        target.workspaceConfirmed) {
+      localConversations.delete(id);
+    }
+  }
+}
+
+function leaveConversation() {
+  closeDraftDirectory();
   rememberVisibleRun(view);
   stopWatchingRun();
+  if (localConversations.has(view.draftId)) {
+    view.localSession.editor = $("prompt").value;
+    releaseConfirmedLocalConversations(view);
+  } else {
+    clearFiles(view);
+  }
+}
+
+function openLocalConversation(target, task = null, session = null) {
+  closeComposerSettings();
+  if (view !== target) {
+    leaveConversation();
+    view = target;
+    provider = target.provider;
+    $("prompt").value = target.localSession.editor;
+  }
+  if (session) target.data = session;
+  if (task && target.run !== task.id) followActiveRun(target, task);
+  if (finishedRuns.has(target.run)) {
+    target.run = null;
+    target.busy = false;
+  }
+  notice(composerNotice, "");
+  drawer(false);
+  const history = target.sessionId ? openSessionHistory(target) : null;
+  paint();
+  if (target.run) watchRun(target);
+  return history;
+}
+
+async function openSession(session, task = null) {
+  const local = [...localConversations.values()].find(target => target.sessionId === session.id);
+  if (local) return openLocalConversation(local, task, session);
+  closeComposerSettings();
+  leaveConversation();
   provider = session.provider;
-  clearFiles(view);
   if (finishedRuns.has(task?.id)) task = null;
   const routingMode = session.routing_mode || (session.routing_enabled ? "group" : "inherit");
   const routingGroupId = session.routing_group_id ?? null;
@@ -1970,9 +2149,7 @@ function openAttention(item) {
     return openSession(existing || normalizeConversation({last_provider: item.provider, id: convId, title: item.title, cwd: ""}));
   }
   closeComposerSettings();
-  rememberVisibleRun(view);
-  stopWatchingRun();
-  clearFiles(view);
+  leaveConversation();
   provider = item.provider;
   view = {...emptyView(provider), attentionRun: item.run_id, title: item.title};
   $("prompt").value = "";
@@ -2179,15 +2356,20 @@ function appearsInHistory(snapshot, messages) {
 
 function openRunning(task) {
   const cid = convIdOf(task);
+  const start = outgoingMessages.get(task.client_message_id);
+  const local = start && localConversations.get(start.draftId);
+  if (local) {
+    followSubmittedRun(start, task);
+    openLocalConversation(local, task);
+    return;
+  }
   const known = cid && listedSessions().find(session => session.id === cid);
   if (known) {
     openSession(known, task);
     return;
   }
   closeComposerSettings();
-  rememberVisibleRun(view);
-  stopWatchingRun();
-  clearFiles(view);
+  leaveConversation();
   const initialTarget = task.routing?.default_provider || task.provider;
   view = {...emptyView(task.provider), targetProvider: initialTarget, sessionId: cid, run: task.id, runModel: task.model ?? null,
     runProvider: task.provider ?? null, historyOpening: Boolean(cid), busy: true, title: task.title};
@@ -2220,7 +2402,7 @@ function renderHeader() {
   if (getSessionSurface()?.pending) $("session-more").disabled = true;
   else $("session-more").disabled = false;
   $("session-more").hidden = !view.sessionId;
-  const title = view.run ? view.title : view.data?.title || view.title;
+  const title = view.run ? view.title : view.data?.title || view.title || view.localSession?.title;
   setText($("chat-title"), isNew ? "Naro" : title || view.data?.title || t("未命名会话"));
   const projectId = view.data?.project_id || (view.location.startsWith("project:") ? view.location.slice(8) : null);
   const path = view.data?.cwd || view.cwd;
@@ -2230,10 +2412,19 @@ function renderHeader() {
   const projectName = project?.name || folderName(path);
   setText($("chat-path"), projectName);
   $("chat-path").hidden = !projectName;
-  setText($("active-provider"), engines[activeTargetProvider(view)]?.label || engines[view.provider].label);
+  const engine = engines[activeTargetProvider(view)] ? activeTargetProvider(view) : view.provider;
+  const activeProvider = $("active-provider");
+  if (activeProvider.dataset.provider !== engine) {
+    setText(activeProvider, engines[engine].label);
+    setProviderLogo(activeProvider, engine);
+    activeProvider.dataset.provider = engine;
+  }
   $("chat-details").hidden = isNew;
   $("new-view").hidden = !isNew;
-  if (!isNew) closePicker();
+  if (isNew && paired) {
+    view.greeting ??= nextWelcomeGreeting();
+    setText($("welcome-greeting"), t(view.greeting));
+  } else if (!isNew) closeDraftDirectory();
   if (typeof syncGitCwd === "function") syncGitCwd();
 }
 
@@ -2559,9 +2750,10 @@ function modelChangeRow(key, label) {
 function routingMetaRow(key, routing) {
   const badge = routingUI?.formatRoutingBadge(routing);
   if (!badge) return null;
-  return [key + ":routing", [badge.text, badge.title, badge.isFallback], () => {
+  return [key + ":routing", badge, () => {
     const row = element("div", "", "routing-meta" + (badge.isFallback ? " is-fallback" : ""));
     const label = element("span", badge.text, "routing-meta-label");
+    label.dataset.providerMark = badge.provider;
     if (badge.title) label.title = badge.title;
     row.append(label);
     return row;
@@ -2856,6 +3048,7 @@ function renderPendingMessages(snap, pending) {
       preview.title = entry.prompt;
       const statusText = [engines[entryEngine]?.label, entry.model, t("队列中")].filter(Boolean).join(" · ");
       const status = element("div", statusText, "queue-status");
+      setProviderLogo(status, entryEngine);
       content.append(preview, status);
       const attachments = runAttachments(snap.id, entry);
       if (attachments?.length) content.append(sentImages(attachments));
@@ -2987,7 +3180,7 @@ function runPrompt(id, entry, row, delivery) {
 
 function outgoingFor(target) {
   return [...outgoingMessages.values()].filter(entry => entry.draftId === target.draftId ||
-    entry.provider === target.provider && (entry.sessionId && entry.sessionId === target.sessionId || entry.runId && entry.runId === target.run));
+    (entry.sessionId && entry.sessionId === target.sessionId) || (entry.runId && entry.runId === target.run));
 }
 
 function forgetOutgoing(entry, release = true) {
@@ -3052,6 +3245,7 @@ async function retryOutgoing(id) {
     ++target.runEpoch;
     target.busy = true;
   }
+  if (target.localSession) renderSidebar();
   renderRun();
   renderControls();
   notice(composerNotice, "");
@@ -3098,6 +3292,8 @@ async function retryOutgoing(id) {
   } finally {
     entry.requestPending = false;
     target.sending = false;
+    releaseConfirmedLocalConversations();
+    if (target.localSession) renderSidebar();
     if (view === target || outgoingFor(view).includes(entry)) {
       renderRun();
       renderControls();
@@ -3290,11 +3486,12 @@ function renderControls() {
   renderQuestion();
   renderPendingQueue();
   const sending = view.sending || outgoingFor(view).some(entry => entry.requestPending);
-  const hasProject = view.sessionId || ($("project-select").value && view.cwd.trim());
+  const isNew = isNewView(view);
+  const hasProject = view.sessionId || view.localSession?.cwd || hasDraftDirectory();
   const active = view.busy && Boolean(view.run);
   const draft = $("prompt").value;
   const hasDraft = Boolean(draft.trim() || view.files.length);
-  const canSend = hasDraft && (active || hasProject) && !view.permissionLoad && !view.permissionSaving && !sessionPending.has(sessionKey(view));
+  const canSend = hasDraft && (active || hasProject || isNew) && !view.permissionLoad && !view.permissionSaving && !sessionPending.has(sessionKey(view));
   const showStop = active && !hasDraft && !sending;
   const action = $("compose-action");
   action.type = showStop ? "button" : "submit";
@@ -3311,18 +3508,23 @@ function renderControls() {
   $("withdrawn-draft-label").hidden = !view.editingWithdrawn;
   $("switch-draft").hidden = !view.otherDrafts.length;
   $("switch-draft").disabled = view.sending || Boolean(view.withdrawing);
-  $("add-images").disabled = view.sending || view.files.length >= 4;
+  const imagesDisabled = view.sending || view.files.length >= 4;
+  $("add-images").disabled = $("draft-add-images").disabled = imagesDisabled;
+  $("add-images").hidden = isNew;
+  $("compose-tools").hidden = !isNew;
   $("project-select").disabled = view.busy;
   $("project-root").disabled = view.busy;
   $("directory").disabled = view.busy;
-  for (const option of $("new-engines").children) option.disabled = view.busy;
   renderModels();
+}
+
+function hasDraftDirectory() {
+  return Boolean($("project-select").value && view.cwd.trim());
 }
 
 function paint() {
   restoreWithdrawals();
   renderFilters();
-  renderEngineChoices();
   renderHeader();
   renderSidebar();
   renderMessages();
@@ -3336,6 +3538,10 @@ async function send() {
   const target = view;
   const action = $("compose-action");
   if (promptComposing || action.disabled || action.type !== "submit") return;
+  if (isNewView(target) && !hasDraftDirectory()) {
+    openDraftDirectory();
+    return;
+  }
   const targetProvider = activeTargetProvider(target);
   if (target.needsModelReselect && !target.model) {
     notice(composerNotice, "请先在模型设置面板中重新选择可用模型。");
@@ -3392,11 +3598,14 @@ async function send() {
   if (!activeRun) {
     ++target.runEpoch;
     target.busy = true;
+    rememberLocalConversation(target, entry, directory, projectId);
   }
   editor.value = "";
   target.files = [];
   target.editingWithdrawn = false;
   target.followLatest = true;
+  renderHeader();
+  if (target.localSession) renderSidebar();
   renderRun();
   renderDraftFiles();
   renderControls();
@@ -3449,6 +3658,8 @@ async function send() {
   } finally {
     entry.requestPending = false;
     target.sending = false;
+    releaseConfirmedLocalConversations();
+    if (target.localSession) renderSidebar();
     if (view === target || outgoingFor(view).includes(entry)) {
       restoreWithdrawals();
       renderDraftFiles();
@@ -3474,10 +3685,21 @@ function followSubmittedRun(entry, run, fallbackModel = null) {
   const cid = convIdOf(run);
   bindInitialSessionSettings(entry, cid);
   entry.sessionId ||= cid;
-  if (!outgoingFor(view).includes(entry)) return;
-  const target = view;
-  if (target.run || hasDifferentStartup(target, run) || !followActiveRun(target, run, fallbackModel)) return;
-  if (!target.sessionId && cid) target.sessionId = cid;
+  const local = localConversations.get(entry.draftId);
+  const target = local || (outgoingFor(view).includes(entry) ? view : null);
+  if (!target || hasDifferentStartup(target, run)) return;
+  if (cid && !target.sessionId) {
+    target.sessionId = cid;
+    if (local) {
+      target.localSession.project_id = run.project_id || target.localSession.project_id;
+      target.data ||= normalizeConversation({...target.localSession, id: cid, title: run.title || target.localSession.title});
+    }
+  }
+  if (!target.run) {
+    followActiveRun(target, run, fallbackModel);
+    if (!target.run && finishedRuns.has(run.id)) target.busy = false;
+  }
+  if (view !== target) return;
   renderHeader();
   renderRun();
   renderControls();
@@ -3814,7 +4036,6 @@ async function syncRunning() {
       changed ||= next.size !== attention.size || [...next].some(([key, item]) => JSON.stringify(item) !== JSON.stringify(attention.get(key)));
       attention = next;
     }
-    if (changed) renderSidebar();
     const latest = activity.finished[0]?.id;
     for (const task of list) {
       const entry = outgoingMessages.get(task.client_message_id) || outgoingFor(view).find(entry => !entry.followUp && entry.runId === task.id);
@@ -3834,16 +4055,14 @@ async function syncRunning() {
     }
     for (const task of activity.finished) {
       const start = outgoingMessages.get(task.client_message_id);
-      const taskCid = convIdOf(task);
       if (start && !start.followUp) {
-        start.runId = task.id;
-        bindInitialSessionSettings(start, taskCid);
-        start.sessionId ||= taskCid;
+        followSubmittedRun(start, task);
       }
       const submissions = outgoingFor(view).filter(entry => entry.runId === task.id && !entry.settled &&
         (!entry.followUp || entry.accepted || entry.serverId || entry.requestPending || entry.label === "发送未确认"));
       if (submissions.length) void recoverFinishedDelivery(view, task, submissions, !view.sessionId || task.id === finished?.id);
     }
+    if (changed || activity.finished.some(task => outgoingMessages.has(task.client_message_id))) renderSidebar();
     const titleRevision = activity.title_revision ?? 0;
     const hasNewConversation = list.some(task => {
       const id = convIdOf(task);
@@ -4028,52 +4247,86 @@ window.addEventListener("hashchange", () => {
   if (code && !paired) initialize(code);
   syncWorkspaceLocation();
 });
-function bindSettingsDropdown(trigger, choose) {
-  const list = $(trigger.getAttribute("aria-controls"));
-  const caption = $(trigger.id + "-value");
-  const options = [...list.children];
-  let selectedIndex = 0;
+function bindDropdown(trigger, choose, viewport = () => settingsPage.hidden ? settingsDialog : settingsScroll) {
+  const list = trigger.nextElementSibling;
+  const caption = trigger.querySelector(":scope > span[id]");
+  let options = [...list.children];
+  function decorateOption(option) {
+    const logo = providerLogo(option.dataset.provider);
+    if (!logo) return;
+    const content = element("span", option.textContent, "provider-caption");
+    content.prepend(logo);
+    option.replaceChildren(content);
+  }
+  options.forEach(decorateOption);
+  let selectedIndex = -1;
   let activeIndex = 0;
+  let dialog;
 
   function highlight(index) {
-    options[activeIndex].classList.remove("is-active");
+    options[activeIndex]?.classList.remove("is-active");
     activeIndex = index;
     const option = options[index];
     option.classList.add("is-active");
     trigger.setAttribute("aria-activedescendant", option.id);
-    option.scrollIntoView({block: "nearest"});
+    const top = option.offsetTop;
+    const bottom = top + option.offsetHeight;
+    if (top < list.scrollTop) list.scrollTop = top;
+    else if (bottom > list.scrollTop + list.clientHeight) list.scrollTop = bottom - list.clientHeight;
   }
 
   function position() {
     list.classList.remove("is-up");
-    const viewport = settingsPage.hidden ? settingsDialog : settingsScroll;
-    const visibleRect = viewport.getBoundingClientRect();
+    list.style.maxHeight = "";
+    const visibleRect = viewport().getBoundingClientRect();
     const triggerRect = trigger.getBoundingClientRect();
     const spaceBelow = visibleRect.bottom - triggerRect.bottom;
     const spaceAbove = triggerRect.top - visibleRect.top;
-    if (spaceBelow < list.offsetHeight + 12 && spaceAbove > spaceBelow) {
-      list.classList.add("is-up");
-    }
+    const opensUp = spaceBelow < list.offsetHeight + 12 && spaceAbove > spaceBelow;
+    list.classList.toggle("is-up", opensUp);
+    const available = (opensUp ? spaceAbove : spaceBelow) - 12;
+    if (list.offsetHeight > available) list.style.maxHeight = Math.max(0, available) + "px";
   }
 
   function open() {
-    dismissSettingsMenu?.();
-    dismissSettingsMenu = close;
+    if (!options.length) return;
+    dismissDropdown?.();
+    dismissDropdown = close;
     trigger.focus({preventScroll: true});
     list.hidden = false;
     position();
     trigger.setAttribute("aria-expanded", "true");
-    highlight(selectedIndex);
+    highlight(Math.max(0, selectedIndex));
+    document.addEventListener("pointerdown", dismissOutside);
+    window.addEventListener("resize", close);
+    dialog = viewport().closest("dialog");
+    dialog?.addEventListener("cancel", dismissDialogMenu);
+    dialog?.addEventListener("close", close);
   }
 
   function close() {
     if (list.hidden) return;
-    dismissSettingsMenu = null;
+    dismissDropdown = null;
     list.hidden = true;
     list.classList.remove("is-up");
     trigger.setAttribute("aria-expanded", "false");
     trigger.removeAttribute("aria-activedescendant");
-    options[activeIndex].classList.remove("is-active");
+    options[activeIndex]?.classList.remove("is-active");
+    document.removeEventListener("pointerdown", dismissOutside);
+    window.removeEventListener("resize", close);
+    dialog?.removeEventListener("cancel", dismissDialogMenu);
+    dialog?.removeEventListener("close", close);
+    dialog = null;
+  }
+
+  function dismissDialogMenu(event) {
+    event.preventDefault();
+    close();
+    trigger.focus({preventScroll: true});
+  }
+
+  function dismissOutside(event) {
+    if (!trigger.parentElement.contains(event.target) && ![...(trigger.labels ?? [])].some(label => label.contains(event.target))) close();
   }
 
   function commit(option) {
@@ -4095,7 +4348,7 @@ function bindSettingsDropdown(trigger, choose) {
         const step = event.key === "ArrowDown" ? 1 : -1;
         highlight(Math.min(options.length - 1, Math.max(0, activeIndex + step)));
       }
-    } else if (!list.hidden && event.key === "Escape" && !settingsPage.hidden) {
+    } else if (!list.hidden && event.key === "Escape") {
       event.preventDefault();
       close();
     } else if (!list.hidden && (event.key === "Home" || event.key === "End")) {
@@ -4110,31 +4363,55 @@ function bindSettingsDropdown(trigger, choose) {
     const option = event.target.closest('[role="option"]');
     if (option) commit(option);
   });
-  for (const surface of [settingsDialog, settingsPage]) {
-    surface.addEventListener("click", event => {
-      if (!trigger.parentElement.contains(event.target) && ![...(trigger.labels ?? [])].some(label => label.contains(event.target))) close();
-    });
-  }
-  settingsDialog.addEventListener("cancel", event => {
-    if (list.hidden) return;
-    event.preventDefault();
-    close();
-    trigger.focus({preventScroll: true});
-  });
-  settingsDialog.addEventListener("close", () => {
-    if (!settingsDialog.open) close();
-  });
-
-  return value => {
+  function render(value, {disabled = trigger.disabled, choices, placeholder = ""} = {}) {
+    if (disabled) close();
+    if (choices && (choices.length !== options.length || choices.some(([id, label], index) =>
+      options[index].dataset.value !== id || options[index].textContent !== label))) {
+      close();
+      options = choices.map(([id, label], index) => {
+        const option = element("div", label, "picker-option");
+        option.id = `${trigger.id}-${index}`;
+        option.dataset.value = id;
+        option.setAttribute("role", "option");
+        return option;
+      });
+      list.replaceChildren(...options);
+      activeIndex = 0;
+    }
+    trigger.disabled = disabled;
     selectedIndex = options.findIndex(option => option.dataset.value === value);
     const selected = options[selectedIndex];
     for (const option of options) option.setAttribute("aria-selected", String(option === selected));
-    setText(caption, selected.textContent);
-    if (selected.lang) caption.lang = selected.lang;
-  };
+    setText(caption, selected?.textContent ?? placeholder);
+    setProviderLogo(trigger, selected?.dataset.provider);
+    trigger.toggleAttribute("data-placeholder", !selected);
+    if (selected?.lang) caption.lang = selected.lang;
+    else caption.removeAttribute("lang");
+  }
+  return {render, close};
 }
 
-const renderLanguageChoice = bindSettingsDropdown(languageTrigger, value => {
+function createDropdown(id, choose, viewport) {
+  const node = element("div", "", "settings-dropdown");
+  const trigger = button("", "picker-trigger");
+  trigger.id = id;
+  trigger.setAttribute("role", "combobox");
+  trigger.setAttribute("aria-expanded", "false");
+  trigger.setAttribute("aria-controls", id + "-options");
+  const caption = element("span");
+  caption.id = id + "-value";
+  const chevron = element("span", "", "chevron");
+  chevron.setAttribute("aria-hidden", "true");
+  trigger.append(caption, chevron);
+  const list = element("div", "", "settings-options");
+  list.id = id + "-options";
+  list.hidden = true;
+  list.setAttribute("role", "listbox");
+  node.append(trigger, list);
+  return {node, trigger, list, ...bindDropdown(trigger, choose, viewport)};
+}
+
+const {render: renderLanguageChoice} = bindDropdown(languageTrigger, value => {
   applyLanguage(value);
   localStorage.setItem(languageKey, language);
 });
@@ -4146,18 +4423,25 @@ for (const btn of document.querySelectorAll(".gate-lang-btn")) {
     localStorage.setItem(languageKey, language);
   });
 }
-const renderSendModeChoice = bindSettingsDropdown($("send-mode"), value => {
+const {render: renderSendModeChoice} = bindDropdown($("send-mode"), value => {
   sendMode = value;
   renderSendModeChoice(sendMode);
   localStorage.setItem(sendModeKey, sendMode);
 });
-const renderAppearanceChoice = bindSettingsDropdown($("appearance"), value => {
+const {render: renderEffortDisplayChoice} = bindDropdown($("effort-display"), value => {
+  effortDisplay = value;
+  localStorage.setItem(effortDisplayKey, value);
+  renderEffortDisplayChoice(value);
+  renderModels();
+});
+const {render: renderAppearanceChoice} = bindDropdown($("appearance"), value => {
   window.naroAppearance.set(value);
 });
 window.addEventListener("naro-appearance-change", () => {
   renderAppearanceChoice(window.naroAppearance.preference);
 });
 function resetSettings() {
+  renderDefaultModelSettings();
   renderAccountSettings();
   $("settings-link-accounts").open = false;
   $("settings-delete-confirm").hidden = true;
@@ -4167,7 +4451,8 @@ function resetSettings() {
 function syncSettingsPage() {
   const open = location.hash === "#settings";
   if (open === !settingsPage.hidden) return;
-  dismissSettingsMenu?.();
+  dismissDropdown?.();
+  closeDefaultModelSettings();
   if (open) {
     saveChatPage();
     closePicker();
@@ -4233,6 +4518,9 @@ for (const entry of settingsEntries) {
   });
 }
 settingsLayout.addEventListener("change", syncSettingsLayout);
+$("settings-dialog").addEventListener("close", () => {
+  if (settingsPage.hidden) closeDefaultModelSettings();
+});
 $("settings-close").addEventListener("click", closeSettings);
 $("back-settings").addEventListener("click", closeSettings);
 settingsPage.addEventListener("keydown", event => {
@@ -4319,6 +4607,12 @@ $("compose-action").addEventListener("click", event => {
   if (event.currentTarget.type === "button") stop();
 });
 $("add-images").addEventListener("click", () => $("image-files").click());
+$("draft-add-images").addEventListener("click", () => {
+  closeComposerSettings(true);
+  $("image-files").click();
+});
+$("open-draft-directory").addEventListener("click", openDraftDirectory);
+$("draft-directory-close").addEventListener("click", closeDraftDirectory);
 $("switch-draft").addEventListener("click", () => {
   const draft = view.otherDrafts.shift();
   if (!draft) return;
@@ -4410,7 +4704,7 @@ for (const [trigger, panel] of composerSettings) {
     if (trigger.id === "models") {
       void routingUI.loadRoutingSettings();
       loadModels(activeTargetProvider(view));
-    } else renderModels();
+    } else if (trigger.id === "permissions") renderModels();
     const choice = panel.querySelector('[aria-pressed="true"]') ?? panel.querySelector("button");
     choice?.focus({preventScroll: true});
   });
@@ -4442,11 +4736,22 @@ $("cancel-session-search").addEventListener("click", () => {
 $("new-chat").addEventListener("click", startNewFromCurrent);
 $("quick-new").addEventListener("click", startNewFromCurrent);
 $("refresh").addEventListener("click", () => refreshHistories(true));
+for (const id of ["show-projects", "show-archive"]) {
+  $(id).addEventListener("click", () => {
+    const archived = id === "show-archive";
+    if (sidebarArchived === archived) return;
+    sidebarArchived = archived;
+    $("show-projects").setAttribute("aria-pressed", String(!archived));
+    $("show-archive").setAttribute("aria-pressed", String(archived));
+    $("rail").querySelector(".rail-list").scrollTop = 0;
+    void refreshHistories();
+  });
+}
 enableConversationSwipe();
 $("open-drawer").addEventListener("click", () => drawer(true));
 $("close-drawer").addEventListener("click", () => drawer(false));
 document.addEventListener("keydown", event => {
-  if (event.key !== "Escape" || agentDialog.open || deviceDialog.open || scanDialog.open || settingsDialog.open || !chatPageVisible()) return;
+  if (event.key !== "Escape" || event.defaultPrevented || agentDialog.open || deviceDialog.open || scanDialog.open || settingsDialog.open || !chatPageVisible()) return;
   if (closeAgentOverview(true)) {
     event.preventDefault();
   } else if (typeof gitState !== "undefined" && gitState.open) {
@@ -4609,14 +4914,18 @@ async function loadAuthProviders() {
 async function fetchCloudAccount() {
   try {
     const resp = await fetch("/api/account", {cache: "no-store"});
-    return resp.ok ? await resp.json() : null;
-  } catch {
-    return null;
-  }
+    if (resp.status === 401) return null;
+    if (resp.ok) return await resp.json();
+  } catch {}
+  return undefined;
 }
 
 async function loadCloudAccount() {
-  cloudAccount = await fetchCloudAccount();
+  const previous = cloudAccount;
+  const account = await fetchCloudAccount();
+  // A failed request leaves the last directory usable. A 401 clears the session.
+  if (account === undefined || cloudAccount !== previous) return cloudAccount;
+  cloudAccount = account;
   if (cloudAccount) renderAccountDevices(cloudAccount.devices || []);
   return cloudAccount;
 }
@@ -4718,6 +5027,9 @@ async function initialize(token = takePairingCode()) {
 }
 
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
+if (window.IntersectionObserver && window.ResizeObserver) {
+  import("/vendor/liquid-glass.js").then(({mountGlass}) => mountGlass()).catch(() => {});
+}
 
 function conversationSideFits(side) {
   return side === "left" || side === "right"
@@ -5117,6 +5429,9 @@ const {
   savePermissionMode,
   selectedPermission,
   retainSupportedModelSelection,
+  readNewSessionDefaults,
+  renderDefaultModelSettings,
+  closeDefaultModelSettings,
   closeComposerSettings,
   renderPermissions,
   renderModels,
@@ -5125,16 +5440,21 @@ const {
   activeRunProviderOf,
   activeTargetProvider,
   api,
+  bindDropdown,
   button,
   composerNotice,
   composerSettings,
+  createDropdown,
+  showEffortText: () => effortDisplay === "text",
   element,
   engines,
   isNewView,
   modelCatalogKey,
   modelPreferenceKey,
+  defaultSessionModelKey,
   notice,
   providers,
+  setProviderLogo,
   onCatalogChanged() {
     view.renderedHistory = null;
     liveKey = "";
@@ -5164,6 +5484,7 @@ const routingUI = createRoutingModule({
   $,
   api,
   button,
+  createDropdown,
   element,
   engines,
   loadModels,
@@ -5207,6 +5528,7 @@ const usageUI = createUsageModule({
   restoreChatPage,
   saveChatPage,
   setText,
+  setProviderLogo,
   settingsDialog,
   syncRunningSpinners,
   t,
@@ -5364,6 +5686,7 @@ const {
 } = createSessionSurfaces({
   $,
   api,
+  applySessionChange,
   attentionFor,
   attentionLabels,
   attentionMarks,
@@ -5399,6 +5722,7 @@ const {
   getFilter: () => filter,
   getHistories: () => histories,
   getLanguage: () => language,
+  getShowingArchive: () => sidebarArchived,
   ownsHelperSession: id => helperUI.ownsSession(id),
 });
 

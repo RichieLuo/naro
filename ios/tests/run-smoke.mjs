@@ -17,7 +17,9 @@ const temporary = await mkdtemp(path.join(os.tmpdir(), "naro-ios-smoke-"));
 const children = new Set();
 let control;
 let stickyProjectsControl;
-const controlPort = 19743;
+let stickyProjectsUpdated = false;
+let stickyProjectsRefreshServed = false;
+const controlPort = Number(process.env.NARO_IOS_FIXTURE_PORT ?? 19743);
 let releaseSessionList;
 let releaseHistory;
 let releaseSend;
@@ -178,11 +180,13 @@ async function start() {
   const codexHistoryPath = devicePath + "api/sessions/codex/d637f227-050d-484d-bfa7-d43678be869a";
   const previewPath = devicePath + "api/previews/";
   let sessionListGate;
+  let archiveFixture;
   let historyGate;
   let heldRun;
   let heldRevisions = [];
   let sendGate;
   let heldSends = 0;
+  let acceptedFirstSend;
   let heldQueuedSpeed;
   let modelsGate;
   let usageGate;
@@ -191,6 +195,11 @@ async function start() {
   let modelRequests = 0;
   let previewRequests = 0;
   let blockPreviews = false;
+  let imageStripFixture = false;
+  const imageStripConversations = [1, 8].map(count => ({
+    count,
+    conversation: {id: "image-strip-" + count, title: "Image strip (" + count + ")", cwd: historyDevice.cwd, last_provider: "codex"},
+  }));
   let linkedListFixture = false;
   let providerLogosFixture = false;
   let rejectNextWorkspace = false;
@@ -198,6 +207,7 @@ async function start() {
 
   let longWorkFixture = false;
   let silentRun;
+  let expiredAttention;
 
   function serveSilentRun(endpoint, url, response) {
     const {id, result, ended} = silentRun;
@@ -265,6 +275,76 @@ async function start() {
       const url = new URL(request.url, upstreamAddress);
       if (url.origin === upstreamAddress.origin && url.pathname.startsWith(devicePath + "api/")) {
         const endpoint = url.pathname.slice((devicePath + "api/").length);
+        if (archiveFixture && request.method === "GET" && ["workspace", "activity"].includes(endpoint)) {
+          let payload = {running: [], finished: [], attention: []};
+          if (endpoint === "workspace") {
+            const includeArchived = url.searchParams.get("archived") === "true";
+            const active = {id: "active-fixture", last_provider: "codex", cwd: historyDevice.cwd};
+            active.title = "Projects snapshot " + (includeArchived ? archiveFixture.projects : ++archiveFixture.projects);
+            payload = {projects: [], conversations: [active]};
+            if (includeArchived) {
+              const revision = ++archiveFixture.reads;
+              if (sessionListGate) await sessionListGate;
+              if (response.destroyed) return;
+              payload.conversations.push({...active, id: "archive-fixture", archived: true,
+                title: "Archive snapshot " + revision});
+            }
+          }
+          response.writeHead(200, {"Content-Type": "application/json"}).end(JSON.stringify(payload));
+          return;
+        }
+        if (expiredAttention) {
+          const id = "expired-attention";
+          const run = {id: "expired-reply", provider: "codex", conversation_id: id};
+          const conversation = {id, title: "Expired reply fixture", last_provider: "codex", cwd: historyDevice.cwd};
+          let payload;
+          if (endpoint === "workspace") {
+            payload = {projects: [], conversations: [conversation]};
+          } else if (endpoint === "activity") {
+            payload = {running: [], finished: [], attention: expiredAttention.published && !expiredAttention.received
+              ? [{...conversation, conversation_id: id, provider: "codex", run_id: run.id, unread_reply: run.id}] : []};
+          } else if (endpoint === "conversations/" + id) {
+            const messages = [{role: "user", text: "Read the saved reply"}];
+            if (expiredAttention.published) messages.push({role: "assistant", text: "Saved reply after run expiry"});
+            payload = {conversation, active: expiredAttention.checked ? null : run, transcript: {messages}};
+          } else if (endpoint === "runs/" + run.id || endpoint === "runs/" + run.id + "/events") {
+            expiredAttention.checked = true;
+            response.writeHead(404, {"Content-Type": "application/json"})
+              .end(JSON.stringify({error: "任务已经结束或不存在"}));
+            return;
+          } else if (endpoint === "conversations/" + id + "/attention" && request.method === "POST") {
+            const chunks = [];
+            for await (const chunk of request) chunks.push(chunk);
+            expiredAttention.received = JSON.parse(Buffer.concat(chunks)).unread_reply === run.id;
+            payload = {};
+          }
+          if (payload) {
+            response.writeHead(200, {"Content-Type": "application/json"}).end(JSON.stringify(payload));
+            return;
+          }
+        }
+        if (imageStripFixture && request.method === "GET") {
+          const strip = imageStripConversations.find(({conversation}) => endpoint === "conversations/" + conversation.id);
+          let payload;
+          if (endpoint === "workspace") {
+            payload = {projects: [], conversations: imageStripConversations.map(({conversation}) => conversation)};
+          } else if (endpoint === "activity") {
+            payload = {running: [], finished: [], attention: []};
+          } else if (strip) {
+            const previews = Array.from({length: strip.count}, (_, index) => ({
+              name: `Image ${index + 1}.png`, url: `/api/previews/inline-image-strip-${index + 1}`,
+            }));
+            payload = {conversation: strip.conversation, active: null, transcript: {revision: strip.conversation.id,
+              messages: [{role: "assistant", text: "Image previews", rendered: {previews}}]}};
+          } else if (url.pathname.startsWith(previewPath + "inline-image-strip-")) {
+            response.writeHead(200, {"Content-Type": "image/png"}).end(icon);
+            return;
+          }
+          if (payload) {
+            response.writeHead(200, {"Content-Type": "application/json"}).end(JSON.stringify(payload));
+            return;
+          }
+        }
         if (request.method === "GET" && endpoint === "workspace" && rejectNextWorkspace) {
           rejectNextWorkspace = false;
           response.writeHead(503, {"Content-Type": "application/json"}).end(JSON.stringify({
@@ -280,8 +360,17 @@ async function start() {
             id: `${project.id}-${index}`, title: `${project.name} chat ${index}`, cwd: historyDevice.cwd,
             project_id: project.id, last_provider: "codex", updated: 24 - index,
           })));
-          const payload = endpoint === "activity" ? {running: [], finished: [], attention: []} : {projects, conversations};
+          if (stickyProjectsUpdated) {
+            conversations.push(...Array.from({length: 24}, (_, index) => ({
+              id: `sticky-new-${index}`, title: `New second project chat ${index}`, cwd: historyDevice.cwd,
+              project_id: "sticky-second", last_provider: "codex", updated: 100 - index,
+            })));
+          }
+          const payload = endpoint === "activity"
+            ? {running: [], finished: [], attention: [], title_revision: stickyProjectsUpdated ? 1 : 0}
+            : {projects, conversations};
           response.writeHead(200, {"Content-Type": "application/json"}).end(JSON.stringify(payload));
+          if (endpoint === "workspace" && stickyProjectsUpdated) stickyProjectsRefreshServed = true;
           return;
         }
         if (providerLogosFixture && request.method === "GET" && ["workspace", "activity"].includes(endpoint)) {
@@ -354,8 +443,8 @@ async function start() {
             if (response.destroyed) return;
           }
         }
-        if (request.method === "POST" && sendGate && url.pathname.startsWith(devicePath + "api/") &&
-            /^runs(?:\/[^/]+\/messages)?$/.test(url.pathname.slice((devicePath + "api/").length))) {
+        const heldSend = request.method === "POST" && sendGate && /^runs(?:\/[^/]+\/messages)?$/.test(endpoint);
+        if (heldSend) {
           heldSends++;
           const rejected = await sendGate;
           if (response.destroyed) return;
@@ -386,6 +475,13 @@ async function start() {
         if (headers.origin) headers.origin = url.origin;
         const upstream = http.request(url, {method: request.method, headers}, reply => {
           response.writeHead(reply.statusCode, reply.headers);
+          if (heldSend && endpoint === "runs" && reply.statusCode < 300) {
+            const chunks = [];
+            reply.on("data", chunk => chunks.push(chunk));
+            reply.on("end", () => {
+              try { acceptedFirstSend = JSON.parse(Buffer.concat(chunks)); } catch {}
+            });
+          }
           reply.pipe(response);
         });
         upstream.on("error", () => { if (!response.destroyed) response.destroy(); });
@@ -407,8 +503,42 @@ async function start() {
       } else if (request.method === "POST" && ["/history/work/enable", "/history/work/disable"].includes(request.url)) {
         longWorkFixture = request.url.endsWith("/enable");
         data = {};
+      } else if (request.method === "POST" && ["/history/image-strip/enable", "/history/image-strip/disable"].includes(request.url)) {
+        imageStripFixture = request.url.endsWith("/enable");
+        data = {};
       } else if (request.method === "GET" && request.url === "/history/fixture") {
         data = {address: "http://127.0.0.1:" + controlPort + devicePath, code: historyDevice.code()};
+      } else if (request.method === "POST" && request.url === "/sessions/archive/fixture") {
+        archiveFixture = {reads: 0, projects: 0};
+        data = {address: "http://127.0.0.1:" + controlPort + devicePath, code: historyDevice.code()};
+      } else if (request.method === "GET" && request.url === "/sessions/archive/reads") {
+        data = archiveFixture?.reads ?? 0;
+      } else if (request.method === "POST" && request.url === "/sessions/archive/clear") {
+        archiveFixture = undefined;
+        data = {};
+      } else if (request.method === "POST" && request.url === "/attention/expired") {
+        expiredAttention = {checked: false, published: false, received: false};
+        data = {address: "http://127.0.0.1:" + controlPort + devicePath, code: historyDevice.code()};
+      } else if (request.method === "POST" && request.url === "/attention/expired/publish") {
+        await waitFor(() => expiredAttention.checked);
+        expiredAttention.published = true;
+        data = {};
+      } else if (request.method === "GET" && request.url === "/attention/expired/received") {
+        data = expiredAttention.received;
+      } else if (request.method === "POST" && request.url === "/attention/expired/clear") {
+        expiredAttention = undefined;
+        data = {};
+      } else if (localOnly && request.method === "POST" && request.url === "/sessions/management/fixture") {
+        const run = await startRun(historyDevice, {
+          provider: "antigravity", session_id: undefined, prompt: "Session management fixture",
+          reasoning_effort: "medium", fast_mode: undefined,
+        });
+        const finished = await waitFor(async () => {
+          const result = await runRequest(historyDevice, "/" + run.id);
+          return result.status !== "running" ? result : null;
+        });
+        if (finished.status !== "complete") throw new Error(finished.error || "The test session failed");
+        data = {address: historyDevice.address, code: historyDevice.code(), id: run.conversation_id};
       } else if (request.method === "GET" && request.url === "/sessions/sticky-projects/fixture") {
         if (!stickyProjectsControl) {
           stickyProjectsControl = http.createServer(handleRequest);
@@ -418,6 +548,12 @@ async function start() {
           });
         }
         data = {address: `http://127.0.0.1:${stickyProjectsControl.address().port}${devicePath}`, code: historyDevice.code()};
+      } else if (request.method === "POST" && ["/sessions/sticky-projects/update", "/sessions/sticky-projects/reset"].includes(request.url)) {
+        stickyProjectsUpdated = request.url.endsWith("/update");
+        stickyProjectsRefreshServed = false;
+        data = {};
+      } else if (request.method === "GET" && request.url === "/sessions/sticky-projects/refreshed") {
+        data = stickyProjectsRefreshServed;
       } else if (request.method === "POST" && ["/sessions/provider-logos/enable", "/sessions/provider-logos/disable"].includes(request.url)) {
         providerLogosFixture = request.url.endsWith("/enable");
         rejectNextWorkspace = providerLogosFixture;
@@ -491,10 +627,13 @@ async function start() {
       } else if (request.method === "POST" && request.url === "/send/hold") {
         heldSends = 0;
         heldQueuedSpeed = undefined;
+        acceptedFirstSend = undefined;
         sendGate ??= new Promise(resolve => { releaseSend = resolve; });
         data = {};
       } else if (request.method === "GET" && request.url === "/send/held") {
         data = heldSends;
+      } else if (request.method === "GET" && request.url === "/send/accepted-first") {
+        data = acceptedFirstSend ?? null;
       } else if (request.method === "GET" && request.url === "/send/queued-speed") {
         data = heldQueuedSpeed ?? null;
       } else if (request.method === "POST" && (request.url === "/send/reject" || request.url === "/send/accept")) {
@@ -588,10 +727,10 @@ async function start() {
   const test = launch("xcodebuild", [
     "-project", path.join(root, "ios/Naro.xcodeproj"),
     "-scheme", "Naro", "-destination", destination,
-    "-derivedDataPath", path.join(root, "ios/build"),
+    "-derivedDataPath", process.env.NARO_IOS_SMOKE_BUILD_DIR ?? path.join(root, "ios/build"),
     "-parallel-testing-enabled", "NO",
     ...(process.env.NARO_IOS_TEST_SUITE ?? "NaroUITests").split(",").map(suite => "-only-testing:" + suite.trim()), "test",
-  ]);
+  ], {TEST_RUNNER_NARO_IOS_FIXTURE_PORT: String(controlPort)});
   process.exitCode = await new Promise((resolve, reject) => {
     test.once("error", reject);
     test.once("exit", (code) => resolve(code ?? 1));

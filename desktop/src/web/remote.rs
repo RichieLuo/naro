@@ -1288,13 +1288,6 @@ fn build_async_local_request(
     bridge_secret: &str,
     work: &WsWork,
 ) -> Result<reqwest::RequestBuilder, ()> {
-    let method = match work.method.as_str() {
-        "GET" => Method::GET,
-        "HEAD" => Method::HEAD,
-        "POST" => Method::POST,
-        "PATCH" => Method::PATCH,
-        _ => return Err(()),
-    };
     if !work.path.starts_with("/api/") || work.path.len() > 2048 {
         return Err(());
     }
@@ -1302,6 +1295,21 @@ fn build_async_local_request(
     if !target.path().starts_with("/api/") {
         return Err(());
     }
+    let method = match work.method.as_str() {
+        "GET" => Method::GET,
+        "HEAD" => Method::HEAD,
+        "POST" => Method::POST,
+        "PATCH" => Method::PATCH,
+        "DELETE"
+            if target
+                .path()
+                .strip_prefix("/api/conversations/")
+                .is_some_and(|id| !id.is_empty() && !id.contains('/')) =>
+        {
+            Method::DELETE
+        }
+        _ => return Err(()),
+    };
     let mut request = client
         .request(method, target)
         .header(header::HOST, authority)
@@ -1502,6 +1510,40 @@ mod tests {
         routing::{get, post},
     };
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn permits_delete_only_for_a_conversation_route() {
+        let mut work = WsWork {
+            id: "test".into(),
+            raw_id: [0; 16],
+            method: "DELETE".into(),
+            path: "/api/conversations/session-1".into(),
+            origin: Some("https://naro.example".into()),
+            cookie: Some("narolink_v2=paired".into()),
+            content_type: None,
+            user_id: None,
+            user_provider: None,
+            share_token: None,
+            stream: false,
+            body: Vec::new(),
+        };
+        let client = AsyncClient::new();
+        let build_request = |work: &WsWork| {
+            build_async_local_request("http://127.0.0.1", &client, "127.0.0.1", "bridge", work)
+        };
+        let request = build_request(&work).unwrap().build().unwrap();
+        assert_eq!(request.method(), Method::DELETE);
+        assert!(request.body().is_none());
+        assert_eq!(request.headers()[header::COOKIE], "narolink_v2=paired");
+        for path in [
+            "/api/projects/project-1",
+            "/api/conversations/",
+            "/api/conversations/session-1/attention",
+        ] {
+            work.path = path.into();
+            assert!(build_request(&work).is_err());
+        }
+    }
 
     #[test]
     fn backoff_grows_with_jitter_and_caps() {

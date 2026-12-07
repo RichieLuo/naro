@@ -5,6 +5,9 @@ import android.app.*
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.Color
+import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Build
 import android.os.IBinder
@@ -28,6 +31,7 @@ object RunNotifications {
             Intent(context, RunStatusService::class.java)
                 .putExtra("scope", api.cacheScope)
                 .putExtra("provider", provider)
+                .putExtra("engine", run.s("provider").ifBlank { run.s("active_provider") }.ifBlank { provider })
                 .putExtra("run", id)
                 .putExtra("startedAt", System.currentTimeMillis())
                 .putExtra("session", run.s("conversation_id").ifBlank { run.s("session_id") })
@@ -205,11 +209,23 @@ class RunStatusService : Service() {
                         .ifEmpty { intent.getStringExtra("session").orEmpty() },
                 )
         val terminal = status in setOf("complete", "failed", "stopped")
+        val provider = snapshot.s("provider").ifBlank { snapshot.s("active_provider") }
+            .ifBlank { intent.getStringExtra("engine") ?: intent.getStringExtra("provider").orEmpty() }
+        val logo = engineLogoResource(provider)?.let { resource ->
+            Icon.createWithResource(this, resource).apply {
+                if (provider == "codex") {
+                    val dark = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK ==
+                        Configuration.UI_MODE_NIGHT_YES
+                    setTint(if (dark) Color.WHITE else Color.BLACK)
+                }
+            }
+        }
         return Notification.Builder(this, RunNotifications.CHANNEL)
             .setSmallIcon(R.drawable.naro_status)
+            .setLargeIcon(logo)
             .setVisibility(Notification.VISIBILITY_PRIVATE)
             .setOnlyAlertOnce(true)
-            .setSubText(chatEngine(intent.getStringExtra("provider").orEmpty()))
+            .setSubText(chatEngine(provider))
             .setWhen(intent.getLongExtra("startedAt", System.currentTimeMillis()))
             .setUsesChronometer(!terminal)
             .setContentTitle(

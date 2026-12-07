@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolRole {
+    Browser,
     Coordinator,
     Worker,
 }

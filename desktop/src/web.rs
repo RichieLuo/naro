@@ -1,4 +1,5 @@
 pub mod auth;
+mod browser;
 mod remote;
 mod reply;
 mod stream;
@@ -13,8 +14,8 @@ use crate::{
     },
     service::{
         Activity, AttentionRead, ConversationOccurrencesResponse, ConversationPatch,
-        ConversationSearchResponse, FollowUpRequest, NaroConversation, NaroProject,
-        PermissionTarget, ProjectPatch, RunSummary, Service, Snapshot, StoppedRunOutcome,
+        ConversationSearchResponse, ConversationSearchScope, FollowUpRequest, NaroConversation,
+        NaroProject, PermissionTarget, ProjectPatch, RunSummary, Service, Snapshot, StoppedRunOutcome,
         WorkspaceSnapshot,
     },
 };
@@ -465,6 +466,24 @@ fn routes(web: Web) -> Router {
             }),
         )
         .route(
+            "/vendor/liquid-glass.css",
+            get(|| async {
+                asset(
+                    "text/css; charset=utf-8",
+                    include_bytes!("../../web/public/vendor/liquid-glass.css"),
+                )
+            }),
+        )
+        .route(
+            "/vendor/liquid-glass.js",
+            get(|| async {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_bytes!("../../web/public/vendor/liquid-glass.js"),
+                )
+            }),
+        )
+        .route(
             "/i18n.json",
             get(|| async {
                 asset(
@@ -550,6 +569,9 @@ fn routes(web: Web) -> Router {
         .route("/api/logout", post(logout))
         .merge(
             Router::new()
+                .route("/api/local/browser", get(browser::manage))
+                .route("/api/local/browser/invite", post(browser::invite))
+                .route("/api/local/browser/revoke", post(browser::revoke))
                 .route("/api/local/pairing/open", post(local_pairing_open))
                 .route("/api/local/pairing/cancel", post(local_pairing_cancel))
                 .route("/api/local/pairing/status", get(local_pairing_status))
@@ -639,6 +661,10 @@ fn routes(web: Web) -> Router {
         .route("/api/orchestration/runs", get(orchestration_runs))
         .route("/api/orchestration/settings", get(orchestration_settings))
         .route("/api/orchestration/actions", post(orchestration_action))
+        .route(
+            crate::browser_bridge::PATH,
+            post(browser::exchange).layer(DefaultBodyLimit::max(32 * 1024)),
+        )
         .route("/api/local/orchestration-tools", post(orchestration_tool))
         .route("/api/runs", get(running).post(start_turn))
         .route("/api/runs/{id}", get(turn))
@@ -765,6 +791,16 @@ async fn guard(State(web): State<Web>, mut request: Request, next: Next) -> Resp
         .and_then(|value| value.to_str().ok())
         .unwrap_or("");
     let local = web.local.strip_prefix("http://").unwrap_or_default();
+    if request.uri().path() == crate::browser_bridge::PATH {
+        if !browser::extension_request(host, local, request.headers()) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        let mut response = next.run(request).await;
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return response;
+    }
     // Native tools use a per-turn capability, not browser cookies. This route is
     // loopback-only and never passes through the public remote bridge.
     if request.uri().path() == "/api/local/orchestration-tools" {
@@ -1302,6 +1338,8 @@ struct SearchQuery {
     q: String,
     #[serde(default)]
     archived: bool,
+    #[serde(default)]
+    archived_only: bool,
     limit: Option<usize>,
 }
 
@@ -1309,9 +1347,16 @@ async fn search_conversations(
     State(web): State<Web>,
     Query(query): Query<SearchQuery>,
 ) -> Result<Json<ConversationSearchResponse>, ApiError> {
+    let scope = if query.archived_only {
+        ConversationSearchScope::Archived
+    } else if query.archived {
+        ConversationSearchScope::All
+    } else {
+        ConversationSearchScope::Active
+    };
     blocking(move || {
         web.service
-            .search_conversations(&query.q, query.archived, query.limit.unwrap_or(50))
+            .search_conversations(&query.q, scope, query.limit.unwrap_or(50))
     })
     .await
 }

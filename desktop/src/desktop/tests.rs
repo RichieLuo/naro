@@ -1,6 +1,49 @@
 use super::*;
 
 #[test]
+fn active_workspace_refresh_preserves_archive_and_prefers_restored_rows() {
+    let project = |id: &str, archived| NaroProject {
+        id: id.into(),
+        name: id.into(),
+        root_path: PathBuf::from("/fixture").join(id),
+        extra_roots: Vec::new(),
+        pinned: false,
+        archived,
+        created_at: 0,
+        updated_at: 0,
+    };
+    let conversation = |id: &str, archived: bool| -> NaroConversation {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "title": id, "project_id": id, "cwd": "/fixture",
+            "last_provider": "codex", "archived": archived, "created_at": 0, "updated_at": 0
+        }))
+        .unwrap()
+    };
+    let mut projects = vec![project("archive", true), project("restored", true), project("removed", false)];
+    let mut conversations = vec![
+        conversation("archive", true),
+        conversation("restored", true),
+        conversation("removed", false),
+    ];
+    let mut snapshot = WorkspaceSnapshot {
+        projects: vec![project("restored", false)],
+        conversations: vec![conversation("restored", false)],
+    };
+
+    snapshot.retain_cached_archive(&mut projects, &mut conversations);
+
+    let expected = vec![("restored", false), ("archive", true)];
+    assert_eq!(
+        snapshot.projects.iter().map(|row| (row.id.as_str(), row.archived)).collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(
+        snapshot.conversations.iter().map(|row| (row.id.as_str(), row.archived)).collect::<Vec<_>>(),
+        expected
+    );
+}
+
+#[test]
 fn remembered_usage_revalidates_without_hiding_cached_values_or_dates() {
     let mut usage = UsageData::default();
     assert!(usage.start(false).is_some());
@@ -174,6 +217,47 @@ fn test_catalog(label: &str) -> ModelCatalog {
         default_permission_mode: Some("manual"),
         collaboration_modes: vec![CollaborationMode::Default, CollaborationMode::Plan],
     }
+}
+
+#[test]
+fn welcome_greetings_cycle_once_per_draft() {
+    let mut next = 0;
+    let mut seen = Vec::new();
+    for _ in 0..20 {
+        let mut view = View::new_draft(Provider::Codex, None);
+        let greeting = view.welcome_greeting(&mut next);
+        view.draft = "Keep this draft".to_owned();
+        assert_eq!(view.welcome_greeting(&mut next), greeting);
+        assert!(!seen.contains(&greeting));
+        assert!(!greeting.contains("今天"));
+        seen.push(greeting);
+    }
+    let mut view = View::new_draft(Provider::Codex, None);
+    assert_eq!(view.welcome_greeting(&mut next), seen[0]);
+}
+
+#[test]
+fn new_draft_selects_the_configured_engine_and_model() {
+    let configured = NewSessionDefaults {
+        engine: Some(Provider::Claude),
+        models: HashMap::from([(Provider::Claude, ModelSelection {
+            model: Some("chosen".into()),
+            reasoning_effort: Some("high".into()),
+            fast_mode: None,
+        })]),
+    };
+    let catalog = test_catalog("Chosen model");
+    let mut view = View::new_draft(Provider::Codex, Some(&configured));
+    assert_eq!(view.provider, Provider::Claude);
+    assert_eq!(view.target_provider, Provider::Claude);
+    view.select_initial_model(&catalog);
+    assert_eq!(view.selected_model(Some(&catalog)), Some("chosen"));
+
+    let unavailable = ModelCatalog { models: vec![], ..catalog };
+    view.select_initial_model(&unavailable);
+    assert_eq!(view.needs_model_reselect.as_deref(), Some("chosen"));
+    assert_eq!(view.selected_model(Some(&unavailable)), None);
+    assert_eq!(View::new_draft(Provider::Codex, None).provider, Provider::Codex);
 }
 
 #[test]
@@ -519,6 +603,42 @@ fn outgoing_message_survives_failure_until_its_own_follow_up_is_delivered() {
     snapshot.follow_ups[1].delivery = crate::service::Delivery::Sent;
     View::reconcile_messages(&mut view.outgoing, &snapshot);
     assert!(view.outgoing.is_empty());
+}
+
+#[test]
+fn local_conversation_binds_only_to_its_own_first_message() {
+    let id = uuid::Uuid::new_v4();
+    let mut view = View::new(Provider::Codex);
+    view.local_id = Some(id);
+    view.submission = Some(id);
+    let mut outgoing = outgoing_follow_up(id);
+    outgoing.follow_up = false;
+    outgoing.run = None;
+    view.outgoing.push(outgoing);
+    let mut run = RunSummary {
+        id: "remote-run".into(),
+        client_message_id: Some(uuid::Uuid::new_v4()),
+        conversation_id: "saved-conversation".into(),
+        project_id: "project".into(),
+        provider: Provider::Codex,
+        title: "same prompt".into(),
+        model: None,
+        routing: None,
+    };
+    assert!(!view.is_new());
+    assert!(view.observe_local_submission(&run).is_none());
+    assert!(view.id.is_none());
+    run.client_message_id = Some(id);
+    assert!(view.observe_local_submission(&run).is_some());
+    assert!(view.observe_local_submission(&run).is_none());
+    assert_eq!(view.id.as_deref(), Some("saved-conversation"));
+    assert_eq!(view.outgoing[0].draft.text, "same prompt");
+    OutgoingMessage::record_result(
+        &mut view.outgoing,
+        id,
+        &Err(SendFailure::unconfirmed("Lost HTTP acknowledgement".into())),
+    );
+    assert!(view.outgoing[0].failure.is_none());
 }
 
 #[test]

@@ -29,10 +29,19 @@ internal data class SideSession(
     val pinned: Boolean = false,
     val engines: List<String> = listOf(target.activeProvider.ifBlank { target.provider }),
     val bindingKeys: Set<String> = emptySet(),
+    val sending: Boolean = false,
 ) {
     val key
-        get() =
-            if (target.id.isEmpty()) "run:" + target.liveId else "conv:" + target.id
+        get() = when {
+            target.id.isNotEmpty() -> "conv:" + target.id
+            target.localId.isNotEmpty() -> "local:" + target.localId
+            else -> "run:" + target.liveId
+        }
+
+    fun isSelected(selected: ConversationTarget?): Boolean =
+        (selected?.id?.isNotEmpty() == true && selected.id == target.id) ||
+            (selected?.localId?.isNotEmpty() == true && selected.localId == target.localId) ||
+            (selected?.liveId?.isNotEmpty() == true && selected.liveId == target.liveId)
 
     companion object {
         fun from(session: JSONObject?, fallbackProvider: String = "codex"): SideSession? {
@@ -81,10 +90,23 @@ internal data class SideMemberIds(val sessions: Set<String>, val runs: Set<Strin
 
 internal val LocalSessionInventory = staticCompositionLocalOf<SidebarInventory?> { null }
 
-internal class SidebarInventory(private val api: NaroApi) {
+internal class SidebarInventory(
+    private val api: NaroApi,
+    private val localSessions: () -> List<SideSession> = { emptyList() },
+    private val onWorkspaceLoaded: (Set<String>) -> Unit = {},
+    private val onActivity: (JSONObject) -> Unit = {},
+) {
     fun isNativeBusy(target: ConversationTarget) = false
 
     private var allSessions by mutableStateOf(emptyList<SideSession>())
+    private var projectsLoaded by mutableStateOf(false)
+    private var archiveLoaded by mutableStateOf(false)
+    var showingArchive by mutableStateOf(false)
+    var refreshRequest by mutableIntStateOf(0)
+        private set
+    var listRevision by mutableIntStateOf(0)
+        private set
+    private var loadSerial = 0
     private var conversationPins by mutableStateOf(
         sidebarPins(SidebarPin.Conversation)
     )
@@ -105,13 +127,49 @@ internal class SidebarInventory(private val api: NaroApi) {
         get() = checkedConnection && !online
 
     var loading by mutableStateOf(true)
+        private set
+    private val listLoaded
+        get() = if (showingArchive) archiveLoaded else projectsLoaded
+    val loadingInitialList
+        get() = loading && !listLoaded
+
     var memberIds by mutableStateOf(SideMemberIds(emptySet(), emptySet()))
     val sessions: List<SideSession>
-        get() = allSessions
+        get() {
+            val active = allSessions.filterNot { it.target.archived }
+            val local = localSessions()
+            if (local.isEmpty()) return active
+            val savedIds = allSessions.mapTo(mutableSetOf()) { it.target.id }
+            return local.filter { it.target.id !in savedIds }
+                .map { it.copy(pinned = it.target.id in conversationPins) } + active
+        }
 
     fun session(provider: String, id: String): SideSession? {
-        val key = "conv:$id"
-        return allSessions.firstOrNull { it.key == key || it.target.id == id }
+        if (id.isEmpty()) return null
+        return allSessions.firstOrNull { it.target.id == id } ?: localSessions().firstOrNull { it.target.id == id }
+    }
+
+    fun hasSavedSession(id: String) = allSessions.any { it.target.id == id }
+
+    fun hasUnreadAttention(id: String): Boolean =
+        id.isNotEmpty() && activity.toolObjects("attention").any {
+            it.toolString("conversation_id").ifBlank { it.toolString("session_id") } == id &&
+                (it.toolString("unread_reply").isNotEmpty() || it.optJSONObject("unread_error") != null)
+        }
+
+    fun applySessionChange(id: String, row: SideSession?) {
+        loadSerial++
+        val remaining = allSessions.filterNot { it.target.id == id }
+        allSessions = if (row == null) remaining else
+            (remaining + row.copy(pinned = id in conversationPins)).sortedByDescending { it.updated }
+        if (row == null || row.target.archived) {
+            val attention = activity.toolObjects("attention").filterNot {
+                it.toolString("conversation_id").ifBlank { it.toolString("session_id") } == id
+            }
+            activity = JSONObject(activity.toString()).put("attention", JSONArray(attention))
+        }
+        onWorkspaceLoaded(setOf(id))
+        refreshRequest++
     }
 
     private fun pinKey(kind: SidebarPin) = api.address + "#" + when (kind) {
@@ -139,34 +197,51 @@ internal class SidebarInventory(private val api: NaroApi) {
     }
 
     suspend fun load(force: Boolean) {
+        val serial = ++loadSerial
+        val includeArchived = showingArchive
         loading = true
+        warnings.remove("workspace")
         try {
-            val response = api.get("/api/workspace")
+            val response = api.get(if (includeArchived) "/api/workspace?archived=true" else "/api/workspace")
+            if (serial != loadSerial) return
             val projectPins = sidebarPins(SidebarPin.Project)
             conversationPins = sidebarPins(SidebarPin.Conversation)
-            projects = response.toolObjects("projects").map { item ->
+            projects = response.toolObjects("projects").filterNot { it.optBoolean("archived") }.map { item ->
                 val id = item.toolString("id")
                 val primary = item.toolString("root_path")
                 val extra = item.toolStrings("roots")
                 val paths = (listOfNotNull(primary.takeIf { it.isNotBlank() }) + extra).distinct()
                 SideProject(id, item.toolString("name"), paths, id in projectPins, item.optLong("updated_at"))
             }.sortedWith(compareByDescending<SideProject> { it.updatedAt }.thenBy { it.name.lowercase() })
-            allSessions = response.toolObjects("conversations")
+            val loaded = response.toolObjects("conversations")
                 .mapNotNull { SideSession.from(it) }
+            val loadedIds = loaded.mapTo(mutableSetOf()) { it.target.id }
+            // The active response omits archive rows. A returned ID takes precedence over its cached version.
+            val archived = if (includeArchived) emptyList() else allSessions.filter {
+                it.target.archived && it.target.id !in loadedIds
+            }
+            allSessions = (loaded + archived)
                 .map { it.copy(pinned = it.target.id in conversationPins) }
                 .sortedByDescending { it.updated }
                 .distinctBy { it.key }
+            projectsLoaded = true
+            if (includeArchived) archiveLoaded = true
+            onWorkspaceLoaded(loadedIds)
             warnings.clear()
+            listRevision++
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
+            if (serial != loadSerial) return
             if (e.toolAccessDenied) {
                 allSessions = emptyList()
                 projects = emptyList()
+                projectsLoaded = false
+                archiveLoaded = false
             }
-            warnings["workspace"] = e.localizedMessage.orEmpty()
+            if (force || !listLoaded) warnings["workspace"] = e.localizedMessage.orEmpty()
         } finally {
-            loading = false
+            if (serial == loadSerial) loading = false
         }
     }
 
@@ -175,9 +250,13 @@ internal class SidebarInventory(private val api: NaroApi) {
     }
 
     suspend fun poll() {
+        val revision = refreshRequest
         try {
             val value = api.get("/api/activity")
-            if (value.toString() != activity.toString()) activity = value
+            if (revision == refreshRequest) {
+                onActivity(value)
+                if (value.toString() != activity.toString()) activity = value
+            }
             online = true
             checkedConnection = true
         } catch (e: CancellationException) {
@@ -196,8 +275,10 @@ internal class SidebarInventory(private val api: NaroApi) {
                 .flatMap { project -> project.paths.map { it to project } }
                 .groupBy({ it.first }, { it.second })
         val groups = linkedMapOf<String, SideGroup>()
-        val knownKeys = sessions.mapTo(mutableSetOf()) { it.key }
-        for (row in sessions + running.filter { it.key !in knownKeys }) {
+        val listed = if (showingArchive) allSessions.filter { it.target.archived } else sessions
+        val knownKeys = listed.mapTo(mutableSetOf()) { it.key }
+        val pending = if (showingArchive) emptyList() else running.filter { !it.target.archived && it.key !in knownKeys }
+        for (row in listed + pending) {
             val t = row.target
             val project =
                 when {
@@ -220,7 +301,7 @@ internal class SidebarInventory(private val api: NaroApi) {
                 }
                 .rows += row
         }
-        for (project in projects) {
+        for (project in projects.takeUnless { showingArchive }.orEmpty()) {
             if (project.paths.isNotEmpty() && project.name.contains(term, true)) {
                 val key = "project:" + project.id
                 groups.putIfAbsent(
@@ -346,7 +427,7 @@ private suspend fun displayFinishedReply(api: NaroApi, state: ChatState, id: Str
         }
         if (state.run.isNotEmpty() || state.id.isEmpty() || state.loading) return false
         state.loadHistory(refresh = true)
-        return state.readError.isEmpty() && state.run.isEmpty() &&
+        return state.readError.isEmpty() && state.run.isEmpty() && !state.sending &&
             !(state.snapshot.s("id") == id && state.snapshot.s("status") == "running") &&
             state.history.toolObjects("messages").any { it.toolString("role") == "assistant" }
     }

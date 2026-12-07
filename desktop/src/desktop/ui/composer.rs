@@ -1,9 +1,77 @@
 use crate::routing::{ResolvedSessionRouting, RoutingConfig, RoutingGroup, SessionRoutingMode};
 
-use super::model_picker::{ModelPicker, ModelPickerChange, model_row};
+use super::model_picker::{
+    EFFORT_PALETTES, ModelPicker, ModelPickerChange, ModelPickerMode, effort_palette_index,
+    model_row,
+};
 use super::*;
 
 impl Desktop {
+    pub(super) fn composer_effort_wave(
+        &self,
+        ctx: &egui::Context,
+        bounds: Rect,
+    ) -> Option<egui::Shape> {
+        if self.show_effort_text || !bounds.is_positive() {
+            return None;
+        }
+        let catalog = self.models.get(&self.view.target_provider)?;
+        let model_id = self.view.selected_model(Some(catalog))?;
+        let model = catalog.models.iter().find(|model| model.id == model_id)?;
+        let effort = model.reasoning_choice(self.selected_reasoning_effort(Some(catalog)))?;
+        let efforts = &model.reasoning_efforts;
+        let index = efforts.iter().position(|choice| choice.id == effort.id)?;
+        let color = EFFORT_PALETTES[effort_palette_index(&effort.id, index, efforts.len())][1];
+
+        let (time, focused) = ctx.input(|input| (input.time, input.focused));
+        let animate = ctx.style().animation_time > 0.;
+        if animate && focused {
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        }
+        let time = if animate { time } else { 0. };
+        let dark = ctx.style().visuals.dark_mode;
+        let (wash_opacity, wave_opacity) = if dark { (0.12, 0.38) } else { (0.085, 0.31) };
+        let height = (bounds.height() * 0.36)
+            .clamp(180., 294.)
+            .min(bounds.height());
+        let mut mesh = egui::epaint::Mesh::default();
+        const COLUMNS: u32 = 36;
+        const ROWS: u32 = 20;
+        // Different wavelengths, speeds and directions let the crests deform as they travel.
+        let crest_heights: [f32; COLUMNS as usize + 1] = std::array::from_fn(|column| {
+            let x = column as f64 / f64::from(COLUMNS);
+            let component = |cycles_across: f64, period: f64, offset: f64| {
+                (std::f64::consts::TAU * (cycles_across * x + (time / period).fract()) + offset)
+                    .sin() as f32
+            };
+            0.64 + 0.16 * component(1.09, -61., 0.48)
+                + 0.112 * component(2.06, 47., 1.9)
+                + 0.055 * component(3.27, -67., -0.92)
+        });
+        for row in 0..=ROWS {
+            let depth = 1. - row as f32 / ROWS as f32;
+            let wash = (1. - depth / 0.46).max(0.) * wash_opacity;
+            for (column, crest_height) in crest_heights.iter().enumerate() {
+                let column = column as u32;
+                let x = column as f32 / COLUMNS as f32;
+                let fill = (1. - depth / crest_height).max(0.);
+                let alpha = wash + wave_opacity * fill * fill * (3. - 2. * fill);
+                let position = egui::pos2(
+                    bounds.left() + x * bounds.width(),
+                    bounds.bottom() - depth * height,
+                );
+                mesh.colored_vertex(position, color.gamma_multiply(alpha));
+                if column < COLUMNS && row < ROWS {
+                    let top_left = row * (COLUMNS + 1) + column;
+                    let bottom_left = top_left + COLUMNS + 1;
+                    mesh.add_triangle(top_left, top_left + 1, bottom_left);
+                    mesh.add_triangle(top_left + 1, bottom_left + 1, bottom_left);
+                }
+            }
+        }
+        Some(egui::Shape::mesh(mesh))
+    }
+
     pub(super) fn composer(&mut self, ui: &mut Ui, ctx: &egui::Context, editor_max_height: f32) {
         let palette = Palette::of(ui);
         let language = Language::in_ui(ui);
@@ -93,6 +161,13 @@ impl Desktop {
                         spacing.item_spacing.x = 2.;
                         spacing.button_padding.x = 8.;
                         self.composer_attachments(ui, editor_id);
+                        if self.view.is_new()
+                            && composer_tool(ui, Icon::Folder, language.text("工作目录"), palette.composer_text)
+                                .on_hover_text(self.folder.to_string_lossy())
+                                .clicked()
+                        {
+                            self.choose_draft_directory();
+                        }
                         self.permission_settings(ui, busy);
                         self.composer_routing_indicator(ui);
                         // Smart Teams / Orchestration button hidden in this version.
@@ -107,13 +182,7 @@ impl Desktop {
                         && self.remote_error.is_none()
                         && !self.view.ime_composing
                         && has_draft
-                        && (running
-                            || self.view.id.is_some()
-                            || if self.remote.is_some() {
-                                !self.folder.to_string_lossy().trim().is_empty()
-                            } else {
-                                self.folder.is_dir()
-                            });
+                        && (running || self.view.id.is_some() || self.view.is_new() || self.has_working_directory());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if running && !has_draft && !self.view.pending() {
                             self.compose_stop(ui);
@@ -309,7 +378,11 @@ impl Desktop {
             .clicked()
             || (send_shortcut && ready)
         {
-            self.submit(ctx);
+            if self.view.is_new() && !self.has_working_directory() {
+                self.choose_draft_directory();
+            } else {
+                self.submit(ctx);
+            }
         }
     }
 
@@ -363,7 +436,9 @@ impl Desktop {
             }),
             fast_mode: self.selected_fast_mode(catalog),
             needs_reselect: self.view.needs_model_reselect.as_deref(),
-            allow_default: false,
+            mode: ModelPickerMode::Conversation {
+                show_effort_text: self.show_effort_text,
+            },
         }
         .show_with_footer(ui, &mut routing_dropdown_open, |ui, dropdown_open| {
             ui.add_space(6.);

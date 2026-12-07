@@ -2,6 +2,7 @@
 export function createSessionSurfaces({
   $,
   api,
+  applySessionChange,
   attentionFor,
   attentionLabels,
   attentionMarks,
@@ -37,6 +38,7 @@ export function createSessionSurfaces({
   getFilter,
   getHistories,
   getLanguage,
+  getShowingArchive,
   ownsHelperSession,
 }) {
   let sessionSurface = null;
@@ -108,7 +110,8 @@ export function createSessionSurfaces({
       footer.append(button(t("取消"), "secondary", () => closeSessionSurfaces(true)));
     }
     if (label) {
-      const confirm = button(t(label), "primary"); confirm.type = "submit";
+      const confirm = button(t(label), state.kind === "delete" ? "secondary danger-btn" : "primary");
+      confirm.type = "submit";
       footer.append(confirm); state.confirm = confirm;
     }
     state.submit = submit;
@@ -133,10 +136,19 @@ export function createSessionSurfaces({
       const result = await api(`/conversations/${encodeURIComponent(target.sessionId)}`, body, {method});
       await after(result, activeSurface(state));
     } catch (error) {
-      if (activeSurface(state)) notice($("session-error"), error.message);
+      if (activeSurface(state)) {
+        if (sessionDialog.open) notice($("session-error"), error.message);
+        else {
+          closeSessionSurfaces(true, true);
+          notice(composerNotice, error.message);
+        }
+      }
     } finally {
       state.pending = false; sessionPending.delete(sessionKey(target));
-      if (target === getView()) renderControls();
+      if (target === getView()) {
+        renderHeader();
+        renderControls();
+      }
       if (activeSurface(state)) {
         for (const control of sessionDialog.querySelectorAll("button,input,textarea,select")) control.disabled = false;
         if (state.confirm) state.confirm.textContent = t(state.confirmLabel);
@@ -232,44 +244,57 @@ export function createSessionSurfaces({
     closeComposerSettings(); closePicker(); drawer(false);
     const state = {target, kind, pending:false, trigger:$("session-more")};
     sessionSurface = state;
+    if (kind === "archive" || kind === "unarchive") {
+      const archiving = kind === "archive";
+      void mutateConversation(state, {method: "PATCH", body: {archived: archiving}}, (updated, live) => {
+        if (updated?.id) {
+          applySessionChange(target, updated);
+          target.data = {...target.data, ...updated};
+        }
+        if (live) {
+          closeSessionSurfaces(true, true);
+          if (archiving) startNew(target.provider, target.data?.cwd, target.data?.project_id);
+          feedback(archiving ? "会话已归档" : "会话已恢复");
+        }
+        void refreshHistories();
+      });
+      return;
+    }
+    sessionDialog.classList.toggle("is-confirmation", kind === "delete");
+    sessionDialog.classList.toggle("is-rename", kind === "rename");
     $("session-dialog-close").disabled = false;
-    const title = {rename:"重命名",archive:"归档",unarchive:"恢复归档",delete:"删除会话",context:"上下文用量",share:"任务分享",setup:"本轮设置"}[kind] || "会话操作";
+    $("session-dialog-close").hidden = kind === "delete";
+    const title = {rename:"重命名",delete:"删除会话",context:"上下文用量",share:"任务分享",setup:"本轮设置"}[kind] || "会话操作";
     const heading = $("session-dialog-title");
     setText(heading, t(title));
     const body = $("session-form-body"); body.replaceChildren(); notice($("session-error"), "");
     if (kind === "rename") {
       const input = sessionField(body, "会话名称", sessionInput(target.data?.title || target.title || ""));
+      input.maxLength = 150;
       sessionFooter(state, "保存", async () => {
         const name = input.value.trim();
         if (!name) { notice($("session-error"), "请输入会话名称"); input.focus(); return; }
         await mutateConversation(state, {method: "PATCH", body: {title: name}}, (updated, live) => {
-          if (updated) { target.data = updated; target.title = updated.title; }
-          if (live) { renderHeader(); closeSessionSurfaces(true, true); }
-          void refreshHistories(true);
-        });
-      });
-    } else if (kind === "archive" || kind === "unarchive") {
-      const archiving = kind === "archive";
-      body.append(sessionStatus(archiving ? "归档后会话仍可通过全文搜索找回。" : "恢复后会话将重新出现在项目列表中。"));
-      sessionFooter(state, archiving ? "归档" : "恢复归档", async () => {
-        await mutateConversation(state, {method: "PATCH", body: {archived: archiving}}, (updated, live) => {
-          if (updated) target.data = updated;
-          if (live) {
-            closeSessionSurfaces(true, true);
-            if (archiving) startNew(target.provider, target.data?.cwd, target.data?.project_id);
+          if (updated?.id) {
+            applySessionChange(target, updated);
+            target.data = {...target.data, ...updated};
+            target.title = updated.title;
           }
-          void refreshHistories(true);
+          if (live) { renderHeader(); closeSessionSurfaces(true, true); }
+          void refreshHistories();
         });
       });
     } else if (kind === "delete") {
-      body.append(sessionStatus("仅删除 Naro 中保存的会话记录与附件，不会影响电脑上的代码或原生 CLI 文件。"));
+      const name = target.data?.title || target.title || t("未命名会话");
+      body.append(element("p", t("「{title}」将从 Naro 中删除。", {title: name}), "session-hint"));
       sessionFooter(state, "确认删除", async () => {
         await mutateConversation(state, {method: "DELETE"}, (_, live) => {
+          applySessionChange(target, null);
           if (live) {
             closeSessionSurfaces(true, true);
             startNew(target.provider, target.data?.cwd, target.data?.project_id);
           }
-          void refreshHistories(true);
+          void refreshHistories();
         });
       });
     } else if (kind === "context") {
@@ -443,15 +468,17 @@ export function createSessionSurfaces({
     surface.addEventListener("click", event => { if (event.target === surface) closeSessionSurfaces(true); });
   }
 
-  const nativeSearch = {query:"",archived:false,active:false,pending:false,hits:[],error:"",revision:0};
+  const nativeSearch = {query:"",archiveOnly:false,active:false,pending:false,hits:[],error:"",revision:0};
   function renderNativeSearch() {
     const query = $("session-search").value.trim();
-    if (nativeSearch.query !== query) {
+    const archiveOnly = getShowingArchive();
+    if (nativeSearch.query !== query || nativeSearch.archiveOnly !== archiveOnly) {
       nativeSearch.revision++; nativeSearch.query = query; nativeSearch.active = false;
       nativeSearch.pending = false; nativeSearch.hits = []; nativeSearch.error = "";
+      nativeSearch.archiveOnly = archiveOnly;
     }
     $("search-tools").hidden = !query;
-    $("search-archived-row").hidden = !nativeSearch.active;
+    $("search-archived-row").hidden = !nativeSearch.active || archiveOnly;
     const area = $("search-results"); area.hidden = !nativeSearch.active || !query;
     if (area.hidden) return;
     area.replaceChildren(element("h3",t("全文搜索结果")));
@@ -488,12 +515,14 @@ export function createSessionSurfaces({
   async function searchNativeMessages() {
     const query = $("session-search").value.trim(); if (!query) return;
     const revision = ++nativeSearch.revision;
-    Object.assign(nativeSearch,{query,active:true,pending:true,error:"",archived:$("search-archived").checked});
+    const archiveOnly = getShowingArchive();
+    Object.assign(nativeSearch,{query,archiveOnly,active:true,pending:true,error:""});
     renderNativeSearch();
     try {
-      const result = await api(`/conversations/search?q=${encodeURIComponent(query)}&archived=${nativeSearch.archived}`);
+      const includeArchived = archiveOnly || $("search-archived").checked;
+      const result = await api(`/conversations/search?q=${encodeURIComponent(query)}&archived=${includeArchived}&archived_only=${archiveOnly}`);
       if (nativeSearch.revision !== revision) return;
-      nativeSearch.hits = result.hits || [];
+      nativeSearch.hits = (result.hits || []).filter(hit => !archiveOnly || hit.conversation?.archived);
     } catch (error) { if (nativeSearch.revision === revision) nativeSearch.error = error.message; }
     finally { if (nativeSearch.revision === revision) { nativeSearch.pending = false; renderNativeSearch(); } }
   }
@@ -584,23 +613,15 @@ export function createSessionSurfaces({
         Object.assign(draftConfiguration(target),configuration); closeSessionSurfaces(true);
         feedback("本轮设置已保存");
       });
-    } else if (["fork","archive","unarchive"].includes(state.kind)) {
-      body.append(sessionStatus(({fork:"从当前记录创建独立分支，原会话保持不变。",archive:"归档后可从侧栏的 Codex 搜索中找到并恢复。",unarchive:"恢复后，此会话将重新出现在历史列表中。"})[state.kind]));
-      state.confirmLabel = ({fork:"创建分支",archive:"归档",unarchive:"恢复归档"})[state.kind];
-      sessionFooter(state,state.confirmLabel,() => mutateSession(state,{action:state.kind},async (result,current) => {
-        if (state.kind === "fork") {
-          if (!result?.session_id) throw new Error(t("引擎未返回新会话，请刷新历史确认。"));
-          await refreshHistories(true);
-          if (!activeSurface(state)) return;
-          const session = listedSessions().find(row => row.provider === target.provider && row.id === result.session_id) ||
-            {provider:target.provider,id:result.session_id,title:t("会话分支"),cwd:target.data?.cwd || target.cwd,project_id:target.data?.project_id};
-          closeSessionSurfaces(false,true); await openSession(session);
-        } else {
-          if (current) closeSessionSurfaces(false,true);
-          await refreshHistories(true);
-          if (getView() === target && state.kind === "archive") startNew(target.provider,target.data?.cwd || target.cwd);
-          else if (getView() === target) { target.data = {...target.data,archived:false}; renderHeader(); }
-        }
+    } else if (state.kind === "fork") {
+      body.append(sessionStatus("从当前记录创建独立分支，原会话保持不变。"));
+      sessionFooter(state,"创建分支",() => mutateSession(state,{action:"fork"},async result => {
+        if (!result?.session_id) throw new Error(t("引擎未返回新会话，请刷新历史确认。"));
+        await refreshHistories();
+        if (!activeSurface(state)) return;
+        const session = listedSessions().find(row => row.provider === target.provider && row.id === result.session_id) ||
+          {provider:target.provider,id:result.session_id,title:t("会话分支"),cwd:target.data?.cwd || target.cwd,project_id:target.data?.project_id};
+        closeSessionSurfaces(false,true); await openSession(session);
       }));
     } else if (state.kind === "goal") {
       sessionFooter(state,null);

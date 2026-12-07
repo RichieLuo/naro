@@ -409,7 +409,12 @@ func TestWSMultiplexingStopDuringStreamAndAttachments(t *testing.T) {
 						pendingBodies[msg.ID] = make([]byte, 0, msg.BodyLen)
 						continue
 					}
-					if msg.Stream {
+					if msg.Method == http.MethodDelete && msg.Path == "/api/conversations/session-1" {
+						if msg.Cookie != desktopCookieV2+"="+testV2Inner("client-1") {
+							t.Errorf("expected paired cookie on the conversation delete request")
+						}
+						ws.writeJSON(t, wsTextMsg{Type: "res_start", ID: msg.ID, Status: 204, EOF: true})
+					} else if msg.Stream {
 						ws.writeJSON(t, wsTextMsg{Type: "stream_start", ID: msg.ID, ContentType: "text/event-stream"})
 						go func(id string) {
 							_ = ws.writeBin(wsBinStreamChunk, 0, id, []byte("event: snapshot\ndata: {\"status\":\"running\"}\n\n"))
@@ -484,6 +489,31 @@ func TestWSMultiplexingStopDuringStreamAndAttachments(t *testing.T) {
 	pairResp.Body.Close()
 	if deviceCookie == nil || !deviceCookie.HttpOnly || deviceCookie.SameSite != http.SameSiteStrictMode {
 		t.Fatalf("expected scoped v2 HttpOnly Strict cookie, got %+v", deviceCookie)
+	}
+	for _, tc := range []struct {
+		path, origin string
+		paired       bool
+		status       int
+	}{
+		{"/api/conversations/session-1", srv.URL, false, http.StatusUnauthorized},
+		{"/api/conversations/session-1", "https://foreign.invalid", true, http.StatusForbidden},
+		{"/api/projects/project-1", srv.URL, true, http.StatusMethodNotAllowed},
+		{"/api/conversations/session-1", srv.URL, true, http.StatusNoContent},
+	} {
+		req, _ := http.NewRequest(http.MethodDelete, srv.URL+"/devices/"+devID+tc.path, nil)
+		req.Header.Set("Origin", tc.origin)
+		req.AddCookie(userCookie)
+		if tc.paired {
+			req.AddCookie(deviceCookie)
+		}
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != tc.status {
+			t.Errorf("DELETE %s: got %d, want %d", tc.path, res.StatusCode, tc.status)
+		}
 	}
 
 	// 3. Open SSE stream

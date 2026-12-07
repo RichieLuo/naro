@@ -505,11 +505,12 @@ impl Desktop {
                         .corner_radius(6.)
                         .inner_margin(Margin::symmetric(5, 1))
                         .show(ui, |ui| {
-                            ui.label(
+                            ui.add(AtomLayout::new((
+                                provider_logo(ui, d.provider),
                                 RichText::new(d.provider.label())
                                     .size(10.5)
                                     .color(provider_color(d.provider, palette)),
-                            );
+                            )));
                         });
 
                     if let Some(ref branch) = d.worktree_branch {

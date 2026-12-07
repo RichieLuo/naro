@@ -84,14 +84,7 @@ struct UsageView: View {
                     .pickerStyle(.segmented)
                     .accessibilityIdentifier("usage.period")
                 } else {
-                    Picker(language("选择额度引擎"), selection: $provider) {
-                        ForEach(Self.providers, id: \.self) { id in
-                            Text(SessionInventory.providerName(id)).tag(id)
-                                .accessibilityIdentifier("usage.provider." + id)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .accessibilityIdentifier("usage.provider")
+                    ProviderPicker(title: language("选择额度引擎"), selection: $provider, identifier: "usage.provider")
                 }
             }
             if let updated = client.usageUpdatedAt(selectedRequest) {
@@ -153,30 +146,22 @@ struct UsageView: View {
             let providers = window["providers"].array
             let total = tokenTotal(counts)
             Section {
-                if counts.isNull {
-                    Text(language("暂无 Token 记录。")).foregroundStyle(.secondary)
-                } else {
-                    VStack(alignment: .leading, spacing: 14) {
-                        HStack(alignment: .firstTextBaseline, spacing: 7) {
-                            Text(tokenCount(total)).font(.system(.largeTitle, design: .rounded, weight: .bold))
-                                .monospacedDigit()
-                            Text("Tokens").font(.subheadline).foregroundStyle(.secondary)
-                        }
-                        .accessibilityElement(children: .ignore)
-                        .accessibilityLabel("\(exactCount(total)) Tokens")
-                        .accessibilityIdentifier("usage.total")
-                        if total > 0 {
-                            shareBar(providers, total: total)
-                        }
-                        Divider()
-                        metrics(counts)
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(alignment: .firstTextBaseline, spacing: 7) {
+                        Text(tokenCount(total)).font(.system(.largeTitle, design: .rounded, weight: .bold))
+                            .monospacedDigit()
+                        Text("Tokens").font(.subheadline).foregroundStyle(.secondary)
                     }
-                    .padding(.vertical, 5)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("\(exactCount(total)) Tokens")
+                    .accessibilityIdentifier("usage.total")
+                    if total > 0 {
+                        shareBar(providers, total: total)
+                    }
+                    Divider()
+                    metrics(counts)
                 }
-                if providers.contains(where: { $0["partial"].bool }) {
-                    Label(language("部分 Token 记录暂不可用。"), systemImage: "info.circle")
-                        .font(.footnote).foregroundStyle(.secondary)
-                }
+                .padding(.vertical, 5)
             } header: {
                 Text(language("总消耗"))
             }
@@ -235,29 +220,21 @@ struct UsageView: View {
         return VStack(alignment: .leading, spacing: 11) {
             HStack {
                 Circle().fill(providerColor(id)).frame(width: 8, height: 8).accessibilityHidden(true)
+                ProviderLogo(provider: id, size: 16)
                 Text(SessionInventory.providerName(id)).font(.headline)
                 Spacer()
-                if !counts.isNull {
-                    Text(tokenCount(count))
-                        .monospacedDigit()
-                        .accessibilityLabel("\(exactCount(count)) Tokens")
-                }
+                Text(tokenCount(count))
+                    .monospacedDigit()
+                    .accessibilityLabel("\(exactCount(count)) Tokens")
             }
-            if counts.isNull {
-                Text(language("暂无 Token 记录。")).font(.footnote).foregroundStyle(.secondary)
-            } else {
-                if total > 0 {
-                    let share = count / total
-                    ProgressView(value: min(1, share))
-                        .tint(providerColor(id))
-                        .accessibilityLabel(language("用量占比", "Share of tokens", "使用量の割合"))
-                        .accessibilityValue(share.formatted(.percent.precision(.fractionLength(0...1)).locale(language.locale)))
-                }
-                metrics(counts)
+            if total > 0 {
+                let share = count / total
+                ProgressView(value: min(1, share))
+                    .tint(providerColor(id))
+                    .accessibilityLabel(language("用量占比", "Share of tokens", "使用量の割合"))
+                    .accessibilityValue(share.formatted(.percent.precision(.fractionLength(0...1)).locale(language.locale)))
             }
-            if engine["partial"].bool {
-                Text(language("部分 Token 记录暂不可用。")).font(.footnote).foregroundStyle(.secondary)
-            }
+            metrics(counts)
         }
         .padding(.vertical, 5)
     }
@@ -350,7 +327,7 @@ struct UsageView: View {
     }
 
     private func resetSection(_ credits: Int?) -> some View {
-        Section(language("重置 Codex 额度")) {
+        Section {
             if let credits {
                 Text(language("可用重置次数 {count}", ["count": credits.formatted(.number.locale(language.locale))]))
             }
@@ -366,6 +343,12 @@ struct UsageView: View {
             }
             if let resetNotice {
                 Text(language(resetNotice)).font(.footnote).foregroundStyle(.secondary)
+            }
+        } header: {
+            Label {
+                Text(language("重置 Codex 额度"))
+            } icon: {
+                ProviderLogo(provider: "codex", size: 12)
             }
         }
     }

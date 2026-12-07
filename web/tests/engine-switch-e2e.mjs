@@ -281,10 +281,14 @@ test("Web switches engines, queues and retries turns, and reopens one conversati
   await page.locator('.model-engine-choice[data-engine="claude"]').waitFor();
   await page.locator('.model-engine-choice[data-engine="antigravity"]').waitFor();
 
+  const chooseModel = async name => {
+    await page.locator("#conversation-model-choice").click();
+    await page.locator("#conversation-model-choice-options").getByRole("option", {name, exact: true}).click();
+  };
   assert.equal(await page.locator("#model-options").getByText("协作模式").count(), 0);
-  await page.locator("#model-options .model-select").selectOption({label: "GPT-5.4 Mini"});
+  await chooseModel("GPT-5.4 Mini");
   await page.locator("#live .model-change").getByText("模型已从 GPT-5.4 切换为 GPT-5.4 Mini", {exact: true}).waitFor();
-  await page.locator("#model-options .model-select").selectOption({label: "GPT-5.4"});
+  await chooseModel("GPT-5.4");
   await page.locator("#live .model-change").waitFor({state: "detached"});
 
   // Switch to Claude Code -> stale preference triggers explicit re-select warning!
@@ -297,7 +301,7 @@ test("Web switches engines, queues and retries turns, and reopens one conversati
   assert.equal(requests.runs.length, 0);
 
   // Models without fast-mode support must not show the lightning toggle.
-  await page.locator("#model-options .model-select").selectOption({label: "Claude Opus 4.6"});
+  await chooseModel("Claude Opus 4.6");
   assert.equal(await page.locator("#model-speed").isVisible(), false);
 
   // Pick a valid Claude model and effort in the panel; speed has only the composer lightning toggle.
@@ -305,7 +309,7 @@ test("Web switches engines, queues and retries turns, and reopens one conversati
     window.effortPulses = [];
     navigator.vibrate = duration => { window.effortPulses.push(duration); return true; };
   });
-  await page.locator("#model-options .model-select").selectOption({label: "Claude Sonnet 4.6"});
+  await chooseModel("Claude Sonnet 4.6");
   assert.equal(await page.locator("#model-options .model-reselect").count(), 0);
   const highEffort = page.locator('#model-options [data-effort="high"]');
   await highEffort.click();
@@ -444,7 +448,7 @@ test("Web switches engines, queues and retries turns, and reopens one conversati
   assert.equal(firstRequest.postDataJSON().provider, "codex");
   await page.locator("#models").click();
   await page.locator('.model-engine-choice[data-engine="claude"]').click();
-  await page.locator("#model-options .model-select").selectOption({label: "Claude Sonnet 4.6"});
+  await chooseModel("Claude Sonnet 4.6");
   await page.locator("#live").getByText(firstPrompt, {exact: true}).waitFor();
   firstTurn.resolve();
   await page.locator("#live .approval").waitFor();

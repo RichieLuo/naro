@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use super::{ComposerDraft, HistoryError, RemoteClient, RunCommand, SendFailure};
 use crate::{
     engine::{
@@ -6,11 +8,27 @@ use crate::{
     },
     service::{
         AttentionRead, CliImportCandidate, CliImportReport, CliImportScanResult,
-        ConversationOccurrencesResponse, ConversationPatch, ConversationSearchResponse,
+        ConversationOccurrencesResponse, ConversationPatch, ConversationSearchResponse, ConversationSearchScope,
         NaroConversation, NaroProject, PermissionTarget, ProjectPatch, RunSummary, SendMode,
         Service, SessionAttention, WorkspaceSnapshot,
     },
 };
+
+impl WorkspaceSnapshot {
+    pub(super) fn retain_cached_archive(
+        &mut self,
+        projects: &mut Vec<NaroProject>,
+        conversations: &mut Vec<NaroConversation>,
+    ) {
+        let returned_projects: HashSet<_> = self.projects.iter().map(|row| &row.id).collect();
+        projects.retain(|row| row.archived && !returned_projects.contains(&row.id));
+        self.projects.append(projects);
+
+        let returned_conversations: HashSet<_> = self.conversations.iter().map(|row| &row.id).collect();
+        conversations.retain(|row| row.archived && !returned_conversations.contains(&row.id));
+        self.conversations.append(conversations);
+    }
+}
 
 pub(super) enum Workspace {
     Local(Service),
@@ -303,11 +321,11 @@ impl Workspace {
     pub fn search_conversations(
         &self,
         query: &str,
-        archived: bool,
+        scope: ConversationSearchScope,
     ) -> Result<ConversationSearchResponse, String> {
         match self {
-            Self::Local(service) => service.search_conversations(query, archived, 50),
-            Self::Remote(remote) => remote.search_conversations(query, archived),
+            Self::Local(service) => service.search_conversations(query, scope, 50),
+            Self::Remote(remote) => remote.search_conversations(query, scope),
         }
     }
 

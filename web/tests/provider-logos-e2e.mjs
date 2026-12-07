@@ -25,7 +25,8 @@ const server = createServer(async (req, res) => {
       "/api/activity": {running: [], finished: [], attention: [{provider: "claude", conversation_id: "unlisted", run_id: "unlisted-run", title: "Needs attention", unread_reply: "unlisted-run"}]},
     };
     res.setHeader("Content-Type", "application/json");
-    res.end(JSON.stringify(data[pathname] ?? {}));
+    const catalog = {models: [{id: "logo-model", label: "Logo model"}], default_model: "logo-model"};
+    res.end(JSON.stringify(data[pathname] ?? (pathname.startsWith("/api/models/") ? catalog : {})));
     return;
   }
   try {
@@ -43,9 +44,91 @@ const browser = await chromium.launch({channel: "chrome"});
 try {
   for (const width of [390, 1280]) {
     const page = await browser.newPage({viewport: {width, height: 844}});
+    await page.addInitScript(() => localStorage.setItem("narolink.sidebar-pins:v1:/:conversations", '["codex"]'));
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
     await page.goto(origin);
+    const providers = ["codex", "claude", "antigravity"];
+    async function checkMarks(scope, expected) {
+      const logos = scope.locator("img.provider-logo");
+      await logos.first().waitFor();
+      assert.deepEqual(await logos.evaluateAll(items => items.map(item => item.dataset.provider)), expected);
+      for (const logo of await logos.all()) {
+        await logo.evaluate(image => image.decode());
+        assert.equal(await logo.getAttribute("aria-hidden"), "true");
+      }
+    }
+    async function checkEngineChoices(scope) {
+      const choices = await scope.locator("button").evaluateAll(buttons => buttons.map(button => {
+        const name = [...button.childNodes].find(node => node.nodeType === Node.TEXT_NODE && node.textContent.trim());
+        const range = document.createRange();
+        range.selectNodeContents(name);
+        const label = range.getBoundingClientRect();
+        const bounds = button.getBoundingClientRect();
+        return {
+          name: name.textContent,
+          width: bounds.width,
+          fits: range.getClientRects().length === 1 && label.left >= bounds.left && label.right <= bounds.right,
+        };
+      }));
+      assert.deepEqual(choices.map(choice => choice.name), ["Codex", "Claude Code", "Antigravity"]);
+      assert.ok(choices.every(choice => choice.fits), JSON.stringify(choices));
+      assert.ok(choices.every(choice => Math.abs(choice.width - choices[0].width) <= 1));
+    }
+    const greetings = [
+      "想让什么跑起来？", "来，把点子做成第一版。", "卡住了？一起看看。",
+      "给我一句话，我们开工。", "有个大胆的想法？说来听听。",
+      "这次想从哪儿落笔？", "最棘手的是哪一块？", "遇到报错了？从第一行看起。",
+      "哪段代码值得再读一遍？", "换个写法试试？", "有张草图？一起做成原型。",
+      "哪一步慢了？一起找原因。", "哪件重复的事可以自动做？", "先试个最小的办法。",
+      "把需求摊开，我们理一理。", "要不要先写个测试？", "从你最想改的那处开始。",
+      "想给项目添点什么？", "有个猜想？来验证一下。", "把没做完的接着做吧。",
+    ];
+    const welcome = page.locator("#welcome-greeting");
+    await welcome.getByText(greetings[0], {exact: true}).waitFor();
+    assert.equal(await page.locator("#new-view button, #new-view input").count(), 0);
+    for (const greeting of [...greetings.slice(1), greetings[0]]) {
+      await page.locator(width === 390 ? "#quick-new" : "#new-chat").click();
+      await welcome.getByText(greeting, {exact: true}).waitFor();
+    }
+    await page.locator("#prompt").fill("Keep this draft");
+    await page.locator("#compose-action").click();
+    await page.locator("#draft-directory[open]").waitFor();
+    await page.locator("#project-select").click();
+    await page.locator('#picker-options [value="project:project"]').click();
+    await page.locator("#draft-directory-close").click();
+    assert.equal(await page.locator("#prompt").inputValue(), "Keep this draft");
+    assert.equal(await welcome.textContent(), greetings[0]);
+    await page.locator("#compose-tools").click();
+    await page.locator("#open-draft-directory").click();
+    assert.equal(await page.locator("#project-value").textContent(), "Naro");
+    await page.locator("#draft-directory-close").click();
+    assert.equal(await page.locator("#models .provider-logo").count(), 0);
+    await page.locator("#models").click();
+    const engines = page.locator("#model-options .model-engine-list");
+    await checkMarks(engines, providers);
+    const claude = engines.getByRole("button", {name: "Claude Code", exact: true});
+    await claude.click();
+    assert.equal(await claude.getAttribute("aria-pressed"), "true");
+    await checkEngineChoices(engines);
+    const conversationModel = page.locator("#conversation-model-choice");
+    await conversationModel.getByText("Logo model").waitFor();
+    await conversationModel.click();
+    const conversationModels = page.locator("#conversation-model-choice-options");
+    await conversationModels.getByRole("option", {name: "Logo model"}).waitFor();
+    assert.equal(await conversationModel.locator(".provider-logo").count(), 0);
+    assert.equal(await conversationModels.locator(".provider-logo").count(), 0);
+    await conversationModel.press("Escape");
+    await page.locator("#models").click();
+    await page.route("**/api/runs", route => route.request().method() === "POST"
+      ? route.fulfill({status: 400, json: {error: "Fixture stopped the submission"}}) : route.continue());
+    const outgoing = page.waitForRequest(request => request.method() === "POST" && request.url().endsWith("/api/runs"));
+    await page.locator("#compose-action").click();
+    const submitted = (await outgoing).postDataJSON();
+    assert.equal(submitted.prompt, "Keep this draft");
+    assert.equal(submitted.provider, "claude");
+    assert.equal(submitted.cwd, "/workspace");
+    assert.equal(submitted.project_id, "project");
     if (width === 390) await page.locator("#open-drawer").click();
     const row = title => page.locator("#session-list .session").filter({hasText: title});
     for (const session of conversations) {
@@ -62,8 +145,8 @@ try {
         await logo.evaluate(image => image.decode());
         assert.deepEqual(await logo.evaluate(image => [image.naturalWidth, image.naturalHeight]), [96, 96]);
         const bounds = await logo.boundingBox();
-        assert.equal(bounds.width, 14);
-        assert.equal(bounds.height, 14);
+        assert.ok(Math.abs(bounds.width - 14) < 0.1);
+        assert.ok(Math.abs(bounds.height - 14) < 0.1);
         const titleBounds = await item.locator("strong").boundingBox();
         assert.ok(bounds.y > titleBounds.y + titleBounds.height, "Logo occupies the subtitle line");
       }
@@ -73,6 +156,25 @@ try {
     await attention.locator('img[data-provider="claude"]').waitFor();
     assert.ok((await attention.getAttribute("aria-label")).includes("Claude Code"));
     assert.equal(await row(conversations[0].title).locator(".session-pin").count(), 1);
+    await page.locator("#open-settings").click();
+    const defaultEngine = page.getByRole("combobox", {name: "默认引擎"});
+    await defaultEngine.press("ArrowDown");
+    const options = page.locator("#default-session-engine-options");
+    await checkMarks(options, providers);
+    assert.equal(await options.getByRole("option", {name: "自动选择"}).locator(".provider-logo").count(), 0);
+    await defaultEngine.press("End");
+    await defaultEngine.press("Enter");
+    await checkMarks(defaultEngine, ["antigravity"]);
+    await page.locator("#default-session-model").click();
+    await checkMarks(page.locator("#default-session-model-panel .model-engine-list"), providers);
+    const defaultModel = page.locator("#default-session-model-choice");
+    const defaultModels = page.locator("#default-session-model-choice-options");
+    await defaultModels.locator('[data-value="logo-model"]').waitFor({state: "attached"});
+    await defaultModel.click();
+    await defaultModels.getByRole("option", {name: "Logo model"}).click();
+    assert.equal(await defaultModel.locator(".provider-logo").count(), 0);
+    assert.equal(await defaultModels.locator(".provider-logo").count(), 0);
+    await page.locator(width === 390 ? "#back-settings" : "#settings-close").click();
     for (const theme of ["dark", "light"]) {
       await page.evaluate(theme => window.naroAppearance.set(theme), theme);
       for (const provider of ["codex", "claude", "antigravity"]) {
@@ -91,9 +193,15 @@ try {
       assert.equal(await page.evaluate(async logo => (await fetch(`/providers/${logo}.png`)).ok, logo), true);
     }
     await page.context().setOffline(false);
+    await page.goto(origin + "/#quota");
+    const quotaEngines = page.locator("#quota-engines");
+    await checkMarks(quotaEngines, providers);
+    await quotaEngines.getByRole("button", {name: "Claude Code", exact: true}).click();
+    await quotaEngines.locator('[value="claude"][aria-pressed="true"]').waitFor();
+    await checkEngineChoices(quotaEngines);
     assert.deepEqual(errors, []);
     await page.close();
-    console.log(`Chrome ${width}px: provider logos, linked providers, dates, themes, accessibility, CSP and offline cache passed`);
+    console.log(`Chrome ${width}px: greeting rotation, draft directory, engine switch, provider logos and offline cache passed`);
   }
 } finally {
   await browser.close();

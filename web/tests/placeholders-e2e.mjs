@@ -54,7 +54,7 @@ const server = createServer(async (req, res) => {
 });
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 const origin = `http://127.0.0.1:${server.address().port}`;
-const colors = {light: {placeholder: "rgb(108, 108, 108)", ink: "rgb(17, 22, 29)"},
+const colors = {light: {placeholder: "rgb(110, 110, 117)", ink: "rgb(11, 11, 12)"},
   dark: {placeholder: "rgb(139, 139, 139)", ink: "rgb(235, 235, 235)"}};
 
 async function verifyInputs(page, theme) {
@@ -92,14 +92,14 @@ async function verifyThemes(page) {
     await verifyInputs(page, theme);
   }
 }
-async function expectColor(locator, expected) {
-  const color = await locator.evaluate(async (node, expected) => {
+async function expectColor(locator, expected, property = "color") {
+  const color = await locator.evaluate(async (node, {expected, property}) => {
     const deadline = performance.now() + 2000;
-    while (getComputedStyle(node).color !== expected && performance.now() < deadline) {
+    while (getComputedStyle(node)[property] !== expected && performance.now() < deadline) {
       await new Promise(requestAnimationFrame);
     }
-    return getComputedStyle(node).color;
-  }, expected);
+    return getComputedStyle(node)[property];
+  }, {expected, property});
   assert.equal(color, expected);
 }
 async function verifyPaletteContrast(page) {
@@ -129,6 +129,8 @@ async function verifyApplication(browser, width) {
     await page.goto(origin);
     await page.locator("#workspace").waitFor();
     assert.equal(await page.locator("[contenteditable=true]").count(), 0);
+    await page.locator("#compose-tools").click();
+    await page.locator("#open-draft-directory").click();
     for (const theme of ["light", "dark"]) {
       await setTheme(page, theme);
       await verifyInputs(page, theme);
@@ -147,6 +149,7 @@ async function verifyApplication(browser, width) {
       await setTheme(page, theme);
       await expectColor(page.locator("#project-value"), colors[theme].ink);
     }
+    await page.locator("#draft-directory-close").click();
     await page.locator("#git-toggle").click();
     await page.locator(".git-commit-input").waitFor();
     await verifyThemes(page);
@@ -167,23 +170,27 @@ async function verifyApplication(browser, width) {
     await page.locator("#device-close").click();
     await page.locator(".session").filter({hasText: conversation.title}).click();
     await page.locator("#models").click();
-    const select = page.locator("#model-options .model-select");
-    await select.locator("option[data-placeholder]").waitFor({state: "attached"});
+    const model = page.locator("#conversation-model-choice");
+    await model.and(page.locator("[data-placeholder]")).waitFor();
+    const option = page.locator("#conversation-model-choice-options").getByRole("option", {name: "Test model", exact: true});
     for (const theme of ["light", "dark"]) {
       await setTheme(page, theme);
-      await expectColor(select, colors[theme].placeholder);
-      assert.equal(await select.evaluate(node => getComputedStyle(node).backgroundColor),
-        theme === "dark" ? "rgb(26, 26, 26)" : "rgb(255, 255, 255)");
-      await expectColor(select.locator('option[value="test-model"]'), colors[theme].ink);
+      await expectColor(model, colors[theme].placeholder);
+      await expectColor(model, theme === "dark" ? "rgb(18, 18, 18)" : "rgb(251, 251, 252)", "backgroundColor");
+      await model.click();
+      await expectColor(option, colors[theme].ink);
+      await model.press("Escape");
     }
-    await select.selectOption("test-model");
+    await model.click();
+    await option.click();
     // A real selection immediately returns to the normal text color.
     for (const theme of ["light", "dark"]) {
       await setTheme(page, theme);
-      await expectColor(select, colors[theme].ink);
+      await expectColor(model, colors[theme].ink);
     }
     await page.locator(".routing-configure").click();
-    await page.locator(".routing-model-select option[data-placeholder]").waitFor({state: "attached"});
+    const routingModel = page.locator(".routing-model-select[data-placeholder]");
+    await routingModel.waitFor();
     await page.locator(".routing-intent-select").selectOption("__new_custom__");
     await page.locator(".routing-custom-label").waitFor();
     for (const theme of ["light", "dark"]) {
@@ -194,9 +201,10 @@ async function verifyApplication(browser, width) {
       await expectColor(page.locator("#routing-classifier-model"), colors[theme].ink);
       await expectColor(page.locator("#routing-timeout"), colors[theme].ink);
     }
-    await page.locator(".routing-model-select").selectOption("codex::test-model");
+    await routingModel.click();
+    await page.locator('#routing-rule-model-0-options [data-value="codex::test-model"]').click();
     await expectColor(page.locator(".routing-model-select"), colors.dark.ink);
-    await page.locator("#routing-cancel").click();
+    await page.locator("#routing-done").click();
     await page.locator("#models").click();
     await page.locator("#prompt").fill(run.prompt);
     await page.locator("#compose-action").click();

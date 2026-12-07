@@ -41,6 +41,7 @@ pub(super) enum TokenGrant {
 }
 
 pub(super) struct Inner {
+    pub browser: crate::browser_bridge::Bridge,
     pub service: Service,
     pub store: Mutex<Store>,
     pub changed: Condvar,
@@ -160,6 +161,7 @@ impl Orchestrator {
         let worktrees_dir = dir.join("worktrees");
         let host = Self(Arc::new(Inner {
             service,
+            browser: Default::default(),
             store: Mutex::new(store),
             changed: Condvar::new(),
             tokens: Mutex::new(HashMap::new()),
@@ -171,6 +173,14 @@ impl Orchestrator {
         }));
         host.start_background_loops();
         Ok(host)
+    }
+
+    pub fn browser(&self) -> &crate::browser_bridge::Bridge {
+        &self.0.browser
+    }
+
+    pub fn browser_endpoint(&self) -> &str {
+        &self.0.endpoint
     }
 
     pub fn downgrade(&self) -> WeakOrchestrator {
@@ -396,6 +406,9 @@ impl Orchestrator {
 
     /// Handle MCP tool calls from either a Coordinator or a Worker.
     pub fn call_tool(&self, token: &str, name: &str, args: Value) -> Result<Value, String> {
+        if let Some(op) = crate::browser_bridge::operation(name) {
+            return self.browser().tool(token, op, args);
+        }
         let grant = self
             .0
             .tokens

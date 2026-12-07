@@ -439,12 +439,13 @@ impl Desktop {
                         self.save_current_routing_group(ctx);
                     }
                 }
-                Update::Workspace(epoch, result) if epoch == self.catalog_epoch => {
+                Update::Workspace(epoch, includes_archived, result)
+                    if epoch == self.catalog_epoch =>
+                {
                     self.workspace_loading = false;
                     match result {
-                        Ok(snapshot) => {
+                        Ok(mut snapshot) => {
                             self.workspace_error = None;
-                            self.projects = snapshot.projects;
                             if !self.view.busy()
                                 && let Some(id) = &self.view.id
                                 && let Some(conv) =
@@ -453,10 +454,29 @@ impl Desktop {
                                 self.view.title = Some(conv.title.clone());
                                 self.view.session = Some(conv.clone());
                             }
+                            if !includes_archived {
+                                snapshot.retain_cached_archive(
+                                    &mut self.projects,
+                                    &mut self.conversations,
+                                );
+                            }
+                            self.workspace_projects_loaded = true;
+                            self.workspace_archive_loaded |= includes_archived;
+                            self.projects = snapshot.projects;
                             self.conversations = snapshot.conversations;
+                            self.merge_confirmed_local_conversations();
+                            self.conversation_search.query.clear();
                         }
                         Err(error) => {
-                            self.workspace_error = Some(error);
+                            if collaboration::is_access_denied(&error) {
+                                self.projects.clear();
+                                self.conversations.clear();
+                                self.workspace_projects_loaded = false;
+                                self.workspace_archive_loaded = false;
+                            }
+                            if self.workspace_manual_refresh || !self.workspace_list_loaded() {
+                                self.workspace_error = Some(error);
+                            }
                         }
                     }
                 }
@@ -489,6 +509,11 @@ impl Desktop {
                 }
                 Update::ProjectDeleted(serial, project_id, result) => {
                     self.action_pending = false;
+                    if result.is_ok() {
+                        self.projects.retain(|project| project.id != project_id);
+                        self.conversations
+                            .retain(|conv| conv.project_id != project_id);
+                    }
                     if let Some(dialog) = &mut self.action_dialog
                         && dialog.id == serial
                     {
@@ -525,73 +550,82 @@ impl Desktop {
                         }
                     }
                 }
-                Update::ConversationUpdated(serial, result) => {
+                Update::ConversationUpdated(serial, archiving, result) => {
                     self.action_pending = false;
-                    let updated_id = result.as_ref().ok().map(|c| c.id.clone());
-                    let updated_title = result.as_ref().ok().map(|c| c.title.clone());
-                    let is_archived = result.as_ref().ok().is_some_and(|c| c.archived);
-                    if let Some(dialog) = &mut self.action_dialog
-                        && dialog.id == serial
-                    {
-                        dialog.pending = false;
-                        match result {
-                            Ok(conv) => {
-                                if self.view.id.as_deref() == Some(conv.id.as_str()) {
-                                    self.view.title = Some(conv.title.clone());
-                                    self.view.session = Some(conv);
-                                }
+                    let dialog = self
+                        .action_dialog
+                        .as_mut()
+                        .filter(|dialog| dialog.id == serial);
+                    match result {
+                        Ok(conv) => {
+                            if dialog.is_some() {
                                 self.action_dialog = None;
-                                self.refresh_inventory(ctx, true);
                             }
-                            Err(error) => dialog.error = Some(error),
-                        }
-                    } else {
-                        match result {
-                            Ok(conv) => {
-                                if self.view.id.as_deref() == Some(conv.id.as_str()) {
-                                    if is_archived {
-                                        self.new_view(ctx, None, None);
-                                    } else {
-                                        self.view.title = updated_title;
-                                        self.view.session = Some(conv);
-                                    }
+                            if self.view.id.as_deref() == Some(conv.id.as_str()) {
+                                self.view.title = Some(conv.title.clone());
+                                self.view.session = Some(conv.clone());
+                                if archiving {
+                                    self.new_view(
+                                        ctx,
+                                        Some(conv.cwd.clone()),
+                                        Some(conv.project_id.clone()),
+                                    );
                                 }
-                                self.refresh_inventory(ctx, true);
                             }
-                            Err(error) => self.note = Some(error),
+                            if conv.archived {
+                                self.attention.retain(|entry| entry.conversation_id != conv.id);
+                            }
+                            if let Some(row) =
+                                self.conversations.iter_mut().find(|row| row.id == conv.id)
+                            {
+                                *row = conv;
+                            } else {
+                                self.conversations.push(conv);
+                            }
+                            self.refresh_inventory(ctx, true);
                         }
+                        Err(error) => match dialog {
+                            Some(dialog) => {
+                                dialog.pending = false;
+                                dialog.error = Some(error);
+                            }
+                            None => self.note = Some(error),
+                        },
                     }
-                    let _ = updated_id;
                 }
                 Update::ConversationDeleted(serial, conv_id, result) => {
                     self.action_pending = false;
-                    let deleted = result.is_ok();
-                    if let Some(dialog) = &mut self.action_dialog
-                        && dialog.id == serial
-                    {
-                        dialog.pending = false;
-                        match result {
-                            Ok(()) => {
+                    let dialog = self
+                        .action_dialog
+                        .as_mut()
+                        .filter(|dialog| dialog.id == serial);
+                    match result {
+                        Ok(()) => {
+                            if dialog.is_some() {
                                 self.action_dialog = None;
-                                if self.view.id.as_deref() == Some(conv_id.as_str()) {
-                                    self.new_view(ctx, None, None);
-                                }
-                                self.refresh_inventory(ctx, true);
                             }
-                            Err(error) => dialog.error = Some(error),
+                            if self.view.id.as_deref() == Some(conv_id.as_str()) {
+                                self.new_view(ctx, None, self.view.project_id.clone());
+                            }
+                            self.conversations.retain(|conv| conv.id != conv_id);
+                            self.attention.retain(|entry| entry.conversation_id != conv_id);
+                            let workspace = self.model_catalog_scope();
+                            self.local_conversations.retain(|_, local| {
+                                local.scope != workspace
+                                    || local.view.id.as_deref() != Some(conv_id.as_str())
+                            });
+                            let scope = self.conversation_layout_scope();
+                            self.conversation_preferences.forget_layout(&scope, &conv_id);
+                            self.files.forget_conversation(&conv_id);
+                            self.refresh_inventory(ctx, true);
                         }
-                    } else if let Err(error) = result {
-                        self.note = Some(error);
-                    } else {
-                        if self.view.id.as_deref() == Some(conv_id.as_str()) {
-                            self.new_view(ctx, None, None);
-                        }
-                        self.refresh_inventory(ctx, true);
-                    }
-                    if deleted {
-                        let scope = self.conversation_layout_scope();
-                        self.conversation_preferences.forget_layout(&scope, &conv_id);
-                        self.files.forget_conversation(&conv_id);
+                        Err(error) => match dialog {
+                            Some(dialog) => {
+                                dialog.pending = false;
+                                dialog.error = Some(error);
+                            }
+                            None => self.note = Some(error),
+                        },
                     }
                 }
                 Update::CliImportScanned(serial, provider, result) => {
@@ -647,7 +681,10 @@ impl Desktop {
                 {
                     self.conversation_search.pending = false;
                     match result {
-                        Ok(response) => {
+                        Ok(mut response) => {
+                            if self.sidebar_archived {
+                                response.hits.retain(|hit| hit.conversation.archived);
+                            }
                             self.conversation_search.hits = response.hits;
                             self.conversation_search.error = None;
                         }
@@ -865,6 +902,23 @@ impl Desktop {
         let scope = self.model_catalog_scope();
         for run in activity.running.iter().chain(&activity.finished) {
             self.conversation_preferences.associate_session(&scope, run);
+            if let Some((provider, options)) = self.view.observe_local_submission(run) {
+                let key = OutgoingConversation::for_run(scope.clone(), run);
+                self.conversation_preferences
+                    .remember_submission(&key, provider, &options);
+                self.reset_snapshot_poll();
+            }
+            for local in self
+                .local_conversations
+                .values_mut()
+                .filter(|local| local.scope == scope)
+            {
+                if let Some((provider, options)) = local.view.observe_local_submission(run) {
+                    let key = OutgoingConversation::for_run(scope.clone(), run);
+                    self.conversation_preferences
+                        .remember_submission(&key, provider, &options);
+                }
+            }
         }
         let previous_reply = self
             .active_attention()

@@ -132,7 +132,12 @@ async function fixture(t, {seed = {}, hold = false, paired = true, online = true
 async function openModels(page) {
   if (!await page.locator("#model-panel").isVisible()) await page.locator("#models").click();
 }
-async function modelTexts(page) { return page.locator("#model-options .model-list-section .model-choice").allTextContents(); }
+const conversationChoices = "#conversation-model-choice-options";
+async function modelTexts(page) { return page.locator(conversationChoices + ' [role="option"]').allTextContents(); }
+async function chooseConversationModel(page, model) {
+  await page.locator("#conversation-model-choice").click();
+  await page.locator(conversationChoices + ' [data-value="' + model + '"]').click();
+}
 async function cached(page, id = "codex", scope = "/") {
   return page.evaluate(key => JSON.parse(localStorage.getItem(key)), cacheKey(id, scope));
 }
@@ -140,6 +145,202 @@ async function assertWarm(page) {
   assert.equal(await page.locator("#refresh-models").evaluate(node => node.classList.contains("is-spinning")), false);
   assert.doesNotMatch(await page.locator("#model-summary").textContent(), /正在读取/);
 }
+
+test("default session model applies to new chats on the configured computer", async t => {
+  const f = await fixture(t);
+  const {page} = f;
+  page.setDefaultTimeout(5_000);
+  const project = {id: "default-model-project", name: "Default model project", roots: ["/work"]};
+  const session = {id: "existing", title: "Existing conversation", last_provider: "codex",
+    last_model: "model-one", project_id: project.id, cwd: "/work"};
+  await page.route("**/api/workspace", route => route.fulfill({json: {projects: [project], conversations: [session]}}));
+  await page.route("**/api/conversations/existing*", route => route.fulfill({json: {
+    conversation: session, transcript: {model: "model-one", messages: [{role: "assistant", text: "Existing reply"}], revision: "1"},
+  }}));
+  await page.route("**/api/runs", route => route.fulfill({status: 400, json: {error: "Fixture stops after submission"}}));
+  await page.route("**/api/account", route => route.fulfill({json: {user_id: "model-test", devices: []}}));
+
+  await f.open();
+  await page.locator("#model-summary").filter({hasText: "Model One"}).waitFor();
+  await page.locator("#prompt").fill("Keep this draft");
+  await page.locator("#open-settings").click();
+  await page.locator("#default-session-model").click();
+  const picker = page.locator("#default-session-model-options");
+  const defaultModel = picker.getByRole("combobox", {name: "模型", exact: true});
+  const modelList = picker.getByRole("listbox", {name: "模型", exact: true});
+  await picker.locator('[data-engine="claude"]').click();
+  await page.locator("#refresh-default-models:enabled").waitFor();
+  await defaultModel.press("ArrowDown");
+  const modelTwo = modelList.getByRole("option", {name: "Model Two", exact: true});
+  await modelTwo.waitFor();
+  assert.equal(await modelList.getByRole("option", {name: "自动选择"}).getAttribute("aria-selected"), "true");
+  assert.equal(await modelList.evaluate(list => list.offsetWidth), await defaultModel.evaluate(button => button.offsetWidth));
+  await defaultModel.press("End");
+  await defaultModel.press("Enter");
+  assert.equal(await defaultModel.getAttribute("aria-expanded"), "false");
+  assert.equal(await defaultModel.locator("span[id]").textContent(), "Model Two");
+  await picker.locator('[data-effort="high"]').click();
+  assert.equal(await page.locator("#default-session-engine-value").textContent(), "自动选择");
+  assert.equal(await picker.getByRole("button", {name: "使用默认强度"}).count(), 0);
+  await picker.locator('[data-engine="codex"]').click();
+  await page.locator("#refresh-default-models:enabled").waitFor();
+  await defaultModel.click();
+  await modelList.getByRole("option", {name: "Model One", exact: true}).click();
+  const defaultEngine = page.getByRole("combobox", {name: "默认引擎"});
+  await defaultEngine.press("ArrowDown");
+  await defaultEngine.press("ArrowDown");
+  await defaultEngine.press("ArrowDown");
+  await defaultEngine.press("Enter");
+  assert.equal(await page.locator("#default-session-engine-value").textContent(), "Claude Code");
+  assert.equal(await defaultEngine.getAttribute("aria-expanded"), "false");
+  await picker.locator('[data-engine="claude"]').click();
+  await defaultModel.click();
+  assert.equal(await modelTwo.getAttribute("aria-selected"), "true");
+  await defaultModel.press("Escape");
+  assert.equal(await defaultModel.getAttribute("aria-expanded"), "false");
+  assert.equal(await defaultModel.locator("span[id]").textContent(), "Model Two");
+  assert.equal(await picker.locator('[data-effort="high"]').getAttribute("aria-pressed"), "true");
+  await page.locator("#settings-close").click();
+  assert.equal(await page.locator("#prompt").inputValue(), "Keep this draft");
+  assert.equal(await page.locator("#model-summary").textContent(), "Model One");
+
+  await page.getByRole("button", {name: "在 Default model project 新建会话"}).click();
+  assert.equal(await page.locator('#new-engines [aria-pressed="true"]').textContent(), "Claude Code");
+  assert.match(await page.locator("#model-summary").textContent(), /^Model Two/);
+  await page.locator("#new-engines").getByRole("button", {name: "Codex", exact: true}).click();
+  assert.equal(await page.locator("#model-summary").textContent(), "Model One");
+  await page.locator("#new-engines").getByRole("button", {name: "Claude Code", exact: true}).click();
+  await page.locator("#prompt").fill("Start with the saved model");
+  const request = page.waitForRequest(req => req.method() === "POST" && req.url().endsWith("/api/runs"));
+  await page.locator("#compose-action").click();
+  const body = (await request).postDataJSON();
+  assert.equal(body.provider, "claude");
+  assert.equal(body.model, "model-two");
+  assert.equal(body.reasoning_effort, "high");
+  assert.equal(body.project_id, project.id);
+  await page.getByText("Fixture stops after submission", {exact: true}).last().waitFor();
+
+  await openModels(page);
+  const conversationModel = page.locator("#conversation-model-choice");
+  const conversationList = page.locator(conversationChoices);
+  await conversationModel.press("ArrowDown");
+  assert.equal(await conversationList.locator('[aria-selected="true"]').textContent(), "Model Two");
+  assert.equal(await conversationList.getByRole("option", {name: "自动选择"}).count(), 0);
+  assert.equal(await conversationList.evaluate(list => list.offsetWidth), await conversationModel.evaluate(button => button.offsetWidth));
+  await conversationModel.press("Escape");
+  assert.equal(await conversationList.isVisible(), false);
+  assert.equal(await page.locator("#model-panel").isVisible(), true);
+  await conversationModel.press("ArrowDown");
+  await conversationModel.press("Home");
+  await conversationModel.press("Enter");
+  assert.equal(await conversationList.isVisible(), false);
+  assert.equal(await conversationModel.evaluate(button => button === document.activeElement), true);
+  assert.equal(await page.locator("#model-summary").textContent(), "Model One");
+  await page.locator("#new-chat").click();
+  assert.match(await page.locator("#model-summary").textContent(), /^Model Two/);
+
+  await page.locator(".session").filter({hasText: session.title}).click();
+  await page.getByText("Existing reply").waitFor();
+  assert.equal(await page.locator("#model-summary").textContent(), "Model One");
+
+  await f.open(otherScope);
+  await page.locator("#model-summary").filter({hasText: "Model One"}).waitFor();
+  await f.open();
+  await page.locator("#model-summary").filter({hasText: "Model Two"}).waitFor();
+
+  await page.setViewportSize({width: 390, height: 840});
+  await page.locator("#open-drawer").click();
+  await page.locator("#open-settings").click();
+  await page.locator("#default-session-model").click();
+  await picker.locator('[data-engine="claude"]').click();
+  await page.locator("#refresh-default-models:enabled").waitFor();
+  await defaultModel.click();
+  await modelList.getByRole("option", {name: "自动选择"}).click();
+  assert.equal(await page.locator("#default-session-engine-value").textContent(), "Claude Code");
+  await defaultEngine.click();
+  await page.locator("#default-session-engine-automatic").click();
+  assert.equal(await page.locator("#default-session-engine-value").textContent(), "自动选择");
+  await page.locator("#back-settings").click();
+  await f.open();
+  await page.locator("#model-summary").filter({hasText: "Model One"}).waitFor();
+  await openModels(page);
+  await chooseConversationModel(page, "model-two");
+  assert.match(await page.locator("#model-summary").textContent(), /^Model Two/);
+  const extraModels = Array.from({length: 12}, (_, index) => ({id: "extra-" + index, label: "Extra " + index}));
+  f.catalogs.set(cacheKey("codex"), {...catalog, models: [...catalog.models, ...extraModels]});
+  await page.locator("#refresh-models").click();
+  await conversationList.locator('[data-value="extra-11"]').waitFor({state: "attached"});
+  await conversationModel.click();
+  assert.equal(await conversationList.evaluate(list => list.scrollHeight > list.clientHeight), true);
+  await conversationModel.press("End");
+  await conversationModel.press("Enter");
+  assert.equal(await page.locator("#model-summary").textContent(), "Extra 11");
+});
+
+test("composer uses the slider color by default and remembers text display", async t => {
+  const f = await fixture(t);
+  const {page} = f;
+  page.setDefaultTimeout(5_000);
+  const paletteTiers = [
+    ["xhigh", "#8e2be4"],
+    ["max", "#af2deb"],
+    ["ultra", "#e87518"],
+    ["ultracode", "#df3859"],
+  ];
+  const [modelOne, modelTwo] = catalog.models;
+  f.catalogs.set(cacheKey("codex"), {...catalog, models: [modelOne, {
+    ...modelTwo,
+    reasoning_efforts: [...modelTwo.reasoning_efforts, ...paletteTiers.map(([id]) => ({id, label: id}))],
+  }]});
+  await f.open();
+  await openModels(page);
+  await chooseConversationModel(page, "model-two");
+  const chat = page.locator("#chat-page");
+  const summary = page.locator("#model-summary");
+  const low = page.locator('[data-effort="low"][aria-pressed="true"]');
+  await low.waitFor();
+  assert.equal(await summary.textContent(), "Model Two");
+  const waveColor = () => chat.evaluate(node => node.style.getPropertyValue("--composer-effort"));
+  const sliderColor = () => page.locator(".effort-control").evaluate(node =>
+    node.parentElement.style.getPropertyValue("--effort-color"));
+  const composerFill = () => page.locator("#composer").evaluate(node => getComputedStyle(node).backgroundColor);
+  assert.equal(await waveColor(), "#21a78d");
+  assert.equal(await waveColor(), await sliderColor());
+  const surface = await composerFill();
+  assert.match(surface, /^rgb\(/, "the wave must stay outside the opaque composer");
+
+  for (const [id, expectedColor] of [["high", "#6450d6"], ...paletteTiers]) {
+    await page.locator(`[data-effort="${id}"]`).click();
+    await page.locator(`[data-effort="${id}"][aria-pressed="true"]`).waitFor();
+    assert.equal(await waveColor(), expectedColor, id);
+    assert.equal(await sliderColor(), expectedColor, id);
+    assert.equal(await composerFill(), surface);
+  }
+
+  const crests = chat.locator(".composer-effort-wave > span");
+  const periods = await crests.evaluateAll(nodes => nodes.map(node => parseFloat(getComputedStyle(node).animationDuration)));
+  assert.equal(new Set(periods).size, 3);
+  assert.ok(periods.every(period => period >= 40));
+  await page.emulateMedia({reducedMotion: "reduce"});
+  const motion = await crests.evaluateAll(nodes => nodes.map(node => getComputedStyle(node).animationName));
+  assert.deepEqual(motion, ["none", "none", "none"]);
+  assert.ok(await chat.locator(".composer-effort-wave").isVisible());
+
+  await page.locator("#open-settings").click();
+  await page.locator("#effort-display").click();
+  assert.equal(await page.locator("#effort-display-color").textContent(), "颜色");
+  assert.equal(await page.locator("#effort-display-text").textContent(), "文字");
+  await page.locator("#effort-display-text").click();
+  assert.match(await summary.textContent(), /^Model Two · .+$/);
+  assert.equal(await waveColor(), "");
+  assert.equal(await chat.evaluate(node => node.classList.contains("has-effort-wave")), false);
+  assert.equal(await composerFill(), surface);
+
+  await page.reload();
+  await summary.waitFor();
+  assert.match(await summary.textContent(), /^Model Two · .+$/);
+  assert.equal(await waveColor(), "");
+});
 
 test("same-engine model switches retain supported effort in the next turn", async t => {
   const conversation = {id: "effort-session", title: "Effort session", last_provider: "codex",
@@ -169,12 +370,11 @@ test("same-engine model switches retain supported effort in the next turn", asyn
   await f.page.locator(".session").filter({hasText: conversation.title}).click();
   await f.page.locator("#messages").getByText("Ready", {exact: true}).waitFor();
 
-  const select = f.page.locator("#model-options .model-select");
   await openModels(f.page);
   await f.page.locator('[data-effort="high"][aria-pressed="true"]').waitFor();
   for (const [model, selected, submitted] of [["model-b", "high", "high"], ["model-c", "low", null]]) {
     await openModels(f.page);
-    await select.selectOption(model);
+    await chooseConversationModel(f.page, model);
     await f.page.locator(`[data-effort="${selected}"][aria-pressed="true"]`).waitFor();
     await f.page.locator("#prompt").fill(`Continue with ${model}`);
     const request = f.page.waitForRequest(req => req.method() === "POST" && req.url().endsWith("/api/runs"));
@@ -287,9 +487,9 @@ test("cached restoration preserves model, effort and speed; identical results ke
   await f.page.reload();
   await f.page.locator("#workspace").waitFor({state: "visible"});
   await openModels(f.page);
-  await f.page.evaluate(() => { window.naroModelChoice = document.querySelector("#model-options .model-choice"); });
+  await f.page.evaluate(selector => { window.naroModelChoice = document.querySelector(selector + " [data-value]"); }, conversationChoices);
   await f.release("codex");
-  assert.equal(await f.page.evaluate(() => window.naroModelChoice === document.querySelector("#model-options .model-choice")), true,
+  assert.equal(await f.page.evaluate(selector => window.naroModelChoice === document.querySelector(selector + " [data-value]"), conversationChoices), true,
     "unchanged background comparison should not replace controls");
   await f.page.reload();
   await f.page.locator("#workspace").waitFor({state: "visible"});
@@ -309,12 +509,12 @@ test("warm startup errors are silent and keep the old catalog for this page run"
   await f.open();
   await openModels(f.page);
   await assertWarm(f.page);
-  await f.page.evaluate(() => { window.naroModelChoice = document.querySelector("#model-options .model-choice"); });
+  await f.page.evaluate(selector => { window.naroModelChoice = document.querySelector(selector + " [data-value]"); }, conversationChoices);
   await f.release("codex", {status: 500, data: {error: "catalog unavailable", online: false}});
   assert.deepEqual(await cached(f.page), catalog);
   assert.doesNotMatch(await f.page.locator("#model-options").textContent(), /catalog unavailable|正在读取/);
   assert.equal(await f.page.locator("#network-status").evaluate(node => node.classList.contains("offline")), false);
-  assert.equal(await f.page.evaluate(() => window.naroModelChoice === document.querySelector("#model-options .model-choice")), true);
+  assert.equal(await f.page.evaluate(selector => window.naroModelChoice === document.querySelector(selector + " [data-value]"), conversationChoices), true);
   await f.page.locator("#new-chat").click();
   await openModels(f.page);
   assert.equal(f.count("codex"), 1, "opens must not retry a warm failure");
@@ -351,17 +551,17 @@ test("manual refresh coalesces, keeps controls usable, updates models and hides 
   await f.open();
   await f.page.waitForFunction(key => localStorage.getItem(key), cacheKey("codex"));
   await openModels(f.page);
-  await f.page.getByRole("button", {name: "Model Two", exact: true}).click();
+  await chooseConversationModel(f.page, "model-two");
   await f.page.locator('[data-effort="high"]').click();
   await f.page.locator("#model-speed").click();
   await openModels(f.page);
   f.held.add("codex");
-  await f.page.evaluate(() => { window.naroModelChoice = document.querySelector("#model-options .model-choice"); });
+  await f.page.evaluate(selector => { window.naroModelChoice = document.querySelector(selector + " [data-value]"); }, conversationChoices);
   await f.page.locator("#refresh-models").click();
   await eventually(() => f.count("codex") === 2, "manual refresh");
   assert.equal(await f.page.locator("#refresh-models").isDisabled(), true);
   assert.equal(await f.page.locator("#refresh-models").evaluate(node => node.classList.contains("is-spinning")), true);
-  assert.equal(await f.page.evaluate(() => window.naroModelChoice === document.querySelector("#model-options .model-choice")), true);
+  assert.equal(await f.page.evaluate(selector => window.naroModelChoice === document.querySelector(selector + " [data-value]"), conversationChoices), true);
   assert.equal(await f.page.locator('[data-effort="high"]').isEnabled(), true);
   await f.page.locator('[data-effort="low"]').click();
   await f.page.locator("#models").click();
@@ -391,14 +591,14 @@ test("device/provider scopes do not mix; unpair discards catalogs and late in-fl
   }});
   await f.open();
   await openModels(f.page);
-  assert.deepEqual(await modelTexts(f.page), ["First device✓"]);
+  assert.deepEqual(await modelTexts(f.page), ["First device"]);
   await f.open(otherScope);
   await openModels(f.page);
-  assert.deepEqual(await modelTexts(f.page), ["Second device✓"]);
+  assert.deepEqual(await modelTexts(f.page), ["Second device"]);
   await f.page.locator("#models").click();
   await f.page.locator("#new-engines").getByRole("button", {name: "Claude Code", exact: true}).click();
   await openModels(f.page);
-  assert.deepEqual(await modelTexts(f.page), ["Second Claude✓"]);
+  assert.deepEqual(await modelTexts(f.page), ["Second Claude"]);
   await f.page.locator("#switch-device").click();
   await f.page.locator("#disconnect").click();
   await f.page.locator("#gate").waitFor({state: "visible"});
@@ -450,7 +650,7 @@ test("unavailable or invalid persistence cannot prevent a fresh catalog load", a
   });
   await f.open();
   await openModels(f.page);
-  await f.page.getByRole("button", {name: "Model One", exact: true}).waitFor();
+  await f.page.locator("#conversation-model-choice-value").filter({hasText: "Model One"}).waitFor();
   await assertWarm(f.page);
   await f.page.locator("#models").click();
   await openModels(f.page);

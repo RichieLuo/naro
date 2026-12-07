@@ -4,26 +4,20 @@ struct SessionActionsMenu: View {
     @Environment(\.naroLanguage) private var language
     @Environment(\.colorScheme) private var colorScheme
 
-    let client: NaroClient
     let inventory: SessionInventory
     let target: ConversationTarget
     let archived: Bool
     let busy: Bool
     let context: JSON?
-    let onSelect: (SessionChoice) -> Void
-    let onNew: (SessionDestination) -> Void
-    let onRename: (String) -> Void
-    let onArchiveChange: (Bool) -> Void
+    let onAction: (ConversationTarget, SessionActionKind, JSON) -> Void
     let onCommand: (String) -> Void
     let onSetup: () -> Void
-    let onRefresh: () -> Void
-    let onNotice: (String) -> Void
     var onWorkspace: (() -> Void)? = nil
 
     @State private var menuPresented = false
     @State private var pendingDestination: MenuDestination?
-    @State private var action: SessionActionKind?
-    @State private var loadedContext: JSON?
+    @State private var contextPresented = false
+    @State private var management = SessionManagement()
 
     private enum MenuDestination {
         case action(SessionActionKind)
@@ -31,11 +25,11 @@ struct SessionActionsMenu: View {
         case workspace
     }
 
-    private var unavailable: Bool { busy || inventory.isNativeBusy(target) }
+    private var unavailable: Bool { busy || inventory.isNativeBusy(target) || inventory.isMutating(target) }
     private var palette: NaroWorkspacePalette { NaroWorkspacePalette(colorScheme) }
 
     private var actions: [SessionActionKind] {
-        [.context, .rename, archived ? .unarchive : .archive, .delete]
+        [.context] + SessionActionKind.management(archived: archived)
     }
 
     private var advancedCount: Int {
@@ -57,17 +51,18 @@ struct SessionActionsMenu: View {
                         .presentationCornerRadius(28)
                         .presentationDragIndicator(.visible)
                 }
-                .sheet(item: $action) { kind in
-                    SessionActionSheet(
-                        kind: kind, client: client, target: target, busy: unavailable, context: loadedContext ?? context,
-                        onContext: { loadedContext = $0 }, onAction: finish, onCommand: onCommand
+                .sheet(isPresented: $contextPresented) {
+                    SessionContextSheet(
+                        context: context, canCompact: !unavailable && target.provider != "antigravity",
+                        onCommand: onCommand
                     )
                 }
+                .sessionManagementAlerts(management, onAction: performManagement)
                 .onChange(of: target.id) { _, _ in
                     menuPresented = false
                     pendingDestination = nil
-                    action = nil
-                    loadedContext = nil
+                    contextPresented = false
+                    management = SessionManagement()
                 }
         }
     }
@@ -185,43 +180,26 @@ struct SessionActionsMenu: View {
         let destination = pendingDestination
         pendingDestination = nil
         switch destination {
-        case .action(let kind): action = kind
+        case .action(let kind):
+            switch kind {
+            case .context: contextPresented = true
+            case .rename: management.beginRename(target)
+            case .delete: management.deletion = target
+            case .archive, .unarchive: performManagement(kind, for: target)
+            }
         case .setup: onSetup()
         case .workspace: onWorkspace?()
         case nil: break
         }
     }
 
-    private func finish(kind: SessionActionKind, payload: String?, result: JSON) async throws {
-        switch kind {
-        case .rename:
-            guard let payload else { return }
-            onRename(payload)
-            action = nil
-            onNotice(language("会话名称已更新"))
-            await inventory.refresh(force: true)
-        case .archive, .unarchive:
-            if kind == .archive {
-                onNew(SessionDestination(provider: target.provider, cwd: target.cwd, projectID: target.projectID))
-                onNotice(language("会话已归档", "Session archived", "セッションをアーカイブしました"))
-            } else {
-                onArchiveChange(false)
-                onNotice(language("会话已恢复", "Session restored", "セッションを復元しました"))
-            }
-            action = nil
-            await inventory.refresh(force: true)
-        case .delete:
-            onNew(SessionDestination(provider: target.provider, cwd: target.cwd, projectID: target.projectID))
-            action = nil
-            onNotice(language("会话已删除", "Conversation deleted", "会話を削除しました"))
-            await inventory.refresh(force: true)
-        case .context:
-            break
-        }
+    private func performManagement(_ kind: SessionActionKind, for session: ConversationTarget) {
+        guard !unavailable, session.id == target.id else { return }
+        management.perform(kind, target: session, inventory: inventory, onAction: onAction)
     }
 }
 
-private enum SessionActionKind: String, Identifiable {
+enum SessionActionKind: String, Identifiable {
     case context = "上下文用量"
     case rename = "重命名"
     case archive = "归档"
@@ -229,6 +207,10 @@ private enum SessionActionKind: String, Identifiable {
     case delete = "删除会话"
 
     var id: String { rawValue }
+
+    static func management(archived: Bool) -> [Self] {
+        [.rename, archived ? .unarchive : .archive, .delete]
+    }
 
     var icon: String {
         switch self {
@@ -241,84 +223,135 @@ private enum SessionActionKind: String, Identifiable {
     }
 }
 
-private struct SessionActionError: LocalizedError {
-    let message: String
-    var errorDescription: String? { message }
+@MainActor @Observable
+final class SessionManagement {
+    struct Failure {
+        let message: String
+        let rename: (target: ConversationTarget, draft: String)?
+    }
+
+    var renameTarget: ConversationTarget?
+    var name = ""
+    var deletion: ConversationTarget?
+    var problem: Failure?
+
+    var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    func beginRename(_ target: ConversationTarget, draft: String? = nil) {
+        name = String((draft ?? target.title).prefix(150))
+        renameTarget = target
+    }
+
+    func perform(
+        _ kind: SessionActionKind, target: ConversationTarget, inventory: SessionInventory,
+        onAction: @escaping (ConversationTarget, SessionActionKind, JSON) -> Void
+    ) {
+        let body: [String: JSON]?
+        let renameDraft = kind == .rename ? name : nil
+        switch kind {
+        case .rename:
+            guard !trimmedName.isEmpty else { return }
+            body = ["title": .text(trimmedName)]
+        case .archive, .unarchive: body = ["archived": .flag(kind == .archive)]
+        case .delete: body = nil
+        case .context: return
+        }
+        Task {
+            do {
+                let result = try await inventory.mutateSession(
+                    target, method: kind == .delete ? "DELETE" : "PATCH", body: body
+                )
+                onAction(target, kind, result)
+                await inventory.refresh(force: true)
+            } catch {
+                if !Task.isCancelled {
+                    problem = Failure(message: error.localizedDescription, rename: renameDraft.map { (target, $0) })
+                }
+            }
+        }
+    }
 }
 
-private struct SessionActionSheet: View {
+private struct SessionManagementAlerts: ViewModifier {
     @Environment(\.naroLanguage) private var language
-    @Environment(\.colorScheme) private var colorScheme
-    private var palette: NaroWorkspacePalette { NaroWorkspacePalette(colorScheme) }
+    let management: SessionManagement
+    let onAction: (SessionActionKind, ConversationTarget) -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .alert(language("重命名"), isPresented: Binding(
+                get: { management.renameTarget != nil }, set: { if !$0 { management.renameTarget = nil } }
+            ), presenting: management.renameTarget) { session in
+                TextField(language("会话名称"), text: Binding(
+                    get: { management.name }, set: { management.name = String($0.prefix(150)) }
+                ))
+                .accessibilityIdentifier("session.rename.title")
+                Button(language("取消"), role: .cancel) {}
+                Button(language("保存")) { onAction(.rename, session) }
+                    .disabled(management.trimmedName.isEmpty)
+            }
+            .alert(language("删除会话"), isPresented: Binding(
+                get: { management.deletion != nil }, set: { if !$0 { management.deletion = nil } }
+            ), presenting: management.deletion) { session in
+                Button(language("取消"), role: .cancel) {}
+                Button(language("确认删除"), role: .destructive) { onAction(.delete, session) }
+            } message: { session in
+                Text(language("「{title}」将从 Naro 中删除。")
+                    .replacingOccurrences(of: "{title}", with: session.title.isEmpty ? language("未命名会话") : session.title))
+            }
+            .alert(language("操作失败"), isPresented: Binding(
+                get: { management.problem != nil }, set: { if !$0 { management.problem = nil } }
+            ), presenting: management.problem) { problem in
+                Button(language("关闭"), role: .cancel) {}
+                if let rename = problem.rename {
+                    Button(language("重试")) { management.beginRename(rename.target, draft: rename.draft) }
+                }
+            } message: { problem in
+                Text(language(problem.message))
+            }
+    }
+}
+
+extension View {
+    func sessionManagementAlerts(
+        _ management: SessionManagement, onAction: @escaping (SessionActionKind, ConversationTarget) -> Void
+    ) -> some View {
+        modifier(SessionManagementAlerts(management: management, onAction: onAction))
+    }
+}
+
+private struct SessionContextSheet: View {
+    @Environment(\.naroLanguage) private var language
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.openURL) private var openURL
 
-    let kind: SessionActionKind
-    let client: NaroClient
-    let target: ConversationTarget
-    let busy: Bool
     let context: JSON?
-    let onContext: (JSON) -> Void
-    let onAction: (SessionActionKind, String?, JSON) async throws -> Void
+    let canCompact: Bool
     let onCommand: (String) -> Void
-
-    @State private var problem: String?
-    @State private var pending = false
-    @State private var name = ""
 
     var body: some View {
         NavigationStack {
             Form {
-                content
-                if let problem {
+                Section {
+                    usageRow("已用", "used")
+                    usageRow("上限", "limit")
+                    usageRow("剩余", "remaining")
+                } footer: {
+                    Text(language("最近一次引擎报告"))
+                }
+                if canCompact {
                     Section {
-                        Label(language(problem), systemImage: "exclamationmark.circle")
-                            .font(.callout)
-                            .foregroundStyle(.red)
-                            .textSelection(.enabled)
+                        Button(language("压缩上下文"), systemImage: "arrow.down.right.and.arrow.up.left") {
+                            dismiss()
+                            onCommand("/compact")
+                        }
                     }
                 }
-                if pending {
-                    Section { ProgressView(language("正在处理…")) }
-                }
             }
-            .navigationTitle(language(kind.rawValue))
+            .navigationTitle(language(SessionActionKind.context.rawValue))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(language("关闭")) { dismiss() }.disabled(pending)
-                }
-            }
-        }
-        .interactiveDismissDisabled(pending)
-        .task {
-            name = target.title
-        }
-    }
-
-    @ViewBuilder private var content: some View {
-        switch kind {
-        case .context: contextContent
-        case .rename: renameContent
-        case .archive, .unarchive, .delete: confirmationContent
-        }
-    }
-
-    private var activeContext: JSON? { context }
-
-    private var contextContent: some View {
-        Group {
-            Section {
-                usageRow("已用", "used")
-                usageRow("上限", "limit")
-                usageRow("剩余", "remaining")
-            } footer: {
-                Text(language("最近一次引擎报告"))
-            }
-            if !busy && target.provider != "antigravity" {
-                Section {
-                    Button(language("压缩上下文"), systemImage: "arrow.down.right.and.arrow.up.left") { stage("/compact") }
-                        .disabled(pending)
+                    Button(language("关闭")) { dismiss() }
                 }
             }
         }
@@ -326,95 +359,8 @@ private struct SessionActionSheet: View {
 
     private func usageRow(_ label: String, _ key: String) -> some View {
         LabeledContent(language(label)) {
-            Text(activeContext?[key].optionalInt?.formatted() ?? language("引擎未报告"))
+            Text(context?[key].optionalInt?.formatted() ?? language("引擎未报告"))
                 .monospacedDigit()
         }
-    }
-
-    private var renameContent: some View {
-        Group {
-            Section(language("会话名称")) {
-                TextField(
-                    language("会话名称"), text: $name,
-                    prompt: Text(language("会话名称")).foregroundColor(palette.placeholder)
-                )
-                    .foregroundStyle(palette.ink)
-                    .textInputAutocapitalization(.sentences)
-                    .submitLabel(.done)
-                    .onChange(of: name) { _, value in
-                        if value.count > 150 { name = String(value.prefix(150)) }
-                    }
-                    .accessibilityIdentifier("session.rename.title")
-            }
-            actionButton(language("保存"), disabled: name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
-                let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-                await submit(method: "PATCH", body: ["title": .text(trimmed)], payload: trimmed)
-            }
-        }
-    }
-
-    private var confirmationContent: some View {
-        let title: String
-        let role: ButtonRole?
-        let note: String
-        switch kind {
-        case .archive:
-            title = language("归档")
-            role = nil
-            note = language("归档后可从侧栏的全文搜索中找到并恢复。")
-        case .unarchive:
-            title = language("恢复归档")
-            role = nil
-            note = language("恢复后，此会话将重新出现在历史列表中。")
-        default:
-            title = language("删除会话")
-            role = .destructive
-            note = language("仅从 Naro 中移除该会话记录，不会删除电脑上的项目代码或 CLI 原始记录。")
-        }
-        return Group {
-            Section { Text(note).foregroundStyle(.secondary) }
-            actionButton(title, role: role) {
-                if kind == .delete {
-                    await submit(method: "DELETE", body: nil)
-                } else {
-                    await submit(method: "PATCH", body: ["archived": .flag(kind == .archive)])
-                }
-            }
-        }
-    }
-
-    private func actionButton(_ title: String, role: ButtonRole? = nil, disabled: Bool = false,
-                              action: @escaping () async -> Void) -> some View {
-        Section {
-            Button(title, role: role) { Task { await action() } }
-                .disabled(disabled || pending || busy)
-        }
-    }
-
-    private func stage(_ command: String) {
-        guard !busy && !pending else { return }
-        dismiss()
-        onCommand(command)
-    }
-
-    private func submit(method: String, body: [String: JSON]?, payload: String? = nil) async {
-        await perform {
-            guard let id = target.sessionID else { throw SessionActionError(message: language("未命名会话")) }
-            let response = try await client.request(
-                "/conversations/\(NaroClient.segment(id))",
-                method: method,
-                body: body
-            )
-            try await onAction(kind, payload, response)
-        }
-    }
-
-    private func perform(_ operation: () async throws -> Void) async {
-        guard !busy && !pending else { return }
-        pending = true
-        problem = nil
-        defer { pending = false }
-        do { try await operation() }
-        catch { if !Task.isCancelled { problem = error.localizedDescription } }
     }
 }

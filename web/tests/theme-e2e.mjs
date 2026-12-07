@@ -54,6 +54,7 @@ async function expectTheme(page, theme, preference) {
     theme === "dark" ? "rgb(0, 0, 0)" : "rgb(255, 255, 255)");
 }
 async function verifyDarkSurfaces(page) {
+  await page.locator("#compose-action[data-glass-host]").waitFor({state: "visible"});
   const surfaces = await page.evaluate(() => {
     const background = selector => getComputedStyle(document.querySelector(selector)).backgroundColor;
     return ["#gate", "#chat-page .topbar", ".composer-wrap", ".rail", "#composer", "#settings-dialog"].map(background);
@@ -62,6 +63,49 @@ async function verifyDarkSurfaces(page) {
     "rgb(0, 0, 0)", "rgb(0, 0, 0)", "rgb(0, 0, 0)",
     "rgb(18, 18, 18)", "rgb(26, 26, 26)", "rgb(26, 26, 26)",
   ]);
+}
+
+async function verifyGlassFallback(browser) {
+  const context = await browser.newContext({viewport: {width: 390, height: 844}, hasTouch: true, reducedMotion: "reduce"});
+  try {
+    await context.addInitScript(() => {
+      const getContext = HTMLCanvasElement.prototype.getContext;
+      HTMLCanvasElement.prototype.getContext = function (type, ...options) {
+        return type === "webgl2" ? null : getContext.call(this, type, ...options);
+      };
+    });
+    const page = await context.newPage();
+    await page.goto(origin);
+    const toolbar = page.locator("#conversation-actions[data-glass-host]");
+    await toolbar.waitFor({state: "visible"});
+    assert.equal(await toolbar.locator("button[data-glass-host]").count(), 0);
+    const composerGlass = page.locator("#compose-action[data-glass-host]");
+    await composerGlass.waitFor({state: "visible"});
+    assert.equal(await composerGlass.getAttribute("data-glass-ready"), null);
+    assert.ok(await composerGlass.evaluate(node => {
+      const style = getComputedStyle(node);
+      return style.backgroundColor !== "rgba(0, 0, 0, 0)" && parseFloat(style.borderTopLeftRadius) > 0;
+    }));
+    await page.locator("#compose-tools").click();
+    await page.locator("#open-draft-directory").click();
+    const picker = page.locator("#project-select");
+    await picker.focus();
+    await page.keyboard.press("Enter");
+    await page.locator("#destination-picker[open] > [data-glass-host]").waitFor({state: "visible"});
+    await page.keyboard.press("Escape");
+    await page.locator("#destination-picker").waitFor({state: "hidden"});
+    assert.equal(await picker.evaluate(node => node === document.activeElement), true);
+    await page.keyboard.press("Escape");
+    await page.locator("#open-drawer").click();
+    await page.locator("#open-quota").click();
+    const usageTab = page.locator("#shows-token-usage");
+    await usageTab.focus();
+    await usageTab.press("ArrowRight");
+    assert.equal(await page.locator("#shows-account-quota").getAttribute("aria-selected"), "true");
+    assert.equal(await page.locator("#account-quota").isVisible(), true);
+  } finally {
+    await context.close();
+  }
 }
 async function choose(page, value) {
   await page.locator("#appearance").click();
@@ -302,13 +346,14 @@ try {
           if (mobile) {
             assert.deepEqual([geometry.left, geometry.top, geometry.width, geometry.height], [0, 0, width, height]);
           }
-          await page.waitForFunction(value => [...document.querySelectorAll(".settings-dropdown .picker-trigger")].every(node => {
-            const style = getComputedStyle(node);
-            const [background, color] = value === "dark"
-              ? ["rgb(18, 18, 18)", "rgb(235, 235, 235)"]
-              : ["rgb(243, 246, 251)", "rgb(17, 22, 29)"];
-            return style.backgroundColor === background && style.color === color && style.opacity === "1";
-          }), value);
+          await page.waitForFunction(value => [...document.querySelectorAll("#settings-content .settings-dropdown .picker-trigger")]
+            .filter(node => node.getClientRects().length).every(node => {
+              const style = getComputedStyle(node);
+              const [background, color] = value === "dark"
+                ? ["rgb(18, 18, 18)", "rgb(235, 235, 235)"]
+                : ["rgb(251, 251, 252)", "rgb(11, 11, 12)"];
+              return style.backgroundColor === background && style.color === color && style.opacity === "1";
+            }), value);
           if (value === "dark") {
             await verifyContrast(page);
             await page.locator("#interface-language").evaluate(node => { node.disabled = true; });
@@ -366,6 +411,7 @@ try {
       await unpaired.locator("#gate").waitFor({state: "visible"});
       await phone.close();
       await verifyAccountSettings(browser);
+      await verifyGlassFallback(browser);
 
       const blocked = await browser.newContext({colorScheme: "dark"});
       await blocked.addInitScript(() => Object.defineProperty(window, "localStorage", {get() { throw new DOMException("Blocked", "SecurityError"); }}));

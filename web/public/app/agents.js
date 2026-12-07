@@ -249,7 +249,10 @@ export function createAgentsModule({
     const agent = agentDetailAgent(state);
     setText($("agent-detail-title"), agentName(agent, state.index));
     const context = [folderName(target.snapshot?.cwd || target.data?.cwd || target.cwd), getDeviceName()].filter(Boolean).join(" · ");
-    setText($("agent-detail-context"), context || engines[target.provider].label);
+    const contextLabel = $("agent-detail-context");
+    setText(contextLabel, context || engines[target.provider].label);
+    if (context) delete contextLabel.dataset.providerMark;
+    else contextLabel.dataset.providerMark = target.provider;
     const elapsed = detail?.elapsed_seconds ?? (detail?.started_at && liveAgent(agent)
       ? Math.max(0, Math.floor(Date.now() / 1000 - detail.started_at)) : null);
     const progress = $("agent-detail-progress");

@@ -611,7 +611,7 @@ final class DeviceDirectory {
     }
 
     func connectCloudDevice(_ device: RelayCloudDevice) async throws {
-        guard !connecting, !cloudRefreshing else { throw CancellationError() }
+        guard !connecting, let session = account else { throw CancellationError() }
         connecting = true
         defer { connecting = false }
         let desired = clientForCloudDevice(device)
@@ -620,6 +620,7 @@ final class DeviceDirectory {
             return
         }
         let access = try await probeCloudDevice(device, using: desired)
+        guard account == session, !Task.isCancelled else { throw CancellationError() }
         if access.paired {
             selectCloudClient(desired, name: access.name)
             return
@@ -632,6 +633,7 @@ final class DeviceDirectory {
                 // Previously revoked or cleared on host: request fresh local confirmation on the computer.
             }
         }
+        guard account == session, !Task.isCancelled else { throw CancellationError() }
         guard device.owned else {
             throw NaroProblem("请扫描或粘贴目标电脑「添加设备」生成的一次性邀请链接。")
         }
@@ -809,6 +811,7 @@ final class DeviceDirectory {
                 selectCloudClient(desired, name: res["name"].optionalString ?? existing, owned: res["owned"].optionalBool)
             }
         } catch let error as NaroProblem where Self.requiresNewPairing(error) {
+            guard account == session, !Task.isCancelled else { throw CancellationError() }
             saveClientID(nil, for: address)
             throw error
         }

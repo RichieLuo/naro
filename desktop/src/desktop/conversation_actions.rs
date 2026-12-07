@@ -16,8 +16,7 @@ impl Desktop {
             self.folder = folder;
         }
         self.begin_navigation();
-        self.view = View::new(provider);
-        self.restore_model_preference();
+        self.initialize_draft(provider);
         self.view.project_id = project_id;
         self.restore_outgoing(ctx);
         self.note = None;
@@ -49,6 +48,13 @@ impl Desktop {
         if !self.can_navigate_in_workspace() {
             return;
         }
+        let scope = self.model_catalog_scope();
+        if let Some((&local_id, _)) = self.local_conversations.iter().find(|(_, local)| {
+            local.scope == scope && local.view.id.as_deref() == Some(conversation.id.as_str())
+        }) {
+            self.open_local_conversation(ctx, local_id);
+            return;
+        }
         self.park_conversation();
         self.begin_navigation();
         self.note = None;
@@ -77,6 +83,14 @@ impl Desktop {
         if !self.can_navigate_in_workspace() {
             return;
         }
+        let scope = self.model_catalog_scope();
+        if let Some((&local_id, _)) = self.local_conversations.iter().find(|(_, local)| {
+            local.scope == scope
+                && (local.view.matches_run(&run) || local.view.run.as_ref() == Some(&run.id))
+        }) {
+            self.open_local_conversation(ctx, local_id);
+            return;
+        }
         self.park_conversation();
         self.begin_navigation();
         self.note = None;
@@ -88,6 +102,28 @@ impl Desktop {
             .map_or(run.provider, |routing| routing.default_provider);
         self.view.track_run(&run);
         self.view.title = Some(run.title);
+        self.restore_conversation(ctx);
+    }
+
+    pub(super) fn open_local_conversation(&mut self, ctx: &egui::Context, id: uuid::Uuid) {
+        if !self.can_navigate_in_workspace() || self.view.local_id == Some(id) {
+            return;
+        }
+        let Some(local) = self.local_conversations.remove(&id) else {
+            return;
+        };
+        self.park_conversation();
+        self.begin_navigation();
+        self.view = local.view;
+        self.folder = local.folder;
+        self.note = None;
+        if let Some(known) = self
+            .conversations
+            .iter()
+            .find(|row| Some(&row.id) == self.view.id.as_ref())
+        {
+            self.view.session = Some(known.clone());
+        }
         self.restore_conversation(ctx);
     }
 
@@ -465,6 +501,16 @@ impl Desktop {
             }
         };
         let run = self.view.run.clone();
+        if self.view.id.is_none() && run.is_none() && self.view.local_id.is_none() {
+            self.view.local_id = Some(message_id);
+            let prompt = self.view.draft.trim();
+            let title = if prompt.is_empty() {
+                self.view.attachments.first().map_or("", ImageAttachment::name)
+            } else {
+                prompt
+            };
+            self.view.title = Some(engine::short(title, 120));
+        }
         let active_run_provider = self.view.active_run_provider();
         let mode = if run.is_some()
             && !routing_active
@@ -735,7 +781,7 @@ impl Desktop {
                 ..Default::default()
             };
             self.background(ctx, move |workspace| {
-                Update::ConversationUpdated(0, workspace.update_conversation(&id, &patch))
+                Update::ConversationUpdated(0, false, workspace.update_conversation(&id, &patch))
             });
         }
     }
@@ -770,6 +816,7 @@ impl Desktop {
         self.background(ctx, move |workspace| {
             Update::ConversationUpdated(
                 dialog_id,
+                patch.archived == Some(true),
                 workspace.update_conversation(&conversation_id, &patch),
             )
         });
@@ -837,6 +884,34 @@ impl Desktop {
         result: Result<Option<RunSummary>, SendFailure>,
     ) {
         if self.view.submission != Some(message_id) {
+            if let Some(local) = self
+                .local_conversations
+                .values_mut()
+                .find(|local| local.view.submission == Some(message_id))
+            {
+                let view = &mut local.view;
+                view.submission = None;
+                OutgoingMessage::record_result(&mut view.outgoing, message_id, &result);
+                if let Ok(Some(run)) = &result {
+                    if view.id.is_none()
+                        && let Some(message) = view.outgoing.iter().find(|item| item.id == message_id)
+                    {
+                        let key = OutgoingConversation::for_run(local.scope.clone(), run);
+                        self.conversation_preferences.remember_submission(
+                            &key,
+                            message.provider,
+                            &message.options,
+                        );
+                    }
+                    if view.last_finished.as_deref() != Some(run.id.as_str()) {
+                        view.track_run(run);
+                        view.title = Some(run.title.clone());
+                    }
+                }
+                self.last_runs = Instant::now() - Duration::from_secs(2);
+                self.merge_confirmed_local_conversations();
+                return;
+            }
             if let Some((key, parked)) = self
                 .parked_outgoing
                 .iter_mut()
@@ -869,15 +944,17 @@ impl Desktop {
         if let Ok(run) = result {
             if let Some(run) = run {
                 self.last_runs = Instant::now() - Duration::from_secs(2);
-                if self.view.is_new()
+                if self.view.id.is_none()
                     && let Some(message) =
                         self.view.outgoing.iter().find(|item| item.id == message_id)
                 {
                     let key = OutgoingConversation::for_run(self.model_catalog_scope(), &run);
                     self.conversation_preferences.remember_submission(&key, message.provider, &message.options);
                 }
-                self.view.track_run(&run);
-                self.view.title = Some(run.title);
+                if self.view.last_finished.as_deref() != Some(run.id.as_str()) {
+                    self.view.track_run(&run);
+                    self.view.title = Some(run.title);
+                }
             } else {
                 self.view.reconcile_outgoing();
             }

@@ -11,6 +11,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -24,10 +25,13 @@ private enum class SessionCommand(val title: String, val icon: String) {
     Rename("重命名", "pencil"),
     Archive("归档", "archive"),
     Unarchive("恢复归档", "unarchive"),
-    Delete("删除会话", "trash"),
+    Delete("删除会话", "trash");
+
+    companion object {
+        fun management(archived: Boolean) = listOf(Rename, if (archived) Unarchive else Archive, Delete)
+    }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SessionActionMenu(
     api: NaroApi,
@@ -39,68 +43,197 @@ fun SessionActionMenu(
     onWorkspace: () -> Unit,
     contextUsage: JSONObject? = null,
 ) {
-    val p = NaroTheme.colors
     val focus = LocalFocusManager.current
-    val unavailable = busy || LocalSessionInventory.current?.isNativeBusy(target) == true
     var open by remember(api, target.id) { mutableStateOf(false) }
-    var action by remember(api, target.id) { mutableStateOf<SessionCommand?>(null) }
-    val close = {
-        open = false
-        action = null
-    }
     ConversationToolbarButton("more", tr("更多会话操作"), active = open) {
         focus.clearFocus()
         open = true
     }
     if (open) {
-        ModalBottomSheet(
-            onDismissRequest = close,
-            containerColor = p.paper,
-            contentColor = p.ink,
-            scrimColor = p.backdrop,
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        ) {
-            val kind = action
-            if (kind == null) {
-                SessionMenuContent(
-                    archived = target.archived,
-                    unavailable = unavailable,
-                    onAction = { action = it },
-                    onSetup = {
-                        close()
-                        onSetup()
-                    },
-                    onWorkspace = {
-                        close()
-                        onWorkspace()
-                    },
-                    close = close,
-                )
-            } else {
-                SessionActionSheet(
-                    api, target, kind, unavailable, onSelect, onCommand, close, contextUsage,
-                )
+        SessionActionPopup(
+            api, target, busy,
+            onMutation = { updated -> onSelect(sessionAfterAction(target, updated)) },
+            close = { open = false },
+            onCommand = onCommand,
+            onSetup = onSetup,
+            onWorkspace = onWorkspace,
+            contextUsage = contextUsage,
+        )
+    }
+}
+
+internal fun sessionAfterAction(current: ConversationTarget, updated: ConversationTarget?): ConversationTarget =
+    if (updated == null || updated.archived && !current.archived) {
+        ConversationTarget(current.provider, "", current.directory, projectId = current.projectId)
+    } else current.copy(title = updated.title, archived = updated.archived)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun SessionActionPopup(
+    api: NaroApi,
+    target: ConversationTarget,
+    busy: Boolean,
+    onMutation: (ConversationTarget?) -> Unit,
+    close: () -> Unit,
+    pin: Pair<String, () -> Unit>? = null,
+    onCommand: ((String) -> Unit)? = null,
+    onSetup: (() -> Unit)? = null,
+    onWorkspace: (() -> Unit)? = null,
+    contextUsage: JSONObject? = null,
+) {
+    val p = NaroTheme.colors
+    val inventory = LocalSessionInventory.current
+    val unavailable = busy || inventory?.isNativeBusy(target) == true
+    val scope = rememberCoroutineScope()
+    val endpoint = "/api/conversations/${Uri.encode(target.id)}"
+    var action by remember(api, target.id) { mutableStateOf<SessionCommand?>(null) }
+    var mutating by remember { mutableStateOf(false) }
+    var issue by remember { mutableStateOf("") }
+    val dismiss = { if (!mutating) close() }
+
+    fun submit(updated: ConversationTarget?, body: JSONObject? = null) {
+        if (unavailable || mutating) return
+        issue = ""
+        mutating = true
+        scope.launch {
+            try {
+                val response = if (body == null) api.delete(endpoint) else api.patch(endpoint, body)
+                val row = updated?.let {
+                    SideSession.from(response)
+                        ?: inventory?.session(target.provider, target.id)?.copy(target = it)
+                        ?: SideSession(it)
+                }
+                inventory?.applySessionChange(target.id, row)
+                close()
+                onMutation(row?.target)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                issue = e.localizedMessage ?: "操作失败"
+            } finally {
+                mutating = false
             }
+        }
+    }
+
+    val kind = action
+    if (kind == SessionCommand.Rename) {
+        var name by remember { mutableStateOf(target.title) }
+        val label = tr("会话名称")
+        AlertDialog(
+            onDismissRequest = dismiss,
+            title = { Text(tr("重命名")) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = name,
+                        onValueChange = { name = it.take(150) },
+                        modifier = Modifier.fillMaxWidth().semantics { contentDescription = label },
+                        enabled = !mutating,
+                        label = { Text(label) },
+                        singleLine = true,
+                        colors = NaroTheme.outlinedTextFieldColors(),
+                    )
+                    if (issue.isNotEmpty()) Text(tr(issue), color = p.danger)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = dismiss, enabled = !mutating) { Text(tr("取消")) }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val title = name.trim()
+                        submit(target.copy(title = title), toolJson("title" to title))
+                    },
+                    enabled = !mutating && !unavailable && name.isNotBlank(),
+                ) { Text(tr(if (mutating) "正在处理…" else "保存")) }
+            },
+        )
+        return
+    }
+    if (kind == SessionCommand.Delete) {
+        val title = target.title.ifBlank { tr("未命名会话") }
+        AlertDialog(
+            onDismissRequest = dismiss,
+            title = { Text(tr("删除会话")) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(tr("「{title}」将从 Naro 中删除。").replace("{title}", title))
+                    if (issue.isNotEmpty()) Text(tr(issue), color = p.danger)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = dismiss, enabled = !mutating) { Text(tr("取消")) }
+            },
+            confirmButton = {
+                TextButton(onClick = { submit(null) }, enabled = !mutating && !unavailable) {
+                    Text(tr(if (mutating) "正在处理…" else "确认删除"), color = if (mutating) p.muted else p.danger)
+                }
+            },
+        )
+        return
+    }
+    if (kind == SessionCommand.Archive || kind == SessionCommand.Unarchive) {
+        if (issue.isNotEmpty()) {
+            AlertDialog(
+                onDismissRequest = close,
+                title = { Text(tr("操作失败")) },
+                text = { Text(tr(issue)) },
+                confirmButton = { TextButton(onClick = close) { Text(tr("关闭")) } },
+            )
+        }
+        return
+    }
+    ModalBottomSheet(
+        onDismissRequest = dismiss,
+        containerColor = p.paper,
+        contentColor = p.ink,
+        scrimColor = p.backdrop,
+        sheetState = rememberModalBottomSheetState(
+            skipPartiallyExpanded = true,
+            confirmValueChange = { it != SheetValue.Hidden || !mutating },
+        ),
+    ) {
+        if (kind == null) {
+            SessionMenuContent(
+                items = listOfNotNull(SessionCommand.Context.takeIf { onCommand != null }) +
+                    SessionCommand.management(target.archived),
+                unavailable = unavailable,
+                onAction = { selected ->
+                    if (selected == SessionCommand.Context || !unavailable) {
+                        action = selected
+                        if (selected == SessionCommand.Archive || selected == SessionCommand.Unarchive) {
+                            val archived = selected == SessionCommand.Archive
+                            submit(target.copy(archived = archived), toolJson("archived" to archived))
+                        }
+                    }
+                },
+                onSetup = onSetup,
+                onWorkspace = onWorkspace,
+                pin = pin,
+                close = close,
+            )
+        } else {
+            SessionContextSheet(
+                api, target, unavailable,
+                onCommand = onCommand ?: {}, close = dismiss, contextUsage = contextUsage,
+            )
         }
     }
 }
 
 @Composable
 private fun SessionMenuContent(
-    archived: Boolean,
+    items: List<SessionCommand>,
     unavailable: Boolean,
     onAction: (SessionCommand) -> Unit,
-    onSetup: () -> Unit,
-    onWorkspace: () -> Unit,
+    onSetup: (() -> Unit)?,
+    onWorkspace: (() -> Unit)?,
+    pin: Pair<String, () -> Unit>?,
     close: () -> Unit,
 ) {
     val p = NaroTheme.colors
-    val items = listOf(
-        SessionCommand.Context,
-        SessionCommand.Rename,
-        if (archived) SessionCommand.Unarchive else SessionCommand.Archive,
-        SessionCommand.Delete,
-    )
     Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(bottom = 12.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text(
@@ -121,21 +254,35 @@ private fun SessionMenuContent(
                 item.icon,
                 !unavailable || item == SessionCommand.Context,
             ) { onAction(item) }
-            SessionActionRow(tr("本轮设置"), "settings", !unavailable, onSetup)
-            Column(
-                Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(top = 4.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                HorizontalDivider(color = p.line)
-                Text(
-                    tr("高级操作"),
-                    Modifier.semantics { heading() },
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = p.muted,
-                )
+            pin?.let { (label, toggle) ->
+                SessionActionRow(label, "pin", true) {
+                    close()
+                    toggle()
+                }
             }
-            SessionActionRow(tr("工作目录"), "folder", true, onWorkspace)
+            if (onSetup != null) SessionActionRow(tr("本轮设置"), "settings", !unavailable) {
+                close()
+                onSetup()
+            }
+            if (onWorkspace != null) {
+                Column(
+                    Modifier.fillMaxWidth().padding(horizontal = 12.dp).padding(top = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    HorizontalDivider(color = p.line)
+                    Text(
+                        tr("高级操作"),
+                        Modifier.semantics { heading() },
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = p.muted,
+                    )
+                }
+                SessionActionRow(tr("工作目录"), "folder", true) {
+                    close()
+                    onWorkspace()
+                }
+            }
             if (unavailable) Text(
                 tr("运行结束后可用"),
                 Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
@@ -159,7 +306,8 @@ private fun SessionActionRow(title: String, icon: String, enabled: Boolean, onCl
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(Modifier.width(22.dp), contentAlignment = Alignment.Center) {
-            ToolIcon(icon, if (enabled) p.accent else p.muted, 18.dp)
+            if (icon == "pin") SidebarPinIcon(p.accent)
+            else ToolIcon(icon, if (enabled) p.accent else p.muted, 18.dp)
         }
         Text(
             title,
@@ -172,53 +320,22 @@ private fun SessionActionRow(title: String, icon: String, enabled: Boolean, onCl
 }
 
 @Composable
-private fun SessionActionSheet(
+private fun SessionContextSheet(
     api: NaroApi,
     target: ConversationTarget,
-    kind: SessionCommand,
     busy: Boolean,
-    onSelect: (ConversationTarget?) -> Unit,
     onCommand: (String) -> Unit,
     close: () -> Unit,
     contextUsage: JSONObject?,
 ) {
     val p = NaroTheme.colors
-    val scope = rememberCoroutineScope()
     val base = "/api/conversations/${Uri.encode(target.id)}"
     var context by remember { mutableStateOf(contextUsage) }
-    var pending by remember { mutableStateOf(false) }
-    var issue by remember { mutableStateOf("") }
-    var name by remember { mutableStateOf(if (kind == SessionCommand.Rename) target.title else "") }
-    val canAct = !busy && !pending
-    val inventory = LocalSessionInventory.current
-    fun submit(
-        op: suspend () -> Unit,
-        done: () -> Unit = { close() },
-    ) {
-        if (!canAct) return
-        pending = true
-        issue = ""
-        scope.launch {
-            try {
-                op()
-                done()
-                inventory?.load(true)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (e.toolAccessDenied) {
-                    context = null
-                    name = ""
-                }
-                issue = e.localizedMessage.orEmpty()
-            } finally {
-                pending = false
-            }
-        }
-    }
-    LaunchedEffect(api, target.id, kind) {
-        if (kind != SessionCommand.Context || context != null) return@LaunchedEffect
-        pending = true
+    var loadingContext by remember { mutableStateOf(false) }
+    var contextIssue by remember { mutableStateOf("") }
+    LaunchedEffect(api, target.id) {
+        if (context != null) return@LaunchedEffect
+        loadingContext = true
         try {
             val transcript = api.get(base)
             context =
@@ -233,9 +350,9 @@ private fun SessionActionSheet(
             throw e
         } catch (e: Exception) {
             if (e.toolAccessDenied) context = null
-            issue = e.localizedMessage.orEmpty()
+            contextIssue = e.localizedMessage.orEmpty()
         } finally {
-            pending = false
+            loadingContext = false
         }
     }
     Column(
@@ -247,75 +364,25 @@ private fun SessionActionSheet(
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
-                tr(kind.title),
+                tr(SessionCommand.Context.title),
                 Modifier.weight(1f),
                 fontSize = 19.sp,
                 fontWeight = FontWeight.SemiBold,
             )
-            if (pending) CircularProgressIndicator(Modifier.size(19.dp), strokeWidth = 2.dp)
+            if (loadingContext) CircularProgressIndicator(Modifier.size(19.dp), strokeWidth = 2.dp)
             ToolButton("close", tr("关闭"), close, filled = true)
         }
-        if (issue.isNotEmpty()) Text(issue, color = p.danger)
-        when (kind) {
-            SessionCommand.Context -> {
-                for ((field, label) in
-                    listOf("used" to "已用", "limit" to "上限", "remaining" to "剩余")) {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        ToolLabel(tr(label))
-                        Text(context.toolString(field).ifBlank { tr("引擎未报告") })
-                    }
-                }
-                if (!busy && target.provider != "antigravity")
-                    ToolAction(tr("压缩上下文"), canAct) {
-                        close()
-                        onCommand("/compact")
-                    }
+        if (contextIssue.isNotEmpty()) Text(tr(contextIssue), color = p.danger)
+        for ((field, label) in listOf("used" to "已用", "limit" to "上限", "remaining" to "剩余")) {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                ToolLabel(tr(label))
+                Text(context.toolString(field).ifBlank { tr("引擎未报告") })
             }
-            SessionCommand.Rename -> {
-                ToolInput(name, { name = it.take(150) }, tr("会话名称"))
-                ToolAction(tr("保存"), canAct && name.isNotBlank()) {
-                    val trimmed = name.trim()
-                    submit({ api.patch(base, toolJson("title" to trimmed)) }) {
-                        close()
-                        onSelect(target.copy(title = trimmed))
-                    }
-                }
-            }
-            SessionCommand.Archive,
-            SessionCommand.Unarchive -> {
-                val archive = kind == SessionCommand.Archive
-                ToolLabel(tr(if (archive) "归档后可从侧栏的全文搜索中找到并恢复。" else "恢复后，此会话将重新出现在历史列表中。"))
-                ToolAction(tr(kind.title), canAct) {
-                    submit({ api.patch(base, toolJson("archived" to archive)) }) {
-                        close()
-                        onSelect(
-                            if (archive)
-                                ConversationTarget(
-                                    target.provider,
-                                    "",
-                                    target.directory,
-                                    projectId = target.projectId,
-                                )
-                            else target.copy(archived = false)
-                        )
-                    }
-                }
-            }
-            SessionCommand.Delete -> {
-                ToolLabel(tr("仅从 Naro 中移除该会话记录，不会删除电脑上的项目代码或 CLI 原始记录。"))
-                ToolAction(tr("删除会话"), canAct, true) {
-                    submit({ api.delete(base) }) {
-                        close()
-                        onSelect(
-                            ConversationTarget(
-                                target.provider,
-                                "",
-                                target.directory,
-                                projectId = target.projectId,
-                            )
-                        )
-                    }
-                }
+        }
+        if (!busy && target.provider != "antigravity") {
+            ToolAction(tr("压缩上下文"), !loadingContext) {
+                close()
+                onCommand("/compact")
             }
         }
     }

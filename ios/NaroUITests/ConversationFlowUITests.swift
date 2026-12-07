@@ -153,6 +153,44 @@ final class ConversationFlowUITests: XCTestCase {
         XCTAssertFalse((row.value as? String ?? "").contains("会话出错"))
     }
 
+    func testUnreadReplyClearsWhenThePreviouslySelectedRunExpires() async throws {
+        let device: Device
+        do { device = try await control("attention/expired", method: "POST") }
+        catch { throw XCTSkip("Start the local fixture with ios/tests/run-smoke.mjs") }
+        addTeardownBlock {
+            let _: Empty = try await self.control("attention/expired/clear", method: "POST")
+        }
+        let app = XCUIApplication()
+        app.launchArguments = ["-naro.ios.language", "zh-CN", "-naro.ios.selected-device", "unpaired"]
+        app.launchEnvironment["NARO_UI_TEST_LOOPBACK_PAIRING"] = device.address + "#pair=" + device.code
+        app.launch()
+
+        let sidebar = app.buttons["home.sessions"]
+        XCTAssertTrue(sidebar.waitForExistence(timeout: 10))
+        sidebar.tap()
+        let row = app.buttons["sessions.row.conv:expired-attention"]
+        XCTAssertTrue(row.waitForExistence(timeout: 8))
+        row.tap()
+        XCTAssertTrue(app.staticTexts["Read the saved reply"].waitForExistence(timeout: 8))
+        sidebar.tap()
+        let _: Empty = try await control("attention/expired/publish", method: "POST")
+        await expectText("未读回复", in: row)
+        row.tap()
+        XCTAssertTrue(app.staticTexts["Saved reply after run expiry"].waitForExistence(timeout: 8))
+        var received = false
+        for _ in 0..<20 {
+            received = try await control("attention/expired/received")
+            if received { break }
+            try await Task.sleep(for: .milliseconds(400))
+        }
+        XCTAssertTrue(received)
+        sidebar.tap()
+        XCTAssertTrue(row.waitForExistence(timeout: 8))
+        await fulfillment(of: [XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "NOT (value CONTAINS %@)", "未读回复"), object: row
+        )], timeout: 8)
+    }
+
     func testAgentActivityOpensListAndConversation() async throws {
         let device: Device
         do {
@@ -499,6 +537,91 @@ final class ConversationFlowUITests: XCTestCase {
         XCTAssertFalse(allow.exists)
         app.buttons["home.sessions"].tap()
         XCTAssertTrue(running.waitForNonExistence(timeout: 8))
+    }
+
+    func testFirstSendRemainsOpenableWhileSwitchingConversations() async throws {
+        let device: Device
+        do { device = try await control("history/fixture") }
+        catch { throw XCTSkip("Start the local fixture with ios/tests/run-smoke.mjs") }
+        guard URL(string: device.address)?.path == "/" else {
+            throw XCTSkip("Run the loopback fixture with NARO_IOS_SMOKE_LOCAL=1")
+        }
+        let original: Run = try await control("run/attention-reply", method: "POST")
+        let app = XCUIApplication()
+        app.launchArguments = ["-naro.ios.language", "zh-CN", "-naro.ios.selected-device", "unpaired"]
+        app.launchEnvironment["NARO_UI_TEST_LOOPBACK_PAIRING"] = device.address + "#pair=" + device.code
+        app.launch()
+
+        let sidebar = app.buttons["home.sessions"]
+        XCTAssertTrue(sidebar.waitForExistence(timeout: 10))
+        sidebar.tap()
+        let existing = showSessionRow(original, in: app)
+        existing.tap()
+        sidebar.tap()
+        app.buttons["sessions.new"].tap()
+
+        let composer = app.descendants(matching: .any)["conversation.composer"].firstMatch
+        let send = app.buttons["conversation.send"]
+        let status = app.staticTexts["conversation.sendStatus"]
+        let prompt = "Keep my first message while switching chats"
+        let bubble = app.scrollViews["conversation.transcript"].staticTexts[prompt]
+        let rows = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label CONTAINS %@",
+                                                    "sessions.row.", prompt))
+        let localRow = rows.firstMatch
+
+        let _: Empty = try await control("send/hold", method: "POST")
+        composer.tap()
+        composer.typeText(prompt)
+        await fulfillment(of: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: send)],
+                          timeout: 8)
+        send.tap()
+        XCTAssertTrue(status.waitForExistence(timeout: 5))
+        XCTAssertEqual(status.label, "发送中")
+
+        sidebar.tap()
+        XCTAssertTrue(localRow.waitForExistence(timeout: 8))
+        let localRowID = localRow.identifier
+        XCTAssertEqual(rows.count, 1)
+        XCTAssertTrue((localRow.value as? String)?.contains("发送中") == true)
+        existing.tap()
+        XCTAssertFalse(bubble.exists)
+        sidebar.tap()
+        localRow.tap()
+        XCTAssertTrue(bubble.waitForExistence(timeout: 5))
+        XCTAssertEqual(status.label, "发送中")
+
+        sidebar.tap()
+        existing.tap()
+        try await resolveHeldSend("reject")
+        sidebar.tap()
+        localRow.tap()
+        await fulfillment(of: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", "发送失败"), object: status)],
+                          timeout: 8)
+        XCTAssertTrue(bubble.exists)
+
+        let _: Empty = try await control("send/hold", method: "POST")
+        app.buttons["conversation.retryMessage"].tap()
+        XCTAssertEqual(status.label, "发送中")
+        sidebar.tap()
+        existing.tap()
+        try await resolveHeldSend("accept")
+        var submitted: Run?
+        for _ in 0..<40 {
+            submitted = try await control("send/accepted-first")
+            if submitted != nil { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        let saved = try XCTUnwrap(submitted)
+        XCTAssertEqual(saved.project_id, original.project_id)
+        sidebar.tap()
+        let savedRow = showSessionRow(saved, in: app)
+        XCTAssertTrue(savedRow.waitForExistence(timeout: 8))
+        XCTAssertFalse(app.buttons[localRowID].exists)
+        savedRow.tap()
+        await fulfillment(of: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "exists == false"), object: status)],
+                          timeout: 10)
+        XCTAssertTrue(bubble.exists)
+        XCTAssertEqual(app.scrollViews["conversation.transcript"].staticTexts.matching(identifier: prompt).count, 1)
     }
 
     func testKeepOutgoingMessagesVisibleWhileSendingAndAfterRejection() async throws {
@@ -1348,6 +1471,118 @@ final class ConversationFlowUITests: XCTestCase {
         await fulfillment(of: [expectation], timeout: 8)
     }
 
+    func testSettingsDefaultModelAppliesToNewConversation() async throws {
+        let device: Device
+        do { device = try await control("history/fixture") }
+        catch { throw XCTSkip("Start the local fixture with ios/tests/run-smoke.mjs") }
+        guard URL(string: device.address)?.path == "/" else {
+            throw XCTSkip("Run the loopback fixture with NARO_IOS_SMOKE_LOCAL=1")
+        }
+        let app = XCUIApplication()
+        app.launchArguments = ["-naro.ios.language", "zh-CN", "-naro.ios.selected-device", "unpaired"]
+        app.launchEnvironment["NARO_UI_TEST_LOOPBACK_PAIRING"] = device.address + "#pair=" + device.code
+        app.launch()
+
+        let models = app.buttons["conversation.models"]
+        XCTAssertTrue(models.waitForExistence(timeout: 15))
+        let original = models.value as? String
+        app.buttons["home.sessions"].tap()
+        let settings = app.buttons["sessions.settings"]
+        XCTAssertTrue(settings.waitForExistence(timeout: 5))
+        settings.tap()
+
+        let setting = app.buttons["settings.defaultModel"]
+        XCTAssertTrue(setting.waitForExistence(timeout: 5))
+        setting.tap()
+        let prefix = "settings.defaultModel"
+        let engines = app.segmentedControls[prefix + ".modelPanel.engine"]
+        XCTAssertTrue(engines.waitForExistence(timeout: 5))
+        let engine = engines.buttons[prefix + ".modelPanel.engine.antigravity"]
+        XCTAssertTrue(engine.waitForExistence(timeout: 5))
+        engine.tap()
+        XCTAssertTrue(engine.isSelected)
+        let dropdown = app.buttons[prefix + ".modelDropdown"]
+        XCTAssertTrue(dropdown.waitForExistence(timeout: 5))
+        let refresh = app.buttons[prefix + ".refreshModels"]
+        await fulfillment(of: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "enabled == true"), object: refresh)], timeout: 12)
+        let automatic = app.buttons[prefix + ".model.automatic"]
+        if dropdown.value as? String != "自动选择" {
+            dropdown.tap()
+            XCTAssertTrue(automatic.waitForExistence(timeout: 5))
+            automatic.tap()
+            XCTAssertTrue(automatic.waitForNonExistence(timeout: 5))
+        }
+        dropdown.tap()
+        XCTAssertTrue(automatic.waitForExistence(timeout: 5))
+        XCTAssertTrue(automatic.isSelected)
+        let choice = app.buttons[prefix + ".model.model-three"]
+        XCTAssertTrue(choice.waitForExistence(timeout: 8))
+        XCTAssertEqual(choice.frame.width, dropdown.frame.width - 10, accuracy: 2)
+        choice.tap()
+        XCTAssertTrue(choice.waitForNonExistence(timeout: 5))
+        XCTAssertEqual(dropdown.value as? String, "Model Three")
+        let effort = app.descendants(matching: .any)[prefix + ".effort"].firstMatch
+        let effortValue = app.staticTexts[prefix + ".effortSelection"]
+        XCTAssertTrue(effort.waitForExistence(timeout: 5))
+        let originalEffort = effortValue.label
+        let alternate = originalEffort.lowercased() == "low" ? 0.98 : 0.02
+        effort.coordinate(withNormalizedOffset: CGVector(dx: alternate, dy: 0.5)).tap()
+        let chosenEffort = effortValue.label
+        XCTAssertNotEqual(chosenEffort, originalEffort)
+        XCTAssertFalse(app.buttons["使用默认强度"].exists)
+        XCTAssertFalse(app.buttons[prefix + ".done"].exists)
+        capture("default-engine-configuration", in: app)
+        dropdown.tap()
+        XCTAssertTrue(choice.waitForExistence(timeout: 5))
+        XCTAssertTrue(choice.isSelected)
+        capture("default-model-dropdown", in: app)
+        dropdown.tap()
+        XCTAssertTrue(choice.waitForNonExistence(timeout: 5))
+        let panelTitle = app.staticTexts[prefix + ".modelPanelTitle"]
+        let grabber = app.coordinate(withNormalizedOffset: .zero).withOffset(
+            CGVector(dx: app.frame.width / 2, dy: panelTitle.frame.minY - 22)
+        )
+        grabber.press(forDuration: 0.05, thenDragTo: grabber.withOffset(CGVector(dx: 0, dy: 250)))
+        XCTAssertTrue(panelTitle.waitForNonExistence(timeout: 5))
+        let defaultEngine = app.buttons["settings.defaultEngine"]
+        XCTAssertTrue(defaultEngine.waitForExistence(timeout: 5))
+        defaultEngine.tap()
+        let antigravity = app.buttons["settings.defaultEngine.antigravity"]
+        XCTAssertTrue(antigravity.waitForExistence(timeout: 5))
+        capture("default-engine-dropdown", in: app)
+        antigravity.tap()
+        XCTAssertEqual(defaultEngine.value as? String, "Antigravity")
+        XCTAssertTrue(antigravity.waitForNonExistence(timeout: 5))
+        app.navigationBars["设置"].buttons.firstMatch.tap()
+        let closeSidebar = app.buttons["sessions.close"]
+        if closeSidebar.isHittable { closeSidebar.tap() }
+        XCTAssertEqual(models.value as? String, original)
+
+        app.buttons["home.new"].tap()
+        models.tap()
+        let selected = app.segmentedControls["conversation.modelPanel.engine"]
+            .buttons["conversation.modelPanel.engine.antigravity"]
+        XCTAssertTrue(selected.waitForExistence(timeout: 5))
+        XCTAssertTrue(selected.isSelected)
+        let model = app.buttons["conversation.modelDropdown"]
+        XCTAssertTrue(model.waitForExistence(timeout: 5))
+        XCTAssertEqual(model.value as? String, "Model Three")
+        XCTAssertEqual(app.staticTexts["conversation.effortSelection"].label, chosenEffort)
+        XCTAssertEqual(selected.label, "Antigravity")
+        XCTAssertEqual(models.label, "模型设置")
+        capture("provider-logos-conversation-model-panel", in: app)
+        model.tap()
+        let inherited = app.buttons["conversation.model.model-three"]
+        XCTAssertTrue(inherited.waitForExistence(timeout: 5))
+        XCTAssertTrue(inherited.isSelected)
+        XCTAssertEqual(inherited.frame.width, model.frame.width - 10, accuracy: 2)
+        XCTAssertFalse(app.buttons["conversation.model.automatic"].exists)
+        capture("conversation-model-dropdown", in: app)
+        model.tap()
+        XCTAssertTrue(inherited.waitForNonExistence(timeout: 5))
+        XCTAssertEqual(model.value as? String, "Model Three")
+    }
+
     func testSameEngineModelSwitchKeepsSupportedEffort() async throws {
         let devices: [Device]
         do {
@@ -1366,24 +1601,31 @@ final class ConversationFlowUITests: XCTestCase {
         models.tap()
         let effort = app.descendants(matching: .any)["conversation.effort"].firstMatch
         let selection = app.staticTexts["conversation.effortSelection"]
+        let dropdown = app.buttons["conversation.modelDropdown"]
         let modelTwo = app.buttons["conversation.model.model-two"]
         let listedDefault = app.buttons["conversation.model.model-listed-default"]
 
         openModelDropdown(in: app)
         XCTAssertTrue(modelTwo.waitForExistence(timeout: 5))
         modelTwo.tap()
+        XCTAssertTrue(modelTwo.waitForNonExistence(timeout: 5))
         effort.coordinate(withNormalizedOffset: CGVector(dx: 0.98, dy: 0.5)).tap()
         XCTAssertEqual(selection.label, "high")
         openModelDropdown(in: app)
+        await fulfillment(of: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == true"), object: listedDefault)], timeout: 5)
+        capture("conversation-model-codex-menu", in: app)
         listedDefault.tap()
+        XCTAssertEqual(dropdown.value as? String, "Model Listed Default")
         XCTAssertEqual(selection.label, "low")
 
         openModelDropdown(in: app)
         modelTwo.tap()
+        XCTAssertTrue(modelTwo.waitForNonExistence(timeout: 5))
         effort.coordinate(withNormalizedOffset: CGVector(dx: 0.02, dy: 0.5)).tap()
         XCTAssertEqual(selection.label, "medium")
         openModelDropdown(in: app)
         listedDefault.tap()
+        XCTAssertEqual(dropdown.value as? String, "Model Listed Default")
         XCTAssertEqual(selection.label, "medium")
     }
 

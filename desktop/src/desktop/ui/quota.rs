@@ -119,7 +119,7 @@ impl Desktop {
     pub(super) fn quota_content(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         let provider = self.quota_provider;
         let providers = Provider::ALL.map(|choice| (choice, choice.label()));
-        let next_provider = segmented_bar(ui, provider, &providers);
+        let next_provider = segmented_bar_with_logos(ui, provider, &providers, Some);
         ui.add_space(10.);
         let (reset_credits, can_reset) =
             render_quota_data(ui, self.usage_cache.current().quotas.get(&provider));
@@ -330,7 +330,20 @@ pub(super) fn usage_section_tabs(ui: &mut Ui, showing_account_quota: &mut bool) 
     changed
 }
 
-pub(super) fn segmented_bar<T: Copy + PartialEq>(ui: &mut Ui, current: T, items: &[(T, &str)]) -> Option<T> {
+pub(super) fn segmented_bar<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    current: T,
+    items: &[(T, &str)],
+) -> Option<T> {
+    segmented_bar_with_logos(ui, current, items, |_| None)
+}
+
+fn segmented_bar_with_logos<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    current: T,
+    items: &[(T, &str)],
+    provider: impl Fn(T) -> Option<Provider>,
+) -> Option<T> {
     let palette = Palette::of(ui);
     let mut selected_next = None;
     egui::Frame::new()
@@ -347,7 +360,9 @@ pub(super) fn segmented_bar<T: Copy + PartialEq>(ui: &mut Ui, current: T, items:
                     let galley = ui.fonts_mut(|fonts| {
                         fonts.layout_no_wrap(label.to_owned(), font.clone(), color)
                     });
-                    let size = vec2((galley.size().x + 22.).max(76.), 26.);
+                    let logo = provider(value);
+                    let logo_width = if logo.is_some() { 20. } else { 0. };
+                    let size = vec2((galley.size().x + logo_width + 22.).max(76.), 26.);
                     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
                     response.widget_info(|| {
                         WidgetInfo::selected(WidgetType::SelectableLabel, true, active, label)
@@ -372,7 +387,13 @@ pub(super) fn segmented_bar<T: Copy + PartialEq>(ui: &mut Ui, current: T, items:
                     let galley = ui.fonts_mut(|fonts| {
                         fonts.layout_no_wrap(label.to_owned(), font, text_color)
                     });
-                    let pos = rect.center() - galley.size() / 2.;
+                    let pos = rect.center() - galley.size() / 2. + vec2(logo_width / 2., 0.);
+                    if let Some(logo) = logo {
+                        paint_provider_logo(ui, logo, Rect::from_min_size(
+                            egui::pos2(pos.x - logo_width, rect.center().y - 7.),
+                            vec2(14., 14.),
+                        ));
+                    }
                     painter.galley(pos, galley, text_color);
                     if response.clicked() && !active {
                         selected_next = Some(value);
@@ -493,8 +514,8 @@ pub(super) fn render_quota(ui: &mut Ui, quota: &Quota) {
 pub(super) fn render_token_usage_window(ui: &mut Ui, window: &engine::usage::UsageWindow) {
     let palette = Palette::of(ui);
     let language = Language::in_ui(ui);
-    let grand_total = window.total.map_or(0, TokenCounts::total);
-    let any_partial = window.providers.iter().any(|provider| provider.partial);
+    let total = window.total.unwrap_or_default();
+    let grand_total = total.total();
 
     // Tier 1: Hero summary card
     egui::Frame::new()
@@ -504,68 +525,44 @@ pub(super) fn render_token_usage_window(ui: &mut Ui, window: &engine::usage::Usa
         .inner_margin(Margin::symmetric(16, 13))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            egui::Sides::new().shrink_left().show(
-                ui,
-                |ui| {
-                    ui.label(
-                        RichText::new(language.text("总消耗"))
-                            .size(12.5)
-                            .color(palette.muted)
-                            .strong(),
-                    );
-                },
-                |ui| {
-                    if any_partial {
-                        ui.label(
-                            RichText::new(language.text("部分 Token 记录暂不可用。"))
-                                .size(11.5)
-                                .color(palette.muted),
-                        );
-                    }
+            ui.label(
+                RichText::new(language.text("总消耗"))
+                    .size(12.5)
+                    .color(palette.muted)
+                    .strong(),
+            );
+            let hover = format!("{} Tokens", group_tokens(grand_total));
+            let mut job = egui::text::LayoutJob::default();
+            job.append(
+                &format_token_count(grand_total),
+                0.,
+                egui::TextFormat {
+                    font_id: FontId::proportional(28.),
+                    color: palette.ink,
+                    ..Default::default()
                 },
             );
-            if let Some(total) = window.total {
-                let count = total.total();
-                let hover = format!("{} Tokens", group_tokens(count));
-                let mut job = egui::text::LayoutJob::default();
-                job.append(
-                    &format_token_count(count),
-                    0.,
-                    egui::TextFormat {
-                        font_id: FontId::proportional(28.),
-                        color: palette.ink,
-                        ..Default::default()
-                    },
-                );
-                job.append(
-                    " Tokens",
-                    4.,
-                    egui::TextFormat {
-                        font_id: FontId::proportional(13.),
-                        color: palette.muted,
-                        valign: Align::BOTTOM,
-                        ..Default::default()
-                    },
-                );
-                ui.label(job).on_hover_text(&hover);
-                if grand_total > 0 {
-                    ui.add_space(4.);
-                    render_stacked_share_bar(ui, &window.providers, grand_total);
-                }
-                ui.add_space(8.);
-                let (divider, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 1.), egui::Sense::hover());
-                ui.painter().rect_filled(divider, 0., palette.tint_line);
-                ui.add_space(8.);
-                render_token_metric_columns(ui, total, true);
-            } else {
-                ui.add_space(2.);
-                ui.label(
-                    RichText::new(language.text("暂无 Token 记录。"))
-                        .size(13.)
-                        .color(palette.muted),
-                );
+            job.append(
+                " Tokens",
+                4.,
+                egui::TextFormat {
+                    font_id: FontId::proportional(13.),
+                    color: palette.muted,
+                    valign: Align::BOTTOM,
+                    ..Default::default()
+                },
+            );
+            ui.label(job).on_hover_text(&hover);
+            if grand_total > 0 {
+                ui.add_space(4.);
+                render_stacked_share_bar(ui, &window.providers, grand_total);
             }
+            ui.add_space(8.);
+            let (divider, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 1.), egui::Sense::hover());
+            ui.painter().rect_filled(divider, 0., palette.tint_line);
+            ui.add_space(8.);
+            render_token_metric_columns(ui, total, true);
         });
 
     ui.add_space(12.);
@@ -704,93 +701,69 @@ pub(super) fn render_provider_usage_row(
     grand_total: u64,
 ) {
     let palette = Palette::of(ui);
-    let language = Language::in_ui(ui);
     let accent = provider_accent(ui, palette, provider.provider);
-    let count = provider.counts.map(TokenCounts::total);
-    let share = count.and_then(|value| format_share(value, grand_total));
+    let counts = provider.counts.unwrap_or_default();
+    let count = counts.total();
+    let share = format_share(count, grand_total);
 
     egui::Sides::new().height(22.).shrink_left().show(
         ui,
         |ui| {
             ui.spacing_mut().item_spacing.x = 7.;
             let (dot, _) = ui.allocate_exact_size(vec2(8., 8.), egui::Sense::hover());
-            let dot_color = if count.is_some_and(|value| value > 0) {
-                accent
-            } else {
-                palette.line
-            };
+            let dot_color = if count > 0 { accent } else { palette.line };
             ui.painter().circle_filled(dot.center(), 4., dot_color);
-            ui.label(RichText::new(provider.provider.label()).size(13.5).strong());
+            ui.add(AtomLayout::new((
+                provider_logo(ui, provider.provider),
+                RichText::new(provider.provider.label()).size(13.5).strong(),
+            )));
         },
         |ui| {
-            if let Some(value) = count {
-                let hover = format!("{} Tokens", group_tokens(value));
-                ui.spacing_mut().item_spacing.x = 5.;
-                ui.label(RichText::new("Tokens").size(11.5).color(palette.muted))
-                    .on_hover_text(&hover);
-                let value_color = if value == 0 {
-                    palette.muted
-                } else {
-                    palette.ink
-                };
-                ui.label(
-                    RichText::new(format_token_count(value))
-                        .size(14.)
-                        .color(value_color)
-                        .strong(),
-                )
+            let hover = format!("{} Tokens", group_tokens(count));
+            ui.spacing_mut().item_spacing.x = 5.;
+            ui.label(RichText::new("Tokens").size(11.5).color(palette.muted))
                 .on_hover_text(&hover);
-                if let Some(share) = &share {
-                    ui.add_space(2.);
-                    let galley = ui.fonts_mut(|fonts| {
-                        fonts.layout_no_wrap(
-                            share.clone(),
-                            FontId::proportional(11.),
-                            palette.muted,
-                        )
-                    });
-                    let (chip, _) =
-                        ui.allocate_exact_size(galley.size() + vec2(10., 4.), egui::Sense::hover());
-                    ui.painter()
-                        .rect_filled(chip, chip.height() / 2., palette.soft);
-                    ui.painter()
-                        .galley(chip.center() - galley.size() / 2., galley, palette.muted);
-                }
+            let value_color = if count == 0 {
+                palette.muted
             } else {
-                ui.label(
-                    RichText::new(language.text("暂无 Token 记录。"))
-                        .size(12.)
-                        .color(palette.muted),
-                );
+                palette.ink
+            };
+            ui.label(
+                RichText::new(format_token_count(count))
+                    .size(14.)
+                    .color(value_color)
+                    .strong(),
+            )
+            .on_hover_text(&hover);
+            if let Some(share) = share {
+                ui.add_space(2.);
+                let galley = ui.fonts_mut(|fonts| {
+                    fonts.layout_no_wrap(share, FontId::proportional(11.), palette.muted)
+                });
+                let (chip, _) =
+                    ui.allocate_exact_size(galley.size() + vec2(10., 4.), egui::Sense::hover());
+                ui.painter()
+                    .rect_filled(chip, chip.height() / 2., palette.soft);
+                ui.painter()
+                    .galley(chip.center() - galley.size() / 2., galley, palette.muted);
             }
         },
     );
 
-    if let Some(counts) = provider.counts {
-        let value = counts.total();
-        if grand_total > 0 {
-            ui.add_space(3.);
-            let width = ui.available_width();
-            let height = 3.;
-            let (track, _) = ui.allocate_exact_size(vec2(width, height), egui::Sense::hover());
-            ui.painter().rect_filled(track, height / 2., palette.soft);
-            if value > 0 {
-                let fill_w = (width * (value as f32 / grand_total as f32)).clamp(3., width);
-                let fill = Rect::from_min_size(track.min, vec2(fill_w, height));
-                ui.painter().rect_filled(fill, height / 2., accent);
-            }
+    if grand_total > 0 {
+        ui.add_space(3.);
+        let width = ui.available_width();
+        let height = 3.;
+        let (track, _) = ui.allocate_exact_size(vec2(width, height), egui::Sense::hover());
+        ui.painter().rect_filled(track, height / 2., palette.soft);
+        if count > 0 {
+            let fill_w = (width * (count as f32 / grand_total as f32)).clamp(3., width);
+            let fill = Rect::from_min_size(track.min, vec2(fill_w, height));
+            ui.painter().rect_filled(fill, height / 2., accent);
         }
-        ui.add_space(5.);
-        render_token_metric_columns(ui, counts, false);
     }
-    if provider.partial {
-        ui.add_space(4.);
-        ui.label(
-            RichText::new(language.text("部分 Token 记录暂不可用。"))
-                .size(11.)
-                .color(palette.muted),
-        );
-    }
+    ui.add_space(5.);
+    render_token_metric_columns(ui, counts, false);
 }
 
 pub(super) fn format_token_count(count: u64) -> String {

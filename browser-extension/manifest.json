@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "Naro 浏览器桥接",
+  "version": "0.1.0",
+  "minimum_chrome_version": "106",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAw+mUN4pvgSEKHWUj/02WxK/L1bI0tg7h4Cwfy69AYKmf9B44e0Btw+MDIjex2w9VUg7wOMjCXLixFrO5dUpT9VRAWrzuPd+hNLW6kDcoSTVtfjLFnSMJZUdlkd3pAXmvzciqA9rC08aGEh/xFwVoNfDqZGKfk5vevg3etMCm3Lkr8Czkyo9v/fOPIb6mvFU3IOK/SWRleR1WzI+iewuuYwrlaqa5ZHNkJ0u9uzxxpde3Y/VZdSgpmASyMFmKJdc2YN/7a4QC7ZPJfLJO56+i1872tgIbgNjH31y2WX3epFczEAkVmq39ZM+NRzcwqkrS5gazmqxz5VPP288AZAq8EwIDAQAB",
+  "permissions": ["activeTab", "scripting"],
+  "host_permissions": ["http://127.0.0.1/*"],
+  "action": {
+    "default_title": "授权当前测试页"
+  },
+  "background": {
+    "service_worker": "launch.js"
+  },
+  "content_security_policy": {
+    "extension_pages": "default-src 'self'; script-src 'self'; object-src 'none'; connect-src http://127.0.0.1:*; base-uri 'none'; form-action 'none'"
+  }
+}

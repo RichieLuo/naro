@@ -240,6 +240,7 @@ pub(super) enum ActionDialogChoice {
     DeleteProject { id: String },
     Command(String),
     SaveTurnSettings(StartupDraft),
+    SaveDraftDirectory(PathBuf),
     TaskShare {
         id: String,
         action: Option<ShareAction>,
@@ -258,6 +259,7 @@ pub(super) fn action_dialog_header(ui: &mut Ui, dialog: &ActionDialog) -> bool {
         ActionBody::Context => Icon::Usage,
         ActionBody::TaskShare { .. } => Icon::Devices,
         ActionBody::TurnSettings(_) => Icon::Sliders,
+        ActionBody::DraftDirectory(_) => Icon::Folder,
     };
     egui::Frame::new()
         .inner_margin(Margin {
@@ -304,8 +306,9 @@ pub(super) fn action_dialog_footer(
 ) -> Option<ActionDialogChoice> {
     let language = Language::in_ui(ui);
     let palette = Palette::of(ui);
+    let confirmation = matches!(&dialog.body, ActionBody::DeleteConversation { .. });
     egui::Frame::new()
-        .fill(palette.canvas)
+        .fill(if confirmation { Color32::TRANSPARENT } else { palette.canvas })
         .corner_radius(egui::CornerRadius {
             sw: 17,
             se: 17,
@@ -336,7 +339,15 @@ pub(super) fn action_dialog_footer(
                         conversation_id, ..
                     } => {
                         dismiss = "取消";
-                        if action_dialog_primary(ui, language.text("确认删除"), !busy) {
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                Button::new(RichText::new(language.text("确认删除")).color(palette.danger))
+                                    .min_size(vec2(80., 36.))
+                                    .corner_radius(10),
+                            )
+                            .clicked()
+                        {
                             choice = Some(ActionDialogChoice::DeleteConversation {
                                 id: conversation_id.clone(),
                             });
@@ -366,6 +377,12 @@ pub(super) fn action_dialog_footer(
                         dismiss = "取消";
                         if action_dialog_primary(ui, language.text("保存"), !busy) {
                             choice = Some(ActionDialogChoice::SaveTurnSettings(startup.clone()));
+                        }
+                    }
+                    ActionBody::DraftDirectory(path) => {
+                        dismiss = "取消";
+                        if action_dialog_primary(ui, language.text("保存"), !busy) {
+                            choice = Some(ActionDialogChoice::SaveDraftDirectory(PathBuf::from(path.trim())));
                         }
                     }
                     ActionBody::TaskShare {
@@ -399,7 +416,8 @@ pub(super) fn action_dialog_footer(
                     ActionBody::Context => {}
                 }
                 let dismiss = if dialog.pending { "关闭" } else { dismiss };
-                let dismiss_button = ui.add(
+                let dismiss_button = ui.add_enabled(
+                    !confirmation || !busy,
                     Button::new(language.text(dismiss))
                         .min_size(vec2(72., 36.))
                         .corner_radius(10),
@@ -871,7 +889,8 @@ impl Desktop {
         let palette = Palette::from_context(ctx);
         let busy = dialog.pending || self.action_pending;
         let screen = ctx.content_rect();
-        let width: f32 = 436.;
+        let confirmation = matches!(&dialog.body, ActionBody::DeleteConversation { .. });
+        let width: f32 = if confirmation { 350. } else { 436. };
         let id = egui::Id::new(("naro action", dialog.id));
         let modal = egui::Modal::new(id)
             .frame(popup(palette, Margin::same(0)).corner_radius(18))
@@ -879,7 +898,14 @@ impl Desktop {
             .show(ctx, |ui| {
                 ui.set_width(width.min((screen.width() - 32.).max(1.)));
                 ui.spacing_mut().item_spacing.y = 0.;
-                let close = action_dialog_header(ui, &dialog);
+                let close = if confirmation {
+                    egui::Frame::new()
+                        .inner_margin(Margin { left: ACTION_DIALOG_INSET, top: 17, bottom: 8, ..Margin::ZERO })
+                        .show(ui, |ui| ui.heading(self.language.text("删除会话")));
+                    false
+                } else {
+                    action_dialog_header(ui, &dialog)
+                };
                 let choice = egui::ScrollArea::vertical()
                     .scroll_source(SCROLL_SOURCE)
                     .id_salt("action body")
@@ -891,7 +917,7 @@ impl Desktop {
                                 left: ACTION_DIALOG_INSET,
                                 right: ACTION_DIALOG_INSET,
                                 top: 7,
-                                bottom: 21,
+                                bottom: if confirmation { 5 } else { 21 },
                             })
                             .show(ui, |ui| self.action_dialog_body(ui, &mut dialog, busy))
                             .inner
@@ -905,7 +931,7 @@ impl Desktop {
                 }
             });
 
-        if modal.should_close() {
+        if modal.should_close() && (!confirmation || !busy) {
             self.restore_composer_focus = true;
             return;
         }
@@ -914,6 +940,12 @@ impl Desktop {
             Some(ActionDialogChoice::Command(command)) => self.stage_command(command),
             Some(ActionDialogChoice::SaveTurnSettings(startup)) => {
                 self.view.startup = startup;
+                self.restore_composer_focus = true;
+            }
+            Some(ActionDialogChoice::SaveDraftDirectory(path)) => {
+                if dialog.epoch == self.epoch && self.view.is_new() {
+                    self.set_draft_directory(path);
+                }
                 self.restore_composer_focus = true;
             }
             Some(ActionDialogChoice::TaskShare { id, action }) => {
@@ -975,18 +1007,8 @@ impl Desktop {
                 }
             }
             ActionBody::DeleteConversation { title, .. } => {
-                ui.label(
-                    RichText::new(format!("确定删除会话「{title}」？"))
-                        .strong()
-                        .color(palette.ink),
-                );
-                ui.label(
-                    RichText::new(language.text(
-                        "仅删除 Naro 中保存的会话记录与附件，不会影响本机代码或原生 CLI 文件。",
-                    ))
-                    .small()
-                    .color(palette.muted),
-                );
+                let title = if title.is_empty() { language.text("未命名会话") } else { title.as_str() };
+                ui.label(language.format("「{title}」将从 Naro 中删除。", &[("title", title)]));
             }
             ActionBody::RenameProject { name, .. } => {
                 let edit =
@@ -1065,6 +1087,16 @@ impl Desktop {
                     } else {
                         ui.label(language.text("请先在目标电脑启用 Naro 远程连接。"));
                     }
+                }
+            }
+            ActionBody::DraftDirectory(path) => {
+                let edit = action_dialog_field(
+                    ui,
+                    language.text("目标电脑的工作目录"),
+                    TextEdit::singleline(path),
+                );
+                if !ui.memory(|memory| memory.areas().visible_last_frame(&ui.layer_id())) {
+                    edit.request_focus();
                 }
             }
             ActionBody::TurnSettings(startup) => {
@@ -1151,7 +1183,7 @@ impl Desktop {
                         if ui
                             .add_enabled(
                                 !state.importing,
-                                Button::new(provider.label()).selected(active),
+                                Button::new((provider_logo(ui, provider), provider.label())).selected(active),
                             )
                             .clicked()
                             && !active

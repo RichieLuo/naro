@@ -10,17 +10,21 @@ struct SessionSidebar: View {
     let directory: DeviceDirectory
     let current: ConversationTarget
     let presentation: SessionSidebarPresentation
+    let currentBusy: Bool
     let onClose: () -> Void
     let onSelect: (SessionChoice) -> Void
     let onNew: (SessionDestination) -> Void
+    let onSessionAction: (ConversationTarget, SessionActionKind, JSON) -> Void
     let onUsage: () -> Void
     let onSettings: () -> Void
     let onDevices: () -> Void
 
     @State private var deviceIssue: String?
     @State private var query = ""
+    @State private var pullRefresh: (archived: Bool, id: UUID)?
     @State private var searchExpanded = false
     @State private var expanded: [String: Bool] = [:]
+    @State private var revealCurrentOnOpen = false
     @State private var searchStarted = false
     @State private var searchLoading = false
     @State private var searchArchived = false
@@ -30,6 +34,7 @@ struct SessionSidebar: View {
     @State private var searchRevision = 0
     @State private var openingHit: String?
     @State private var hitTask: Task<Void, Never>?
+    @State private var management = SessionManagement()
 
     private var palette: NaroWorkspacePalette { NaroWorkspacePalette(colorScheme) }
     private var selectionColor: Color { palette.accent.opacity(colorScheme == .dark ? 0.22 : 0.13) }
@@ -38,9 +43,12 @@ struct SessionSidebar: View {
         let runs = runningChoices
         let groups = inventory.groups(query: query, running: runs)
         let runningBySession = Dictionary(runs.map { ($0.target.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let unlisted = inventory.unlistedAttention(provider: "all", query: query, runningIDs: Set(runningBySession.keys))
+        let unlisted = inventory.showingArchive ? [] : inventory.unlistedAttention(
+            provider: "all", query: query, runningIDs: Set(runningBySession.keys)
+        )
         let showsFullTextSearch = !searchTerm.isEmpty
-        let loadingEmptyList = inventory.loading && groups.isEmpty && unlisted.isEmpty && !showsFullTextSearch
+        let loadingEmptyList = inventory.loadingInitialList && pullRefresh?.archived != inventory.showingArchive
+            && groups.isEmpty && unlisted.isEmpty && !showsFullTextSearch
 
         VStack(spacing: 9) {
             if searchExpanded {
@@ -57,25 +65,30 @@ struct SessionSidebar: View {
                 if UIDevice.current.userInterfaceIdiom != .phone { searchField }
             }
             deviceTabs
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 4, pinnedViews: [.sectionHeaders]) {
-                    if showsFullTextSearch { fullTextSearch }
-                    unlistedRows(unlisted)
-                    if !loadingEmptyList {
-                        projectRows(groups, runningBySession: runningBySession, hasUnlistedAttention: !unlisted.isEmpty)
-                    }
+            Picker(language("会话列表"), selection: Binding(
+                get: { inventory.showingArchive },
+                set: { show in Task { await inventory.showArchive(show) } }
+            )) {
+                Text(language("项目")).tag(false)
+                Text(language("已归档")).tag(true)
+            }
+            .pickerStyle(.segmented)
+            .accessibilityIdentifier("sessions.scope")
+            sessionList(groups, runningBySession: runningBySession, unlisted: unlisted, loading: loadingEmptyList)
+                .id(inventory.showingArchive)
+                .animation(.easeInOut(duration: 0.18), value: expanded)
+                .naroSoftScrollEdges(.all)
+                .refreshable {
+                    let id = UUID()
+                    pullRefresh = (inventory.showingArchive, id)
+                    defer { if pullRefresh?.id == id { pullRefresh = nil } }
+                    await inventory.refresh(force: true)
                 }
-                .padding(.bottom, 5)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .animation(.easeInOut(duration: 0.18), value: expanded)
-            .naroSoftScrollEdges(.all)
-            .refreshable { await inventory.refresh(force: true) }
-            .scrollDismissesKeyboard(.interactively)
-            .accessibilityIdentifier("sessions.list")
-            .overlay {
-                if loadingEmptyList { loadingSessions.allowsHitTesting(false) }
-            }
+                .scrollDismissesKeyboard(.interactively)
+                .accessibilityIdentifier("sessions.list")
+                .overlay {
+                    if loadingEmptyList { loadingSessions.allowsHitTesting(false) }
+                }
             VStack(spacing: 0) {
                 Rectangle()
                     .fill(palette.line)
@@ -119,17 +132,57 @@ struct SessionSidebar: View {
         .onChange(of: searchArchived) { _, _ in
             if searchStarted { Task { await search() } }
         }
+        .onChange(of: inventory.showingArchive) { _, _ in resetSearch() }
+        .onChange(of: inventory.listRevision) { _, _ in
+            if searchStarted && openingHit == nil && presentation.isOpen { Task { await search() } }
+        }
+        .sessionManagementAlerts(management, onAction: performManagement)
         .background {
             SidebarDismissalObserver(presentation: presentation) {
                 searching = false
+                management.renameTarget = nil
                 cancelOpeningHit()
             }
         }
         .onDisappear { cancelOpeningHit() }
     }
 
+    private func sessionList(
+        _ groups: [NaroSessionGroup], runningBySession: [String: SessionChoice],
+        unlisted: [SessionChoice], loading: Bool
+    ) -> some View {
+        let group = revealCurrentOnOpen ? groups.first { group in
+            group.rows.contains { isCurrent($0.choice.target) }
+        } : nil
+        let rowID = group?.rows.first { isCurrent($0.choice.target) }?.id
+
+        return ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 4, pinnedViews: [.sectionHeaders]) {
+                    if !searchTerm.isEmpty { fullTextSearch }
+                    unlistedRows(unlisted)
+                    if !loading {
+                        projectRows(groups, runningBySession: runningBySession, hasUnlistedAttention: !unlisted.isEmpty)
+                    }
+                }
+                .padding(.bottom, 5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .onChange(of: presentation.isOpen, initial: true) { _, open in
+                revealCurrentOnOpen = open && searchTerm.isEmpty
+            }
+            .task(id: rowID) {
+                guard !Task.isCancelled, let rowID, let group, presentation.isOpen, revealCurrentOnOpen else { return }
+                revealCurrentOnOpen = false
+                guard searchTerm.isEmpty, expanded[expansionID(group)] != false else { return }
+                proxy.scrollTo(rowID, anchor: .center)
+            }
+        }
+    }
+
     private var brand: some View {
-        HStack(spacing: 10) {
+        let phone = UIDevice.current.userInterfaceIdiom == .phone
+        return HStack(spacing: 10) {
             Image("Brand")
                 .resizable()
                 .frame(width: 32, height: 32)
@@ -139,53 +192,54 @@ struct SessionSidebar: View {
                 .font(.title3.weight(.bold))
                 .accessibilityAddTraits(.isHeader)
             Spacer()
-            newSessionButton
-            let phone = UIDevice.current.userInterfaceIdiom == .phone
-            if phone {
-                headerButton("magnifyingglass", language("搜索会话"), "sessions.openSearch") { searchExpanded = true }
+            headerButton("plus", language("新建会话"), "sessions.new", usesGlass: phone, accented: true) {
+                let selected = current.provider
+                let destination = current.cwd.isEmpty
+                    ? inventory.defaultDestination(provider: selected)
+                    : SessionDestination(provider: selected, cwd: current.cwd, projectID: current.projectID)
+                onNew(destination)
             }
-            headerButton(phone ? "arrow.left" : "xmark", language(phone ? "返回会话" : "收起会话列表"), "sessions.close", onClose)
+            if phone {
+                headerButton("magnifyingglass", language("搜索会话"), "sessions.openSearch", usesGlass: true) {
+                    searchExpanded = true
+                }
+            }
+            headerButton("xmark", language("收起会话列表"), "sessions.close", usesGlass: phone, onClose)
         }
     }
 
-    private func headerButton(_ icon: String, _ label: String, _ id: String, _ action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: icon)
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(palette.ink)
-                .frame(width: 36, height: 36)
-                .background(palette.soft, in: Circle())
-                .overlay { Circle().strokeBorder(palette.line).allowsHitTesting(false) }
-                .frame(width: 44, height: 44)
-                .contentShape(Circle())
+    private func headerButton(
+        _ icon: String, _ label: String, _ id: String,
+        usesGlass: Bool = false, accented: Bool = false, _ action: @escaping () -> Void
+    ) -> some View {
+        let symbol = Image(systemName: icon)
+            .font(.system(size: accented ? 15 : 16, weight: .semibold))
+            .foregroundStyle(accented ? palette.accent : palette.ink)
+        return Group {
+            if #available(iOS 26, *), usesGlass {
+                Button(action: action) {
+                    symbol.frame(width: 16, height: 16)
+                }
+                .buttonStyle(.glass)
+                .buttonBorderShape(.circle)
+                .controlSize(.large)
+            } else {
+                let fill = accented ? palette.accent.opacity(colorScheme == .dark ? 0.20 : 0.12) : palette.soft
+                Button(action: action) {
+                    symbol
+                        .frame(width: 36, height: 36)
+                        .background(fill, in: Circle())
+                        .overlay {
+                            if !accented { Circle().strokeBorder(palette.line).allowsHitTesting(false) }
+                        }
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+            }
         }
-        .buttonStyle(.plain)
         .accessibilityLabel(label)
         .accessibilityIdentifier(id)
-    }
-
-    private var newSessionButton: some View {
-        Button {
-            let selected = current.provider
-            let destination = current.cwd.isEmpty
-                ? inventory.defaultDestination(provider: selected)
-                : SessionDestination(provider: selected, cwd: current.cwd, projectID: current.projectID)
-            onNew(destination)
-        } label: {
-            Image(systemName: "plus")
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(palette.accent)
-                .frame(width: 36, height: 36)
-                .background(
-                    palette.accent.opacity(colorScheme == .dark ? 0.20 : 0.12),
-                    in: Circle()
-                )
-                .frame(width: 44, height: 44)
-                .contentShape(Circle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(language("新建会话"))
-        .accessibilityIdentifier("sessions.new")
     }
 
     private var searchField: some View {
@@ -304,7 +358,7 @@ struct SessionSidebar: View {
                                     .frame(minHeight: 44)
                             }
                             .buttonStyle(.plain)
-                            .disabled(directory.connecting || (row.cloud != nil && directory.cloudRefreshing))
+                            .disabled(directory.connecting)
                             .accessibilityAddTraits(selected ? [.isSelected] : [])
                             .accessibilityValue(directory.isConnected(row.device.address) ? language("已连接", "Connected", "接続済み") : "")
                             .accessibilityIdentifier("sessions.device." + row.id)
@@ -368,12 +422,14 @@ struct SessionSidebar: View {
         _ groups: [NaroSessionGroup], runningBySession: [String: SessionChoice], hasUnlistedAttention: Bool
     ) -> some View {
         if groups.isEmpty {
-            if inventory.loading {
-                loadingSessions.frame(maxWidth: .infinity)
-            } else if let issue = inventory.issue(provider: "all") {
+            if let issue = inventory.issue(provider: "all") {
                 sidebarNote(issue)
-            } else if !hasUnlistedAttention {
-                sidebarNote(searchTerm.isEmpty ? language("暂无本机项目或会话") : language("没有匹配的项目或会话"))
+            } else if !inventory.loadingInitialList && !hasUnlistedAttention {
+                if searchTerm.isEmpty {
+                    sidebarNote(language(inventory.showingArchive ? "暂无归档会话" : "暂无本机项目或会话"))
+                } else {
+                    sidebarNote(language("没有匹配的项目或会话"))
+                }
             }
         } else {
             let byName = Dictionary(grouping: groups, by: \.name)
@@ -396,10 +452,11 @@ struct SessionSidebar: View {
                             let running = run != nil
                             let statuses = inventory.attention(for: row.choice.target)?.statuses ?? []
                             Button {
-                                expanded[group.id] = true
+                                expanded[expansionID(group)] = true
                                 onSelect(run ?? row.choice)
                             } label: {
-                                sessionLabel(row.choice.target, updated: row.updated, pinned: row.pinned, running: running, statuses: statuses)
+                                sessionLabel(row.choice.target, updated: row.updated, pinned: row.pinned, running: running || row.sending,
+                                             statuses: statuses)
                                     .padding(.horizontal, 8)
                                     .frame(minHeight: 44)
                                     .background { selectionFill(selected) }
@@ -408,16 +465,13 @@ struct SessionSidebar: View {
                             .buttonStyle(.plain)
                             .accessibilityValue([
                                 row.pinned ? language("已置顶") : "",
+                                row.sending ? language("发送中") : "",
                                 statusDescription(statuses, running: running)
                             ].filter { !$0.isEmpty }.joined(separator: " · "))
                             .accessibilityAddTraits(selected ? .isSelected : [])
                             .accessibilityIdentifier("sessions.row." + row.id)
                             .contextMenu {
-                                if let id = row.choice.target.sessionID, !id.isEmpty {
-                                    Button(language(row.pinned ? "取消置顶" : "置顶会话")) {
-                                        inventory.setPinned(.conversation, id: id, pinned: !row.pinned)
-                                    }
-                                }
+                                rowActions(row.choice, pinned: row.pinned, sending: row.sending)
                             }
                             .padding(.leading, 6)
                             .overlay(alignment: .leading) {
@@ -426,18 +480,53 @@ struct SessionSidebar: View {
                                     .allowsHitTesting(false)
                             }
                             .padding(.leading, 10)
+                            .id(row.id)
                         }
                     }
                 } header: {
                     groupHeading(
                         group, open: open,
-                        running: !open && group.rows.contains { runningBySession[$0.id] != nil },
+                        running: !open && group.rows.contains { $0.sending || runningBySession[$0.id] != nil },
                         subtitle: [kind, path].filter { !$0.isEmpty }.joined(separator: " · ")
                     )
                     .background(palette.paper)
                 }
             }
         }
+    }
+
+    @ViewBuilder private func rowActions(_ choice: SessionChoice, pinned: Bool?, sending: Bool = false) -> some View {
+        if let id = choice.target.sessionID, !id.isEmpty {
+            ForEach(SessionActionKind.management(archived: choice.archived)) { kind in
+                Button(role: kind == .delete ? .destructive : nil) {
+                    switch kind {
+                    case .rename: management.beginRename(choice.target)
+                    case .delete: management.deletion = choice.target
+                    case .archive, .unarchive: performManagement(kind, for: choice.target)
+                    case .context: break
+                    }
+                } label: {
+                    Label(language(kind.rawValue), systemImage: kind.icon)
+                }
+                .disabled(sending || sessionBusy(choice.target) || inventory.isMutating(choice.target))
+            }
+            if let pinned {
+                Button(language(pinned ? "取消置顶" : "置顶会话"), systemImage: pinned ? "pin.slash" : "pin") {
+                    inventory.setPinned(.conversation, id: id, pinned: !pinned)
+                }
+            }
+        }
+    }
+
+    private func sessionBusy(_ target: ConversationTarget) -> Bool {
+        (isCurrent(target) && currentBusy) || inventory.running.contains { run in
+            (run["conversation_id"].optionalString ?? run["session_id"].optionalString) == target.sessionID
+        }
+    }
+
+    private func performManagement(_ kind: SessionActionKind, for target: ConversationTarget) {
+        guard !sessionBusy(target), !inventory.isMutating(target) else { return }
+        management.perform(kind, target: target, inventory: inventory, onAction: onSessionAction)
     }
 
     private func sidebarNote(_ message: String) -> some View {
@@ -448,7 +537,11 @@ struct SessionSidebar: View {
     }
 
     private func isOpen(_ group: NaroSessionGroup, index: Int) -> Bool {
-        expanded[group.id] ?? (index == 0 || group.project?.pinned == true || !searchTerm.isEmpty || group.rows.contains { isCurrent($0.choice.target) })
+        expanded[expansionID(group)] ?? (index == 0 || group.project?.pinned == true || !searchTerm.isEmpty || group.rows.contains { isCurrent($0.choice.target) })
+    }
+
+    private func expansionID(_ group: NaroSessionGroup) -> String {
+        inventory.showingArchive ? "archive:" + group.id : group.id
     }
 
     private func isCurrent(_ target: ConversationTarget) -> Bool {
@@ -490,7 +583,7 @@ struct SessionSidebar: View {
         let state = open ? language("已展开", "Expanded", "展開中") : language("已折叠", "Collapsed", "折りたたみ")
         return HStack(spacing: 2) {
             Button {
-                expanded[group.id] = !open
+                expanded[expansionID(group)] = !open
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: open ? "chevron.down" : "chevron.right")
@@ -530,13 +623,13 @@ struct SessionSidebar: View {
             ].filter { !$0.isEmpty }.joined(separator: " · "))
             .accessibilityIdentifier("sessions.group." + group.id)
             .contextMenu {
-                if let project = group.project {
+                if !inventory.showingArchive, let project = group.project {
                     Button(language(project.pinned ? "取消置顶" : "置顶项目")) {
                         inventory.setPinned(.project, id: project.id, pinned: !project.pinned)
                     }
                 }
             }
-            if !group.path.isEmpty {
+            if !inventory.showingArchive, !group.path.isEmpty {
                 Button {
                     expanded[group.id] = true
                     let engine = current.provider
@@ -639,21 +732,9 @@ struct SessionSidebar: View {
 
     @ViewBuilder private func providerLogo(_ provider: String) -> some View {
         let name = SessionInventory.providerName(provider)
-        let asset: String? = switch provider {
-        case "codex": "ProviderOpenAI"
-        case "claude": "ProviderClaude"
-        case "antigravity": "ProviderAntigravity"
-        default: nil
-        }
-        if let asset {
-            Image(asset)
-                .renderingMode(provider == "codex" ? .template : .original)
-                .resizable()
-                .scaledToFit()
-                .frame(width: 14, height: 14)
-                .foregroundStyle(palette.ink)
+        if ProviderLogo.asset(for: provider) != nil {
+            ProviderLogo(provider: provider, announcesName: true)
                 .help(name)
-                .accessibilityLabel(name)
                 .accessibilityIdentifier("sessions.provider." + provider)
         } else {
             Text(name)
@@ -682,9 +763,11 @@ struct SessionSidebar: View {
             .disabled(searchLoading || openingHit != nil)
             .accessibilityIdentifier("sessions.searchCodex")
             if searchStarted {
-                Toggle(language("仅搜索归档会话", "Search archived sessions", "アーカイブ済みのセッションを検索"), isOn: $searchArchived)
-                    .font(.footnote)
-                    .padding(.horizontal, 8)
+                if !inventory.showingArchive {
+                    Toggle(language("包含已归档会话"), isOn: $searchArchived)
+                        .font(.footnote)
+                        .padding(.horizontal, 8)
+                }
                 if let searchError {
                     sidebarNote(language(searchError))
                 }
@@ -707,7 +790,8 @@ struct SessionSidebar: View {
         return searchHits.filter { hit in
             let id = hit["conversation"]["id"].string
             guard !id.isEmpty else { return false }
-            return seen.insert(id).inserted
+            return (!inventory.showingArchive || hit["conversation"]["archived"].optionalBool == true)
+                && seen.insert(id).inserted
         }
     }
 
@@ -757,6 +841,11 @@ struct SessionSidebar: View {
         .disabled(openingHit != nil)
         .accessibilityValue(statusDescription(statuses))
         .accessibilityIdentifier("sessions.result." + id)
+        .contextMenu {
+            if let row {
+                rowActions(row.choice, pinned: nil)
+            }
+        }
     }
 
     private func resetSearch() {
@@ -788,7 +877,11 @@ struct SessionSidebar: View {
         defer { if searchRevision == revision { searchLoading = false } }
 
         do {
-            let parameters = ["q": term, "archived": String(searchArchived), "limit": "50"]
+            let archive = inventory.showingArchive
+            let parameters = [
+                "q": term, "archived": String(archive || searchArchived),
+                "archived_only": String(archive), "limit": "50"
+            ]
             let response = try await inventory.client.request("/conversations/search", query: parameters)
             guard searchRevision == revision, !Task.isCancelled else { return }
             searchHits = response["hits"].array
@@ -802,7 +895,7 @@ struct SessionSidebar: View {
         guard !Task.isCancelled, let id = conversation["id"].optionalString, !id.isEmpty else { return }
         let revision = searchRevision
         let term = searchTerm
-        let archived = conversation["archived"].optionalBool ?? searchArchived
+        let archived = conversation["archived"].optionalBool ?? false
         openingHit = id
         let escaped = NaroClient.segment(id)
         let result = try? await inventory.client.request("/conversations/\(escaped)/occurrences", query: ["q": term])

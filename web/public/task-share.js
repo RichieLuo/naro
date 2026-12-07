@@ -39,6 +39,7 @@ function renderMessages(turns, showRouting) {
     if (row.role === "routing") {
       rendered = element("div", "", "routing-meta" + (row.badge.isFallback ? " is-fallback" : ""));
       const label = element("span", row.badge.text, "routing-meta-label");
+      label.dataset.providerMark = row.badge.provider;
       if (row.badge.title) label.title = row.badge.title;
       rendered.append(label);
     } else {

@@ -1,138 +1,25 @@
 use super::*;
 
 impl Desktop {
-    pub(super) fn new_session_form(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        let palette = Palette::of(ui);
+    pub(super) fn new_session_welcome(&mut self, ui: &mut Ui) {
         let language = Language::in_ui(ui);
-        ui.label(RichText::new(language.text("新建会话")).size(31.));
-        ui.label(
-            RichText::new("选择项目目录和执行引擎，直接发送即可开始对话；对话过程中可随时切换引擎与模型。")
-                .small()
-                .color(palette.muted),
-        );
-        ui.add_space(16.);
-        ui.add_enabled_ui(!self.view.pending(), |ui| {
-            ui.label(
-                RichText::new(language.text(if self.remote.is_some() {
-                    "目标电脑的工作目录"
-                } else {
-                    "工作目录"
-                }))
-                .color(palette.muted)
-                .size(12.5),
+        let greeting = self.view.welcome_greeting(&mut self.next_welcome_greeting);
+        ui.vertical_centered(|ui| {
+            ui.add(
+                egui::Image::new((self.brand.id(), egui::Vec2::splat(52.)))
+                    .corner_radius(14.),
             );
-            if self.remote.is_some() {
-                let mut directory = self.folder.to_string_lossy().into_owned();
-                if input::text_edit(
-                    ui,
-                    TextEdit::singleline(&mut directory)
-                        .desired_width(f32::INFINITY)
-                        .margin(Margin::symmetric(9, 7))
-                        .hint_text(input::hint_text(language.text("目标电脑的工作目录"))),
-                    false,
-                )
-                .changed()
-                {
-                    self.folder = PathBuf::from(directory);
-                    self.view.project_id = None;
-                    self.view.clear_startup_settings();
-                }
-            } else {
-                let path = self.folder.display().to_string();
-                let name = self.folder.file_name().map(|name| name.to_string_lossy());
-                let project = self
-                    .view
-                    .project_id
-                    .as_deref()
-                    .and_then(|id| self.project_by_id(id));
-                let title = project
-                    .map(|project| project.name.as_str())
-                    .or(name.as_deref())
-                    .unwrap_or(if path.is_empty() {
-                        language.text("选择文件夹")
-                    } else {
-                        &path
-                    });
-                let (rect, response) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 60.), egui::Sense::click());
-                response.widget_info(|| {
-                    WidgetInfo::labeled(
-                        WidgetType::Button,
-                        response.enabled(),
-                        language.text("选择工作目录"),
-                    )
-                });
-                let visuals = ui.style().interact(&response);
-                let painter = ui.painter();
-                painter.rect(
-                    rect,
-                    10,
-                    visuals.weak_bg_fill,
-                    visuals.bg_stroke,
-                    StrokeKind::Inside,
-                );
-                let badge = Rect::from_center_size(
-                    egui::pos2(rect.left() + 29., rect.center().y),
-                    vec2(32., 32.),
-                );
-                painter.rect_filled(badge, 8, palette.tint);
-                Icon::Folder.paint(painter, badge.center(), palette.accent);
-                Icon::Right.paint(painter, rect.right_center() - vec2(17., 0.), palette.muted);
-                let x = rect.left() + 53.;
-                let width = (rect.width() - 85.).max(1.);
-                let show_path = !path.is_empty() && title != path;
-                if show_path {
-                    paint_line(
-                        ui,
-                        egui::pos2(x, rect.top() + 31.),
-                        &path,
-                        11.5,
-                        palette.muted,
-                        width,
-                    );
-                }
-                let top = rect.top() + if show_path { 10. } else { 18. };
-                paint_line(ui, egui::pos2(x, top), title, 14., palette.ink, width);
-                if response
-                    .on_hover_text(if path.is_empty() {
-                        language.text("选择工作目录")
-                    } else {
-                        path.as_str()
-                    })
-                    .clicked()
-                    && let Some(path) = rfd::FileDialog::new()
-                        .set_title(language.text("选择 Naro 的工作目录"))
-                        .pick_folder()
-                {
-                    if !project.is_some_and(|project| path.starts_with(&project.root_path)) {
-                        self.view.project_id = None;
-                    }
-                    self.view.clear_startup_settings();
-                    self.folder = path;
-                }
-            }
-
             ui.add_space(12.);
-            ui.label(
-                RichText::new(language.text("引擎"))
-                    .color(palette.muted)
-                    .size(12.5),
+            ui.add(
+                Label::new(
+                    RichText::new(language.text(greeting))
+                        .size(28.)
+                        .strong()
+                        .color(Palette::of(ui).ink),
+                )
+                .halign(Align::Center)
+                .wrap(),
             );
-            ui.horizontal(|ui| {
-                let width = (ui.available_width() - 2. * ui.spacing().item_spacing.x) / 3.;
-                for provider in Provider::ALL {
-                    let active = self.view.provider == provider;
-                    let button = ui.add(
-                        Button::new(RichText::new(provider.label()).color(palette.ink))
-                            .min_size(vec2(width, 39.))
-                            .selected(active),
-                    );
-                    if button.clicked() && !active {
-                        self.view.clear_startup_settings();
-                        self.select_target_provider(ctx, provider);
-                    }
-                }
-            });
         });
     }
 
@@ -661,12 +548,13 @@ impl Desktop {
                                             }
                                             let details = detail_parts.join(" · ");
                                             ui.add(
-                                                Label::new(
+                                                AtomLayout::new((
+                                                    provider_logo(ui, entry_provider),
                                                     RichText::new(&details)
                                                         .size(11.)
                                                         .color(palette.muted),
-                                                )
-                                                .truncate(),
+                                                ))
+                                                .wrap_mode(egui::TextWrapMode::Truncate),
                                             )
                                             .on_hover_text(details);
                                         });
@@ -1174,7 +1062,10 @@ fn render_routing_decision(
         };
     ui.vertical_centered(|ui| {
         let color = if is_fallback { palette.muted } else { palette.accent };
-        let response = ui.label(RichText::new(text).color(color).size(11.5));
+        let response = ui.add(AtomLayout::new((
+            provider_logo(ui, routing.selected_provider),
+            RichText::new(text).color(color).size(11.5),
+        )));
         if let Some(reason) = routing.fallback_reason.as_deref() {
             response.on_hover_text(reason);
         }
@@ -1941,11 +1832,16 @@ impl RoutingReportRow<'_> {
                         .strong()
                         .color(color),
                 );
-                ui.label(
+                let mut summary_atoms = Atoms::default();
+                if task_count == 0 {
+                    summary_atoms.push_right(provider_logo(ui, self.decision.selected_provider));
+                }
+                summary_atoms.push_right(
                     RichText::new(format!("{summary}{timing}"))
                         .size(11.5)
                         .color(palette.muted),
                 );
+                ui.add(AtomLayout::new(summary_atoms));
             })
             .response
         };
@@ -2001,14 +1897,15 @@ impl RoutingReportRow<'_> {
                 let number = index + 1;
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(language.text(status)).size(11.5).color(color));
-                    ui.label(
+                    ui.add(AtomLayout::new((
+                        provider_logo(ui, provider),
                         RichText::new(format!(
                             "#{number} {excerpt} · {route} → {} · {model}",
                             provider.label(),
                         ))
                         .size(11.5)
                         .color(palette.muted),
-                    )
+                    )))
                     .on_hover_text(task.target.fallback_reason.as_deref().unwrap_or(&task.task));
                     if !task.depends_on.is_empty() {
                         let dependencies = task
@@ -2220,7 +2117,7 @@ impl Desktop {
         struct FlowRow<'a> {
             id: Option<&'a str>,
             model: String,
-            provider_label: String,
+            provider: Provider,
             trigger_label: String,
             active_count: usize,
             completed_hits: usize,
@@ -2261,7 +2158,7 @@ impl Desktop {
             FlowRow {
                 id,
                 model: model_display_for_provider(&self.models, provider, model),
-                provider_label: provider.label().to_owned(),
+                provider,
                 trigger_label,
                 active_count: usize::from(first.is_some()) + routes.count(),
                 completed_hits: completed_routes
@@ -2595,7 +2492,7 @@ impl Desktop {
                 painter.circle_stroke(dot_center, 3.8, Stroke::new(1., palette.muted));
             }
 
-            let left_label = format!("{}  {}", row.model, row.provider_label);
+            let left_label = format!("{}  {}", row.model, row.provider.label());
             let trigger = if is_live && row.active_count > 1 {
                 format!("×{} · {}", row.active_count, row.trigger_label)
             } else if row.completed_hits > 0 {
@@ -2604,7 +2501,7 @@ impl Desktop {
                 row.trigger_label.clone()
             };
             let text_color = if active { palette.ink } else { palette.muted };
-            let inner_w = (rect.width() - 38.).max(1.);
+            let inner_w = (rect.width() - 56.).max(1.);
             let left_galley = layout_single_line(
                 ui,
                 &left_label,
@@ -2615,12 +2512,17 @@ impl Desktop {
             let right_max_w = (inner_w - left_galley.size().x - 6.).max(1.);
             let right_galley = layout_single_line(ui, &trigger, 11.5, text_color, right_max_w);
             let left_pos = egui::pos2(
-                rect.left() + 28.,
+                rect.left() + 46.,
                 rect.center().y - left_galley.size().y * 0.5,
             );
             let right_pos = egui::pos2(
                 rect.right() - 10. - right_galley.size().x,
                 rect.center().y - right_galley.size().y * 0.5,
+            );
+            paint_provider_logo(
+                ui,
+                row.provider,
+                Rect::from_min_size(egui::pos2(rect.left() + 28., rect.center().y - 7.), vec2(14., 14.)),
             );
             painter.galley(left_pos, left_galley, text_color);
             painter.galley(right_pos, right_galley, text_color);

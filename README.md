@@ -287,6 +287,10 @@ cargo build --manifest-path desktop/Cargo.toml --locked
 node android/tests/run-desktop.mjs emulator-5554
 ```
 
+## 浏览器扩展桥接
+
+在目标电脑上为 Chrome 或 Edge 配对一个已登录的自有系统测试页后，普通本机 Naro 会话可读取公开测试内容、填写测试字段并申请点击下单。每次填写或点击均在扩展窗口确认。安装步骤、页面标记、权限与测试命令见[浏览器扩展说明](browser-extension/README.md)。
+
 ## CLI 设置
 
 Codex 使用 `app-server` 读取原会话。Claude Code 从本机 JSONL 读取历史，并用 `--resume` 续聊。Antigravity 通过 ACP 读取和续聊，来自 Antigravity 桌面端的会话会使用对应的数据目录。

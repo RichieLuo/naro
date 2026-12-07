@@ -234,7 +234,7 @@ impl Desktop {
     }
 
     pub(super) fn can_navigate_in_workspace(&self) -> bool {
-        self.remote.is_none() || (!self.view.pending() && !self.run_command_pending)
+        self.remote.is_none() || !self.run_command_pending
     }
 
     pub(super) fn finish_device_connection(&mut self, ctx: &egui::Context, remote: RemoteClient) {
@@ -263,17 +263,26 @@ impl Desktop {
                 }
             }
         }
-        let new_view = || SavedView {
-            view: View::new(Provider::Codex),
-            folder: PathBuf::new(),
-            model_preferences: HashMap::new(),
+        let new_view = |app: &Self| {
+            let mut view = View::new_draft(Provider::Codex, app.new_session_defaults.get(&address));
+            if let Some(catalog) = app.model_catalogs
+                .entry(&remote.model_catalog_scope(), view.target_provider)
+                .and_then(|entry| entry.catalog.as_ref())
+            {
+                view.select_initial_model(catalog);
+            }
+            SavedView {
+                view,
+                folder: PathBuf::new(),
+                model_preferences: HashMap::new(),
+            }
         };
         if self.can_switch_workspace() {
             self.remember_conversation_layout();
             let saved = self
                 .inactive_devices
                 .remove(&address)
-                .map_or_else(new_view, |(_, saved)| saved);
+                .map_or_else(|| new_view(self), |(_, saved)| saved);
             let inactive = self.replace_view(saved);
             if let Some(previous) = self.remote.replace(remote) {
                 self.inactive_devices.insert(
@@ -286,9 +295,10 @@ impl Desktop {
             self.reload_workspace(ctx);
         } else {
             // Pairing can finish while the current workspace is handling a new action.
-            self.inactive_devices
-                .entry(address)
-                .or_insert_with(|| (remote, new_view()));
+            if !self.inactive_devices.contains_key(&address) {
+                let saved = new_view(self);
+                self.inactive_devices.insert(address, (remote, saved));
+            }
         }
     }
 
@@ -318,6 +328,8 @@ impl Desktop {
         self.projects.clear();
         self.conversations.clear();
         self.workspace_loading = false;
+        self.workspace_projects_loaded = false;
+        self.workspace_archive_loaded = false;
         self.workspace_error = None;
         let scope = self.model_catalog_scope();
         self.model_catalogs.activate(&scope);
@@ -333,6 +345,7 @@ impl Desktop {
         self.remote_error = None;
         self.run_command_pending = false;
         self.search.clear();
+        self.sidebar_archived = false;
         self.conversation_search = ConversationSearch::default();
         self.cli_import = None;
         self.action_dialog = None;
@@ -367,10 +380,25 @@ impl Desktop {
         }
         self.catalog_epoch += 1;
         let epoch = self.catalog_epoch;
+        let include_archived = self.sidebar_archived;
         self.workspace_loading = true;
+        self.workspace_manual_refresh = false;
+        self.workspace_error = None;
         self.background(ctx, move |workspace| {
-            Update::Workspace(epoch, workspace.workspace_snapshot(false))
+            Update::Workspace(
+                epoch,
+                include_archived,
+                workspace.workspace_snapshot(include_archived),
+            )
         });
+    }
+
+    pub(super) fn workspace_list_loaded(&self) -> bool {
+        if self.sidebar_archived {
+            self.workspace_archive_loaded
+        } else {
+            self.workspace_projects_loaded
+        }
     }
 
     pub(super) fn add_project(&mut self, ctx: &egui::Context, path: PathBuf) {
@@ -527,13 +555,13 @@ impl Desktop {
             // Only a cold first load validates preferences. A background update of an
             // existing list must not override a model/effort the user has just chosen.
             if !self.models.contains_key(&provider) && self.view.target_provider == provider {
-                if let Some(saved) = self.view.selection.model.clone()
-                    && !catalog.models.iter().any(|model| model.id == saved)
+                if self.view.selection.model.as_ref().is_some_and(|saved| {
+                    !catalog.models.iter().any(|model| &model.id == saved)
+                })
+                    || self.view.is_new()
+                    || self.view.target_provider != self.view.provider
                 {
-                    self.view.needs_model_reselect = Some(saved);
-                    self.view.selection = ModelSelection::default();
-                } else if self.view.is_new() || self.view.target_provider != self.view.provider {
-                    self.view.selection.retain_supported(catalog);
+                    self.view.select_initial_model(catalog);
                 }
             }
             // Unchanged responses never replace the displayed catalog at all.
@@ -821,25 +849,67 @@ impl Desktop {
         self.projects.iter().find(|project| project.id == id)
     }
 
+    pub(super) fn new_session_model_key(&self) -> &str {
+        self.remote.as_ref().map_or("local", RemoteClient::address)
+    }
+
+    pub(super) fn initialize_draft(&mut self, provider: Provider) {
+        let configured = self.new_session_defaults.get(self.new_session_model_key());
+        self.view = View::new_draft(provider, configured);
+        self.restore_model_preference();
+    }
+
+    pub(super) fn has_working_directory(&self) -> bool {
+        if self.remote.is_some() {
+            !self.folder.to_string_lossy().trim().is_empty()
+        } else {
+            self.folder.is_dir()
+        }
+    }
+
+    pub(super) fn choose_draft_directory(&mut self) {
+        if self.remote.is_some() {
+            self.open_action(ActionBody::DraftDirectory(self.folder.to_string_lossy().into_owned()));
+        } else {
+            let mut picker = rfd::FileDialog::new()
+                .set_title(self.language.text("选择 Naro 的工作目录"));
+            if self.folder.is_dir() {
+                picker = picker.set_directory(&self.folder);
+            }
+            if let Some(path) = picker.pick_folder() {
+                self.set_draft_directory(path);
+            }
+        }
+    }
+
+    pub(super) fn set_draft_directory(&mut self, path: PathBuf) {
+        if self.folder == path {
+            return;
+        }
+        let belongs_to_project = !path.as_os_str().is_empty()
+            && self.view.project_id.as_deref()
+                .and_then(|id| self.project_by_id(id))
+                .is_some_and(|project| path.starts_with(&project.root_path));
+        if !belongs_to_project {
+            self.view.project_id = None;
+        }
+        self.view.clear_startup_settings();
+        self.folder = path;
+    }
+
     pub(super) fn restore_model_preference(&mut self) {
         let provider = self.view.target_provider;
-        let mut selection = self
-            .model_preferences
-            .get(&provider)
+        let defaults = self.new_session_defaults.get(self.new_session_model_key());
+        self.view.selection = defaults
+            .filter(|_| self.view.is_new())
+            .and_then(|defaults| defaults.models.get(&provider))
+            .or_else(|| self.model_preferences.get(&provider))
             .cloned()
             .unwrap_or_default();
         self.view.needs_model_reselect = None;
         if let Some(catalog) = self.models.get(&provider) {
-            if let Some(saved) = selection.model.clone()
-                && !catalog.models.iter().any(|model| model.id == saved)
-            {
-                self.view.needs_model_reselect = Some(saved);
-                selection = ModelSelection::default();
-            } else {
-                selection.retain_supported(catalog);
-            }
+            self.view.select_initial_model(catalog);
         }
-        self.view.selection = selection;
         if !self.view.is_new() {
             // A provider preference supplies the model for a switch. The session may
             // already have its own effort for that model.
@@ -995,6 +1065,24 @@ impl Desktop {
     pub(super) fn park_conversation(&mut self) {
         self.remember_conversation_layout();
         self.files.park_for_conversation(self.view.id.as_deref());
+        if let Some(id) = self.view.local_id
+            && (self.view.pending()
+                || self.view.has_draft()
+                || !self.view.other_drafts.is_empty()
+                || !self
+                    .conversations
+                    .iter()
+                    .any(|row| Some(&row.id) == self.view.id.as_ref()))
+        {
+            let next = View::new(self.view.target_provider);
+            let local = LocalConversation {
+                scope: self.model_catalog_scope(),
+                folder: self.folder.clone(),
+                view: std::mem::replace(&mut self.view, next),
+            };
+            self.local_conversations.insert(id, local);
+            return;
+        }
         if let Some(snapshot) = self.view.snapshot.take() {
             self.recent_run_snapshots.remember(
                 self.model_catalog_scope(),
@@ -1003,6 +1091,44 @@ impl Desktop {
             );
         }
         self.park_outgoing();
+    }
+
+    pub(super) fn merge_confirmed_local_conversations(&mut self) {
+        let scope = self.model_catalog_scope();
+        let confirmed: HashSet<_> = self.conversations.iter().map(|row| row.id.as_str()).collect();
+        self.local_conversations.retain(|_, local| {
+            let view = &mut local.view;
+            let Some(id) = &view.id else {
+                return true;
+            };
+            if local.scope != scope
+                || view.pending()
+                || view.has_draft()
+                || !view.other_drafts.is_empty()
+                || !confirmed.contains(id.as_str())
+            {
+                return true;
+            }
+            if !view.outgoing.is_empty() {
+                let key = OutgoingConversation {
+                    scope: scope.clone(),
+                    target: OutgoingTarget::Conversation(id.clone()),
+                };
+                self.parked_outgoing
+                    .entry(key)
+                    .or_default()
+                    .messages
+                    .append(&mut view.outgoing);
+            }
+            if let Some(snapshot) = view.snapshot.take() {
+                self.recent_run_snapshots.remember(
+                    scope.clone(),
+                    snapshot,
+                    view.transcript.messages.len(),
+                );
+            }
+            false
+        });
     }
 
     pub(super) fn park_outgoing(&mut self) {

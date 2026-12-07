@@ -379,6 +379,7 @@ pub(super) enum Icon {
     Agent,
     AgentSmall,
     Usage,
+    Gear,
     Refresh,
     Image,
     Send,
@@ -648,6 +649,34 @@ impl Icon {
                 line((-4.75, 5.), (-4.75, 0.75));
                 line((0., 5.), (0., -4.75));
                 line((4.75, 5.), (4.75, -1.75));
+            }
+            Self::Gear => {
+                // Rotate one rounded tooth to match the iOS gearshape silhouette.
+                let tooth = [
+                    (-1.95, -4.71),
+                    (-1.56, -4.97),
+                    (-1.35, -5.36),
+                    (-1.10, -6.34),
+                    (-0.92, -6.65),
+                    (-0.57, -6.75),
+                    (0.57, -6.75),
+                    (0.92, -6.65),
+                    (1.10, -6.34),
+                    (1.35, -5.36),
+                    (1.56, -4.97),
+                ];
+                let mut outline = Vec::with_capacity(tooth.len() * 8);
+                for i in 0..8 {
+                    let (sin, cos) = (i as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+                    outline.extend(
+                        tooth
+                            .iter()
+                            .map(|&(x, y)| point(x * cos - y * sin, x * sin + y * cos)),
+                    );
+                }
+                let stroke = Stroke::new(1.1 * scale, color);
+                painter.add(egui::Shape::closed_line(outline, stroke));
+                painter.circle_stroke(c, 2.1 * scale, stroke);
             }
             Self::Routing => {
                 path(&[

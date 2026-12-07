@@ -50,15 +50,6 @@ struct ConversationHelperDiffView: View {
 }
 
 enum ConversationHelperLabels {
-    static func engineColor(_ provider: String) -> Color {
-        switch provider {
-        case "claude": Color(red: 0.85, green: 0.47, blue: 0.34)
-        case "codex": Color(red: 0.06, green: 0.64, blue: 0.50)
-        case "antigravity": Color(red: 0.26, green: 0.52, blue: 0.96)
-        default: .accentColor
-        }
-    }
-
     static func statusColor(_ status: String) -> Color {
         switch status {
         case "completed": .green

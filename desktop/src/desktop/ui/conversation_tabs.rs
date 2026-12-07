@@ -117,12 +117,16 @@ impl Desktop {
         &mut self,
         ctx: &egui::Context,
         tabs_available: bool,
+        background: Option<egui::Shape>,
     ) -> bool {
         let palette = Palette::from_context(ctx);
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(palette.conversation))
             .show(ctx, |ui| {
                 let bounds = ui.max_rect();
+                if let Some(background) = background {
+                    ui.painter().with_clip_rect(bounds).add(background);
+                }
                 let (active, routing_side) =
                     self.view.conversation_tabs.visible_panes(tabs_available);
                 let (visible, groups) = if let Some(side) = routing_side {

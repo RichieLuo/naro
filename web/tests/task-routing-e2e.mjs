@@ -299,6 +299,7 @@ test("Web moves and closes conversation tabs with shared chat and routing state"
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   const origin = "http://127.0.0.1:" + server.address().port;
   const context = await browser.newContext({viewport: {width: 1280, height: 900}, serviceWorkers: "block"});
+  await context.addInitScript(() => localStorage.setItem("narolink.effort-display", "text"));
   const page = await context.newPage();
   page.setDefaultTimeout(5000);
   page.on("pageerror", err => errors.push(err.message));
@@ -369,34 +370,45 @@ test("Web moves and closes conversation tabs with shared chat and routing state"
   routingConfig.groups = [originalGroup];
   await page.locator("#model-options .routing-configure").click();
   await page.locator("#routing-dialog").waitFor({state: "visible"});
-  await page.locator('#routing-classifier-model option[value="codex::gpt-5.4-mini"]').waitFor({state: "attached"});
-  await page.locator('#routing-classifier-model option[value="claude::claude-opus-4-6"]').waitFor({state: "attached"});
-  await page.locator('#routing-classifier-model option[value="antigravity::agy-pro"]').waitFor({state: "attached"});
+  const chooseRoutingModel = async (trigger, value) => {
+    const options = page.locator("#" + await trigger.getAttribute("aria-controls"));
+    const option = options.locator('[data-value="' + value + '"]');
+    await option.waitFor({state: "attached"});
+    await trigger.click();
+    assert.equal(await option.locator(".provider-logo").count(), 0);
+    await option.click();
+    assert.equal(await trigger.locator(".provider-logo").count(), 0);
+  };
+  const classifier = page.locator("#routing-classifier-model");
+  const classifierChoices = page.locator("#routing-classifier-model-options");
+  await classifierChoices.locator('[data-value="codex::gpt-5.4-mini"]').waitFor({state: "attached"});
+  await classifierChoices.locator('[data-value="claude::claude-opus-4-6"]').waitFor({state: "attached"});
+  await classifierChoices.locator('[data-value="antigravity::agy-pro"]').waitFor({state: "attached"});
 
   // Group 1: 难易分流-主组
   await page.locator("#routing-group-name").fill("难易分流-主组");
-  await page.locator("#routing-classifier-model").selectOption("codex::gpt-5.4-mini");
+  await chooseRoutingModel(classifier, "codex::gpt-5.4-mini");
   await page.locator("#routing-split-tasks").check();
   await page.locator("#routing-add-rule").click(); // compact_context
-  await page.locator('#routing-rules-list .routing-rule-row').first().locator('.routing-model-select').selectOption("codex::gpt-5.4");
+  await chooseRoutingModel(page.locator("#routing-rules-list .routing-model-select").first(), "codex::gpt-5.4");
   await page.locator("#routing-add-rule").click(); // hard_task
-  await page.locator('#routing-rules-list .routing-rule-row').nth(1).locator('.routing-model-select').selectOption("claude::claude-opus-4-6");
+  await chooseRoutingModel(page.locator("#routing-rules-list .routing-model-select").nth(1), "claude::claude-opus-4-6");
   await page.locator("#routing-add-rule").click(); // custom intent
   const row3 = page.locator('#routing-rules-list .routing-rule-row').nth(2);
   await row3.locator(".routing-intent-select").selectOption("__new_custom__");
   await row3.locator(".routing-custom-label").fill("前端样式审查");
   await row3.locator(".routing-custom-desc").fill("检查布局和间距");
   await row3.locator(".routing-custom-save").click();
-  await row3.locator(".routing-model-select").selectOption("antigravity::agy-pro");
+  await chooseRoutingModel(row3.locator(".routing-model-select"), "antigravity::agy-pro");
 
   // Create Group 2: 轻量专线组
   await page.locator("#routing-add-group").click();
   assert.equal(await page.locator("#routing-split-tasks").isChecked(), false);
   await page.locator("#routing-group-name").fill("轻量专线组");
-  await page.locator("#routing-classifier-model").selectOption("codex::gpt-5.4-mini");
+  await chooseRoutingModel(classifier, "codex::gpt-5.4-mini");
   await page.locator("#routing-add-rule").click(); // compact
   await page.locator("#routing-add-rule").click(); // hard_task -> Antigravity Agy Flash
-  await page.locator('#routing-rules-list .routing-rule-row').nth(1).locator('.routing-model-select').selectOption("antigravity::agy-flash");
+  await chooseRoutingModel(page.locator("#routing-rules-list .routing-model-select").nth(1), "antigravity::agy-flash");
 
   // Enable Group 1 ("default") globally via PATCH /api/routing/global (independent of group PUTs, no success toast!).
   await page.locator("#routing-global-group").selectOption("default");
@@ -662,7 +674,8 @@ test("Web moves and closes conversation tabs with shared chat and routing state"
   await page.keyboard.press("Escape");
   await modelButton.click();
   await Promise.all([routingSaved(), sessionSelect.selectOption("inherit")]);
-  await page.locator("#model-options .model-select").selectOption("gpt-5.4-mini");
+  await page.locator("#conversation-model-choice").click();
+  await page.locator('#conversation-model-choice-options [data-value="gpt-5.4-mini"]').click();
   const manualChange = "模型已从 GPT-5.4 切换为 GPT-5.4 Mini";
   await page.locator("#live .model-change").getByText(manualChange, {exact: true}).waitFor();
   await prompt.fill("Compact context after changing the session model");

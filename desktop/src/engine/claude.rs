@@ -623,23 +623,46 @@ pub(super) fn transcript(session: &Session) -> Result<Transcript, String> {
     })
 }
 
-fn command(workspace: &Path, args: &[&str], fast_mode: Option<bool>) -> Result<Process, String> {
-    turn_command(workspace, args, fast_mode, false)
+const ULTRA_EFFORT: &str = "ultra";
+const LEGACY_ULTRACODE_EFFORT: &str = "ultracode";
+
+fn command(workspace: &Path, args: &[&str]) -> Result<Process, String> {
+    turn_command(workspace, args, None, false)
+}
+
+fn turn_settings(options: Option<&ModelOptions>, materials_only: bool) -> (Value, Option<&str>) {
+    let mut settings = if materials_only {
+        json!({"disableAllHooks":true,"enabledPlugins":{},"permissions":{"deny":["*"]}})
+    } else {
+        json!({})
+    };
+    if let Some(fast) = options.and_then(|options| options.fast_mode) {
+        settings["fastMode"] = json!(fast);
+    }
+    let effort = options
+        .and_then(|options| options.reasoning_effort.as_deref())
+        .map(|effort| {
+            // The Naro Ultra stop combines Claude's highest effort with its independent Ultracode
+            // setting. The CLI still applies limits for this model and account.
+            settings["ultracode"] = json!(
+                !materials_only && matches!(effort, ULTRA_EFFORT | LEGACY_ULTRACODE_EFFORT)
+            );
+            match effort {
+                ULTRA_EFFORT => "max",
+                LEGACY_ULTRACODE_EFFORT if materials_only => "xhigh",
+                _ => effort,
+            }
+        });
+    (settings, effort)
 }
 
 fn turn_command(
     workspace: &Path,
     args: &[&str],
-    fast_mode: Option<bool>,
+    options: Option<&ModelOptions>,
     materials_only: bool,
 ) -> Result<Process, String> {
-    let mut settings = json!({});
-    if materials_only {
-        settings = json!({"disableAllHooks":true,"enabledPlugins":{},"permissions":{"deny":["*"]}});
-    }
-    if let Some(fast) = fast_mode {
-        settings["fastMode"] = json!(fast);
-    }
+    let (settings, effort) = turn_settings(options, materials_only);
     let settings = settings.to_string();
     let mut command = process::cli_command(Provider::Claude)?;
     command
@@ -657,6 +680,9 @@ fn turn_command(
             &settings,
         ])
         .args(args);
+    if let Some(effort) = effort {
+        command.args(["--effort", effort]);
+    }
     if materials_only {
         command.args([
             "--safe-mode",
@@ -710,7 +736,6 @@ pub(super) fn quota() -> Result<Quota, String> {
     let process = command(
         &std::env::temp_dir(),
         &["--safe-mode", "--tools", "", "--no-session-persistence"],
-        None,
     )?;
     let cancel = AtomicBool::new(false);
     let deadline = Instant::now() + Duration::from_secs(22);
@@ -843,7 +868,6 @@ pub(super) fn models() -> Result<ModelCatalog, String> {
     let process = command(
         &current_workspace(),
         &["--tools", "", "--no-session-persistence"],
-        None,
     )?;
     let cancel = AtomicBool::new(false);
     let listing = initialize(&process, &cancel)?;
@@ -873,7 +897,16 @@ pub(super) fn models() -> Result<ModelCatalog, String> {
                     .into_iter()
                     .flatten()
                     .filter_map(Value::as_str)
-                    .map(ReasoningChoice::from)
+                    .map(|effort| {
+                        if matches!(effort, ULTRA_EFFORT | LEGACY_ULTRACODE_EFFORT) {
+                            ReasoningChoice {
+                                id: effort.into(),
+                                label: "Ultra".into(),
+                            }
+                        } else {
+                            ReasoningChoice::from(effort)
+                        }
+                    })
                     .collect(),
                 default_reasoning_effort: None,
                 fast_mode: row["supportsFastMode"] == true,
@@ -932,11 +965,7 @@ pub(super) fn models() -> Result<ModelCatalog, String> {
             };
             settings["applied"].clone()
         };
-        if applied["model"] == model.id
-            && let Some(effort) = model.reasoning_choice(applied["effort"].as_str())
-        {
-            model.default_reasoning_effort = Some(effort.id.clone());
-        }
+        apply_catalog_effort(model, &applied);
     }
     Ok(ModelCatalog {
         models,
@@ -948,6 +977,34 @@ pub(super) fn models() -> Result<ModelCatalog, String> {
         default_permission_mode: Some(DEFAULT_PERMISSION_MODE),
         ..Default::default()
     })
+}
+
+fn apply_catalog_effort(model: &mut Model, applied: &Value) {
+    if applied["model"] != model.id {
+        return;
+    }
+    let ultra_index = model
+        .reasoning_efforts
+        .iter()
+        .position(|effort| matches!(effort.id.as_str(), ULTRA_EFFORT | LEGACY_ULTRACODE_EFFORT))
+        .or_else(|| {
+            if applied["ultracodeAvailable"] != true {
+                return None;
+            }
+            let index = model.reasoning_efforts.len();
+            model.reasoning_efforts.push(ReasoningChoice {
+                id: ULTRA_EFFORT.into(),
+                label: "Ultra".into(),
+            });
+            Some(index)
+        });
+    if let Some(index) = ultra_index
+        && applied["ultracode"] == true
+    {
+        model.default_reasoning_effort = Some(model.reasoning_efforts[index].id.clone());
+    } else if let Some(effort) = model.reasoning_choice(applied["effort"].as_str()) {
+        model.default_reasoning_effort = Some(effort.id.clone());
+    }
 }
 
 pub(super) fn generate_title(
@@ -1000,7 +1057,7 @@ pub(super) fn generate_structured_with_usage(
     if let Some(model) = model {
         args.extend(["--model", model]);
     }
-    let process = command(&current_workspace(), &args, None)?;
+    let process = command(&current_workspace(), &args)?;
     control(
         &process,
         cancel,
@@ -1143,13 +1200,10 @@ pub(super) fn run(request: &TurnRequest, turn: &Turn<'_>, persist_history: bool)
     if let Some(model) = &request.options.model {
         args.extend(["--model", model]);
     }
-    if let Some(effort) = &request.options.reasoning_effort {
-        args.extend(["--effort", effort]);
-    }
     let process = turn_command(
         &request.cwd,
         &args,
-        request.options.fast_mode,
+        Some(&request.options),
         request.materials_only,
     )?;
     initialize(&process, turn.cancel)?;
@@ -1964,7 +2018,7 @@ pub(super) fn session_action(session: &Session, action: &SessionAction) -> Resul
     if matches!(action, SessionAction::Fork) {
         args.push("--fork-session");
     }
-    let process = command(&session.cwd, &args, None)?;
+    let process = command(&session.cwd, &args)?;
     let cancel = AtomicBool::new(false);
     initialize(&process, &cancel)?;
     let request = match action {

@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod browser_bridge;
 mod desktop;
 mod engine;
 mod file_preview;

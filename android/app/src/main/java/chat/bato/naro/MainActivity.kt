@@ -5,6 +5,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -19,6 +20,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import java.io.Serializable
 import java.util.TimeZone
 
@@ -38,6 +41,7 @@ data class ConversationTarget(
     val searchTerm: String = "",
     val archived: Boolean = false,
     val selectedModel: String = "",
+    val localId: String = "",
 ) : Serializable
 
 internal val LocalAppActive = compositionLocalOf { true }
@@ -61,6 +65,17 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ViewCompat.setOnApplyWindowInsetsListener(findViewById(android.R.id.content)) { view, insets ->
+                // Some devices apply a contrast scrim even to gesture navigation.
+                val tappable = insets.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.tappableElement())
+                val buttonNavigation = tappable.bottom > 0 || tappable.left > 0 || tappable.right > 0
+                if (window.isNavigationBarContrastEnforced != buttonNavigation) {
+                    window.isNavigationBarContrastEnforced = buttonNavigation
+                }
+                ViewCompat.onApplyWindowInsets(view, insets)
+            }
+        }
         if (savedInstanceState == null || intent.action == Intent.ACTION_VIEW) receive(intent)
         val prefs = Preferences(this)
         val chatSessions =
@@ -75,7 +90,15 @@ class MainActivity : ComponentActivity() {
             }
             var sidebarOpen by rememberSaveable { mutableStateOf(false) }
             var route by rememberSaveable { mutableStateOf("") }
-            val inventory = remember(api, api?.cacheScope) { api?.let(::SidebarInventory) }
+            val inventory = remember(api, cacheScope) {
+                if (api == null || cacheScope == null) null
+                else SidebarInventory(
+                    api,
+                    localSessions = { chatSessions.localSessions(cacheScope) },
+                    onWorkspaceLoaded = { chatSessions.confirmLocalSessions(cacheScope, it) },
+                    onActivity = { chatSessions.observeLocalSubmissions(cacheScope, it) },
+                )
+            }
             CompositionLocalProvider(
                 LocalAppActive provides foreground,
                 LocalDeviceTimeZone provides timeZone,
@@ -86,6 +109,7 @@ class MainActivity : ComponentActivity() {
                     workspaces.SaveableStateProvider(cacheScope ?: "pairing") {
                         var target by rememberSaveable { mutableStateOf<ConversationTarget?>(null) }
                         var draftEpoch by rememberSaveable { mutableIntStateOf(0) }
+                        var showLatestRevision by remember { mutableIntStateOf(0) }
                         val focus = LocalFocusManager.current
                         val open: (String) -> Unit = { page ->
                             focus.clearFocus()
@@ -129,8 +153,12 @@ class MainActivity : ComponentActivity() {
                                 .windowInsetsPadding(
                                     WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)
                                 )
-                                .navigationBarsPadding()
                                 .imePadding()
+                                // The conversation and its sidebar draw behind the navigation bar.
+                                .then(
+                                    if (api == null || route.isNotEmpty()) Modifier.navigationBarsPadding()
+                                    else Modifier
+                                )
                         ) {
                             // Keep the in-flight response and composer alive while a secondary page
                             // covers them.
@@ -158,9 +186,14 @@ class MainActivity : ComponentActivity() {
                                                 {
                                                     if (
                                                         it == null ||
-                                                            (it.id.isEmpty() && it.liveId.isEmpty())
+                                                            (it.id.isEmpty() && it.liveId.isEmpty() && it.localId.isEmpty())
                                                     )
                                                         draftEpoch++
+                                                    if (it != null && it.turnId.isEmpty() && it.searchTerm.isEmpty() &&
+                                                        (it.liveId.isNotEmpty() || inventory?.hasUnreadAttention(it.id) == true)
+                                                    ) {
+                                                        showLatestRevision++
+                                                    }
                                                     focus.clearFocus()
                                                     target = it
                                                     sidebarOpen = false
@@ -174,6 +207,13 @@ class MainActivity : ComponentActivity() {
                                                 open,
                                                 directory = directory,
                                                 open = sidebarOpen,
+                                                onSessionAction = { previous, updated ->
+                                                    target?.takeIf { it.id == previous.id }?.let { current ->
+                                                        val next = sessionAfterAction(current.copy(archived = previous.archived), updated)
+                                                        if (next.id.isEmpty()) draftEpoch++
+                                                        target = next
+                                                    }
+                                                },
                                             )
                                         },
                                     ) {
@@ -198,6 +238,7 @@ class MainActivity : ComponentActivity() {
                                                 prefs.sendMode,
                                                 visible = route.isEmpty() && !sidebarOpen && foreground,
                                                 draftEpoch = draftEpoch,
+                                                showLatestRevision = showLatestRevision,
                                             )
                                         }
                                     }

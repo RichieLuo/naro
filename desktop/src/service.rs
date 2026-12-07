@@ -10,8 +10,9 @@ pub use importer::{CliImportCandidate, CliImportReport, CliImportScanResult};
 pub use store::{
     AttentionApproval, AttentionError, AttentionRead, ConversationOccurrence,
     ConversationOccurrencesResponse, ConversationPatch, ConversationSearchHit,
-    ConversationSearchResponse, NaroConversation, NaroProject, PermissionTarget, ProjectPatch,
-    SessionAttention, WorkspaceSnapshot, parse_provider, provider_key, resolve_project_root,
+    ConversationSearchResponse, ConversationSearchScope, NaroConversation, NaroProject,
+    PermissionTarget, ProjectPatch, SessionAttention, WorkspaceSnapshot, parse_provider, provider_key,
+    resolve_project_root,
 };
 
 use crate::engine::attachments::{self, ImageAttachment};
@@ -1505,6 +1506,24 @@ impl Service {
         summary
     }
 
+    /// Makes the project's bound extra folders visible to the agent.
+    fn apply_project_roots(&self, request: &mut TurnRequest, project_id: &str) {
+        let Ok(Some(project)) = self.project(project_id) else {
+            return;
+        };
+        for root in project.extra_roots {
+            if request.additional_directories.len() >= 16 {
+                break;
+            }
+            if root.is_dir()
+                && root != request.cwd
+                && !request.additional_directories.contains(&root)
+            {
+                request.additional_directories.push(root);
+            }
+        }
+    }
+
     fn start_with_images_for_client(
         &self,
         mut request: TurnRequest,
@@ -1567,19 +1586,12 @@ impl Service {
             return Ok(existing);
         }
 
-        // Guard against concurrent starts on the same Naro conversation.
-        let _conv_guard = if let Some(cid) = request.conversation_id.as_deref() {
-            let starting = &self.0.starting_conversations;
-            if !starting.lock().unwrap().insert(cid.to_owned()) {
-                return Err("此会话正在另一窗口或设备启动".into());
-            }
-            Some(ConversationStartGuard {
-                starting,
-                key: cid.to_owned(),
-            })
-        } else {
-            None
-        };
+        // Serialize starts with archive and delete operations on the same conversation.
+        let _conv_guard = request
+            .conversation_id
+            .as_deref()
+            .map(|id| self.reserve_conversation(id))
+            .transpose()?;
 
         if request.conversation_id.is_none() && request.cwd.is_absolute() && request.cwd.is_dir() {
             let candidate =
@@ -1642,6 +1654,7 @@ impl Service {
                 Self::apply_routing_decision(&mut request, initial_routing.as_ref());
             }
             self.prepare_conversation_turn(&mut request, &record, &clean_prompt)?;
+            self.apply_project_roots(&mut request, &record.conversation.project_id);
             (
                 record.conversation.id,
                 record.conversation.project_id,
@@ -1719,6 +1732,7 @@ impl Service {
             }
             request.session_id = None;
             request.project_id = None;
+            self.apply_project_roots(&mut request, &project.id);
             created_fresh_conversation = true;
             (
                 record.conversation.id,
@@ -1937,6 +1951,34 @@ impl Service {
                 let tasks = state.info.run.routing.as_ref().map(|decision| decision.tasks.clone());
                 (state.sent, tasks.unwrap_or_default())
             };
+            // Only ordinary local turns may acquire the paired document. The lease
+            // is exclusive, expires with this CLI call and follows cancellation.
+            let host = self.orchestrator();
+            let browser = host
+                .as_ref()
+                .filter(|_| {
+                    routed_tasks.is_empty()
+                        && !run.helper_run
+                        && run.origin_client_id.is_none()
+                        && !request.materials_only
+                        && request.helper_tools.is_none()
+                        && !matches!(
+                            request.options.permission_mode.as_deref(),
+                            Some("plan" | "read-only" | "dontAsk")
+                        )
+                        && request.options.collaboration_mode
+                            != Some(engine::CollaborationMode::Plan)
+                })
+                .and_then(|host| {
+                    let weak = Arc::downgrade(run);
+                    host.browser().bind(host.browser_endpoint(), move || {
+                        weak.upgrade().is_some_and(|run| !run.is_cancelled())
+                    })
+                });
+            let browser_token = browser.as_ref().map(|conn| conn.token.clone());
+            if let Some(conn) = browser {
+                request.helper_tools = Some(conn);
+            }
             let turn_native_session = Mutex::new(if routed_tasks.is_empty() {
                 request.session_id.clone()
             } else {
@@ -2198,6 +2240,10 @@ impl Service {
             } else {
                 self.run_routed_tasks(run, &request, &ctx, &turn, routed_segment, &routed_tasks, &event)
             };
+            if let Some(token) = &browser_token {
+                host.as_ref().unwrap().browser().cancel_turn(token);
+                request.helper_tools = None;
+            }
             if let Some(cwd) = turn_native_cwd.into_inner().unwrap() {
                 request.cwd = cwd;
             }
@@ -2207,6 +2253,7 @@ impl Service {
             // Auto-recover when a cached native CLI session has been deleted or expired.
             if result.is_err()
                 && !cancelled
+                && browser_token.is_none()
                 && !retried_without_binding
                 && !run.helper_run
                 && routed_tasks.is_empty()
@@ -2726,6 +2773,17 @@ impl Service {
             let summary = &state.info.run;
             (state.info.status == Status::Running && summary.conversation_id == conversation_id)
                 .then(|| summary.clone())
+        })
+    }
+
+    fn reserve_conversation(&self, id: &str) -> Result<ConversationStartGuard<'_>, String> {
+        let starting = &self.0.starting_conversations;
+        if !starting.lock().unwrap().insert(id.to_owned()) {
+            return Err("此会话正在另一窗口或设备处理，请稍后重试".into());
+        }
+        Ok(ConversationStartGuard {
+            starting,
+            key: id.to_owned(),
         })
     }
 

@@ -132,8 +132,8 @@ internal fun UsageScreen(api: NaroApi, initial: String, onBack: () -> Unit) {
                         period = it
                     }
                 else
-                    ToolSegments(sidebarProviders.map { sidebarEngineName(it) }, engine) {
-                        engine = it
+                    EngineSegments(provider, quota = true) {
+                        engine = sidebarProviders.indexOf(it)
                     }
             }
             if (error.isNotEmpty()) Text(error, color = p.danger)
@@ -158,23 +158,23 @@ internal fun UsageScreen(api: NaroApi, initial: String, onBack: () -> Unit) {
                         it.toolString("period") == listOf("24h", "7d", "30d")[period]
                     }
                 val total = window?.optJSONObject("total")
+                val grandTotal = tokenTotal(total)
                 val engines = window.toolObjects("providers")
                 ToolLabel(tr("总消耗"))
                 ToolCard {
-                    if (total == null) ToolLabel(tr("暂无 Token 记录。"))
-                    else {
-                        Row(
-                            verticalAlignment = Alignment.Bottom,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text(
-                                tokenCount(tokenTotal(total)),
-                                color = p.ink,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 34.sp,
-                            )
-                            ToolLabel("Tokens")
-                        }
+                    Row(
+                        verticalAlignment = Alignment.Bottom,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            tokenCount(grandTotal),
+                            color = p.ink,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 34.sp,
+                        )
+                        ToolLabel("Tokens")
+                    }
+                    if (grandTotal > 0) {
                         Row(Modifier.fillMaxWidth().height(7.dp).clip(CircleShape)) {
                             for (item in engines) {
                                 val count = tokenTotal(item.optJSONObject("counts"))
@@ -186,45 +186,39 @@ internal fun UsageScreen(api: NaroApi, initial: String, onBack: () -> Unit) {
                                     )
                             }
                         }
-                        HorizontalDivider(color = p.line)
-                        TokenMetrics(total)
                     }
+                    HorizontalDivider(color = p.line)
+                    TokenMetrics(total)
                 }
                 ToolLabel(tr("各引擎明细"))
                 for (item in engines) ToolCard {
                     val counts = item.optJSONObject("counts")
-                    val color = engineColor(item.toolString("provider"))
+                    val count = tokenTotal(counts)
+                    val itemProvider = item.toolString("provider")
+                    val color = engineColor(itemProvider)
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         Spacer(Modifier.size(8.dp).background(color, CircleShape))
+                        EngineLogo(itemProvider)
                         Text(
-                            sidebarEngineName(item.toolString("provider")),
+                            sidebarEngineName(itemProvider),
                             Modifier.weight(1f),
                             color = p.ink,
                             fontSize = 17.sp,
                             fontWeight = FontWeight.SemiBold,
                         )
-                        if (counts != null) Text(tokenCount(tokenTotal(counts)), color = p.ink)
+                        Text(tokenCount(count), color = p.ink)
                     }
-                    if (counts == null) ToolLabel(tr("暂无 Token 记录。"))
-                    else {
-                        if (tokenTotal(total) > 0)
-                            LinearProgressIndicator(
-                                progress = {
-                                    (tokenTotal(counts).toFloat() / tokenTotal(total)).coerceIn(
-                                        0f,
-                                        1f,
-                                    )
-                                },
-                                modifier = Modifier.fillMaxWidth(),
-                                color = color,
-                                drawStopIndicator = {},
-                            )
-                        TokenMetrics(counts)
-                    }
-                    if (item.optBoolean("partial")) ToolLabel(tr("部分 Token 记录暂不可用。"))
+                    if (grandTotal > 0)
+                        LinearProgressIndicator(
+                            progress = { (count.toFloat() / grandTotal).coerceIn(0f, 1f) },
+                            modifier = Modifier.fillMaxWidth(),
+                            color = color,
+                            drawStopIndicator = {},
+                        )
+                    TokenMetrics(counts)
                 }
                 ToolLabel(tr("统计所连接电脑上的 CLI 历史。输入含缓存读取和写入。"))
             } else if (report != null) {
@@ -274,7 +268,7 @@ internal fun UsageScreen(api: NaroApi, initial: String, onBack: () -> Unit) {
                     provider == "codex" &&
                         (!report.isNull("reset_credits") || retryId != null || notice.isNotBlank())
                 ) {
-                    ToolLabel(tr("重置 Codex 额度"))
+                    CodexResetLabel { ToolLabel(tr("重置 Codex 额度")) }
                     ToolCard {
                         if (!report.isNull("reset_credits"))
                             Text(
@@ -303,7 +297,7 @@ internal fun UsageScreen(api: NaroApi, initial: String, onBack: () -> Unit) {
     if (confirming)
         AlertDialog(
             onDismissRequest = { confirming = false },
-            title = { Text(tr("重置 Codex 额度")) },
+            title = { CodexResetLabel { Text(tr("重置 Codex 额度")) } },
             text = { Text(tr("使用 1 次重置机会，立即重置符合条件的 Codex 额度。")) },
             confirmButton = { ToolAction(tr("确认重置")) { reset(UUID.randomUUID().toString()) } },
             dismissButton = { ToolAction(tr("取消")) { confirming = false } },
@@ -311,7 +305,18 @@ internal fun UsageScreen(api: NaroApi, initial: String, onBack: () -> Unit) {
 }
 
 @Composable
-private fun TokenMetrics(counts: JSONObject) {
+private fun CodexResetLabel(content: @Composable () -> Unit) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        EngineLogo("codex")
+        content()
+    }
+}
+
+@Composable
+private fun TokenMetrics(counts: JSONObject?) {
     for ((field, label) in
         listOf(
             "input_tokens" to "输入 Token",
@@ -321,7 +326,7 @@ private fun TokenMetrics(counts: JSONObject) {
         )) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             ToolLabel(tr(label))
-            Text(tokenCount(counts.optLong(field)), fontSize = 14.sp)
+            Text(tokenCount(counts?.optLong(field) ?: 0), fontSize = 14.sp)
         }
     }
 }

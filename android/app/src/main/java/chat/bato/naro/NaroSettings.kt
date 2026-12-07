@@ -13,13 +13,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.launch
+import org.json.JSONObject
 
 @Composable
 internal fun SettingsScreen(directory: DeviceDirectory, onBack: () -> Unit) {
@@ -68,6 +74,17 @@ internal fun SettingsScreen(directory: DeviceDirectory, onBack: () -> Unit) {
                 )
             }
             SettingsSection(tr("会话")) {
+                directory.client?.takeIf { it.paired }?.let { api ->
+                    key(api.cacheScope) { DefaultSessionModelSetting(api) }
+                    Spacer(Modifier.height(8.dp))
+                }
+                SettingsChoice(
+                    tr("思考强度显示"),
+                    "effortDisplay",
+                    prefs.effortDisplay,
+                    listOf("color" to tr("颜色"), "text" to tr("文字")),
+                )
+                Spacer(Modifier.height(8.dp))
                 SettingsChoice(
                     tr("回复期间的发送方式"),
                     "sendMode",
@@ -77,6 +94,102 @@ internal fun SettingsScreen(directory: DeviceDirectory, onBack: () -> Unit) {
                 )
             }
             SettingsSection(tr("登录与隐私")) { AccountSettings(directory) }
+        }
+    }
+}
+
+@Composable
+private fun DefaultSessionModelSetting(api: NaroApi) {
+    val context = LocalContext.current
+    val colors = NaroTheme.colors
+    val catalogs = remember { mutableStateMapOf<String, JSONObject>() }
+    var defaults by remember { mutableStateOf(NewSessionDefaults.load(context, api)) }
+    var open by remember { mutableStateOf(false) }
+    var provider by remember { mutableStateOf(defaults.engine ?: "codex") }
+    val saved = defaults.configs[provider]
+    val title = tr("引擎默认配置")
+    fun update(value: NewSessionDefaults) {
+        defaults = value
+        NewSessionDefaults.save(context, api, value)
+    }
+
+    SettingsChoice(
+        tr("默认引擎"), "defaultEngine", defaults.engine.orEmpty(),
+        listOf("" to tr("自动选择")) + chatEngines.map { it to chatEngine(it) },
+        showEngineLogos = true,
+        onChoose = { update(defaults.copy(engine = it.ifBlank { null })) },
+    )
+
+    Text(title, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+    Row(
+        Modifier.fillMaxWidth()
+            .heightIn(min = 44.dp)
+            .clip(RoundedCornerShape(13.dp))
+            .background(colors.ink.copy(alpha = if (colors.dark) .09f else .05f))
+            .clickable {
+                provider = defaults.engine ?: "codex"
+                open = true
+            }
+            .testTag("settings.defaultModel")
+            .padding(horizontal = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        ChatLabel(tr("模型和思考强度"), 14, true, modifier = Modifier.weight(1f), lines = 1)
+        ChatIcon("down", colors.muted, 14.dp)
+    }
+    ChatLabel(tr("分别设置每个引擎的模型和思考强度。"), 13, color = colors.muted)
+
+    if (open) {
+        val jobs = rememberCoroutineScope()
+        var error by remember(provider) { mutableStateOf("") }
+        var loading by remember(provider) { mutableStateOf(false) }
+        suspend fun readCatalog(engine: String, refresh: Boolean = false) {
+            loading = true
+            error = ""
+            try {
+                catalogs[engine] = api.chatModelCatalog(engine, refresh)
+            } catch (problem: Exception) {
+                val message = chatFailure(problem)
+                if (catalogs[engine] == null) error = message
+            } finally {
+                loading = false
+            }
+        }
+        LaunchedEffect(provider) {
+            if (catalogs[provider] == null) readCatalog(provider)
+        }
+        ChatSheet(title, onDismiss = { open = false }) {
+            val choices = catalogs[provider].availableChatModels()
+            val model = choices.firstOrNull { it.s("id") == saved?.model }
+            val efforts = model.rows("reasoning_efforts").filter { it.s("id").isNotEmpty() }.distinctBy { it.s("id") }
+            ChatModelPicker(
+                provider, catalogs[provider], saved?.model.orEmpty(),
+                onProvider = { provider = it },
+                onModel = { id ->
+                    val configs = defaults.configs.toMutableMap()
+                    if (id == null) configs.remove(provider)
+                    else {
+                        val supported = choices.firstOrNull { it.s("id") == id }.rows("reasoning_efforts")
+                        val retained = saved?.effort?.takeIf { effort -> supported.any { it.s("id") == effort } }
+                        configs[provider] = NewSessionModel(id, retained)
+                    }
+                    update(defaults.copy(configs = configs))
+                },
+                onRefresh = {
+                    val engine = provider
+                    jobs.launch { readCatalog(engine, true) }
+                },
+                automatic = true,
+                loading = loading,
+                error = error,
+            )
+            if (saved != null && efforts.isNotEmpty()) {
+                val selected = saved.effort?.takeIf { id -> efforts.any { it.s("id") == id } }
+                    ?: model.s("default_reasoning_effort")
+                ChatEffortControl(efforts, selected) { effort ->
+                    update(defaults.copy(configs = defaults.configs + (provider to saved.copy(effort = effort))))
+                }
+            }
         }
     }
 }
@@ -108,13 +221,29 @@ private fun SettingsChoice(
     selected: String,
     options: List<Pair<String, String>>,
     hint: String = "",
+    showEngineLogos: Boolean = false,
+    onChoose: ((String) -> Unit)? = null,
 ) {
     val prefs = LocalPrefs.current
+    Text(title, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+    SettingsDropdown(selected, options, showEngineLogos = showEngineLogos) { id ->
+        if (onChoose != null) onChoose(id) else prefs.change(key, id)
+    }
+    if (hint.isNotBlank()) Text(hint, color = NaroTheme.colors.muted, fontSize = 13.sp, lineHeight = 19.sp)
+}
+
+@Composable
+internal fun SettingsDropdown(
+    selected: String,
+    options: List<Pair<String, String>>,
+    placeholder: String = "",
+    showEngineLogos: Boolean = false,
+    onChoose: (String) -> Unit,
+) {
     val c = NaroTheme.colors
     val density = LocalDensity.current
     var open by remember { mutableStateOf(false) }
     var width by remember { mutableIntStateOf(0) }
-    Text(title, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
     Box {
         Row(
             Modifier.fillMaxWidth()
@@ -126,36 +255,47 @@ private fun SettingsChoice(
                 .padding(horizontal = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            if (showEngineLogos && selected in chatEngines) {
+                EngineLogo(selected, Modifier.testTag("dropdown.selected.engine.$selected"))
+                Spacer(Modifier.width(6.dp))
+            }
             Text(
-                options.first { it.first == selected }.second,
+                options.firstOrNull { it.first == selected }?.second ?: selected.ifBlank { placeholder },
                 Modifier.weight(1f),
                 fontSize = 14.sp,
                 fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
-            Text(if (open) "⌃" else "⌄", color = c.muted)
+            Spacer(Modifier.width(6.dp))
+            DropdownChevron(open, if (open) c.accent else c.muted)
         }
         DropdownMenu(
             expanded = open,
             onDismissRequest = { open = false },
-            modifier = Modifier.width(with(density) { width.toDp() }),
+            modifier = Modifier.width(with(density) { width.toDp() }).heightIn(max = 360.dp),
             shape = RoundedCornerShape(18.dp),
             containerColor = c.paper,
         ) {
             options.forEach { (id, label) ->
+                val isSelected = id == selected
                 DropdownMenuItem(
                     text = { Text(label, fontSize = 14.sp) },
+                    leadingIcon = if (showEngineLogos && id in chatEngines) {
+                        { EngineLogo(id, Modifier.testTag("dropdown.option.engine.$id")) }
+                    } else null,
                     modifier =
                         Modifier.padding(horizontal = 5.dp)
                             .clip(RoundedCornerShape(12.dp))
-                            .background(if (id == selected) c.tint else c.paper),
-                    trailingIcon = { if (id == selected) Text("✓", color = c.accent) },
+                            .background(if (isSelected) c.tint else c.paper)
+                            .semantics { this.selected = isSelected },
+                    trailingIcon = { if (isSelected) Text("✓", color = c.accent) },
                     onClick = {
-                        prefs.change(key, id)
                         open = false
+                        onChoose(id)
                     },
                 )
             }
         }
     }
-    if (hint.isNotBlank()) Text(hint, color = c.muted, fontSize = 13.sp, lineHeight = 19.sp)
 }

@@ -1,18 +1,20 @@
 package chat.bato.naro
 
 import android.content.Context
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 
 /**
- * Owns in-flight sends and drafts across Android configuration changes. A first-send draft stays
- * addressable by its original key and the server-assigned session ID.
+ * Owns in-flight sends and drafts across Android configuration changes and conversation switches.
  */
 internal class ChatSessionsViewModel : ViewModel() {
     private class DeviceSessions {
         val conversations = LinkedHashMap<String, ChatState>(16, .75f, true)
+        val localConversations = mutableStateMapOf<String, ChatState>()
         val deliveries = mutableSetOf<Job>()
     }
 
@@ -30,13 +32,15 @@ internal class ChatSessionsViewModel : ViewModel() {
         target: ConversationTarget?,
         draftEpoch: Int,
     ): ChatState {
-        val conversations = devices.getOrPut(api.cacheScope, ::DeviceSessions).conversations
+        val device = devices.getOrPut(api.cacheScope, ::DeviceSessions)
+        val conversations = device.conversations
+        if (target != null) device.localConversations[target.localId]?.let { return it }
+        val isDraft = target?.id.isNullOrEmpty() && target?.liveId.isNullOrEmpty()
         val key =
             when {
-                target == null || (target.id.isEmpty() && target.liveId.isEmpty()) ->
-                    "draft:$draftEpoch"
-                target.id.isNotEmpty() -> "session:${target.provider}:${target.id}"
-                else -> "run:${target.liveId}"
+                isDraft -> "draft:$draftEpoch"
+                target?.id?.isNotEmpty() == true -> "session:${target.provider}:${target.id}"
+                else -> "run:${target?.liveId}"
             }
         conversations[key]?.let {
             return it
@@ -45,9 +49,7 @@ internal class ChatSessionsViewModel : ViewModel() {
             val previous =
                 conversations.entries
                     .firstOrNull { (_, s) ->
-                        (s.id.isNotEmpty() &&
-                            s.id == target.id &&
-                            s.baseProvider == target.provider) ||
+                        (s.id.isNotEmpty() && s.id == target.id) ||
                             (s.run.isNotEmpty() && s.run == target.liveId)
                     }
                     ?.key
@@ -60,18 +62,41 @@ internal class ChatSessionsViewModel : ViewModel() {
                         !state.sending &&
                             state.outgoing.isEmpty() &&
                             state.draft.isEmpty() &&
-                            state.images.isEmpty()
+                            state.images.isEmpty() &&
+                            (state.localCreatedAt == 0L || state.id.isNotEmpty())
                     }
-                    ?.key ?: conversations.entries.firstOrNull { !it.value.sending }?.key
-            conversations.remove(oldest)
+                    ?.key
+            if (oldest != null) conversations.remove(oldest)
         }
-        return ChatState(api, context.applicationContext, target).also { conversations[key] = it }
+        return ChatState(api, context.applicationContext, target).also {
+            if (isDraft) it.assignWelcomeGreeting()
+            conversations[key] = it
+        }
     }
 
     fun send(state: ChatState, behavior: String, retry: ChatOutgoing? = null) {
-        val deliveries = devices[state.scope]?.deliveries ?: return
-        val job = viewModelScope.launch { state.send(behavior, retry) }
+        val device = devices[state.scope] ?: return
+        val deliveries = device.deliveries
+        val job = viewModelScope.launch {
+            state.send(behavior, retry) { device.localConversations[state.localId] = state }
+        }
         deliveries += job
         job.invokeOnCompletion { deliveries.remove(job) }
+    }
+
+    fun localSessions(scope: String): List<SideSession> =
+        devices[scope]?.localConversations?.values.orEmpty().map { state ->
+            SideSession(state.toTarget(), updated = state.localCreatedAt, sending = state.sending && state.run.isEmpty())
+        }.sortedByDescending { it.updated }
+
+    fun confirmLocalSessions(scope: String, ids: Set<String>) {
+        devices[scope]?.localConversations?.entries?.removeAll { it.value.id in ids }
+    }
+
+    fun observeLocalSubmissions(scope: String, activity: JSONObject) {
+        val local = devices[scope]?.localConversations ?: return
+        if (local.isEmpty()) return
+        val summaries = activity.rows("running") + activity.rows("finished")
+        local.values.forEach { it.observeLocalSubmission(summaries) }
     }
 }

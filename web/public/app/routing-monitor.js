@@ -14,6 +14,7 @@ export function createRoutingMonitor({element, button, engines, modelDisplay, t,
     if (routing.outcome === "matched") {
       return {
         isFallback: false,
+        provider: routing.selected_provider,
         text: `${groupPrefix}${t("路由命中")}：${routing.rule_label || ""} → ${targetText}`,
         title: routing.classifier_duration_ms ? `${t("意图判断耗时")} ${routing.classifier_duration_ms}ms` : "",
       };
@@ -21,6 +22,7 @@ export function createRoutingMonitor({element, button, engines, modelDisplay, t,
     if (routing.outcome === "direct_event") {
       return {
         isFallback: false,
+        provider: routing.selected_provider,
         text: `${groupPrefix}${t("事件命中")}：${routing.rule_label || t("压缩上下文")} → ${targetText}`,
         title: t("按已知事件直接匹配"),
       };
@@ -37,6 +39,7 @@ export function createRoutingMonitor({element, button, engines, modelDisplay, t,
     const reason = reasonMap[routing.outcome] || t("已回退");
     return {
       isFallback: !isMatched,
+      provider: routing.selected_provider,
       text: `${groupPrefix}${t("路由回退")}（${reason}）→ ${targetText}`,
       title: routing.fallback_reason || "",
     };
@@ -221,6 +224,7 @@ export function createRoutingMonitor({element, button, engines, modelDisplay, t,
       }
       rows.push({
         key,
+        provider,
         model: modelDisplay(provider, model),
         providerLabel: engines[provider]?.label || provider,
         triggerLabel,
@@ -309,10 +313,9 @@ export function createRoutingMonitor({element, button, engines, modelDisplay, t,
       li.dataset.ruleRow = row.key;
       const indicator = element("span", "", "rt-dot");
       const main = element("div", "", "rt-model-cell");
-      main.append(
-        element("strong", row.model, "rt-model-name"),
-        element("span", row.providerLabel, "rt-provider-name"),
-      );
+      const providerName = element("span", row.providerLabel, "rt-provider-name");
+      providerName.dataset.providerMark = row.provider;
+      main.append(element("strong", row.model, "rt-model-name"), providerName);
       const triggerText = isLive && row.activeCount > 1
         ? `×${row.activeCount} · ${row.triggerLabel}`
         : row.completedHits > 0 ? `${row.triggerLabel} · ✓${row.completedHits}` : row.triggerLabel;
@@ -357,10 +360,12 @@ export function createRoutingMonitor({element, button, engines, modelDisplay, t,
           ? `${(row.decision.classifier_duration_ms / 1000).toFixed(1)}s`
           : "";
         const route = taskCount ? t("{count} 个子任务", {count: taskCount}) : `${ruleShortLabel(row.decision)} → ${target}`;
+        const routeText = element("span", route, "rt-rep-route");
+        if (!taskCount) routeText.dataset.providerMark = row.decision.selected_provider;
         summary.append(
           element("span", `#${row.turnIndex}`, "rt-rep-idx"),
           element("span", stateText, `rt-rep-badge ${stateClass}`),
-          element("span", route, "rt-rep-route"),
+          routeText,
         );
         if (timing) summary.append(element("span", timing, "rt-rep-time"));
         if (details) {
@@ -390,6 +395,7 @@ export function createRoutingMonitor({element, button, engines, modelDisplay, t,
             const taskText = element("span", `#${index + 1} ${excerpt(task.task, 100)}`, "rt-rep-task");
             taskText.title = task.task;
             const routeText = element("span", `${rule} → ${provider} · ${model}`, "rt-rep-route");
+            routeText.dataset.providerMark = task.provider;
             routeText.title = task.fallback_reason || "";
             item.append(element("span", t(label), `rt-rep-badge ${statusClass}`), taskText, routeText);
             if (task.depends_on?.length) {

@@ -45,6 +45,7 @@ use crate::{
     service::{
         Activity, AttentionError, AttentionRead, CliImportCandidate, CliImportReport,
         CliImportScanResult, ConversationPatch, ConversationSearchHit, ConversationSearchResponse,
+        ConversationSearchScope,
         NaroConversation, NaroProject, PermissionTarget, ProjectPatch, RunSummary, SendMode,
         Service, SessionAttention, Snapshot, Status, WorkspaceSnapshot,
     },
@@ -157,11 +158,11 @@ pub fn run(service: Service, gateway: Gateway, startup: update::Startup) -> efra
 }
 
 enum Update {
-    Workspace(u64, Result<WorkspaceSnapshot, String>),
+    Workspace(u64, bool, Result<WorkspaceSnapshot, String>),
     ProjectAdded(Result<NaroProject, String>),
     ProjectUpdated(u64, Result<NaroProject, String>),
     ProjectDeleted(u64, String, Result<(), String>),
-    ConversationUpdated(u64, Result<NaroConversation, String>),
+    ConversationUpdated(u64, bool, Result<NaroConversation, String>),
     TaskShareUpdated(u64, Result<crate::web::task_share::ShareSettings, String>),
     ConversationDeleted(u64, String, Result<(), String>),
     CliImportScanned(u64, Provider, Result<CliImportScanResult, String>),
@@ -246,6 +247,9 @@ struct Desktop {
     sidebar_pins: HashMap<String, SidebarPins>,
     sidebar_pins_dirty: bool,
     workspace_loading: bool,
+    workspace_manual_refresh: bool,
+    workspace_projects_loaded: bool,
+    workspace_archive_loaded: bool,
     workspace_error: Option<String>,
     models: HashMap<Provider, ModelCatalog>,
     model_catalogs: ModelCatalogCache,
@@ -267,18 +271,23 @@ struct Desktop {
     recent_run: Option<String>,
     title_revision: u64,
     view: View,
+    next_welcome_greeting: usize,
     history_serial: u64,
     parked_outgoing: HashMap<OutgoingConversation, ParkedOutgoing>,
+    local_conversations: HashMap<uuid::Uuid, LocalConversation>,
     model_preferences: HashMap<Provider, ModelSelection>,
+    new_session_defaults: HashMap<String, NewSessionDefaults>,
     conversation_preferences: ConversationPreferences,
     recent_run_snapshots: RecentRunSnapshots,
     clipboard: Rc<input::ComposerClipboard>,
     language: Language,
     appearance: style::Appearance,
+    show_effort_text: bool,
     send_mode: SendMode,
     epoch: u64,
     folder: PathBuf,
     search: String,
+    sidebar_archived: bool,
     conversation_search: ConversationSearch,
     cli_import: Option<CliImportState>,
     action_dialog: Option<ActionDialog>,
@@ -399,6 +408,9 @@ impl Desktop {
                 .unwrap_or_default(),
             sidebar_pins_dirty: false,
             workspace_loading: false,
+            workspace_manual_refresh: false,
+            workspace_projects_loaded: false,
+            workspace_archive_loaded: false,
             workspace_error: None,
             models,
             model_catalogs,
@@ -420,12 +432,32 @@ impl Desktop {
             recent_run: None,
             title_revision: 0,
             view: View::new(Provider::Codex),
+            next_welcome_greeting: cc
+                .storage
+                .and_then(|storage| eframe::get_value(storage, "next_welcome_greeting"))
+                .unwrap_or_default(),
             history_serial: 0,
             parked_outgoing: HashMap::new(),
+            local_conversations: HashMap::new(),
             model_preferences: cc
                 .storage
                 .and_then(|storage| eframe::get_value(storage, "model_preferences"))
                 .unwrap_or_default(),
+            new_session_defaults: cc.storage.map_or_else(HashMap::new, |storage| {
+                eframe::get_value(storage, "new_session_defaults").unwrap_or_else(|| {
+                    let old: HashMap<String, LegacySessionModel> =
+                        eframe::get_value(storage, "new_session_models").unwrap_or_default();
+                    old.into_iter().map(|(device, saved)| {
+                        (device, NewSessionDefaults {
+                            engine: Some(saved.provider),
+                            models: HashMap::from([(saved.provider, ModelSelection {
+                                model: Some(saved.model),
+                                ..Default::default()
+                            })]),
+                        })
+                    }).collect()
+                })
+            }),
             conversation_preferences: ConversationPreferences::restore(cc.storage),
             recent_run_snapshots: RecentRunSnapshots::default(),
             clipboard,
@@ -439,6 +471,10 @@ impl Desktop {
                 .and_then(|storage| storage.get_string("appearance"))
                 .and_then(|code| style::Appearance::from_code(&code))
                 .unwrap_or_default(),
+            show_effort_text: cc
+                .storage
+                .and_then(|storage| storage.get_string("effort_display"))
+                .is_some_and(|value| value == "text"),
             send_mode: cc
                 .storage
                 .and_then(|storage| eframe::get_value(storage, "send_mode"))
@@ -450,6 +486,7 @@ impl Desktop {
                 .map(PathBuf::from)
                 .unwrap_or_default(),
             search: String::new(),
+            sidebar_archived: false,
             conversation_search: ConversationSearch::default(),
             cli_import: None,
             action_dialog: None,
@@ -512,7 +549,7 @@ impl Desktop {
             windows_title_bar: windows::TitleBar::install(cc),
         };
         app.appearance.apply(&cc.egui_ctx);
-        app.restore_model_preference();
+        app.initialize_draft(Provider::Codex);
         app.restore_permission_mode(&cc.egui_ctx);
         app
     }
@@ -583,7 +620,11 @@ impl eframe::App for Desktop {
         storage.set_string("relay_url", self.relay_url.clone());
         storage.set_string("language", self.language.code().to_owned());
         storage.set_string("appearance", self.appearance.code().to_owned());
+        let effort_display = if self.show_effort_text { "text" } else { "color" };
+        storage.set_string("effort_display", effort_display.to_owned());
         eframe::set_value(storage, "send_mode", &self.send_mode);
+        eframe::set_value(storage, "new_session_defaults", &self.new_session_defaults);
+        eframe::set_value(storage, "next_welcome_greeting", &self.next_welcome_greeting);
         let (preferences, folder) = match &self.local_view {
             Some(local) => (&local.model_preferences, &local.folder),
             None => (&self.model_preferences, &self.folder),
