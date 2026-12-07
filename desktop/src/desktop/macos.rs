@@ -10,14 +10,17 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSApplication, NSEventModifierFlags, NSEventType, NSMarkedClauseSegmentAttributeName,
-    NSModalResponseOK, NSOpenPanel, NSPasteboard, NSPasteboardTypePNG,
+    NSModalResponse, NSModalResponseOK, NSOpenPanel, NSPasteboard, NSPasteboardTypePNG,
     NSUnderlineStyleAttributeName,
 };
 use objc2_foundation::{NSArray, NSAttributedString, NSRange, NSString, NSURL};
 use std::{
     path::{Path, PathBuf},
     process::Command,
-    sync::{Mutex, OnceLock, mpsc::Sender},
+    sync::{
+        Mutex, OnceLock,
+        mpsc::{self, Receiver},
+    },
 };
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -29,11 +32,58 @@ const UN_PRESENTATION_OPTIONS: usize = (1 << 1) | (1 << 3) | (1 << 4); // Sound 
 
 struct NotificationBridge {
     ctx: egui::Context,
-    on_click: Sender<NotificationTarget>,
+    on_click: mpsc::Sender<NotificationTarget>,
 }
 
 static NOTIFICATION_BRIDGE: OnceLock<Mutex<Option<NotificationBridge>>> = OnceLock::new();
 static NOTIFICATION_DELEGATE: OnceLock<usize> = OnceLock::new();
+
+/// Opens a non-blocking folder picker attached as a sheet to the active window.
+///
+/// Using `beginSheetModalForWindow:completionHandler:` avoids running a nested
+/// `runModal()` loop inside `eframe`/`winit`'s `RedrawRequested` pass.
+pub(super) fn pick_folder(
+    ctx: &egui::Context,
+    directory: Option<&Path>,
+    title: &str,
+) -> Option<Receiver<Option<PathBuf>>> {
+    let mtm = MainThreadMarker::new()?;
+    let panel = NSOpenPanel::openPanel(mtm);
+    panel.setTitle(Some(&NSString::from_str(title)));
+    panel.setMessage(Some(&NSString::from_str(title)));
+    panel.setCanChooseFiles(false);
+    panel.setCanChooseDirectories(true);
+    panel.setCanCreateDirectories(true);
+    panel.setAllowsMultipleSelection(false);
+    if let Some(dir) = directory.filter(|d| d.is_dir()).and_then(|d| d.to_str()) {
+        panel.setDirectoryURL(Some(&NSURL::fileURLWithPath_isDirectory(
+            &NSString::from_str(dir),
+            true,
+        )));
+    }
+    let (tx, rx) = mpsc::channel();
+    let ctx = ctx.clone();
+    let panel_for_block = panel.clone();
+    let completion = RcBlock::new(move |response: NSModalResponse| {
+        let picked = (response == NSModalResponseOK)
+            .then(|| {
+                panel_for_block
+                    .URL()
+                    .and_then(|url| url.path())
+                    .map(|path| PathBuf::from(path.to_string()))
+            })
+            .flatten();
+        let _ = tx.send(picked);
+        ctx.request_repaint();
+    });
+    let app = NSApplication::sharedApplication(mtm);
+    if let Some(window) = app.keyWindow().or_else(|| app.mainWindow()) {
+        panel.beginSheetModalForWindow_completionHandler(&window, &completion);
+    } else {
+        panel.beginWithCompletionHandler(&completion);
+    }
+    Some(rx)
+}
 
 pub(super) fn pick_attachments(directory: &Path, title: &str, add: &str) -> Option<Vec<PathBuf>> {
     let mtm = MainThreadMarker::new()?;
@@ -179,7 +229,7 @@ fn has_bundle_identifier() -> bool {
 
 pub(super) fn install_notification_center(
     ctx: egui::Context,
-    on_click: Sender<NotificationTarget>,
+    on_click: mpsc::Sender<NotificationTarget>,
 ) {
     let bridge = NOTIFICATION_BRIDGE.get_or_init(|| Mutex::new(None));
     if let Ok(mut guard) = bridge.lock() {
