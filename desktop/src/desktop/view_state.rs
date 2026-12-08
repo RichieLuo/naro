@@ -737,6 +737,11 @@ impl View {
         GREETINGS[index]
     }
 
+    pub(super) fn advance_welcome_greeting(&mut self, next: &mut usize) {
+        self.welcome_greeting = None;
+        self.welcome_greeting(next);
+    }
+
     pub(super) fn visible_attention_read(&self, entry: &SessionAttention) -> AttentionRead {
         AttentionRead {
             unread_reply: entry

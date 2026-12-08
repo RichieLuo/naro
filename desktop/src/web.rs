@@ -334,6 +334,15 @@ fn routes(web: Web) -> Router {
             }),
         )
         .route(
+            "/app/effort-wave.js",
+            get(|| async {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_bytes!("../../web/public/app/effort-wave.js"),
+                )
+            }),
+        )
+        .route(
             "/app/git.js",
             get(|| async {
                 asset(
@@ -348,6 +357,15 @@ fn routes(web: Web) -> Router {
                 asset(
                     "text/javascript; charset=utf-8",
                     include_bytes!("../../web/public/app/history-store.js"),
+                )
+            }),
+        )
+        .route(
+            "/app/home-playground.js",
+            get(|| async {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_bytes!("../../web/public/app/home-playground.js"),
                 )
             }),
         )
@@ -411,6 +429,15 @@ fn routes(web: Web) -> Router {
                 asset(
                     "text/javascript; charset=utf-8",
                     include_bytes!("../../web/public/app/session-surfaces.js"),
+                )
+            }),
+        )
+        .route(
+            "/app/thinking-fidget.js",
+            get(|| async {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_bytes!("../../web/public/app/thinking-fidget.js"),
                 )
             }),
         )

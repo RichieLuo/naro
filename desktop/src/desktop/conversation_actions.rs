@@ -551,6 +551,10 @@ impl Desktop {
         };
         let run = self.view.run.clone();
         if self.view.id.is_none() && run.is_none() && self.view.local_id.is_none() {
+            let time = ctx.input(|input| input.time);
+            if self.effort_wave.trigger_launch_pulse(&self.view, time) {
+                ctx.request_repaint();
+            }
             self.view.local_id = Some(message_id);
             let prompt = self.view.draft.trim();
             let title = if prompt.is_empty() {

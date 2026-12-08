@@ -12,6 +12,7 @@ import {createCryptoHelpers} from "/app/crypto.js";
 import {createScanner} from "/app/scanner.js";
 import {createThinkingFidget} from "/app/thinking-fidget.js";
 import {createEffortWave} from "/app/effort-wave.js";
+import {createHomePlayground} from "/app/home-playground.js";
 
 const engines = {
   codex: {label: "Codex", short: "Codex", steering: true},
@@ -1078,6 +1079,7 @@ function chatHistoryVisible() {
 }
 
 function saveChatPage() {
+  homePlayground.dismiss();
   if (chatHistoryVisible()) chatScroll = {view, top: conversation.scrollTop};
   if (questionDialog.open) {
     questionDialog.close();
@@ -2475,6 +2477,19 @@ const effortWave = createEffortWave({
   reducedMotion,
 });
 
+const homePlayground = createHomePlayground({
+  chatPage: $("chat-page"),
+  getHome: () => chatHistoryVisible() && isNewView(view) && !view.sending ? view : null,
+  nextGreeting() {
+    view.greeting = nextWelcomeGreeting();
+    setText($("welcome-greeting"), t(view.greeting));
+  },
+  effortWave,
+  reducedMotion,
+  panels: [...composerSettings.map(([, panel]) => panel), $("agent-popover")],
+  t,
+});
+
 const thinkingFidget = createThinkingFidget({
   chatPage: $("chat-page"),
   getView: () => view,
@@ -2513,6 +2528,7 @@ function renderHeader() {
     setText($("welcome-greeting"), t(view.greeting));
   } else if (!isNew) closeDraftDirectory();
   effortWave.sync();
+  homePlayground.sync();
   thinkingFidget.sync();
   if (typeof syncGitCwd === "function") syncGitCwd();
 }
@@ -2677,6 +2693,10 @@ function thinkingWorkStep(step) {
   return step.kind === "reasoning" || step.kind === "thinking";
 }
 
+function isEditWorkStep(step) {
+  return step.kind === "tool" && Boolean(step.text?.startsWith("已编辑"));
+}
+
 function visibleWorkStep(step) {
   if (step.kind === "note") return false;
   if (thinkingWorkStep(step)) return Boolean(step.text?.trim());
@@ -2690,8 +2710,10 @@ function workBottomDistance(list) {
 function workSteps(steps, html, key, running, previous) {
   const current = steps.findLast(step => step.status === "running");
   const onlyCommands = steps.every(step => step.kind === "command");
+  const edited = steps.some(isEditWorkStep);
+  const hasCommand = steps.some(step => step.kind === "command");
   const runningLabels = {command: "正在运行命令", tool: "正在使用工具", reasoning: "正在思考", thinking: "正在思考"};
-  const label = runningLabels[current?.kind] || (onlyCommands ? "运行了命令" : steps.every(thinkingWorkStep) ? "思考" : "工作过程");
+  const label = runningLabels[current?.kind] || (edited && hasCommand ? "编辑了文件运行了命令" : edited && steps.every(s => s.kind === "tool") ? "编辑了文件" : onlyCommands ? "运行了命令" : steps.every(thinkingWorkStep) ? "思考" : "工作过程");
   const panel = previous || disclosure("turn-work", key + ":work", "", false);
   const summary = panel.firstElementChild;
   const list = previous ? panel.querySelector(".turn-steps") : element("ol", "", "turn-steps");
@@ -2730,15 +2752,18 @@ function workSteps(steps, html, key, running, previous) {
     const item = previous || element("li", "", "work-step");
     item.dataset.kind = step.kind;
     item.dataset.status = step.status || "";
-    const status = workStatuses[step.status];
-    const parts = [element("span", t(workLabels[step.kind] || "进度"), "step-kind")];
-    if (status) parts.push(element("span", t(status) + (step.exit_code ? " · " + step.exit_code : ""), "step-status " + step.status));
+    const parts = [];
     if (step.text) {
-      const body = thinkingWorkStep(step)
-        ? renderedMarkup(step.text, html[index])
-        : element(step.kind === "command" ? "code" : "div", step.text);
-      body.classList.add("step-text");
-      parts.push(body);
+      if (thinkingWorkStep(step)) {
+        const body = renderedMarkup(step.text, html[index]);
+        body.classList.add("step-text");
+        parts.push(body);
+      } else {
+        const line = step.text.split("\n").find(l => l.trim())?.trim() || "";
+        const row = element("code", line, "step-line");
+        row.title = step.text;
+        parts.push(element("span", "", isEditWorkStep(step) ? "step-icon edit" : "step-icon"), row);
+      }
     }
     item.replaceChildren(...parts);
     return item;
@@ -3875,7 +3900,9 @@ async function send() {
   const target = view;
   const action = $("compose-action");
   if (promptComposing || action.disabled || action.type !== "submit") return;
-  if (isNewView(target) && !hasDraftDirectory()) {
+  homePlayground.dismiss();
+  const startingFromHome = isNewView(target);
+  if (startingFromHome && !hasDraftDirectory()) {
     openDraftDirectory();
     return;
   }
@@ -3936,6 +3963,7 @@ async function send() {
   if (!activeRun) {
     ++target.runEpoch;
     target.busy = true;
+    if (startingFromHome) effortWave.triggerLaunchPulse(editor);
     rememberLocalConversation(target, entry, directory, projectId);
   }
   editor.value = "";
@@ -4977,6 +5005,7 @@ $("image-files").addEventListener("change", () => {
   $("image-files").value = "";
 });
 const promptEditor = $("prompt");
+let draftBeforeComposition = null;
 promptEditor.addEventListener("paste", event => {
   const clipboard = event.clipboardData;
   if (!clipboard) return;
@@ -4993,10 +5022,31 @@ promptEditor.addEventListener("paste", event => {
   }
   addImages(files);
 });
-promptEditor.addEventListener("input", renderControls);
-promptEditor.addEventListener("compositionstart", () => { promptComposing = true; });
-promptEditor.addEventListener("compositionend", () => { promptComposing = false; });
-promptEditor.addEventListener("blur", () => { promptComposing = false; });
+promptEditor.addEventListener("input", event => {
+  const type = event.inputType || "";
+  if (!promptComposing && !event.isComposing && !type.includes("Composition") &&
+      promptEditor.value !== $("compose-editor").dataset.text) {
+    if (type.startsWith("insert")) effortWave.triggerTypingPulse(promptEditor);
+    else if (type.startsWith("delete")) effortWave.triggerTypingPulse(promptEditor, -0.35);
+  }
+  renderControls();
+});
+promptEditor.addEventListener("compositionstart", () => {
+  promptComposing = true;
+  draftBeforeComposition = promptEditor.value;
+});
+promptEditor.addEventListener("compositionend", event => {
+  promptComposing = false;
+  // Some browsers report the final input while the composition is still active.
+  if (draftBeforeComposition !== null && event.data && promptEditor.value !== draftBeforeComposition) {
+    effortWave.triggerTypingPulse(promptEditor);
+  }
+  draftBeforeComposition = null;
+});
+promptEditor.addEventListener("blur", () => {
+  promptComposing = false;
+  draftBeforeComposition = null;
+});
 promptEditor.addEventListener("keydown", event => {
   // Safari can report the Enter that confirms an IME candidate with keyCode 229.
   if (event.key !== "Enter" || promptComposing || event.isComposing || event.keyCode === 229 ||

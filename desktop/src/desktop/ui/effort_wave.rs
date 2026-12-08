@@ -16,12 +16,114 @@ const WAVE_ENERGY_FLOOR: f32 = 0.0004;
 const WAVE_CREST_SCALE: f32 = 0.9;
 const PALETTE_SWEEP_SECS: f32 = 0.55;
 const PALETTE_SWEEP_EDGE: f32 = 0.14;
+// Input pulses have their own envelopes so repeated keys cannot build up water energy.
+const TYPING_ATTACK_SECS: f64 = 0.055;
+const TYPING_PULSE_SECS: f64 = 0.50;
+const TYPING_MAX_HEIGHT: f32 = 0.032;
+const LAUNCH_GATHER_SECS: f64 = 0.18;
+const LAUNCH_SPREAD_SECS: f64 = 0.90;
 
 fn exp_alpha(dt: f32, tau: f32) -> f32 {
     if dt <= 0. || tau <= 0. {
         return 0.;
     }
     1. - (-dt / tau).exp()
+}
+
+fn smoothstep(t: f32) -> f32 {
+    let t = t.clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+
+#[cfg(target_os = "windows")]
+fn system_reduces_motion() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+    };
+
+    let mut enabled: windows_sys::core::BOOL = 1;
+    // SPI_GETCLIENTAREAANIMATION writes a BOOL to the supplied pointer.
+    let result = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            std::ptr::from_mut(&mut enabled).cast(),
+            0,
+        )
+    };
+    result != 0 && enabled == 0
+}
+
+#[cfg(target_os = "macos")]
+fn system_reduces_motion() -> bool {
+    objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn system_reduces_motion() -> bool {
+    false
+}
+
+pub(super) fn motion_allowed(ctx: &egui::Context) -> bool {
+    ctx.style().animation_time > 0. && !system_reduces_motion()
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PromptSpan {
+    center: f32,
+    radius: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TypingPulse {
+    span: PromptSpan,
+    start: f64,
+    from: f32,
+    peak: f32,
+}
+
+impl TypingPulse {
+    fn height_at(&self, time: f64) -> f32 {
+        let age = time - self.start;
+        let attack = smoothstep((age / TYPING_ATTACK_SECS) as f32);
+        let release = smoothstep(
+            ((age - TYPING_ATTACK_SECS) / (TYPING_PULSE_SECS - TYPING_ATTACK_SECS)) as f32,
+        );
+        (self.from + (self.peak - self.from) * attack) * (1. - release)
+    }
+
+    fn displacement_at(&self, time: f64, x: f32) -> f32 {
+        let distance = (x - self.span.center) / self.span.radius;
+        self.height_at(time) * (1. - distance * distance).max(0.).powi(2)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LaunchPulse {
+    center: f32,
+    start: f64,
+    typing: Option<TypingPulse>,
+}
+
+impl LaunchPulse {
+    fn displacement_at(&self, time: f64, x: f32) -> f32 {
+        const HEIGHT: f32 = 0.105;
+        let age = time - self.start;
+        let distance = (x - self.center).abs();
+        if age < LAUNCH_GATHER_SECS {
+            let gather = smoothstep((age / LAUNCH_GATHER_SECS) as f32);
+            let width = 0.18 - 0.08 * gather;
+            let typing = self
+                .typing
+                .map_or(0., |pulse| pulse.displacement_at(time, x));
+            return typing * (1. - gather) + HEIGHT * gather * (-(distance / width).powi(2)).exp();
+        }
+
+        let spread = (((age - LAUNCH_GATHER_SECS) / LAUNCH_SPREAD_SECS) as f32).clamp(0., 1.);
+        let front = spread * self.center.max(1. - self.center);
+        let width = 0.10 + 0.035 * spread;
+        HEIGHT * (1. - smoothstep(spread)) * (-((distance - front) / width).powi(2)).exp()
+    }
 }
 
 /// A single light particle that hops off a crest when a ripple is triggered and
@@ -55,6 +157,11 @@ pub(crate) struct EffortWaveState {
     releasing_from_home: bool,
     last_pointer_x: Option<f32>,
     last_composer_rect: Option<Rect>,
+    bounds: Option<Rect>,
+    prompt_span: Option<PromptSpan>,
+    navigation_epoch: u64,
+    typing_pulse: Option<TypingPulse>,
+    launch_pulse: Option<LaunchPulse>,
 
     heights: [f32; WAVE_POINTS],
     velocities: [f32; WAVE_POINTS],
@@ -82,6 +189,11 @@ impl Default for EffortWaveState {
             releasing_from_home: false,
             last_pointer_x: None,
             last_composer_rect: None,
+            bounds: None,
+            prompt_span: None,
+            navigation_epoch: 0,
+            typing_pulse: None,
+            launch_pulse: None,
             heights: [0.0; WAVE_POINTS],
             velocities: [0.0; WAVE_POINTS],
             wave_energy: 0.,
@@ -101,12 +213,26 @@ impl EffortWaveState {
         self.last_composer_rect = Some(rect);
     }
 
+    pub(super) fn set_prompt_rect(&mut self, rect: Rect) {
+        self.prompt_span = self.bounds.and_then(|bounds| {
+            let prompt = bounds.intersect(rect);
+            (prompt.width() > 0.).then(|| PromptSpan {
+                center: (prompt.center().x - bounds.left()) / bounds.width(),
+                radius: prompt.width() / (2. * bounds.width()),
+            })
+        });
+    }
+
     pub(super) fn reset(&mut self, time: f64, is_home: bool) {
         self.last_time = Some(time);
         self.follow_weight = 0.;
         self.was_home = is_home;
         self.releasing_from_home = false;
         self.last_pointer_x = None;
+        self.bounds = None;
+        self.prompt_span = None;
+        self.typing_pulse = None;
+        self.launch_pulse = None;
         self.heights = [0.0; WAVE_POINTS];
         self.velocities = [0.0; WAVE_POINTS];
         self.wave_energy = 0.;
@@ -226,6 +352,20 @@ impl EffortWaveState {
             self.reset(time, is_home);
             return false;
         }
+        self.bounds = Some(bounds);
+        if !is_home
+            || self
+                .typing_pulse
+                .is_some_and(|pulse| time - pulse.start >= TYPING_PULSE_SECS)
+        {
+            self.typing_pulse = None;
+        }
+        if self
+            .launch_pulse
+            .is_some_and(|pulse| time - pulse.start >= LAUNCH_GATHER_SECS + LAUNCH_SPREAD_SECS)
+        {
+            self.launch_pulse = None;
+        }
         let dt = self
             .last_time
             .replace(time)
@@ -339,6 +479,8 @@ impl EffortWaveState {
         let physics_settling = self.wave_energy > WAVE_ENERGY_FLOOR
             || !self.particles.is_empty()
             || self.surge > 0.0005
+            || self.typing_pulse.is_some()
+            || self.launch_pulse.is_some()
             || self.palette_transitioning(time);
         weight_settling || pos_settling || physics_settling
     }
@@ -388,11 +530,22 @@ impl EffortWaveState {
     }
 
     fn crest_height_at(&self, time: f64, norm_x: f32) -> f32 {
-        let sample = self.crest_sample(time, norm_x.clamp(0., 1.));
+        let norm_x = norm_x.clamp(0., 1.);
+        let sample = self.crest_sample(time, norm_x);
         (sample.crest
             + self.interpolate_height(norm_x) * WAVE_CREST_SCALE
-            + self.surge * 0.5)
+            + self.surge * 0.5
+            + self.prompt_displacement_at(time, norm_x))
             .clamp(0.02, 0.97)
+    }
+
+    fn prompt_displacement_at(&self, time: f64, x: f32) -> f32 {
+        if let Some(pulse) = self.launch_pulse {
+            pulse.displacement_at(time, x)
+        } else {
+            self.typing_pulse
+                .map_or(0., |pulse| pulse.displacement_at(time, x))
+        }
     }
 
     fn wave_height(&self, bounds: Rect) -> f32 {
@@ -413,8 +566,9 @@ impl EffortWaveState {
         for column in 0..=EFFORT_WAVE_COLUMNS {
             let x = column as f32 / EFFORT_WAVE_COLUMNS as f32;
             let sample = self.crest_sample(time, x);
-            crests[column] =
-                (sample.crest + self.heights[column] * WAVE_CREST_SCALE + surge).clamp(0.02, 0.97);
+            crests[column] = (sample.crest + self.heights[column] * WAVE_CREST_SCALE + surge
+                + self.prompt_displacement_at(time, x))
+                .clamp(0.02, 0.97);
             if weight > 0. {
                 opacity_scales[column] =
                     1. + weight * (0.16 * sample.primary * sample.proximity - 0.10 * (1. - sample.primary));
@@ -440,32 +594,30 @@ impl EffortWaveState {
         self.wave_energy = self.measure_energy();
     }
 
-    /// Send-message pulse: a brief gather followed by a symmetric expanding ring.
-    #[allow(dead_code)]
-    pub fn trigger_launch_pulse(&mut self, norm_x: f32) {
-        let center = norm_x.clamp(0., 1.) * EFFORT_WAVE_COLUMNS as f32;
-        for index in 0..WAVE_POINTS {
-            let delta = (index as f32 - center).abs();
-            let falloff = (-(delta / 2.6).powi(2)).exp();
-            let shoulder = (-((delta - 3.2) / 2.2).powi(2)).exp();
-            self.heights[index] += 0.14 * falloff;
-            self.velocities[index] += 0.08 * shoulder - 0.04 * falloff;
-        }
-        self.spawn_particles(norm_x, 0.8);
-        self.wave_energy = self.measure_energy();
+    pub(in crate::desktop) fn trigger_launch_pulse(&mut self, view: &View, time: f64) -> bool {
+        let Some(span) = self.prompt_span.filter(|_| view.is_new()) else {
+            return false;
+        };
+        self.launch_pulse = Some(LaunchPulse {
+            center: span.center,
+            start: time,
+            typing: self.typing_pulse.take(),
+        });
+        true
     }
 
-    /// Gentle typing pulse with no particles.
-    #[allow(dead_code)]
-    pub fn trigger_typing_pulse(&mut self, norm_x: f32, intensity: f32) {
-        let amplitude = 0.028 * intensity.clamp(0., 1.);
-        let center = norm_x.clamp(0., 1.) * EFFORT_WAVE_COLUMNS as f32;
-        for index in 0..WAVE_POINTS {
-            let d = (index as f32 - center) / 1.5;
-            let falloff = (-(d * d)).exp();
-            self.heights[index] += amplitude * falloff;
-        }
-        self.wave_energy = self.measure_energy();
+    pub(super) fn trigger_typing_pulse(&mut self, view: &View, time: f64, intensity: f32) -> bool {
+        let Some(span) = self.prompt_span.filter(|_| view.is_new()) else {
+            return false;
+        };
+        let from = self.typing_pulse.map_or(0., |pulse| pulse.height_at(time));
+        self.typing_pulse = Some(TypingPulse {
+            span,
+            start: time,
+            from,
+            peak: (from + 0.015 * intensity.clamp(-1., 1.)).clamp(-0.009, TYPING_MAX_HEIGHT),
+        });
+        true
     }
 
     /// Screen-space Y of the current crest at a horizontal position, for
@@ -474,6 +626,10 @@ impl EffortWaveState {
         let time = self.last_time.unwrap_or(0.0);
         let crest = self.crest_height_at(time, norm_x);
         bounds.bottom() - crest * self.wave_height(bounds)
+    }
+
+    pub(super) fn crest_x(&self) -> f32 {
+        self.smooth_x
     }
 
     pub(super) fn set_palette(&mut self, time: f64, index: usize) {
@@ -592,10 +748,22 @@ impl EffortWaveState {
 }
 
 impl Desktop {
+    pub(super) fn selected_effort_palette(&self) -> Option<usize> {
+        let catalog = self.models.get(&self.view.target_provider)?;
+        let model_id = self.view.selected_model(Some(catalog))?;
+        let model = catalog.models.iter().find(|model| model.id == model_id)?;
+        let effort = model.reasoning_choice(self.selected_reasoning_effort(Some(catalog)))?;
+        let efforts = &model.reasoning_efforts;
+        let index = efforts.iter().position(|choice| choice.id == effort.id)?;
+        Some(effort_palette_index(&effort.id, index, efforts.len()))
+    }
+
     pub(super) fn composer_effort_wave(
         &mut self,
         ctx: &egui::Context,
         bounds: Rect,
+        palette_index: Option<usize>,
+        animate: bool,
     ) -> Option<egui::Shape> {
         let (time, focused, pointer, clicked) = ctx.input(|input| {
             (
@@ -609,35 +777,20 @@ impl Desktop {
             )
         });
         let is_home = self.view.is_new();
+        if self.effort_wave.navigation_epoch != self.epoch {
+            self.effort_wave.navigation_epoch = self.epoch;
+            self.effort_wave.typing_pulse = None;
+            self.effort_wave.launch_pulse = None;
+        }
         if self.show_effort_text || !bounds.is_positive() {
             self.effort_wave.reset(time, is_home);
             return None;
         }
-        let Some(catalog) = self.models.get(&self.view.target_provider) else {
+        let Some(palette_index) = palette_index else {
             self.effort_wave.reset(time, is_home);
             return None;
         };
-        let Some(model_id) = self.view.selected_model(Some(catalog)) else {
-            self.effort_wave.reset(time, is_home);
-            return None;
-        };
-        let Some(model) = catalog.models.iter().find(|model| model.id == model_id) else {
-            self.effort_wave.reset(time, is_home);
-            return None;
-        };
-        let Some(effort) = model.reasoning_choice(self.selected_reasoning_effort(Some(catalog)))
-        else {
-            self.effort_wave.reset(time, is_home);
-            return None;
-        };
-        let efforts = &model.reasoning_efforts;
-        let Some(index) = efforts.iter().position(|choice| choice.id == effort.id) else {
-            self.effort_wave.reset(time, is_home);
-            return None;
-        };
-        let palette_index = effort_palette_index(&effort.id, index, efforts.len());
 
-        let animate = ctx.style().animation_time > 0.;
         if animate {
             self.effort_wave.set_palette(time, palette_index);
         } else {
@@ -664,6 +817,7 @@ impl Desktop {
             && clicked
             && let Some(pos) = pointer
             && bounds.contains(pos)
+            && !self.home_playground.logo_contains(pos)
             && !self
                 .effort_wave
                 .last_composer_rect

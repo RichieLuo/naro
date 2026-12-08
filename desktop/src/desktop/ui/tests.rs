@@ -3456,6 +3456,168 @@ fn effort_wave_reduced_motion_disables_physics_ripples_and_color_flow() {
 }
 
 #[test]
+fn effort_wave_typing_is_bounded_under_the_prompt_and_fades_in_half_a_second() {
+    let bounds = Rect::from_min_size(egui::pos2(100., 40.), vec2(1000., 700.));
+    let prompt = Rect::from_min_size(egui::pos2(225., 600.), vec2(500., 60.));
+    let pointer = Some(egui::pos2(800., 510.));
+    let view = View::new(Provider::Codex);
+    let mut wave = EffortWaveState::default();
+    wave.step(0.0, true, view.is_new(), pointer, bounds);
+    wave.set_prompt_rect(prompt);
+    let mut resting = wave.clone();
+    let center = EFFORT_WAVE_COLUMNS * 3 / 8;
+    let mut peak = 0.;
+    let mut time = 0.;
+
+    for _ in 0..120 {
+        assert!(wave.trigger_typing_pulse(&view, time, 1.0));
+        let frame = time + 0.0625;
+        assert!(wave.step(frame, true, view.is_new(), pointer, bounds));
+        resting.step(frame, true, view.is_new(), pointer, bounds);
+        let crests = wave.sample_columns(frame).0;
+        let ambient = resting.sample_columns(frame).0;
+        peak = crests[center] - ambient[center];
+        assert!((0.0..=0.0321).contains(&peak), "typing crest rose by {peak}");
+        assert_eq!(crests[0], ambient[0]);
+        assert_eq!(crests[EFFORT_WAVE_COLUMNS], ambient[EFFORT_WAVE_COLUMNS]);
+        time = frame;
+    }
+    assert!(peak > 0.030);
+
+    let fading = time + 0.25;
+    let fading_height =
+        wave.sample_columns(fading).0[center] - resting.sample_columns(fading).0[center];
+    assert!(fading_height > 0. && fading_height < peak);
+    let settled = time + 0.50;
+    assert!(!wave.step(settled, true, view.is_new(), pointer, bounds));
+    resting.step(settled, true, view.is_new(), pointer, bounds);
+    assert_eq!(
+        wave.sample_columns(settled),
+        resting.sample_columns(settled)
+    );
+    assert_eq!(wave.follow_weight(), 1.);
+
+    assert!(wave.trigger_typing_pulse(&view, settled, -0.35));
+    let deletion = settled + 0.055;
+    let dip = wave.sample_columns(deletion).0[center] - resting.sample_columns(deletion).0[center];
+    assert!(
+        (-0.009..-0.003).contains(&dip),
+        "deletion should cause a small dip, got {dip}"
+    );
+}
+
+#[test]
+fn effort_wave_composer_pulses_require_home_and_motion() {
+    let bounds = Rect::from_min_size(egui::Pos2::ZERO, vec2(1000., 700.));
+    let prompt = Rect::from_min_size(egui::pos2(200., 580.), vec2(600., 80.));
+    let mut wave = EffortWaveState::default();
+    let mut view = View::new(Provider::Codex);
+    view.id = Some("existing conversation".into());
+    wave.step(1.0, true, view.is_new(), None, bounds);
+    wave.set_prompt_rect(prompt);
+    assert!(!wave.trigger_typing_pulse(&view, 1.0, 1.0));
+    assert!(!wave.trigger_launch_pulse(&view, 1.0));
+    let ambient = EffortWaveState::default();
+    assert_eq!(wave.sample_columns(1.18), ambient.sample_columns(1.18));
+
+    let view = View::new(Provider::Codex);
+    wave.step(2.0, false, view.is_new(), None, bounds);
+    wave.set_prompt_rect(prompt);
+    assert!(!wave.trigger_typing_pulse(&view, 2.0, 1.0));
+    assert!(!wave.trigger_launch_pulse(&view, 2.0));
+    assert_eq!(wave.sample_columns(2.18), ambient.sample_columns(2.18));
+
+    wave.step(3.0, true, view.is_new(), None, bounds);
+    wave.set_prompt_rect(prompt);
+    assert!(wave.trigger_typing_pulse(&view, 3.0, 1.0));
+    assert!(wave.trigger_launch_pulse(&view, 3.05));
+    assert!(!wave.step(3.1, false, false, None, bounds));
+    assert_eq!(wave.sample_columns(3.18), ambient.sample_columns(3.18));
+}
+
+#[test]
+fn effort_wave_first_submission_gathers_and_spreads_during_follow_release() {
+    let bounds = Rect::from_min_size(egui::pos2(100., 40.), vec2(1000., 700.));
+    let prompt = Rect::from_min_size(egui::pos2(225., 600.), vec2(500., 60.));
+    let pointer = Some(egui::pos2(800., 510.));
+    let mut view = View::new(Provider::Codex);
+    let mut wave = EffortWaveState::default();
+    for frame in 0..80 {
+        wave.step(frame as f64 * 0.016, true, view.is_new(), pointer, bounds);
+    }
+    wave.set_prompt_rect(prompt);
+    let mut releasing = wave.clone();
+    let start = 1.28;
+    assert!(wave.trigger_launch_pulse(&view, start));
+    view.local_id = Some(uuid::Uuid::new_v4());
+    assert!(!wave.trigger_launch_pulse(&view, start + 0.01));
+
+    let center = EFFORT_WAVE_COLUMNS * 3 / 8;
+    let wings = [center - 9, center + 9];
+    let difference = |wave: &EffortWaveState, releasing: &EffortWaveState, time, column: usize| {
+        wave.sample_columns(time).0[column] - releasing.sample_columns(time).0[column]
+    };
+    for (age, minimum, maximum) in [(0.0, 0., 0.001), (0.09, 0.04, 0.06), (0.18, 0.10, 0.11)] {
+        let time = start + age;
+        assert!(wave.step(time, true, view.is_new(), pointer, bounds));
+        releasing.step(time, true, view.is_new(), pointer, bounds);
+        let lift = difference(&wave, &releasing, time, center);
+        assert!(
+            (minimum..=maximum).contains(&lift),
+            "launch lift at {age}s was {lift}"
+        );
+    }
+    let spread = start + 0.45;
+    wave.step(spread, true, view.is_new(), pointer, bounds);
+    releasing.step(spread, true, view.is_new(), pointer, bounds);
+    assert!(difference(&wave, &releasing, spread, center) < 0.01);
+    for column in wings {
+        assert!(difference(&wave, &releasing, spread, column) > 0.06);
+    }
+    assert!((0.0..1.0).contains(&wave.follow_weight()));
+    assert_eq!(wave.follow_weight(), releasing.follow_weight());
+
+    let end = start + 1.09;
+    wave.step(end, true, view.is_new(), pointer, bounds);
+    releasing.step(end, true, view.is_new(), pointer, bounds);
+    assert_eq!(wave.sample_columns(end), releasing.sample_columns(end));
+}
+
+#[test]
+fn effort_wave_typing_uses_committed_edits() {
+    use egui::{Event, ImeEvent, Key, Modifiers};
+
+    let key = |key| Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    assert_eq!(
+        typing_pulse_intensity(&[Event::Text("a".into())], false),
+        Some(1.)
+    );
+    assert_eq!(
+        typing_pulse_intensity(&[key(Key::Backspace)], false),
+        Some(-0.35)
+    );
+    assert_eq!(typing_pulse_intensity(&[key(Key::ArrowLeft)], false), None);
+    assert_eq!(typing_pulse_intensity(&[], false), None);
+    assert_eq!(typing_pulse_intensity(&[key(Key::Backspace)], true), None);
+    for text in ["nihao", ""] {
+        assert_eq!(
+            typing_pulse_intensity(&[Event::Ime(ImeEvent::Preedit(text.into()))], false),
+            None
+        );
+    }
+    assert_eq!(
+        typing_pulse_intensity(&[Event::Ime(ImeEvent::Commit("你好".into()))], true),
+        Some(1.)
+    );
+}
+
+#[test]
 fn effort_wave_ripple_spreads_outward_and_decays() {
     let bounds = Rect::from_min_size(egui::pos2(0., 0.), vec2(1000., 700.));
     let mut wave = EffortWaveState::default();
@@ -3506,7 +3668,6 @@ fn effort_wave_energy_decays_to_rest() {
     let bounds = Rect::from_min_size(egui::pos2(0., 0.), vec2(1000., 700.));
     let mut wave = EffortWaveState::default();
     wave.trigger_ripple(0.5, 1.0);
-    wave.trigger_launch_pulse(0.3);
     let mut time = 0.0;
     for _ in 0..600 {
         wave.step(time, true, true, None, bounds);
@@ -3577,7 +3738,8 @@ fn effort_wave_crests_always_stay_below_top() {
         time += 0.016;
     }
     wave.trigger_ripple(0.8, 1.0);
-    wave.trigger_launch_pulse(0.3);
+    wave.set_prompt_rect(Rect::from_min_size(egui::pos2(100., 580.), vec2(400., 80.)));
+    assert!(wave.trigger_launch_pulse(&View::new(Provider::Codex), time));
     wave.set_palette(time, 6);
     for _ in 0..120 {
         wave.step(time, true, true, Some(pointer), bounds);
@@ -3604,6 +3766,204 @@ fn effort_wave_crest_y_stays_within_the_wave_bounds() {
         assert!(y < bounds.bottom(), "crest y {y} should sit above the bottom edge");
         assert!(y >= bounds.bottom() - 300., "crest y {y} should stay inside the wave band");
     }
+}
+
+#[test]
+fn home_logo_click_advances_the_existing_greeting_cycle() {
+    let mut view = View::new(Provider::Codex);
+    let mut next = 0;
+    let first = view.welcome_greeting(&mut next);
+    let mut home = HomePlayground::new(0);
+    home.set_home(Some(1));
+    home.set_motion(true);
+    let mut greetings = BTreeSet::from([first]);
+    for click in 1..20 {
+        home.click(
+            &mut view,
+            &mut next,
+            f64::from(click),
+            egui::pos2(200., 150.),
+            true,
+        );
+        assert!(greetings.insert(view.welcome_greeting(&mut next)));
+    }
+    home.click(&mut view, &mut next, 20., egui::pos2(200., 150.), true);
+    assert_eq!(view.welcome_greeting(&mut next), first);
+    assert_eq!(home.score(20.), None);
+}
+
+fn click_home_logo(home: &mut HomePlayground, start: f64, count: u8, gap: f64) {
+    let mut view = View::new(Provider::Codex);
+    let mut next = 0;
+    for index in 0..count {
+        home.click(
+            &mut view,
+            &mut next,
+            start + f64::from(index) * gap,
+            egui::pos2(200., 150.),
+            true,
+        );
+    }
+}
+
+#[test]
+fn home_logo_drops_touch_the_wave_before_triggering_ripples() {
+    let mut home = HomePlayground::new(0);
+    let bounds = Rect::from_min_size(egui::Pos2::ZERO, vec2(400., 480.));
+    let mut wave = EffortWaveState::default();
+    home.set_home(Some(1));
+    home.set_motion(true);
+    click_home_logo(&mut home, 0., 1, 0.);
+    let mut hit = false;
+    for frame in 0..120 {
+        let time = f64::from(frame) / 60.;
+        wave.step(time, true, true, None, bounds);
+        home.advance(
+            time,
+            &mut home_playground::Water::new(bounds, 360., None, Some(&mut wave)),
+        );
+        if time < 0.3 {
+            assert_eq!(wave.wave_energy(), 0.);
+        }
+        hit |= wave.wave_energy() > 0.;
+    }
+    assert!(hit);
+}
+
+#[test]
+fn wave_catch_requires_five_quick_clicks_on_one_home_view() {
+    let mut home = HomePlayground::new(0);
+    home.set_home(Some(1));
+    home.set_motion(true);
+    click_home_logo(&mut home, 0., 5, 0.71);
+    assert_eq!(home.score(3.), None);
+    click_home_logo(&mut home, 5., 4, 0.5);
+    assert_eq!(home.score(6.5), None);
+    home.set_home(Some(2));
+    click_home_logo(&mut home, 7., 1, 0.);
+    assert_eq!(home.score(7.), None);
+    click_home_logo(&mut home, 7.5, 4, 0.5);
+    assert_eq!(home.score(9.).map(|(count, _)| count), Some(0));
+
+    let mut home = HomePlayground::new(0);
+    home.set_home(Some(1));
+    home.set_motion(true);
+    click_home_logo(&mut home, 0., 5, 0.7);
+    assert_eq!(home.score(2.8).map(|(count, _)| count), Some(0));
+}
+
+#[test]
+fn wave_catch_scores_at_the_crest_and_a_missed_orb_fades_to_zero() {
+    let mut home = HomePlayground::new(0);
+    let bounds = Rect::from_min_size(egui::Pos2::ZERO, vec2(400., 480.));
+    let mut wave = EffortWaveState::default();
+    home.set_home(Some(1));
+    home.set_motion(true);
+    click_home_logo(&mut home, 0., 5, 0.4);
+    let mut time = 2.;
+    for _ in 0..360 {
+        let pointer = Some(egui::pos2(200., 360.));
+        wave.step(time, true, true, pointer, bounds);
+        home.advance(
+            time,
+            &mut home_playground::Water::new(bounds, 360., pointer, Some(&mut wave)),
+        );
+        if home.best() == 1 {
+            break;
+        }
+        time += 1. / 60.;
+    }
+    assert_eq!(home.score(time).map(|(count, _)| count), Some(1));
+    assert!(wave.wave_energy() > 0.);
+    let mut faded = false;
+    for _ in 0..360 {
+        time += 1. / 60.;
+        let pointer = Some(egui::pos2(12., 360.));
+        wave.step(time, true, true, pointer, bounds);
+        home.advance(
+            time,
+            &mut home_playground::Water::new(bounds, 360., pointer, Some(&mut wave)),
+        );
+        let (count, opacity) = home.score(time).unwrap();
+        faded |= count == 1 && opacity < 0.76;
+        if count == 0 {
+            break;
+        }
+    }
+    assert!(faded);
+    assert_eq!(home.score(time).map(|(count, _)| count), Some(0));
+    assert_eq!(home.best(), 1);
+}
+
+#[test]
+fn wave_catch_exits_for_composer_input_navigation_and_escape() {
+    let mut home = HomePlayground::new(0);
+    home.set_motion(true);
+    home.set_home(Some(1));
+    click_home_logo(&mut home, 0., 5, 0.4);
+    home.observe_edit(false, false);
+    assert!(home.score(2.).is_some());
+    home.observe_edit(true, false);
+    assert_eq!(home.score(2.), None);
+
+    click_home_logo(&mut home, 3., 5, 0.4);
+    assert!(home.score(5.).is_some());
+    home.set_home(None);
+    assert_eq!(home.score(5.), None);
+
+    home.set_home(Some(2));
+    click_home_logo(&mut home, 6., 5, 0.4);
+    assert!(home.score(8.).is_some());
+    let ctx = egui::Context::default();
+    let _ = ctx.run(
+        egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: Some(egui::Key::Escape),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        },
+        |ctx| {
+            home.observe_input(ctx);
+            assert!(ctx.input(|input| input.key_pressed(egui::Key::Escape)));
+        },
+    );
+    assert_eq!(home.score(8.), None);
+    assert!(home.has_effects(), "leaving a game disperses its particles");
+}
+
+#[test]
+fn home_playground_reduced_motion_keeps_greeting_clicks_quiet() {
+    let mut home = HomePlayground::new(6);
+    let mut view = View::new(Provider::Codex);
+    let mut next = 0;
+    let original = view.welcome_greeting(&mut next);
+    home.set_home(Some(1));
+    home.set_motion(true);
+    click_home_logo(&mut home, 0., 5, 0.4);
+    assert!(home.score(2.).is_some());
+
+    let ctx = egui::Context::default();
+    ctx.style_mut(|style| style.animation_time = 0.);
+    home.set_motion(effort_wave::motion_allowed(&ctx));
+    assert!(!home.has_effects());
+    for index in 0..5 {
+        home.click(
+            &mut view,
+            &mut next,
+            3. + f64::from(index) * 0.4,
+            egui::pos2(200., 150.),
+            true,
+        );
+    }
+    assert_ne!(view.welcome_greeting(&mut next), original);
+    assert_eq!(next, 6);
+    assert_eq!(home.score(5.), None);
+    assert!(!home.has_effects());
+    assert_eq!(home.best(), 6);
 }
 
 #[test]

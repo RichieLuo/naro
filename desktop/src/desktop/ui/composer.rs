@@ -90,7 +90,7 @@ impl Desktop {
                 form.open = true;
             }
             self.draft_attachments(ui);
-            self.compose_editor(ui, editor_id, editor_max_height);
+            self.compose_editor(ui, editor_id, editor_max_height, keyboard_enabled);
             ui.allocate_ui_with_layout(
                 vec2(ui.available_width(), 34.),
                 Layout::left_to_right(Align::Center),
@@ -105,6 +105,7 @@ impl Desktop {
                                 .on_hover_text(self.folder.to_string_lossy())
                                 .clicked()
                         {
+                            self.home_playground.dismiss();
                             self.choose_draft_directory();
                         }
                         self.permission_settings(ui, busy);
@@ -177,10 +178,26 @@ impl Desktop {
         response.on_hover_text(description);
     }
 
-    pub(super) fn compose_editor(&mut self, ui: &mut Ui, id: egui::Id, max_height: f32) {
+    fn compose_editor(
+        &mut self,
+        ui: &mut Ui,
+        id: egui::Id,
+        max_height: f32,
+        keyboard_enabled: bool,
+    ) {
         let palette = Palette::of(ui);
         let language = Language::in_ui(ui);
         let mut pasted_image = None;
+        let composing = self.view.ime_composing;
+        let pulse = if keyboard_enabled && self.view.is_new() {
+            ui.input(|input| {
+                typing_pulse_intensity(&input.events, composing)
+                    .map(|intensity| (input.time, intensity))
+            })
+        } else {
+            None
+        };
+        let previous_len = self.view.draft.len();
         let editor = TextEdit::multiline(&mut self.view.draft)
             .hint_text(input::hint_text(language.text("输入消息…")))
             .text_color(palette.composer_text)
@@ -192,8 +209,7 @@ impl Desktop {
                 egui::Key::Enter,
             ))
             .frame(false);
-        let composing = self.view.ime_composing;
-        composer_input(ui, id, max_height, composing, |ui| {
+        let (rect, changed) = composer_input(ui, id, max_height, composing, |ui| {
             let output = input::text_edit_with_menu(ui, id, editor, false, || {
                 pasted_image = input::read_clipboard_image();
                 pasted_image.is_some()
@@ -226,7 +242,17 @@ impl Desktop {
                     }
                 }
             }
+            (output.response.rect, output.response.changed())
         });
+        self.home_playground.observe_edit(changed, composing);
+        self.effort_wave.set_prompt_rect(rect);
+        if changed
+            && let Some((time, intensity)) = pulse
+            && (intensity > 0. || self.view.draft.len() < previous_len)
+            && self.effort_wave.trigger_typing_pulse(&self.view, time, intensity)
+        {
+            ui.ctx().request_repaint();
+        }
         if let Some(image) = pasted_image {
             self.add_clipboard_image(image);
         }
@@ -268,6 +294,7 @@ impl Desktop {
         if !attach_files {
             return;
         }
+        self.home_playground.dismiss();
         if self.remote.is_some() {
             if let Some(paths) = rfd::FileDialog::new()
                 .set_title(title)
@@ -337,6 +364,7 @@ impl Desktop {
             .clicked()
             || (send_shortcut && ready)
         {
+            self.home_playground.dismiss();
             if self.view.is_new() && !self.has_working_directory() {
                 self.choose_draft_directory();
             } else {
@@ -1288,13 +1316,50 @@ pub(super) fn reference_picker_row(ui: &mut Ui, item: &ReferenceCandidate) -> eg
         .on_hover_text(accessible_label)
 }
 
-pub(super) fn composer_input(
+pub(super) fn typing_pulse_intensity(events: &[egui::Event], composing: bool) -> Option<f32> {
+    use egui::{Event, ImeEvent, Key, Modifiers};
+
+    let inserts_characters = |text: &str| !text.is_empty() && text != "\n" && text != "\r";
+    if events
+        .iter()
+        .any(|event| matches!(event, Event::Ime(ImeEvent::Commit(text)) if inserts_characters(text)))
+    {
+        return Some(1.);
+    }
+    // A preedit can mutate the text buffer, including when the candidate is cleared.
+    if composing
+        || events.iter().any(|event| {
+            matches!(event, Event::Ime(ImeEvent::Preedit(_) | ImeEvent::Commit(_)))
+        })
+    {
+        return None;
+    }
+    events.iter().find_map(|event| match event {
+        Event::Text(text) if inserts_characters(text) => Some(1.),
+        Event::Paste(text) if !text.is_empty() => Some(1.),
+        Event::Cut => Some(-0.35),
+        Event::Key {
+            key: Key::Backspace | Key::Delete,
+            pressed: true,
+            ..
+        } => Some(-0.35),
+        Event::Key {
+            key: Key::Enter,
+            pressed: true,
+            modifiers,
+            ..
+        } if *modifiers == Modifiers::SHIFT => Some(1.),
+        _ => None,
+    })
+}
+
+pub(super) fn composer_input<R>(
     ui: &mut Ui,
     id: egui::Id,
     max_height: f32,
     composing: bool,
-    render: impl FnOnce(&mut Ui),
-) {
+    render: impl FnOnce(&mut Ui) -> R,
+) -> R {
     let palette = Palette::of(ui);
     ui.scope(|ui| {
         // The bottom panel starts from its previous height. Let the draft measure up to its own cap.
@@ -1313,8 +1378,10 @@ pub(super) fn composer_input(
             .min_scrolled_height(0.)
             .auto_shrink([false, true])
             .animated(false)
-            .show(ui, render);
-    });
+            .show(ui, render)
+            .inner
+    })
+    .inner
 }
 
 pub(super) fn composer_tool(ui: &mut Ui, icon: Icon, label: &str, color: Color32) -> egui::Response {

@@ -1504,7 +1504,24 @@ fn item_step(item: &Value, started: bool) -> Option<Step> {
             };
             (StepKind::Tool, text)
         }
-        "fileChange" => (StepKind::Tool, "修改文件".into()),
+        "fileChange" => {
+            let changes = file_changes(item, Path::new(""));
+            let text = match changes.first() {
+                Some(first) => {
+                    let name = Path::new(&first.path)
+                        .file_name()
+                        .map_or(first.path.clone(), |n| n.to_string_lossy().into_owned());
+                    let more = if changes.len() > 1 {
+                        format!(" 等 {} 个文件", changes.len())
+                    } else {
+                        String::new()
+                    };
+                    format!("已编辑 {name}{more} +{} -{}", first.added, first.removed)
+                }
+                None => "已编辑文件".to_owned(),
+            };
+            (StepKind::Tool, text)
+        }
         "mcpToolCall" | "dynamicToolCall" => (
             StepKind::Tool,
             item["tool"]

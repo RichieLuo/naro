@@ -225,8 +225,13 @@
             </div>
             <div class="column">
               <section class="welcome" id="new-view">
-                <img class="naro-brand" src="/icons/192.png" width="52" height="52" alt="">
-                <h1 id="welcome-greeting"></h1>
+                <button class="welcome-logo" type="button" aria-label="换一句问候语" data-i18n-attrs="aria-label">
+                  <img class="naro-brand" src="/icons/192.png" width="52" height="52" alt="" draggable="false">
+                </button>
+                <div class="welcome-copy">
+                  <h1 id="welcome-greeting"></h1>
+                  <span id="wave-catch-score" hidden></span>
+                </div>
               </section>
               <p class="notice" id="history-notice" role="status" hidden></p>
               <div class="messages" id="messages"></div>

@@ -303,6 +303,7 @@ struct Desktop {
     appearance: style::Appearance,
     show_effort_text: bool,
     effort_wave: ui::EffortWaveState,
+    home_playground: ui::HomePlayground,
     thinking_fidget: ui::ThinkingFidgetState,
     send_mode: SendMode,
     notification_settings: notifications::NotificationSettings,
@@ -523,6 +524,11 @@ impl Desktop {
                 .and_then(|storage| storage.get_string("effort_display"))
                 .is_some_and(|value| value == "text"),
             effort_wave: ui::EffortWaveState::default(),
+            home_playground: ui::HomePlayground::new(
+                cc.storage
+                    .and_then(|storage| eframe::get_value(storage, "wave_catch_best"))
+                    .unwrap_or_default(),
+            ),
             thinking_fidget: ui::ThinkingFidgetState::default(),
             send_mode: cc
                 .storage
@@ -702,6 +708,7 @@ impl eframe::App for Desktop {
         self.notification_settings_dirty = false;
         eframe::set_value(storage, "new_session_defaults", &self.new_session_defaults);
         eframe::set_value(storage, "next_welcome_greeting", &self.next_welcome_greeting);
+        eframe::set_value(storage, "wave_catch_best", &self.home_playground.best());
         let (preferences, folder) = match &self.local_view {
             Some(local) => (&local.model_preferences, &local.folder),
             None => (&self.model_preferences, &self.folder),

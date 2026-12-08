@@ -404,6 +404,10 @@ struct ConversationMessage: View {
         .foregroundStyle(palette.muted)
     }
 
+    private func isEditStep(_ step: JSON) -> Bool {
+        step["kind"].string == "tool" && step["text"].string.hasPrefix("已编辑")
+    }
+
     private func workSteps(_ entries: [JSON]) -> some View {
         let onlyCommands = entries.allSatisfy { $0["kind"].string == "command" }
         let runningKind = entries.last { $0["status"].string == "running" }?["kind"].string
@@ -411,13 +415,15 @@ struct ConversationMessage: View {
         case "command": "正在运行命令"
         case "tool": "正在使用工具"
         case "reasoning", "thinking": "正在思考"
+        case _ where entries.contains(where: isEditStep) && entries.contains(where: { $0["kind"].string == "command" }): "编辑了文件运行了命令"
+        case _ where entries.contains(where: isEditStep) && entries.allSatisfy({ $0["kind"].string == "tool" }): "编辑了文件"
         case _ where onlyCommands: "运行了命令"
         case _ where entries.allSatisfy({ ["thinking", "reasoning"].contains($0["kind"].string) }): "思考"
         default: "工作过程"
         }
         return WorkStepsPanel(heading: language(heading), count: entries.count, running: runningKind != nil,
                               followsThinking: runningKind == "reasoning" || runningKind == "thinking") {
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 6) {
                 ForEach(Array(entries.enumerated()), id: \.offset) { _, step in
                     workStep(step)
                 }
@@ -432,48 +438,24 @@ struct ConversationMessage: View {
         let kind = step["kind"].string
         let status = step["status"].string
         let thinking = kind == "thinking" || kind == "reasoning"
-        let label = ["thinking": "思考", "reasoning": "思考", "command": "命令", "tool": "工具"][kind] ?? "进度"
-        let dot: Color = switch status {
-        case "running": palette.accent
-        case "failed": palette.danger
-        case "interrupted": palette.warning
-        default: thinking ? palette.accent : kind == "command" ? palette.online : palette.tintLine
-        }
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 7) {
-                Circle().fill(dot).frame(width: 8, height: 8)
-                Text(language(label))
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(thinking ? palette.accent : palette.ink)
-                if !status.isEmpty {
-                    Text(language(statusName(status)))
-                        .font(.caption2)
-                        .foregroundStyle(status == "running" ? palette.accent : status == "failed" ? palette.danger : palette.muted)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 1)
-                        .background(status == "failed" ? palette.dangerSurface : palette.soft, in: Capsule())
-                }
-                if let exit = step["exit_code"].optionalInt, exit != 0 {
-                    Text("\(exit)").font(.caption.monospacedDigit()).foregroundStyle(palette.muted)
-                }
-            }
-            if !step["text"].string.isEmpty {
-                if kind == "command" || kind == "tool" {
-                    // Code-like output: softened ink on a tinted card instead of near-black text.
-                    Text(step["text"].string)
+        let text = step["text"].string
+        let tint: Color = status == "failed" ? palette.danger : status == "interrupted" ? palette.warning : palette.muted
+        return Group {
+            if text.isEmpty {
+                EmptyView()
+            } else if thinking {
+                markdown(text, html: rendered["work_steps"][step["id"].string].optionalString)
+                    .font(.footnote)
+            } else {
+                HStack(spacing: 8) {
+                    Image(systemName: isEditStep(step) ? "pencil" : "terminal").font(.caption).foregroundStyle(tint)
+                    Text(text.split(whereSeparator: \.isNewline).first { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.map(String.init) ?? "")
                         .font(.caption.monospaced())
-                        .lineSpacing(3)
-                        .foregroundStyle(palette.ink.opacity(0.7))
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
-                        .background(palette.soft, in: RoundedRectangle(cornerRadius: 10))
-                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.line, lineWidth: 1))
-                } else {
-                    markdown(step["text"].string, html: rendered["work_steps"][step["id"].string].optionalString)
-                        .font(.footnote)
+                        .foregroundStyle(tint)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
     }

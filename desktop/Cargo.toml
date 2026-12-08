@@ -43,7 +43,7 @@ zstd = { version = "0.13", default-features = false }
 block2 = "0.6"
 libc = "0.2"
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSAttributedString", "NSEvent", "NSOpenPanel", "NSPasteboard", "NSResponder", "NSSavePanel", "NSWindow"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSAccessibility", "NSApplication", "NSAttributedString", "NSEvent", "NSOpenPanel", "NSPasteboard", "NSResponder", "NSSavePanel", "NSWindow", "NSWorkspace"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSAttributedString", "NSData", "NSRange", "NSString", "NSURL"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]

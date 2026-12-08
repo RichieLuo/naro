@@ -575,7 +575,7 @@ impl Desktop {
         composer_rect: Rect,
         has_routing_tab: bool,
     ) {
-        let animate = ctx.style().animation_time > 0.;
+        let animate = super::effort_wave::motion_allowed(ctx);
         if !animate {
             self.thinking_fidget.reset();
             return;

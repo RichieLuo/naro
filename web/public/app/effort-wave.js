@@ -20,6 +20,11 @@ const WAVE_ENERGY_FLOOR = 0.0004;
 const WAVE_CREST_SCALE = 1.2;
 const PALETTE_SWEEP_MS = 550;
 const PALETTE_SWEEP_EDGE = 0.14;
+const TYPING_ATTACK_MS = 55;
+const TYPING_PULSE_MS = 500;
+const TYPING_MAX_HEIGHT = 0.032;
+const LAUNCH_GATHER_MS = 180;
+const LAUNCH_SPREAD_MS = 900;
 
 function clamp(value, min, max) {
   return Math.min(max, Math.max(min, value));
@@ -32,6 +37,36 @@ function expAlpha(dt, tau) {
 function smoothstep(t) {
   const x = clamp(t, 0, 1);
   return x * x * (3 - 2 * x);
+}
+
+function typingHeightAt(pulse, now) {
+  const age = now - pulse.start;
+  const attack = smoothstep(age / TYPING_ATTACK_MS);
+  const release = smoothstep((age - TYPING_ATTACK_MS) / (TYPING_PULSE_MS - TYPING_ATTACK_MS));
+  return (pulse.from + (pulse.peak - pulse.from) * attack) * (1 - release);
+}
+
+function typingDisplacementAt(pulse, now, x) {
+  if (!pulse) return 0;
+  const distance = (x - pulse.center) / pulse.radius;
+  return typingHeightAt(pulse, now) * Math.max(0, 1 - distance * distance) ** 2;
+}
+
+function launchDisplacementAt(pulse, now, x) {
+  const height = 0.105;
+  const age = now - pulse.start;
+  const distance = Math.abs(x - pulse.center);
+  if (age < LAUNCH_GATHER_MS) {
+    const gather = smoothstep(age / LAUNCH_GATHER_MS);
+    const width = 0.18 - 0.08 * gather;
+    const typing = typingDisplacementAt(pulse.typing, now, x);
+    return typing * (1 - gather) + height * gather * Math.exp(-((distance / width) ** 2));
+  }
+
+  const spread = clamp((age - LAUNCH_GATHER_MS) / LAUNCH_SPREAD_MS, 0, 1);
+  const front = spread * Math.max(pulse.center, 1 - pulse.center);
+  const width = 0.10 + 0.035 * spread;
+  return height * (1 - smoothstep(spread)) * Math.exp(-(((distance - front) / width) ** 2));
 }
 
 function hexToRgb(hex) {
@@ -65,6 +100,9 @@ export function createEffortWave({chatPage, getView, isNewView, reducedMotion}) 
       triggerRipple() {},
       triggerLaunchPulse() {},
       triggerTypingPulse() {},
+      crestX() {
+        return null;
+      },
       crestYAt() {
         return 0;
       },
@@ -98,6 +136,8 @@ export function createEffortWave({chatPage, getView, isNewView, reducedMotion}) 
     transitionStart: -1,
     transitionDuration: 0,
     surge: 0,
+    typingPulse: null,
+    launchPulse: null,
   };
 
   function canAnimate() {
@@ -249,17 +289,27 @@ export function createEffortWave({chatPage, getView, isNewView, reducedMotion}) 
     return rgbCss(lerpRgb(from, to, smoothstep(local)));
   }
 
-  function crestHeightAt(i) {
-    return clamp(0.5 + state.surge * 0.4 + state.heights[i] * WAVE_CREST_SCALE, 0.04, 0.96);
+  function promptDisplacementAt(now, x) {
+    return state.launchPulse
+      ? launchDisplacementAt(state.launchPulse, now, x)
+      : typingDisplacementAt(state.typingPulse, now, x);
   }
 
-  function crestFractionAt(normX) {
-    const x = clamp(normX, 0, 1) * (WAVE_POINTS - 1);
+  function crestFraction(normX, displacement, promptDisplacement) {
+    const distance = (normX - state.smoothX) / 0.21;
+    const proximity = 0.76 + 0.24 * state.smoothY;
+    const follow = state.followWeight * (0.44 * proximity * Math.exp(-(distance * distance)) - 0.15);
+    return clamp(0.5 + follow + state.surge * 0.4 + displacement * WAVE_CREST_SCALE + promptDisplacement, 0.04, 0.96);
+  }
+
+  function crestFractionAt(normX, now) {
+    normX = clamp(normX, 0, 1);
+    const x = normX * (WAVE_POINTS - 1);
     const left = Math.floor(x);
     const right = Math.min(left + 1, WAVE_POINTS - 1);
     const t = x - left;
     const displacement = state.heights[left] * (1 - t) + state.heights[right] * t;
-    return clamp(0.5 + state.surge * 0.4 + displacement * WAVE_CREST_SCALE, 0.04, 0.96);
+    return crestFraction(normX, displacement, promptDisplacementAt(now, normX));
   }
 
   function peakDisplacement() {
@@ -273,7 +323,11 @@ export function createEffortWave({chatPage, getView, isNewView, reducedMotion}) 
   function crestYAt(normX) {
     const rect = wave.getBoundingClientRect();
     if (rect.height <= 0) return rect.bottom;
-    return rect.bottom - crestFractionAt(normX) * rect.height;
+    return rect.bottom - crestFractionAt(normX, state.lastTime || performance.now()) * rect.height;
+  }
+
+  function crestX() {
+    return canAnimate() ? state.smoothX : null;
   }
 
   function clearCanvas() {
@@ -301,19 +355,26 @@ export function createEffortWave({chatPage, getView, isNewView, reducedMotion}) 
     const transitioning = state.transitionDuration > 0 && now - state.transitionStart < state.transitionDuration;
     const ripplePeak = peakDisplacement();
     const drawWave = transitioning || ripplePeak > 0.008 || state.surge > 0.0005;
-    if (!drawWave && state.particles.length === 0) return;
+    const drawPulse = Boolean(state.typingPulse || state.launchPulse);
+    if (!drawWave && !drawPulse && state.particles.length === 0) return;
 
-    if (drawWave) {
+    if (drawWave || drawPulse) {
       const dark = document.documentElement.dataset.theme === "dark";
-      let alpha = dark ? 0.34 : 0.26;
-      if (!transitioning) alpha *= clamp(ripplePeak * 6, 0, 1);
+      const opacity = dark ? 0.34 : 0.26;
+      const color = hexToRgb(paletteIndexSafe(state.paletteIndex)[1]) || [0, 0, 0];
+      const pulseGradient = drawPulse ? ctx.createLinearGradient(0, 0, width, 0) : null;
 
       ctx.save();
       ctx.beginPath();
       ctx.moveTo(0, height);
       for (let i = 0; i < WAVE_POINTS; i++) {
-        const x = (i / (WAVE_POINTS - 1)) * width;
-        ctx.lineTo(x, height - crestHeightAt(i) * height);
+        const x = i / (WAVE_POINTS - 1);
+        const pulse = promptDisplacementAt(now, x);
+        ctx.lineTo(x * width, height - crestFraction(x, state.heights[i], pulse) * height);
+        if (pulseGradient) {
+          const strength = clamp(Math.abs(pulse) * 8, 0, 1);
+          pulseGradient.addColorStop(x, `rgba(${color.join(",")}, ${strength})`);
+        }
       }
       ctx.lineTo(width, height);
       ctx.closePath();
@@ -322,18 +383,25 @@ export function createEffortWave({chatPage, getView, isNewView, reducedMotion}) 
         const front = smoothstep(clamp((now - state.transitionStart) / state.transitionDuration, 0, 1)) *
           (1 + PALETTE_SWEEP_EDGE);
         const gradient = ctx.createLinearGradient(0, 0, width, 0);
-        const newColor = rgbCss(hexToRgb(paletteIndexSafe(state.paletteIndex)[1]) || [0, 0, 0]);
+        const newColor = rgbCss(color);
         const oldColor = rgbCss(hexToRgb(paletteIndexSafe(state.fromIndex)[1]) || [0, 0, 0]);
         gradient.addColorStop(0, newColor);
         gradient.addColorStop(clamp(front - PALETTE_SWEEP_EDGE, 0, 1), newColor);
         gradient.addColorStop(clamp(front, 0, 1), oldColor);
         gradient.addColorStop(1, oldColor);
         ctx.fillStyle = gradient;
-      } else {
-        ctx.fillStyle = rgbCss(hexToRgb(paletteIndexSafe(state.paletteIndex)[1]) || [0, 0, 0]);
+        ctx.globalAlpha = opacity;
+        ctx.fill();
+      } else if (drawWave) {
+        ctx.fillStyle = rgbCss(color);
+        ctx.globalAlpha = opacity * clamp(ripplePeak * 6, 0, 1);
+        ctx.fill();
       }
-      ctx.globalAlpha = alpha;
-      ctx.fill();
+      if (pulseGradient) {
+        ctx.fillStyle = pulseGradient;
+        ctx.globalAlpha = opacity;
+        ctx.fill();
+      }
 
       // Soften the top silhouette vertically so the physics layer blends into the aurora wave.
       ctx.globalCompositeOperation = "destination-in";
@@ -351,7 +419,7 @@ export function createEffortWave({chatPage, getView, isNewView, reducedMotion}) 
       const particleAlpha = clamp(particle.life, 0, 1) * 0.55;
       if (particleAlpha <= 0.01) continue;
       const px = clamp(particle.x, 0, 1) * width;
-      const py = height - crestFractionAt(particle.x) * height - particle.y * height;
+      const py = height - crestFractionAt(particle.x, now) * height - particle.y * height;
       ctx.fillStyle = columnColor(now, clamp(particle.x, 0, 1));
       ctx.globalAlpha = particleAlpha;
       ctx.beginPath();
@@ -438,6 +506,15 @@ export function createEffortWave({chatPage, getView, isNewView, reducedMotion}) 
     const dt = state.lastTime ? clamp((now - state.lastTime) / 1000, 0, 0.1) : 0;
     state.lastTime = now;
 
+    const view = getView();
+    const typing = state.typingPulse;
+    if (typing && (typing.view !== view || !isNewView(view) || now - typing.start >= TYPING_PULSE_MS)) {
+      state.typingPulse = null;
+    }
+    const launch = state.launchPulse;
+    if (launch && (launch.view !== view || now - launch.start >= LAUNCH_GATHER_MS + LAUNCH_SPREAD_MS)) {
+      state.launchPulse = null;
+    }
     const targetWeight = updateFollow(dt);
     updateSwipe(dt);
     integratePhysics(dt);
@@ -455,7 +532,7 @@ export function createEffortWave({chatPage, getView, isNewView, reducedMotion}) 
     const posSettling = isNewView(getView()) && state.followWeight > 0.002 &&
       (Math.abs(state.smoothX - state.targetX) > 0.0015 || Math.abs(state.smoothY - state.targetY) > 0.0015);
     const physicsSettling = state.energy > WAVE_ENERGY_FLOOR || state.particles.length > 0 ||
-      state.surge > 0.0005 || transitioning;
+      state.surge > 0.0005 || transitioning || state.typingPulse || state.launchPulse;
     if (weightSettling || posSettling || physicsSettling) {
       schedule();
     } else {
@@ -473,7 +550,7 @@ export function createEffortWave({chatPage, getView, isNewView, reducedMotion}) 
     if (!isHome && state.wasHome && state.followWeight > 0.002) state.releasingFromHome = true;
     state.wasHome = isHome;
     if ((isHome && state.pointerInside) || state.followWeight > 0 || state.energy > WAVE_ENERGY_FLOOR ||
-        state.particles.length > 0 || state.transitionDuration > 0) {
+        state.particles.length > 0 || state.transitionDuration > 0 || state.typingPulse || state.launchPulse) {
       schedule();
     }
   }
@@ -492,6 +569,8 @@ export function createEffortWave({chatPage, getView, isNewView, reducedMotion}) 
     state.velocities.fill(0);
     state.energy = 0;
     state.particles.length = 0;
+    state.typingPulse = null;
+    state.launchPulse = null;
     state.surge = 0;
     state.fromIndex = state.paletteIndex;
     state.transitionStart = -1;
@@ -501,6 +580,7 @@ export function createEffortWave({chatPage, getView, isNewView, reducedMotion}) 
   }
 
   function triggerRipple(normX, strength = 1) {
+    if (!canAnimate()) return;
     const s = clamp(strength, 0, 1);
     const center = clamp(normX, 0, 1) * (WAVE_POINTS - 1);
     for (let i = 0; i < WAVE_POINTS; i++) {
@@ -512,28 +592,36 @@ export function createEffortWave({chatPage, getView, isNewView, reducedMotion}) 
     schedule();
   }
 
-  function triggerLaunchPulse(normX) {
-    const center = clamp(normX, 0, 1) * (WAVE_POINTS - 1);
-    for (let i = 0; i < WAVE_POINTS; i++) {
-      const delta = Math.abs(i - center);
-      const falloff = Math.exp(-(delta / 2.6) ** 2);
-      const shoulder = Math.exp(-((delta - 3.2) / 2.2) ** 2);
-      state.heights[i] += 0.14 * falloff;
-      state.velocities[i] += 0.08 * shoulder - 0.04 * falloff;
-    }
-    spawnParticles(normX, 0.8);
-    state.energy = measureEnergy();
+  function promptSpan(editor) {
+    const bounds = wave.getBoundingClientRect();
+    if (bounds.width <= 0) return null;
+    const rect = editor.getBoundingClientRect();
+    const left = clamp((rect.left - bounds.left) / bounds.width, 0, 1);
+    const right = clamp((rect.right - bounds.left) / bounds.width, 0, 1);
+    return right > left ? {center: (left + right) / 2, radius: (right - left) / 2} : null;
+  }
+
+  function triggerLaunchPulse(editor) {
+    const view = getView();
+    if (!canAnimate() || !isNewView(view)) return;
+    const span = promptSpan(editor);
+    if (!span) return;
+    const typing = state.typingPulse?.view === view ? state.typingPulse : null;
+    state.launchPulse = {view, center: span.center, start: performance.now(), typing};
+    state.typingPulse = null;
     schedule();
   }
 
-  function triggerTypingPulse(normX, intensity = 1) {
-    const amplitude = 0.028 * clamp(intensity, 0, 1);
-    const center = clamp(normX, 0, 1) * (WAVE_POINTS - 1);
-    for (let i = 0; i < WAVE_POINTS; i++) {
-      const d = (i - center) / 1.5;
-      state.heights[i] += amplitude * Math.exp(-(d * d));
-    }
-    state.energy = measureEnergy();
+  function triggerTypingPulse(editor, intensity = 1) {
+    const view = getView();
+    if (!canAnimate() || !isNewView(view)) return;
+    const span = promptSpan(editor);
+    if (!span) return;
+    const start = performance.now();
+    const previous = state.typingPulse;
+    const from = previous?.view === view ? typingHeightAt(previous, start) : 0;
+    const peak = clamp(from + 0.015 * clamp(intensity, -1, 1), -0.009, TYPING_MAX_HEIGHT);
+    state.typingPulse = {view, ...span, start, from, peak};
     schedule();
   }
 
@@ -546,7 +634,7 @@ export function createEffortWave({chatPage, getView, isNewView, reducedMotion}) 
   }
 
   function onPointerMove(event) {
-    if (event.pointerType === "touch") return;
+    if (event.pointerType === "touch" && !chatPage.hasAttribute("data-wave-catch")) return;
     const rect = chatPage.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
     state.targetX = clamp((event.clientX - rect.left) / rect.width, 0, 1);
@@ -562,7 +650,11 @@ export function createEffortWave({chatPage, getView, isNewView, reducedMotion}) 
   }
 
   function onPointerDown(event) {
-    if (event.pointerType === "touch" || event.button !== 0) return;
+    if (event.pointerType === "touch") {
+      onPointerMove(event);
+      return;
+    }
+    if (event.button !== 0) return;
     if (!canAnimate() || !isNewView(getView())) return;
     if (!isBlankChatTarget(event.target)) return;
     const rect = chatPage.getBoundingClientRect();
@@ -586,6 +678,7 @@ export function createEffortWave({chatPage, getView, isNewView, reducedMotion}) 
     triggerRipple,
     triggerLaunchPulse,
     triggerTypingPulse,
+    crestX,
     crestYAt,
   };
 }

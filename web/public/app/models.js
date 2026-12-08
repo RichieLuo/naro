@@ -887,12 +887,9 @@ export function createModelsModule({
     const summary = [label, effort && t(effort.label)].filter(Boolean).join(" · ");
     const textMode = showEffortText();
     const chat = $("chat-page");
-    if (!textMode && effort) {
-      const index = effortPaletteIndex(effort.id, efforts.indexOf(effort), efforts.length);
-      chat.style.setProperty("--composer-effort", effortPalettes[index][1]);
-    } else {
-      chat.style.removeProperty("--composer-effort");
-    }
+    const effortColor = effort ? effortPalettes[effortPaletteIndex(effort.id, efforts.indexOf(effort), efforts.length)][1] : "";
+    chat.style.setProperty("--home-playground-effort", effortColor);
+    chat.style.setProperty("--composer-effort", textMode ? "" : effortColor);
     chat.classList.toggle("has-effort-wave", !textMode && Boolean(effort));
     const caption = textMode ? summary : label;
     setText($("model-summary"), caption);

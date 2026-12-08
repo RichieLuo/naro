@@ -243,6 +243,8 @@ internal fun ChatReferenceLink(reference: ChatReference, unavailable: Boolean, o
     }
 }
 
+private fun JSONObject.isEditStep() = s("kind") == "tool" && s("text").startsWith("已编辑")
+
 private fun JSONObject.isThinkingStep() = s("kind") == "reasoning" || s("kind") == "thinking"
 
 @Composable
@@ -260,6 +262,7 @@ private fun ChatWorkSteps(
     if (steps.isEmpty()) return
     val running = steps.lastOrNull { it.s("status") == "running" }
     val commandsOnly = steps.all { it.s("kind") == "command" }
+    val edited = steps.any { it.isEditStep() }
     val summary =
         when (running?.s("kind")) {
             "command" -> "正在运行命令"
@@ -268,6 +271,8 @@ private fun ChatWorkSteps(
             "reasoning" -> "正在思考"
             else ->
                 when {
+                    edited && steps.any { it.s("kind") == "command" } -> "编辑了文件运行了命令"
+                    edited && steps.all { it.s("kind") != "command" && !it.isThinkingStep() } -> "编辑了文件"
                     commandsOnly -> "运行了命令"
                     steps.all { it.isThinkingStep() } -> "思考"
                     else -> "工作过程"
@@ -341,7 +346,7 @@ private fun ChatWorkSteps(
                             drawLine(p.line, Offset(x, 0f), Offset(x, size.height), 2.dp.toPx())
                         }
                         .padding(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     steps.forEach { step -> ChatWorkStep(step, links, term, onFile) }
                 }
@@ -368,68 +373,44 @@ private fun ChatWorkStep(
     onFile: (String) -> Unit,
 ) {
     val p = NaroTheme.colors
-    val kind = step.s("kind")
-    val label =
-        when (kind) {
-            "thinking",
-            "reasoning" -> "思考"
-            "tool" -> "工具"
-            "command" -> "命令"
-            else -> "进度"
-        }
-    val (status, color) =
-        when (val value = step.s("status")) {
-            "running" -> "进行中" to p.accent
-            "complete" -> "已完成" to p.muted
-            "failed" -> "未成功" to p.danger
-            "interrupted" -> "已中断" to p.muted
-            else -> value to p.muted
-        }
-    val dot =
+    val text = step.s("text")
+    if (step.isThinkingStep()) {
+        if (text.isNotBlank()) ChatMarkdown(text, links, term, onFile)
+        return
+    }
+    if (text.isEmpty()) return
+    val color =
         when (step.s("status")) {
-            "running" -> p.accent
             "failed" -> p.danger
             "interrupted" -> p.warning
-            else -> if (step.isThinkingStep()) p.accent else if (kind == "command") p.online else p.tintLine
+            else -> p.muted
         }
-    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(7.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box(Modifier.size(8.dp).clip(CircleShape).background(dot))
-            ChatLabel(tr(label), 13, true, color = if (step.isThinkingStep()) p.accent else p.ink)
-            if (status.isNotEmpty())
-                ChatLabel(
-                    tr(status),
-                    11,
-                    color = color,
-                    modifier =
-                        Modifier.clip(RoundedCornerShape(50))
-                            .background(if (step.s("status") == "failed") p.dangerSurface else p.soft)
-                            .padding(horizontal = 7.dp, vertical = 1.dp),
-                )
-        }
-        val text = step.s("text")
-        if (step.isThinkingStep()) ChatMarkdown(text, links, term, onFile)
-        else if (text.isNotEmpty()) {
-            // Tool output and commands are code-like: soften the ink and sit them on a tinted card.
-            val shape = RoundedCornerShape(10.dp)
-            SelectionContainer {
-                Text(
-                    chatHighlight(text, term, p),
-                    Modifier.fillMaxWidth()
-                        .clip(shape)
-                        .background(p.soft)
-                        .border(1.dp, p.line, shape)
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 12.sp,
-                    lineHeight = 18.sp,
-                    color = androidx.compose.ui.graphics.lerp(p.ink, p.paper, .35f),
-                )
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        androidx.compose.foundation.Canvas(Modifier.size(15.dp)) {
+            val w = 1.4.dp.toPx()
+            val cap = androidx.compose.ui.graphics.StrokeCap.Round
+            val stroke = androidx.compose.ui.graphics.drawscope.Stroke(width = w, cap = cap, join = androidx.compose.ui.graphics.StrokeJoin.Round)
+            drawRoundRect(color, Offset(w / 2, size.height * .16f), androidx.compose.ui.geometry.Size(size.width - w, size.height * .68f), androidx.compose.ui.geometry.CornerRadius(size.width * .16f), style = stroke)
+            val path = androidx.compose.ui.graphics.Path().apply {
+                moveTo(size.width * .28f, size.height * .38f)
+                lineTo(size.width * .43f, size.height * .5f)
+                lineTo(size.width * .28f, size.height * .62f)
             }
+            drawPath(path, color, style = stroke)
+            drawLine(color, Offset(size.width * .54f, size.height * .64f), Offset(size.width * .72f, size.height * .64f), w, cap)
         }
+        Text(
+            chatHighlight(text.lineSequence().firstOrNull { it.isNotBlank() }?.trim().orEmpty(), term, p),
+            Modifier.weight(1f),
+            fontFamily = FontFamily.Monospace,
+            fontSize = 12.sp,
+            maxLines = 1,
+            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+            color = color,
+        )
     }
 }
 

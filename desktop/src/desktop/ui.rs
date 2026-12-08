@@ -27,6 +27,7 @@ mod conversation;
 mod conversation_tabs;
 mod devices;
 mod effort_wave;
+mod home_playground;
 mod model_picker;
 mod quota;
 mod scheduler;
@@ -56,6 +57,7 @@ pub(super) use settings::{
 pub(super) use agents::AgentInspection;
 pub(super) use collaboration::HelperForms;
 pub(super) use effort_wave::EffortWaveState;
+pub(super) use home_playground::HomePlayground;
 pub(super) use thinking_fidget::ThinkingFidgetState;
 
 const COLUMN: f32 = 744.;
@@ -405,6 +407,13 @@ fn show_chat_scroll(
 impl Desktop {
     pub(super) fn paint(&mut self, ctx: &egui::Context) {
         let palette = Palette::from_context(ctx);
+        let chat_page = self.settings_page.is_none() && !self.scheduled_tasks.open;
+        let animate_home = chat_page && effort_wave::motion_allowed(ctx);
+        self.home_playground.set_motion(animate_home);
+        self.home_playground.observe_input(ctx);
+        if !chat_page {
+            self.home_playground.set_home(None);
+        }
         #[cfg(target_os = "windows")]
         if let Some(title_bar) = &self.windows_title_bar {
             title_bar.sidebar_drag.set(Rect::NOTHING);
@@ -460,7 +469,10 @@ impl Desktop {
 
         let chat_bounds = ctx.available_rect();
         let editor_max_height = (chat_bounds.height() * 0.3).min(COMPOSER_MAX_EDITOR_HEIGHT);
-        let wave = self.composer_effort_wave(ctx, chat_bounds);
+        self.sync_home_playground(ctx, has_routing_tab);
+        let effort_palette = self.selected_effort_palette();
+        let wave = self.composer_effort_wave(ctx, chat_bounds, effort_palette, animate_home);
+        let has_wave = wave.is_some();
         let composer = egui::TopBottomPanel::bottom("composer")
             .show_separator_line(false)
             .frame(
@@ -500,6 +512,8 @@ impl Desktop {
         {
             self.view.unavailable_attention_reply = Some(reply.clone());
         }
+        self.sync_home_playground(ctx, has_routing_tab);
+        self.home_playground.begin_welcome();
         let conversation_visible = self.paint_conversation_panes(ctx, has_routing_tab, wave);
         self.paint_thinking_fidget(ctx, chat_bounds, composer.response.rect, has_routing_tab);
         let snapshot = self.view.snapshot.as_ref();
@@ -544,6 +558,38 @@ impl Desktop {
             self.acknowledge_visible_attention(ctx);
         }
         self.paint_in_app_notifications(ctx);
+        self.sync_home_playground(ctx, has_routing_tab);
+        self.paint_home_playground(
+            ctx,
+            chat_bounds,
+            composer.response.rect.top(),
+            has_wave,
+            effort_palette,
+        );
+    }
+
+    fn sync_home_playground(&mut self, ctx: &egui::Context, has_routing_tab: bool) {
+        let (tab, split) = self.view.conversation_tabs.visible_panes(has_routing_tab);
+        let modal = self.action_dialog.is_some()
+            || self.reference_picker.is_some()
+            || self.view.agent_inspection.is_some()
+            || self.view.helper_authorization.settings_open
+            || self.view.helper_authorization.diff_modal.is_some()
+            || self.pair_dialog
+            || self.privacy_dialog
+            || self.quota_dialog
+            || self.thumbnails.is_preview_open()
+            || self.view.question_form.as_ref().is_some_and(|form| form.open)
+            || ctx.memory(|memory| memory.top_modal_layer().is_some());
+        #[cfg(not(target_os = "macos"))]
+        let modal = modal || self.attachment_picker.is_some();
+        let home = self.view.is_new()
+            && (tab == ConversationTab::Chat || split.is_some())
+            && self.settings_page.is_none()
+            && !self.scheduled_tasks.open
+            && !modal
+            && !egui::Popup::is_any_open(ctx);
+        self.home_playground.set_home(home.then_some(self.epoch));
     }
 
     fn paint_in_app_notifications(&mut self, ctx: &egui::Context) {

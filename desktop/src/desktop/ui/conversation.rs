@@ -2,23 +2,14 @@ use super::*;
 
 impl Desktop {
     pub(super) fn new_session_welcome(&mut self, ui: &mut Ui) {
-        let language = Language::in_ui(ui);
-        let greeting = self.view.welcome_greeting(&mut self.next_welcome_greeting);
+        let time = ui.input(|input| input.time);
         ui.vertical_centered(|ui| {
-            ui.add(
-                egui::Image::new((self.brand.texture_id(ui), egui::Vec2::splat(52.)))
-                    .corner_radius(14.),
-            );
+            self.home_logo(ui, time);
             ui.add_space(12.);
-            ui.add(
-                Label::new(
-                    RichText::new(language.text(greeting))
-                        .size(28.)
-                        .strong()
-                        .color(Palette::of(ui).ink),
-                )
-                .halign(Align::Center)
-                .wrap(),
+            self.home_playground.show_greeting(
+                ui,
+                time,
+                self.view.welcome_greeting(&mut self.next_welcome_greeting),
             );
         });
     }
@@ -1490,6 +1481,10 @@ pub(super) fn copy_message(ui: &mut Ui, text: &str) {
 }
 
 
+fn is_edit_step(step: &Step) -> bool {
+    step.kind == StepKind::Tool && step.text.starts_with("已编辑")
+}
+
 pub(super) fn render_work_steps(
     ui: &mut Ui,
     cache: &mut egui_commonmark::CommonMarkCache,
@@ -1513,10 +1508,17 @@ pub(super) fn render_work_steps(
         .clone()
         .rfind(|step| step.status == StepStatus::Running);
     let follow_thinking = running.is_some_and(|step| step.kind.is_thinking());
+    let edited = steps.clone().any(|step| is_edit_step(step));
+    let has_command = steps.clone().any(|step| step.kind == StepKind::Command);
+    let only_tools = steps
+        .clone()
+        .all(|step| is_edit_step(step) || step.kind == StepKind::Tool);
     let summary = match running.map(|step| step.kind) {
         Some(StepKind::Command) => language.text("正在运行命令"),
         Some(StepKind::Tool) => language.text("正在使用工具"),
         Some(StepKind::Reasoning | StepKind::Thinking) => language.text("正在思考"),
+        _ if edited && has_command => language.text("编辑了文件运行了命令"),
+        _ if edited && only_tools => language.text("编辑了文件"),
         _ if only_commands => language.text("运行了命令"),
         _ if steps.clone().all(|step| step.kind.is_thinking()) => language.text("思考"),
         _ => language.text("工作过程"),
@@ -1627,44 +1629,7 @@ fn render_work_step_details<'a>(
         .auto_shrink([false, true])
         .stick_to_bottom(follow_thinking)
         .show(ui, |ui| {
-            for (index, step) in steps.enumerate() {
-                if index > 0 {
-                    turn_divider(ui);
-                }
-                let label = match step.kind {
-                    StepKind::Note => language.text("进度更新"),
-                    StepKind::Reasoning | StepKind::Thinking => language.text("思考"),
-                    StepKind::Command => language.text("命令"),
-                    StepKind::Tool => language.text("工具"),
-                };
-                let (status, color) = match step.status {
-                    StepStatus::Running => (language.text("进行中"), palette.accent),
-                    StepStatus::Complete => (language.text("已完成"), palette.muted),
-                    StepStatus::Failed => (language.text("未成功"), palette.danger),
-                    StepStatus::Interrupted => (language.text("已中断"), palette.warn),
-                };
-                let kind_color = match step.kind {
-                    StepKind::Reasoning | StepKind::Thinking => palette.accent,
-                    StepKind::Command => palette.added,
-                    _ => palette.tint_line,
-                };
-                let dot_color = match step.status {
-                    StepStatus::Running => palette.accent,
-                    StepStatus::Failed => palette.danger,
-                    StepStatus::Interrupted => palette.warn,
-                    StepStatus::Complete => kind_color,
-                };
-                ui.horizontal(|ui| {
-                    let (dot, _) = ui.allocate_exact_size(vec2(8., 8.), egui::Sense::hover());
-                    ui.painter().circle_filled(dot.center(), 3.5, dot_color);
-                    let label_color = if step.kind.is_thinking() {
-                        palette.accent
-                    } else {
-                        palette.ink
-                    };
-                    ui.label(RichText::new(label).size(13.).strong().color(label_color));
-                    ui.label(RichText::new(status).size(12.).color(color));
-                });
+            for step in steps {
                 if step.text.is_empty() {
                     continue;
                 }
@@ -1673,37 +1638,32 @@ fn render_work_step_details<'a>(
                         ui.style_mut().override_font_id = Some(egui::FontId::proportional(13.));
                         render_document(ui, cache, files, &step.text, links);
                     });
-                } else {
-                    // Tool output and commands are code-like: soften the ink and set them
-                    // on a tinted card instead of near-black body text.
-                    let code_color = lerp_color(palette.ink, palette.paper, 0.35);
-                    ui.add_space(3.);
-                    egui::Frame::new()
-                        .fill(palette.soft)
-                        .stroke(Stroke::new(1., palette.line))
-                        .corner_radius(8)
-                        .inner_margin(Margin::symmetric(10, 8))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            egui::ScrollArea::vertical()
-                                .scroll_source(SCROLL_SOURCE)
-                                .id_salt(("work step output", &step.id))
-                                .max_height(150.)
-                                .auto_shrink([false, true])
-                                .show(ui, |ui| {
-                                    ui.add(
-                                        Label::new(
-                                            RichText::new(&step.text)
-                                                .monospace()
-                                                .size(12.5)
-                                                .color(code_color),
-                                        )
-                                        .wrap()
-                                        .selectable(true),
-                                    );
-                                });
-                        });
+                    ui.add_space(4.);
+                    continue;
                 }
+                // Codex-style compact row: icon plus a single truncated line.
+                let color = match step.status {
+                    StepStatus::Failed => palette.danger,
+                    StepStatus::Interrupted => palette.warn,
+                    _ => palette.muted,
+                };
+                let line = step.text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.;
+                    let (icon, _) = ui.allocate_exact_size(vec2(14., 18.), egui::Sense::hover());
+                    if is_edit_step(step) {
+                        Icon::Pencil.paint(ui.painter(), icon.center(), color);
+                    } else {
+                        Icon::Terminal.paint(ui.painter(), icon.center(), color);
+                    }
+                    ui.add(
+                        Label::new(RichText::new(line).monospace().size(12.5).color(color))
+                            .truncate()
+                            .selectable(true),
+                    )
+                    .on_hover_text(&step.text);
+                });
+                ui.add_space(2.);
             }
         });
     if !follow_thinking {
