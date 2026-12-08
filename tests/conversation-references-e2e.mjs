@@ -166,7 +166,9 @@ async function verify() {
     const label = {id: source, title: "Previous work"};
     await api("/conversations/" + source, "PATCH", {title: label.title, archived: true});
     const refs = {conversation_reference_ids: [source]};
-    assert.equal((await api("/conversation-references")).items[0].id, source);
+    const candidate = (await api("/conversation-references")).items[0];
+    assert.equal(candidate.id, source);
+    assert.equal(candidate.project_id, original.project_id);
     assert.equal((await request("/runs", "POST", {
       provider: "claude", cwd: state, prompt: "Self reference", conversation_id: source, ...refs,
     })).status, 400);

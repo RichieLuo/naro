@@ -20,6 +20,8 @@ pub(crate) struct ReferenceCandidate {
     #[serde(flatten)]
     pub reference: ConversationReference,
     pub project: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project_id: String,
     pub provider: Provider,
 }
 
@@ -77,7 +79,7 @@ impl Service {
             .as_ref()
             .unwrap()
             .prepare(
-                "SELECT c.id, c.title, p.name, c.last_provider
+                "SELECT c.id, c.title, p.name, c.last_provider, p.id
              FROM conversations c JOIN projects p ON p.id = c.project_id
              WHERE EXISTS (
                 SELECT 1 FROM conversation_turns t
@@ -93,6 +95,7 @@ impl Service {
                     title: row.get(1)?,
                 },
                 project: row.get(2)?,
+                project_id: row.get(4)?,
                 provider: store::parse_provider(&row.get::<_, String>(3)?)
                     .unwrap_or(Provider::Codex),
             })

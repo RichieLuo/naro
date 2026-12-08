@@ -765,20 +765,30 @@ impl Desktop {
         let Some(picker) = &mut self.reference_picker else {
             return;
         };
-        let palette = Palette::from_context(ctx);
-        let width = (ctx.content_rect().width() - 60.).clamp(208., 448.);
-        let modal = egui::Modal::new(egui::Id::new("conversation reference picker"))
-            .frame(popup(palette, Margin::same(18)).corner_radius(18))
-            .backdrop_color(palette.backdrop)
-            .show(ctx, |ui| {
-                ui.set_width(width);
-                reference_picker_contents(
-                    ui,
-                    picker,
-                    self.view.id.as_deref(),
-                    &self.view.references,
-                )
+        let current_project = self.view.project_id.as_deref().or_else(|| {
+            // A draft opened from a folder can have a project even before its first send.
+            let mut owners = self.projects.iter().filter(|project| {
+                self.folder == project.root_path || project.extra_roots.contains(&self.folder)
             });
+            let project = owners.next()?;
+            owners.next().is_none().then_some(project.id.as_str())
+        });
+        let current_project = current_project.map(|id| {
+            (
+                id,
+                self.projects
+                    .iter()
+                    .find(|project| project.id == id)
+                    .map_or("", |project| project.name.as_str()),
+            )
+        });
+        let modal = show_reference_picker(
+            ctx,
+            picker,
+            self.view.id.as_deref(),
+            current_project,
+            &self.view.references,
+        );
 
         let dismissed = modal.should_close();
         let (close, selected) = modal.inner;
@@ -791,6 +801,28 @@ impl Desktop {
             self.restore_composer_focus = true;
         }
     }
+}
+
+pub(super) fn show_reference_picker(
+    ctx: &egui::Context,
+    picker: &mut ReferencePicker,
+    current_id: Option<&str>,
+    current_project: Option<(&str, &str)>,
+    selected: &[ConversationReference],
+) -> egui::ModalResponse<(bool, Option<ConversationReference>)> {
+    let palette = Palette::from_context(ctx);
+    let screen = ctx.content_rect();
+    let width = (screen.width() - 72.).clamp(1., 700.);
+    let height = (screen.height() * 0.84 - 36.).clamp(1., 604.);
+    egui::Modal::new(egui::Id::new("conversation reference picker"))
+        .frame(popup(palette, Margin::same(18)).corner_radius(18))
+        .backdrop_color(palette.backdrop)
+        .show(ctx, |ui| {
+            ui.set_width(width);
+            ui.set_max_height(height);
+            ui.set_min_height(height);
+            reference_picker_contents(ui, picker, current_id, current_project, selected)
+        })
 }
 
 pub(super) fn reference_title<'a>(ui: &Ui, reference: &'a ConversationReference) -> &'a str {
@@ -866,6 +898,7 @@ pub(super) fn reference_picker_contents(
     ui: &mut Ui,
     picker: &mut ReferencePicker,
     current_id: Option<&str>,
+    current_project: Option<(&str, &str)>,
     selected: &[ConversationReference],
 ) -> (bool, Option<ConversationReference>) {
     let palette = Palette::of(ui);
@@ -893,7 +926,7 @@ pub(super) fn reference_picker_contents(
         ui.memory_mut(|memory| memory.request_focus(search_id));
     }
     let search_focused = ui.memory(|memory| memory.has_focus(search_id));
-    surface(palette, palette.soft, Margin::symmetric(10, 4))
+    let query_changed = surface(palette, palette.soft, Margin::symmetric(10, 4))
         .corner_radius(10)
         .stroke(Stroke::new(
             1.,
@@ -917,7 +950,8 @@ pub(super) fn reference_picker_contents(
                     .vertical_align(Align::Center)
                     .min_size(vec2(0., 29.))
                     .desired_width(width.max(1.));
-                input::text_edit_with_menu(ui, search_id, editor, false, || false);
+                let response =
+                    input::text_edit_with_menu(ui, search_id, editor, false, || false).response;
                 if has_query
                     && Icon::Close
                         .button(ui, language.text("清空搜索"), palette.muted)
@@ -925,9 +959,13 @@ pub(super) fn reference_picker_contents(
                 {
                     picker.query.clear();
                     ui.memory_mut(|memory| memory.request_focus(search_id));
+                    return true;
                 }
-            });
-        });
+                response.changed()
+            })
+            .inner
+        })
+        .inner;
 
     ui.add_space(8.);
     let mut choice = None;
@@ -938,19 +976,9 @@ pub(super) fn reference_picker_contents(
         }
         Some(Ok(candidates)) => {
             let query = picker.query.trim().to_lowercase();
-            let matches: Vec<_> = candidates
-                .iter()
-                .filter(|item| {
-                    current_id != Some(item.reference.id.as_str())
-                        && !selected
-                            .iter()
-                            .any(|reference| reference.id == item.reference.id)
-                        && (query.is_empty()
-                            || item.reference.title.to_lowercase().contains(&query)
-                            || item.project.to_lowercase().contains(&query))
-                })
-                .collect();
-            if matches.is_empty() {
+            let groups =
+                reference_project_groups(candidates, current_id, current_project, selected, &query);
+            if groups.is_empty() {
                 let text = if query.is_empty() {
                     "没有可引用的会话"
                 } else {
@@ -958,18 +986,43 @@ pub(super) fn reference_picker_contents(
                 };
                 reference_picker_status(ui, language.text(text), palette.muted, false);
             } else {
-                egui::ScrollArea::vertical()
-                    .id_salt("reference results")
+                let rows: Vec<_> = groups
+                    .iter()
+                    .flat_map(|group| {
+                        std::iter::once(ReferencePickerRow::Project(group)).chain(
+                            group
+                                .sessions
+                                .iter()
+                                .copied()
+                                .map(ReferencePickerRow::Session),
+                        )
+                    })
+                    .collect();
+                let height = ui.available_height().max(1.);
+                let mut list = egui::ScrollArea::vertical()
+                    .id_salt(("reference results", picker.request))
                     .scroll_source(SCROLL_SOURCE)
-                    .max_height((ui.ctx().content_rect().height() * 0.54).clamp(106., 344.))
-                    .auto_shrink([false, true])
-                    .show_rows(ui, REFERENCE_ROW_HEIGHT, matches.len(), |ui, range| {
-                        for &item in &matches[range] {
-                            if reference_picker_row(ui, item).clicked() {
+                    .min_scrolled_height(height)
+                    .max_height(height)
+                    .auto_shrink([false, false]);
+                if query_changed {
+                    list = list.vertical_scroll_offset(0.);
+                }
+                list.show_rows(ui, REFERENCE_ROW_HEIGHT, rows.len(), |ui, range| {
+                    for row in &rows[range] {
+                        match row {
+                            ReferencePickerRow::Project(group) => {
+                                reference_project_heading(ui, group)
+                            }
+                            ReferencePickerRow::Session(item)
+                                if reference_picker_row(ui, item).clicked() =>
+                            {
                                 choice = Some(item.reference.clone());
                             }
+                            ReferencePickerRow::Session(_) => {}
                         }
-                    });
+                    }
+                });
             }
         }
     }
@@ -992,7 +1045,142 @@ fn reference_picker_status(ui: &mut Ui, text: &str, color: Color32, loading: boo
     );
 }
 
-const REFERENCE_ROW_HEIGHT: f32 = 54.;
+pub(super) struct ReferenceProjectGroup<'a> {
+    pub(super) name: &'a str,
+    pub(super) current: bool,
+    pub(super) sessions: Vec<&'a ReferenceCandidate>,
+}
+
+pub(super) fn reference_project_groups<'a>(
+    candidates: &'a [ReferenceCandidate],
+    current_id: Option<&str>,
+    current_project: Option<(&str, &str)>,
+    selected: &[ConversationReference],
+    query: &str,
+) -> Vec<ReferenceProjectGroup<'a>> {
+    let mut groups = Vec::<ReferenceProjectGroup>::new();
+    let mut indices = HashMap::new();
+    for item in candidates {
+        if current_id == Some(item.reference.id.as_str())
+            || selected
+                .iter()
+                .any(|reference| reference.id == item.reference.id)
+            || !(query.is_empty()
+                || item.reference.title.to_lowercase().contains(query)
+                || item.project.to_lowercase().contains(query))
+        {
+            continue;
+        }
+        let project_id = item.project_id.as_str();
+        // Older remote hosts only return project names.
+        let legacy = project_id.is_empty();
+        let key = (
+            legacy,
+            if legacy {
+                item.project.as_str()
+            } else {
+                project_id
+            },
+        );
+        let index = *indices.entry(key).or_insert_with(|| {
+            let index = groups.len();
+            groups.push(ReferenceProjectGroup {
+                name: &item.project,
+                current: current_project.is_some_and(|(id, name)| {
+                    if legacy {
+                        !name.is_empty() && name == item.project
+                    } else {
+                        id == project_id
+                    }
+                }),
+                sessions: Vec::new(),
+            });
+            index
+        });
+        groups[index].sessions.push(item);
+    }
+    if let Some(index) = groups.iter().position(|group| group.current) {
+        groups[..=index].rotate_right(1);
+    }
+    groups
+}
+
+enum ReferencePickerRow<'a> {
+    Project(&'a ReferenceProjectGroup<'a>),
+    Session(&'a ReferenceCandidate),
+}
+
+fn reference_project_heading(ui: &mut Ui, group: &ReferenceProjectGroup<'_>) {
+    let palette = Palette::of(ui);
+    let language = Language::in_ui(ui);
+    let name = if group.name.is_empty() {
+        language.text("项目")
+    } else {
+        group.name
+    };
+    let badge = group.current.then(|| language.text("当前项目"));
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(ui.available_width(), REFERENCE_ROW_HEIGHT),
+        egui::Sense::hover(),
+    );
+    response.widget_info(|| {
+        WidgetInfo::labeled(
+            WidgetType::Label,
+            true,
+            badge.map_or_else(|| name.to_owned(), |badge| format!("{name} · {badge}")),
+        )
+    });
+    let heading = rect.shrink2(vec2(0., 4.));
+    let painter = ui.painter();
+    painter.rect_filled(
+        heading,
+        8,
+        if group.current {
+            palette.tint
+        } else {
+            palette.soft
+        },
+    );
+    let origin = egui::pos2(heading.left() + 13., heading.center().y);
+    let color = if group.current {
+        palette.accent
+    } else {
+        palette.muted
+    };
+    Icon::Folder.paint(painter, origin + vec2(5., 0.), color);
+    let badge_width = badge.map_or(0., |badge| {
+        let font = FontId::proportional(11.5);
+        let width = ui.fonts_mut(|fonts| {
+            fonts
+                .layout_no_wrap(badge.to_owned(), font.clone(), color)
+                .size()
+                .x
+        }) + 18.;
+        let pill = Rect::from_center_size(
+            egui::pos2(heading.right() - 10. - width / 2., origin.y),
+            vec2(width, 22.),
+        );
+        painter.rect_filled(pill, 7, palette.accent_soft);
+        painter.text(
+            pill.center(),
+            egui::Align2::CENTER_CENTER,
+            badge,
+            font,
+            color,
+        );
+        width + 8.
+    });
+    paint_line(
+        ui,
+        origin + vec2(23., -9.),
+        name,
+        14.,
+        palette.ink,
+        (heading.width() - 48. - badge_width).max(1.),
+    );
+}
+
+const REFERENCE_ROW_HEIGHT: f32 = 42.;
 
 pub(super) fn reference_picker_row(ui: &mut Ui, item: &ReferenceCandidate) -> egui::Response {
     let palette = Palette::of(ui);
@@ -1041,33 +1229,14 @@ pub(super) fn reference_picker_row(ui: &mut Ui, item: &ReferenceCandidate) -> eg
 
         let x = tile.right() + 10.;
         let width = (rect.right() - x - 36.).max(1.);
-        if item.project.is_empty() {
-            paint_line(
-                ui,
-                egui::pos2(x, rect.center().y - 9.),
-                title,
-                14.,
-                palette.ink,
-                width,
-            );
-        } else {
-            paint_line(
-                ui,
-                egui::pos2(x, rect.top() + 9.),
-                title,
-                14.,
-                palette.ink,
-                width,
-            );
-            paint_line(
-                ui,
-                egui::pos2(x, rect.top() + 29.),
-                &item.project,
-                11.5,
-                palette.muted,
-                width,
-            );
-        }
+        paint_line(
+            ui,
+            egui::pos2(x, rect.center().y - 9.),
+            title,
+            14.,
+            palette.ink,
+            width,
+        );
         if response.hovered() || response.has_focus() {
             Icon::Plus.paint(
                 painter,

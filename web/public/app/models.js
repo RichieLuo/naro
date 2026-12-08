@@ -597,14 +597,54 @@ export function createModelsModule({
     setText($("permission-heading"), category);
     const options = $("permission-options");
     const restore = options.contains(document.activeElement);
-    const choices = modes.map(mode => [mode.id, t(mode.label)]);
-    if (followsSession) choices.unshift([null, t("跟随会话")]);
-    const section = modelChoices(null, choices, selectedMode, value => savePermissionMode(getView(), value));
-    if (disabled) for (const choice of section.querySelectorAll("button")) choice.disabled = true;
-    if (permission?.description) section.append(element("p", t(permission.description), "model-hint"));
+    const choiceItems = modes.map(mode => ({
+      id: mode.id,
+      label: t(mode.label),
+      description: mode.description ? t(mode.description) : "",
+      icon: permissionIcon(mode.id),
+    }));
+    if (followsSession) choiceItems.unshift({id: null, label: t("跟随会话"), description: "", icon: "settings"});
+
+    const section = element("div", "", "model-section");
+    const list = element("div", "", "model-choice-list");
+    for (const item of choiceItems) {
+      const isSelected = item.id === selectedMode;
+      const choice = button("", "model-choice permission-choice", () => {
+        savePermissionMode(getView(), item.id);
+        renderModels();
+      });
+      choice.dataset.choice = ":" + String(item.id);
+      if (item.icon === "unlock") choice.dataset.risk = "high";
+      choice.setAttribute("aria-pressed", String(isSelected));
+      if (disabled) choice.disabled = true;
+
+      const badge = element("span", "", "permission-choice-badge");
+      badge.setAttribute("aria-hidden", "true");
+      const choiceIcon = element("span", "", "model-status-icon");
+      choiceIcon.dataset.icon = item.icon;
+      badge.append(choiceIcon);
+
+      const copy = element("span", "", "permission-choice-copy");
+      copy.append(element("span", item.label, "permission-choice-title"));
+      if (item.description) copy.append(element("span", item.description, "permission-choice-desc"));
+
+      choice.append(badge, copy);
+      if (isSelected) {
+        const check = element("span", "✓", "choice-check");
+        check.setAttribute("aria-hidden", "true");
+        choice.append(check);
+      }
+      list.append(choice);
+    }
+    section.append(list);
+
     options.replaceChildren();
-    if (runningLabel) options.append(element("p", runningLabel, "model-hint"));
-    if (getView().busy) options.append(element("p", t("下条开启新回复的消息使用此设置。"), "model-hint"));
+    const notes = [runningLabel, getView().busy ? t("下条开启新回复的消息使用此设置。") : null].filter(Boolean);
+    if (notes.length) {
+      const noteBox = element("div", "", "permission-status-note");
+      for (const text of notes) noteBox.append(element("p", text));
+      options.append(noteBox);
+    }
     options.append(section);
     if (restore) section.querySelector('[aria-pressed="true"]')?.focus({preventScroll: true});
   }

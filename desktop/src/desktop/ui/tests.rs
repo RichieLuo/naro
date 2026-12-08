@@ -14,6 +14,7 @@ fn reference_surfaces_keep_click_targets_separate() {
     let candidate = ReferenceCandidate {
         reference: reference.clone(),
         project: "Referenced project".into(),
+        project_id: "referenced".into(),
         provider: Provider::Codex,
     };
     let mut targets = [Rect::NOTHING; 4];
@@ -105,7 +106,7 @@ fn reference_picker_focuses_search_and_fits_a_narrow_panel() {
                         Layout::top_down(Align::Min),
                         |ui| {
                             ui.set_width(230.);
-                            reference_picker_contents(ui, &mut picker, None, &[]);
+                            reference_picker_contents(ui, &mut picker, None, None, &[]);
                             assert!(ui.min_rect().width() <= 231., "{}", ui.min_rect().width());
                         },
                     );
@@ -116,6 +117,107 @@ fn reference_picker_focuses_search_and_fits_a_narrow_panel() {
     draw(vec![]);
     draw(vec![egui::Event::Text("project".into())]);
     assert_eq!(picker.query, "project");
+}
+
+#[test]
+fn reference_picker_places_the_current_project_first_and_keeps_project_identity() {
+    use crate::service::references::ReferenceCandidate;
+    let candidate = |id: &str, project_id: &str, project: &str, title: &str| ReferenceCandidate {
+        reference: ConversationReference {
+            id: id.into(),
+            title: title.into(),
+        },
+        project_id: project_id.into(),
+        project: project.into(),
+        provider: Provider::Codex,
+    };
+    let items = [
+        candidate("other", "foreign", "Shared title", "Newest elsewhere"),
+        candidate("recent", "here", "Shared title", "Draft notes"),
+        candidate("open", "here", "Shared title", "Open conversation"),
+        candidate("old", "here", "Shared title", "Older draft"),
+        candidate("selected", "here", "Shared title", "Already selected"),
+        candidate("third", "third", "Independent", "Independent work"),
+    ];
+    let selected = [items[4].reference.clone()];
+    let groups = reference_project_groups(
+        &items,
+        Some("open"),
+        Some(("here", "Shared title")),
+        &selected,
+        "shared title",
+    );
+    assert_eq!(groups.len(), 2);
+    assert!(groups[0].current);
+    assert_eq!(
+        groups[0]
+            .sessions
+            .iter()
+            .map(|item| item.reference.id.as_str())
+            .collect::<Vec<_>>(),
+        ["recent", "old"]
+    );
+    assert!(!groups[1].current);
+    assert_eq!(groups[1].sessions[0].reference.id, "other");
+    let groups = reference_project_groups(
+        &items,
+        Some("open"),
+        Some(("here", "Shared title")),
+        &selected,
+        "independent",
+    );
+    assert_eq!(groups.len(), 1);
+    assert!(!groups[0].current);
+    assert_eq!(groups[0].name, "Independent");
+}
+
+#[test]
+fn reference_picker_keeps_room_for_results_with_few_matches() {
+    use crate::service::references::ReferenceCandidate;
+    let ctx = egui::Context::default();
+    setup(&ctx);
+    let mut picker = ReferencePicker {
+        request: uuid::Uuid::new_v4(),
+        query: String::new(),
+        focus_search: true,
+        result: Some(Ok(vec![ReferenceCandidate {
+            reference: ConversationReference {
+                id: "source".into(),
+                title: "Result from this project".into(),
+            },
+            project_id: "here".into(),
+            project: "Workspace".into(),
+            provider: Provider::Codex,
+        }])),
+    };
+    for expected_size in [vec2(760., 460.), vec2(400., 330.)] {
+        let mut rect = Rect::NOTHING;
+        for _ in 0..3 {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, expected_size)),
+                    ..Default::default()
+                },
+                |ctx| {
+                    rect = show_reference_picker(
+                        ctx,
+                        &mut picker,
+                        None,
+                        Some(("here", "Workspace")),
+                        &[],
+                    )
+                    .response
+                    .rect;
+                },
+            );
+        }
+        assert!(rect.width() > expected_size.x - 55., "{rect:?}");
+        assert!(rect.height() > expected_size.y * 0.81, "{rect:?}");
+        assert!(
+            rect.height() < expected_size.y && rect.width() < expected_size.x,
+            "{rect:?}"
+        );
+    }
 }
 
 #[cfg(test)]
