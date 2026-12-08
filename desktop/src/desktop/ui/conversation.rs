@@ -810,7 +810,7 @@ pub(super) fn reference_message_text<'a>(
 fn render_prompt_references(
     ui: &mut Ui,
     references: &[ConversationReference],
-    to_open: &mut Option<String>,
+    to_open: &mut Option<ConversationReference>,
     unavailable: &HashSet<String>,
 ) {
     if references.is_empty() {
@@ -820,7 +820,7 @@ fn render_prompt_references(
         ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
             let available = !unavailable.contains(&reference.id);
             if reference_message_card(ui, reference, available).clicked() {
-                *to_open = Some(reference.id.clone());
+                *to_open = Some(reference.clone());
             }
         });
     }
@@ -834,11 +834,12 @@ pub(super) fn reference_message_card(
     let language = Language::in_ui(ui);
     let palette = Palette::of(ui);
     let title = reference_title(ui, reference);
-    let detail = language.text(if available {
-        "引用会话"
+    let detail = if available {
+        let base = language.text("引用会话");
+        reference.device_name.as_ref().map_or_else(|| base.to_owned(), |name| format!("{base} · {name}"))
     } else {
-        crate::service::references::MISSING_REFERENCE
-    });
+        language.text(crate::service::references::MISSING_REFERENCE).to_owned()
+    };
     let label = if available {
         language.format("打开引用的会话 {name}", &[("name", title)])
     } else {
@@ -912,7 +913,7 @@ pub(super) fn reference_message_card(
         paint_line(
             ui,
             egui::pos2(x, rect.top() + 32.),
-            detail,
+            &detail,
             11.5,
             palette.muted,
             text_width,

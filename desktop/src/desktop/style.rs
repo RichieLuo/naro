@@ -249,6 +249,8 @@ pub(super) fn setup(ctx: &egui::Context) {
         style.spacing.item_spacing = vec2(8., 7.);
         style.spacing.button_padding = vec2(10., 4.);
         style.spacing.interact_size.y = 28.;
+        style.spacing.scroll.active_handle_opacity = 0.20;
+        style.spacing.scroll.interact_handle_opacity = 0.35;
         style
             .text_styles
             .insert(TextStyle::Body, FontId::proportional(15.));
@@ -933,7 +935,7 @@ mod tests {
     }
 
     #[test]
-    fn system_changes_update_the_palette_while_explicit_choices_stay_fixed() {
+    fn system_changes_update_the_theme_while_explicit_choices_stay_fixed() {
         let ctx = egui::Context::default();
         setup(&ctx);
         for (appearance, system, expected) in [
@@ -957,6 +959,8 @@ mod tests {
                         assert_eq!(ui.visuals().text_color(), palette.ink);
                         assert_eq!(ui.visuals().panel_fill, palette.canvas);
                         assert_eq!(ui.visuals().hyperlink_color, palette.accent);
+                        assert_eq!(ui.spacing().scroll.active_handle_opacity, 0.20);
+                        assert_eq!(ui.spacing().scroll.interact_handle_opacity, 0.35);
                         if expected == egui::Theme::Dark {
                             assert_eq!(ui.visuals().panel_fill, Color32::BLACK);
                             assert_eq!(palette.conversation, Color32::BLACK);

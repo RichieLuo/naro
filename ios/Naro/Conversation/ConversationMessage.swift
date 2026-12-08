@@ -599,15 +599,23 @@ struct ConversationReferenceLink: View {
     var body: some View {
         let palette = NaroWorkspacePalette(colorScheme)
         Button(action: open) {
-            HStack(spacing: 6) {
-                Text(reference.title).lineLimit(1)
+            HStack(spacing: 12) {
+                Image(systemName: "bubble.left.and.bubble.right")
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(reference.title).lineLimit(1).foregroundStyle(palette.ink)
+                    Text(unavailable ? language(ConversationReference.unavailable) : reference.deviceName ?? language("引用会话"))
+                        .font(.caption2).foregroundStyle(palette.muted).lineLimit(1)
+                }
+                Spacer(minLength: 0)
                 Image(systemName: unavailable ? "link" : "arrow.up.right")
                     .accessibilityHidden(true)
             }
             .font(.footnote)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(palette.soft, in: Capsule())
+            .padding(.horizontal, 12)
+            .frame(minHeight: 52)
+            .frame(maxWidth: 310)
+            .background(palette.soft, in: RoundedRectangle(cornerRadius: 12))
         }
         .buttonStyle(.plain)
         .foregroundStyle(unavailable ? palette.muted : palette.accent)

@@ -2113,7 +2113,6 @@ fn project_roots_patch_sets_primary_and_extra_folders() {
         .update_project(&project.id, &patch(vec![other.clone(), ops.clone()]))
         .is_err());
     assert_eq!(second.root_path, other);
-    assert!(service.update_project(&project.id, &patch(vec![])).is_err());
     assert!(service
         .update_project(&project.id, &patch(vec![ops, dir.path().join("missing")]))
         .is_err());

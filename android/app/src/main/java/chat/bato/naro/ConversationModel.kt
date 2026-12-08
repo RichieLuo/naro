@@ -70,14 +70,29 @@ internal data class ChatImage(val name: String, val url: String = "", val data: 
 internal const val maxConversationReferences = 5
 internal const val unavailableConversationReference = "引用的会话已删除或不可用。"
 
-internal data class ChatReference(val id: String, val title: String) {
-    fun json() = chatJson("id" to id, "title" to title)
+internal data class ChatReference(
+    val id: String,
+    val title: String,
+    val deviceId: String = "",
+    val deviceName: String = "",
+    val conversationId: String = "",
+) {
+    fun json() = chatJson("id" to id, "title" to title).apply {
+        if (deviceId.isNotEmpty()) put("device_id", deviceId)
+        if (deviceName.isNotEmpty()) put("device_name", deviceName)
+        if (conversationId.isNotEmpty()) put("conversation_id", conversationId)
+    }
+
+    companion object {
+        fun from(item: JSONObject): ChatReference? {
+            val id = item.s("id").takeIf { it.isNotBlank() } ?: return null
+            return ChatReference(id, item.s("title"), item.s("device_id"), item.s("device_name"), item.s("conversation_id"))
+        }
+    }
 }
 
 internal fun JSONObject?.chatReferences(): List<ChatReference> =
-    rows("conversation_references").mapNotNull { item ->
-        item.s("id").takeIf { it.isNotBlank() }?.let { ChatReference(it, item.s("title")) }
-    }
+    rows("conversation_references").mapNotNull { ChatReference.from(it) }
 
 internal data class ChatDraft(
     val text: String,

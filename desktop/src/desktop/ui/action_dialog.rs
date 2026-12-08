@@ -236,6 +236,7 @@ pub(super) fn show_approval_details(
 pub(super) enum ActionDialogChoice {
     RenameConversation { id: String, name: String },
     DeleteConversation { id: String },
+    CreateProject,
     SaveProject { id: String, name: String, roots: Vec<PathBuf> },
     AskDeleteProject { id: String, name: String, conversation_count: usize },
     DeleteProject { id: String },
@@ -255,6 +256,7 @@ pub(super) fn action_dialog_header(ui: &mut Ui, dialog: &ActionDialog) -> bool {
     let title_size = 20.;
     let text_height = ui.fonts_mut(|fonts| fonts.row_height(&FontId::proportional(title_size)));
     let icon = match &dialog.body {
+        ActionBody::CreateProject(_) => Icon::Folder,
         ActionBody::RenameConversation { .. } | ActionBody::EditProject { .. } => Icon::Pencil,
         ActionBody::DeleteConversation { .. } | ActionBody::DeleteProject { .. } => Icon::Close,
         ActionBody::Context => Icon::Usage,
@@ -355,26 +357,35 @@ pub(super) fn action_dialog_footer(
                             });
                         }
                     }
+                    ActionBody::CreateProject(draft) => {
+                        dismiss = "取消";
+                        if action_dialog_primary(
+                            ui,
+                            language.text("创建项目"),
+                            !busy && draft.has_valid_name(),
+                        ) {
+                            choice = Some(ActionDialogChoice::CreateProject);
+                        }
+                    }
                     ActionBody::EditProject {
                         project_id,
-                        name,
-                        roots,
+                        draft,
                         conversation_count,
-                        ..
                     } => {
                         dismiss = "取消";
-                        let valid = !name.trim().is_empty()
-                            && name.len() <= 256
-                            && !name.chars().any(char::is_control)
-                            && !roots.is_empty();
-                        if action_dialog_primary(ui, language.text("保存"), !busy && valid) {
+                        if action_dialog_primary(
+                            ui,
+                            language.text("保存"),
+                            !busy && draft.has_valid_name(),
+                        ) {
                             choice = Some(ActionDialogChoice::SaveProject {
                                 id: project_id.clone(),
-                                name: name.trim().into(),
-                                roots: roots.clone(),
+                                name: draft.name.trim().into(),
+                                roots: draft.roots.clone(),
                             });
                         }
-                        remove_project = Some((project_id.clone(), name.clone(), *conversation_count));
+                        remove_project =
+                            Some((project_id.clone(), draft.name.clone(), *conversation_count));
                     }
                     ActionBody::DeleteProject { project_id, .. } => {
                         dismiss = "取消";
@@ -427,12 +438,8 @@ pub(super) fn action_dialog_footer(
                     ActionBody::Context => {}
                 }
                 let dismiss = if dialog.pending { "关闭" } else { dismiss };
-                let picking = matches!(
-                    &dialog.body,
-                    ActionBody::EditProject { picking: Some(_), .. }
-                );
                 let dismiss_button = ui.add_enabled(
-                    (!confirmation || !busy) && !picking,
+                    action_dialog_can_close(dialog, busy),
                     Button::new(language.text(dismiss))
                         .min_size(vec2(72., 36.))
                         .corner_radius(10),
@@ -467,6 +474,15 @@ pub(super) fn action_dialog_footer(
             .inner
         })
         .inner
+}
+
+fn action_dialog_can_close(dialog: &ActionDialog, busy: bool) -> bool {
+    !dialog.body.is_picking_project_folder()
+        && (!busy
+            || !matches!(
+                &dialog.body,
+                ActionBody::CreateProject(_) | ActionBody::DeleteConversation { .. }
+            ))
 }
 
 pub(super) fn startup_paths(raw: &str) -> Vec<String> {
@@ -918,15 +934,14 @@ impl Desktop {
         let Some(mut dialog) = self.action_dialog.take() else {
             return;
         };
-        if let ActionBody::EditProject { roots, picking, .. } = &mut dialog.body {
-            poll_picked_folder(roots, picking);
+        if let ActionBody::CreateProject(draft) | ActionBody::EditProject { draft, .. } =
+            &mut dialog.body
+        {
+            poll_picked_folder(&mut draft.roots, &mut draft.picking);
         }
         let palette = Palette::from_context(ctx);
-        let picking_folder = matches!(
-            &dialog.body,
-            ActionBody::EditProject { picking: Some(_), .. }
-        );
-        let busy = dialog.pending || self.action_pending || picking_folder;
+        let busy = dialog.pending || self.action_pending || dialog.body.is_picking_project_folder();
+        let can_close = action_dialog_can_close(&dialog, busy);
         let screen = ctx.content_rect();
         let confirmation = matches!(&dialog.body, ActionBody::DeleteConversation { .. });
         let width: f32 = if confirmation { 350. } else { 436. };
@@ -963,14 +978,14 @@ impl Desktop {
                     })
                     .inner;
                 let footer = action_dialog_footer(ui, &dialog, busy);
-                if close && !picking_folder {
+                if close && can_close {
                     Some(ActionDialogChoice::Close)
                 } else {
                     footer.or(choice)
                 }
             });
 
-        if modal.should_close() && (!confirmation || !busy) && !picking_folder {
+        if modal.should_close() && can_close {
             self.restore_composer_focus = true;
             return;
         }
@@ -1005,6 +1020,15 @@ impl Desktop {
             Some(ActionDialogChoice::DeleteConversation { id }) => {
                 self.action_dialog = Some(dialog);
                 self.submit_delete_conversation(ctx, id);
+            }
+            Some(ActionDialogChoice::CreateProject) => {
+                let ActionBody::CreateProject(draft) = &dialog.body else {
+                    return;
+                };
+                let name = draft.name.trim().to_owned();
+                let roots = draft.roots.clone();
+                self.action_dialog = Some(dialog);
+                self.submit_create_project(ctx, name, roots);
             }
             Some(ActionDialogChoice::SaveProject { id, name, roots }) => {
                 self.action_dialog = Some(dialog);
@@ -1043,6 +1067,7 @@ impl Desktop {
         let language = self.language;
         let palette = Palette::of(ui);
         let is_context = matches!(&dialog.body, ActionBody::Context);
+        let creating = matches!(&dialog.body, ActionBody::CreateProject(_));
         let mut choice = None;
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 8.;
@@ -1058,21 +1083,32 @@ impl Desktop {
                 let title = if title.is_empty() { language.text("未命名会话") } else { title.as_str() };
                 ui.label(language.format("「{title}」将从 Naro 中删除。", &[("title", title)]));
             }
-            ActionBody::EditProject { name, roots, input, picking, .. } => {
-                let edit =
-                    action_dialog_field(ui, language.text("项目名称"), TextEdit::singleline(name));
+            ActionBody::CreateProject(draft) | ActionBody::EditProject { draft, .. } => {
+                let edit = action_dialog_field(
+                    ui,
+                    language.text("项目名称"),
+                    TextEdit::singleline(&mut draft.name).char_limit(120),
+                );
                 if !ui.memory(|memory| memory.areas().visible_last_frame(&ui.layer_id())) && !busy {
                     edit.request_focus();
                 }
+                if creating
+                    && !busy
+                    && draft.has_valid_name()
+                    && edit.lost_focus()
+                    && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                {
+                    choice = Some(ActionDialogChoice::CreateProject);
+                }
                 ui.add_space(4.);
-                ui.label(RichText::new(language.text("源文件夹")).size(13.).color(palette.muted));
+                ui.label(RichText::new(language.text("源文件夹（可选）")).size(13.).color(palette.muted));
                 project_roots_editor(
                     ui,
                     palette,
                     language,
-                    roots,
-                    input,
-                    picking,
+                    &mut draft.roots,
+                    &mut draft.path_input,
+                    &mut draft.picking,
                     self.remote.is_some(),
                 );
             }
@@ -1531,7 +1567,6 @@ fn project_roots_editor(
     const ROW: f32 = 42.;
     let mut remove = None;
     let mut promote = None;
-    let count = roots.len();
     egui::Frame::new()
         .fill(palette.canvas)
         .stroke(egui::Stroke::new(1., palette.line))
@@ -1539,6 +1574,24 @@ fn project_roots_editor(
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing = vec2(8., 0.);
             ui.set_width(ui.available_width());
+            if roots.is_empty() && !remote {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(21.);
+                    let button = Button::new((
+                        Icon::Plus.atom(),
+                        language.text("添加文件夹"),
+                    ))
+                    .min_size(vec2(0., 30.))
+                    .corner_radius(9)
+                    .atom_ui(ui);
+                    Icon::Plus.paint_in(ui, &button, palette.muted);
+                    if button.response.clicked() {
+                        *picking = start_pick_folder(ui.ctx(), None, language.text("添加文件夹"));
+                    }
+                    ui.add_space(21.);
+                });
+                return;
+            }
             for (index, path) in roots.iter().enumerate() {
                 if index > 0 {
                     let y = ui.cursor().top();
@@ -1559,14 +1612,12 @@ fn project_roots_editor(
                     Layout::right_to_left(Align::Center),
                     |ui| {
                         ui.add_space(8.);
-                        ui.add_enabled_ui(count > 1, |ui| {
-                            if Icon::Close
-                                .button(ui, language.text("移除文件夹"), palette.muted)
-                                .clicked()
-                            {
-                                remove = Some(index);
-                            }
-                        });
+                        if Icon::Close
+                            .button(ui, language.text("移除文件夹"), palette.muted)
+                            .clicked()
+                        {
+                            remove = Some(index);
+                        }
                         if index == 0 {
                             let galley = ui.painter().layout_no_wrap(
                                 language.text("主要").to_owned(),
@@ -1610,8 +1661,10 @@ fn project_roots_editor(
                 );
             }
             let y = ui.cursor().top();
-            ui.painter()
-                .hline(ui.max_rect().x_range(), y, egui::Stroke::new(1., palette.line));
+            if !roots.is_empty() {
+                ui.painter()
+                    .hline(ui.max_rect().x_range(), y, egui::Stroke::new(1., palette.line));
+            }
             let can_add = roots.len() < PROJECT_MAX_ROOTS;
             if remote {
                 ui.allocate_ui_with_layout(
@@ -1710,6 +1763,65 @@ fn start_pick_folder(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn create_project_button_accepts_name_without_folders() {
+        let ctx = egui::Context::default();
+        setup(&ctx);
+        Language::English.apply(&ctx);
+        let draw = |name: &str, busy, events| {
+            let dialog = ActionDialog {
+                id: 1,
+                epoch: 0,
+                body: ActionBody::CreateProject(ProjectDraft {
+                    name: name.to_owned(),
+                    ..Default::default()
+                }),
+                pending: busy,
+                error: None,
+                status: None,
+            };
+            let mut choice = None;
+            let frame = ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        choice = action_dialog_footer(ui, &dialog, busy);
+                    });
+                },
+            );
+            let button = frame
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == "Create project" => {
+                        Some(text.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            (choice, button)
+        };
+        for (name, busy, expected) in [
+            ("  ", false, false),
+            ("Ideas", false, true),
+            ("Ideas", true, false),
+        ] {
+            let (_, button) = draw(name, busy, Vec::new());
+            let mut click = vec![egui::Event::PointerMoved(button)];
+            click.extend([true, false].map(|pressed| egui::Event::PointerButton {
+                pos: button,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }));
+            let (choice, _) = draw(name, busy, click);
+            assert_eq!(matches!(choice, Some(ActionDialogChoice::CreateProject)), expected);
+        }
+    }
 
     #[test]
     fn poll_picked_folder_appends_unique_paths_and_clears_on_cancel() {

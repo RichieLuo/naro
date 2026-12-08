@@ -11,6 +11,7 @@ struct ConversationView: View {
     @Environment(\.naroEffortDisplay) private var effortDisplay
     @AppStorage("naro.ios.next-welcome-greeting") private var nextWelcomeGreetingIndex = 0
     let client: NaroClient
+    let directory: DeviceDirectory
     let inventory: SessionInventory?
     let target: ConversationTarget
     var running: [JSON]
@@ -25,7 +26,7 @@ struct ConversationView: View {
     let onSidebarDrag: (ConversationSidebarDrag) -> Void
     let onChooseDestination: (SessionDestination) -> Void
     let onSession: (JSON) -> Void
-    let onOpenReference: (SessionChoice) -> Void
+    let onOpenReference: (NaroClient, SessionChoice) -> Void
     let onContext: (ConversationContext) -> Void
 
     let model: ConversationModel
@@ -39,7 +40,7 @@ struct ConversationView: View {
     @State private var photoItems: [PhotosPickerItem] = []
     @State private var choosePhotos = false
     @State private var chooseFiles = false
-    @State private var referenceToOpen: String?
+    @State private var referenceToOpen: ConversationReference?
     @State private var unavailableReferences: Set<String> = []
     @State private var scrollState = ConversationScrollState()
     @State private var bottomPosition: CGFloat?
@@ -67,7 +68,7 @@ struct ConversationView: View {
     private var palette: NaroWorkspacePalette { NaroWorkspacePalette(colorScheme) }
 
     init(
-        model: ConversationModel, inventory: SessionInventory? = nil, target: ConversationTarget, running: [JSON], pendingBehavior: String,
+        model: ConversationModel, directory: DeviceDirectory, inventory: SessionInventory? = nil, target: ConversationTarget, running: [JSON], pendingBehavior: String,
         staged: Binding<ConversationStaging?> = .constant(nil), refreshRevision: Int = 0,
         showLatestRevision: Int = 0,
         destination: SessionDestination,
@@ -77,10 +78,11 @@ struct ConversationView: View {
         onSidebarDrag: @escaping (ConversationSidebarDrag) -> Void = { _ in },
         onChooseDestination: @escaping (SessionDestination) -> Void,
         onSession: @escaping (JSON) -> Void = { _ in },
-        onOpenReference: @escaping (SessionChoice) -> Void = { _ in },
+        onOpenReference: @escaping (NaroClient, SessionChoice) -> Void = { _, _ in },
         onContext: @escaping (ConversationContext) -> Void = { _ in }
     ) {
         self.client = model.client
+        self.directory = directory
         self.model = model
         self.inventory = inventory
         self.target = target
@@ -247,21 +249,33 @@ struct ConversationView: View {
             }
         }
         .sheet(item: $activeSheet, content: sheet)
-        .task(id: referenceToOpen) {
-            guard let id = referenceToOpen else { return }
-            defer { if !Task.isCancelled { referenceToOpen = nil } }
+        .task(id: referenceToOpen?.id) {
+            guard let reference = referenceToOpen else { return }
+            defer { if referenceToOpen == reference { referenceToOpen = nil } }
             do {
-                let data = try await client.request("/conversation-references/\(NaroClient.segment(id))")
+                let id = reference.conversationID ?? reference.id
+                let address: URL
+                if let deviceID = reference.deviceID {
+                    guard let source = directory.referenceDevices(for: client).first(where: {
+                        $0.address.lastPathComponent == deviceID
+                    }) else { throw NaroProblem("请先连接来源设备。") }
+                    address = source.address
+                } else {
+                    address = client.address
+                }
+                let (source, data) = try await directory.requestReference(
+                    from: address, "/conversation-references/\(NaroClient.segment(id))"
+                )
                 try Task.checkCancellation()
                 guard let row = NaroSessionRow(data), row.choice.target.sessionID == id else {
                     throw NaroProblem(ConversationReference.unavailable, status: 404)
                 }
                 composing = false
-                onOpenReference(row.choice)
+                onOpenReference(source, row.choice)
             } catch {
                 guard !Task.isCancelled else { return }
                 if let status = (error as? NaroProblem)?.status, [404, 410].contains(status) {
-                    unavailableReferences.insert(id)
+                    unavailableReferences.insert(reference.id)
                     model.notice = ConversationReference.unavailable
                 } else {
                     model.report(error)
@@ -1311,7 +1325,7 @@ struct ConversationView: View {
             localImages: localImages, delivery: delivery,
             onEdit: onEdit, onRetry: onRetry,
             unavailableReferences: unavailableReferences,
-            onReference: { referenceToOpen = $0.id },
+            onReference: { referenceToOpen = $0 },
             findAgent: { ConversationAgent.find($0, in: model) },
             onAgentActivity: { agents in
                 composing = false
@@ -1352,7 +1366,7 @@ struct ConversationView: View {
             }
             ForEach(references) { reference in
                 ConversationReferenceLink(reference: reference, unavailable: unavailableReferences.contains(reference.id)) {
-                    referenceToOpen = reference.id
+                    referenceToOpen = reference
                 }
             }
             HStack(spacing: 5) {
@@ -1465,11 +1479,15 @@ struct ConversationView: View {
     private func sheet(_ sheet: ConversationSheet) -> some View {
         switch sheet {
         case .references:
-            ConversationReferencePicker(client: client, excluding: Set(model.draft.references.map(\.id) + [model.sessionID].compactMap { $0 })) {
+            ConversationReferencePicker(
+                client: client, directory: directory, currentID: model.sessionID,
+                currentProject: model.destination.projectID ?? destination.projectID, attached: model.draft.references
+            ) {
                 guard model.draft.references.count < ConversationReference.limit else { return }
                 model.draft.references.append($0)
                 activeSheet = nil
             }
+            .presentationDetents([.large])
         case .setup:
             ConversationSetupSheet(model: model, inventory: inventory, destination: destination,
                                    destinationTitle: destinationTitle, onChooseDestination: onChooseDestination)

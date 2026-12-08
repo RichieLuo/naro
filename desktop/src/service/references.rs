@@ -3,12 +3,14 @@ use super::{
     store::{self, DB_ERROR},
 };
 use crate::engine::{self, CONVERSATION_REFERENCES_HEADER, ConversationReference, Provider};
+use crate::web::reference_links::{ReferenceContext, ReferenceLinkRequest, ReferenceNetwork};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{borrow::Cow, collections::HashSet};
 
 pub(crate) const MAX_REFERENCES: usize = 5;
+const REMOTE_PREFIX: &str = "remote-";
 pub(crate) const READ_TOOL: &str = "naro_read_conversation_reference";
 pub(crate) const MISSING_REFERENCE: &str = "引用的会话已删除或不可用。";
 pub(crate) const ONLY_REFERENCE_PROMPT: &str = "已引用其他会话。";
@@ -30,13 +32,39 @@ pub(crate) struct ReferenceCandidates {
     pub items: Vec<ReferenceCandidate>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReferenceRead {
     pub conversation_id: String,
     pub before_turn: Option<i64>,
     pub turn: Option<i64>,
     pub offset: Option<i64>,
+}
+
+struct StoredLink {
+    label: ConversationReference,
+    grant: String,
+    relay_origin: String,
+    client_id: Option<String>,
+}
+
+fn stored_link(conn: &rusqlite::Connection, id: &str) -> Result<StoredLink, String> {
+    let (label_json, grant, relay_origin, client_id): (String, String, String, Option<String>) =
+        conn.query_row(
+            "SELECT label_json, grant, relay_origin, client_id
+             FROM conversation_reference_links WHERE id = ?1",
+            [id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()
+        .map_err(|_| DB_ERROR)?
+        .ok_or(MISSING_REFERENCE)?;
+    Ok(StoredLink {
+        label: serde_json::from_str(&label_json).map_err(|_| DB_ERROR)?,
+        grant,
+        relay_origin,
+        client_id,
+    })
 }
 
 pub(crate) fn tool_definition() -> Value {
@@ -65,7 +93,18 @@ pub(super) fn with_references<'a>(
     if references.is_empty() {
         return Cow::Borrowed(prompt);
     }
-    let labels = json!(references);
+    let labels = Value::Array(
+        references
+            .iter()
+            .map(|reference| {
+                let mut label = json!({"id":reference.id, "title":reference.title});
+                if let Some(name) = &reference.device_name {
+                    label["device_name"] = json!(name);
+                }
+                label
+            })
+            .collect(),
+    );
     let block = format!(
         "{CONVERSATION_REFERENCES_HEADER}\n用户引用了其他会话。若有助于当前任务，可用 {READ_TOOL} 按 ID 查看相关文字。\n{labels}"
     );
@@ -73,6 +112,59 @@ pub(super) fn with_references<'a>(
 }
 
 impl Service {
+    pub(crate) fn set_reference_network(&self, network: ReferenceNetwork) {
+        *self.0.reference_network.lock().unwrap() = Some(network);
+    }
+
+    fn reference_network(&self) -> Result<ReferenceNetwork, String> {
+        self.0
+            .reference_network
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| "跨设备连接尚未就绪。".into())
+    }
+
+    pub(crate) fn reference_context(&self) -> Result<ReferenceContext, String> {
+        Ok(self.reference_network()?.context())
+    }
+
+    pub(crate) fn issue_reference_grant(
+        &self,
+        id: &str,
+        destination_device_id: &str,
+        client_id: Option<&str>,
+    ) -> Result<String, String> {
+        if !engine::likely_id(id) || self.conversation(id)?.is_none() {
+            return Err(MISSING_REFERENCE.into());
+        }
+        self.reference_network()?
+            .grant(id, destination_device_id, client_id)
+    }
+
+    pub(crate) fn link_remote_reference(
+        &self,
+        request: ReferenceLinkRequest,
+        client_id: Option<&str>,
+    ) -> Result<ConversationReference, String> {
+        let (source, relay_origin) = self.reference_network()?.source(&request)?;
+        let label = ConversationReference {
+            id: format!("{REMOTE_PREFIX}{}", uuid::Uuid::new_v4()),
+            title: source.title,
+            device_id: Some(source.device_id),
+            device_name: Some(source.device_name),
+            conversation_id: Some(source.conversation_id),
+        };
+        let label_json = serde_json::to_string(&label).map_err(|_| DB_ERROR)?;
+        let db = self.db()?;
+        db.as_ref().unwrap().execute(
+            "INSERT INTO conversation_reference_links (id, label_json, grant, relay_origin, client_id)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![label.id, label_json, request.grant, relay_origin, client_id],
+        ).map_err(|_| DB_ERROR)?;
+        Ok(label)
+    }
+
     pub(crate) fn reference_candidates(&self) -> Result<Vec<ReferenceCandidate>, String> {
         let db = self.db()?;
         let mut stmt = db
@@ -90,10 +182,7 @@ impl Service {
             .map_err(|_| DB_ERROR)?;
         stmt.query_map([], |row| {
             Ok(ReferenceCandidate {
-                reference: ConversationReference {
-                    id: row.get(0)?,
-                    title: row.get(1)?,
-                },
+                reference: ConversationReference::local(row.get(0)?, row.get(1)?),
                 project: row.get(2)?,
                 project_id: row.get(4)?,
                 provider: store::parse_provider(&row.get::<_, String>(3)?)
@@ -109,6 +198,7 @@ impl Service {
         &self,
         ids: &[String],
         destination: Option<&str>,
+        client_id: Option<&str>,
     ) -> Result<Vec<ConversationReference>, String> {
         if ids.is_empty() {
             return Ok(Vec::new());
@@ -117,12 +207,12 @@ impl Service {
             return Err("每条消息最多引用 5 个会话。".into());
         }
         let db = self.db()?;
-        let mut stmt = db
-            .as_ref()
-            .unwrap()
+        let conn = db.as_ref().unwrap();
+        let mut stmt = conn
             .prepare("SELECT title FROM conversations WHERE id = ?1")
             .map_err(|_| DB_ERROR)?;
         let mut seen = HashSet::new();
+        let mut remote_sources = HashSet::new();
         ids.iter()
             .map(|id| {
                 if Some(id.as_str()) == destination {
@@ -131,15 +221,25 @@ impl Service {
                 if !engine::likely_id(id) || !seen.insert(id) {
                     return Err("会话引用无效或重复。".into());
                 }
+                if id.starts_with(REMOTE_PREFIX) {
+                    let link = stored_link(conn, id)?;
+                    if client_id.is_some() && client_id != link.client_id.as_deref() {
+                        return Err(MISSING_REFERENCE.into());
+                    }
+                    if !remote_sources.insert((
+                        link.label.device_id.clone(),
+                        link.label.conversation_id.clone(),
+                    )) {
+                        return Err("会话引用无效或重复。".into());
+                    }
+                    return Ok(link.label);
+                }
                 let title = stmt
                     .query_row([id], |row| row.get(0))
                     .optional()
                     .map_err(|_| DB_ERROR)?
                     .ok_or(MISSING_REFERENCE)?;
-                Ok(ConversationReference {
-                    id: id.clone(),
-                    title,
-                })
+                Ok(ConversationReference::local(id.clone(), title))
             })
             .collect()
     }
@@ -171,6 +271,23 @@ impl Service {
     }
 
     pub(crate) fn read_reference(&self, query: ReferenceRead) -> Result<Value, String> {
+        if query.conversation_id.starts_with(REMOTE_PREFIX) {
+            let link = {
+                let db = self.db()?;
+                stored_link(db.as_ref().unwrap(), &query.conversation_id)?
+            };
+            let device_id = link.label.device_id.as_deref().ok_or(MISSING_REFERENCE)?;
+            return self.reference_network()?.pull(
+                device_id,
+                &link.relay_origin,
+                &link.grant,
+                Some(&query),
+            );
+        }
+        self.read_local_reference(query)
+    }
+
+    pub(crate) fn read_local_reference(&self, query: ReferenceRead) -> Result<Value, String> {
         let id = &query.conversation_id;
         match (query.turn, query.before_turn, query.offset) {
             (Some(turn), None, offset)

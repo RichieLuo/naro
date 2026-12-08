@@ -108,6 +108,9 @@ impl Desktop {
         self.target_device_pending = false;
         self.target_device_error = None;
         self.pairing_qr = None;
+        self.reference_picker = None;
+        self.reference_opening = None;
+        self.view.reference_to_open = None;
         if self.remote.is_some() {
             self.return_to_local(ctx);
         }
@@ -416,9 +419,24 @@ impl Desktop {
         }
     }
 
-    pub(super) fn add_project(&mut self, ctx: &egui::Context, path: PathBuf) {
+    pub(super) fn submit_create_project(
+        &mut self,
+        ctx: &egui::Context,
+        name: String,
+        roots: Vec<PathBuf>,
+    ) {
+        let Some(dialog) = &mut self.action_dialog else {
+            return;
+        };
+        if self.action_pending {
+            return;
+        }
+        dialog.pending = true;
+        dialog.error = None;
+        self.action_pending = true;
+        let serial = dialog.id;
         self.background(ctx, move |workspace| {
-            Update::ProjectAdded(workspace.ensure_project(&path, None))
+            Update::ProjectAdded(serial, workspace.create_project(&name, &roots))
         });
     }
 

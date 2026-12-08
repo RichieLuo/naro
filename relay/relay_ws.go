@@ -90,6 +90,7 @@ type wsTextMsg struct {
 	UserID         string      `json:"user_id,omitempty"`
 	UserProvider   string      `json:"user_provider,omitempty"`
 	ShareToken     string      `json:"share_token,omitempty"`
+	ReferencePeer  bool        `json:"reference_peer,omitempty"`
 	ClientID       string      `json:"client_id,omitempty"`
 	Stream         bool        `json:"stream,omitempty"`
 	BodyLen        int         `json:"body_len,omitempty"`
@@ -252,19 +253,20 @@ func (s *wsSession) dispatch(ctx context.Context, job *waiting, rawID [16]byte) 
 		defer upload.finish()
 	}
 	start := wsTextMsg{
-		Type:         "req_start",
-		ID:           job.work.ID,
-		Method:       job.work.Method,
-		Path:         job.work.Path,
-		Origin:       job.work.Origin,
-		ContentType:  job.work.ContentType,
-		Cookie:       job.work.Cookie,
-		UserID:       job.work.UserID,
-		UserProvider: job.work.UserProvider,
-		ShareToken:   job.work.ShareToken,
-		Stream:       job.work.Stream,
-		RequestPool:  job.work.RequestPool,
-		BodyLen:      len(body),
+		Type:          "req_start",
+		ID:            job.work.ID,
+		Method:        job.work.Method,
+		Path:          job.work.Path,
+		Origin:        job.work.Origin,
+		ContentType:   job.work.ContentType,
+		Cookie:        job.work.Cookie,
+		UserID:        job.work.UserID,
+		UserProvider:  job.work.UserProvider,
+		ShareToken:    job.work.ShareToken,
+		ReferencePeer: job.work.ReferencePeer,
+		Stream:        job.work.Stream,
+		RequestPool:   job.work.RequestPool,
+		BodyLen:       len(body),
 	}
 	if !s.sendJSON(ctx, start, true) {
 		return errors.New("ws session unavailable")

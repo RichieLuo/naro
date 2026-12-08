@@ -139,6 +139,43 @@ class DeviceDirectory(context: Context) {
         }
     }
 
+    internal fun referenceDevices(destination: NaroApi): List<DeviceRow> {
+        val current = devices.find { it.address == destination.address } ?: DeviceRow(destination.address, "")
+        val relay = PairingLink.parse(destination.address)?.takeIf { it.deviceId.isNotEmpty() }?.origin
+            ?: return listOf(current)
+        return listOf(current) + devices.filter { device ->
+            val link = PairingLink.parse(device.address)
+            device.address != current.address && link != null && link.origin == relay && link.deviceId.isNotEmpty() &&
+                allowedAccount(device.address) &&
+                (prefs.getString("client:${device.address}", null) != null || api(link).paired)
+        }
+    }
+
+    internal suspend fun requestReference(
+        address: String,
+        path: String,
+        body: JSONObject? = null,
+    ): Pair<NaroApi, JSONObject> {
+        val current = client ?: throw IOException("请先连接来源设备。")
+        suspend fun read(target: NaroApi) = if (body == null) target.get(path) else target.post(path, body)
+        if (current.address == address) return current to read(current)
+        val session = account ?: throw IOException("请先连接来源设备。")
+        val link = PairingLink.parse(address)?.takeIf { referenceDevices(current).any { row -> row.address == address } }
+            ?: throw IOException("请先连接来源设备。")
+        val target = api(link)
+        val response = try {
+            read(target)
+        } catch (error: NaroHttpError) {
+            if (error.status != 401 && (error.status != 404 || target.paired)) throw error
+            val clientId = prefs.getString("client:$address", null) ?: throw error
+            renewAuthorized(target, link, clientId)
+            read(target)
+        }
+        currentCoroutineContext().ensureActive()
+        if (account !== session || client !== current) throw CancellationException()
+        return target to response
+    }
+
     private fun relayApi(origin: String, auth: JSONObject? = null) =
         NaroApi(
             requireNotNull(PairingLink.parse(origin)),
@@ -519,21 +556,7 @@ class DeviceDirectory(context: Context) {
             val clientId = prefs.getString("client:${link.address}", null)
             if (clientId != null && allowedAccount(link.address)) {
                 try {
-                    val ch = api.post("/auth/renew/challenge", json("client_id" to clientId))
-                    val proof =
-                        vault.sign(
-                            "naro-renew-v2\u0000${link.deviceId}\u0000$clientId\u0000${ch.getString("challenge_nonce")}"
-                                .toByteArray()
-                        )
-                    val res =
-                        api.post(
-                            "/auth/renew",
-                            json(
-                                "client_id" to clientId,
-                                "challenge_id" to ch.getString("challenge_id"),
-                                "signature" to proof,
-                            ),
-                        )
+                    val res = renewAuthorized(api, link, clientId)
                     choose(api, res.optString("name", name), clientId, res.optBoolean("owned", known?.owned ?: true))
                     return
                 } catch (e: NaroHttpError) {
@@ -607,6 +630,20 @@ class DeviceDirectory(context: Context) {
 
     fun cancelPairing() {
         pairingJob?.cancel()
+    }
+
+    private suspend fun renewAuthorized(api: NaroApi, link: PairingLink, clientId: String): JSONObject {
+        val challenge = api.post("/auth/renew/challenge", json("client_id" to clientId))
+        val nonce = challenge.getString("challenge_nonce")
+        val proof = vault.sign("naro-renew-v2\u0000${link.deviceId}\u0000$clientId\u0000$nonce".toByteArray())
+        return api.post(
+            "/auth/renew",
+            json(
+                "client_id" to clientId,
+                "challenge_id" to challenge.getString("challenge_id"),
+                "signature" to proof,
+            ),
+        )
     }
 
     fun disconnect(onDone: () -> Unit = {}) {

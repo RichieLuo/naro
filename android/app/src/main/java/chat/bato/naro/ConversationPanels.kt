@@ -389,41 +389,114 @@ internal fun ChatDestination(s: ChatState, dismiss: () -> Unit) {
 }
 
 @Composable
-internal fun ChatReferencePicker(s: ChatState, dismiss: () -> Unit, choose: (ChatReference) -> Unit) {
+internal fun ChatReferencePicker(
+    s: ChatState,
+    directory: DeviceDirectory?,
+    dismiss: () -> Unit,
+    choose: (ChatReference) -> Unit,
+) {
     val palette = NaroTheme.colors
+    val scope = rememberCoroutineScope()
+    val devices = directory?.referenceDevices(s.api).orEmpty()
+    var address by remember(s.api.address) { mutableStateOf(s.api.address) }
+    val sameDevice = address == s.api.address
+    val sourceId = PairingLink.parse(address)?.deviceId.orEmpty()
     var search by remember { mutableStateOf("") }
-    var rows by remember { mutableStateOf<List<JSONObject>?>(null) }
-    var warning by remember { mutableStateOf("") }
-    LaunchedEffect(s) {
+    var rows by remember(address) { mutableStateOf<List<JSONObject>?>(null) }
+    var warning by remember(address) { mutableStateOf("") }
+    var linking by remember(address) { mutableStateOf(false) }
+    val expanded = remember(address) { mutableStateMapOf<String, Boolean>() }
+    val term = search.trim()
+    val searchExpanded = remember(address, term) { mutableStateMapOf<String, Boolean>() }
+    LaunchedEffect(s, address) {
         try {
-            rows = s.api.get("/api/conversation-references").rows("items")
+            val path = "/api/conversation-references"
+            rows = (if (sameDevice) s.api.get(path) else requireNotNull(directory).requestReference(address, path).second)
+                .rows("items")
         } catch (error: Exception) {
             warning = if (error is NaroHttpError && error.status == 404) {
                 "电脑端版本暂不支持引用会话。"
             } else chatFailure(error)
         }
     }
-    val term = search.trim()
     val options = rows.orEmpty().filter { row ->
         val id = row.s("id")
-        id.isNotEmpty() && id != s.id && s.references.none { it.id == id } &&
+        id.isNotEmpty() && (!sameDevice || id != s.id) &&
+            s.references.none { if (sameDevice) it.id == id else it.deviceId == sourceId && it.conversationId == id } &&
             (row.s("title").contains(term, ignoreCase = true) || row.s("project").contains(term, ignoreCase = true))
     }
+    val groups = options.groupBy { it.s("project_id").ifEmpty { it.s("project") } }.entries
+        .sortedBy { if (sameDevice && it.key == s.project) 0 else 1 }
     ChatSheet(tr("引用会话"), dismiss) {
+        if (devices.size > 1) {
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                devices.forEach { device ->
+                    FilterChip(
+                        selected = device.address == address,
+                        onClick = { address = device.address },
+                        label = { ChatLabel(device.name.ifBlank { tr("设备 {id}").replace("{id}",
+                            PairingLink.parse(device.address)?.deviceId.orEmpty().take(6)) }, 13, lines = 1) },
+                        enabled = !linking,
+                    )
+                }
+            }
+        }
         OutlinedTextField(
             search, { search = it },
             Modifier.fillMaxWidth().testTag("conversation.referenceSearch"),
             label = { Text(tr("搜索会话或项目")) },
             singleLine = true,
         )
+        if (warning.isNotEmpty()) ChatLabel(tr(warning), 14, color = palette.danger)
         when {
-            warning.isNotEmpty() -> ChatLabel(tr(warning), 14, color = palette.danger)
-            rows == null -> ChatLabel(tr("正在加载会话…"), 14, color = palette.muted)
-            options.isEmpty() -> ChatLabel(tr("没有可引用的会话"), 14, color = palette.muted)
-            else -> LazyColumn(Modifier.fillMaxWidth().heightIn(max = 380.dp)) {
-                items(options, key = { it.s("id") }) { row ->
-                    ChatChoice(row.s("title"), sub = row.s("project"), engine = row.s("provider")) {
-                        choose(ChatReference(row.s("id"), row.s("title")))
+            linking -> ChatLabel(tr("正在添加会话引用…"), 14, color = palette.muted)
+            rows == null && warning.isEmpty() -> ChatLabel(tr("正在加载会话…"), 14, color = palette.muted)
+            groups.isEmpty() && warning.isEmpty() -> ChatLabel(tr(if (term.isEmpty()) "没有可引用的会话" else "没有匹配的会话"), 14, color = palette.muted)
+            groups.isNotEmpty() -> LazyColumn(Modifier.fillMaxWidth().heightIn(min = 285.dp, max = 415.dp)) {
+                groups.forEachIndexed { index, (id, candidates) ->
+                    val expansion = if (term.isEmpty()) expanded else searchExpanded
+                    val open = expansion[id] ?: (term.isNotEmpty() || index == 0)
+                    item(key = "project:$id") {
+                        Row(
+                            Modifier.fillMaxWidth().heightIn(min = 44.dp).clip(RoundedCornerShape(8.dp))
+                                .clickable { expansion[id] = !open }.padding(horizontal = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            ChatIcon(if (open) "down" else "right", palette.muted)
+                            ChatLabel(candidates.first().s("project"), 13, true, modifier = Modifier.weight(1f).padding(horizontal = 8.dp), lines = 1)
+                            ChatLabel(candidates.size.toString(), 12, color = palette.muted)
+                        }
+                    }
+                    if (open) items(candidates, key = { "reference:" + it.s("id") }) { row ->
+                        val reference = ChatReference.from(row) ?: return@items
+                        ChatChoice(reference.title.ifBlank { tr("未命名会话") }, engine = row.s("provider")) {
+                            if (sameDevice) {
+                                choose(reference)
+                            } else if (!linking) {
+                                linking = true
+                                warning = ""
+                                scope.launch {
+                                    try {
+                                        val destination = s.api.get("/api/conversation-references/context").getString("device_id")
+                                        val (_, auth) = requireNotNull(directory).requestReference(address,
+                                            "/api/conversation-references/${segmentChat(reference.id)}/grant",
+                                            chatJson("destination_device_id" to destination))
+                                        val result = s.api.post("/api/conversation-references/link",
+                                            chatJson("device_id" to sourceId, "grant" to auth.getString("grant")))
+                                        val linked = ChatReference.from(result)
+                                            ?: throw java.io.IOException(unavailableConversationReference)
+                                        choose(linked)
+                                    } catch (error: Exception) {
+                                        warning = chatFailure(error)
+                                    } finally {
+                                        linking = false
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }

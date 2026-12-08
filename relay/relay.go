@@ -41,18 +41,19 @@ const (
 )
 
 type command struct {
-	ID           string          `json:"id"`
-	Method       string          `json:"method"`
-	Path         string          `json:"path"`
-	Origin       string          `json:"origin,omitempty"`
-	ContentType  string          `json:"content_type,omitempty"`
-	Cookie       string          `json:"cookie,omitempty"`
-	UserID       string          `json:"user_id,omitempty"`
-	UserProvider string          `json:"user_provider,omitempty"`
-	ShareToken   string          `json:"share_token,omitempty"`
-	Body         json.RawMessage `json:"body,omitempty"`
-	Stream       bool            `json:"stream,omitempty"`
-	RequestPool  requestPool     `json:"request_pool,omitempty"`
+	ID            string          `json:"id"`
+	Method        string          `json:"method"`
+	Path          string          `json:"path"`
+	Origin        string          `json:"origin,omitempty"`
+	ContentType   string          `json:"content_type,omitempty"`
+	Cookie        string          `json:"cookie,omitempty"`
+	UserID        string          `json:"user_id,omitempty"`
+	UserProvider  string          `json:"user_provider,omitempty"`
+	ShareToken    string          `json:"share_token,omitempty"`
+	ReferencePeer bool            `json:"reference_peer,omitempty"`
+	Body          json.RawMessage `json:"body,omitempty"`
+	Stream        bool            `json:"stream,omitempty"`
+	RequestPool   requestPool     `json:"request_pool,omitempty"`
 }
 
 type waiting struct {
@@ -323,6 +324,9 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	case path == "/api/account" || strings.HasPrefix(path, "/api/account/"):
 		w.Header().Set("Cache-Control", "no-store")
 		r.handleAccount(w, req)
+	case path == referenceRelayPath:
+		w.Header().Set("Cache-Control", "no-store")
+		r.readReferenceLink(w, req)
 	case req.URL.EscapedPath() == shareEventsPath:
 		r.shareEvents(w, req)
 	case req.URL.EscapedPath() == "/share/":
@@ -760,6 +764,11 @@ func (r *relay) browser(w http.ResponseWriter, req *http.Request, deviceID, scop
 		fail(w, http.StatusForbidden, "此操作仅允许在目标电脑本机执行")
 		return
 	}
+	if req.URL.Path == prefix+referencePeerPath {
+		observation.result(http.StatusNotFound, "rejected")
+		http.NotFound(w, req)
+		return
+	}
 
 	ws := target.currentWS()
 	if ws == nil {
@@ -1113,8 +1122,8 @@ func (r *relay) static(w http.ResponseWriter, req *http.Request, name string) {
 		"theme.js": "text/javascript; charset=utf-8", "qr-worker.js": "text/javascript; charset=utf-8", "vendor/jsqr.js": "text/javascript; charset=utf-8",
 		"vendor/liquid-glass.css": "text/css; charset=utf-8",
 		"vendor/liquid-glass.js":  "text/javascript; charset=utf-8",
-		"i18n.json":            "application/json; charset=utf-8",
-		"manifest.webmanifest": "application/manifest+json", "sw.js": "text/javascript; charset=utf-8",
+		"i18n.json":               "application/json; charset=utf-8",
+		"manifest.webmanifest":    "application/manifest+json", "sw.js": "text/javascript; charset=utf-8",
 		"icons/180.png": "image/png", "icons/192.png": "image/png", "icons/512.png": "image/png",
 		"icons/brand-dark.png": "image/png",
 		"providers/claude.png": "image/png", "providers/openai.png": "image/png", "providers/antigravity.png": "image/png", "providers/grok.png": "image/png",

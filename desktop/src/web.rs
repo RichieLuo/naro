@@ -1,4 +1,5 @@
 pub mod auth;
+pub(crate) mod reference_links;
 mod browser;
 mod remote;
 mod reply;
@@ -34,6 +35,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     net::{Ipv4Addr, SocketAddrV4, TcpListener},
+    path::PathBuf,
     sync::Arc,
     time::Duration,
 };
@@ -139,6 +141,7 @@ impl Gateway {
             format!("{local}/api/local/orchestration-tools"),
         )?;
         service.set_orchestrator(orchestrator.downgrade());
+        service.set_reference_network(reference_links::ReferenceNetwork::new(auth.clone(), remote.clone()));
         let web = Web {
             service,
             orchestrator,
@@ -614,6 +617,10 @@ fn routes(web: Web) -> Router {
         .route("/api/conversations", get(list_conversations))
         .route("/api/conversations/search", get(search_conversations))
         .route("/api/conversation-references", get(reference_candidates))
+        .route("/api/conversation-references/context", get(reference_links::context))
+        .route("/api/conversation-references/link", post(reference_links::link))
+        .route("/api/conversation-references/{id}/grant", post(reference_links::grant))
+        .route(reference_links::PEER_PATH, post(reference_links::peer))
         .route("/api/conversation-references/{id}", get(reference_target))
         .route(
             "/api/conversations/{id}/share",
@@ -845,6 +852,17 @@ async fn guard(State(web): State<Web>, mut request: Request, next: Next) -> Resp
             .into_response();
     };
     let method = request.method();
+    if request.uri().path() == reference_links::PEER_PATH {
+        let from_relay = !is_local_host
+            && request.headers().get(remote::BRIDGE_SECRET_HEADER)
+                .and_then(|value| value.to_str().ok()) == Some(web.bridge_secret.as_str());
+        if !from_relay || !request.headers().contains_key(reference_links::PEER_HEADER) || *method != Method::POST {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        let mut response = next.run(request).await;
+        response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return response;
+    }
     if method != Method::GET
         && method != Method::HEAD
         && request
@@ -1310,17 +1328,22 @@ async fn list_projects(
 
 #[derive(Deserialize)]
 struct CreateProjectRequest {
-    path: String,
+    path: Option<PathBuf>,
     name: Option<String>,
+    #[serde(default)]
+    roots: Vec<PathBuf>,
 }
 
 async fn create_project(
     State(web): State<Web>,
     Json(req): Json<CreateProjectRequest>,
 ) -> Result<Json<NaroProject>, ApiError> {
-    blocking(move || {
-        web.service
-            .ensure_project(std::path::Path::new(&req.path), req.name.as_deref())
+    blocking(move || match req.path {
+        Some(path) if req.roots.is_empty() => {
+            web.service.ensure_project(&path, req.name.as_deref())
+        }
+        Some(_) => Err("请选择一种方式提供项目文件夹".into()),
+        None => web.service.create_project(req.name.as_deref().unwrap_or_default(), &req.roots),
     })
     .await
 }

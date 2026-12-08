@@ -615,6 +615,7 @@ mod tests {
             id: "repo".into(),
             name: "Release".into(),
             root_path: "/work/release".into(),
+            managed_workspace: false,
             extra_roots: Vec::new(),
             pinned: false,
             archived: false,
@@ -881,11 +882,8 @@ impl Desktop {
                             && Icon::Plus
                                 .button(ui, language.text("添加项目"), palette.muted)
                                 .clicked()
-                            && let Some(path) = rfd::FileDialog::new()
-                                .set_title(language.text("选择项目目录"))
-                                .pick_folder()
                         {
-                            self.add_project(ctx, path);
+                            self.open_action(ActionBody::CreateProject(ProjectDraft::default()));
                         }
                     });
                 });
@@ -1261,9 +1259,6 @@ impl Desktop {
         let mut pin_change = None;
         let mut open_dialog: Option<ActionBody> = None;
 
-        let scroll = &mut ui.spacing_mut().scroll;
-        scroll.active_handle_opacity = 0.20;
-        scroll.interact_handle_opacity = 0.35;
         let viewport_top = ui.available_rect_before_wrap().top();
         egui::ScrollArea::vertical()
             .scroll_source(SCROLL_SOURCE)
@@ -1604,7 +1599,13 @@ impl Desktop {
                                 let header = header.response;
                                 let mut tooltip = project.as_ref().map_or_else(
                                     || project_label.clone(),
-                                    |project| project.root_path.display().to_string(),
+                                    |project| {
+                                        if project.managed_workspace {
+                                            project_label.clone()
+                                        } else {
+                                            project.root_path.display().to_string()
+                                        }
+                                    },
                                 );
                                 if pinned || project_running {
                                     let mut accessible_label = if project_running {
@@ -1689,12 +1690,15 @@ impl Desktop {
                                 if ui.button(language.text("编辑项目")).clicked() {
                                     open_dialog = Some(ActionBody::EditProject {
                                         project_id: project.id.clone(),
-                                        name: project.name.clone(),
-                                        roots: std::iter::once(project.root_path.clone())
-                                            .chain(project.extra_roots.iter().cloned())
-                                            .collect(),
-                                        input: String::new(),
-                                        picking: None,
+                                        draft: ProjectDraft {
+                                            name: project.name.clone(),
+                                            roots: (!project.managed_workspace)
+                                                .then(|| project.root_path.clone())
+                                                .into_iter()
+                                                .chain(project.extra_roots.iter().cloned())
+                                                .collect(),
+                                            ..Default::default()
+                                        },
                                         conversation_count: row_count,
                                     });
                                     ui.close();

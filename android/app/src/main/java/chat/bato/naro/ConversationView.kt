@@ -165,6 +165,8 @@ fun ConversationScreen(
     visible: Boolean = true,
     draftEpoch: Int = 0,
     showLatestRevision: Int = 0,
+    directory: DeviceDirectory? = null,
+    onDeviceSession: (NaroApi, ConversationTarget) -> Unit = { _, _ -> },
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -231,26 +233,38 @@ fun ConversationScreen(
         }
         var panel by remember { mutableStateOf("") }
         var sheet by remember { mutableStateOf("") }
-        var referenceToOpen by remember { mutableStateOf<String?>(null) }
+        var referenceToOpen by remember { mutableStateOf<ChatReference?>(null) }
         val unavailableReferences = remember { mutableStateListOf<String>() }
         LaunchedEffect(referenceToOpen) {
-            val id = referenceToOpen ?: return@LaunchedEffect
+            val reference = referenceToOpen ?: return@LaunchedEffect
+            val id = reference.conversationId.ifEmpty { reference.id }
             try {
-                val target = SideSession.from(api.get("/api/conversation-references/${segmentChat(id)}"))?.target
-                if (target?.id == id) latestSession(target)
-                else {
-                    unavailableReferences += id
+                val address = if (reference.deviceId.isEmpty()) api.address else {
+                    directory?.referenceDevices(api)?.firstOrNull {
+                        PairingLink.parse(it.address)?.deviceId == reference.deviceId
+                    }?.address
+                        ?: throw java.io.IOException("请先连接来源设备。")
+                }
+                val path = "/api/conversation-references/${segmentChat(id)}"
+                val (source, data) = if (address == api.address) api to api.get(path)
+                    else requireNotNull(directory).requestReference(address, path)
+                val target = SideSession.from(data)?.target
+                if (target?.id == id) {
+                    if (source.address == api.address) latestSession(target)
+                    else onDeviceSession(source, target)
+                } else {
+                    unavailableReferences += reference.id
                     state.notice = unavailableConversationReference
                 }
             } catch (error: Exception) {
                 if (error is NaroHttpError && error.status in listOf(404, 410)) {
-                    unavailableReferences += id
+                    unavailableReferences += reference.id
                     state.notice = unavailableConversationReference
                 } else {
                     state.notice = chatFailure(error)
                 }
             } finally {
-                if (referenceToOpen == id) referenceToOpen = null
+                if (referenceToOpen == reference) referenceToOpen = null
             }
         }
         var gallery by remember { mutableStateOf<Pair<List<ChatImage>, Int>?>(null) }
@@ -486,7 +500,7 @@ fun ConversationScreen(
                     ) {
                         item(key = "run-status") {
                             Column(Modifier.fillMaxWidth().heightIn(min = 1.dp)) {
-                                ChatRunStatus(state, sendMode, { show(it) }, unavailableReferences) { referenceToOpen = it.id }
+                                ChatRunStatus(state, sendMode, { show(it) }, unavailableReferences) { referenceToOpen = it }
                                 if (state.previewModelChange) {
                                     ChatTurnModel(state.provider, state.selectedModel)
                                         .changeFrom(recordedModel, state.catalogs)?.let { ChatModelChangeNotice(it) }
@@ -520,7 +534,7 @@ fun ConversationScreen(
                                         state.restoreDraft(failed.draft)
                                     },
                                     unavailableReferences = unavailableReferences,
-                                    onReference = { referenceToOpen = it.id },
+                                    onReference = { referenceToOpen = it },
                                 )
                             }
                         }
@@ -837,7 +851,7 @@ fun ConversationScreen(
             }
         }
         when (sheet) {
-            "references" -> ChatReferencePicker(state, dismiss = { sheet = "" }) { reference ->
+            "references" -> ChatReferencePicker(state, directory, dismiss = { sheet = "" }) { reference ->
                 if (state.references.size < maxConversationReferences) state.references += reference
                 sheet = ""
             }

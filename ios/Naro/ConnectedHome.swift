@@ -81,7 +81,7 @@ struct ConnectedHome: View {
 
     var body: some View {
         ConversationView(
-            model: conversation, inventory: inventory, target: target, running: inventory.running, pendingBehavior: pendingBehavior,
+            model: conversation, directory: directory, inventory: inventory, target: target, running: inventory.running, pendingBehavior: pendingBehavior,
             staged: $staged, refreshRevision: refreshRevision,
             showLatestRevision: showLatestRevision,
             destination: destination,
@@ -97,7 +97,13 @@ struct ConnectedHome: View {
                     projectID: session["project_id"].optionalString ?? effective.projectID
                 ))
             },
-            onOpenReference: select,
+            onOpenReference: { source, choice in
+                if source.address == client.address {
+                    select(choice)
+                } else {
+                    directory.openReference(choice, on: source)
+                }
+            },
             onContext: { context = $0 }
         )
         .id(target.id)
@@ -157,6 +163,11 @@ struct ConnectedHome: View {
         .tint(palette.accent)
         .onAppear {
             if directory.openingSessionsFor == client.address { directory.openingSessionsFor = nil }
+            if let reference = directory.openingReference, reference.address == client.address {
+                directory.openingReference = nil
+                setSidebar(open: false)
+                select(reference.choice)
+            }
         }
         .onDisappear {
             guard let scope = pairingScope, scope == client.historyCacheScope, client.paired,

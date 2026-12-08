@@ -323,6 +323,10 @@ impl Auth {
             .into()
     }
 
+    pub(super) fn sign_reference_claim(&self, encoded: &str) -> Hmac<Sha256> {
+        self.mac(&format!("naro-reference-claim:v1\0{encoded}"))
+    }
+
     pub fn device_id(&self) -> String {
         let key = self.relay_device_key();
         let digest = Sha256::digest(key);

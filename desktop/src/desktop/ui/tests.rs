@@ -7,10 +7,10 @@ fn reference_surfaces_keep_click_targets_separate() {
     use crate::service::references::{ONLY_REFERENCE_PROMPT, ReferenceCandidate};
     let ctx = egui::Context::default();
     setup(&ctx);
-    let reference = ConversationReference {
-        id: "source".into(),
-        title: "Review the previous implementation and final rollout details".repeat(4),
-    };
+    let reference = ConversationReference::local(
+        "source".into(),
+        "Review the previous implementation and final rollout details".repeat(4),
+    );
     let candidate = ReferenceCandidate {
         reference: reference.clone(),
         project: "Referenced project".into(),
@@ -119,10 +119,7 @@ fn reference_picker_focuses_search_and_fits_a_narrow_panel() {
 fn reference_picker_places_the_current_project_first_and_keeps_project_identity() {
     use crate::service::references::ReferenceCandidate;
     let candidate = |id: &str, project_id: &str, project: &str, title: &str| ReferenceCandidate {
-        reference: ConversationReference {
-            id: id.into(),
-            title: title.into(),
-        },
+        reference: ConversationReference::local(id.into(), title.into()),
         project_id: project_id.into(),
         project: project.into(),
         provider: Provider::Codex,
@@ -174,10 +171,7 @@ fn reference_picker_keeps_room_for_results_with_few_matches() {
     setup(&ctx);
     let mut picker = ReferencePicker::new(uuid::Uuid::new_v4());
     picker.result = Some(Ok(vec![ReferenceCandidate {
-        reference: ConversationReference {
-            id: "source".into(),
-            title: "Result from this project".into(),
-        },
+        reference: ConversationReference::local("source".into(), "Result from this project".into()),
         project_id: "here".into(),
         project: "Workspace".into(),
         provider: Provider::Codex,
@@ -224,10 +218,7 @@ fn reference_picker_toggles_project_rows_and_keeps_browse_state_during_search() 
     ]
     .into_iter()
     .map(|(id, project, title)| ReferenceCandidate {
-        reference: ConversationReference {
-            id: format!("{id}-conversation"),
-            title: title.into(),
-        },
+        reference: ConversationReference::local(format!("{id}-conversation"), title.into()),
         project_id: id.into(),
         project: project.into(),
         provider: Provider::Codex,

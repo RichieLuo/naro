@@ -19,7 +19,7 @@ use crate::{
         PermissionTarget, ProjectPatch, RunSummary, SessionAttention, Snapshot,
         WorkspaceSnapshot, references::{ReferenceCandidate, ReferenceCandidates},
     },
-    web,
+    web::{self, reference_links::{ReferenceContext, ReferenceLinkRequest}},
 };
 use reqwest::{
     Method, StatusCode, Url,
@@ -387,14 +387,34 @@ impl RemoteClient {
         read_json(check_response(response)?).map(Some)
     }
 
-    pub fn ensure_project(
+    pub fn reference_context(&self) -> Result<ReferenceContext, String> {
+        read_json(send_with_access_status(self.get(&["conversation-references", "context"]))?)
+    }
+
+    pub fn issue_reference_grant(&self, id: &str, destination: &str) -> Result<String, String> {
+        #[derive(Deserialize)]
+        struct Grant {
+            grant: String,
+        }
+        let response = self.post(
+            &["conversation-references", id, "grant"],
+            &json!({"destination_device_id": destination}),
+        )?;
+        Ok(read_json::<Grant>(response)?.grant)
+    }
+
+    pub fn link_remote_reference(&self, request: ReferenceLinkRequest) -> Result<ConversationReference, String> {
+        read_json(self.post(&["conversation-references", "link"], &request)?)
+    }
+
+    pub fn create_project(
         &self,
-        path: &std::path::Path,
-        name: Option<&str>,
+        name: &str,
+        roots: &[std::path::PathBuf],
     ) -> Result<NaroProject, String> {
         read_json(self.post(
             &["projects"],
-            &json!({"path": path.to_string_lossy(), "name": name}),
+            &json!({"name": name, "roots": roots}),
         )?)
     }
 

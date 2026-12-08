@@ -60,7 +60,7 @@ class MainActivity : ComponentActivity() {
         get() = (application as NaroApplication).directory
 
     private var devicesRequested by mutableStateOf(false)
-    private var notificationTarget by mutableStateOf<Pair<String, ConversationTarget>?>(null)
+    private var deviceConversationTarget by mutableStateOf<Pair<String, ConversationTarget>?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -134,13 +134,13 @@ class MainActivity : ComponentActivity() {
                                 devicesRequested = false
                             }
                         }
-                        LaunchedEffect(notificationTarget, api) {
-                            notificationTarget?.let { (scope, selected) ->
+                        LaunchedEffect(deviceConversationTarget, api) {
+                            deviceConversationTarget?.let { (scope, selected) ->
                                 if (scope == api?.cacheScope) {
                                     route = ""
                                     sidebarOpen = false
                                     target = selected
-                                    notificationTarget = null
+                                    deviceConversationTarget = null
                                 }
                             }
                         }
@@ -239,6 +239,12 @@ class MainActivity : ComponentActivity() {
                                                 visible = route.isEmpty() && !sidebarOpen && foreground,
                                                 draftEpoch = draftEpoch,
                                                 showLatestRevision = showLatestRevision,
+                                                directory = directory,
+                                                onDeviceSession = { source, selected ->
+                                                    focus.clearFocus()
+                                                    deviceConversationTarget = source.cacheScope to selected
+                                                    directory.selectClient(source)
+                                                },
                                             )
                                         }
                                     }
@@ -289,7 +295,7 @@ class MainActivity : ComponentActivity() {
             val api = directory.clientForScope(scope) ?: return
             val provider = intent.getStringExtra("provider") ?: return
             val run = intent.getStringExtra("run") ?: return
-            notificationTarget =
+            deviceConversationTarget =
                 scope to
                     ConversationTarget(
                         provider,

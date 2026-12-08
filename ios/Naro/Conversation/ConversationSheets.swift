@@ -4,48 +4,122 @@ struct ConversationReferencePicker: View {
     @Environment(\.naroLanguage) private var language
     @Environment(\.dismiss) private var dismiss
     let client: NaroClient
-    let excluding: Set<String>
+    let directory: DeviceDirectory
+    let currentID: String?
+    let currentProject: String?
+    let attached: [ConversationReference]
     let onChoose: (ConversationReference) -> Void
     @State private var query = ""
+    @State private var source: URL?
     @State private var candidates: [JSON]?
     @State private var warning: String?
+    @State private var picking: ConversationReference?
+    @State private var expanded: [String: Bool] = [:]
+    @State private var searchExpanded: [String: Bool] = [:]
+
+    private var address: URL { source ?? client.address }
+    private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private struct Group: Identifiable {
+        let id: String
+        let name: String
+        let rows: [JSON]
+    }
+
+    private var groups: [Group] {
+        let sameDevice = address == client.address
+        let visible = (candidates ?? []).filter { item in
+            let id = item["id"].string
+            return !id.isEmpty && (!sameDevice || id != currentID)
+                && !attached.contains { reference in
+                    sameDevice ? reference.id == id :
+                        reference.deviceID == address.lastPathComponent && reference.conversationID == id
+                }
+                && (term.isEmpty || item["title"].string.localizedCaseInsensitiveContains(term)
+                    || item["project"].string.localizedCaseInsensitiveContains(term))
+        }
+        func key(_ item: JSON) -> String { item["project_id"].optionalString ?? item["project"].string }
+        let byProject = Dictionary(grouping: visible, by: key)
+        var seen: Set<String> = []
+        var groups = visible.compactMap { item -> Group? in
+            let id = key(item)
+            guard seen.insert(id).inserted, let rows = byProject[id] else { return nil }
+            return Group(id: id, name: item["project"].string, rows: rows)
+        }
+        if sameDevice, let index = groups.firstIndex(where: { $0.id == currentProject }), index > 0 {
+            let current = groups.remove(at: index)
+            groups.insert(current, at: 0)
+        }
+        return groups
+    }
 
     var body: some View {
         NavigationStack {
-            let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-            let rows = (candidates ?? []).filter { item in
-                !excluding.contains(item["id"].string)
-                    && (term.isEmpty || item["title"].string.localizedCaseInsensitiveContains(term)
-                        || item["project"].string.localizedCaseInsensitiveContains(term))
-            }
+            let devices = directory.referenceDevices(for: client)
+            let groups = groups
             List {
+                if devices.count > 1 {
+                    ScrollView(.horizontal) {
+                        HStack(spacing: 8) {
+                            ForEach(devices) { device in
+                                Button {
+                                    if device.address != address {
+                                        source = device.address
+                                        candidates = nil
+                                    }
+                                } label: {
+                                    Text(device.title(language)).lineLimit(1).font(.subheadline)
+                                        .padding(.horizontal, 12).padding(.vertical, 8)
+                                        .background(.tint.opacity(device.address == address ? 0.18 : 0.06),
+                                                    in: RoundedRectangle(cornerRadius: 8))
+                                }
+                                .buttonStyle(.borderless)
+                                .accessibilityAddTraits(device.address == address ? .isSelected : [])
+                            }
+                        }
+                    }
+                    .scrollIndicators(.hidden)
+                    .disabled(picking != nil)
+                }
                 if let warning {
                     Text(language(warning)).foregroundStyle(.secondary)
-                } else if candidates == nil {
+                }
+                if picking != nil {
+                    ProgressView(language("正在添加会话引用…"))
+                } else if candidates == nil && warning == nil {
                     ProgressView(language("正在加载会话…"))
-                } else if rows.isEmpty {
-                    Text(language("没有可引用的会话")).foregroundStyle(.secondary)
+                } else if groups.isEmpty && warning == nil {
+                    Text(language(term.isEmpty ? "没有可引用的会话" : "没有匹配的会话")).foregroundStyle(.secondary)
                 } else {
-                    ForEach(rows.indices, id: \.self) { index in
-                        let row = rows[index]
-                        if let reference = ConversationReference(row) {
-                            Button {
-                                onChoose(reference)
-                            } label: {
-                                HStack(spacing: 10) {
-                                    ProviderLogo(provider: row["provider"].string, size: 20)
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text(reference.title).foregroundStyle(.primary).lineLimit(2)
-                                        Text(row["project"].string)
-                                            .font(.footnote).foregroundStyle(.secondary).lineLimit(1)
+                    ForEach(groups) { group in
+                        DisclosureGroup(isExpanded: Binding(
+                            get: { term.isEmpty ? expanded[group.id] ?? (group.id == groups.first?.id)
+                                : searchExpanded[group.id] ?? true },
+                            set: { if term.isEmpty { expanded[group.id] = $0 } else { searchExpanded[group.id] = $0 } }
+                        )) {
+                            ForEach(group.rows.compactMap { item in ConversationReference(item).map {
+                                ReferenceRow(reference: $0, provider: item["provider"].string)
+                            } }) { row in
+                                Button {
+                                    if address == client.address { onChoose(row.reference) }
+                                    else { picking = row.reference }
+                                } label: {
+                                    HStack(spacing: 10) {
+                                        ProviderLogo(provider: row.provider, size: 20)
+                                        Text(row.reference.title.isEmpty ? language("未命名会话") : row.reference.title)
+                                            .foregroundStyle(.primary).lineLimit(2)
                                     }
                                 }
+                                .buttonStyle(.borderless)
                             }
+                        } label: {
+                            Text(group.name).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
                         }
                     }
                 }
             }
             .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: language("搜索会话或项目"))
+            .onChange(of: query) { _, _ in searchExpanded = [:] }
             .navigationTitle(language("引用会话"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -53,9 +127,15 @@ struct ConversationReferencePicker: View {
                     Button(language("关闭")) { dismiss() }
                 }
             }
-            .task {
+            .task(id: address) {
+                candidates = nil
+                warning = nil
+                expanded = [:]
+                searchExpanded = [:]
                 do {
-                    candidates = try await client.request("/conversation-references")["items"].array
+                    let (_, data) = try await directory.requestReference(from: address, "/conversation-references")
+                    try Task.checkCancellation()
+                    candidates = data["items"].array
                 } catch {
                     if !Task.isCancelled {
                         warning = (error as? NaroProblem)?.status == 404
@@ -63,6 +143,42 @@ struct ConversationReferencePicker: View {
                     }
                 }
             }
+            .task(id: picking?.id) {
+                guard let reference = picking else { return }
+                await attach(reference, from: address)
+            }
+        }
+    }
+
+    private struct ReferenceRow: Identifiable {
+        let reference: ConversationReference
+        let provider: String
+        var id: String { reference.id }
+    }
+
+    private func attach(_ reference: ConversationReference, from address: URL) async {
+        warning = nil
+        defer { if picking == reference { picking = nil } }
+        do {
+            let identity = try await client.request("/conversation-references/context")
+            guard let destination = identity["device_id"].optionalString else {
+                throw NaroProblem("请先连接来源设备。")
+            }
+            let (_, authorization) = try await directory.requestReference(
+                from: address, "/conversation-references/\(NaroClient.segment(reference.id))/grant",
+                body: ["destination_device_id": .text(destination)]
+            )
+            guard let grant = authorization["grant"].optionalString else {
+                throw NaroProblem("会话引用授权已失效。")
+            }
+            let result = try await client.request("/conversation-references/link", body: [
+                "device_id": .text(address.lastPathComponent), "grant": .text(grant),
+            ])
+            try Task.checkCancellation()
+            guard let linked = ConversationReference(result) else { throw NaroProblem(ConversationReference.unavailable) }
+            onChoose(linked)
+        } catch {
+            if !Task.isCancelled { warning = error.localizedDescription }
         }
     }
 }

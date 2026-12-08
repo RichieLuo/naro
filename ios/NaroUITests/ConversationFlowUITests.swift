@@ -563,7 +563,16 @@ final class ConversationFlowUITests: XCTestCase {
         sidebar.tap()
         showSessionRow(fixture.target, in: app).tap()
         app.buttons["conversation.attach"].tap()
-        app.buttons["conversation.addReference"].tap()
+        let addReference = app.buttons["conversation.addReference"]
+        await fulfillment(of: [XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "hittable == true"), object: addReference
+        )], timeout: 8)
+        addReference.coordinate(withNormalizedOffset: CGVector(dx: 0.37, dy: 0.5)).tap()
+        XCTAssertTrue(app.navigationBars["引用会话"].waitForExistence(timeout: 8))
+        let search = app.searchFields.firstMatch
+        XCTAssertTrue(search.waitForExistence(timeout: 8))
+        search.tap()
+        search.typeText("Earlier")
         let source = app.staticTexts["Earlier conversation"]
         XCTAssertTrue(source.waitForExistence(timeout: 8))
         source.tap()

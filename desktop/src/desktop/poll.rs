@@ -450,23 +450,27 @@ impl Desktop {
                         picker.result = Some(result);
                     }
                 }
+                Update::ReferenceLinked(request, result) => {
+                    if let Some(picker) = &mut self.reference_picker
+                        && picker.request == request
+                    {
+                        match result {
+                            Ok(reference) => {
+                                self.view.references.push(reference);
+                                self.reference_picker = None;
+                                self.restore_composer_focus = true;
+                            }
+                            Err(error) => {
+                                picker.linking = false;
+                                picker.link_error = Some(error);
+                            }
+                        }
+                    }
+                }
                 Update::ReferenceTarget(epoch, id, result)
                     if epoch == self.epoch && self.reference_opening.as_ref() == Some(&id) =>
                 {
-                    self.reference_opening = None;
-                    match result {
-                        Ok(Some(target)) => {
-                            if self.view.id.is_some() && self.view.has_draft() && self.view.local_id.is_none() {
-                                self.view.local_id = Some(uuid::Uuid::new_v4());
-                            }
-                            self.open(ctx, target);
-                        }
-                        Ok(None) => {
-                            self.view.unavailable_references.insert(id);
-                            self.note = Some(crate::service::references::MISSING_REFERENCE.into());
-                        }
-                        Err(error) => self.note = Some(error),
-                    }
+                    self.finish_reference_open(ctx, id, result);
                 }
                 Update::Workspace(epoch, includes_archived, result)
                     if epoch == self.catalog_epoch =>
@@ -528,14 +532,32 @@ impl Desktop {
                         }
                     }
                 }
-                Update::ProjectAdded(result) => match result {
-                    Ok(project) => {
-                        self.folder = project.root_path.clone();
+                Update::ProjectAdded(serial, result) => {
+                    self.action_pending = false;
+                    if let Some(dialog) = &mut self.action_dialog
+                        && dialog.id == serial
+                    {
+                        dialog.pending = false;
+                        match result {
+                            Ok(project) => {
+                                self.action_dialog = None;
+                                let folder = project.root_path.clone();
+                                let id = project.id.clone();
+                                self.projects.retain(|existing| existing.id != id);
+                                self.projects.push(project);
+                                self.search.clear();
+                                self.refresh_inventory(ctx, true);
+                                self.new_view(ctx, Some(folder), Some(id));
+                                self.restore_composer_focus = true;
+                            }
+                            Err(error) => dialog.error = Some(error),
+                        }
+                    } else if let Err(error) = result {
+                        self.note = Some(error);
+                    } else {
                         self.refresh_inventory(ctx, true);
-                        self.new_view(ctx, Some(project.root_path), Some(project.id));
                     }
-                    Err(error) => self.note = Some(error),
-                },
+                }
                 Update::ProjectUpdated(serial, result) => {
                     self.action_pending = false;
                     if let Some(dialog) = &mut self.action_dialog
@@ -543,7 +565,16 @@ impl Desktop {
                     {
                         dialog.pending = false;
                         match result {
-                            Ok(_) => {
+                            Ok(project) => {
+                                if self.view.is_new()
+                                    && self.view.project_id.as_deref() == Some(project.id.as_str())
+                                    && self.folder != project.root_path
+                                    && self.project_by_id(&project.id)
+                                        .is_some_and(|previous| previous.root_path == self.folder)
+                                {
+                                    self.folder = project.root_path;
+                                    self.view.clear_startup_settings();
+                                }
                                 self.action_dialog = None;
                                 self.refresh_inventory(ctx, true);
                             }

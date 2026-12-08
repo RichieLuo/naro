@@ -303,6 +303,149 @@ async function pairingDetails(directory) {
   return {scope:"/devices/"+id,code};
 }
 
+async function verifyWebReference({first, second, phone, other, source, destination, sessionCookie, deleteSource}) {
+  const {chromium} = await import(pathToFileURL(path.resolve(process.env.PLAYWRIGHT_MODULE)).href);
+  const browser = await chromium.launch({channel: "chrome"});
+  try {
+    const context = await browser.newContext({serviceWorkers: "block", viewport: {width: 1280, height: 900}});
+    const cookie = (raw, scope) => {
+      const separator = raw.indexOf("=");
+      return {name: raw.slice(0, separator), value: raw.slice(separator + 1),
+        domain: new URL(phoneOrigin).hostname, path: scope, sameSite: "Strict"};
+    };
+    await context.addCookies([
+      cookie(sessionCookie, "/"), cookie(phone.deviceCookie(), first.scope + "/"),
+      cookie(other.deviceCookie(), second.scope + "/"),
+    ]);
+    await context.addInitScript(scopes => localStorage.setItem("narolink.devices", JSON.stringify({
+      [scopes[0]]: "第一台电脑", [scopes[1]]: "第二台电脑",
+    })), [first.scope + "/", second.scope + "/"]);
+    const page = await context.newPage();
+    const openDestination = async () => {
+      await page.goto(phoneOrigin + first.scope + "/");
+      await page.locator("#session-list").getByText(destination.title, {exact: true}).click();
+    };
+    await openDestination();
+    await page.locator("#compose-tools").click();
+    await page.locator("#draft-add-reference").click();
+    const picker = page.locator("#conversation-reference-picker");
+    await picker.waitFor();
+    assert.ok((await picker.boundingBox()).height >= 480);
+    await picker.getByRole("button", {name: "第二台电脑"}).click();
+    const group = picker.locator(".reference-project").first();
+    await group.locator("summary").click();
+    assert.equal(await group.evaluate(element => element.open), false);
+    await group.locator("summary").click();
+    await group.getByRole("button", {name: source.title}).click();
+    await page.locator(".draft-reference").getByText(source.title, {exact: true}).waitFor();
+    await page.locator("#prompt").fill("Keep this cross-device draft");
+    const card = page.locator(".conversation-reference-link").first();
+    assert.equal(await card.locator("small").textContent(), "第二台电脑");
+    await card.click();
+    await page.waitForURL(phoneOrigin + second.scope + "/");
+    await page.locator("#chat-title").getByText(source.title, {exact: true}).waitFor();
+    await page.goBack();
+    await page.locator("#chat-title").getByText(destination.title, {exact: true}).waitFor();
+    assert.equal(await page.locator("#prompt").inputValue(), "Keep this cross-device draft");
+    await deleteSource();
+    await card.click();
+    await page.locator("#composer-notice").getByText("引用的会话已删除或不可用。", {exact: true}).waitFor();
+    assert.equal(await card.isDisabled(), true);
+    assert.equal(new URL(page.url()).pathname, first.scope + "/");
+  } finally {
+    await browser.close();
+  }
+}
+
+async function verifyCrossDeviceReferences({first, second, desktop, otherDesktop, phone, other, bindings, sessionCookie, smallTurn}) {
+  // Reference a conversation on the other host through each host's existing pairing.
+  if (!smallTurn) {
+    await mkdir(path.join(otherRoot, "claude", "projects", "workspace"), {recursive: true});
+    const run = await json(other.post("/api/runs", {
+      provider: "claude", cwd: otherWorkspace, model: "model-two", prompt: "Small concurrent run",
+    }));
+    smallTurn = await waitFor(() => json(other.get("/api/runs/" + run.id)),
+      snapshot => snapshot.status !== "running", "reference fixture on the second host");
+    assert.equal(smallTurn.status, "complete", smallTurn.error);
+  }
+  const sourceId = smallTurn.conversation_id;
+  const sourcePath = "/api/conversation-references/" + sourceId;
+  const patchConversation = (scope, cookie, id, body) => fetch(phoneOrigin + scope + "/api/conversations/" + id, {
+    method: "PATCH", headers: {Origin: phoneOrigin, Cookie: cookie, "Content-Type": "application/json"},
+    body: JSON.stringify(body),
+  });
+  const source = await json(patchConversation(second.scope, other.cookie(), sourceId, {
+    title: "Previous remote work", archived: true,
+  }));
+  const destinationContext = await json(phone.get("/api/conversation-references/context"));
+  const grantRequest = {destination_device_id: destinationContext.device_id};
+  assert.equal((await client(phoneOrigin, second.scope, sessionCookie).post(sourcePath + "/grant", grantRequest)).status, 401);
+  const {grant} = await json(other.post(sourcePath + "/grant", grantRequest));
+  const deviceId = second.scope.split("/").at(-1);
+  const linkRequest = {device_id: deviceId, grant};
+  const reference = await json(phone.post("/api/conversation-references/link", linkRequest));
+  assert.match(reference.id, /^remote-/);
+  assert.equal(reference.conversation_id, sourceId);
+  assert.equal(reference.title, "Previous remote work");
+  assert.equal(reference.device_name, "第二台电脑");
+  assert.ok(!("grant" in reference));
+  assert.equal((await other.post("/api/conversation-references/peer", {
+    destination_device_id: destinationContext.device_id, grant,
+  })).status, 404);
+  const relayRead = (binding, body) => fetch(phoneOrigin + "/api/reference-link/read", {
+    method: "POST", headers: {"X-Naro-Device-Id": binding.device_id,
+      Authorization: "Bearer " + binding.relay_token, "Content-Type": "application/json"},
+    body: JSON.stringify(body),
+  });
+  const third = await json(fetch(phoneOrigin + "/api/account/devices/register", {
+    method: "POST", headers: {Origin: phoneOrigin, Cookie: sessionCookie, "Content-Type": "application/json"},
+    body: JSON.stringify({device_id: randomBytes(16).toString("hex"), name: "Unrelated test host"}),
+  }));
+  assert.equal((await relayRead(third, linkRequest)).status, 403);
+  assert.equal((await relayRead(bindings.get(desktop), {...linkRequest, grant: grant + "x"})).status, 403);
+  const newClient = client(phoneOrigin, first.scope, sessionCookie);
+  await newClient.pairRemote(desktop);
+  const referenceSend = {
+    provider: "claude", cwd: workspace, model: "model-two", prompt: "Inspect the conversation from the other Naro device",
+    conversation_reference_ids: [reference.id],
+  };
+  assert.equal((await newClient.post("/api/runs", referenceSend)).status, 400);
+  const referenceRun = await json(phone.post("/api/runs", referenceSend));
+  const referenceDone = await waitFor(() => json(phone.get("/api/runs/" + referenceRun.id)),
+    run => run.status !== "running", "optional read of the other Naro host");
+  assert.equal(referenceDone.status, "complete", referenceDone.error);
+  assert.equal(referenceDone.output, "Optional remote reference read succeeded");
+  assert.deepEqual(referenceDone.conversation_references, [reference]);
+  const destination = await json(patchConversation(first.scope, phone.cookie(), referenceRun.conversation_id, {
+    title: "Cross-device reference destination",
+  }));
+  await ok(await otherDesktop.post("/api/local/remote/unbind", {}));
+  await waitFor(() => json(other.get("/api/access")), access => !access.online, "reference source offline");
+  const offlineReference = await relayRead(bindings.get(desktop), linkRequest);
+  assert.equal(offlineReference.status, 503);
+  assert.equal((await offlineReference.json()).online, false);
+  await ok(await otherDesktop.post("/api/local/remote/bind", bindings.get(otherDesktop)));
+  await waitFor(() => json(other.get("/api/access")), access => access.online && access.paired, "reference source back online");
+  assert.equal((await json(relayRead(bindings.get(desktop), linkRequest))).conversation_id, sourceId);
+  const sourceClient = client(phoneOrigin, second.scope, sessionCookie);
+  const sourcePairing = await sourceClient.pairRemote(otherDesktop);
+  const scopedGrant = await json(sourceClient.post(sourcePath + "/grant", grantRequest));
+  const scopedLink = {device_id: deviceId, grant: scopedGrant.grant};
+  assert.equal((await json(relayRead(bindings.get(desktop), scopedLink))).conversation_id, sourceId);
+  await ok(await otherDesktop.post("/api/local/clients/" + sourcePairing.client_id + "/revoke", {}));
+  assert.equal((await relayRead(bindings.get(desktop), scopedLink)).status, 403);
+  assert.equal((await json(relayRead(bindings.get(desktop), linkRequest))).conversation_id, sourceId);
+  const deleteSource = () => other.get("/api/conversations/" + sourceId, {method: "DELETE", headers: {Origin: phoneOrigin}}).then(ok);
+  if (process.env.PLAYWRIGHT_MODULE) {
+    await verifyWebReference({first, second, phone, other, source, destination, sessionCookie, deleteSource});
+  } else {
+    await deleteSource();
+  }
+  assert.equal((await other.get(sourcePath)).status, 404);
+  assert.equal((await relayRead(bindings.get(desktop), linkRequest)).status, 404);
+  console.log("references: cross-device pairing, optional scoped read, offline recovery, revocation and deletion verified");
+}
+
 function noisePNG(width, height) {
   const chunk = (type, data) => {
     const result = Buffer.alloc(12 + data.length);
@@ -334,7 +477,7 @@ function noisePNG(width, height) {
   ]);
 }
 
-try {
+await (async function verify() {
   // Sign in via mock GitHub OAuth on the relay
   await waitFor(() => fetch(phoneOrigin + "/api/privacy"), r => r.ok, "Go relay ready");
   const oauthStart = await fetch(phoneOrigin + "/api/auth/login/github", {redirect:"manual"});
@@ -409,6 +552,10 @@ try {
   assert.equal((await phone.post("/api/pair",{code:"00000000"},"https://foreign.invalid")).status,403);
   assert.equal((await phone.pairRemote(desktop)).name,"第一台电脑");
   assert.equal((await other.pairRemote(otherDesktop)).name,"第二台电脑");
+  if (process.env.NARO_E2E_REFERENCES_ONLY === "1") {
+    await verifyCrossDeviceReferences({first, second, desktop, otherDesktop, phone, other, bindings, sessionCookie});
+    return;
+  }
   assert.equal(await json(phone.get(permissions)),null);
   await ok(await phone.post(permissions,{session_id:id,permission_mode:"full-access"}));
   await ok(await desktop.post(permissions,{session_id:sharedSessionId,permission_mode:"approve-for-me"}));
@@ -1265,6 +1412,8 @@ try {
     snapshot => snapshot.status === "complete", "chat with an invalid model title");
   assert.equal(withoutTitle.title,fallbackPrompt);
 
+  await verifyCrossDeviceReferences({first, second, desktop, otherDesktop, phone, other, bindings, sessionCookie, smallTurn});
+
   const reloadPort = await reservePort();
   launch(exe,["--web-only"],{
     ...desktopEnv,NAROLINK_PORT:String(reloadPort),NAROLINK_RELAY_URL:"",NAROLINK_RELAY_TOKEN:"",
@@ -1290,7 +1439,7 @@ try {
   console.log("codex: project assignment and slow session startup through Go relay verified");
   console.log("permissions: per-session selection, engine default, device isolation, and persistence verified");
   console.log("titles: all three engines, delayed completion, shared views, persistence and fallback verified");
-} finally {
+})().finally(async () => {
   idpServer.close();
   await Promise.all(children.map(async child => {
     if (child.exitCode !== null) return;
@@ -1301,4 +1450,4 @@ try {
   if (path.dirname(path.resolve(root)) === path.resolve(os.tmpdir()) && path.basename(root).startsWith("narolink-e2e-")) {
     await rm(root,{recursive:true,force:true,maxRetries:3,retryDelay:100}).catch(() => {});
   }
-}
+});

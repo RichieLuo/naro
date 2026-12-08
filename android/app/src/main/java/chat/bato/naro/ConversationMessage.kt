@@ -221,7 +221,7 @@ internal fun ChatReferenceLink(reference: ChatReference, unavailable: Boolean, o
     val label = tr("打开引用的会话 {name}").replace("{name}", reference.title)
     val status = tr(unavailableConversationReference)
     Row(
-        Modifier.widthIn(max = 280.dp)
+        Modifier.widthIn(min = 200.dp, max = 310.dp).heightIn(min = 52.dp)
             .clip(RoundedCornerShape(12.dp)).background(palette.soft)
             .clickable(enabled = !unavailable, role = Role.Button, onClick = open)
             .testTag("conversation.reference.${reference.id}")
@@ -230,11 +230,15 @@ internal fun ChatReferenceLink(reference: ChatReference, unavailable: Boolean, o
                 if (unavailable) stateDescription = status
             }
             .padding(horizontal = 11.dp, vertical = 9.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         val ink = if (unavailable) palette.muted else palette.accent
-        ChatLabel(reference.title, 13, color = ink, modifier = Modifier.weight(1f, fill = false), lines = 1)
+        Column(Modifier.weight(1f)) {
+            ChatLabel(reference.title, 14, color = if (unavailable) palette.muted else palette.ink, lines = 1)
+            ChatLabel(if (unavailable) status else reference.deviceName.ifBlank { tr("引用会话") },
+                11, color = palette.muted, lines = 1)
+        }
         if (!unavailable) ChatLabel("↗", 13, color = ink)
     }
 }

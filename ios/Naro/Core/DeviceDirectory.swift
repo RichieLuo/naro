@@ -121,6 +121,52 @@ final class DeviceDirectory {
 
     @ObservationIgnored var workspaces: [URL: DeviceConversationSnapshot] = [:]
     @ObservationIgnored var openingSessionsFor: URL?
+    @ObservationIgnored var openingReference: (address: URL, choice: SessionChoice)?
+
+    func referenceDevices(for destination: NaroClient) -> [NaroDevice] {
+        let current = savedDevice(at: destination.address) ?? NaroDevice(address: destination.address, name: "")
+        guard destination.address.path != "/", let account else { return [current] }
+        let otherDevices = listedDevices.map(\.device).filter { device in
+            let address = device.address
+            return address != destination.address && address.path != "/"
+                && address.absoluteString.hasPrefix(account.relayURL + "/")
+                && (PairingCredential.read(for: address)?.name == "naro_device_v2" || savedClientID(for: address) != nil)
+        }
+        return [current] + otherDevices
+    }
+
+    func requestReference(
+        from address: URL, _ path: String, body: [String: JSON]? = nil
+    ) async throws -> (NaroClient, JSON) {
+        if let client, client.address == address {
+            return (client, try await client.request(path, body: body))
+        }
+        guard let session = account, let client, referenceDevices(for: client)
+            .dropFirst().contains(where: { $0.address == address }) else {
+            throw NaroProblem("请先连接来源设备。")
+        }
+        let target = savedClient(for: address)
+        let data: JSON
+        do {
+            data = try await target.request(path, body: body, preservePairing: true)
+        } catch let error as NaroProblem where error.status == 401
+            || (error.status == 404 && !target.paired) {
+            guard let id = savedClientID(for: address) else { throw error }
+            try await renewAuthorized(address: address, clientID: id, using: target, select: false)
+            data = try await target.request(path, body: body, preservePairing: true)
+        }
+        try Task.checkCancellation()
+        guard account == session, self.client === client else { throw CancellationError() }
+        connectedClients[address] = target
+        return (target, data)
+    }
+
+    func openReference(_ choice: SessionChoice, on target: NaroClient) {
+        guard target.paired, target.address != client?.address, let current = client,
+              let device = referenceDevices(for: current).first(where: { $0.address == target.address }) else { return }
+        openingReference = (target.address, choice)
+        selectCloudClient(target, name: device.name)
+    }
 
     private func savedClient(for address: URL) -> NaroClient {
         if let client, client.address == address { return client }

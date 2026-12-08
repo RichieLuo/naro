@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use super::{ComposerDraft, HistoryError, RemoteClient, RunCommand, SendFailure};
 use crate::{
     engine::{
-        self, CodexQuotaResetOutcome, ModelCatalog, Provider, Quota, Transcript, TurnRequest,
+        self, CodexQuotaResetOutcome, ConversationReference, ModelCatalog, Provider, Quota, Transcript, TurnRequest,
         attachments::ImageAttachment, usage::UsageReport, work::AgentDetail,
     },
     service::{
@@ -12,6 +12,7 @@ use crate::{
         NaroConversation, NaroProject, PermissionTarget, ProjectPatch, RunSummary, SendMode,
         Service, SessionAttention, WorkspaceSnapshot, references::ReferenceCandidate,
     },
+    web::reference_links::{ReferenceContext, ReferenceLinkRequest},
 };
 
 impl WorkspaceSnapshot {
@@ -30,6 +31,7 @@ impl WorkspaceSnapshot {
     }
 }
 
+#[derive(Clone)]
 pub(super) enum Workspace {
     Local(Service),
     Remote(RemoteClient),
@@ -74,14 +76,35 @@ impl Workspace {
         }
     }
 
-    pub fn ensure_project(
+    pub fn reference_context(&self) -> Result<ReferenceContext, String> {
+        match self {
+            Self::Local(service) => service.reference_context(),
+            Self::Remote(remote) => remote.reference_context(),
+        }
+    }
+
+    pub fn issue_reference_grant(&self, id: &str, destination: &str) -> Result<String, String> {
+        match self {
+            Self::Local(service) => service.issue_reference_grant(id, destination, None),
+            Self::Remote(remote) => remote.issue_reference_grant(id, destination),
+        }
+    }
+
+    pub fn link_remote_reference(&self, request: ReferenceLinkRequest) -> Result<ConversationReference, String> {
+        match self {
+            Self::Local(service) => service.link_remote_reference(request, None),
+            Self::Remote(remote) => remote.link_remote_reference(request),
+        }
+    }
+
+    pub fn create_project(
         &self,
-        path: &std::path::Path,
-        name: Option<&str>,
+        name: &str,
+        roots: &[std::path::PathBuf],
     ) -> Result<NaroProject, String> {
         match self {
-            Self::Local(service) => service.ensure_project(path, name),
-            Self::Remote(remote) => remote.ensure_project(path, name),
+            Self::Local(service) => service.create_project(name, roots),
+            Self::Remote(remote) => remote.create_project(name, roots),
         }
     }
 

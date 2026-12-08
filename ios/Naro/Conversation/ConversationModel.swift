@@ -131,14 +131,26 @@ struct ConversationReference: Identifiable, Equatable {
     static let unavailable = "引用的会话已删除或不可用。"
     let id: String
     let title: String
+    let deviceID: String?
+    let deviceName: String?
+    let conversationID: String?
 
     init?(_ value: JSON) {
         guard let id = value["id"].optionalString, !id.isEmpty else { return nil }
         self.id = id
         title = value["title"].string
+        deviceID = value["device_id"].optionalString
+        deviceName = value["device_name"].optionalString
+        conversationID = value["conversation_id"].optionalString
     }
 
-    var json: JSON { ["id": .text(id), "title": .text(title)] }
+    var json: JSON {
+        var fields: [String: JSON] = ["id": .text(id), "title": .text(title)]
+        if let deviceID { fields["device_id"] = .text(deviceID) }
+        if let deviceName { fields["device_name"] = .text(deviceName) }
+        if let conversationID { fields["conversation_id"] = .text(conversationID) }
+        return .record(fields)
+    }
 }
 
 struct ConversationDraft: Equatable {

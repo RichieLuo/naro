@@ -391,6 +391,10 @@ pub fn saved_client_id(device_url: &str) -> Option<String> {
     SavedRemoteClients::load().by_device_url.remove(device_url)
 }
 
+pub(super) fn saved_client_ids() -> HashMap<String, String> {
+    SavedRemoteClients::load().by_device_url
+}
+
 pub fn save_client_id(device_url: &str, client_id: &str) {
     let mut saved = SavedRemoteClients::load();
     if saved

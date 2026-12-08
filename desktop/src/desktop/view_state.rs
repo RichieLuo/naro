@@ -90,6 +90,11 @@ pub(super) struct ReferencePicker {
     pub(super) result: Option<Result<Vec<crate::service::references::ReferenceCandidate>, String>>,
     pub(super) project_expansion: HashMap<egui::Id, bool>,
     pub(super) search_project_expansion: HashMap<egui::Id, bool>,
+    pub(super) devices: Vec<reference_actions::ReferenceDevice>,
+    pub(super) source: usize,
+    pub(super) next_source: Option<usize>,
+    pub(super) linking: bool,
+    pub(super) link_error: Option<String>,
 }
 
 impl ReferencePicker {
@@ -101,6 +106,11 @@ impl ReferencePicker {
             result: None,
             project_expansion: HashMap::new(),
             search_project_expansion: HashMap::new(),
+            devices: Vec::new(),
+            source: 0,
+            next_source: None,
+            linking: false,
+            link_error: None,
         }
     }
 }
@@ -253,6 +263,21 @@ pub(super) struct ActionDialog {
     pub(super) status: Option<&'static str>,
 }
 
+#[derive(Default)]
+pub(super) struct ProjectDraft {
+    pub(super) name: String,
+    pub(super) roots: Vec<PathBuf>,
+    pub(super) path_input: String,
+    pub(super) picking: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
+}
+
+impl ProjectDraft {
+    pub(super) fn has_valid_name(&self) -> bool {
+        let name = self.name.trim();
+        !name.is_empty() && !name.chars().any(char::is_control)
+    }
+}
+
 pub(super) enum ActionBody {
     RenameConversation {
         conversation_id: String,
@@ -262,15 +287,10 @@ pub(super) enum ActionBody {
         conversation_id: String,
         title: String,
     },
+    CreateProject(ProjectDraft),
     EditProject {
         project_id: String,
-        name: String,
-        /// Ordered folder list; the first entry is the primary folder.
-        roots: Vec<PathBuf>,
-        /// Path being typed when the folder picker is unavailable (remote hosts).
-        input: String,
-        /// Pending async result from the native folder picker.
-        picking: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
+        draft: ProjectDraft,
         conversation_count: usize,
     },
     DeleteProject {
@@ -294,12 +314,20 @@ impl ActionBody {
         match self {
             Self::RenameConversation { .. } => "重命名会话",
             Self::DeleteConversation { .. } => "删除会话",
+            Self::CreateProject(_) => "创建项目",
             Self::EditProject { .. } => "编辑项目",
             Self::DeleteProject { .. } => "移除项目",
             Self::Context => "上下文用量",
             Self::TaskShare { .. } => "任务分享",
             Self::TurnSettings(_) => "本轮设置",
             Self::DraftDirectory(_) => "工作目录",
+        }
+    }
+
+    pub(super) fn is_picking_project_folder(&self) -> bool {
+        match self {
+            Self::CreateProject(draft) | Self::EditProject { draft, .. } => draft.picking.is_some(),
+            _ => false,
         }
     }
 }
@@ -474,7 +502,7 @@ pub(super) struct View {
     pub(super) local_files: Vec<LocalAttachment>,
     pub(super) references: Vec<ConversationReference>,
     pub(super) unavailable_references: HashSet<String>,
-    pub(super) reference_to_open: Option<String>,
+    pub(super) reference_to_open: Option<ConversationReference>,
     pub(super) title: Option<String>,
 }
 

@@ -332,6 +332,18 @@ pub enum Role {
 pub struct ConversationReference {
     pub id: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+}
+
+impl ConversationReference {
+    pub fn local(id: String, title: String) -> Self {
+        Self { id, title, device_id: None, device_name: None, conversation_id: None }
+    }
 }
 
 pub(crate) const CONVERSATION_REFERENCES_HEADER: &str = "[Naro 会话引用]";

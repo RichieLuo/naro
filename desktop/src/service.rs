@@ -152,6 +152,7 @@ type ClientAuthChecker = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 #[derive(Default)]
 struct Shared {
     store: Mutex<Option<rusqlite::Connection>>,
+    reference_network: Mutex<Option<crate::web::reference_links::ReferenceNetwork>>,
     models: ModelCatalogCache,
     transcripts: Mutex<HashMap<String, Timed<Transcript>>>,
     starting_conversations: Mutex<HashSet<String>>,
@@ -1435,7 +1436,7 @@ impl Service {
             }
             let destination = state.info.run.conversation_id.clone();
             drop(state);
-            self.resolve_references(&request.conversation_reference_ids, Some(&destination))?
+            self.resolve_references(&request.conversation_reference_ids, Some(&destination), origin_client_id.as_deref())?
         };
         run.enqueue_follow_up(request, images, local_files, references, origin_client_id)
     }
@@ -1683,7 +1684,7 @@ impl Service {
             _ => None,
         };
         let references = if saved.is_none() {
-            self.resolve_references(&request.conversation_reference_ids, request.conversation_id.as_deref())?
+            self.resolve_references(&request.conversation_reference_ids, request.conversation_id.as_deref(), origin_client_id.as_deref())?
         } else {
             Vec::new()
         };

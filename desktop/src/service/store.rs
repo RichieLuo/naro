@@ -22,6 +22,7 @@ use std::{
 
 const DB_FILE: &str = "naro.sqlite3";
 const ATTACHMENTS_DIR: &str = "conversation-attachments";
+const PROJECT_WORKSPACES_DIR: &str = "project-workspaces";
 pub(super) const DB_ERROR: &str = "无法读取或保存 Naro 本机数据";
 const INTERRUPTED_TURN: &str = "上次运行意外中断，已恢复保存的消息。";
 const HANDOFF_SUMMARY_BYTES: usize = 6 * 1024;
@@ -53,6 +54,9 @@ pub struct NaroProject {
     pub id: String,
     pub name: String,
     pub root_path: PathBuf,
+    /// The working directory was provisioned by Naro without a source folder.
+    #[serde(default)]
+    pub managed_workspace: bool,
     /// Additional folders (e.g. shared server resources) every conversation in
     /// the project can see, alongside `root_path`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -121,7 +125,7 @@ pub struct WorkspaceSnapshot {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct ProjectPatch {
     pub name: Option<String>,
-    /// Complete ordered folder list; the first entry is the primary folder.
+    /// Complete ordered source folder list. An empty list uses a managed workspace.
     #[serde(default)]
     pub roots: Option<Vec<PathBuf>>,
     pub pinned: Option<bool>,
@@ -442,6 +446,20 @@ pub fn default_project_name(root_path: &Path) -> String {
         .unwrap_or_else(|| root_path.to_string_lossy().into_owned())
 }
 
+fn managed_project_workspace(id: &str) -> Result<PathBuf, String> {
+    let path = settings::state_dir()?.join(PROJECT_WORKSPACES_DIR).join(id);
+    fs::create_dir_all(&path)
+        .and_then(|()| fs::canonicalize(&path))
+        .map_err(|_| "无法创建项目的工作目录".into())
+}
+
+fn checked_project_root(path: &Path) -> Result<PathBuf, String> {
+    if !path.is_absolute() || !path.is_dir() {
+        return Err(format!("文件夹不存在或不是绝对路径：{}", path.display()));
+    }
+    Ok(resolve_project_root(path))
+}
+
 pub(super) fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         "PRAGMA foreign_keys = ON;
@@ -506,6 +524,14 @@ pub(super) fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
              updated_at INTEGER NOT NULL,
              PRIMARY KEY (conversation_id, provider),
              UNIQUE (provider, session_id)
+         );
+
+         CREATE TABLE IF NOT EXISTS conversation_reference_links (
+             id TEXT PRIMARY KEY,
+             label_json TEXT NOT NULL,
+             grant TEXT NOT NULL,
+             relay_origin TEXT NOT NULL,
+             client_id TEXT
          );
 
          CREATE TABLE IF NOT EXISTS conversation_turns (
@@ -596,6 +622,7 @@ fn migrate_columns(conn: &Connection) -> rusqlite::Result<()> {
     ensure_column(conn, "conversation_turns", "routing_json", "TEXT")?;
     ensure_column(conn, "conversation_turns", "user_references_json", "TEXT NOT NULL DEFAULT '[]'")?;
     ensure_column(conn, "projects", "extra_roots_json", "TEXT NOT NULL DEFAULT '[]'")?;
+    ensure_column(conn, "projects", "managed_workspace", "INTEGER NOT NULL DEFAULT 0")?;
     Ok(())
 }
 
@@ -695,6 +722,43 @@ impl Service {
         load_project(db.as_ref().unwrap(), project_id)
     }
 
+    pub fn create_project(&self, name: &str, roots: &[PathBuf]) -> Result<NaroProject, String> {
+        let name = engine::short(name, 120);
+        if name.is_empty() {
+            return Err("项目名称不能为空".into());
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let now = engine::unix_time(SystemTime::now());
+        let db = self.db()?;
+        let conn = db.as_ref().unwrap();
+        let (root_path, extra_roots) = if let Some((primary, extra)) = roots.split_first() {
+            let primary = checked_project_root(primary)?;
+            check_project_root_available(conn, &primary, &id)?;
+            let extra = normalize_extra_roots(&primary, extra)?;
+            (primary, extra)
+        } else {
+            (managed_project_workspace(&id)?, Vec::new())
+        };
+        let project = NaroProject {
+            id,
+            name,
+            root_path,
+            managed_workspace: roots.is_empty(),
+            extra_roots,
+            pinned: false,
+            archived: false,
+            created_at: now,
+            updated_at: now,
+        };
+        if let Err(error) = insert_project(conn, &project) {
+            if project.managed_workspace {
+                let _ = fs::remove_dir(&project.root_path);
+            }
+            return Err(error);
+        }
+        Ok(project)
+    }
+
     pub fn ensure_project(
         &self,
         path: &Path,
@@ -757,22 +821,19 @@ impl Service {
             .filter(|n| !n.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| default_project_name(&root));
-        conn.execute(
-            "INSERT INTO projects (id, name, root_path, pinned, archived, created_at, updated_at)
-             VALUES (?1, ?2, ?3, 0, 0, ?4, ?4)",
-            params![&id, &name, &root_str, now],
-        )
-        .map_err(|_| DB_ERROR)?;
-        Ok(NaroProject {
+        let project = NaroProject {
             id,
             name,
             root_path: root,
+            managed_workspace: false,
             extra_roots: Vec::new(),
             pinned: false,
             archived: false,
             created_at: now,
             updated_at: now,
-        })
+        };
+        insert_project(conn, &project)?;
+        Ok(project)
     }
 
     pub fn update_project(
@@ -791,34 +852,27 @@ impl Service {
             }
             project.name = engine::short(name, 120);
         }
-        if let Some(roots) = patch.roots.as_ref() {
-            let Some(primary) = roots.first() else {
-                return Err("项目至少需要一个文件夹".into());
-            };
-            let primary = if primary == &project.root_path {
-                primary.clone()
+        if let Some(roots) = &patch.roots {
+            if let Some((primary, extra)) = roots.split_first() {
+                let primary = if primary == &project.root_path {
+                    primary.clone()
+                } else {
+                    checked_project_root(primary)?
+                };
+                if primary != project.root_path {
+                    check_project_root_available(conn, &primary, &project.id)?;
+                }
+                project.extra_roots = normalize_extra_roots(&primary, extra)?;
+                project.root_path = primary;
+                project.managed_workspace = false;
             } else {
-                if !primary.is_absolute() || !primary.is_dir() {
-                    return Err(format!("文件夹不存在或不是绝对路径：{}", primary.display()));
+                if !project.managed_workspace {
+                    project.root_path = managed_project_workspace(&project.id)?;
+                    check_project_root_available(conn, &project.root_path, &project.id)?;
                 }
-                resolve_project_root(primary)
-            };
-            if primary != project.root_path {
-                let taken = conn
-                    .query_row(
-                        "SELECT 1 FROM projects WHERE root_path = ?1 AND id != ?2",
-                        params![primary.to_string_lossy(), &project.id],
-                        |_| Ok(()),
-                    )
-                    .optional()
-                    .map_err(|_| DB_ERROR)?
-                    .is_some();
-                if taken {
-                    return Err("该文件夹已是另一个项目的主文件夹".into());
-                }
+                project.extra_roots.clear();
+                project.managed_workspace = true;
             }
-            project.extra_roots = normalize_extra_roots(&primary, &roots[1..])?;
-            project.root_path = primary;
         }
         if let Some(pinned) = patch.pinned {
             project.pinned = pinned;
@@ -829,7 +883,8 @@ impl Service {
         project.updated_at = engine::unix_time(SystemTime::now());
         let extra_json = serde_json::to_string(&project.extra_roots).map_err(|_| DB_ERROR)?;
         conn.execute(
-            "UPDATE projects SET name = ?2, pinned = ?3, archived = ?4, updated_at = ?5, extra_roots_json = ?6, root_path = ?7 WHERE id = ?1",
+            "UPDATE projects SET name = ?2, pinned = ?3, archived = ?4, updated_at = ?5,
+             extra_roots_json = ?6, root_path = ?7, managed_workspace = ?8 WHERE id = ?1",
             params![
                 &project.id,
                 &project.name,
@@ -838,6 +893,7 @@ impl Service {
                 project.updated_at,
                 extra_json,
                 project.root_path.to_string_lossy(),
+                project.managed_workspace,
             ],
         )
         .map_err(|_| DB_ERROR)?;
@@ -2192,9 +2248,43 @@ impl Service {
     }
 }
 
+fn check_project_root_available(conn: &Connection, root: &Path, id: &str) -> Result<(), String> {
+    let taken = conn
+        .query_row(
+            "SELECT 1 FROM projects WHERE root_path = ?1 AND id != ?2",
+            params![root.to_string_lossy(), id],
+            |_| Ok(()),
+        )
+        .optional()
+        .map_err(|_| DB_ERROR)?
+        .is_some();
+    if taken {
+        return Err("该文件夹已是另一个项目的主文件夹".into());
+    }
+    Ok(())
+}
+
+fn insert_project(conn: &Connection, project: &NaroProject) -> Result<(), String> {
+    let extra_json = serde_json::to_string(&project.extra_roots).map_err(|_| DB_ERROR)?;
+    conn.execute(
+        "INSERT INTO projects (id, name, root_path, pinned, archived, created_at, updated_at,
+         extra_roots_json, managed_workspace) VALUES (?1, ?2, ?3, 0, 0, ?4, ?4, ?5, ?6)",
+        params![
+            &project.id,
+            &project.name,
+            project.root_path.to_string_lossy(),
+            project.created_at,
+            extra_json,
+            project.managed_workspace,
+        ],
+    )
+    .map_err(|_| DB_ERROR)?;
+    Ok(())
+}
+
 fn load_project(conn: &Connection, project_id: &str) -> Result<Option<NaroProject>, String> {
     conn.query_row(
-        "SELECT id, name, root_path, pinned, archived, created_at, updated_at, extra_roots_json
+        "SELECT id, name, root_path, pinned, archived, created_at, updated_at, extra_roots_json, managed_workspace
          FROM projects WHERE id = ?1",
         [project_id],
         row_to_project,
@@ -2205,10 +2295,10 @@ fn load_project(conn: &Connection, project_id: &str) -> Result<Option<NaroProjec
 
 fn load_projects(conn: &Connection, include_archived: bool) -> Result<Vec<NaroProject>, String> {
     let sql = if include_archived {
-        "SELECT id, name, root_path, pinned, archived, created_at, updated_at, extra_roots_json
+        "SELECT id, name, root_path, pinned, archived, created_at, updated_at, extra_roots_json, managed_workspace
          FROM projects ORDER BY pinned DESC, updated_at DESC, name COLLATE NOCASE ASC"
     } else {
-        "SELECT id, name, root_path, pinned, archived, created_at, updated_at, extra_roots_json
+        "SELECT id, name, root_path, pinned, archived, created_at, updated_at, extra_roots_json, managed_workspace
          FROM projects WHERE archived = 0 ORDER BY pinned DESC, updated_at DESC, name COLLATE NOCASE ASC"
     };
     let mut stmt = conn.prepare(sql).map_err(|_| DB_ERROR)?;
@@ -2223,6 +2313,7 @@ fn row_to_project(row: &rusqlite::Row<'_>) -> rusqlite::Result<NaroProject> {
         id: row.get(0)?,
         name: row.get(1)?,
         root_path: PathBuf::from(row.get::<_, String>(2)?),
+        managed_workspace: row.get(8)?,
         pinned: row.get::<_, i64>(3)? != 0,
         archived: row.get::<_, i64>(4)? != 0,
         created_at: row.get(5)?,

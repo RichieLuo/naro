@@ -148,6 +148,8 @@ struct WsInboundText {
     user_provider: Option<String>,
     share_token: Option<String>,
     #[serde(default)]
+    reference_peer: bool,
+    #[serde(default)]
     stream: bool,
     #[serde(default)]
     body_len: usize,
@@ -166,6 +168,7 @@ struct WsWork {
     user_id: Option<String>,
     user_provider: Option<String>,
     share_token: Option<String>,
+    reference_peer: bool,
     stream: bool,
     body: Vec<u8>,
 }
@@ -888,6 +891,7 @@ impl Remote {
                                         user_id: msg.user_id,
                                         user_provider: msg.user_provider,
                                         share_token: msg.share_token,
+                                        reference_peer: msg.reference_peer,
                                         stream: msg.stream,
                                         body: Vec::with_capacity(msg.body_len.min(64 * 1024)),
                                     };
@@ -1314,6 +1318,15 @@ fn build_async_local_request(
         .request(method, target)
         .header(header::HOST, authority)
         .header(BRIDGE_SECRET_HEADER, bridge_secret);
+    if work.reference_peer {
+        if work.path != super::reference_links::PEER_PATH || work.method != "POST" || work.stream {
+            return Err(());
+        }
+        return Ok(request
+            .header(super::reference_links::PEER_HEADER, "1")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(work.body.clone()));
+    }
     if let Some(token) = &work.share_token {
         if work.path != super::task_share::EVENTS_PATH || work.method != "GET" || !work.stream
             || !crate::service::task_share::valid_token(token) || !work.body.is_empty()
@@ -1524,6 +1537,7 @@ mod tests {
             user_id: None,
             user_provider: None,
             share_token: None,
+            reference_peer: false,
             stream: false,
             body: Vec::new(),
         };

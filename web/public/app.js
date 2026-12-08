@@ -441,26 +441,28 @@ async function startRemoteInvitePairing(parsed) {
   }
 }
 
-async function tryRenewAuthorizedClient() {
-  const shared = sharedDevices().get(deviceScope);
-  const clientId = shared?.clientId || savedClientIds().get(deviceScope);
-  if (!clientId || !devicePrefix) return false;
-  const deviceId = deviceScope.slice(9, -1);
+async function tryRenewAuthorizedClient(scope = deviceScope) {
+  const shared = sharedDevices().get(scope);
+  const clientId = shared?.clientId || savedClientIds().get(scope);
+  if (!clientId || !devicePath.test(scope)) return false;
+  const deviceId = scope.slice(9, -1);
+  const current = scope === deviceScope;
+  const options = {scope, quiet: !current};
   const encoder = new TextEncoder();
   try {
-    const ch = await api("/auth/renew/challenge", {client_id: clientId});
+    const ch = await api("/auth/renew/challenge", {client_id: clientId}, options);
     const sig = await signWebMessage(encoder.encode(`naro-renew-v2\0${deviceId}\0${clientId}\0${ch.challenge_nonce}`));
     const res = await api("/auth/renew", {
       client_id: clientId,
       challenge_id: ch.challenge_id,
       signature: sig,
-    });
+    }, options);
     if (res.paired) {
-      setPaired(true, res.name, res.owned ?? !shared, clientId);
+      if (current) setPaired(true, res.name, res.owned ?? !shared, clientId);
       return true;
     }
   } catch (problem) {
-    if (["device_revoked", "pairing_required", "invalid_signature"].includes(problem.code)) {
+    if (current && ["device_revoked", "pairing_required", "invalid_signature"].includes(problem.code)) {
       if (shared) rememberDevice(null);
       else rememberClientId(deviceScope, null);
       if (problem.code === "device_revoked") notice(pairNotice, problem.message);
@@ -727,6 +729,7 @@ function renderDeviceTabs() {
 
 const deviceTabKey = "narolink.device-tab";
 const deviceArrivalKey = "narolink.device-arrival";
+const referenceArrivalKey = "narolink.reference-arrival";
 
 function navigateDevice(url) {
   if (paired && narrowLayout.matches && url.origin === location.origin && url.pathname !== deviceScope) {
@@ -737,7 +740,7 @@ function navigateDevice(url) {
   }
 }
 
-async function switchDevice(path, hash) {
+async function switchDevice(path, hash, referenceId = null) {
   if (switchingDevice || path === deviceScope) return;
   switchingDevice = true;
   const version = deviceSwitchVersion;
@@ -778,6 +781,8 @@ async function switchDevice(path, hash) {
     await deviceViewRecord(tab, cloudAccount?.user_id || "", state);
     if (version !== deviceSwitchVersion || !paired) return;
     sessionStorage.setItem(deviceArrivalKey, path);
+    if (referenceId) sessionStorage.setItem(referenceArrivalKey, JSON.stringify({path, id: referenceId}));
+    else sessionStorage.removeItem(referenceArrivalKey);
     location.assign(path + hash);
   } catch {
     notice($("inventory-notice"), "暂时无法保存当前会话，请重试。");
@@ -790,6 +795,8 @@ async function restoreDeviceView() {
   const fromHistory = performance.getEntriesByType("navigation")[0]?.type === "back_forward";
   if (sessionStorage.getItem(deviceArrivalKey) !== deviceScope && !fromHistory) return;
   sessionStorage.removeItem(deviceArrivalKey);
+  const referenceArrival = JSON.parse(sessionStorage.getItem(referenceArrivalKey) || "null");
+  sessionStorage.removeItem(referenceArrivalKey);
   const initial = view;
   const tab = sessionStorage.getItem(deviceTabKey);
   const state = tab && await deviceViewRecord(tab, cloudAccount?.user_id || "").catch(() => null);
@@ -830,7 +837,17 @@ async function restoreDeviceView() {
     renderControls();
     if (isNewView(view)) renderDestinations();
   }
-  if (!fromHistory) drawer(true);
+  if (referenceArrival?.path === deviceScope) {
+    const source = view;
+    try {
+      const result = await referenceApi(deviceScope, "/conversation-references/" + encodeURIComponent(referenceArrival.id));
+      if (view === source && paired) await openSession(normalizeConversation(result), null, true);
+    } catch (problem) {
+      if (view === source) notice(composerNotice, problem.message);
+    }
+  } else if (!fromHistory) {
+    drawer(true);
+  }
 }
 
 function showDevices() {
@@ -899,7 +916,7 @@ const REMOTE_ACCESS_NOTICES = new Map([
   ["remote_git_access_disabled", REMOTE_GIT_ACCESS_NOTICE],
 ]);
 
-async function api(path, body, {quiet = false, binary = false, method = undefined} = {}) {
+async function api(path, body, {quiet = false, binary = false, method = undefined, scope = deviceScope} = {}) {
   const retryDelays = path === "/access" || path === "/logout" ? [] : [700, 1200];
   let attempt = 0;
   const httpMethod = method || (body === undefined ? "GET" : "POST");
@@ -911,7 +928,7 @@ async function api(path, body, {quiet = false, binary = false, method = undefine
         init.headers = {"Content-Type": "application/json"};
         init.body = JSON.stringify(body);
       }
-      response = await fetch(devicePrefix + "/api" + path, init);
+      response = await fetch(scope.slice(0, -1) + "/api" + path, init);
     } catch {
       if (httpMethod === "GET" && attempt === 0) {
         attempt += 1;
@@ -932,7 +949,7 @@ async function api(path, body, {quiet = false, binary = false, method = undefine
     }
     if (!quiet) setConnection(json?.online !== false);
     if (!response.ok) {
-      if (response.status === 401 && !path.startsWith("/pair") && !path.startsWith("/auth/")) {
+      if (scope === deviceScope && response.status === 401 && !path.startsWith("/pair") && !path.startsWith("/auth/")) {
         if (json?.code === "device_revoked") rememberClientId(deviceScope, null);
         setPaired(false);
         if (json?.error) notice(pairNotice, json.error);
@@ -3264,14 +3281,17 @@ function sentFiles(files) {
 }
 
 function sentReferences(references) {
-  const list = element("div", "", "sent-files");
+  const list = element("div", "", "sent-files sent-references");
   for (const reference of references) {
     const link = button("", "sent-file conversation-reference-link", () => openReferencedConversation(reference, link));
     link.dataset.referenceId = reference.id;
     link.disabled = missingReferences.has(reference.id);
-    link.title = link.disabled ? t("引用的会话已删除或不可用。") : reference.title;
+    link.title = link.disabled ? t("引用的会话已删除或不可用。") : [reference.title, reference.device_name].filter(Boolean).join(" · ");
     link.setAttribute("aria-label", t("打开引用的会话 {name}", {name: reference.title}));
-    link.append(element("span", reference.title, "sent-file-name"), element("span", "↗", "reference-arrow"));
+    const label = element("span", "", "reference-result-label");
+    label.append(element("strong", reference.title || t("未命名会话")),
+      element("small", link.disabled ? t("引用的会话已删除或不可用。") : reference.device_name || t("引用会话")));
+    link.append(label, element("span", "↗", "reference-arrow"));
     link.lastElementChild.setAttribute("aria-hidden", "true");
     list.append(link);
   }
@@ -3284,19 +3304,37 @@ function markMissingReference(id) {
     if (link.dataset.referenceId === id) {
       link.disabled = true;
       link.title = t("引用的会话已删除或不可用。");
+      setText(link.querySelector("small"), link.title);
     }
+  }
+}
+
+async function referenceApi(scope, path, body) {
+  const options = {scope, quiet: scope !== deviceScope};
+  try {
+    return await api(path, body, options);
+  } catch (problem) {
+    if (scope !== deviceScope && problem.status === 401 && await tryRenewAuthorizedClient(scope)) {
+      return api(path, body, options);
+    }
+    throw problem;
   }
 }
 
 async function openReferencedConversation(reference, link) {
   const source = view;
+  const scope = reference.device_id && reference.conversation_id ? `/devices/${reference.device_id}/` : deviceScope;
+  const id = reference.conversation_id || reference.id;
   link.disabled = true;
   try {
-    const result = await api("/conversation-references/" + encodeURIComponent(reference.id));
+    if (scope !== deviceScope && (!devicePrefix || !devicePath.test(scope))) throw new Error(t("请先连接来源设备。"));
+    const result = await referenceApi(scope, "/conversation-references/" + encodeURIComponent(id));
     if (view !== source || !paired) return;
     const target = normalizeConversation(result);
-    if (target.id !== reference.id) throw new Error(t("引用的会话已删除或不可用。"));
-    if (target.id !== source.sessionId) {
+    if (target.id !== id) throw new Error(t("引用的会话已删除或不可用。"));
+    if (scope !== deviceScope) {
+      await switchDevice(scope, "", id);
+    } else if (target.id !== source.sessionId) {
       await openSession(target, running.find(run => convIdOf(run) === target.id), true);
     }
   } catch (problem) {
@@ -3309,50 +3347,129 @@ async function openReferencedConversation(reference, link) {
 }
 
 function renderReferencePicker() {
-  if (!referencePicker?.items) return;
-  const target = referencePicker.target;
+  const state = referencePicker;
+  if (!state?.items || state.linking) return;
+  const {target, scope} = state;
+  const current = scope === deviceScope;
+  const sourceId = current ? null : scope.slice(9, -1);
+  const project = current ? target.data?.project_id || target.location?.match(/^project:(.+)$/)?.[1] : null;
   const query = $("conversation-reference-search").value.trim().toLowerCase();
-  const candidates = referencePicker.items.filter(item => item.id !== target.sessionId &&
-    !target.references.some(reference => reference.id === item.id) &&
+  const candidates = state.items.filter(item => (!current || item.id !== target.sessionId) &&
+    !target.references.some(reference => current ? reference.id === item.id :
+      reference.device_id === sourceId && reference.conversation_id === item.id) &&
     [item.title, item.project].some(text => text?.toLowerCase().includes(query)));
-  notice($("conversation-reference-status"), candidates.length ? "" : "没有可引用的会话");
-  $("conversation-reference-results").replaceChildren(...candidates.map(item => {
-    const row = element("li");
-    const pick = button("", "reference-picker-row", () => {
-      if (view !== target || target.references.length >= maxConversationReferences) return;
-      target.references.push({id: item.id, title: item.title});
-      referenceDialog.close();
-      renderDraftFiles();
-      renderControls();
-      $("prompt").focus({preventScroll: true});
-    });
-    const label = element("span", "", "reference-result-label");
-    label.append(element("strong", item.title), element("small", item.project));
-    setProviderLogo(pick, item.provider);
-    pick.append(label);
-    row.append(pick);
-    return row;
+  notice($("conversation-reference-status"), state.error || (candidates.length ? "" :
+    query ? "没有匹配的会话" : "没有可引用的会话"));
+  const groups = new Map();
+  for (const item of candidates) {
+    const key = item.project_id || item.project;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(item);
+  }
+  const ordered = [...groups].sort(([a], [b]) => Number(b === project) - Number(a === project));
+  const expansion = query ? state.searchExpansion : state.expansion;
+  $("conversation-reference-results").replaceChildren(...ordered.map(([key, items]) => {
+    const group = element("li");
+    const details = element("details", "", "reference-project");
+    details.open = expansion.get(key) ?? (Boolean(query) || key === project || key === ordered[0][0]);
+    const heading = element("summary");
+    heading.append(element("span", items[0].project), element("small", String(items.length)));
+    heading.addEventListener("click", () => expansion.set(key, !details.open));
+    const rows = element("ul");
+    for (const item of items) {
+      const row = element("li");
+      const pick = button("", "reference-picker-row", () => pickReference(state, item));
+      const label = element("span", item.title || t("未命名会话"), "reference-result-label");
+      setProviderLogo(pick, item.provider);
+      pick.append(label);
+      row.append(pick);
+      rows.append(row);
+    }
+    details.append(heading, rows);
+    group.append(details);
+    return group;
   }));
 }
 
-async function openReferencePicker() {
-  closeComposerSettings(true);
-  const state = {target: view, items: null};
-  referencePicker = state;
-  $("conversation-reference-search").value = "";
+async function pickReference(state, item) {
+  const {target, scope} = state;
+  if (view !== target || state.linking || target.references.length >= maxConversationReferences) return;
+  let reference = {id: item.id, title: item.title};
+  if (scope !== deviceScope) {
+    state.linking = true;
+    state.error = null;
+    notice($("conversation-reference-status"), "正在添加会话引用…");
+    $("conversation-reference-results").replaceChildren();
+    renderReferenceDevices(state);
+    try {
+      const destination = await referenceApi(deviceScope, "/conversation-references/context");
+      const {grant} = await referenceApi(scope, "/conversation-references/" + encodeURIComponent(item.id) + "/grant", {
+        destination_device_id: destination.device_id,
+      });
+      reference = await referenceApi(deviceScope, "/conversation-references/link", {device_id: scope.slice(9, -1), grant});
+    } catch (problem) {
+      state.error = problem.status === 404 ? "来源电脑版本暂不支持跨设备引用，或会话已删除。" : problem.message;
+      return;
+    } finally {
+      state.linking = false;
+      if (referencePicker === state && referenceDialog.open) {
+        renderReferenceDevices(state);
+        renderReferencePicker();
+      }
+    }
+  }
+  if (referencePicker !== state || !referenceDialog.open || view !== target) return;
+  target.references.push(reference);
+  referenceDialog.close();
+  renderDraftFiles();
+  renderControls();
+  $("prompt").focus({preventScroll: true});
+}
+
+function renderReferenceDevices(state) {
+  const tabs = $("conversation-reference-devices");
+  tabs.hidden = state.devices.size < 2;
+  tabs.replaceChildren(...Array.from(state.devices, ([scope, name]) => {
+    const tab = button(displayDeviceName(name, scope), "reference-device", () => {
+      if (state.scope !== scope) void loadReferenceCandidates(state, scope);
+    });
+    tab.setAttribute("aria-pressed", String(state.scope === scope));
+    tab.disabled = state.linking;
+    return tab;
+  }));
+}
+
+async function loadReferenceCandidates(state, scope) {
+  const request = Symbol();
+  Object.assign(state, {request, scope, items: null, error: null, expansion: new Map(), searchExpansion: new Map()});
+  renderReferenceDevices(state);
   $("conversation-reference-results").replaceChildren();
   notice($("conversation-reference-status"), "正在加载会话…");
-  referenceDialog.showModal();
   try {
-    const items = await api("/conversation-references");
-    if (referencePicker !== state || !referenceDialog.open || view !== state.target) return;
+    const items = await referenceApi(scope, "/conversation-references");
+    if (referencePicker !== state || state.request !== request || !referenceDialog.open || view !== state.target) return;
     state.items = Array.isArray(items?.items) ? items.items : [];
     renderReferencePicker();
   } catch (problem) {
-    if (referencePicker === state && referenceDialog.open) {
+    if (referencePicker === state && state.request === request && referenceDialog.open) {
       notice($("conversation-reference-status"), problem.status === 404 ? "电脑端版本暂不支持引用会话。" : problem.message);
     }
   }
+}
+
+function openReferencePicker() {
+  closeComposerSettings(true);
+  const devices = new Map([[deviceScope, deviceName]]);
+  if (devicePrefix) {
+    for (const [scope, name] of savedDevices()) {
+      if (devicePath.test(scope) && !devices.has(scope)) devices.set(scope, name);
+    }
+  }
+  const state = {target: view, devices};
+  referencePicker = state;
+  $("conversation-reference-search").value = "";
+  referenceDialog.showModal();
+  void loadReferenceCandidates(state, deviceScope);
 }
 
 function runAttachments(id, entry) {
@@ -3672,7 +3789,7 @@ function renderDraftFiles() {
   for (const reference of references) {
     rows.push(["reference:" + reference.id, language, () => {
       const node = element("div", "", "draft-file draft-reference");
-      node.title = reference.title;
+      node.title = [reference.title, reference.device_name].filter(Boolean).join(" · ");
       const remove = button("×", "icon", () => {
         if (view.sending) return;
         view.references = view.references.filter(item => item.id !== reference.id);
@@ -4841,7 +4958,10 @@ $("draft-add-images").addEventListener("click", () => {
 });
 $("draft-add-reference").addEventListener("click", openReferencePicker);
 $("conversation-reference-close").addEventListener("click", () => referenceDialog.close());
-$("conversation-reference-search").addEventListener("input", renderReferencePicker);
+$("conversation-reference-search").addEventListener("input", () => {
+  referencePicker?.searchExpansion.clear();
+  renderReferencePicker();
+});
 $("open-draft-directory").addEventListener("click", openDraftDirectory);
 $("draft-directory-close").addEventListener("click", closeDraftDirectory);
 $("switch-draft").addEventListener("click", () => {

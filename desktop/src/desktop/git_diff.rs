@@ -2177,7 +2177,9 @@ fn render_horizontal_scrollbar(
         vec2(thumb_w, track.height()),
     );
     let thumb_color = if resp.dragged() || resp.hovered() {
-        palette.muted
+        palette
+            .ink
+            .gamma_multiply(ui.spacing().scroll.interact_handle_opacity)
     } else {
         palette.line
     };

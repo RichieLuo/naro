@@ -263,11 +263,7 @@ impl Desktop {
                 }
             });
         if reference {
-            let request = uuid::Uuid::new_v4();
-            self.reference_picker = Some(ReferencePicker::new(request));
-            self.background(ui.ctx(), move |workspace| {
-                Update::ReferenceCandidates(request, workspace.reference_candidates())
-            });
+            self.open_reference_picker(ui.ctx());
         }
         if !attach_files {
             return;
@@ -710,15 +706,8 @@ impl Desktop {
     }
 
     pub(super) fn paint_reference_picker(&mut self, ctx: &egui::Context) {
-        if let Some(id) = self.view.reference_to_open.take()
-            && self.reference_opening.as_ref() != Some(&id)
-        {
-            self.reference_opening = Some(id.clone());
-            let epoch = self.epoch;
-            self.background(ctx, move |workspace| {
-                let result = workspace.reference_target(&id);
-                Update::ReferenceTarget(epoch, id, result)
-            });
+        if let Some(reference) = self.view.reference_to_open.take() {
+            self.open_reference(ctx, reference);
         }
         let Some(picker) = &mut self.reference_picker else {
             return;
@@ -740,23 +729,40 @@ impl Desktop {
                     .map_or("", |project| project.name.as_str()),
             )
         });
+        let current = picker.source == 0;
+        let source_id = picker.devices.get(picker.source).map(|device| device.id.as_str());
+        let selected_on_device: Vec<_> = self.view.references.iter().filter_map(|reference| {
+            if current && reference.device_id.is_none() {
+                return Some(reference.clone());
+            }
+            if !current && reference.device_id.as_deref() == source_id {
+                return Some(ConversationReference::local(reference.conversation_id.clone()?, reference.title.clone()));
+            }
+            None
+        }).collect();
         let modal = show_reference_picker(
             ctx,
             picker,
-            self.view.id.as_deref(),
-            current_project,
-            &self.view.references,
+            self.view.id.as_deref().filter(|_| current),
+            current_project.filter(|_| current),
+            &selected_on_device,
         );
 
         let dismissed = modal.should_close();
         let (close, selected) = modal.inner;
-        let close = close || dismissed || selected.is_some();
-        if let Some(reference) = selected {
-            self.view.references.push(reference);
-        }
-        if close {
+        if close || dismissed {
             self.reference_picker = None;
             self.restore_composer_focus = true;
+        } else if let Some(source) = picker.next_source.take() {
+            self.load_reference_candidates(ctx, source);
+        } else if let Some(reference) = selected {
+            if current {
+                self.view.references.push(reference);
+                self.reference_picker = None;
+                self.restore_composer_focus = true;
+            } else {
+                self.pick_remote_reference(ctx, reference);
+            }
         }
     }
 }
@@ -819,8 +825,9 @@ pub(super) fn draft_reference_chip(
     let base = ui.make_persistent_id(("draft reference", &reference.id));
     let response = ui.interact(remove, base.with("remove"), egui::Sense::click());
     let title_hit = Rect::from_min_max(rect.min, egui::pos2(remove.left(), rect.bottom()));
+    let tooltip = reference.device_name.as_ref().map_or_else(|| title.to_owned(), |name| format!("{title} · {name}"));
     ui.interact(title_hit, base.with("title"), egui::Sense::hover())
-        .on_hover_text(title);
+        .on_hover_text(tooltip);
     let language = Language::in_ui(ui);
     let remove_label = language.format("移除 {name}", &[("name", title)]);
     response
@@ -879,6 +886,24 @@ pub(super) fn reference_picker_contents(
         .inner;
 
     ui.add_space(5.);
+    if picker.devices.len() > 1 {
+        egui::ScrollArea::horizontal()
+            .id_salt("reference devices")
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for (index, device) in picker.devices.iter().enumerate() {
+                        let response = ui.add_enabled(
+                            !picker.linking,
+                            egui::Button::selectable(index == picker.source, &device.name),
+                        );
+                        if response.clicked() && index != picker.source {
+                            picker.next_source = Some(index);
+                        }
+                    }
+                });
+            });
+        ui.add_space(8.);
+    }
     let search_id = ui.make_persistent_id("reference query");
     if std::mem::take(&mut picker.focus_search) {
         ui.memory_mut(|memory| memory.request_focus(search_id));
@@ -928,6 +953,13 @@ pub(super) fn reference_picker_contents(
     ui.add_space(8.);
     if query_changed {
         picker.search_project_expansion.clear();
+    }
+    if picker.linking {
+        reference_picker_status(ui, language.text("正在添加会话引用…"), palette.muted, true);
+        return (close, None);
+    }
+    if let Some(error) = &picker.link_error {
+        ui.colored_label(palette.danger, language.text(error));
     }
     let mut choice = None;
     match &picker.result {

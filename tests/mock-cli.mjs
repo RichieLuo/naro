@@ -1,5 +1,7 @@
 import {createInterface} from "node:readline";
 import assert from "node:assert/strict";
+import {spawn} from "node:child_process";
+import {randomUUID} from "node:crypto";
 import {existsSync, readFileSync, writeFileSync} from "node:fs";
 import path from "node:path";
 import {pathToFileURL} from "node:url";
@@ -695,7 +697,42 @@ function rpc(frame) {
   }
 }
 
-function claude(frame) {
+async function verifyRemoteReference(prompt) {
+  assert.ok(!prompt.includes("Small concurrent run"), "Reference prompt must exclude the source transcript");
+  const labels = JSON.parse(prompt.split("\n")[2]);
+  assert.deepEqual(labels.map(({title, device_name}) => [title, device_name]), [["Previous remote work", "第二台电脑"]]);
+  assert.ok(labels[0].id.startsWith("remote-"));
+  assert.ok(!("grant" in labels[0]) && !("conversation_id" in labels[0]));
+  const config = JSON.parse(args[args.indexOf("--mcp-config") + 1]).mcpServers.naro_orchestration;
+  const child = spawn(config.command, config.args, {env: {...process.env, ...config.env}, stdio: ["pipe", "pipe", "inherit"]});
+  try {
+    const replies = createInterface({input: child.stdout})[Symbol.asyncIterator]();
+    const call = async (id, method, params) => {
+      child.stdin.write(JSON.stringify({jsonrpc: "2.0", id, method, params}) + "\n");
+      const frame = JSON.parse((await replies.next()).value);
+      assert.equal(frame.id, id);
+      assert.ok(!frame.error, JSON.stringify(frame.error));
+      return frame.result;
+    };
+    await call(1, "initialize", {protocolVersion: "2025-06-18"});
+    child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
+    const read = (id, conversation_id) => call(id, "tools/call", {
+      name: "naro_read_conversation_reference", arguments: {conversation_id},
+    });
+    assert.equal((await read(2, "unattached")).isError, true);
+    const result = await read(3, labels[0].id);
+    assert.equal(result.isError, false, result.content[0].text);
+    const page = JSON.parse(result.content[0].text);
+    assert.ok(page.turns.length <= 3);
+    assert.equal(page.turns[0].user, "Small concurrent run");
+    assert.equal(page.turns[0].assistant, "Claude reply");
+  } finally {
+    child.stdin.end();
+    child.kill();
+  }
+}
+
+async function claude(frame) {
   if (claudePlanning && frame.type === "control_request" && frame.request.subtype === "set_permission_mode") {
     throw new Error("Claude Code must restore its own permission mode after planning");
   }
@@ -729,6 +766,13 @@ function claude(frame) {
     }}});
   }
   if (frame.type === "user") {
+    const text = frame.message.content[0]?.text ?? "";
+    if (text.startsWith("[Naro 会话引用]") && text.includes("Inspect the conversation from the other Naro device")) {
+      await verifyRemoteReference(text);
+      const sessionId = randomUUID();
+      send({type:"system",subtype:"init",session_id:sessionId,model:"model-two"});
+      return send({type:"result",subtype:"success",session_id:sessionId,result:"Optional remote reference read succeeded"});
+    }
     if (frame.message.content[0].text === "observe Claude plan mode") {
       assert.equal(args[args.indexOf("--permission-mode") + 1], "bypassPermissions");
       claudePlanning = true;
@@ -878,7 +922,7 @@ if (args.includes("--version")) {
 } else {
   for await (const line of input) {
     const frame = JSON.parse(line);
-    if (args.includes("--print")) claude(frame);
+    if (args.includes("--print")) await claude(frame);
     else rpc(frame);
   }
 }

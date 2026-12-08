@@ -27,6 +27,7 @@ mod workspace;
 mod conversation_actions;
 mod model_cache;
 mod poll;
+mod reference_actions;
 #[cfg(test)]
 mod tests;
 mod view_state;
@@ -175,8 +176,9 @@ pub fn run(service: Service, gateway: Gateway, startup: update::Startup) -> efra
 enum Update {
     Workspace(u64, bool, Result<WorkspaceSnapshot, String>),
     ReferenceCandidates(uuid::Uuid, Result<Vec<crate::service::references::ReferenceCandidate>, String>),
-    ReferenceTarget(u64, String, Result<Option<NaroConversation>, String>),
-    ProjectAdded(Result<NaroProject, String>),
+    ReferenceLinked(uuid::Uuid, Result<ConversationReference, String>),
+    ReferenceTarget(u64, String, Result<Option<reference_actions::ReferenceTarget>, String>),
+    ProjectAdded(u64, Result<NaroProject, String>),
     ProjectUpdated(u64, Result<NaroProject, String>),
     ProjectDeleted(u64, String, Result<(), String>),
     ConversationUpdated(u64, bool, Result<NaroConversation, String>),
