@@ -736,7 +736,7 @@ pub fn validate_permission_mode(provider: Provider, mode: Option<&str>) -> Resul
                 !mode.is_empty() && mode.len() <= 128 && !mode.chars().any(char::is_control)
             }
             Provider::Grok => grok::permission_mode(mode).is_some(),
-            Provider::DeepSeek => false,
+            Provider::DeepSeek => deepseek::permission_mode(mode).is_some(),
         };
         if !supported {
             return Err("此引擎不支持所选权限模式".into());
@@ -868,8 +868,21 @@ struct Rpc {
 
 impl Rpc {
     fn start(provider: Provider, cwd: &Path, args: &[&str], version: bool) -> Result<Self, String> {
+        Self::start_with_env(provider, cwd, args, &[], version)
+    }
+
+    fn start_with_env(
+        provider: Provider,
+        cwd: &Path,
+        args: &[&str],
+        env: &[(&str, &str)],
+        version: bool,
+    ) -> Result<Self, String> {
         let mut command = process::cli_command(provider)?;
         command.args(args);
+        for (key, value) in env {
+            command.env(key, value);
+        }
         Ok(Self {
             process: Process::spawn(&mut command, cwd)?,
             next: 0,

@@ -1,4 +1,4 @@
-use super::model_picker::{effort_palette_index, effort_track};
+use super::model_picker::{EFFORT_PALETTES, effort_palette_index, effort_track};
 use super::*;
 use crate::engine::ReasoningChoice;
 
@@ -3261,3 +3261,619 @@ fn routing_dropdown_lists_all_saved_groups() {
     assert!(!open);
 }
 
+#[test]
+fn effort_wave_follows_pointer_on_home_and_stays_ambient_in_conversation() {
+    let bounds = Rect::from_min_size(egui::pos2(240., 44.), vec2(1000., 700.));
+    let mut home = EffortWaveState::default();
+    let mut time = 10.0;
+    let pointer_right = egui::pos2(bounds.left() + 820., bounds.top() + 560.);
+
+    // Hover on the home page for ~1.2s so follow weight and pointer tracking engage.
+    for _ in 0..75 {
+        home.step(time, true, true, Some(pointer_right), bounds);
+        time += 0.016;
+    }
+    assert!(home.follow_weight() > 0.95);
+    assert!((home.smooth_x() - 0.82).abs() < 0.02);
+
+    let (crests, opacity_scales) = home.sample_columns(time);
+    let peak_col = crests
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+        .map(|(col, _)| col)
+        .unwrap();
+    let peak_x = peak_col as f32 / EFFORT_WAVE_COLUMNS as f32;
+    assert!(
+        (peak_x - 0.82).abs() < 0.08,
+        "expected peak near cursor x=0.82, got {peak_x}"
+    );
+    assert!(crests.iter().all(|&c| c > 0. && c < 1.));
+    assert!(opacity_scales[peak_col] > 1.0);
+
+    // Move pointer to the left side on the home page and verify the peak glides left.
+    let pointer_left = egui::pos2(bounds.left() + 180., bounds.top() + 520.);
+    for _ in 0..50 {
+        home.step(time, true, true, Some(pointer_left), bounds);
+        time += 0.016;
+    }
+    let (crests_left, _) = home.sample_columns(time);
+    let peak_left = crests_left
+        .iter()
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+        .map(|(col, _)| col as f32 / EFFORT_WAVE_COLUMNS as f32)
+        .unwrap();
+    assert!(
+        (peak_left - 0.18).abs() < 0.08,
+        "expected peak near cursor x=0.18, got {peak_left}"
+    );
+
+    // In an existing conversation, pointer movement has zero effect and stays identical to ambient.
+    let mut chat = EffortWaveState::default();
+    let mut chat_time = 10.0;
+    for _ in 0..50 {
+        assert!(!chat.step(chat_time, true, false, Some(pointer_right), bounds));
+        chat_time += 0.016;
+    }
+    assert_eq!(chat.follow_weight(), 0.);
+    assert_eq!(chat.height_scale(), 1.);
+    let ambient = EffortWaveState::default();
+    assert_eq!(chat.sample_columns(chat_time), ambient.sample_columns(chat_time));
+}
+
+#[test]
+fn effort_wave_slowly_releases_when_starting_conversation() {
+    let bounds = Rect::from_min_size(egui::pos2(240., 44.), vec2(1000., 700.));
+    let mut wave = EffortWaveState::default();
+    let mut time = 5.0;
+    let start_pos = egui::pos2(bounds.left() + 250., bounds.top() + 500.);
+
+    for _ in 0..80 {
+        wave.step(time, true, true, Some(start_pos), bounds);
+        time += 0.016;
+    }
+    let before_start = wave.follow_weight();
+    assert!(before_start > 0.97);
+
+    // Transition from home to active conversation while moving the pointer far away.
+    let moved_pos = egui::pos2(bounds.left() + 850., bounds.top() + 300.);
+    let settling = wave.step(time, true, false, Some(moved_pos), bounds);
+    assert!(settling);
+    let after_one_frame = wave.follow_weight();
+    assert!(
+        after_one_frame > 0.90,
+        "release should be gradual, not an abrupt snap: {after_one_frame}"
+    );
+
+    // After ~0.6s the wave is still gracefully releasing (well between 0.25 and 0.75).
+    for _ in 0..38 {
+        time += 0.016;
+        wave.step(time, true, false, Some(moved_pos), bounds);
+    }
+    let mid_release = wave.follow_weight();
+    assert!(
+        (0.25..0.75).contains(&mid_release),
+        "expected gradual mid-release weight, got {mid_release}"
+    );
+
+    // After ~5s total, it settles cleanly back to 0 (identical to ambient).
+    for _ in 0..300 {
+        time += 0.016;
+        wave.step(time, true, false, Some(moved_pos), bounds);
+    }
+    assert_eq!(wave.follow_weight(), 0.);
+    let ambient = EffortWaveState::default();
+    assert_eq!(wave.sample_columns(time), ambient.sample_columns(time));
+}
+
+#[test]
+fn effort_wave_respects_reduced_motion() {
+    let bounds = Rect::from_min_size(egui::pos2(0., 0.), vec2(800., 600.));
+    let mut wave = EffortWaveState::default();
+    let pointer = egui::pos2(600., 500.);
+    assert!(!wave.step(1.0, false, true, Some(pointer), bounds));
+    assert!(!wave.step(1.5, false, true, Some(pointer), bounds));
+    assert_eq!(wave.follow_weight(), 0.);
+}
+
+#[test]
+fn effort_wave_reduced_motion_disables_physics_ripples_and_color_flow() {
+    let bounds = Rect::from_min_size(egui::pos2(0., 0.), vec2(800., 600.));
+    let mut wave = EffortWaveState::default();
+    wave.trigger_ripple(0.5, 1.0);
+    wave.set_palette(0.0, 4);
+    let pointer = egui::pos2(600., 500.);
+    assert!(!wave.step(1.0, false, true, Some(pointer), bounds));
+    assert_eq!(wave.wave_energy(), 0.);
+    assert_eq!(wave.surge(), 0.);
+    assert_eq!(wave.palette_index(), 4);
+    assert!(!wave.palette_transitioning(1.0));
+    let (crests, _) = wave.sample_columns(0.0);
+    assert!(crests.iter().all(|&c| c > 0. && c < 1.));
+}
+
+#[test]
+fn effort_wave_ripple_spreads_outward_and_decays() {
+    let bounds = Rect::from_min_size(egui::pos2(0., 0.), vec2(1000., 700.));
+    let mut wave = EffortWaveState::default();
+    wave.trigger_ripple(0.5, 1.0);
+    let energy0 = wave.wave_energy();
+    assert!(energy0 > 0., "a ripple should inject water energy");
+    let center = EFFORT_WAVE_COLUMNS / 2;
+    assert!(wave.heights()[center] > 0.05, "the crest should start raised at the center");
+    assert!(
+        wave.heights()[center - 4].abs() < 0.02 && wave.heights()[center + 4].abs() < 0.02,
+        "the ripple should start localized"
+    );
+
+    let mut time = 0.0;
+    for _ in 0..20 {
+        wave.step(time, true, true, None, bounds);
+        time += 0.016;
+    }
+    assert!(wave.wave_energy() < energy0, "damping should reduce the ripple energy");
+    assert!(
+        wave.heights()[center - 3].abs() > 0.005 || wave.heights()[center + 3].abs() > 0.005,
+        "the ripple should propagate to neighbouring columns"
+    );
+}
+
+#[test]
+fn effort_wave_ripple_reaches_and_reflects_at_edges() {
+    let bounds = Rect::from_min_size(egui::pos2(0., 0.), vec2(1000., 700.));
+    let mut wave = EffortWaveState::default();
+    wave.trigger_ripple(0.15, 1.0);
+    assert!(wave.heights()[0].abs() < 0.002, "the left edge should start calm");
+
+    let mut time = 0.0;
+    let mut edge_excited = false;
+    for _ in 0..45 {
+        wave.step(time, true, true, None, bounds);
+        time += 0.016;
+        if wave.heights()[0].abs() > 0.002 {
+            edge_excited = true;
+        }
+    }
+    assert!(edge_excited, "the ripple should reach the left edge");
+    assert!(wave.wave_energy() > 0., "energy should persist through the reflection");
+}
+
+#[test]
+fn effort_wave_energy_decays_to_rest() {
+    let bounds = Rect::from_min_size(egui::pos2(0., 0.), vec2(1000., 700.));
+    let mut wave = EffortWaveState::default();
+    wave.trigger_ripple(0.5, 1.0);
+    wave.trigger_launch_pulse(0.3);
+    let mut time = 0.0;
+    for _ in 0..600 {
+        wave.step(time, true, true, None, bounds);
+        time += 0.016;
+    }
+    assert!(wave.wave_energy() < 0.0004, "the water should settle back to rest");
+    assert!(
+        !wave.step(time, true, true, None, bounds),
+        "a settled wave should stop requesting fast repaints"
+    );
+}
+
+#[test]
+fn effort_wave_palette_sweeps_softly_and_surges_on_raise() {
+    let mut wave = EffortWaveState::default();
+    wave.set_palette(0.0, 0);
+    assert_eq!(wave.column_color(0.0, 0.0), EFFORT_PALETTES[0][1]);
+
+    let start = 1.0;
+    wave.set_palette(start, 4);
+    assert!(wave.palette_transitioning(start));
+    assert!(wave.surge() > 0., "raising effort should add a surge pulse");
+
+    let mid = start + 0.25;
+    assert!(wave.palette_transitioning(mid));
+    assert_eq!(wave.column_color(mid, 0.02), EFFORT_PALETTES[4][1]);
+    assert_eq!(wave.column_color(mid, 0.98), EFFORT_PALETTES[0][1]);
+
+    let end = start + 0.6;
+    assert!(!wave.palette_transitioning(end));
+    assert_eq!(wave.column_color(end, 0.5), EFFORT_PALETTES[4][1]);
+
+    // Lowering effort is gentler than raising it.
+    let mut up = EffortWaveState::default();
+    up.snap_palette(0);
+    up.set_palette(0.0, 4);
+    let mut down = EffortWaveState::default();
+    down.snap_palette(4);
+    down.set_palette(0.0, 0);
+    assert!(down.surge() < up.surge(), "lowering should pulse more gently than raising");
+
+    // First palette sync on startup should snap silently without a false transition or surge.
+    let mut initial = EffortWaveState::default();
+    initial.set_palette(2.0, 3);
+    assert!(!initial.palette_transitioning(2.0));
+    assert_eq!(initial.surge(), 0.);
+    assert_eq!(initial.column_color(2.0, 0.5), EFFORT_PALETTES[3][1]);
+
+    // Near the end of the sweep, the rightmost edge should blend smoothly instead of snapping.
+    let mut edge = EffortWaveState::default();
+    edge.snap_palette(0);
+    edge.set_palette(10.0, 4);
+    assert_ne!(
+        edge.column_color(10.52, 1.0),
+        EFFORT_PALETTES[0][1],
+        "rightmost column should already be blending near the end of the sweep"
+    );
+}
+
+#[test]
+fn effort_wave_crests_always_stay_below_top() {
+    let bounds = Rect::from_min_size(egui::pos2(0., 0.), vec2(1000., 700.));
+    let mut wave = EffortWaveState::default();
+    let pointer = egui::pos2(820., 560.);
+    let mut time = 10.0;
+    for _ in 0..80 {
+        wave.step(time, true, true, Some(pointer), bounds);
+        time += 0.016;
+    }
+    wave.trigger_ripple(0.8, 1.0);
+    wave.trigger_launch_pulse(0.3);
+    wave.set_palette(time, 6);
+    for _ in 0..120 {
+        wave.step(time, true, true, Some(pointer), bounds);
+        time += 0.016;
+        let (crests, _) = wave.sample_columns(time);
+        assert!(
+            crests.iter().all(|&c| c > 0. && c < 1.),
+            "crest must stay strictly inside (0, 1), got {crests:?}"
+        );
+    }
+}
+
+#[test]
+fn effort_wave_crest_y_stays_within_the_wave_bounds() {
+    let bounds = Rect::from_min_size(egui::pos2(100., 200.), vec2(900., 600.));
+    let mut wave = EffortWaveState::default();
+    let mut time = 0.0;
+    for _ in 0..10 {
+        wave.step(time, true, true, Some(egui::pos2(400., 500.)), bounds);
+        time += 0.016;
+    }
+    for norm_x in [0.0, 0.25, 0.5, 0.75, 1.0] {
+        let y = wave.crest_y_at(norm_x, bounds);
+        assert!(y < bounds.bottom(), "crest y {y} should sit above the bottom edge");
+        assert!(y >= bounds.bottom() - 300., "crest y {y} should stay inside the wave band");
+    }
+}
+
+#[test]
+fn thinking_fidget_activates_only_during_waiting_or_thinking_phase() {
+    use super::thinking_fidget::{STARDUST_COUNT, is_thinking_waiting};
+    use crate::desktop::view_state::{ConversationTab, View};
+
+    assert!((12..=18).contains(&STARDUST_COUNT));
+
+    // Home page: inactive.
+    let home = View::new(Provider::Codex);
+    assert!(!is_thinking_waiting(&home, false));
+
+    // Finished static conversation: inactive.
+    let mut finished = View::new(Provider::Codex);
+    finished.id = Some("conv-1".into());
+    assert!(!is_thinking_waiting(&finished, false));
+
+    let make_snapshot = |status: &str, output: &str| -> Snapshot {
+        serde_json::from_value(serde_json::json!({
+            "id": "run-1",
+            "provider": "codex",
+            "title": "Test",
+            "status": status,
+            "prompt": "hello",
+            "output": output,
+            "images": [],
+            "activity": "正在思考",
+        }))
+        .expect("snapshot json")
+    };
+
+    // Static conversation with completed snapshot: inactive.
+    finished.snapshot = Some(make_snapshot("complete", "All done."));
+    assert!(!is_thinking_waiting(&finished, false));
+
+    // Running task awaiting first snapshot: active.
+    let mut running = View::new(Provider::Codex);
+    running.id = Some("conv-2".into());
+    running.run = Some("run-1".into());
+    assert!(is_thinking_waiting(&running, false));
+
+    // Running task in thinking step with empty output: active.
+    let mut thinking_snap = make_snapshot("running", "");
+    thinking_snap.work.steps.push(Step::thinking(
+        "think-1".into(),
+        StepStatus::Running,
+        "Analyzing requirements...",
+    ));
+    running.snapshot = Some(thinking_snap);
+    assert!(is_thinking_waiting(&running, false));
+
+    // Running task streaming main body text (thinking finished): inactive.
+    let mut streaming_snap = make_snapshot("running", "Here is the solution:\n");
+    streaming_snap.work.steps.push(Step::thinking(
+        "think-1".into(),
+        StepStatus::Complete,
+        "Done thinking.",
+    ));
+    running.snapshot = Some(streaming_snap);
+    assert!(!is_thinking_waiting(&running, false));
+
+    // Running task waiting on a tool step even after partial text: active.
+    let mut tool_snap = make_snapshot("running", "Checking files...");
+    tool_snap.work.steps.push(Step {
+        id: "tool-1".into(),
+        kind: StepKind::Tool,
+        status: StepStatus::Running,
+        after: None,
+        text_offset: Some(17),
+        text: "read_file".into(),
+        exit_code: None,
+        operation: None,
+    });
+    running.snapshot = Some(tool_snap);
+    assert!(is_thinking_waiting(&running, false));
+
+    // Cancelled / stopping run: inactive.
+    running.stopping = true;
+    assert!(!is_thinking_waiting(&running, false));
+    running.stopping = false;
+
+    // Routing-only view (chat pane hidden): inactive.
+    running.snapshot = Some(make_snapshot("running", ""));
+    running.conversation_tabs.active = ConversationTab::Routing;
+    running.conversation_tabs.routing_side = None;
+    assert!(!is_thinking_waiting(&running, true));
+}
+
+#[test]
+fn thinking_fidget_pointer_hover_and_gather_affect_particles() {
+    use super::thinking_fidget::{FidgetPointerInput, stardust_band_rect};
+
+    let chat_rect = Rect::from_min_size(egui::pos2(240., 44.), vec2(900., 560.));
+    let band = stardust_band_rect(chat_rect, chat_rect.bottom()).expect("valid stardust band");
+
+    let mut ambient = ThinkingFidgetState::default();
+    let mut interactive = ThinkingFidgetState::default();
+    let mut time = 1.0;
+
+    for _ in 0..45 {
+        ambient.step(time, true, true, band, chat_rect, FidgetPointerInput::default());
+        interactive.step(
+            time,
+            true,
+            true,
+            band,
+            chat_rect,
+            FidgetPointerInput::default(),
+        );
+        time += 0.016;
+    }
+    assert!(interactive.visibility() > 0.7);
+
+    // Sweep pointer across the center of the stardust band.
+    for step_idx in 0..18 {
+        let px = band.left() + band.width() * (0.30 + step_idx as f32 * 0.025);
+        let py = band.center().y;
+        let ptr = FidgetPointerInput {
+            pos: Some(egui::pos2(px, py)),
+            ..Default::default()
+        };
+        ambient.step(time, true, true, band, chat_rect, FidgetPointerInput::default());
+        interactive.step(time, true, true, band, chat_rect, ptr);
+        time += 0.016;
+    }
+
+    let max_speed = interactive
+        .particles()
+        .iter()
+        .map(|p| p.velocity().length())
+        .fold(0.0f32, f32::max);
+    let max_delta = interactive
+        .particles()
+        .iter()
+        .zip(ambient.particles().iter())
+        .map(|(a, b)| (a.offset() - b.offset()).length())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_speed > 12.0,
+        "expected pointer sweep to impart velocity to nearby stardust, got {max_speed}"
+    );
+    assert!(
+        max_delta > 1.0,
+        "expected pointer sweep to displace nearby stardust, got {max_delta}"
+    );
+
+    // Blank-area light click triggers brief inward gather toward the tap point.
+    let mut gather_state = ThinkingFidgetState::default();
+    let mut gtime = 1.0;
+    for _ in 0..45 {
+        gather_state.step(
+            gtime,
+            true,
+            true,
+            band,
+            chat_rect,
+            FidgetPointerInput::default(),
+        );
+        gtime += 0.016;
+    }
+    let avg_dist = |state: &ThinkingFidgetState| -> f32 {
+        let count = state.particles().len() as f32;
+        state
+            .particles()
+            .iter()
+            .enumerate()
+            .map(|(idx, p)| {
+                let frac = ((idx as f32 * 0.618_033_988_75) + 0.17).fract();
+                let spread = (idx as f32 + 0.5) / count;
+                let nx = (0.5 + (spread - 0.5) * 0.88 + (frac - 0.5) * 0.08).clamp(0.06, 0.94);
+                let ny = 0.20 + ((idx as f32 * 0.381_966_011_25) + 0.29).fract() * 0.68;
+                let anchor = egui::pos2(
+                    band.left() + nx * band.width(),
+                    band.top() + ny * band.height(),
+                );
+                (anchor + p.offset() - band.center()).length()
+            })
+            .sum::<f32>()
+            / count
+    };
+    let before_gather = avg_dist(&gather_state);
+    gather_state.step(
+        gtime,
+        true,
+        true,
+        band,
+        chat_rect,
+        FidgetPointerInput {
+            pos: Some(band.center()),
+            secondary_down: false,
+            blank_primary_clicked: true,
+        },
+    );
+    for _ in 0..15 {
+        gtime += 0.016;
+        gather_state.step(
+            gtime,
+            true,
+            true,
+            band,
+            chat_rect,
+            FidgetPointerInput {
+                pos: Some(band.center()),
+                ..Default::default()
+            },
+        );
+    }
+    let during_gather = avg_dist(&gather_state);
+    assert!(
+        during_gather < before_gather - 5.0,
+        "expected blank click / hold to pull stardust inward: before={before_gather}, during={during_gather}"
+    );
+}
+
+#[test]
+fn thinking_fidget_fades_out_to_zero_and_stops_repaint_after_completion() {
+    use super::thinking_fidget::{FidgetPointerInput, stardust_band_rect};
+
+    let chat_rect = Rect::from_min_size(egui::pos2(0., 0.), vec2(800., 600.));
+    let band = stardust_band_rect(chat_rect, chat_rect.bottom()).expect("valid stardust band");
+    let mut fidget = ThinkingFidgetState::default();
+    let mut time = 2.0;
+
+    for _ in 0..60 {
+        assert!(fidget.step(
+            time,
+            true,
+            true,
+            band,
+            chat_rect,
+            FidgetPointerInput::default()
+        ));
+        time += 0.016;
+    }
+    let peak_visibility = fidget.visibility();
+    assert!(peak_visibility > 0.85);
+
+    // End thinking/waiting: fades out over ~0.6s.
+    time += 0.016;
+    assert!(fidget.step(
+        time,
+        true,
+        false,
+        band,
+        chat_rect,
+        FidgetPointerInput::default()
+    ));
+    for _ in 0..18 {
+        time += 0.016;
+        fidget.step(
+            time,
+            true,
+            false,
+            band,
+            chat_rect,
+            FidgetPointerInput::default(),
+        );
+    }
+    let mid_visibility = fidget.visibility();
+    assert!(
+        (0.1..0.85).contains(&mid_visibility),
+        "expected smooth mid-fade visibility, got {mid_visibility}"
+    );
+
+    // Finish the remaining fade-out (~0.6s total) -> returns false and stops repainting.
+    for _ in 0..30 {
+        time += 0.016;
+        fidget.step(
+            time,
+            true,
+            false,
+            band,
+            chat_rect,
+            FidgetPointerInput::default(),
+        );
+    }
+    assert_eq!(fidget.visibility(), 0.0);
+    assert!(!fidget.step(
+        time + 0.016,
+        true,
+        false,
+        band,
+        chat_rect,
+        FidgetPointerInput::default()
+    ));
+    assert!(
+        fidget
+            .particles()
+            .iter()
+            .all(|p| p.offset() == egui::Vec2::ZERO && p.velocity() == egui::Vec2::ZERO)
+    );
+}
+
+#[test]
+fn thinking_fidget_respects_reduced_motion() {
+    use super::thinking_fidget::{FidgetPointerInput, stardust_band_rect};
+
+    let chat_rect = Rect::from_min_size(egui::pos2(0., 0.), vec2(800., 600.));
+    let band = stardust_band_rect(chat_rect, chat_rect.bottom()).expect("valid stardust band");
+    let mut fidget = ThinkingFidgetState::default();
+
+    assert!(!fidget.step(
+        1.0,
+        false,
+        true,
+        band,
+        chat_rect,
+        FidgetPointerInput {
+            pos: Some(band.center()),
+            ..Default::default()
+        }
+    ));
+    assert_eq!(fidget.visibility(), 0.0);
+
+    // Also resets immediately if reduced motion is enabled while visible.
+    assert!(fidget.step(
+        1.5,
+        true,
+        true,
+        band,
+        chat_rect,
+        FidgetPointerInput::default()
+    ));
+    assert!(fidget.visibility() > 0.0);
+    assert!(!fidget.step(
+        1.6,
+        false,
+        true,
+        band,
+        chat_rect,
+        FidgetPointerInput::default()
+    ));
+    assert_eq!(fidget.visibility(), 0.0);
+}

@@ -1,4 +1,7 @@
-use super::{Approval, QuestionRequest, RunSummary, Service, Snapshot, Status};
+use super::{
+    Approval, QuestionRequest, RunSummary, Service, Snapshot, Status, TurnSegmentToPersist,
+    checkpoints,
+};
 use crate::{
     engine::{
         self, ConversationReference, Message, Provider, Role, Transcript,
@@ -7,7 +10,7 @@ use crate::{
     },
     settings,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -20,6 +23,7 @@ use std::{
 const DB_FILE: &str = "naro.sqlite3";
 const ATTACHMENTS_DIR: &str = "conversation-attachments";
 pub(super) const DB_ERROR: &str = "无法读取或保存 Naro 本机数据";
+const INTERRUPTED_TURN: &str = "上次运行意外中断，已恢复保存的消息。";
 const HANDOFF_SUMMARY_BYTES: usize = 6 * 1024;
 const DEFAULT_PERMISSION_SCOPE: &str = "";
 
@@ -528,6 +532,27 @@ pub(super) fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
          CREATE INDEX IF NOT EXISTS idx_conversation_turns_client_msg
              ON conversation_turns (conversation_id, client_message_id);
 
+         CREATE TABLE IF NOT EXISTS conversation_turn_checkpoints (
+             run_id TEXT NOT NULL,
+             segment INTEGER NOT NULL,
+             conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+             provider TEXT NOT NULL,
+             native_session_id TEXT NOT NULL,
+             model TEXT,
+             client_message_id TEXT,
+             user_text TEXT NOT NULL,
+             user_references_json TEXT NOT NULL,
+             user_local_files_json TEXT NOT NULL,
+             user_attachments_json TEXT NOT NULL,
+             assistant_text TEXT NOT NULL,
+             assistant_work_json TEXT NOT NULL,
+             routing_json TEXT,
+             created_at INTEGER NOT NULL,
+             PRIMARY KEY (run_id, segment)
+         );
+         CREATE INDEX IF NOT EXISTS idx_turn_checkpoints_conversation
+             ON conversation_turn_checkpoints (conversation_id);
+
          CREATE TABLE IF NOT EXISTS conversation_attention (
              conversation_id TEXT PRIMARY KEY,
              run_id TEXT NOT NULL,
@@ -574,14 +599,75 @@ fn migrate_columns(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+fn latest_turn_seq(conn: &Connection, conversation_id: &str) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT COALESCE(MAX(turn_seq), 0) FROM conversation_turns WHERE conversation_id = ?1",
+        [conversation_id],
+        |row| row.get(0),
+    )
+}
+
+fn checkpoint_attachments(
+    conn: &Connection,
+    run_id: &str,
+    segment: usize,
+) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT user_attachments_json FROM conversation_turn_checkpoints WHERE run_id = ?1 AND segment = ?2",
+        params![run_id, segment],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+pub(super) fn recover_turn_checkpoints(
+    conn: &mut Connection,
+    state_dir: &Path,
+) -> rusqlite::Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let runs = {
+        let mut stmt = tx.prepare(
+            "SELECT run_id, conversation_id FROM conversation_turn_checkpoints
+             GROUP BY run_id, conversation_id ORDER BY MIN(created_at), run_id",
+        )?;
+        stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for (run_id, id) in runs {
+        if !checkpoints::owner_gone(state_dir, &run_id) {
+            continue;
+        }
+        let last_seq = latest_turn_seq(&tx, &id)?;
+        tx.execute(
+            "INSERT INTO conversation_turns
+                 (conversation_id, turn_seq, provider, native_session_id, model, client_message_id,
+                  user_text, user_local_files_json, user_attachments_json,
+                  assistant_text, assistant_work_json, routing_json, status, error, created_at, updated_at,
+                  user_references_json)
+             SELECT c.conversation_id, ?2 + ROW_NUMBER() OVER (ORDER BY c.segment), c.provider,
+                    COALESCE(NULLIF(c.native_session_id, ''), b.session_id, ''), c.model, c.client_message_id,
+                    c.user_text, c.user_local_files_json, c.user_attachments_json,
+                    c.assistant_text, c.assistant_work_json, c.routing_json,
+                    'stopped', ?3, c.created_at, c.created_at, c.user_references_json
+             FROM conversation_turn_checkpoints c
+             LEFT JOIN conversation_bindings b ON b.conversation_id = c.conversation_id AND b.provider = c.provider
+             WHERE c.run_id = ?1",
+            params![run_id, last_seq, INTERRUPTED_TURN],
+        )?;
+        tx.execute("DELETE FROM conversation_turn_checkpoints WHERE run_id = ?1", [&run_id])?;
+    }
+    tx.commit()
+}
+
 impl Service {
     pub(super) fn db(&self) -> Result<MutexGuard<'_, Option<Connection>>, String> {
         let mut db = self.0.store.lock().unwrap();
         if db.is_none() {
             let dir = settings::state_dir()?;
             fs::create_dir_all(&dir).map_err(|_| DB_ERROR)?;
-            let connection = Connection::open(dir.join(DB_FILE)).map_err(|_| DB_ERROR)?;
+            let mut connection = Connection::open(dir.join(DB_FILE)).map_err(|_| DB_ERROR)?;
             init_schema(&connection).map_err(|_| DB_ERROR)?;
+            recover_turn_checkpoints(&mut connection, &dir).map_err(|_| DB_ERROR)?;
             *db = Some(connection);
         }
         Ok(db)
@@ -1197,23 +1283,27 @@ impl Service {
         &self,
         conversation_id: &str,
         record: NewTurnRecord<'_>,
+        checkpoint: Option<(&str, usize)>,
     ) -> Result<i64, String> {
         let now = engine::unix_time(SystemTime::now());
         let mut db = self.db()?;
         let conn = db.as_mut().unwrap();
-        let tx = conn.transaction().map_err(|_| DB_ERROR)?;
-        let next_seq: i64 = tx
-            .query_row(
-                "SELECT COALESCE(MAX(turn_seq), 0) + 1 FROM conversation_turns WHERE conversation_id = ?1",
-                [conversation_id],
-                |row| row.get(0),
-            )
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|_| DB_ERROR)?;
-        let stored_attachments = save_image_attachments(conversation_id, next_seq, record.images);
+        let next_seq = latest_turn_seq(&tx, conversation_id).map_err(|_| DB_ERROR)? + 1;
+        let saved_attachments = checkpoint
+            .map(|(run_id, segment)| checkpoint_attachments(&tx, run_id, segment))
+            .transpose()
+            .map_err(|_| DB_ERROR)?
+            .flatten();
+        let attachments_json = saved_attachments.unwrap_or_else(|| {
+            let stored =
+                save_image_attachments(conversation_id, &next_seq.to_string(), record.images);
+            serde_json::to_string(&stored).unwrap_or_else(|_| "[]".into())
+        });
         let local_files_json =
             serde_json::to_string(record.local_files).unwrap_or_else(|_| "[]".into());
-        let attachments_json =
-            serde_json::to_string(&stored_attachments).unwrap_or_else(|_| "[]".into());
         let references_json = serde_json::to_string(record.conversation_references)
             .map_err(|_| DB_ERROR)?;
         let work_json =
@@ -1306,9 +1396,96 @@ impl Service {
             )
             .map_err(|_| DB_ERROR)?;
         }
+        if let Some((run_id, segment)) = checkpoint {
+            tx.execute(
+                "DELETE FROM conversation_turn_checkpoints WHERE run_id = ?1 AND segment = ?2",
+                params![run_id, segment],
+            )
+            .map_err(|_| DB_ERROR)?;
+        }
         tx.commit().map_err(|_| DB_ERROR)?;
         self.forget_transcript(conversation_id);
         Ok(next_seq)
+    }
+
+    pub(super) fn save_turn_checkpoints(
+        &self,
+        conversation_id: &str,
+        run_id: &str,
+        first_segment: usize,
+        native_session_id: &str,
+        segments: &[TurnSegmentToPersist],
+    ) -> Result<(), String> {
+        let now = engine::unix_time(SystemTime::now());
+        let mut db = self.db()?;
+        let tx = db
+            .as_mut()
+            .unwrap()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|_| DB_ERROR)?;
+        let mut insert = tx
+            .prepare_cached(
+                "INSERT INTO conversation_turn_checkpoints
+                 (run_id, segment, conversation_id, provider, native_session_id, model, client_message_id,
+                  user_text, user_references_json, user_local_files_json, user_attachments_json,
+                  assistant_text, assistant_work_json, routing_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             ON CONFLICT(run_id, segment) DO UPDATE SET
+                 provider = excluded.provider,
+                 native_session_id = excluded.native_session_id,
+                 model = excluded.model,
+                 assistant_text = excluded.assistant_text,
+                 assistant_work_json = excluded.assistant_work_json,
+                 routing_json = excluded.routing_json",
+            )
+            .map_err(|_| DB_ERROR)?;
+        for (index, turn) in segments.iter().enumerate() {
+            let segment = first_segment + index;
+            let attachments = checkpoint_attachments(&tx, run_id, segment)
+                .map_err(|_| DB_ERROR)?
+                .unwrap_or_else(|| {
+                    let prefix = format!("{run_id}-{segment}");
+                    let stored = save_image_attachments(conversation_id, &prefix, &turn.images);
+                    serde_json::to_string(&stored).unwrap_or_else(|_| "[]".into())
+                });
+            let routing = turn
+                .routing
+                .as_ref()
+                .and_then(|routing| serde_json::to_string(routing).ok());
+            insert
+                .execute(params![
+                    run_id,
+                    segment,
+                    conversation_id,
+                    provider_key(turn.provider),
+                    native_session_id,
+                    turn.model,
+                    turn.client_message_id.map(|id| id.to_string()),
+                    turn.user_text,
+                    serde_json::to_string(&turn.references).map_err(|_| DB_ERROR)?,
+                    serde_json::to_string(&turn.local_files).map_err(|_| DB_ERROR)?,
+                    attachments,
+                    turn.assistant_text,
+                    serde_json::to_string(&turn.assistant_work).map_err(|_| DB_ERROR)?,
+                    routing,
+                    now,
+                ])
+                .map_err(|_| DB_ERROR)?;
+        }
+        drop(insert);
+        tx.commit().map_err(|_| DB_ERROR.into())
+    }
+
+    pub(super) fn discard_turn_checkpoints(&self, run_id: &str) -> Result<(), String> {
+        let db = self.db()?;
+        db.as_ref()
+            .unwrap()
+            .execute(
+                "DELETE FROM conversation_turn_checkpoints WHERE run_id = ?1",
+                [run_id],
+            )
+            .map_err(|_| DB_ERROR)?;
+        Ok(())
     }
 
     pub(crate) fn import_conversation_with_turns(
@@ -1528,7 +1705,7 @@ impl Service {
             }
             if !turn.assistant_text.is_empty() || !turn.assistant_work.is_empty() {
                 let mut work = turn.assistant_work.clone();
-                work.finish(false);
+                work.finish(turn.status == "stopped");
                 messages.push(Message {
                     role: Role::Assistant,
                     text: turn.assistant_text.clone(),
@@ -1549,7 +1726,9 @@ impl Service {
             agents: None,
             model: last_model,
             reasoning_effort: record.conversation.last_reasoning_effort.clone(),
-            warning: None,
+            warning: turns.last().and_then(|turn| {
+                (turn.error.as_deref() == Some(INTERRUPTED_TURN)).then(|| INTERRUPTED_TURN.into())
+            }),
             revision: Some(record.transcript_revision(turn_seq)),
         };
         self.cache_transcript(conversation_id.to_owned(), &transcript);
@@ -2435,7 +2614,7 @@ fn extract_baseline_turns(
 
 fn save_image_attachments(
     conversation_id: &str,
-    turn_seq: i64,
+    file_prefix: &str,
     images: &[ImageAttachment],
 ) -> Vec<StoredAttachment> {
     if images.is_empty() {
@@ -2450,7 +2629,7 @@ fn save_image_attachments(
     }
     let mut saved = Vec::with_capacity(images.len());
     for (idx, image) in images.iter().enumerate() {
-        let file = format!("{turn_seq}-{idx}.png");
+        let file = format!("{file_prefix}-{idx}.png");
         let path = dir.join(&file);
         if fs::write(&path, image.png_bytes()).is_ok() {
             saved.push(StoredAttachment {

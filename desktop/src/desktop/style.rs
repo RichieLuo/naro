@@ -412,11 +412,11 @@ pub(super) enum Icon {
 impl Icon {
     pub(super) fn permission(mode: &str) -> Self {
         match mode {
-            "request-approval" | "manual" | "default" => Self::Lock,
-            "full-access" | "bypassPermissions" | "turbo" => Self::Unlock,
+            "request-approval" | "manual" | "default" | "workspace-write" => Self::Lock,
+            "full-access" | "bypassPermissions" | "turbo" | "danger-full-access" => Self::Unlock,
             "approve-for-me" | "auto" => Self::ShieldCheck,
             "acceptEdits" | "accept-edits" => Self::Pencil,
-            "plan" => Self::Document,
+            "plan" | "read-only" => Self::Document,
             "dontAsk" => Self::Blocked,
             _ => Self::Sliders,
         }
