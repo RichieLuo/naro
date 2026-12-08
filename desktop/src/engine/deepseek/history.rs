@@ -21,13 +21,8 @@ fn home() -> PathBuf {
 }
 
 fn project_key(cwd: &Path) -> String {
+    let cwd = super::strip_windows_verbatim(cwd);
     let cwd = cwd.to_string_lossy();
-    #[cfg(windows)]
-    let cwd = if let Some(unc) = cwd.strip_prefix(r"\\?\UNC\") {
-        std::borrow::Cow::Owned(format!(r"\\{unc}"))
-    } else {
-        std::borrow::Cow::Borrowed(cwd.strip_prefix(r"\\?\").unwrap_or(&cwd))
-    };
     let mut readable = String::new();
     let mut separator = false;
     for unit in cwd.encode_utf16() {

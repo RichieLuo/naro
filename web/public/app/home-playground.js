@@ -3,6 +3,7 @@ const CLICK_GAP_MS = 700;
 const MAGNET_RADIUS = 104;
 const MAX_OFFSET = 6.5;
 const ORB_RADIUS = 4.5;
+const GLOW_SCALE = 2.1;
 
 const clamp = (value, low, high) => Math.max(low, Math.min(high, value));
 
@@ -266,15 +267,19 @@ export function createHomePlayground({chatPage, getHome, nextGreeting, effortWav
     renderScore(now);
   }
 
-  function paintLight(x, y, radius, alpha) {
-    ctx.globalAlpha = alpha * 0.14;
-    ctx.beginPath();
-    ctx.arc(x, y, radius * 2.4, 0, Math.PI * 2);
-    ctx.fill();
+  function paintGlow(x, y, radiusX, radiusY, angle, alpha) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(angle);
+    ctx.scale(radiusX, radiusY);
     ctx.globalAlpha = alpha;
-    ctx.beginPath();
-    ctx.arc(x, y, radius, 0, Math.PI * 2);
-    ctx.fill();
+    ctx.fillRect(-1, -1, 2, 2);
+    ctx.restore();
+  }
+
+  function paintLight(x, y, radius, alpha) {
+    const extent = radius * GLOW_SCALE;
+    paintGlow(x, y, extent, extent, 0, alpha);
   }
 
   function paint(bounds, top, composerTop, water) {
@@ -290,8 +295,8 @@ export function createHomePlayground({chatPage, getHome, nextGreeting, effortWav
     ctx.beginPath();
     ctx.rect(bounds.left, top, bounds.width, Math.max(0, composerTop - top));
     ctx.clip();
-    const color = chatPage.style.getPropertyValue("--home-playground-effort") || getComputedStyle(chatPage).getPropertyValue("--accent");
-    ctx.strokeStyle = ctx.fillStyle = color.trim();
+    const color = (chatPage.style.getPropertyValue("--home-playground-effort") || getComputedStyle(chatPage).getPropertyValue("--accent")).trim();
+    ctx.strokeStyle = color;
     ctx.lineCap = "round";
     if (active) {
       ctx.lineWidth = 1.6;
@@ -305,13 +310,20 @@ export function createHomePlayground({chatPage, getHome, nextGreeting, effortWav
         ctx.stroke();
       }
     }
-    ctx.lineWidth = 2;
+    const glow = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
+    glow.addColorStop(0, color);
+    // Sample the same cubic falloff as the desktop light texture.
+    for (const edge of [0.22, 0.44, 0.66, 0.84]) {
+      const opacity = (1 - edge * edge) ** 3;
+      glow.addColorStop(edge, `color-mix(in srgb, ${color} ${opacity * 100}%, transparent)`);
+    }
+    glow.addColorStop(1, "transparent");
+    ctx.fillStyle = glow;
     for (const orb of orbs) {
-      ctx.globalAlpha = 0.18;
-      ctx.beginPath();
-      ctx.moveTo(orb.x - orb.vx * 0.14, orb.y - orb.vy * 0.14);
-      ctx.lineTo(orb.x, orb.y);
-      ctx.stroke();
+      const driftX = orb.vx * 0.12;
+      const driftY = orb.vy * 0.12;
+      paintGlow(orb.x - driftX * 0.54, orb.y - driftY * 0.54, ORB_RADIUS * 0.9,
+        ORB_RADIUS * 0.7 + Math.hypot(driftX, driftY) / 2, Math.atan2(-orb.vx, orb.vy), 0.24);
       paintLight(orb.x, orb.y, ORB_RADIUS, 0.86);
     }
     for (const drop of drops) paintLight(drop.x, drop.y, drop.radius, 0.77);

@@ -41,12 +41,27 @@ fn permission_modes() -> Vec<PermissionChoice> {
         .collect()
 }
 
+pub(super) fn strip_windows_verbatim(path: &Path) -> std::borrow::Cow<'_, Path> {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            return std::borrow::Cow::Owned(PathBuf::from(format!(r"\\{unc}")));
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            return std::borrow::Cow::Owned(PathBuf::from(rest));
+        }
+    }
+    std::borrow::Cow::Borrowed(path)
+}
+
 fn connect(
     cwd: &Path,
     patch: Option<&Path>,
     permission_mode: Option<&str>,
     cancel: &AtomicBool,
 ) -> Result<Rpc, String> {
+    let cwd = strip_windows_verbatim(cwd);
     let mut args = vec!["--profile", "acp"];
     if let Some(patch) = patch {
         args.extend([
@@ -58,7 +73,7 @@ fn connect(
         .map(|mode| ("DSH_PERMISSION_MODE", mode))
         .into_iter()
         .collect();
-    let mut rpc = Rpc::start_with_env(Provider::DeepSeek, cwd, &args, &env, true)?;
+    let mut rpc = Rpc::start_with_env(Provider::DeepSeek, &cwd, &args, &env, true)?;
     let reply = rpc
         .control(
             "initialize",
@@ -108,7 +123,8 @@ fn open_session(
     bridge: Option<&crate::orchestration_bridge::McpBridge>,
     cancel: &AtomicBool,
 ) -> Result<(String, Value), String> {
-    let mut params = json!({"cwd":cwd, "mcpServers":[]});
+    let cwd = strip_windows_verbatim(cwd);
+    let mut params = json!({"cwd":cwd.as_ref(), "mcpServers":[]});
     if let Some(bridge) = bridge {
         params["mcpServers"] = json!([bridge.acp_config()]);
     }
@@ -361,10 +377,11 @@ pub(super) fn run(request: &TurnRequest, turn: &Turn<'_>) -> Result<(), String> 
         .permission_mode
         .as_deref()
         .unwrap_or(DEFAULT_PERMISSION_MODE);
-    let mut rpc = connect(&request.cwd, None, Some(mode), turn.cancel)?;
+    let cwd = strip_windows_verbatim(&request.cwd);
+    let mut rpc = connect(&cwd, None, Some(mode), turn.cancel)?;
     let (id, state) = open_session(
         &mut rpc,
-        &request.cwd,
+        &cwd,
         request.session_id.as_deref(),
         bridge.as_ref(),
         turn.cancel,
@@ -387,13 +404,34 @@ pub(super) fn run(request: &TurnRequest, turn: &Turn<'_>) -> Result<(), String> 
             rollout: None,
         });
 
+        let normalized_files;
+        let local_files = if cfg!(windows)
+            && request
+                .local_files
+                .iter()
+                .any(|file| file.path.starts_with(r"\\?\"))
+        {
+            normalized_files = request
+                .local_files
+                .iter()
+                .map(|file| attachments::LocalAttachment {
+                    path: strip_windows_verbatim(Path::new(&file.path))
+                        .to_string_lossy()
+                        .into_owned(),
+                    directory: file.directory,
+                })
+                .collect::<Vec<_>>();
+            normalized_files.as_slice()
+        } else {
+            &request.local_files
+        };
         let mut prompt =
-            attachments::with_local_files(&request.prompt, &request.local_files).into_owned();
+            attachments::with_local_files(&request.prompt, local_files).into_owned();
         if !request.additional_directories.is_empty() {
             let roots = request
                 .additional_directories
                 .iter()
-                .map(|path| path.display().to_string())
+                .map(|path| strip_windows_verbatim(path).display().to_string())
                 .collect::<Vec<_>>();
             prompt = format!(
                 "{PROJECT_ROOTS_HEADER}\n{}{HANDOFF_USER_MARKER}{prompt}",
@@ -486,5 +524,26 @@ mod tests {
         assert!(validate_permission_mode(Provider::DeepSeek, Some("danger-full-access")).is_ok());
         assert!(validate_permission_mode(Provider::DeepSeek, Some("read-only")).is_ok());
         assert!(validate_permission_mode(Provider::DeepSeek, Some("unknown")).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn deepseek_strips_windows_verbatim_prefix_from_paths() {
+        assert_eq!(
+            strip_windows_verbatim(Path::new(r"\\?\D:\")),
+            Path::new(r"D:\")
+        );
+        assert_eq!(
+            strip_windows_verbatim(Path::new(r"\\?\D:\WorkSpace\Naro")),
+            Path::new(r"D:\WorkSpace\Naro")
+        );
+        assert_eq!(
+            strip_windows_verbatim(Path::new(r"\\?\UNC\server\share\repo")),
+            Path::new(r"\\server\share\repo")
+        );
+        assert_eq!(
+            strip_windows_verbatim(Path::new(r"D:\WorkSpace\Naro")),
+            Path::new(r"D:\WorkSpace\Naro")
+        );
     }
 }

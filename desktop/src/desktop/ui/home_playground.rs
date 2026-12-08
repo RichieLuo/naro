@@ -10,6 +10,8 @@ const CLICK_GAP: f64 = 0.7;
 const MAGNET_RADIUS: f32 = 104.;
 const MAX_OFFSET: f32 = 6.5;
 const ORB_RADIUS: f32 = 4.5;
+const GLOW_SCALE: f32 = 2.1;
+const GLOW_UV: Rect = Rect::from_min_max(Pos2::ZERO, pos2(1., 1.));
 
 struct Mote {
     position: Pos2,
@@ -95,6 +97,7 @@ pub(crate) struct HomePlayground {
     drops: Vec<Mote>,
     sparks: Vec<Mote>,
     orbs: Vec<Orb>,
+    light_texture: Option<egui::TextureHandle>,
 }
 
 impl HomePlayground {
@@ -419,7 +422,7 @@ impl HomePlayground {
         });
     }
 
-    fn paint(&self, painter: &egui::Painter, water: &Water<'_>, color: Color32) {
+    fn paint(&mut self, painter: &egui::Painter, water: &Water<'_>, color: Color32) {
         if self.active {
             for index in 0..12 {
                 let x = |step| water.crest_x + water.half_width() * (step as f32 / 6. - 1.);
@@ -431,23 +434,47 @@ impl HomePlayground {
                 );
             }
         }
+        let texture = self
+            .light_texture
+            .get_or_insert_with(|| make_light_texture(painter.ctx()))
+            .id();
         for orb in &self.orbs {
-            painter.line_segment(
-                [orb.position - orb.velocity * 0.14, orb.position],
-                Stroke::new(2., color.gamma_multiply(0.18)),
+            let drift = orb.velocity * 0.12;
+            let center = orb.position - drift * 0.54;
+            let size = vec2(ORB_RADIUS * 1.8, ORB_RADIUS * 1.4 + drift.length());
+            let mut trail = Mesh::with_texture(texture);
+            trail.add_rect_with_uv(
+                Rect::from_center_size(center, size),
+                GLOW_UV,
+                color.gamma_multiply(0.24),
             );
-            paint_light(painter, orb.position, ORB_RADIUS, color, 0.86);
+            let angle = (-orb.velocity.x).atan2(orb.velocity.y);
+            trail.rotate(egui::emath::Rot2::from_angle(angle), center);
+            painter.add(egui::Shape::mesh(trail));
+            paint_light(
+                painter,
+                texture,
+                orb.position,
+                ORB_RADIUS,
+                color.gamma_multiply(0.86),
+            );
         }
         for drop in &self.drops {
-            paint_light(painter, drop.position, drop.radius, color, 0.77);
+            paint_light(
+                painter,
+                texture,
+                drop.position,
+                drop.radius,
+                color.gamma_multiply(0.77),
+            );
         }
         for spark in &self.sparks {
             paint_light(
                 painter,
+                texture,
                 spark.position,
                 spark.radius,
-                color,
-                (spark.life * 2.2).min(0.72),
+                color.gamma_multiply((spark.life * 2.2).min(0.72)),
             );
         }
     }
@@ -465,10 +492,38 @@ fn scatter(sparks: &mut Vec<Mote>, origin: Pos2, count: usize, life: f32) {
     }
 }
 
-fn paint_light(painter: &egui::Painter, position: Pos2, radius: f32, color: Color32, alpha: f32) {
-    painter.circle_filled(position, radius * 2.4, color.gamma_multiply(alpha * 0.14));
-    let core = lerp_color(color, Color32::WHITE, 0.26);
-    painter.circle_filled(position, radius, core.gamma_multiply(alpha));
+fn make_light_texture(ctx: &egui::Context) -> egui::TextureHandle {
+    const SIDE: usize = 64;
+    let pixels = (0..SIDE * SIDE)
+        .map(|index| {
+            let normalized = |pixel: usize| (pixel as f32 + 0.5) * 2. / SIDE as f32 - 1.;
+            let x = normalized(index % SIDE);
+            let y = normalized(index / SIDE);
+            let opacity = (1. - x * x - y * y).max(0.).powi(3);
+            Color32::from_white_alpha((opacity * 255.).round() as u8)
+        })
+        .collect();
+    ctx.load_texture(
+        "home playground soft light",
+        egui::ColorImage::new([SIDE, SIDE], pixels),
+        egui::TextureOptions::LINEAR,
+    )
+}
+
+fn paint_light(
+    painter: &egui::Painter,
+    texture: egui::TextureId,
+    position: Pos2,
+    radius: f32,
+    tint: Color32,
+) {
+    let extent = Vec2::splat(radius * GLOW_SCALE * 2.);
+    painter.image(
+        texture,
+        Rect::from_center_size(position, extent),
+        GLOW_UV,
+        tint,
+    );
 }
 
 fn paint_logo(ui: &Ui, texture: egui::TextureId, rect: Rect, tilt: f32) {
