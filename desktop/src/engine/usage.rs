@@ -285,6 +285,7 @@ fn roots(provider: Provider) -> Vec<PathBuf> {
         }
         Provider::Claude => super::claude::projects().into_iter().collect(),
         Provider::Grok => vec![super::grok::home().join("sessions")],
+        Provider::DeepSeek => vec![super::deepseek::sessions_root()],
         Provider::Antigravity => std::env::var_os("ANTIGRAVITY_DATA_DIR")
             .filter(|path| !path.is_empty())
             .map(|path| vec![PathBuf::from(path).join("conversations")])
@@ -306,6 +307,15 @@ struct Discover {
 
 impl Discover {
     fn walk(&mut self, directory: &Path, depth: u8) {
+        if self.provider == Provider::DeepSeek && depth == 2 {
+            // There can be several on-disk generations of one session.
+            match super::deepseek::latest_log(directory) {
+                Ok(Some(path)) => self.add_file(path),
+                Ok(None) => {}
+                Err(_) => self.partial = true,
+            }
+            return;
+        }
         let entries = match directory.read_dir() {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return,
@@ -340,20 +350,25 @@ impl Discover {
                 Provider::Claude => extension == Some("jsonl"),
                 Provider::Antigravity => matches!(extension, Some("db" | "pb")),
                 Provider::Grok => entry.file_name() == "updates.jsonl",
+                Provider::DeepSeek => false,
             };
             if kind.is_file() && accepted {
-                match FileVersion::read(&path, self.provider) {
-                    Ok(version) if version.modified() >= self.since => {
-                        if extension == Some("pb") {
-                            self.partial = true;
-                        } else {
-                            self.files.push((path, version));
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(_) => self.partial = true,
+                self.add_file(path);
+            }
+        }
+    }
+
+    fn add_file(&mut self, path: PathBuf) {
+        match FileVersion::read(&path, self.provider) {
+            Ok(version) if version.modified() >= self.since => {
+                if path.extension().is_some_and(|extension| extension == "pb") {
+                    self.partial = true;
+                } else {
+                    self.files.push((path, version));
                 }
             }
+            Ok(_) => {}
+            Err(_) => self.partial = true,
         }
     }
 }
@@ -400,7 +415,11 @@ fn read_jsonl(path: &Path, provider: Provider, deadline: Instant) -> Result<Read
         Provider::Codex => b"\"token_",
         _ => b"\"usage\"",
     });
-    let mut reader = BufReader::with_capacity(128 * 1024, File::open(path).map_err(|_| ())?);
+    let mut reader: Box<dyn BufRead> = if provider == Provider::DeepSeek {
+        super::deepseek::open_log(path).map_err(|_| ())?
+    } else {
+        Box::new(BufReader::with_capacity(128 * 1024, File::open(path).map_err(|_| ())?))
+    };
     let mut line = Vec::new();
     let mut usage = ReadUsage::default();
     let mut codex = CodexReader::default();
@@ -431,12 +450,31 @@ fn read_jsonl(path: &Path, provider: Provider, deadline: Instant) -> Result<Read
             let record = match provider {
                 Provider::Codex => codex.record(&row),
                 Provider::Grok => grok_record(&row),
+                Provider::DeepSeek => deepseek_record(&row),
                 _ => claude_record(&row),
             };
             usage.records.extend(record);
         }
     }
     Ok(usage)
+}
+
+fn deepseek_record(row: &Value) -> Option<Record> {
+    if row["type"] != "assistant/message" {
+        return None;
+    }
+    let usage = &row["data"]["usage"];
+    let counts = TokenCounts::from_uncached(
+        usage["inputTokens"].as_u64()?,
+        usage["outputTokens"].as_u64()?,
+        number(usage, "cacheReadTokens"),
+        number(usage, "cacheWriteTokens"),
+    );
+    Some(Record {
+        at: row["time"].as_i64()?.checked_mul(1_000_000)?,
+        counts,
+        id: request_id(&row["data"]["message"]["id"]),
+    })
 }
 
 fn timestamp(row: &Value) -> Option<i64> {

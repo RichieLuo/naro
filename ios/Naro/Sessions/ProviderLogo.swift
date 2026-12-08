@@ -25,6 +25,7 @@ struct ProviderLogo: View {
         case "claude": "ProviderClaude"
         case "antigravity": "ProviderAntigravity"
         case "grok": "ProviderGrok"
+        case "deepseek": "ProviderDeepSeek"
         default: nil
         }
     }

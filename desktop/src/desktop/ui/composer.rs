@@ -82,6 +82,7 @@ impl Desktop {
         // Smart Teams / Orchestration banner hidden in this version.
         if self.restore_composer_focus
             && self.action_dialog.is_none()
+            && self.reference_picker.is_none()
             && !self.view.helper_authorization.settings_open
             && self.view.helper_authorization.diff_modal.is_none()
         {
@@ -89,6 +90,7 @@ impl Desktop {
             self.restore_composer_focus = false;
         }
         let keyboard_enabled = self.action_dialog.is_none()
+            && self.reference_picker.is_none()
             && self.view.agent_inspection.is_none()
             && !self.view.helper_authorization.settings_open
             && self.view.helper_authorization.diff_modal.is_none()
@@ -303,10 +305,34 @@ impl Desktop {
         });
         let trigger = ui
             .add_enabled_ui(!self.view.pending(), |ui| {
-                composer_tool(ui, Icon::Plus, title, palette.composer_text)
+                composer_tool(ui, Icon::Plus, language.text("附件"), palette.composer_text)
             })
             .inner;
-        if !trigger.clicked() {
+        let mut attach_files = false;
+        let mut reference = false;
+        egui::Popup::menu(&trigger)
+            .align(egui::RectAlign::TOP_START)
+            .gap(7.)
+            .frame(popup(palette, Margin::same(8)))
+            .show(|ui| {
+                ui.set_width(170.);
+                attach_files = action_menu_row(ui, title);
+                reference = ui.add_enabled_ui(
+                    self.view.references.len() < crate::service::references::MAX_REFERENCES,
+                    |ui| action_menu_row(ui, "引用会话"),
+                ).inner;
+                if attach_files || reference {
+                    ui.close();
+                }
+            });
+        if reference {
+            let request = uuid::Uuid::new_v4();
+            self.reference_picker = Some(ReferencePicker { request, query: String::new(), result: None });
+            self.background(ui.ctx(), move |workspace| {
+                Update::ReferenceCandidates(request, workspace.reference_candidates())
+            });
+        }
+        if !attach_files {
             return;
         }
         if self.remote.is_some() {
@@ -660,12 +686,13 @@ impl Desktop {
     pub(super) fn draft_attachments(&mut self, ui: &mut Ui) {
         let language = Language::in_ui(ui);
         if self.view.pending()
-            || (self.view.attachments.is_empty() && self.view.local_files.is_empty())
+            || (self.view.attachments.is_empty() && self.view.local_files.is_empty() && self.view.references.is_empty())
         {
             return;
         }
         let mut remove_image = None;
         let mut remove_file = None;
+        let mut remove_reference = None;
         egui::ScrollArea::vertical()
             .scroll_source(SCROLL_SOURCE)
             .id_salt("draft attachments")
@@ -697,6 +724,15 @@ impl Desktop {
                             remove_file = Some(index);
                         }
                     }
+                    for (index, reference) in self.view.references.iter().enumerate() {
+                        let label = format!("{}  ×", engine::short(&reference.title, 48));
+                        if ui.add(Button::new(RichText::new(label).small()).small())
+                            .on_hover_text(format!("{} · {}", reference.title, language.text("点击移除")))
+                            .clicked()
+                        {
+                            remove_reference = Some(index);
+                        }
+                    }
                 });
             });
         if let Some(id) = remove_image {
@@ -705,8 +741,95 @@ impl Desktop {
         if let Some(index) = remove_file {
             self.view.local_files.remove(index);
         }
+        if let Some(index) = remove_reference {
+            self.view.references.remove(index);
+        }
     }
 
+    pub(super) fn paint_reference_picker(&mut self, ctx: &egui::Context) {
+        if let Some(id) = self.view.reference_to_open.take()
+            && self.reference_opening.as_ref() != Some(&id)
+        {
+            self.reference_opening = Some(id.clone());
+            let epoch = self.epoch;
+            self.background(ctx, move |workspace| {
+                let result = workspace.reference_target(&id);
+                Update::ReferenceTarget(epoch, id, result)
+            });
+        }
+        let Some(picker) = &mut self.reference_picker else { return };
+        let palette = Palette::from_context(ctx);
+        let language = self.language;
+        let mut selected = None;
+        let mut close = false;
+        let modal = egui::Modal::new(egui::Id::new("conversation reference picker"))
+            .frame(popup(palette, Margin::same(18)).corner_radius(18))
+            .backdrop_color(palette.backdrop)
+            .show(ctx, |ui| {
+                ui.set_width((ctx.content_rect().width() - 48.).clamp(260., 480.));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(language.text("引用会话")).size(18.).strong());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        close = Icon::Close.button(ui, language.text("关闭"), palette.muted).clicked();
+                    });
+                });
+                let search = input::text_edit(ui, TextEdit::singleline(&mut picker.query)
+                    .hint_text(input::hint_text(language.text("搜索会话或项目")))
+                    .desired_width(f32::INFINITY), false);
+                if picker.result.is_none() && !ctx.memory(|memory| memory.has_focus(search.id)) {
+                    search.request_focus();
+                }
+                ui.add_space(6.);
+                match &picker.result {
+                    None => { ui.spinner(); }
+                    Some(Err(error)) => {
+                        ui.colored_label(palette.danger, language.text(error));
+                    }
+                    Some(Ok(candidates)) => {
+                        let query = picker.query.trim().to_lowercase();
+                        egui::ScrollArea::vertical()
+                            .scroll_source(SCROLL_SOURCE)
+                            .max_height((ctx.content_rect().height() * 0.58).clamp(130., 420.))
+                            .show(ui, |ui| {
+                                let mut found = false;
+                                for item in candidates {
+                                    let reference = &item.reference;
+                                    if self.view.id.as_ref() == Some(&reference.id)
+                                        || self.view.references.iter().any(|selected| selected.id == reference.id)
+                                        || !(reference.title.to_lowercase().contains(&query)
+                                            || item.project.to_lowercase().contains(&query))
+                                    {
+                                        continue;
+                                    }
+                                    found = true;
+                                    let row = Button::new((provider_logo(ui, item.provider),
+                                        engine::short(&reference.title, 64), Atom::grow()))
+                                        .frame_when_inactive(false)
+                                        .min_size(vec2(ui.available_width(), 32.))
+                                        .truncate();
+                                    if ui.add(row).on_hover_text(format!("{} · {}", reference.title, item.project)).clicked() {
+                                        selected = Some(reference.clone());
+                                    }
+                                    if !item.project.is_empty() {
+                                        ui.label(RichText::new(&item.project).small().color(palette.muted));
+                                    }
+                                }
+                                if !found {
+                                    ui.label(language.text("没有可引用的会话"));
+                                }
+                            });
+                    }
+                }
+            });
+        if let Some(reference) = selected {
+            self.view.references.push(reference);
+            close = true;
+        }
+        if close || modal.should_close() {
+            self.reference_picker = None;
+            self.restore_composer_focus = true;
+        }
+    }
 }
 
 pub(super) fn composer_input(

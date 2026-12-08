@@ -19,6 +19,7 @@ func TestWorkspaceAssetsAreServedByProductionRelay(t *testing.T) {
 		{"providers/openai.png", "image/png"},
 		{"providers/antigravity.png", "image/png"},
 		{"providers/grok.png", "image/png"},
+		{"providers/deepseek.png", "image/png"},
 	}
 	modules, err := fs.Glob(r.assets, "app/*.js")
 	if err != nil || len(modules) == 0 {

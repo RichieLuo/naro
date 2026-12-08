@@ -25,7 +25,7 @@ export function createConversationHelpers({api, getConversation, openConversatio
     circuit_broken: "多次失败已熔断",
     stopped: "已停止",
   };
-  const ENGINE_LABELS = {claude: "Claude Code", codex: "Codex", antigravity: "Antigravity", grok: "Grok Build"};
+  const ENGINE_LABELS = {claude: "Claude Code", codex: "Codex", antigravity: "Antigravity", grok: "Grok Build", deepseek: "DeepSeek Harness"};
   const EXAMPLE_PROMPTS = [
     {
       title: "并行分工协作",

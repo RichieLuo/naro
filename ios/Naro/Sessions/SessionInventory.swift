@@ -97,7 +97,7 @@ struct NaroSessionGroup: Identifiable {
 
 @MainActor @Observable
 final class SessionInventory {
-    static let providers = ["codex", "claude", "antigravity", "grok"]
+    nonisolated static let providers = ["codex", "claude", "antigravity", "grok", "deepseek"]
     let client: NaroClient
 
     private var workspaceIssue: String?
@@ -152,8 +152,13 @@ final class SessionInventory {
         case "claude": short ? "Claude" : "Claude Code"
         case "antigravity": "Antigravity"
         case "grok": short ? "Grok" : "Grok Build"
+        case "deepseek": short ? "DeepSeek" : "DeepSeek Harness"
         default: provider
         }
+    }
+
+    nonisolated static func supportsSteering(_ provider: String) -> Bool {
+        ["codex", "claude", "antigravity"].contains(provider)
     }
 
     nonisolated static func folderName(_ path: String) -> String {

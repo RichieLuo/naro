@@ -818,6 +818,7 @@ impl Desktop {
             text: command,
             images: Vec::new(),
             local_files: Vec::new(),
+            references: Vec::new(),
             startup: self.view.startup.clone(),
             withdrawn: false,
             provider: None,

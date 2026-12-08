@@ -1180,6 +1180,14 @@ pub(super) fn run(request: &TurnRequest, turn: &Turn<'_>, persist_history: bool)
             "off",
         ]);
     }
+    let reference_tool = format!(
+        "mcp__{}__{}",
+        crate::orchestration_bridge::MCP_SERVER_NAME,
+        crate::service::references::READ_TOOL,
+    );
+    if request.helper_tools.as_ref().is_some_and(|conn| conn.role.has_conversation_references()) {
+        args.extend(["--allowedTools", &reference_tool]);
+    }
     if let Some(id) = &request.session_id {
         args.extend(["--resume", id]);
     }

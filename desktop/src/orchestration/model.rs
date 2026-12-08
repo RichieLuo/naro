@@ -12,8 +12,16 @@ use std::collections::BTreeMap;
 #[serde(rename_all = "snake_case")]
 pub enum ToolRole {
     Browser,
+    BrowserAndConversationReferences,
+    ConversationReferences,
     Coordinator,
     Worker,
+}
+
+impl ToolRole {
+    pub fn has_conversation_references(self) -> bool {
+        matches!(self, Self::ConversationReferences | Self::BrowserAndConversationReferences)
+    }
 }
 
 /// Host-only MCP bridge connection injected into engine turns.

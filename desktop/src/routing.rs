@@ -206,6 +206,9 @@ impl RoutingGroup {
             return Err("路由组名称不能为空。".into());
         }
 
+        if self.classifier.provider.is_some_and(|provider| !provider.supports_classification()) {
+            return Err("所选引擎不支持意图判断。".into());
+        }
         self.classifier.model = self
             .classifier
             .model

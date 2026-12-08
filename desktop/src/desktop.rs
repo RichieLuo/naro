@@ -38,7 +38,7 @@ use view_state::*;
 
 use crate::{
     engine::{
-        self, CodexQuotaResetOutcome, CollaborationMode, ModelCatalog, ModelOptions, Provider,
+        self, CodexQuotaResetOutcome, CollaborationMode, ConversationReference, ModelCatalog, ModelOptions, Provider,
         QuestionAnswers, Quota, Transcript, TurnRequest,
         usage::{UsagePeriod, UsageReport},
         work::AgentDetail,
@@ -174,6 +174,8 @@ pub fn run(service: Service, gateway: Gateway, startup: update::Startup) -> efra
 
 enum Update {
     Workspace(u64, bool, Result<WorkspaceSnapshot, String>),
+    ReferenceCandidates(uuid::Uuid, Result<Vec<crate::service::references::ReferenceCandidate>, String>),
+    ReferenceTarget(u64, String, Result<Option<NaroConversation>, String>),
     ProjectAdded(Result<NaroProject, String>),
     ProjectUpdated(u64, Result<NaroProject, String>),
     ProjectDeleted(u64, String, Result<(), String>),
@@ -308,6 +310,8 @@ struct Desktop {
     sidebar_archived: bool,
     conversation_search: ConversationSearch,
     cli_import: Option<CliImportState>,
+    reference_picker: Option<ReferencePicker>,
+    reference_opening: Option<String>,
     action_dialog: Option<ActionDialog>,
     action_serial: u64,
     action_pending: bool,
@@ -536,6 +540,8 @@ impl Desktop {
             sidebar_archived: false,
             conversation_search: ConversationSearch::default(),
             cli_import: None,
+            reference_picker: None,
+            reference_opening: None,
             action_dialog: None,
             action_serial: 0,
             action_pending: false,

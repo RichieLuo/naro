@@ -1,7 +1,7 @@
 use super::{Approval, QuestionRequest, RunSummary, Service, Snapshot, Status};
 use crate::{
     engine::{
-        self, Message, Provider, Role, Transcript,
+        self, ConversationReference, Message, Provider, Role, Transcript,
         attachments::{HistoryImage, ImageAttachment, LocalAttachment, UserAttachment},
         work::{StepKind, StepStatus, Work},
     },
@@ -19,7 +19,7 @@ use std::{
 
 const DB_FILE: &str = "naro.sqlite3";
 const ATTACHMENTS_DIR: &str = "conversation-attachments";
-const DB_ERROR: &str = "无法读取或保存 Naro 本机数据";
+pub(super) const DB_ERROR: &str = "无法读取或保存 Naro 本机数据";
 const HANDOFF_SUMMARY_BYTES: usize = 6 * 1024;
 const DEFAULT_PERMISSION_SCOPE: &str = "";
 
@@ -29,6 +29,7 @@ pub fn provider_key(provider: Provider) -> &'static str {
         Provider::Claude => "claude",
         Provider::Antigravity => "antigravity",
         Provider::Grok => "grok",
+        Provider::DeepSeek => "deepseek",
     }
 }
 
@@ -38,6 +39,7 @@ pub fn parse_provider(value: &str) -> Option<Provider> {
         "claude" => Some(Provider::Claude),
         "antigravity" => Some(Provider::Antigravity),
         "grok" => Some(Provider::Grok),
+        "deepseek" => Some(Provider::DeepSeek),
         _ => None,
     }
 }
@@ -179,6 +181,7 @@ pub(crate) struct StoredTurn {
     pub model: Option<String>,
     pub client_message_id: Option<String>,
     pub user_text: String,
+    pub conversation_references: Vec<ConversationReference>,
     pub user_local_files: Vec<LocalAttachment>,
     user_attachments: Vec<StoredAttachment>,
     pub assistant_text: String,
@@ -202,6 +205,7 @@ pub(crate) struct NewTurnRecord<'a> {
     pub routing: Option<&'a crate::routing::TurnRoutingDecision>,
     pub client_message_id: Option<uuid::Uuid>,
     pub user_text: &'a str,
+    pub conversation_references: &'a [ConversationReference],
     pub local_files: &'a [LocalAttachment],
     pub images: &'a [ImageAttachment],
     pub assistant_text: &'a str,
@@ -509,6 +513,7 @@ pub(super) fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
              model TEXT,
              client_message_id TEXT,
              user_text TEXT NOT NULL DEFAULT '',
+             user_references_json TEXT NOT NULL DEFAULT '[]',
              user_local_files_json TEXT NOT NULL DEFAULT '[]',
              user_attachments_json TEXT NOT NULL DEFAULT '[]',
              assistant_text TEXT NOT NULL DEFAULT '',
@@ -564,6 +569,7 @@ fn migrate_columns(conn: &Connection) -> rusqlite::Result<()> {
     ensure_column(conn, "conversations", "default_reasoning_effort", "TEXT")?;
     ensure_column(conn, "conversations", "default_fast_mode", "INTEGER")?;
     ensure_column(conn, "conversation_turns", "routing_json", "TEXT")?;
+    ensure_column(conn, "conversation_turns", "user_references_json", "TEXT NOT NULL DEFAULT '[]'")?;
     ensure_column(conn, "projects", "extra_roots_json", "TEXT NOT NULL DEFAULT '[]'")?;
     Ok(())
 }
@@ -1208,6 +1214,8 @@ impl Service {
             serde_json::to_string(record.local_files).unwrap_or_else(|_| "[]".into());
         let attachments_json =
             serde_json::to_string(&stored_attachments).unwrap_or_else(|_| "[]".into());
+        let references_json = serde_json::to_string(record.conversation_references)
+            .map_err(|_| DB_ERROR)?;
         let work_json =
             serde_json::to_string(record.assistant_work).unwrap_or_else(|_| "{}".into());
         let routing_json = record
@@ -1218,8 +1226,8 @@ impl Service {
             "INSERT INTO conversation_turns
                 (conversation_id, turn_seq, provider, native_session_id, model, client_message_id,
                  user_text, user_local_files_json, user_attachments_json,
-                 assistant_text, assistant_work_json, routing_json, status, error, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                 assistant_text, assistant_work_json, routing_json, status, error, created_at, updated_at, user_references_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 conversation_id,
                 next_seq,
@@ -1237,6 +1245,7 @@ impl Service {
                 record.error,
                 now,
                 now,
+                references_json,
             ],
         )
         .map_err(|_| DB_ERROR)?;
@@ -1429,21 +1438,24 @@ impl Service {
             .ok_or_else(|| DB_ERROR.to_owned())
     }
 
-    pub(crate) fn completed_client_message_seq(
+    pub(crate) fn completed_client_message(
         &self,
         conversation_id: &str,
         client_message_id: uuid::Uuid,
-    ) -> Result<Option<i64>, String> {
+    ) -> Result<Option<(i64, Vec<ConversationReference>)>, String> {
         let db = self.db()?;
         db.as_ref()
             .unwrap()
             .query_row(
-                "SELECT turn_seq FROM conversation_turns
+                "SELECT turn_seq, user_references_json FROM conversation_turns
                  WHERE conversation_id = ?1 AND client_message_id = ?2 AND status = 'completed'
                  ORDER BY turn_seq DESC
                  LIMIT 1",
                 params![conversation_id, client_message_id.to_string()],
-                |row| row.get(0),
+                |row| {
+                    let references: String = row.get(1)?;
+                    Ok((row.get(0)?, serde_json::from_str(&references).unwrap_or_default()))
+                },
             )
             .optional()
             .map_err(|_| DB_ERROR.to_owned())
@@ -1477,6 +1489,7 @@ impl Service {
             if !turn.user_text.is_empty()
                 || !turn.user_local_files.is_empty()
                 || !turn.user_attachments.is_empty()
+                || !turn.conversation_references.is_empty()
             {
                 let attachments = turn
                     .user_attachments
@@ -1498,6 +1511,7 @@ impl Service {
                     text: turn.user_text.clone(),
                     attachments,
                     local_files: turn.user_local_files.clone(),
+                    conversation_references: turn.conversation_references.clone(),
                     turn_id: Some(format!("turn-{}", turn.turn_seq)),
                     client_message_id: if turn.status == "completed" {
                         turn.client_message_id
@@ -1520,6 +1534,7 @@ impl Service {
                     text: turn.assistant_text.clone(),
                     attachments: Vec::new(),
                     local_files: Vec::new(),
+                    conversation_references: Vec::new(),
                     turn_id: Some(format!("turn-{}", turn.turn_seq)),
                     client_message_id: None,
                     provider: Some(turn.provider),
@@ -2282,7 +2297,7 @@ fn load_turns(conn: &Connection, conversation_id: &str) -> Result<Vec<StoredTurn
         .prepare(
             "SELECT turn_seq, provider, native_session_id, model, client_message_id,
                     user_text, user_local_files_json, user_attachments_json,
-                    assistant_text, assistant_work_json, routing_json, status, error, created_at
+                    assistant_text, assistant_work_json, routing_json, status, error, created_at, user_references_json
              FROM conversation_turns
              WHERE conversation_id = ?1
              ORDER BY turn_seq ASC",
@@ -2305,6 +2320,7 @@ fn load_turns(conn: &Connection, conversation_id: &str) -> Result<Vec<StoredTurn
                 row.get::<_, String>(11)?,
                 row.get::<_, Option<String>>(12)?,
                 row.get::<_, i64>(13)?,
+                row.get::<_, String>(14)?,
             ))
         })
         .map_err(|_| DB_ERROR)?;
@@ -2324,6 +2340,7 @@ fn load_turns(conn: &Connection, conversation_id: &str) -> Result<Vec<StoredTurn
             model: row.3,
             client_message_id: row.4,
             user_text: row.5,
+            conversation_references: serde_json::from_str(&row.14).unwrap_or_default(),
             user_local_files: serde_json::from_str(&row.6).unwrap_or_default(),
             user_attachments: serde_json::from_str(&row.7).unwrap_or_default(),
             assistant_text: row.8,
@@ -2374,6 +2391,7 @@ fn extract_baseline_turns(
                 model,
                 client_message_id: None,
                 user_text: engine::strip_handoff_preamble(&current.text).to_owned(),
+                conversation_references: Vec::new(),
                 user_local_files: current.local_files.clone(),
                 user_attachments: saved_attachments,
                 assistant_text,
@@ -2391,6 +2409,7 @@ fn extract_baseline_turns(
                 model: current.model.clone(),
                 client_message_id: None,
                 user_text: String::new(),
+                conversation_references: Vec::new(),
                 user_local_files: Vec::new(),
                 user_attachments: Vec::new(),
                 assistant_text: current.text.clone(),
@@ -2744,6 +2763,13 @@ fn build_turn_excerpt(turns: &[StoredTurn], limit: usize) -> String {
                 turn.provider.label(),
                 model,
                 engine::cut(turn.user_text.trim(), 1_500)
+            ));
+        }
+        if !turn.conversation_references.is_empty() {
+            lines.push(format!(
+                "[Turn {}] 用户引用了会话：{}",
+                turn.turn_seq,
+                serde_json::json!(turn.conversation_references)
             ));
         }
         if !turn.assistant_text.trim().is_empty() {

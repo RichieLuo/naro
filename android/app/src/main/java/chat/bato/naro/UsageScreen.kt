@@ -365,5 +365,6 @@ private fun engineColor(id: String) =
         "codex" -> NaroTheme.colors.green
         "claude" -> Color(0xffe59342)
         "grok" -> Color(0xff8972be)
+        "deepseek" -> Color(0xff4d6bfe)
         else -> Color(0xff3287d2)
     }

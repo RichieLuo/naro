@@ -1118,6 +1118,7 @@ func (r *relay) static(w http.ResponseWriter, req *http.Request, name string) {
 		"icons/180.png": "image/png", "icons/192.png": "image/png", "icons/512.png": "image/png",
 		"icons/brand-dark.png": "image/png",
 		"providers/claude.png": "image/png", "providers/openai.png": "image/png", "providers/antigravity.png": "image/png", "providers/grok.png": "image/png",
+		"providers/deepseek.png": "image/png",
 	}
 	contentType, okay := contentTypes[name]
 	if !okay {

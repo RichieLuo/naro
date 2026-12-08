@@ -285,9 +285,6 @@
           </div>
           <div class="compose-actions">
             <input id="image-files" type="file" accept="image/png,image/jpeg,image/gif,image/webp,.png,.jpg,.jpeg,.gif,.webp" multiple hidden>
-            <button class="image-button" id="add-images" type="button" aria-label="添加图片" title="添加图片" data-i18n-attrs="aria-label title" hidden>
-              <span class="plus-mark" aria-hidden="true"></span><span class="image-label" data-i18n>图片</span>
-            </button>
             <button class="image-button" id="compose-tools" data-naro-glass-button type="button" aria-label="附件与会话配置" title="附件与会话配置"
               aria-controls="compose-tools-panel" aria-expanded="false" data-i18n-attrs="aria-label title">
               <span class="plus-mark" aria-hidden="true"></span>
@@ -296,6 +293,8 @@
               aria-label="附件与会话配置" data-i18n-attrs="aria-label" data-naro-glass-card hidden>
               <div class="model-panel-scroll">
                 <button class="compose-tool-option" id="draft-add-images" type="button" data-i18n>添加图片</button>
+                <button class="compose-tool-option" id="draft-add-reference" type="button" aria-haspopup="dialog"
+                  aria-controls="conversation-reference-picker" data-i18n>引用会话</button>
                 <button class="compose-tool-option" id="open-draft-directory" type="button" data-i18n>工作目录</button>
               </div>
             </section>
@@ -695,6 +694,17 @@
       <span class="scan-guide"></span>
     </div>
     <p class="scan-status" id="scan-status" role="status"></p>
+  </dialog>
+  <dialog class="app-dialog reference-picker" id="conversation-reference-picker" aria-labelledby="conversation-reference-heading">
+    <header class="picker-header">
+      <h2 id="conversation-reference-heading" data-i18n>引用会话</h2>
+      <button class="icon" id="conversation-reference-close" data-naro-glass-button type="button"
+        aria-label="关闭" data-i18n-attrs="aria-label"><span class="close-mark" aria-hidden="true"></span></button>
+    </header>
+    <input id="conversation-reference-search" type="search" autocomplete="off" placeholder="搜索会话或项目"
+      aria-label="搜索会话或项目" data-i18n-attrs="placeholder aria-label">
+    <p id="conversation-reference-status" class="notice" role="status" hidden></p>
+    <ul id="conversation-reference-results" class="reference-results"></ul>
   </dialog>
   <dialog class="app-dialog draft-directory" id="draft-directory" aria-labelledby="draft-directory-heading">
     <header class="picker-header">

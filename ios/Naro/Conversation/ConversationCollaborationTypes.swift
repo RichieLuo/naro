@@ -19,6 +19,7 @@ struct ConversationHelperProfile: Identifiable, Equatable, Sendable {
         case "codex": return "Codex"
         case "antigravity": return "Antigravity"
         case "grok": return "Grok Build"
+        case "deepseek": return "DeepSeek Harness"
         case "": return "新成员"
         default: return provider
         }
@@ -77,7 +78,7 @@ struct ConversationHelperProfile: Identifiable, Equatable, Sendable {
 
     func problems(catalog: JSON?, capabilities: JSON?, permissions: JSON?) -> [String] {
         var problems: [String] = []
-        if !["claude", "codex", "antigravity", "grok"].contains(provider) {
+        if !SessionInventory.providers.contains(provider) {
             problems.append("provider")
         }
         if let catalog, catalog["models"] == .list(catalog["models"].array), let model, !model.isEmpty {

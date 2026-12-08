@@ -1,4 +1,5 @@
 mod importer;
+pub(crate) mod references;
 mod routed_tasks;
 pub(crate) mod task_share;
 mod store;
@@ -19,7 +20,7 @@ use crate::engine::attachments::{self, ImageAttachment};
 use crate::engine::usage::{UsageCache, UsageReport};
 use crate::engine::work::{AgentDetail, RunOperation, StepStatus, Work};
 use crate::engine::{
-    self, ApprovalOption, ApprovalReply, Event, FollowUpInput, Message, ModelCatalog, ModelOptions,
+    self, ApprovalOption, ApprovalReply, ConversationReference, Event, FollowUpInput, Message, ModelCatalog, ModelOptions,
     PermissionChoice, Provider, Question, QuestionAnswers, QuestionReply, Role, Transcript, Turn,
     TurnRequest,
 };
@@ -310,6 +311,8 @@ pub struct FollowUpRequest {
     pub routing_group_id: Option<String>,
     #[serde(default)]
     pub images: Vec<attachments::ImageUpload>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conversation_reference_ids: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -341,6 +344,8 @@ pub struct FollowUp {
         serialize_with = "attachments::serialize_local_file_labels"
     )]
     pub local_files: Vec<attachments::LocalAttachment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conversation_references: Vec<ConversationReference>,
     pub image_start: usize,
     pub output: String,
     #[serde(skip)]
@@ -386,6 +391,8 @@ pub struct Snapshot {
         serialize_with = "attachments::serialize_local_file_labels"
     )]
     pub local_files: Vec<attachments::LocalAttachment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conversation_references: Vec<ConversationReference>,
     pub activity: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_elapsed_ms: Option<u64>,
@@ -592,6 +599,8 @@ struct PendingQuestion {
 struct TurnRunContext {
     conversation_id: Option<String>,
     clean_prompt: String,
+    references: Vec<ConversationReference>,
+    reference_client_id: Option<String>,
     client_message_id: Option<uuid::Uuid>,
     worktree: Option<String>,
     default_provider: Provider,
@@ -615,6 +624,7 @@ struct TurnSegmentToPersist {
     routing: Option<crate::routing::TurnRoutingDecision>,
     client_message_id: Option<uuid::Uuid>,
     user_text: String,
+    references: Vec<ConversationReference>,
     local_files: Vec<attachments::LocalAttachment>,
     images: Vec<ImageAttachment>,
     assistant_text: String,
@@ -1362,6 +1372,42 @@ impl Service {
         self.start_with_images_for_client(request, images, None, None, false)
     }
 
+    pub fn follow_up_for_client(
+        &self,
+        run: &Run,
+        mut request: FollowUpRequest,
+        origin_client_id: Option<String>,
+    ) -> Result<(), String> {
+        let images = attachments::decode_uploads(std::mem::take(&mut request.images))
+            .map_err(|error| error.to_string())?;
+        self.follow_up_with_attachments(run, request, images, Vec::new(), origin_client_id)
+    }
+
+    pub fn follow_up_with_attachments(
+        &self,
+        run: &Run,
+        request: FollowUpRequest,
+        images: Vec<ImageAttachment>,
+        local_files: Vec<attachments::LocalAttachment>,
+        origin_client_id: Option<String>,
+    ) -> Result<(), String> {
+        let references = if request.conversation_reference_ids.is_empty() {
+            Vec::new()
+        } else {
+            if run.helper_run || self.orchestrator().is_none() {
+                return Err("本轮无法引用其他会话。".into());
+            }
+            let state = run.view.lock().unwrap();
+            if state.has_client_message(request.client_message_id) {
+                return Ok(());
+            }
+            let destination = state.info.run.conversation_id.clone();
+            drop(state);
+            self.resolve_references(&request.conversation_reference_ids, Some(&destination))?
+        };
+        run.enqueue_follow_up(request, images, local_files, references, origin_client_id)
+    }
+
     pub(crate) fn start_orchestration_worker(
         &self,
         mut request: TurnRequest,
@@ -1441,7 +1487,7 @@ impl Service {
         &self,
         conv: &NaroConversation,
         target_provider: Provider,
-        saved_message: (uuid::Uuid, i64),
+        saved_message: (uuid::Uuid, i64, Vec<ConversationReference>),
         prompt: &str,
         model: Option<String>,
     ) -> RunSummary {
@@ -1479,6 +1525,7 @@ impl Service {
                     work: Work::default(),
                     images: Vec::new(),
                     local_files: Vec::new(),
+                    conversation_references: saved_message.2,
                     activity: String::new(),
                     turn_elapsed_ms: Some(0),
                     active_permission_mode: None,
@@ -1547,7 +1594,14 @@ impl Service {
         {
             return Err("Helper runs must stay inside their leased workspace".into());
         }
-        validate_message(&mut request.prompt, &images, &request.local_files)?;
+        let has_references = !request.conversation_reference_ids.is_empty();
+        if has_references
+            && (request.materials_only || helper_run || helper_lease_id.is_some()
+                || request.helper_tools.is_some() || self.orchestrator().is_none())
+        {
+            return Err("本轮无法引用其他会话。".into());
+        }
+        validate_message(&mut request.prompt, &images, &request.local_files, has_references)?;
         if request.additional_directories.len() > 16 || request.context_files.len() > 16 {
             return Err("Too many context paths".into());
         }
@@ -1592,6 +1646,15 @@ impl Service {
             .as_deref()
             .map(|id| self.reserve_conversation(id))
             .transpose()?;
+        let saved = match (request.conversation_id.as_deref(), request.client_message_id) {
+            (Some(id), Some(message_id)) => self.completed_client_message(id, message_id)?,
+            _ => None,
+        };
+        let references = if saved.is_none() {
+            self.resolve_references(&request.conversation_reference_ids, request.conversation_id.as_deref())?
+        } else {
+            Vec::new()
+        };
 
         if request.conversation_id.is_none() && request.cwd.is_absolute() && request.cwd.is_dir() {
             let candidate =
@@ -1614,12 +1677,12 @@ impl Service {
                 return Err("找不到该会话，请刷新列表".into());
             };
             if let Some(cmid) = request.client_message_id
-                && let Some(seq) = self.completed_client_message_seq(&cid, cmid)?
+                && let Some((seq, references)) = saved
             {
                 return Ok(self.completed_dedup_run(
                     &record.conversation,
                     default_provider,
-                    (cmid, seq),
+                    (cmid, seq, references),
                     &clean_prompt,
                     default_model,
                 ));
@@ -1816,7 +1879,7 @@ impl Service {
             helper_run,
             orchestration_token,
             orchestrator: Default::default(),
-            origin_client_id,
+            origin_client_id: origin_client_id.clone(),
             view: Mutex::new(State {
                 composer_permission: request.options.permission_mode.clone(),
                 info: Snapshot {
@@ -1831,6 +1894,7 @@ impl Service {
                     work: Work::default(),
                     images: image_names(&images),
                     local_files: request.local_files.clone(),
+                    conversation_references: references.clone(),
                     activity: "正在连接 CLI".into(),
                     turn_elapsed_ms: None,
                     active_permission_mode: None,
@@ -1915,6 +1979,8 @@ impl Service {
         let run_ctx = TurnRunContext {
             conversation_id: (!conversation_id.is_empty()).then_some(conversation_id),
             clean_prompt,
+            references,
+            reference_client_id: origin_client_id,
             client_message_id: request.client_message_id,
             worktree: conv_worktree,
             default_provider,
@@ -1976,9 +2042,25 @@ impl Service {
                     })
                 });
             let browser_token = browser.as_ref().map(|conn| conn.token.clone());
-            if let Some(conn) = browser {
-                request.helper_tools = Some(conn);
+            let mut engine_request = request.clone();
+            if browser.is_some() {
+                engine_request.helper_tools = browser;
             }
+            let reference_tool = host.as_ref().and_then(|host| {
+                if run.helper_run || run.helper_lease_id.is_some() || request.materials_only
+                    || request.helper_tools.is_some() {
+                    return None;
+                }
+                let conversation_id = ctx.conversation_id.as_deref()?;
+                let mut sources = self.recent_reference_ids(conversation_id).unwrap_or_default();
+                sources.extend(ctx.references.iter().map(|reference| reference.id.clone()));
+                if sources.is_empty() {
+                    return None;
+                }
+                Some(host.bind_reference_tool(
+                    run, sources, ctx.reference_client_id.clone(), &mut engine_request.helper_tools,
+                ))
+            });
             let turn_native_session = Mutex::new(if routed_tasks.is_empty() {
                 request.session_id.clone()
             } else {
@@ -2235,14 +2317,19 @@ impl Service {
                 emit: &main_event,
                 next_steering: &next_steering,
             };
-            let mut result = if routed_tasks.is_empty() {
-                engine::check_cancel(turn.cancel).and_then(|()| engine::run(&request, &turn))
+            let mut result = if !ctx.references.is_empty() && reference_tool.is_none() {
+                Err("本轮无法引用其他会话。".into())
+            } else if routed_tasks.is_empty() {
+                if !ctx.references.is_empty() {
+                    engine_request.prompt = references::with_references(&request.prompt, &ctx.references).into_owned();
+                }
+                engine::check_cancel(turn.cancel).and_then(|()| engine::run(&engine_request, &turn))
             } else {
-                self.run_routed_tasks(run, &request, &ctx, &turn, routed_segment, &routed_tasks, &event)
+                self.run_routed_tasks(run, &engine_request, &ctx, &turn, routed_segment, &routed_tasks, &event)
             };
+            drop(reference_tool);
             if let Some(token) = &browser_token {
                 host.as_ref().unwrap().browser().cancel_turn(token);
-                request.helper_tools = None;
             }
             if let Some(cwd) = turn_native_cwd.into_inner().unwrap() {
                 request.cwd = cwd;
@@ -2336,6 +2423,7 @@ impl Service {
                             routing: state.info.initial_routing.clone(),
                             client_message_id: ctx.client_message_id,
                             user_text: ctx.clean_prompt.clone(),
+                            references: state.info.conversation_references.clone(),
                             local_files: ctx.initial_local_files.clone(),
                             images: ctx.initial_images.clone(),
                             assistant_text: text,
@@ -2390,6 +2478,7 @@ impl Service {
                             routing: entry.routing.clone(),
                             client_message_id: entry.client_message_id,
                             user_text: entry.prompt.clone(),
+                            references: entry.conversation_references.clone(),
                             local_files: entry.local_files.clone(),
                             images: entry_images,
                             assistant_text: text,
@@ -2432,6 +2521,7 @@ impl Service {
                                 routing: seg.routing.as_ref(),
                                 client_message_id: seg.client_message_id,
                                 user_text: &seg.user_text,
+                                conversation_references: &seg.references,
                                 local_files: &seg.local_files,
                                 images: &seg.images,
                                 assistant_text: &seg.assistant_text,
@@ -2480,6 +2570,7 @@ impl Service {
                             .or(state.info.follow_ups[index].provider)
                             .unwrap_or(ctx.default_provider);
                         let next_client_message_id = state.info.follow_ups[index].client_message_id;
+                        let next_origin_client_id = state.info.follow_ups[index].origin_client_id.clone();
                         let next_options = state.info.follow_ups[index].options.take();
                         let next_routing_enabled = state.info.follow_ups[index].routing_enabled;
                         let next_routing_mode = state.info.follow_ups[index].routing_mode;
@@ -2522,6 +2613,7 @@ impl Service {
                             next_routing_mode,
                             next_routing_group_id,
                             next_client_message_id,
+                            next_origin_client_id,
                         )
                     })
                 };
@@ -2534,6 +2626,7 @@ impl Service {
                     next_routing_mode,
                     next_routing_group_id,
                     next_client_message_id,
+                    next_origin_client_id,
                 )) = next_turn
                 {
                     let prepare_result = (|| -> Result<_, String> {
@@ -2619,6 +2712,8 @@ impl Service {
                                     .unwrap_or((None, None, None))
                             };
                             ctx.clean_prompt = next.prompt;
+                            ctx.references = next.conversation_references;
+                            ctx.reference_client_id = next_origin_client_id;
                             ctx.client_message_id = next_client_message_id;
                             ctx.default_provider = next_default_provider;
                             ctx.routing_default_options = default_opts;
@@ -2897,108 +2992,39 @@ impl Run {
         snapshot
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn follow_up(&self, request: FollowUpRequest) -> Result<(), String> {
-        self.follow_up_for_client(request, None)
+        self.follow_up_internal(request)
     }
 
-    pub(crate) fn follow_up_internal(&self, request: FollowUpRequest) -> Result<(), String> {
-        let images =
-            attachments::decode_uploads(request.images).map_err(|error| error.to_string())?;
-        self.follow_up_with_attachments_for_client(
-            request.mode,
-            request.provider,
-            request.prompt,
-            images,
-            Vec::new(),
-            request.options,
-            request.routing_enabled,
-            request.routing_mode,
-            request.routing_group_id,
-            request.client_message_id,
-            None,
-        )
+    pub(crate) fn follow_up_internal(&self, mut request: FollowUpRequest) -> Result<(), String> {
+        if !request.conversation_reference_ids.is_empty() {
+            return Err("本轮无法引用其他会话。".into());
+        }
+        let images = attachments::decode_uploads(std::mem::take(&mut request.images))
+            .map_err(|error| error.to_string())?;
+        self.enqueue_follow_up(request, images, Vec::new(), Vec::new(), None)
     }
 
-    pub fn follow_up_for_client(
+    fn enqueue_follow_up(
         &self,
         request: FollowUpRequest,
-        origin_client_id: Option<String>,
-    ) -> Result<(), String> {
-        let images =
-            attachments::decode_uploads(request.images).map_err(|error| error.to_string())?;
-        self.follow_up_with_attachments_for_client(
-            request.mode,
-            request.provider,
-            request.prompt,
-            images,
-            Vec::new(),
-            request.options,
-            request.routing_enabled,
-            request.routing_mode,
-            request.routing_group_id,
-            request.client_message_id,
-            origin_client_id,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn follow_up_with_attachments(
-        &self,
-        mode: SendMode,
-        provider: Option<Provider>,
-        prompt: String,
         images: Vec<ImageAttachment>,
         local_files: Vec<attachments::LocalAttachment>,
-        options: Option<ModelOptions>,
-        routing_enabled: Option<bool>,
-        routing_mode: Option<crate::routing::SessionRoutingMode>,
-        routing_group_id: Option<String>,
-        client_message_id: Option<uuid::Uuid>,
-    ) -> Result<(), String> {
-        self.follow_up_with_attachments_for_client(
-            mode,
-            provider,
-            prompt,
-            images,
-            local_files,
-            options,
-            routing_enabled,
-            routing_mode,
-            routing_group_id,
-            client_message_id,
-            None,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn follow_up_with_attachments_for_client(
-        &self,
-        mut mode: SendMode,
-        provider: Option<Provider>,
-        mut prompt: String,
-        images: Vec<ImageAttachment>,
-        local_files: Vec<attachments::LocalAttachment>,
-        mut options: Option<ModelOptions>,
-        routing_enabled: Option<bool>,
-        routing_mode: Option<crate::routing::SessionRoutingMode>,
-        routing_group_id: Option<String>,
-        client_message_id: Option<uuid::Uuid>,
+        conversation_references: Vec<ConversationReference>,
         origin_client_id: Option<String>,
     ) -> Result<(), String> {
         if self.helper_lease_id.is_some() {
             return Err("Scoped workspace lease runs cannot accept external follow-ups".into());
         }
-        validate_message(&mut prompt, &images, &local_files)?;
+        let FollowUpRequest {
+            mut mode, provider, mut prompt, mut options, routing_enabled, routing_mode,
+            routing_group_id, client_message_id, ..
+        } = request;
+        validate_message(&mut prompt, &images, &local_files, !conversation_references.is_empty())?;
         let mut state = self.edit(false);
-        if let Some(cmid) = client_message_id {
-            if state.info.run.client_message_id == Some(cmid)
-                || state.info.follow_ups.iter().any(|entry| {
-                    entry.client_message_id == Some(cmid) && entry.delivery != Delivery::Unsent
-                })
-            {
-                return Ok(());
-            }
+        if state.has_client_message(client_message_id) {
+            return Ok(());
         }
         let active_provider = state.info.run.provider;
         let target_provider = provider.unwrap_or(active_provider);
@@ -3007,7 +3033,8 @@ impl Run {
             || (routing_mode != Some(crate::routing::SessionRoutingMode::Off)
                 && routing_enabled != Some(false)
                 && state.info.run.routing.is_some());
-        let force_queue = target_provider != active_provider
+        let force_queue = !conversation_references.is_empty()
+            || target_provider != active_provider
             || routing_on
             || state.info.run.routing.as_ref().is_some_and(|decision| !decision.tasks.is_empty());
         if force_queue {
@@ -3067,6 +3094,7 @@ impl Run {
             prompt: prompt.to_owned(),
             images: image_names(&images),
             local_files,
+            conversation_references,
             image_start,
             output: String::new(),
             work: Work::default(),
@@ -3114,6 +3142,7 @@ impl Run {
             prompt: entry.prompt,
             images,
             local_files: entry.local_files,
+            conversation_references: entry.conversation_references,
             provider: entry.provider,
             options: entry.options,
         })
@@ -3135,6 +3164,9 @@ impl Run {
             .iter()
             .position(|entry| entry.id == message_id)
             .ok_or("队列中找不到这条消息。")?;
+        if !entries[index].conversation_references.is_empty() {
+            return Err(references::REFERENCE_QUEUE_NOTICE.into());
+        }
         if entries[index].provider.unwrap_or(active_provider) != active_provider
             || entries[index].routing_enabled == Some(true)
         {
@@ -3241,6 +3273,12 @@ impl Run {
 }
 
 impl State {
+    fn has_client_message(&self, id: Option<uuid::Uuid>) -> bool {
+        id.is_some() && (self.info.run.client_message_id == id || self.info.follow_ups.iter().any(|entry| {
+            entry.client_message_id == id && entry.delivery != Delivery::Unsent
+        }))
+    }
+
     fn activity_task_title(&self) -> Option<String> {
         let prompt = self
             .sent
@@ -3308,6 +3346,7 @@ impl State {
                 .map(|index| self.images[&index].clone())
                 .collect(),
             local_files: entry.local_files.clone(),
+            conversation_references: entry.conversation_references.clone(),
             provider: entry.provider,
             options: entry.options.clone(),
         }
@@ -3429,6 +3468,7 @@ fn validate_message(
     prompt: &mut String,
     images: &[ImageAttachment],
     local_files: &[attachments::LocalAttachment],
+    has_references: bool,
 ) -> Result<(), String> {
     attachments::validate_image_attachments(images).map_err(|error| error.to_string())?;
     if prompt.trim().is_empty() {
@@ -3436,6 +3476,8 @@ fn validate_message(
             *prompt = "请查看所附文件。".into();
         } else if !images.is_empty() {
             *prompt = "请查看所附图片。".into();
+        } else if has_references {
+            *prompt = "已引用其他会话。".into();
         }
     }
     let prompt = prompt.trim();

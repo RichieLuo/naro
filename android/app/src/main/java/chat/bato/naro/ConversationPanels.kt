@@ -2,6 +2,8 @@ package chat.bato.naro
 
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
@@ -10,6 +12,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
@@ -279,6 +282,49 @@ internal fun ChatDestination(s: ChatState, dismiss: () -> Unit) {
 }
 
 @Composable
+internal fun ChatReferencePicker(s: ChatState, dismiss: () -> Unit, choose: (ChatReference) -> Unit) {
+    val palette = NaroTheme.colors
+    var search by remember { mutableStateOf("") }
+    var rows by remember { mutableStateOf<List<JSONObject>?>(null) }
+    var warning by remember { mutableStateOf("") }
+    LaunchedEffect(s) {
+        try {
+            rows = s.api.get("/api/conversation-references").rows("items")
+        } catch (error: Exception) {
+            warning = if (error is NaroHttpError && error.status == 404) {
+                "电脑端版本暂不支持引用会话。"
+            } else chatFailure(error)
+        }
+    }
+    val term = search.trim()
+    val options = rows.orEmpty().filter { row ->
+        val id = row.s("id")
+        id.isNotEmpty() && id != s.id && s.references.none { it.id == id } &&
+            (row.s("title").contains(term, ignoreCase = true) || row.s("project").contains(term, ignoreCase = true))
+    }
+    ChatSheet(tr("引用会话"), dismiss) {
+        OutlinedTextField(
+            search, { search = it },
+            Modifier.fillMaxWidth().testTag("conversation.referenceSearch"),
+            label = { Text(tr("搜索会话或项目")) },
+            singleLine = true,
+        )
+        when {
+            warning.isNotEmpty() -> ChatLabel(tr(warning), 14, color = palette.danger)
+            rows == null -> ChatLabel(tr("正在加载会话…"), 14, color = palette.muted)
+            options.isEmpty() -> ChatLabel(tr("没有可引用的会话"), 14, color = palette.muted)
+            else -> LazyColumn(Modifier.fillMaxWidth().heightIn(max = 380.dp)) {
+                items(options, key = { it.s("id") }) { row ->
+                    ChatChoice(row.s("title"), sub = row.s("project"), engine = row.s("provider")) {
+                        choose(ChatReference(row.s("id"), row.s("title")))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun ChatBrowse(
     s: ChatState,
     initial: String,
@@ -451,7 +497,10 @@ internal fun ChatAgents(s: ChatState, agents: List<JSONObject>) {
 }
 
 @Composable
-internal fun ChatRunStatus(s: ChatState, sendMode: String, show: (String) -> Unit) {
+internal fun ChatRunStatus(
+    s: ChatState, sendMode: String, show: (String) -> Unit,
+    unavailableReferences: Collection<String>, onReference: (ChatReference) -> Unit,
+) {
     val snapshot = s.snapshot ?: return
     if (s.run != snapshot.s("id") && snapshot.s("status") == "running") return
     val p = NaroTheme.colors
@@ -538,11 +587,15 @@ internal fun ChatRunStatus(s: ChatState, sendMode: String, show: (String) -> Uni
             ) {
                 ChatLabel(tr("发送队列"), 15, true)
                 queue.forEach { msg ->
+                    val references = msg.chatReferences()
                     ChatLabel(msg.s("prompt").ifBlank { msg.strings("images").joinToString() })
+                    references.forEach { reference ->
+                        ChatReferenceLink(reference, reference.id in unavailableReferences) { onReference(reference) }
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         ChatChip(tr("撤回"), enabled = !s.acting) { scope.launch { s.withdraw(msg) } }
                         if (
-                            msg.s("provider").ifBlank { s.baseProvider } != "grok" &&
+                            references.isEmpty() && supportsSteering(msg.s("provider").ifBlank { s.baseProvider }) &&
                             msg.s("provider").ifBlank { s.baseProvider } ==
                                 snapshot.s("provider").ifBlank {
                                     snapshot.s("active_provider").ifBlank { s.baseProvider }

@@ -8,6 +8,7 @@ Naro bundles these marks locally for use wherever the interface identifies an en
 | Codex | OpenAI | https://github.com/lobehub/lobe-icons/blob/master/packages/static-svg/icons/openai.svg |
 | Antigravity | Antigravity | https://github.com/lobehub/lobe-icons/blob/master/packages/static-svg/icons/antigravity-color.svg |
 | Grok Build | Grok | https://github.com/lobehub/lobe-icons/blob/master/packages/static-svg/icons/grok.svg |
+| DeepSeek Harness | DeepSeek | https://github.com/lobehub/lobe-icons/blob/master/packages/static-svg/icons/deepseek-color.svg |
 
 Retrieved from Lobe Icons (LobeHub); the upstream MIT license is included in `LICENSE`. Brand names and marks belong to their respective owners; the icon license does not grant trademark rights or imply endorsement.
 

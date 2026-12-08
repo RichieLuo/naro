@@ -3,7 +3,18 @@ use eframe::egui::{
     self, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, ViewportCommand, WidgetInfo, WidgetType,
     pos2, vec2,
 };
-use std::{cell::Cell, ptr, rc::Rc};
+use std::{
+    cell::Cell,
+    os::windows::process::CommandExt,
+    path::PathBuf,
+    process::Command,
+    ptr,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::{
@@ -17,7 +28,8 @@ use windows_sys::Win32::{
         },
         Shell::{
             DefSubclassProc, NIF_ICON, NIF_INFO, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
-            NIM_MODIFY, NOTIFYICONDATAW, RemoveWindowSubclass, SetWindowSubclass,
+            NIM_MODIFY, NIM_SETVERSION, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
+            RemoveWindowSubclass, SetCurrentProcessExplicitAppUserModelID, SetWindowSubclass,
             Shell_NotifyIconW,
         },
         WindowsAndMessaging::{
@@ -316,64 +328,191 @@ fn hit_test(hwnd: HWND, lparam: LPARAM, title_bar: &TitleBar) -> u32 {
 }
 
 const NOTIFY_ICON_ID: u32 = 1;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const WINDOWS_AUMID: &str = "chat.bato.narolink";
+const WINRT_TOAST_SCRIPT: &str = r#"
+$ErrorActionPreference = 'Stop'
+$aumid = 'chat.bato.narolink'
+$regPath = "HKCU:\Software\Classes\AppUserModelId\$aumid"
+if (-not (Test-Path $regPath)) {
+    New-Item -Path $regPath -Force | Out-Null
+}
+Set-ItemProperty -Path $regPath -Name 'DisplayName' -Value 'Naro'
+if ($env:NARO_NOTIFY_ICON -and (Test-Path $env:NARO_NOTIFY_ICON)) {
+    Set-ItemProperty -Path $regPath -Name 'IconUri' -Value $env:NARO_NOTIFY_ICON
+    Set-ItemProperty -Path $regPath -Name 'IconBackgroundColor' -Value '00000000'
+}
+[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+[Windows.UI.Notifications.ToastNotification, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
+$xml = New-Object Windows.Data.Xml.Dom.XmlDocument
+if ($env:NARO_NOTIFY_SUBTITLE) {
+    $xml.LoadXml('<toast><visual><binding template="ToastGeneric"><text/><text/><text/></binding></visual></toast>')
+    $nodes = $xml.GetElementsByTagName('text')
+    $nodes.Item(0).AppendChild($xml.CreateTextNode($env:NARO_NOTIFY_TITLE)) | Out-Null
+    $nodes.Item(1).AppendChild($xml.CreateTextNode($env:NARO_NOTIFY_SUBTITLE)) | Out-Null
+    $nodes.Item(2).AppendChild($xml.CreateTextNode($env:NARO_NOTIFY_BODY)) | Out-Null
+} else {
+    $xml.LoadXml('<toast><visual><binding template="ToastGeneric"><text/><text/></binding></visual></toast>')
+    $nodes = $xml.GetElementsByTagName('text')
+    $nodes.Item(0).AppendChild($xml.CreateTextNode($env:NARO_NOTIFY_TITLE)) | Out-Null
+    $nodes.Item(1).AppendChild($xml.CreateTextNode($env:NARO_NOTIFY_BODY)) | Out-Null
+}
+$toast = New-Object Windows.UI.Notifications.ToastNotification $xml
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($aumid).Show($toast)
+"#;
 
 pub(super) struct DesktopNotifier {
-    hwnd: HWND,
-    added: Cell<bool>,
+    hwnd: Option<HWND>,
+    icon_path: Option<PathBuf>,
+    tray_added: Arc<AtomicBool>,
 }
 
 impl DesktopNotifier {
-    pub(super) fn new(cc: &eframe::CreationContext<'_>) -> Option<Self> {
-        let handle = cc.window_handle().ok()?;
-        let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-            return None;
-        };
-        Some(Self {
-            hwnd: handle.hwnd.get() as HWND,
-            added: Cell::new(false),
-        })
+    pub(super) fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let mut wide_aumid: Vec<u16> = WINDOWS_AUMID.encode_utf16().collect();
+        wide_aumid.push(0);
+        // SAFETY: Passing a NUL-terminated UTF-16 AppUserModelID string.
+        unsafe {
+            let _ = SetCurrentProcessExplicitAppUserModelID(wide_aumid.as_ptr());
+        }
+        let hwnd = cc.window_handle().ok().and_then(|handle| match handle.as_raw() {
+            RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as HWND),
+            _ => None,
+        });
+        let icon_path = ensure_windows_notify_icon();
+        Self {
+            hwnd,
+            icon_path,
+            tray_added: Arc::new(AtomicBool::new(false)),
+        }
     }
 
-    pub(super) fn send(&self, title: &str, body: &str) {
-        // SAFETY: NOTIFYICONDATAW is a POD Win32 struct initialized with cbSize and valid UTF-16 buffers.
-        unsafe {
-            let mut data: NOTIFYICONDATAW = std::mem::zeroed();
-            data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
-            data.hWnd = self.hwnd;
-            data.uID = NOTIFY_ICON_ID;
-            data.uFlags = NIF_ICON | NIF_TIP | NIF_INFO;
-            data.hIcon = LoadIconW(ptr::null_mut(), IDI_APPLICATION);
-            data.dwInfoFlags = NIIF_INFO;
-            write_wide(&mut data.szTip, "Naro");
-            write_wide(&mut data.szInfoTitle, title);
-            write_wide(&mut data.szInfo, body);
-            let message = if self.added.get() {
-                NIM_MODIFY
-            } else {
-                NIM_ADD
-            };
-            if Shell_NotifyIconW(message, &data) != 0 {
-                self.added.set(true);
-            } else if self.added.get() && Shell_NotifyIconW(NIM_ADD, &data) != 0 {
-                self.added.set(true);
-            }
+    #[cfg(test)]
+    pub(super) fn for_test() -> Self {
+        Self {
+            hwnd: None,
+            icon_path: None,
+            tray_added: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub(super) fn send(&self, title: &str, subtitle: &str, body: &str) {
+        let title = title.to_owned();
+        let subtitle = subtitle.to_owned();
+        let body = body.to_owned();
+        let icon_path = self.icon_path.clone();
+        let hwnd = self.hwnd.map(|handle| handle as usize);
+        let tray_added = self.tray_added.clone();
+        let _ = std::thread::Builder::new()
+            .name("naro-notify".into())
+            .spawn(move || {
+                if send_winrt_toast(&title, &subtitle, &body, icon_path.as_deref()) {
+                    return;
+                }
+                if let Some(raw_hwnd) = hwnd {
+                    let combined_title = format!("Naro · {title}");
+                    let combined_body = if subtitle.is_empty() {
+                        body
+                    } else {
+                        format!("{subtitle}\n{body}")
+                    };
+                    send_tray_balloon(
+                        raw_hwnd as HWND,
+                        &tray_added,
+                        &combined_title,
+                        &combined_body,
+                    );
+                }
+            });
     }
 }
 
 impl Drop for DesktopNotifier {
     fn drop(&mut self) {
-        if !self.added.get() {
+        let Some(hwnd) = self.hwnd else {
+            return;
+        };
+        if !self.tray_added.load(Ordering::Acquire) {
             return;
         }
         // SAFETY: Removing the tray icon previously registered for this HWND.
         unsafe {
             let mut data: NOTIFYICONDATAW = std::mem::zeroed();
             data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
-            data.hWnd = self.hwnd;
+            data.hWnd = hwnd;
             data.uID = NOTIFY_ICON_ID;
             Shell_NotifyIconW(NIM_DELETE, &data);
         }
+    }
+}
+
+fn ensure_windows_notify_icon() -> Option<PathBuf> {
+    let dir = crate::settings::state_dir().ok()?;
+    let path = dir.join("notify-icon.png");
+    if !path.is_file() {
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(&path, include_bytes!("../../assets/narolink-macos.png"));
+    }
+    path.is_file().then_some(path)
+}
+
+fn send_winrt_toast(
+    title: &str,
+    subtitle: &str,
+    body: &str,
+    icon_path: Option<&std::path::Path>,
+) -> bool {
+    let mut command = Command::new("powershell.exe");
+    command
+        .creation_flags(CREATE_NO_WINDOW)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            WINRT_TOAST_SCRIPT,
+        ])
+        .env("NARO_NOTIFY_TITLE", title)
+        .env("NARO_NOTIFY_SUBTITLE", subtitle)
+        .env("NARO_NOTIFY_BODY", body);
+    if let Some(icon) = icon_path {
+        command.env("NARO_NOTIFY_ICON", icon);
+    } else {
+        command.env("NARO_NOTIFY_ICON", "");
+    }
+    command
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+fn send_tray_balloon(hwnd: HWND, tray_added: &AtomicBool, title: &str, body: &str) {
+    // SAFETY: NOTIFYICONDATAW is a POD Win32 struct initialized with cbSize and valid UTF-16 buffers.
+    unsafe {
+        if !tray_added.load(Ordering::Acquire) {
+            let mut add: NOTIFYICONDATAW = std::mem::zeroed();
+            add.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+            add.hWnd = hwnd;
+            add.uID = NOTIFY_ICON_ID;
+            add.uFlags = NIF_ICON | NIF_TIP;
+            add.hIcon = LoadIconW(ptr::null_mut(), IDI_APPLICATION);
+            write_wide(&mut add.szTip, "Naro");
+            if Shell_NotifyIconW(NIM_ADD, &add) != 0 {
+                tray_added.store(true, Ordering::Release);
+                add.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+                let _ = Shell_NotifyIconW(NIM_SETVERSION, &add);
+            }
+        }
+        let mut info: NOTIFYICONDATAW = std::mem::zeroed();
+        info.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        info.hWnd = hwnd;
+        info.uID = NOTIFY_ICON_ID;
+        info.uFlags = NIF_INFO;
+        info.dwInfoFlags = NIIF_INFO;
+        write_wide(&mut info.szInfoTitle, title);
+        write_wide(&mut info.szInfo, body);
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &info);
     }
 }
 

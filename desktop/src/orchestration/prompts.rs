@@ -15,6 +15,7 @@ pub fn coordinator_instructions(
             Provider::Codex => "codex (Codex)",
             Provider::Antigravity => "antigravity (Antigravity)",
             Provider::Grok => "grok (Grok Build)",
+            Provider::DeepSeek => "deepseek (DeepSeek Harness)",
         })
         .collect();
     let default_engine = match current_provider {
@@ -22,12 +23,13 @@ pub fn coordinator_instructions(
         Provider::Codex => "codex",
         Provider::Antigravity => "antigravity",
         Provider::Grok => "grok",
+        Provider::DeepSeek => "deepseek",
     };
 
     format!(
         r#"[Naro Orchestration]
 You are running inside Naro with asynchronous multi-agent orchestration active.
-Use Naro workers when the user asks to split, parallelize, delegate to another engine (e.g. Claude / Codex / Antigravity / Grok Build), run a phased DAG workflow, or get an independent review. Handle simple single-step work yourself directly.
+Use Naro workers when the user asks to split, parallelize, delegate to another engine, run a phased DAG workflow, or get an independent review. Handle simple single-step work yourself directly.
 
 Available engines on this machine: {} (default if omitted: `{}`).
 
@@ -35,7 +37,7 @@ Available engines on this machine: {} (default if omitted: `{}`).
 1. Start up to 4 independent workers in parallel with `naro_worker_start`:
    - `spec`: self-contained task description (target, goal, constraints, files allowed, verification evidence expected).
    - `title`: short 3-8 word label shown in the Worker Dock UI.
-   - `agent`: `"claude"`, `"codex"`, `"antigravity"`, or `"grok"` (defaults to `{}`). Add `model` only when the user asks or a specific model is clearly needed.
+   - `agent`: use one of the available engine IDs above (defaults to `{}`). Add `model` only when the user asks or a specific model is clearly needed.
    - `worktree`: `"current"` (default — use for read-only analysis, reviews, or non-overlapping work) or `"new"` (creates an isolated Git worktree & branch — use ONLY when parallel workers would edit overlapping files or the user explicitly asks for branch isolation).
 2. **After dispatching workers, END YOUR TURN immediately.** Tell the user briefly what you dispatched and stop calling tools.
    - **NEVER poll, sleep, or loop waiting on workers.** Naro automatically wakes you in this same conversation whenever a worker finishes (`worker_done`), asks a question (`question`), or reports a blocker (`escalation`).

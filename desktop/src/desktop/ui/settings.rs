@@ -638,7 +638,7 @@ impl Desktop {
                                                                             group.classifier.model = None;
                                                                             save_current_routing_group = true;
                                                                         }
-                                                                        for item in &all_models {
+                                                                        for item in all_models.iter().filter(|item| item.provider.supports_classification()) {
                                                                             let selected = group.classifier.provider == Some(item.provider)
                                                                                 && group.classifier.model.as_deref() == Some(item.id.as_str());
                                                                             if ui.selectable_label(selected, &item.display).clicked() && !selected {
@@ -887,12 +887,12 @@ impl Desktop {
                                             SettingsTab::Notifications => {
                                                 let previous = self.notification_settings;
                                                 settings_card(ui, |ui| {
-                                                    let master_label = language.text("系统通知");
+                                                    let master_label = language.text("启用通知");
                                                     settings_row(
                                                         ui,
                                                         master_label,
                                                         Some(language.text(
-                                                            "当前焦点不在触发的会话内时，通过系统通知气泡提醒。",
+                                                            "焦点不在触发的会话内时提醒：在 Naro 内显示右上角气泡，切出应用后发送系统通知。",
                                                         )),
                                                         |ui| {
                                                             settings_toggle(
@@ -912,7 +912,7 @@ impl Desktop {
                                                                 ui,
                                                                 approval_label,
                                                                 Some(language.text(
-                                                                    "会话请求执行命令、修改文件等权限审批时弹出系统提示。",
+                                                                    "会话请求执行命令、修改文件等权限审批时弹出提醒。",
                                                                 )),
                                                                 |ui| {
                                                                     settings_toggle(
@@ -929,7 +929,7 @@ impl Desktop {
                                                                 ui,
                                                                 question_label,
                                                                 Some(language.text(
-                                                                    "会话提出问题并等待你回答时弹出系统提示。",
+                                                                    "会话提出问题并等待你回答时弹出提醒。",
                                                                 )),
                                                                 |ui| {
                                                                     settings_toggle(
@@ -946,17 +946,27 @@ impl Desktop {
                                                         ui,
                                                         language.text("测试通知"),
                                                         Some(language.text(
-                                                            "发送一条系统通知气泡，检查当前系统的通知权限与显示效果。",
+                                                            "分别测试右上角应用内气泡与系统通知气泡。",
                                                         )),
                                                         |ui| {
+                                                            ui.spacing_mut().item_spacing.x = 8.;
                                                             if settings_secondary_button(
                                                                 ui,
-                                                                language.text("发送测试通知"),
+                                                                language.text("系统通知"),
                                                             )
                                                             .clicked()
                                                             {
                                                                 self.notifications
-                                                                    .send_test(language);
+                                                                    .send_test_system(language);
+                                                            }
+                                                            if settings_secondary_button(
+                                                                ui,
+                                                                language.text("应用内通知"),
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                self.notifications
+                                                                    .send_test_in_app(language);
                                                             }
                                                         },
                                                     );
@@ -2074,12 +2084,16 @@ pub(super) fn cli_path_settings(ui: &mut Ui, page: &mut SettingsPage, language: 
                             Layout::left_to_right(Align::Center),
                             |ui| {
                                 ui.set_min_size(vec2(SETTINGS_FIELD_LABEL_WIDTH, 28.));
+                                let label = if provider == Provider::DeepSeek {
+                                    "DeepSeek"
+                                } else {
+                                    provider.label()
+                                };
                                 ui.add(AtomLayout::new((
                                     provider_logo(ui, provider),
-                                    RichText::new(provider.label())
-                                        .size(13.5)
-                                        .color(palette.ink),
-                                )));
+                                    RichText::new(label).size(13.5).color(palette.ink),
+                                )))
+                                .on_hover_text(provider.label());
                             },
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

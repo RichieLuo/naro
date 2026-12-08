@@ -539,6 +539,53 @@ final class ConversationFlowUITests: XCTestCase {
         XCTAssertTrue(running.waitForNonExistence(timeout: 8))
     }
 
+    func testConversationReferenceOpensAndBecomesUnavailableAfterDeletion() async throws {
+        struct Fixture: Decodable {
+            let address: String
+            let code: String
+            let source: String
+            let target: Run
+        }
+        let device: Device
+        do { device = try await control("history/fixture") }
+        catch { throw XCTSkip("Start the local fixture with ios/tests/run-smoke.mjs") }
+        guard URL(string: device.address)?.path == "/" else {
+            throw XCTSkip("Run the loopback fixture with NARO_IOS_SMOKE_LOCAL=1")
+        }
+        let fixture: Fixture = try await control("conversation-reference-fixture", method: "POST")
+        let app = XCUIApplication()
+        app.launchArguments = ["-naro.ios.language", "zh-CN", "-naro.ios.selected-device", "unpaired"]
+        app.launchEnvironment["NARO_UI_TEST_LOOPBACK_PAIRING"] = fixture.address + "#pair=" + fixture.code
+        app.launch()
+
+        let sidebar = app.buttons["home.sessions"]
+        XCTAssertTrue(sidebar.waitForExistence(timeout: 10))
+        sidebar.tap()
+        showSessionRow(fixture.target, in: app).tap()
+        app.buttons["conversation.attach"].tap()
+        app.buttons["conversation.addReference"].tap()
+        let source = app.staticTexts["Earlier conversation"]
+        XCTAssertTrue(source.waitForExistence(timeout: 8))
+        source.tap()
+        XCTAssertTrue(app.buttons["移除 Earlier conversation"].waitForExistence(timeout: 8))
+        let composer = app.descendants(matching: .any)["conversation.composer"].firstMatch
+        composer.tap()
+        composer.typeText("See earlier work if helpful")
+        app.buttons["conversation.send"].tap()
+        let link = app.buttons["conversation.reference." + fixture.source].firstMatch
+        XCTAssertTrue(link.waitForExistence(timeout: 10))
+        link.tap()
+        XCTAssertTrue(app.staticTexts["Record work in source"].waitForExistence(timeout: 10))
+
+        sidebar.tap()
+        showSessionRow(fixture.target, in: app).tap()
+        XCTAssertTrue(link.waitForExistence(timeout: 10))
+        let _: Empty = try await control("conversation-reference-fixture/" + fixture.source, method: "DELETE")
+        link.tap()
+        XCTAssertTrue(app.staticTexts["引用的会话已删除或不可用。"].waitForExistence(timeout: 8))
+        XCTAssertFalse(link.isEnabled)
+    }
+
     func testFirstSendRemainsOpenableWhileSwitchingConversations() async throws {
         let device: Device
         do { device = try await control("history/fixture") }
@@ -797,7 +844,10 @@ final class ConversationFlowUITests: XCTestCase {
         app.launchEnvironment["NARO_UI_TEST_LOOPBACK_PAIRING"] = device.address + "#pair=" + device.code
         app.launch()
         XCTAssertTrue(app.buttons["home.sessions"].waitForExistence(timeout: 10))
-        selectSession("d637f227-050d-484d-bfa7-d43678be869a", provider: "codex", in: app)
+        app.buttons["home.sessions"].tap()
+        let session = app.buttons["sessions.row.conv:long-work"]
+        XCTAssertTrue(session.waitForExistence(timeout: 8))
+        session.tap()
 
         let toggle = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "工作过程")).firstMatch
         let panel = app.scrollViews["conversation.workSteps"]
@@ -816,6 +866,62 @@ final class ConversationFlowUITests: XCTestCase {
         toggle.tap()
         XCTAssertTrue(panel.waitForNonExistence(timeout: 3))
         XCTAssertTrue(app.staticTexts["Review complete."].firstMatch.isHittable)
+    }
+
+    func testRunningThinkingFollowsNewContentOnlyAtTheBottom() async throws {
+        let device: Device
+        do { device = try await control("history/fixture") }
+        catch { throw XCTSkip("Start the local fixture with ios/tests/run-smoke.mjs") }
+        let run: Run = try await control("run/thinking-scroll", method: "POST")
+        addTeardownBlock {
+            let _: Empty = try await self.control("thinking-scroll/clear", method: "POST")
+        }
+        let app = XCUIApplication()
+        app.launchArguments = ["-naro.ios.language", "zh-CN", "-naro.ios.selected-device", "unpaired"]
+        app.launchEnvironment["NARO_UI_TEST_LOOPBACK_PAIRING"] = device.address + "#pair=" + device.code
+        app.launch()
+        XCTAssertTrue(app.buttons["home.sessions"].waitForExistence(timeout: 10))
+        app.buttons["home.sessions"].tap()
+        let session = showSessionRow(run, in: app)
+        XCTAssertTrue(session.waitForExistence(timeout: 8))
+        session.tap()
+
+        let header = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "正在思考")).firstMatch
+        let panel = app.scrollViews["conversation.workSteps"]
+        let jump = app.buttons["conversation.workSteps.scrollToBottom"]
+        func tail(_ line: Int) -> XCUIElement { panel.staticTexts["Thinking line \(line)"].firstMatch }
+        func expectBottom(_ line: Int) async {
+            let marker = tail(line)
+            let visible = XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == true"), object: marker)
+            await fulfillment(of: [visible], timeout: 8)
+            XCTAssertTrue(panel.frame.contains(CGPoint(x: marker.frame.midX, y: marker.frame.midY)))
+            XCTAssertFalse(jump.exists)
+        }
+        XCTAssertTrue(header.waitForExistence(timeout: 8))
+        XCTAssertFalse(panel.exists)
+        header.tap()
+        await expectBottom(24)
+        let _: Empty = try await control("thinking-scroll/1", method: "POST")
+        await expectBottom(36)
+
+        panel.swipeDown(velocity: .slow)
+        XCTAssertTrue(jump.waitForExistence(timeout: 5))
+        let _: Empty = try await control("thinking-scroll/2", method: "POST")
+        XCTAssertTrue(tail(48).waitForExistence(timeout: 8))
+        XCTAssertFalse(tail(48).isHittable)
+        XCTAssertTrue(jump.isHittable)
+        capture("thinking-panel-reading", in: app)
+        jump.tap()
+        await expectBottom(48)
+        let _: Empty = try await control("thinking-scroll/3", method: "POST")
+        await expectBottom(60)
+
+        panel.swipeDown(velocity: .slow)
+        XCTAssertTrue(jump.waitForExistence(timeout: 5))
+        header.tap()
+        XCTAssertTrue(panel.waitForNonExistence(timeout: 3))
+        header.tap()
+        await expectBottom(60)
     }
 
     func testLongHistoryOpensAtLatestAndRespectsManualScroll() async throws {
@@ -1786,7 +1892,7 @@ final class ConversationFlowUITests: XCTestCase {
         add(attachment)
     }
 
-    private func control<T: Decodable>(_ endpoint: String, method: String = "GET") async throws -> T {
+    private nonisolated func control<T: Decodable>(_ endpoint: String, method: String = "GET") async throws -> T {
         let port = ProcessInfo.processInfo.environment["NARO_IOS_FIXTURE_PORT"] ?? "19743"
         var request = URLRequest(url: URL(string: "http://127.0.0.1:" + port + "/" + endpoint)!)
         request.httpMethod = method

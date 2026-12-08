@@ -83,6 +83,12 @@ pub(super) struct RoutingImportDialog {
     pub(super) pending: bool,
 }
 
+pub(super) struct ReferencePicker {
+    pub(super) request: uuid::Uuid,
+    pub(super) query: String,
+    pub(super) result: Option<Result<Vec<crate::service::references::ReferenceCandidate>, String>>,
+}
+
 #[derive(Default)]
 pub(super) struct SettingsPage {
     pub(super) tab: ui::SettingsTab,
@@ -450,6 +456,9 @@ pub(super) struct View {
     pub(super) ime_composing: bool,
     pub(super) attachments: Vec<ImageAttachment>,
     pub(super) local_files: Vec<LocalAttachment>,
+    pub(super) references: Vec<ConversationReference>,
+    pub(super) unavailable_references: HashSet<String>,
+    pub(super) reference_to_open: Option<String>,
     pub(super) title: Option<String>,
 }
 
@@ -458,6 +467,7 @@ pub(super) struct ComposerDraft {
     pub(super) text: String,
     pub(super) images: Vec<ImageAttachment>,
     pub(super) local_files: Vec<LocalAttachment>,
+    pub(super) references: Vec<ConversationReference>,
     pub(super) startup: StartupDraft,
     pub(super) withdrawn: bool,
     pub(super) provider: Option<Provider>,
@@ -484,6 +494,8 @@ impl OutgoingMessage {
             text
         } else if !self.draft.local_files.is_empty() {
             "请查看所附文件。"
+        } else if self.draft.images.is_empty() && !self.draft.references.is_empty() {
+            "已引用其他会话。"
         } else {
             "请查看所附图片。"
         }
@@ -604,6 +616,9 @@ impl View {
             ime_composing: false,
             attachments: Vec::new(),
             local_files: Vec::new(),
+            references: Vec::new(),
+            unavailable_references: HashSet::new(),
+            reference_to_open: None,
             title: None,
         }
     }
@@ -928,6 +943,7 @@ impl View {
         !self.draft.trim().is_empty()
             || !self.attachments.is_empty()
             || !self.local_files.is_empty()
+            || !self.references.is_empty()
     }
 
     pub(super) fn clear_startup_settings(&mut self) {
@@ -943,6 +959,7 @@ impl View {
             text: std::mem::replace(&mut self.draft, draft.text),
             images: std::mem::replace(&mut self.attachments, draft.images),
             local_files: std::mem::replace(&mut self.local_files, draft.local_files),
+            references: std::mem::replace(&mut self.references, draft.references),
             startup: std::mem::replace(&mut self.startup, draft.startup),
             withdrawn: std::mem::replace(&mut self.editing_withdrawn, draft.withdrawn),
             provider: Some(self.target_provider),
@@ -1010,6 +1027,8 @@ impl View {
                     && !message.previous_follow_ups.contains(&entry.id)
                     && entry.prompt == message.legacy_prompt()
                     && entry.local_files == message.draft.local_files
+                    && entry.conversation_references.iter().map(|reference| &reference.id)
+                        .eq(message.draft.references.iter().map(|reference| &reference.id))
                     && entry.images.iter().map(String::as_str).eq(message
                         .draft
                         .images

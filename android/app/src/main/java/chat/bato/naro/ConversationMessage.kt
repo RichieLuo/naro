@@ -19,6 +19,9 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.*
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
@@ -62,6 +65,8 @@ internal fun ChatMessage(
     onFile: (String) -> Unit,
     onRetry: (ChatOutgoing) -> Unit,
     onEdit: (ChatOutgoing) -> Unit,
+    unavailableReferences: Collection<String> = emptyList(),
+    onReference: ((ChatReference) -> Unit)? = null,
 ) {
     val p = NaroTheme.colors
     val jobs = rememberCoroutineScope()
@@ -79,6 +84,12 @@ internal fun ChatMessage(
             if (files.isNotEmpty())
                 ChatLabel(files.joinToString(" · ") { it.s("name") }, 13, color = p.muted)
             if (turn.images.isNotEmpty()) ChatImageStrip(s, turn.images, onImage)
+            if (onReference != null) {
+                val references = turn.outgoing?.draft?.references ?: entry.chatReferences()
+                references.forEach { reference ->
+                    ChatReferenceLink(reference, reference.id in unavailableReferences) { onReference(reference) }
+                }
+            }
             if (
                 text.isNotBlank() ||
                     turn.outgoing != null ||
@@ -204,6 +215,30 @@ internal fun ChatMessage(
     }
 }
 
+@Composable
+internal fun ChatReferenceLink(reference: ChatReference, unavailable: Boolean, open: () -> Unit) {
+    val palette = NaroTheme.colors
+    val label = tr("打开引用的会话 {name}").replace("{name}", reference.title)
+    val status = tr(unavailableConversationReference)
+    Row(
+        Modifier.widthIn(max = 280.dp)
+            .clip(RoundedCornerShape(12.dp)).background(palette.soft)
+            .clickable(enabled = !unavailable, role = Role.Button, onClick = open)
+            .testTag("conversation.reference.${reference.id}")
+            .semantics {
+                contentDescription = label
+                if (unavailable) stateDescription = status
+            }
+            .padding(horizontal = 11.dp, vertical = 9.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        val ink = if (unavailable) palette.muted else palette.accent
+        ChatLabel(reference.title, 13, color = ink, modifier = Modifier.weight(1f, fill = false), lines = 1)
+        if (!unavailable) ChatLabel("↗", 13, color = ink)
+    }
+}
+
 private fun JSONObject.isThinkingStep() = s("kind") == "reasoning" || s("kind") == "thinking"
 
 @Composable
@@ -275,18 +310,47 @@ private fun ChatWorkSteps(
             }
         }
         if (expanded) {
-            Column(
-                Modifier.fillMaxWidth()
-                    .heightIn(max = 200.dp)
-                    .verticalScroll(rememberScrollState())
-                    .drawBehind {
-                        val x = 1.dp.toPx()
-                        drawLine(p.line, Offset(x, 0f), Offset(x, size.height), 2.dp.toPx())
+            val scroll = rememberScrollState()
+            val followThinking by rememberUpdatedState(running?.isThinkingStep() == true)
+            val scope = rememberCoroutineScope()
+            LaunchedEffect(scroll) {
+                var previousMax = -1
+                var previousOffset = 0
+                snapshotFlow { scroll.value to scroll.maxValue }.collect { (offset, max) ->
+                    if (max == Int.MAX_VALUE) return@collect
+                    val grewAtBottom = max > previousMax && previousOffset == previousMax && offset >= previousOffset
+                    if (followThinking && (previousMax < 0 || grewAtBottom)) {
+                        // This offset correction belongs to the inner scroll, outside nested gestures.
+                        scroll.dispatchRawDelta((max - offset).toFloat())
                     }
-                    .padding(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                steps.forEach { step -> ChatWorkStep(step, links, term, onFile) }
+                    previousMax = max
+                    previousOffset = scroll.value
+                }
+            }
+            Box(Modifier.fillMaxWidth()) {
+                Column(
+                    Modifier.fillMaxWidth()
+                        .heightIn(max = 200.dp)
+                        .verticalScroll(scroll)
+                        .drawBehind {
+                            val x = 1.dp.toPx()
+                            drawLine(p.line, Offset(x, 0f), Offset(x, size.height), 2.dp.toPx())
+                        }
+                        .padding(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    steps.forEach { step -> ChatWorkStep(step, links, term, onFile) }
+                }
+                if (followThinking && scroll.maxValue != Int.MAX_VALUE && scroll.canScrollForward) {
+                    ChatGlyph(
+                        "down",
+                        tr("回到底部"),
+                        Modifier.align(Alignment.BottomEnd).padding(end = 8.dp, bottom = 6.dp),
+                        filled = true,
+                    ) {
+                        scope.launch { scroll.scrollTo(scroll.maxValue) }
+                    }
+                }
             }
         }
     }

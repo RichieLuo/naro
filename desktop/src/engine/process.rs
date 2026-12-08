@@ -67,6 +67,7 @@ fn auto_cli_executable(provider: Provider, path: &OsStr) -> Option<PathBuf> {
         Provider::Claude => "claude",
         Provider::Antigravity => "agy",
         Provider::Grok => "grok",
+        Provider::DeepSeek => "dsh",
     };
     std::env::var_os(format!("NAROLINK_{}_CLI", name.to_ascii_uppercase()))
         .map(PathBuf::from)
@@ -159,6 +160,7 @@ fn command_for_executable(
             Provider::Claude => "node_modules/@anthropic-ai/claude-code/cli.js",
             Provider::Antigravity => return Err("请选择 Antigravity 的原生 agy.exe 文件".into()),
             Provider::Grok => return Err("请选择 Grok Build 的原生 grok.exe 文件".into()),
+            Provider::DeepSeek => "node_modules/@deepseek-ai/dsh/lib/bin.js",
         };
         let script = parent.join(package);
         if script.is_file() {

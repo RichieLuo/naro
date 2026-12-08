@@ -2,7 +2,7 @@
 
 **简体中文** · [English](README.en.md) · [日本語](README.ja.md)
 
-在电脑、手机和平板之间接续 Codex、Claude Code、Antigravity 和 Grok Build 会话。目标电脑上的 Naro 桌面端运行 CLI，其他电脑可通过 Naro 桌面端连接，iPhone、iPad 和 Android 设备可使用原生 Naro App，其他设备也可通过网页连接。
+在电脑、手机和平板之间接续 Codex、Claude Code、Antigravity、Grok Build 和 DeepSeek Harness 会话。目标电脑上的 Naro 桌面端运行 CLI，其他电脑可通过 Naro 桌面端连接，iPhone、iPad 和 Android 设备可使用原生 Naro App，其他设备也可通过网页连接。
 
 [源码目录](#源码目录) · [系统架构](#系统架构) · [开始使用](#开始使用) · [部署 Go 中继](#部署-go-中继) · [从源码构建与测试](#从源码构建与测试) · [标签发布](docs/releases.md)
 
@@ -116,7 +116,7 @@ desktop/src/
 
 **Naro 默认是本机工具。** 全新安装、未登录、断网或第三方登录平台不可用时，都能直接进入桌面工作台；仅使用本机功能时不会创建云端记录，也不会请求任何第三方身份服务。
 
-在目标电脑安装并登录要使用的 CLI（`codex`、`claude` 或 `agy`）。从 [GitHub Releases](https://github.com/RichieLuo/narolink/releases) 下载安装包：macOS 打开对应架构的 `.dmg`，将 `Naro.app` 拖入「应用程序」再打开；Windows 运行 `Naro-<版本>-Windows-x86_64-Setup.exe` 安装向导。也可以按下文从源码构建。
+在目标电脑安装并登录要使用的 CLI（`codex`、`claude`、`agy`、`grok` 或 `dsh`）。从 [GitHub Releases](https://github.com/RichieLuo/narolink/releases) 下载安装包：macOS 打开对应架构的 `.dmg`，将 `Naro.app` 拖入「应用程序」再打开；Windows 运行 `Naro-<版本>-Windows-x86_64-Setup.exe` 安装向导。也可以按下文从源码构建。
 
 从侧栏选择已有会话，或选择引擎和目标电脑上的工作目录开始新会话。Codex 会话按登记的项目显示，能从工作目录确定归属的旧会话也会归入对应项目。点击项目旁的 **＋** 可在该项目中新建会话。项目包含多个文件夹时，可以选用其中一个。Claude Code 和 Antigravity 可以选择用过的工作目录。
 
@@ -296,6 +296,8 @@ node android/tests/run-desktop.mjs emulator-5554
 Codex 使用 `app-server` 读取原会话。Claude Code 从本机 JSONL 读取历史，并用 `--resume` 续聊。Antigravity 通过 ACP 读取和续聊，来自 Antigravity 桌面端的会话会使用对应的数据目录。
 
 Grok Build 使用目标电脑上的官方 `grok` CLI。统一版（2.x）会按账号套餐提供第三方模型，Naro 读取 CLI 返回的模型列表。安装后运行 `grok login`，再在 Naro 中选择 **Grok Build**。Naro 通过 ACP 发送消息、续聊和处理工具审批，并从 CLI 会话记录统计 Token。已登录的统一版 CLI 支持在 Naro 的「用量 → 账号额度」查看套餐剩余比例和重置时间。[Grok Build CLI 文档](https://docs.grok.com/build/whats-new)
+
+DeepSeek Harness 使用目标电脑上的官方 `dsh`。使用 Node.js 24.9 或更新版本执行 `npm install -g @deepseek-ai/dsh@0.2.2-rc.5`，在 `dsh web` 中配置凭据，然后在 Naro 选择 **DeepSeek Harness**。Naro 通过 `dsh --profile acp` 读取模型和思考强度、延续会话并转发工具审批。工具权限沿用 Harness 的配置。使用默认的本机 JSONL 会话存储时，可导入历史并查看 Token 用量。若未自动找到 CLI，请在 **设置 → CLI 路径** 中指定 `dsh`，也可设置 `NAROLINK_DSH_CLI`。[DeepSeek Harness ACP 文档](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/packages/acp/acp/README.md)
 
 点击输入框中模型旁的 **权限** 按钮，选择 Codex 或 Claude Code 下一轮的运行权限。Codex 默认使用 **请求批准**，允许编辑工作区，编辑外部文件或联网时由你批准。**替我批准** 由 Codex 审查符合条件的请求。**完全访问** 使用本机账户的文件和网络权限。**自定义 (config.toml)** 使用当前项目生效的 Codex 配置。Claude Code 使用其 CLI 提供的权限模式。在 Antigravity 中，点击模型旁的 **CLI 执行模式** 可以选择由 CLI 通过 ACP 提供的会话模式。Antigravity 桌面版的本机权限预设在原生应用中设置。
 

@@ -18,6 +18,8 @@ fn settings_layout_is_compact_and_aligned() {
     );
     page.cli_paths
         .insert(Provider::Grok, "/Users/richie/.local/bin/grok".into());
+    page.cli_paths
+        .insert(Provider::DeepSeek, "/Users/richie/.local/bin/dsh".into());
     page.proxy_address = "http://127.0.0.1:7897/".into();
 
     let mut cli_section_rect = Rect::NOTHING;
@@ -110,18 +112,20 @@ fn settings_layout_is_compact_and_aligned() {
     let claude_x = text_x("/Users/richie/.local/bin/claude");
     let agy_x = text_x("/Users/richie/.local/bin/agy");
     let grok_x = text_x("/Users/richie/.local/bin/grok");
+    let deepseek_x = text_x("/Users/richie/.local/bin/dsh");
     let proxy_x = text_x("http://127.0.0.1:7897/");
     assert!(
         (codex_x - claude_x).abs() <= 1.
             && (codex_x - agy_x).abs() <= 1.
             && (codex_x - grok_x).abs() <= 1.
+            && (codex_x - deepseek_x).abs() <= 1.
             && (codex_x - proxy_x).abs() <= 1.,
-        "CLI and proxy input fields should align vertically: codex={codex_x:.1} claude={claude_x:.1} agy={agy_x:.1} grok={grok_x:.1} proxy={proxy_x:.1}"
+        "CLI and proxy input fields should align vertically: codex={codex_x:.1} claude={claude_x:.1} agy={agy_x:.1} grok={grok_x:.1} deepseek={deepseek_x:.1} proxy={proxy_x:.1}"
     );
 
     // Compact vertical footprint for CLI paths + proxy sections combined.
     assert!(
-        total_height < 420.,
+        total_height < 465.,
         "CLI + proxy settings should stay compact, got {total_height:.1}px"
     );
     assert!(
@@ -2656,6 +2660,110 @@ fn expanded_work_panel_renders_thinking_markdown() {
     assert!(labels.clone().any(|text| text == "思考"));
     assert!(labels.clone().any(|text| text == "Checking files"));
     assert!(!labels.clone().any(|text| text.contains("**")));
+}
+
+#[test]
+fn running_thinking_scrolls_to_latest_and_respects_reading_position() {
+    let ctx = egui::Context::default();
+    setup(&ctx);
+    ctx.style_mut(|style| style.animation_time = 0.);
+    let mut cache = egui_commonmark::CommonMarkCache::default();
+    let mut files = files::FileViewer::default();
+    let mut render = |text: &str, status, events| {
+        let steps = [Step::thinking("thought".into(), status, text)];
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(640., 460.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_work_steps(
+                        ui,
+                        &mut cache,
+                        &mut files,
+                        &steps,
+                        ReplyFileLinks::Local(Path::new("/tmp")),
+                    );
+                });
+            },
+        )
+    };
+    let visible_text = |frame: &egui::FullOutput, label: &str| {
+        frame.shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.text().trim_end() == label => {
+                let center = text.visual_bounding_rect().center();
+                clipped.clip_rect.contains(center).then_some(center)
+            }
+            _ => None,
+        })
+    };
+    let jump = |frame: &egui::FullOutput| {
+        frame.shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Circle(circle) if circle.radius == 14. => Some(circle.center),
+            _ => None,
+        })
+    };
+    let click = |pos| {
+        let mut events = vec![egui::Event::PointerMoved(pos)];
+        events.extend([true, false].map(|pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }));
+        events
+    };
+    let scroll_up = |pos| {
+        let mut events = vec![egui::Event::PointerMoved(pos)];
+        events.extend((0..25).map(|_| egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0., 6.),
+            modifiers: egui::Modifiers::NONE,
+        }));
+        events
+    };
+    let running = StepStatus::Running;
+    let text = "Earlier thought\n\n".repeat(22) + "Initial tail";
+    let closed = render(&text, running, vec![]);
+    let header = visible_text(&closed, "正在思考").unwrap();
+    assert!(visible_text(&closed, "Initial tail").is_none());
+    render(&text, running, click(header));
+    let opened = render(&text, running, vec![]);
+    assert!(visible_text(&opened, "Initial tail").is_some());
+    assert!(jump(&opened).is_none());
+
+    let text = text + "\n\n" + &"More thought\n\n".repeat(12) + "Streamed tail";
+    render(&text, running, vec![]);
+    let followed = render(&text, running, vec![]);
+    let tail = visible_text(&followed, "Streamed tail").unwrap();
+    assert!(jump(&followed).is_none());
+
+    render(&text, running, scroll_up(tail));
+    let text = text + "\n\n" + &"More details\n\n".repeat(12) + "New tail";
+    let reading = render(&text, running, vec![]);
+    assert!(visible_text(&reading, "New tail").is_none());
+    render(&text, running, click(jump(&reading).unwrap()));
+    let caught_up = render(&text, running, vec![]);
+    assert!(visible_text(&caught_up, "New tail").is_some());
+    assert!(jump(&caught_up).is_none());
+
+    let text = text + "\n\n" + &"Finishing thought\n\n".repeat(12) + "Latest tail";
+    render(&text, running, vec![]);
+    let followed = render(&text, running, vec![]);
+    let tail = visible_text(&followed, "Latest tail").unwrap();
+    render(&text, running, scroll_up(tail));
+    render(&text, running, click(header));
+    assert!(jump(&render(&text, running, vec![])).is_none());
+    render(&text, running, click(header));
+    let reopened = render(&text, running, vec![]);
+    let tail = visible_text(&reopened, "Latest tail").unwrap();
+    assert!(jump(&reopened).is_none());
+    render(&text, StepStatus::Complete, scroll_up(tail));
+    let completed = render(&text, StepStatus::Complete, vec![]);
+    assert!(visible_text(&completed, "Latest tail").is_none());
+    assert!(jump(&completed).is_none());
 }
 
 #[test]

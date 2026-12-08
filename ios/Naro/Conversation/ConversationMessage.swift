@@ -108,6 +108,8 @@ struct ConversationMessage: View {
     var delivery: ConversationDeliveryNotice? = nil
     var onEdit: (() -> Void)? = nil
     var onRetry: (() -> Void)? = nil
+    var unavailableReferences: Set<String> = []
+    var onReference: ((ConversationReference) -> Void)? = nil
     var findAgent: ((String) -> ConversationAgent?)? = nil
     var onAgentActivity: (([ConversationAgent]) -> Void)? = nil
     var userMessageAccessibilityLabel: String? = nil
@@ -142,6 +144,13 @@ struct ConversationMessage: View {
                     .padding(.vertical, 6)
                     .background(.quaternary, in: Capsule())
                     .textSelection(.enabled)
+            }
+            if let onReference {
+                ForEach(entry["conversation_references"].array.compactMap(ConversationReference.init)) { reference in
+                    ConversationReferenceLink(reference: reference, unavailable: unavailableReferences.contains(reference.id)) {
+                        onReference(reference)
+                    }
+                }
             }
             let hasText = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             let bubbleNotice = delivery.flatMap { $0.activity == .sending ? nil : $0 }
@@ -406,7 +415,8 @@ struct ConversationMessage: View {
         case _ where entries.allSatisfy({ ["thinking", "reasoning"].contains($0["kind"].string) }): "思考"
         default: "工作过程"
         }
-        return WorkStepsPanel(heading: language(heading), count: entries.count, running: runningKind != nil) {
+        return WorkStepsPanel(heading: language(heading), count: entries.count, running: runningKind != nil,
+                              followsThinking: runningKind == "reasoning" || runningKind == "thinking") {
             VStack(alignment: .leading, spacing: 14) {
                 ForEach(Array(entries.enumerated()), id: \.offset) { _, step in
                     workStep(step)
@@ -579,6 +589,35 @@ struct ConversationMessage: View {
     }
 }
 
+struct ConversationReferenceLink: View {
+    @Environment(\.naroLanguage) private var language
+    @Environment(\.colorScheme) private var colorScheme
+    let reference: ConversationReference
+    let unavailable: Bool
+    let open: () -> Void
+
+    var body: some View {
+        let palette = NaroWorkspacePalette(colorScheme)
+        Button(action: open) {
+            HStack(spacing: 6) {
+                Text(reference.title).lineLimit(1)
+                Image(systemName: unavailable ? "link" : "arrow.up.right")
+                    .accessibilityHidden(true)
+            }
+            .font(.footnote)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(palette.soft, in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(unavailable ? palette.muted : palette.accent)
+        .disabled(unavailable)
+        .accessibilityLabel(language("打开引用的会话 {name}", ["name": reference.title]))
+        .accessibilityHint(unavailable ? language(ConversationReference.unavailable) : "")
+        .accessibilityIdentifier("conversation.reference.\(reference.id)")
+    }
+}
+
 private struct ChangedFilePath: UIViewRepresentable {
     @Environment(\.fileDisclosureExpansion) private var disclosureExpansion
     @ScaledMetric(relativeTo: .footnote) private var fontSize = 13.0
@@ -655,10 +694,10 @@ private struct WorkStepsPanel<Content: View>: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var expanded = false
-    @State private var visibleHeight: CGFloat = 200
     let heading: String
     let count: Int
     let running: Bool
+    let followsThinking: Bool
     @ViewBuilder let content: Content
 
     var body: some View {
@@ -697,19 +736,79 @@ private struct WorkStepsPanel<Content: View>: View {
                 ? language("已展开", "Expanded", "展開中")
                 : language("已折叠", "Collapsed", "折りたたみ"))
             if expanded {
-                ScrollView(.vertical) {
-                    content
-                        .onGeometryChange(for: CGFloat.self) { min(200, ceil($0.size.height)) } action: {
-                            visibleHeight = $0
-                        }
-                }
-                .scrollBounceBehavior(.basedOnSize, axes: .vertical)
-                .frame(height: visibleHeight)
-                .accessibilityIdentifier("conversation.workSteps")
-                .padding(.leading, 12)
-                .overlay(alignment: .leading) { palette.line.frame(width: 2) }
+                WorkStepsScroll(followsThinking: followsThinking) { content }
+                    .padding(.leading, 12)
+                    .overlay(alignment: .leading) { palette.line.frame(width: 2) }
             }
         }
+    }
+}
+
+private struct WorkStepsScroll<Content: View>: View {
+    private struct Measurement: Equatable {
+        let height: CGFloat
+        let offset: CGFloat
+        var visibleHeight: CGFloat { min(200, height) }
+        var isAtBottom: Bool { height - visibleHeight - offset <= 1 }
+    }
+
+    @Environment(\.naroLanguage) private var language
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var measurement: Measurement?
+    @State private var followPending = false
+    let followsThinking: Bool
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        let palette = NaroWorkspacePalette(colorScheme)
+        ScrollViewReader { reader in
+            ScrollView(.vertical) {
+                content
+                    .id("work-steps-content")
+                    .onGeometryChange(for: Measurement.self) { proxy in
+                        Measurement(height: ceil(proxy.size.height), offset: -proxy.frame(in: .scrollView(axis: .vertical)).minY)
+                    } action: { next in
+                        let grewAtBottom = measurement.map { previous in
+                            next.height > previous.height && next.offset >= previous.offset - 1
+                                && (previous.isAtBottom || followPending)
+                        } ?? true
+                        followPending = followsThinking && !next.isAtBottom && grewAtBottom
+                        measurement = next
+                    }
+            }
+            .scrollBounceBehavior(.basedOnSize, axes: .vertical)
+            .frame(height: measurement?.visibleHeight ?? 200)
+            .accessibilityIdentifier("conversation.workSteps")
+            .overlay(alignment: .bottomTrailing) {
+                if followsThinking && !followPending && measurement?.isAtBottom == false {
+                    Button { scrollToBottom(reader) } label: {
+                        Image(systemName: "arrow.down")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(palette.ink)
+                            .frame(width: 44, height: 44)
+                            .background(palette.paper, in: Circle())
+                            .overlay(Circle().strokeBorder(palette.line))
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.trailing, 8)
+                    .padding(.bottom, 6)
+                    .accessibilityLabel(language("回到底部"))
+                    .accessibilityIdentifier("conversation.workSteps.scrollToBottom")
+                }
+            }
+            .task(id: measurement?.height) {
+                await Task.yield()
+                guard !Task.isCancelled, followsThinking, followPending else { return }
+                scrollToBottom(reader)
+            }
+        }
+    }
+
+    private func scrollToBottom(_ reader: ScrollViewProxy) {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) { reader.scrollTo("work-steps-content", anchor: .bottom) }
     }
 }
 

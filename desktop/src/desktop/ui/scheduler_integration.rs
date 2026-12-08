@@ -302,6 +302,7 @@ fn build_turn_request(draft: ScheduledTaskDraft) -> TurnRequest {
         },
         prompt: draft.prompt,
         images: vec![],
+        conversation_reference_ids: Vec::new(),
         local_files: vec![],
     }
 }

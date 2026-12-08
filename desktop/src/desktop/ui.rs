@@ -71,6 +71,7 @@ fn provider_logo_texture(ctx: &egui::Context, provider: Provider) -> egui::Textu
         Provider::Claude => include_bytes!("../../../web/public/providers/claude.png"),
         Provider::Antigravity => include_bytes!("../../../web/public/providers/antigravity.png"),
         Provider::Grok => include_bytes!("../../../web/public/providers/grok.png"),
+        Provider::DeepSeek => include_bytes!("../../../web/public/providers/deepseek.png"),
     };
     let mut image = image::load_from_memory(bytes)
         .expect("bundled provider logo")
@@ -411,12 +412,14 @@ impl Desktop {
             self.files.hide_menu(ctx);
             self.settings(ctx, &header);
             self.paint_cli_import_dialog(ctx);
+            self.paint_in_app_notifications(ctx);
             return;
         }
         if self.scheduled_tasks.open {
             self.chat_menu.hide(ctx);
             self.files.hide_menu(ctx);
             self.paint_scheduler_page(ctx, &header);
+            self.paint_in_app_notifications(ctx);
             return;
         }
         // Keep both the chat and right panel readable on smaller windows. The session
@@ -508,6 +511,7 @@ impl Desktop {
         }
         self.paint_action_dialog(ctx);
         self.paint_cli_import_dialog(ctx);
+        self.paint_reference_picker(ctx);
         if let Some(command) = self.git.show_diff_modal(ctx) {
             self.handle_git_command(ctx, command);
         }
@@ -530,6 +534,125 @@ impl Desktop {
         }
         if conversation_visible {
             self.acknowledge_visible_attention(ctx);
+        }
+        self.paint_in_app_notifications(ctx);
+    }
+
+    fn paint_in_app_notifications(&mut self, ctx: &egui::Context) {
+        if self.notifications.toasts().is_empty() {
+            return;
+        }
+        let palette = Palette::from_context(ctx);
+        let language = self.language;
+        let toasts = self.notifications.toasts().to_vec();
+        let width = (ctx.content_rect().width() - 32.).clamp(240., 336.);
+        let mut hovered_id = None;
+        let mut dismissed_id = None;
+        let mut open_target: Option<(u64, notifications::NotificationTarget)> = None;
+
+        egui::Area::new(egui::Id::new("in_app_notifications"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::RIGHT_TOP, vec2(-16., TITLE_BAR_HEIGHT + 12.))
+            .interactable(true)
+            .show(ctx, |ui| {
+                ui.set_width(width);
+                ui.spacing_mut().item_spacing = vec2(0., 8.);
+                for toast in &toasts {
+                    let accent = match toast.kind {
+                        notifications::NotificationKind::Approval => palette.approval,
+                        notifications::NotificationKind::Question
+                        | notifications::NotificationKind::Test => palette.accent,
+                    };
+                    let mut close_clicked = false;
+                    let mut close_hovered = false;
+                    let frame = popup(palette, Margin::symmetric(14, 12)).corner_radius(12);
+                    let card = frame.show(ui, |ui| {
+                        ui.set_width((width - 28.).max(1.));
+                        ui.spacing_mut().item_spacing = vec2(6., 4.);
+                        ui.horizontal(|ui| {
+                            let (icon_rect, _) =
+                                ui.allocate_exact_size(vec2(16., 16.), egui::Sense::hover());
+                            Icon::Bell.paint(ui.painter(), icon_rect.center(), accent);
+                            ui.label(
+                                RichText::new(&toast.title)
+                                    .size(13.)
+                                    .strong()
+                                    .color(palette.ink),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let close =
+                                    Icon::Close.button(ui, language.text("关闭"), palette.muted);
+                                close_clicked = close.clicked();
+                                close_hovered = close.hovered();
+                            });
+                        });
+                        if !toast.subtitle.is_empty() {
+                            ui.add(
+                                Label::new(
+                                    RichText::new(&toast.subtitle)
+                                        .size(12.)
+                                        .color(palette.muted),
+                                )
+                                .truncate(),
+                            );
+                        }
+                        if !toast.body.is_empty() {
+                            ui.add(
+                                Label::new(
+                                    RichText::new(&toast.body)
+                                        .size(12.5)
+                                        .color(palette.ink),
+                                )
+                                .wrap(),
+                            );
+                        }
+                        if toast.target.is_some() {
+                            ui.add_space(2.);
+                            ui.label(
+                                RichText::new(language.text("点击前往会话"))
+                                    .size(11.5)
+                                    .color(accent),
+                            );
+                        }
+                    });
+                    let pointer_in_card = ui.rect_contains_pointer(card.response.rect);
+                    if pointer_in_card {
+                        hovered_id = Some(toast.id);
+                        ui.painter().rect_stroke(
+                            card.response.rect,
+                            12.,
+                            Stroke::new(1., accent),
+                            StrokeKind::Inside,
+                        );
+                        if !close_hovered && toast.target.is_some() {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                    }
+                    if close_clicked {
+                        dismissed_id = Some(toast.id);
+                    } else if !close_hovered
+                        && pointer_in_card
+                        && ui.input(|input| input.pointer.primary_clicked())
+                    {
+                        if let Some(target) = &toast.target {
+                            open_target = Some((toast.id, target.clone()));
+                        } else {
+                            dismissed_id = Some(toast.id);
+                        }
+                    }
+                }
+            });
+
+        if let Some(id) = dismissed_id {
+            self.notifications.dismiss_toast(id);
+        }
+        if let Some((id, target)) = open_target {
+            self.notifications.dismiss_toast(id);
+            self.open_notification_target(ctx, target);
+        }
+        self.notifications.prune_expired(Instant::now(), hovered_id);
+        if !self.notifications.toasts().is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(200));
         }
     }
 

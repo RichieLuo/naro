@@ -1,16 +1,9 @@
 import SwiftUI
 
 struct NaroActivityMark: View {
-    @Environment(\.colorScheme) private var colorScheme
     let size: CGFloat
-    let inDynamicIsland: Bool
 
-    private var companionColor: Color {
-        if inDynamicIsland || colorScheme == .dark {
-            return Color(red: 1, green: 241.0 / 255, blue: 226.0 / 255)
-        }
-        return Color(red: 48.0 / 255, green: 41.0 / 255, blue: 37.0 / 255)
-    }
+    private let companionColor = Color(red: 1, green: 241.0 / 255, blue: 226.0 / 255)
 
     var body: some View {
         let stroke = StrokeStyle(lineWidth: size * 0.106, lineCap: .round, lineJoin: .round)

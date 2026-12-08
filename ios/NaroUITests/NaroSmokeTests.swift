@@ -1407,12 +1407,18 @@ final class NaroSmokeTests: XCTestCase {
         let models = app.buttons["conversation.models"]
         XCTAssertTrue(models.waitForExistence(timeout: 8))
         models.tap()
-        let option = app.buttons["conversation.modelPanel.engine." + engine]
+        let pickerID = "conversation.modelPanel.engine"
+        let picker = app.buttons[pickerID]
+        XCTAssertTrue(picker.waitForExistence(timeout: 8))
+        picker.tap()
+        let option = app.buttons[pickerID + "." + engine]
         XCTAssertTrue(option.waitForExistence(timeout: 8))
-        if !option.isSelected { option.tap() }
-        XCTAssertTrue(option.isSelected)
-        models.tap()
+        let name = option.label
+        option.tap()
         XCTAssertTrue(option.waitForNonExistence(timeout: 5))
+        XCTAssertEqual(picker.value as? String, name)
+        models.tap()
+        XCTAssertTrue(picker.waitForNonExistence(timeout: 5))
     }
 
     private func openWorkingFolder(in app: XCUIApplication) {

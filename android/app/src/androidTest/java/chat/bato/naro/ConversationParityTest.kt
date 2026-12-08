@@ -30,6 +30,35 @@ class ConversationParityTest {
     @get:Rule val screen = createAndroidComposeRule<MainActivity>()
 
     @Test
+    fun conversationReferenceLinksUseTheStoredIdAndCanBeDisabled() {
+        val state = chatState()
+        val missing = mutableStateOf(false)
+        var opened = ""
+        val reference = ChatReference("source-session", "Earlier conversation")
+        val turn = ChatTurn("user", "Review the previous work", chatJson(
+            "conversation_references" to JSONArray(listOf(reference.json())),
+        ))
+        screen.runOnUiThread {
+            screen.activity.setContent {
+                NaroAppearance(Preferences(state.context)) {
+                    ChatMessage(
+                        state, turn, "", {}, {}, {}, {},
+                        unavailableReferences = if (missing.value) listOf(reference.id) else emptyList(),
+                        onReference = { opened = it.id },
+                    )
+                }
+            }
+        }
+        val link = screen.onNodeWithTag("conversation.reference.source-session")
+        link.assertIsDisplayed().performClick()
+        screen.runOnIdle {
+            assertEquals(reference.id, opened)
+            missing.value = true
+        }
+        link.assertIsNotEnabled()
+    }
+
+    @Test
     fun engineNamesFitInOneLineInEqualWidthSegments() {
         val selected = mutableStateOf("codex")
         val fontScale = mutableStateOf(1f)

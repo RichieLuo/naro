@@ -6,12 +6,13 @@ import WidgetKit
 struct NaroLiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: NaroActivityAttributes.self) { context in
-            let view = ActivityPresentation(context: context, inDynamicIsland: false)
+            let view = ActivityPresentation(context: context)
             view.lockScreen
                 .widgetURL(view.conversationURL)
-                .activityBackgroundTint(Color(uiColor: .systemBackground).opacity(0.52))
+                .activityBackgroundTint(Color(white: 0.10))
+                .activitySystemActionForegroundColor(.white)
         } dynamicIsland: { context in
-            let view = ActivityPresentation(context: context, inDynamicIsland: true)
+            let view = ActivityPresentation(context: context)
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
                     view.brand(size: 24)
@@ -39,10 +40,9 @@ struct NaroLiveActivity: Widget {
 
 private struct ActivityPresentation {
     let context: ActivityViewContext<NaroActivityAttributes>
-    let inDynamicIsland: Bool
 
-    private var foreground: Color { inDynamicIsland ? .white : .primary }
-    private var subduedForeground: Color { inDynamicIsland ? .white.opacity(0.72) : .secondary }
+    private let foreground = Color.white
+    private let subduedForeground = Color.white.opacity(0.72)
 
     var conversationURL: URL? {
         context.attributes.conversationURL(state: context.state)
@@ -172,7 +172,7 @@ private struct ActivityPresentation {
     }
 
     func brand(size: CGFloat) -> some View {
-        NaroActivityMark(size: size, inDynamicIsland: inDynamicIsland)
+        NaroActivityMark(size: size)
     }
 
     var tint: Color {

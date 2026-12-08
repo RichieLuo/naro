@@ -481,6 +481,7 @@ pub(super) fn provider_accent(ui: &Ui, palette: Palette, provider: Provider) -> 
         }
         Provider::Antigravity => palette.online,
         Provider::Grok => Color32::from_rgb(137, 114, 190),
+        Provider::DeepSeek => Color32::from_rgb(77, 107, 254),
     }
 }
 

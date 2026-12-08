@@ -61,8 +61,8 @@ internal class ChatSessionsViewModel : ViewModel() {
                     .firstOrNull { (_, state) ->
                         !state.sending &&
                             state.outgoing.isEmpty() &&
-                            state.draft.isEmpty() &&
-                            state.images.isEmpty() &&
+                            !state.hasDraft &&
+                            state.parked.isEmpty() &&
                             (state.localCreatedAt == 0L || state.id.isNotEmpty())
                     }
                     ?.key

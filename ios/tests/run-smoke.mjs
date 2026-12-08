@@ -151,19 +151,21 @@ async function start() {
     };
   }));
 
-  async function runRequest(device, endpoint, body) {
+  async function hostRequest(device, endpoint, body, method = body === undefined ? "GET" : "POST") {
     const headers = {Origin: new URL(device.address).origin, "Content-Type": "application/json"};
     const pair = await fetch(device.address + "api/pair", {
       method: "POST", headers, body: JSON.stringify({code: device.code()}),
     });
     if (!pair.ok) throw new Error(await pair.text());
     headers.Cookie = pair.headers.get("Set-Cookie").split(";")[0];
-    const result = await fetch(device.address + "api/runs" + endpoint, {
-      method: body === undefined ? "GET" : "POST", headers, body: JSON.stringify(body),
+    const result = await fetch(device.address + "api" + endpoint, {
+      method, headers, body: JSON.stringify(body),
     });
     if (!result.ok) throw new Error(await result.text());
     return result.status === 204 ? null : result.json();
   }
+
+  const runRequest = (device, endpoint, body) => hostRequest(device, "/runs" + endpoint, body);
 
   async function startRun(device, options = {}) {
     return runRequest(device, "", {
@@ -206,6 +208,19 @@ async function start() {
   let rejectNextClaudeList = false;
 
   let longWorkFixture = false;
+  let thinkingStage = null;
+  const thinkingStreams = new Set();
+  const thinkingRun = {id: "thinking-scroll-run", conversation_id: "thinking-scroll", provider: "codex",
+    title: "Thinking scroll", prompt: "Review the work", status: "running"};
+  function thinkingSnapshot() {
+    const step = (id, start, end, status) => ({id, kind: "reasoning", status, text_offset: 0,
+      text: Array.from({length: end - start + 1}, (_, index) => `Thinking line ${start + index}`).join("\n\n"),
+    });
+    const appended = thinkingStage === 3;
+    const steps = [step("thought", 1, 24 + 12 * Math.min(thinkingStage, 2), appended ? "complete" : "running")];
+    if (appended) steps.push(step("next", 49, 60, "running"));
+    return {...thinkingRun, activity: "正在思考", replies: [{after: null, text: "", work: {steps}}], follow_ups: []};
+  }
   let silentRun;
   let expiredAttention;
 
@@ -390,20 +405,44 @@ async function start() {
           response.writeHead(200, {"Content-Type": "application/json"}).end(JSON.stringify(payload));
           return;
         }
-        if (longWorkFixture && request.method === "GET" && url.pathname === codexHistoryPath) {
-          const steps = [
-            {id: "summary", kind: "reasoning", text: Array.from({length: 24}, (_, i) => "Reviewing item " + (i + 1)).join("\n\n")},
-            {id: "command", kind: "command", text: "echo review-complete"},
-          ].map(step => ({...step, status: "complete", text_offset: 0}));
-          const messages = [
-            {role: "user", text: "Review these items"},
-            {role: "assistant", text: "Review complete.", work: {steps}},
-          ];
-          const session = {id: codexHistoryPath.split("/").at(-1), provider: "codex", cwd: historyDevice.cwd};
-          response.writeHead(200, {"Content-Type": "application/json"}).end(JSON.stringify({
-            session, active: null, transcript: url.searchParams.get("since") === "long-work" ? null : {revision: "long-work", messages},
-          }));
-          return;
+        if ((longWorkFixture || thinkingStage !== null) && request.method === "GET") {
+          const conversation = thinkingStage === null
+            ? {id: "long-work", title: "Review work", last_provider: "codex", cwd: historyDevice.cwd}
+            : {id: thinkingRun.conversation_id, title: thinkingRun.title, last_provider: "codex", cwd: historyDevice.cwd};
+          const active = thinkingStage === null ? null : thinkingRun;
+          let payload;
+          if (endpoint === "workspace") {
+            payload = {projects: [], conversations: [conversation]};
+          } else if (endpoint === "activity") {
+            payload = {running: active ? [active] : [], finished: []};
+          } else if (active && endpoint === "runs/" + active.id + "/events") {
+            response.writeHead(200, {"Content-Type": "text/event-stream"});
+            response.write(`event: snapshot\ndata: ${JSON.stringify(thinkingSnapshot())}\n\n`);
+            thinkingStreams.add(response);
+            response.on("close", () => thinkingStreams.delete(response));
+            return;
+          } else if (active && endpoint === "runs/" + active.id) {
+            payload = thinkingSnapshot();
+          } else if (endpoint === "conversations/" + conversation.id) {
+            if (active) {
+              payload = {conversation, active, transcript: {revision: "thinking-scroll", messages: []}};
+            } else {
+              const steps = [
+                {id: "summary", kind: "reasoning", text: Array.from({length: 24}, (_, i) => "Reviewing item " + (i + 1)).join("\n\n")},
+                {id: "command", kind: "command", text: "echo review-complete"},
+              ].map(step => ({...step, status: "complete", text_offset: 0}));
+              const messages = [
+                {role: "user", text: "Review these items"},
+                {role: "assistant", text: "Review complete.", work: {steps}},
+              ];
+              payload = {conversation, active,
+                transcript: url.searchParams.get("since") === "long-work" ? null : {revision: "long-work", messages}};
+            }
+          }
+          if (payload) {
+            response.writeHead(200, {"Content-Type": "application/json"}).end(JSON.stringify(payload));
+            return;
+          }
         }
         if (request.method === "GET" && silentRun && serveSilentRun(endpoint, url, response)) return;
         const linkedList = request.method === "GET" && linkedListFixture && linkedListResponse(endpoint);
@@ -508,6 +547,25 @@ async function start() {
         data = {};
       } else if (request.method === "GET" && request.url === "/history/fixture") {
         data = {address: "http://127.0.0.1:" + controlPort + devicePath, code: historyDevice.code()};
+      } else if (localOnly && request.method === "POST" && request.url === "/conversation-reference-fixture") {
+        async function seed(provider, prompt, title) {
+          const run = await startRun(historyDevice, {
+            provider, prompt, session_id: undefined, images: [], fast_mode: undefined, reasoning_effort: "medium",
+          });
+          const finished = await waitFor(async () => {
+            const result = await runRequest(historyDevice, "/" + run.id);
+            return result.status !== "running" ? result : null;
+          });
+          if (finished.status !== "complete") throw new Error(finished.error);
+          await hostRequest(historyDevice, "/conversations/" + run.conversation_id, {title}, "PATCH");
+          return run;
+        }
+        const source = await seed("claude", "Record work in source", "Earlier conversation");
+        const target = await seed("antigravity", "Open the current work", "Current conversation");
+        data = {address: historyDevice.address, code: historyDevice.code(), source: source.conversation_id, target};
+      } else if (localOnly && request.method === "DELETE" && /^\/conversation-reference-fixture\/[a-f0-9-]+$/.test(url.pathname)) {
+        await hostRequest(historyDevice, "/conversations/" + url.pathname.split("/").at(-1), undefined, "DELETE");
+        data = {};
       } else if (request.method === "POST" && request.url === "/sessions/archive/fixture") {
         archiveFixture = {reads: 0, projects: 0};
         data = {address: "http://127.0.0.1:" + controlPort + devicePath, code: historyDevice.code()};
@@ -681,6 +739,17 @@ async function start() {
         data = await startRun(devices[0], {prompt: "Reply while the sidebar is open"});
       } else if (request.method === "POST" && request.url === "/run/attention-error") {
         data = await startRun(devices[0], {prompt: "fail this conversation"});
+      } else if (request.method === "POST" && request.url === "/run/thinking-scroll") {
+        thinkingStage = 0;
+        data = thinkingRun;
+      } else if (request.method === "POST" && /^\/thinking-scroll\/[1-3]$/.test(url.pathname)) {
+        thinkingStage = Number(url.pathname.split("/").at(-1));
+        for (const stream of thinkingStreams) stream.write(`event: snapshot\ndata: ${JSON.stringify(thinkingSnapshot())}\n\n`);
+        data = {};
+      } else if (request.method === "POST" && request.url === "/thinking-scroll/clear") {
+        thinkingStage = null;
+        for (const stream of thinkingStreams) stream.end();
+        data = {};
       } else if (request.method === "POST" && request.url === "/run/long-code") {
         await Promise.all(["ios-long-code-stage", "ios-long-code-ready", "ios-long-code-slow"].map(name =>
           rm(path.join(devices[0].deviceRoot, name), {force: true})));

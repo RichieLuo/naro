@@ -97,6 +97,7 @@ struct ConnectedHome: View {
                     projectID: session["project_id"].optionalString ?? effective.projectID
                 ))
             },
+            onOpenReference: select,
             onContext: { context = $0 }
         )
         .id(target.id)

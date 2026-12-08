@@ -5,7 +5,7 @@ import Observation
 @MainActor
 @Observable
 final class ModelCatalogCache {
-    static let providers = ["codex", "claude", "antigravity", "grok"]
+    static let providers = SessionInventory.providers
     private static var shared: [String: ModelCatalogCache] = [:]
 
     static func forScope(_ scope: String?) -> ModelCatalogCache {

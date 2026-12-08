@@ -25,6 +25,7 @@ struct ConversationView: View {
     let onSidebarDrag: (ConversationSidebarDrag) -> Void
     let onChooseDestination: (SessionDestination) -> Void
     let onSession: (JSON) -> Void
+    let onOpenReference: (SessionChoice) -> Void
     let onContext: (ConversationContext) -> Void
 
     let model: ConversationModel
@@ -38,6 +39,8 @@ struct ConversationView: View {
     @State private var photoItems: [PhotosPickerItem] = []
     @State private var choosePhotos = false
     @State private var chooseFiles = false
+    @State private var referenceToOpen: String?
+    @State private var unavailableReferences: Set<String> = []
     @State private var scrollState = ConversationScrollState()
     @State private var bottomPosition: CGFloat?
     @State private var positionRequest = 0
@@ -74,6 +77,7 @@ struct ConversationView: View {
         onSidebarDrag: @escaping (ConversationSidebarDrag) -> Void = { _ in },
         onChooseDestination: @escaping (SessionDestination) -> Void,
         onSession: @escaping (JSON) -> Void = { _ in },
+        onOpenReference: @escaping (SessionChoice) -> Void = { _ in },
         onContext: @escaping (ConversationContext) -> Void = { _ in }
     ) {
         self.client = model.client
@@ -92,6 +96,7 @@ struct ConversationView: View {
         self.onSidebarDrag = onSidebarDrag
         self.onChooseDestination = onChooseDestination
         self.onSession = onSession
+        self.onOpenReference = onOpenReference
         self.onContext = onContext
     }
 
@@ -242,6 +247,27 @@ struct ConversationView: View {
             }
         }
         .sheet(item: $activeSheet, content: sheet)
+        .task(id: referenceToOpen) {
+            guard let id = referenceToOpen else { return }
+            defer { if !Task.isCancelled { referenceToOpen = nil } }
+            do {
+                let data = try await client.request("/conversation-references/\(NaroClient.segment(id))")
+                try Task.checkCancellation()
+                guard let row = NaroSessionRow(data), row.choice.target.sessionID == id else {
+                    throw NaroProblem(ConversationReference.unavailable, status: 404)
+                }
+                composing = false
+                onOpenReference(row.choice)
+            } catch {
+                guard !Task.isCancelled else { return }
+                if let status = (error as? NaroProblem)?.status, [404, 410].contains(status) {
+                    unavailableReferences.insert(id)
+                    model.notice = ConversationReference.unavailable
+                } else {
+                    model.report(error)
+                }
+            }
+        }
         .fullScreenCover(item: $imagePreview) { gallery in
             ConversationImageViewer(client: client, references: gallery.images, initialIndex: gallery.selected)
         }
@@ -754,6 +780,7 @@ struct ConversationView: View {
                 .padding(.horizontal, 9)
             }
             if !model.draft.images.isEmpty { draftImages }
+            if !model.draft.references.isEmpty { draftReferences }
             TextField(
                 language("消息", "Message", "メッセージ"),
                 text: $model.draft.text,
@@ -946,6 +973,15 @@ struct ConversationView: View {
             .labelStyle(.titleAndIcon)
             Button {
                 composing = false
+                composerPanel = nil
+                activeSheet = .references
+            } label: {
+                Label(language("引用会话"), systemImage: "bubble.left.and.text.bubble.right")
+            }
+            .disabled(model.submitting || model.draft.references.count >= ConversationReference.limit)
+            .accessibilityIdentifier("conversation.addReference")
+            Button {
+                composing = false
                 activeSheet = .setup
             } label: {
                 Label(language("会话配置", "Session setup", "セッション設定"), systemImage: "slider.horizontal.3")
@@ -1052,6 +1088,33 @@ struct ConversationView: View {
         .accessibilityLabel(language(stop ? "停止" : "发送"))
         .accessibilityIdentifier(stop ? "conversation.stop" : "conversation.send")
         .keyboardShortcut(stop ? nil : KeyboardShortcut(.return, modifiers: .command))
+    }
+
+    private var draftReferences: some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: 6) {
+                ForEach(model.draft.references) { reference in
+                    Button {
+                        model.draft.references.removeAll { $0.id == reference.id }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "bubble.left")
+                            Text(reference.title).lineLimit(1)
+                            Image(systemName: "xmark")
+                        }
+                        .font(.footnote)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 7)
+                        .background(palette.soft, in: Capsule())
+                        .frame(minHeight: 44)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(palette.ink)
+                    .accessibilityLabel(language("移除 {name}", ["name": reference.title]))
+                }
+            }
+        }
+        .scrollIndicators(.hidden)
     }
 
     private var draftImages: some View {
@@ -1203,6 +1266,7 @@ struct ConversationView: View {
                 "role": "user",
                 "text": entry["prompt"],
                 "local_files": entry["local_files"],
+                "conversation_references": entry["conversation_references"],
                 "attachments": .list(attachments)
             ], delivery: delivery)
             if let reply {
@@ -1232,7 +1296,8 @@ struct ConversationView: View {
         let files: [JSON] = outgoing.followUpRunID == nil ? outgoing.draft.setup.fileList.map {
             ["name": .text(URL(fileURLWithPath: $0).lastPathComponent), "directory": false]
         } : []
-        return message(["role": "user", "text": .text(outgoing.draft.prompt), "local_files": .list(files)],
+        return message(["role": "user", "text": .text(outgoing.draft.prompt), "local_files": .list(files),
+                        "conversation_references": .list(outgoing.draft.references.map(\.json))],
                        delivery: delivery, localImages: images, onEdit: onEdit, onRetry: onRetry)
     }
 
@@ -1245,6 +1310,8 @@ struct ConversationView: View {
             client: client, entry: entry, searchTerm: searchTerm, isRunning: running,
             localImages: localImages, delivery: delivery,
             onEdit: onEdit, onRetry: onRetry,
+            unavailableReferences: unavailableReferences,
+            onReference: { referenceToOpen = $0.id },
             findAgent: { ConversationAgent.find($0, in: model) },
             onAgentActivity: { agents in
                 composing = false
@@ -1266,7 +1333,9 @@ struct ConversationView: View {
         let status = waiting ? (steering ? "正在引导" : "队列中") : (steering ? "引导未确认" : "未发送")
         let entryProvider = entry["provider"].optionalString ?? model.activeRunProvider
         let entryModel = entry["model"].optionalString
-        let canSteer = entryProvider != "grok" && entryProvider == model.activeRunProvider
+        let references = entry["conversation_references"].array.compactMap(ConversationReference.init)
+        let canSteer = SessionInventory.supportsSteering(entryProvider) && entryProvider == model.activeRunProvider
+            && references.isEmpty
         let detail = [
             SessionInventory.providerName(entryProvider),
             entryModel,
@@ -1280,6 +1349,11 @@ struct ConversationView: View {
             let images = runImages(runID, entry: entry)
             if !images.isEmpty {
                 ConversationImageStrip(client: client, references: images, anchor: .trailing) { showImage($0) }
+            }
+            ForEach(references) { reference in
+                ConversationReferenceLink(reference: reference, unavailable: unavailableReferences.contains(reference.id)) {
+                    referenceToOpen = reference.id
+                }
             }
             HStack(spacing: 5) {
                 ProviderLogo(provider: entryProvider, size: 12)
@@ -1390,6 +1464,12 @@ struct ConversationView: View {
     @ViewBuilder
     private func sheet(_ sheet: ConversationSheet) -> some View {
         switch sheet {
+        case .references:
+            ConversationReferencePicker(client: client, excluding: Set(model.draft.references.map(\.id) + [model.sessionID].compactMap { $0 })) {
+                guard model.draft.references.count < ConversationReference.limit else { return }
+                model.draft.references.append($0)
+                activeSheet = nil
+            }
         case .setup:
             ConversationSetupSheet(model: model, inventory: inventory, destination: destination,
                                    destinationTitle: destinationTitle, onChooseDestination: onChooseDestination)
@@ -1637,7 +1717,7 @@ private struct ConversationRunTurns {
 }
 
 private enum ConversationSheet: Identifiable {
-    case setup, destination, helpers, helperActivity, question(String, JSON), file(String), agent(ConversationAgent)
+    case setup, references, destination, helpers, helperActivity, question(String, JSON), file(String), agent(ConversationAgent)
     case approval(JSON, String?)
 
     var isQuestion: Bool {
@@ -1648,6 +1728,7 @@ private enum ConversationSheet: Identifiable {
     var id: String {
         switch self {
         case .setup: "setup"
+        case .references: "references"
         case .destination: "destination"
         case .helpers: "helpers"
         case .helperActivity: "helperActivity"

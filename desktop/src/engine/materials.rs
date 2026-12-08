@@ -25,16 +25,18 @@ pub fn materials_only_supported() -> bool {
 }
 
 pub fn helper_capability(provider: Provider) -> HelperCapability {
+    let reason = (provider == Provider::DeepSeek)
+        .then(|| "DeepSeek Harness 的 ACP 接口未提供只读权限模式。".to_owned());
     HelperCapability {
         provider,
-        materials_only: true,
+        materials_only: reason.is_none(),
         supports_native_approval: true,
-        reason: None,
+        reason,
     }
 }
 
-pub fn require_helper_materials(_provider: Provider) -> Result<(), String> {
-    Ok(())
+pub fn require_helper_materials(provider: Provider) -> Result<(), String> {
+    helper_capability(provider).reason.map_or(Ok(()), Err)
 }
 
 /// Expose every real permission mode advertised by the engine's native catalog.
@@ -97,6 +99,7 @@ pub fn helper_permission_options(
             Provider::Antigravity | Provider::Grok => {
                 options.permission_mode = Some("plan".into());
             }
+            Provider::DeepSeek => require_helper_materials(provider)?,
         }
     }
     Ok(options)
@@ -137,12 +140,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_engines_are_available_as_team_members() {
+    fn materials_only_requires_an_engine_with_a_read_only_mode() {
         for provider in Provider::ALL {
             let capability = helper_capability(provider);
-            assert!(capability.materials_only);
+            assert_eq!(capability.materials_only, provider != Provider::DeepSeek);
             assert!(capability.supports_native_approval);
-            assert!(capability.reason.is_none());
+            assert_eq!(capability.reason.is_some(), provider == Provider::DeepSeek);
         }
     }
 

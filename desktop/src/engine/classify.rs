@@ -152,6 +152,7 @@ pub(crate) fn classify_intent(
             timeout,
             cancel,
         ),
+        Provider::DeepSeek => Err("DeepSeek Harness 的 ACP 接口未提供结构化分类输出。".into()),
     };
     let duration_ms = started.elapsed().as_millis() as u64;
     match output {

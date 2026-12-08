@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · **English** · [日本語](README.ja.md)
 
-Pick up your Codex, Claude Code, Antigravity, and Grok Build sessions from a computer, phone, or tablet. Naro runs the CLI on the host computer. Connect from another computer with the Naro desktop app, from iOS or Android with the native Naro app, or from a browser.
+Pick up your Codex, Claude Code, Antigravity, Grok Build, and DeepSeek Harness sessions from a computer, phone, or tablet. Naro runs the CLI on the host computer. Connect from another computer with the Naro desktop app, from iOS or Android with the native Naro app, or from a browser.
 
 [Source layout](#source-layout) · [System architecture](#system-architecture) · [Get started](#get-started) · [Deploy the Go relay](#deploy-the-go-relay) · [Build and test from source](#build-and-test-from-source)
 
@@ -116,7 +116,7 @@ The phone browser sends the message to the Go relay over HTTPS. The relay finds 
 
 **Naro is a local-first tool by default.** A fresh install opens directly into the desktop workbench with no login required, even offline or when third-party identity providers are unreachable. Local-only use creates no cloud records and sends no requests to identity providers.
 
-Install and sign in to the CLI you want to use on the host computer (`codex`, `claude`, or `agy`). Download an installer from [GitHub Releases](https://github.com/RichieLuo/narolink/releases): on macOS, open the `.dmg` for your architecture and drag `Naro.app` into Applications; on Windows, run `Naro-<version>-Windows-x86_64-Setup.exe`. You can also build from source using the instructions below.
+Install and sign in to the CLI you want to use on the host computer (`codex`, `claude`, `agy`, `grok`, or `dsh`). Download an installer from [GitHub Releases](https://github.com/RichieLuo/narolink/releases): on macOS, open the `.dmg` for your architecture and drag `Naro.app` into Applications; on Windows, run `Naro-<version>-Windows-x86_64-Setup.exe`. You can also build from source using the instructions below.
 
 Open an existing session from the sidebar, or choose an engine and a working directory on the host to start a new session. Naro groups Codex sessions by registered project and includes older sessions when it can identify their project from the working directory. Click **＋** beside a project to start a session there. For a project with multiple folders, choose the folder to work in. Claude Code and Antigravity can use previously opened working directories.
 
@@ -286,6 +286,8 @@ node android/tests/run-desktop.mjs emulator-5554
 Codex reads its existing sessions through `app-server`. Claude Code reads local JSONL history and resumes with `--resume`. Antigravity reads and resumes sessions over ACP, using the corresponding data directory for sessions from the Antigravity desktop app.
 
 Grok Build uses the official `grok` CLI on the host computer. The unified CLI (2.x) offers third-party models according to your account plan, and Naro reads the model catalog from the CLI. After installation, run `grok login` and select **Grok Build** in Naro. Naro uses ACP for prompts, session resume, and tool approvals. Token totals come from local CLI session records. With the unified CLI signed in, see your remaining plan usage and reset time in Naro under Usage → Account quota. [Grok Build CLI documentation](https://docs.grok.com/build/whats-new)
+
+DeepSeek Harness uses the official `dsh` CLI on the host computer. With Node.js 24.9 or later, run `npm install -g @deepseek-ai/dsh@0.2.2-rc.5`, configure credentials in `dsh web`, then select **DeepSeek Harness** in Naro. Naro gets model and reasoning choices, resumes sessions, and relays tool approvals through `dsh --profile acp`. Tool permissions follow the Harness configuration. The default local JSONL session store supports history import and token usage. If Naro cannot find `dsh`, set it under **Settings → CLI paths** or via `NAROLINK_DSH_CLI`. [DeepSeek Harness ACP documentation](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/packages/acp/acp/README.md)
 
 Use **Permissions** (**权限**) next to the model button in the composer to set permissions for the next Codex or Claude Code turn. In Codex, the default **Request approval** (**请求批准**) allows workspace edits and asks you to approve edits outside the workspace or network access. **Approve for me** (**替我批准**) lets Codex review eligible requests. **Full access** (**完全访问**) uses your local account's file and network permissions. **Custom (config.toml)** (**自定义 (config.toml)**) uses the active Codex configuration for the project. Claude Code uses the permission modes supplied by its CLI. In Antigravity, use **CLI execution mode** (**CLI 执行模式**) next to the model button to choose from the session modes the CLI exposes over ACP. Set the Antigravity desktop app's local permission preset in the native app.
 

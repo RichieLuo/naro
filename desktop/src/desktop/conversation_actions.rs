@@ -536,6 +536,7 @@ impl Desktop {
                 "options": options,
                 "cwd": self.view.session.as_ref().map(|session| &session.cwd).unwrap_or(&self.folder),
                 "prompt": self.view.draft,
+                "conversation_reference_ids": self.view.references.iter().map(|reference| &reference.id).collect::<Vec<_>>(),
                 "images": [],
                 "local_files": self.view.local_files,
                 "orchestration": null,
@@ -553,7 +554,9 @@ impl Desktop {
             self.view.local_id = Some(message_id);
             let prompt = self.view.draft.trim();
             let title = if prompt.is_empty() {
-                self.view.attachments.first().map_or("", ImageAttachment::name)
+                self.view.attachments.first().map(ImageAttachment::name)
+                    .or_else(|| self.view.references.first().map(|reference| reference.title.as_str()))
+                    .unwrap_or_default()
             } else {
                 prompt
             };
@@ -565,6 +568,7 @@ impl Desktop {
             && target_provider == active_run_provider
             && target_provider.supports_steering()
             && !self.view.editing_withdrawn
+            && self.view.references.is_empty()
         {
             self.send_mode
         } else {
@@ -593,6 +597,7 @@ impl Desktop {
                 text: std::mem::take(&mut self.view.draft),
                 images: images.clone(),
                 local_files: std::mem::take(&mut self.view.local_files),
+                references: std::mem::take(&mut self.view.references),
                 startup: self.view.startup.clone(),
                 withdrawn: std::mem::take(&mut self.view.editing_withdrawn),
                 provider: Some(target_provider),
@@ -655,6 +660,7 @@ impl Desktop {
                 "options": options,
                 "cwd": self.view.session.as_ref().map(|session| &session.cwd).unwrap_or(&self.folder),
                 "prompt": draft.text,
+                "conversation_reference_ids": draft.references.iter().map(|reference| &reference.id).collect::<Vec<_>>(),
                 "images": [],
                 "local_files": draft.local_files,
                 "orchestration": null,
@@ -672,6 +678,7 @@ impl Desktop {
             && target_provider == active_run_provider
             && target_provider.supports_steering()
             && !draft.withdrawn
+            && draft.references.is_empty()
         {
             self.send_mode
         } else {

@@ -287,6 +287,7 @@ mod tests {
             (Provider::Codex, " /custom/codex ".into()),
             (Provider::Claude, "missing-cli".into()),
             (Provider::Grok, "/custom/grok".into()),
+            (Provider::DeepSeek, "/custom/dsh".into()),
         ]);
         let original = paths.clone();
         fill_missing_cli_paths(&mut paths, |provider| {

@@ -443,6 +443,31 @@ impl Desktop {
                         self.save_current_routing_group(ctx);
                     }
                 }
+                Update::ReferenceCandidates(request, result) => {
+                    if let Some(picker) = &mut self.reference_picker
+                        && picker.request == request
+                    {
+                        picker.result = Some(result);
+                    }
+                }
+                Update::ReferenceTarget(epoch, id, result)
+                    if epoch == self.epoch && self.reference_opening.as_ref() == Some(&id) =>
+                {
+                    self.reference_opening = None;
+                    match result {
+                        Ok(Some(target)) => {
+                            if self.view.id.is_some() && self.view.has_draft() && self.view.local_id.is_none() {
+                                self.view.local_id = Some(uuid::Uuid::new_v4());
+                            }
+                            self.open(ctx, target);
+                        }
+                        Ok(None) => {
+                            self.view.unavailable_references.insert(id);
+                            self.note = Some(crate::service::references::MISSING_REFERENCE.into());
+                        }
+                        Err(error) => self.note = Some(error),
+                    }
+                }
                 Update::Workspace(epoch, includes_archived, result)
                     if epoch == self.catalog_epoch =>
                 {
@@ -947,8 +972,9 @@ impl Desktop {
             .active_attention()
             .and_then(|entry| entry.unread_reply.clone());
         self.attention = activity.attention;
-        let conversation_visible = ctx
-            .input(|input| input.focused && input.viewport().minimized != Some(true))
+        let window_focused =
+            ctx.input(|input| input.focused && input.viewport().minimized != Some(true));
+        let conversation_visible = window_focused
             && self.settings_page.is_none()
             && !self.scheduled_tasks.open
             && !self.pair_dialog
@@ -958,9 +984,26 @@ impl Desktop {
         self.notifications.process_attention(
             self.notification_settings,
             self.language,
+            window_focused,
             &self.attention,
             |entry| conversation_visible && Self::matches_attention_view(view, entry),
         );
+        if conversation_visible {
+            self.notifications.dismiss_for_focused_session(|target| {
+                if !target.conversation_id.is_empty() {
+                    view.id.as_deref() == Some(target.conversation_id.as_str())
+                } else {
+                    !target.run_id.is_empty()
+                        && [
+                            view.run.as_deref(),
+                            view.last_finished.as_deref(),
+                            view.attention_run.as_deref(),
+                        ]
+                        .into_iter()
+                        .any(|id| id == Some(target.run_id.as_str()))
+                }
+            });
+        }
         let new_reply = self
             .active_attention()
             .and_then(|entry| entry.unread_reply.as_ref());

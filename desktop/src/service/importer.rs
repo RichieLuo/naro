@@ -113,10 +113,12 @@ impl Service {
         let native = candidate.to_native_session();
         let transcript = match engine::transcript(&native) {
             Ok(transcript) => transcript,
-            Err(error) if candidate.provider == Provider::Grok => return Err(error),
+            Err(error) if matches!(candidate.provider, Provider::Grok | Provider::DeepSeek) => {
+                return Err(error);
+            }
             Err(_) => Transcript::default(),
         };
-        let model = if candidate.provider == Provider::Grok {
+        let model = if matches!(candidate.provider, Provider::Grok | Provider::DeepSeek) {
             candidate.model.as_deref().or(transcript.model.as_deref())
         } else {
             candidate.model.as_deref()

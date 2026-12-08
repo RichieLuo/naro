@@ -2,7 +2,7 @@
 
 [简体中文](README.md) · [English](README.en.md) · **日本語**
 
-Codex、Claude Code、Antigravity、Grok Build のセッションを、PC・スマートフォン・タブレットから再開できます。Naro は接続先の PC で CLI を実行します。別の PC にある Naro デスクトップアプリ、iPhone・iPad・Android のネイティブアプリ、またはブラウザーから接続できます。
+Codex、Claude Code、Antigravity、Grok Build、DeepSeek Harness のセッションを、PC・スマートフォン・タブレットから再開できます。Naro は接続先の PC で CLI を実行します。別の PC にある Naro デスクトップアプリ、iPhone・iPad・Android のネイティブアプリ、またはブラウザーから接続できます。
 
 [ソースコードの構成](#ソースコードの構成) · [システム構成](#システム構成) · [はじめに](#はじめに) · [Go リレーを配備する](#go-リレーを配備する) · [ソースからのビルドとテスト](#ソースからのビルドとテスト)
 
@@ -116,7 +116,7 @@ desktop/src/
 
 **Naro は既定でローカルツールとして動作します。** 新規インストール直後や未ログイン・オフライン状態、サードパーティ認証基盤の障害時でも、デスクトップのワークスペースをそのまま利用できます。ローカル機能のみを使う場合、クラウド記録は作成されず、外部認証サービスへのリクエストも発生しません。
 
-接続先の PC に使用する CLI（`codex`、`claude`、`agy`）をインストールし、ログインしておきます。[GitHub Releases](https://github.com/RichieLuo/narolink/releases) からインストーラーをダウンロードします。macOS では対応するアーキテクチャの `.dmg` を開き、`Naro.app` を「アプリケーション」に移動します。Windows では `Naro-<バージョン>-Windows-x86_64-Setup.exe` を実行します。ソースからのビルド手順は後述します。
+接続先の PC に使用する CLI（`codex`、`claude`、`agy`、`grok`、`dsh`）をインストールし、ログインしておきます。[GitHub Releases](https://github.com/RichieLuo/narolink/releases) からインストーラーをダウンロードします。macOS では対応するアーキテクチャの `.dmg` を開き、`Naro.app` を「アプリケーション」に移動します。Windows では `Naro-<バージョン>-Windows-x86_64-Setup.exe` を実行します。ソースからのビルド手順は後述します。
 
 サイドバーから既存のセッションを選べます。新規セッションでは、エンジンと接続先 PC の作業ディレクトリを選びます。Codex のセッションは登録済みのプロジェクトごとに表示され、過去のセッションも作業ディレクトリから所属先を特定できれば対応するプロジェクトに表示されます。プロジェクトの横にある **＋** からセッションを作成できます。フォルダーが複数ある場合は、その中から作業先を選びます。Claude Code と Antigravity では、以前に使った作業ディレクトリを選べます。
 
@@ -286,6 +286,8 @@ node android/tests/run-desktop.mjs emulator-5554
 Codex は `app-server` 経由で既存のセッションを読み込みます。Claude Code はローカルの JSONL から履歴を読み込み、`--resume` で再開します。Antigravity は ACP 経由でセッションを読み込み、再開します。Antigravity のデスクトップアプリに由来するセッションには、対応するデータディレクトリを使います。
 
 Grok Build は接続先 PC の公式 `grok` CLI を使用します。統合版（2.x）では契約プランに応じて他社モデルが利用でき、Naro はモデル一覧を CLI から読み込みます。インストール後に `grok login` を実行し、Naro で **Grok Build** を選択してください。Naro は ACP 経由でメッセージの送信、セッションの再開、ツール実行の承認を行い、CLI の履歴からトークン使用量を集計します。統合版 CLI にログインしている場合は、Naro の「使用量 → アカウントの利用上限」で残りの利用枠とリセット時刻を確認できます。[Grok Build CLI のドキュメント](https://docs.grok.com/build/whats-new)
+
+DeepSeek Harness は接続先 PC の公式 `dsh` CLI を使用します。Node.js 24.9 以降で `npm install -g @deepseek-ai/dsh@0.2.2-rc.5` を実行し、`dsh web` で認証情報を設定してから Naro で **DeepSeek Harness** を選択してください。`dsh --profile acp` を通じてモデルと推論の強度を取得し、セッションの再開とツール実行の承認を行います。ツールの権限は Harness の設定に従います。既定のローカル JSONL ストアでは履歴を取り込め、トークン使用量も確認できます。`dsh` が検出されない場合は **設定 → CLI パス** または `NAROLINK_DSH_CLI` で指定してください。[DeepSeek Harness ACP ドキュメント](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.5/packages/acp/acp/README.md)
 
 入力欄のモデルボタン横にある **権限**（**权限**）で、Codex と Claude Code の次のターンの実行権限を選べます。Codex の既定値は **承認を求める**（**请求批准**）です。作業ディレクトリ内の編集ができ、その外部での編集やネットワークアクセスにはユーザーの承認が必要です。**承認を任せる**（**替我批准**）では、対象となる承認リクエストを Codex が審査します。**フルアクセス**（**完全访问**）はローカルユーザーのファイル・ネットワーク権限を使います。**カスタム (config.toml)**（**自定义 (config.toml)**）はプロジェクトで有効な Codex の設定を使います。Claude Code では CLI が提供する権限モードを使います。Antigravity では、モデルボタン横の **CLI 実行モード**（**CLI 执行模式**）から、CLI が ACP 経由で提供するセッションモードを選べます。Antigravity デスクトップアプリのローカル権限プリセットは、アプリ本体で設定します。
 

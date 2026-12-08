@@ -3,7 +3,7 @@ use super::{model::*, prompts, store::{Store, now_unix}};
 use crate::{
     engine::{self, ModelOptions, Provider, TurnRequest},
     git,
-    service::{FollowUpRequest, SendMode, Service, Status},
+    service::{FollowUpRequest, Run, SendMode, Service, Status, references},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -40,12 +40,30 @@ pub(super) enum TokenGrant {
     },
 }
 
+struct ReferenceGrant {
+    run: Weak<Run>,
+    origin_client_id: Option<String>,
+    sources: HashSet<String>,
+}
+
+pub(crate) struct ReferenceToolLease {
+    host: Orchestrator,
+    token: String,
+}
+
+impl Drop for ReferenceToolLease {
+    fn drop(&mut self) {
+        self.host.0.reference_tokens.lock().unwrap().remove(&self.token);
+    }
+}
+
 pub(super) struct Inner {
     pub browser: crate::browser_bridge::Bridge,
     pub service: Service,
     pub store: Mutex<Store>,
     pub changed: Condvar,
     pub tokens: Mutex<HashMap<String, TokenGrant>>,
+    reference_tokens: Mutex<HashMap<String, Arc<ReferenceGrant>>>,
     pub session_disabled: Mutex<HashSet<(Provider, String)>>,
     pub active_monitors: Mutex<HashSet<String>>,
     pub wake_lock: Mutex<()>,
@@ -97,7 +115,8 @@ fn parse_agent_provider(raw: Option<&str>, default: Provider) -> Result<Provider
         "codex" => Ok(Provider::Codex),
         "antigravity" | "agy" => Ok(Provider::Antigravity),
         "grok" | "grok-build" => Ok(Provider::Grok),
-        other => Err(format!("未知引擎 `{other}`，支持：claude、codex、antigravity、grok")),
+        "deepseek" | "dsh" | "deepseek-harness" => Ok(Provider::DeepSeek),
+        other => Err(format!("未知引擎 `{other}`，支持：claude、codex、antigravity、grok、deepseek")),
     }
 }
 
@@ -166,6 +185,7 @@ impl Orchestrator {
             store: Mutex::new(store),
             changed: Condvar::new(),
             tokens: Mutex::new(HashMap::new()),
+            reference_tokens: Mutex::new(HashMap::new()),
             session_disabled: Mutex::new(HashSet::new()),
             active_monitors: Mutex::new(HashSet::new()),
             wake_lock: Mutex::new(()),
@@ -182,6 +202,31 @@ impl Orchestrator {
 
     pub fn browser_endpoint(&self) -> &str {
         &self.0.endpoint
+    }
+
+    pub(crate) fn bind_reference_tool(
+        &self,
+        run: &Arc<Run>,
+        sources: HashSet<String>,
+        origin_client_id: Option<String>,
+        connection: &mut Option<ToolConnection>,
+    ) -> ReferenceToolLease {
+        let connection = connection.get_or_insert_with(|| ToolConnection {
+            endpoint: self.0.endpoint.clone(),
+            token: mint_token(),
+            role: ToolRole::ConversationReferences,
+            instructions: String::new(),
+        });
+        if connection.role == ToolRole::Browser {
+            connection.role = ToolRole::BrowserAndConversationReferences;
+            connection.instructions.push_str("\n\n");
+        }
+        connection.instructions.push_str(references::TOOL_INSTRUCTIONS);
+        let token = connection.token.clone();
+        self.0.reference_tokens.lock().unwrap().insert(token.clone(), Arc::new(ReferenceGrant {
+            run: Arc::downgrade(run), origin_client_id, sources,
+        }));
+        ReferenceToolLease { host: self.clone(), token }
     }
 
     pub fn downgrade(&self) -> WeakOrchestrator {
@@ -404,6 +449,21 @@ impl Orchestrator {
 
     /// Handle MCP tool calls from either a Coordinator or a Worker.
     pub fn call_tool(&self, token: &str, name: &str, args: Value) -> Result<Value, String> {
+        if name == references::READ_TOOL {
+            let grant = self.0.reference_tokens.lock().unwrap().get(token).cloned()
+                .ok_or("本轮会话引用授权已失效")?;
+            if grant.run.upgrade().is_none_or(|run| run.is_cancelled())
+                || !self.0.service.client_authorized(grant.origin_client_id.as_deref())
+            {
+                return Err("本轮会话引用授权已失效".into());
+            }
+            let query: references::ReferenceRead = serde_json::from_value(args)
+                .map_err(|_| "会话引用读取参数无效")?;
+            if !grant.sources.contains(&query.conversation_id) {
+                return Err("只能读取用户引用的会话".into());
+            }
+            return self.0.service.read_reference(query);
+        }
         if let Some(op) = crate::browser_bridge::operation(name) {
             return self.browser().tool(token, op, args);
         }
@@ -881,6 +941,7 @@ impl Orchestrator {
             },
             prompt,
             images: vec![],
+            conversation_reference_ids: Vec::new(),
             local_files: vec![],
         };
 
@@ -1468,6 +1529,7 @@ impl Orchestrator {
                 routing_group_id: None,
                 client_message_id: None,
                 images: vec![],
+                conversation_reference_ids: Vec::new(),
             });
             if res.is_ok() {
                 return Ok(if mode == SendMode::Steer {
@@ -1848,6 +1910,7 @@ impl Orchestrator {
                     routing_group_id: None,
                     client_message_id: None,
                     images: vec![],
+                    conversation_reference_ids: Vec::new(),
                 })
                 .is_ok()
             {
@@ -1890,6 +1953,7 @@ impl Orchestrator {
             },
             prompt,
             images: vec![],
+            conversation_reference_ids: Vec::new(),
             local_files: vec![],
         };
 
@@ -1919,6 +1983,7 @@ fn provider_label_key(p: Provider) -> &'static str {
         Provider::Claude => "claude",
         Provider::Antigravity => "antigravity",
         Provider::Grok => "grok",
+        Provider::DeepSeek => "deepseek",
     }
 }
 

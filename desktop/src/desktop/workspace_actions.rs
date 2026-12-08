@@ -1020,6 +1020,9 @@ impl Desktop {
 
     pub(super) fn begin_navigation(&mut self) {
         self.epoch += 1;
+        self.reference_picker = None;
+        self.reference_opening = None;
+        self.view.reference_to_open = None;
         self.view.reset_chat_scroll = true;
         self.history_serial += 1;
         self.view.history_loading = false;
@@ -1094,6 +1097,12 @@ impl Desktop {
     pub(super) fn park_conversation(&mut self) {
         self.remember_conversation_layout();
         self.files.park_for_conversation(self.view.id.as_deref());
+        self.view.reference_to_open = None;
+        if self.view.local_id.is_none() && self.view.id.is_some()
+            && (!self.view.references.is_empty() || self.view.other_drafts.iter().any(|draft| !draft.references.is_empty()))
+        {
+            self.view.local_id = Some(uuid::Uuid::new_v4());
+        }
         if let Some(id) = self.view.local_id
             && (self.view.pending()
                 || self.view.has_draft()

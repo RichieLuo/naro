@@ -396,6 +396,7 @@ struct UsageView: View {
         case "codex": .accentColor
         case "claude": .orange
         case "grok": Color(red: 137 / 255, green: 114 / 255, blue: 190 / 255)
+        case "deepseek": Color(red: 77 / 255, green: 107 / 255, blue: 254 / 255)
         default: .blue
         }
     }

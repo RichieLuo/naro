@@ -28,11 +28,21 @@ const reply = {role: "assistant", turn_id: "turn", text: "先检查。随后汇�
 let detailRequests = 0;
 let parentFinished = false;
 const streams = new Set();
+const quietStreams = new Set();
 const run = {id: "test-run", conversation_id: session.id, session_id: session.id, provider: "codex", title: session.title, prompt: "实际进度", status: "running"};
 const quietRun = {...run, id: "quiet-run", conversation_id: teamSession.id, session_id: teamSession.id, title: teamSession.title, prompt: "安装后重新核对"};
-const quietSnapshot = {...quietRun, replies: [{after: null, text: "正在核对安装结果。"}], follow_ups: []};
+const quietReply = "正在核对安装结果。";
+const thinkingStep = (id, start, end, status = "running") => ({id, kind: "reasoning", status,
+  text_offset: [...quietReply].length,
+  text: Array.from({length: end - start + 1}, (_, i) => `Thinking line ${start + i}`).join("\n\n"),
+});
+let quietSnapshot;
+function updateThinking(...steps) {
+  quietSnapshot = {...quietRun, replies: [{after: null, text: quietReply, work: {steps}}], follow_ups: []};
+  for (const stream of quietStreams) stream.write(`event: snapshot\ndata: ${JSON.stringify(quietSnapshot)}\n\n`);
+}
 const followUp = {after: "next", text: "接着核对。", work: {
-  steps: [{id: "tool", kind: "tool", text: "读取目录", status: "complete", text_offset: 0},
+  steps: [{id: "earlier-thought", kind: "reasoning", text: longOutput, status: "complete", text_offset: 0},
     {id: "command", kind: "command", text: longOutput, status: "running", text_offset: 0}],
   agent_activity: [{id: "message", action: "message", agent_ids: ["ios"], text_offset: 0, step_index: 2}],
 }};
@@ -56,10 +66,12 @@ const server = createServer(async (req, res) => {
     else if (pathname === "/api/workspace") body = {projects: [project], conversations: [session, legacy, teamSession]};
     else if (pathname === "/api/activity") body = {running: parentFinished ? [quietRun] : [run, quietRun], finished: []};
     else if (pathname === "/api/runs/test-run/events" || pathname === "/api/runs/quiet-run/events") {
+      const quiet = pathname.includes("quiet-run");
       res.writeHead(200, {"Content-Type": "text/event-stream", "Cache-Control": "no-cache"});
-      res.write(`event: snapshot\ndata: ${JSON.stringify(pathname.includes("quiet-run") ? quietSnapshot : snapshot)}\n\n`);
-      if (!pathname.includes("quiet-run")) streams.add(res);
-      req.on("close", () => streams.delete(res));
+      res.write(`event: snapshot\ndata: ${JSON.stringify(quiet ? quietSnapshot : snapshot)}\n\n`);
+      const receivers = quiet ? quietStreams : streams;
+      receivers.add(res);
+      req.on("close", () => receivers.delete(res));
       return;
     } else if (pathname === "/api/runs/test-run") body = parentFinished ? finishedParent : snapshot;
     else if (pathname === "/api/runs/quiet-run") body = quietSnapshot;
@@ -110,7 +122,7 @@ async function capture(page, name) {
 
 async function checkLongWorkPanel(page, panel, name) {
   const summary = panel.locator("summary");
-  assert.equal(await summary.evaluate(node => getComputedStyle(node).borderTopWidth), "0px");
+  assert.equal(await summary.evaluate(node => getComputedStyle(node).borderTopWidth), "1px");
   assert.equal(await panel.evaluate(node => node.open), false);
   await summary.click();
   const list = panel.locator(".turn-steps");
@@ -118,7 +130,9 @@ async function checkLongWorkPanel(page, panel, name) {
   const headerTop = await summary.evaluate(node => node.getBoundingClientRect().top);
   const height = await list.evaluate(node => node.clientHeight);
   const contentHeight = await list.evaluate(node => node.scrollHeight);
-  assert.ok(height > 0 && height <= 200 && contentHeight > height * 2);
+  const limit = await list.evaluate(node => parseFloat(getComputedStyle(node).maxHeight));
+  assert.ok(height > 0 && height <= limit && contentHeight > height * 2);
+  assert.equal(await panel.getByRole("button", {name: "回到底部"}).isVisible(), false);
   await page.mouse.wheel(0, contentHeight);
   await page.waitForFunction(() => {
     const list = document.querySelector(".turn-work[open] .turn-steps");
@@ -130,6 +144,62 @@ async function checkLongWorkPanel(page, panel, name) {
   assert.equal(await list.isVisible(), false);
 }
 
+async function checkThinkingScroll(page, name) {
+  const panel = page.locator("#live .turn-work");
+  const summary = panel.locator("summary");
+  const list = panel.locator(".turn-steps");
+  const jump = panel.getByRole("button", {name: "回到底部"});
+  async function expectBottom(line) {
+    await list.getByText(`Thinking line ${line}`, {exact: true}).waitFor({state: "attached"});
+    await page.waitForFunction(() => {
+      const scroll = document.querySelector('#live .turn-work[open] .turn-steps');
+      return scroll && scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 1;
+    });
+    await jump.waitFor({state: "hidden"});
+  }
+  await summary.getByText("正在思考", {exact: true}).waitFor();
+  assert.equal(await list.isVisible(), false);
+  await summary.click();
+  await expectBottom(24);
+  updateThinking(thinkingStep("thought", 1, 36));
+  await expectBottom(36);
+
+  await list.hover({position: {x: 30, y: 120}});
+  await page.mouse.wheel(0, -165);
+  await jump.waitFor();
+  const reading = await list.evaluate(node => node.scrollTop);
+  updateThinking(thinkingStep("thought", 1, 48));
+  await list.getByText("Thinking line 48", {exact: true}).waitFor({state: "attached"});
+  assert.equal(await list.evaluate(node => node.scrollTop), reading);
+  await jump.scrollIntoViewIfNeeded();
+  const outerOffset = await page.locator("#conversation").evaluate(node => node.scrollTop);
+  await capture(page, name);
+  await jump.click();
+  await expectBottom(48);
+  assert.equal(await page.locator("#conversation").evaluate(node => node.scrollTop), outerOffset);
+
+  const completed = thinkingStep("thought", 1, 48, "complete");
+  updateThinking(completed, thinkingStep("next", 49, 60));
+  await expectBottom(60);
+  await list.evaluate(node => { node.scrollTop -= 120; });
+  await jump.waitFor();
+  await summary.click();
+  await jump.waitFor({state: "hidden"});
+  await summary.click();
+  await expectBottom(60);
+
+  await list.evaluate(node => { node.scrollTop -= 120; });
+  await jump.waitFor();
+  await list.evaluate(node => { node.scrollTop = node.scrollHeight; });
+  await expectBottom(60);
+  updateThinking(completed, thinkingStep("next", 49, 72));
+  await expectBottom(72);
+  updateThinking(completed, thinkingStep("next", 49, 72, "complete"));
+  await summary.getByText("思考", {exact: true}).waitFor();
+  await list.evaluate(node => { node.scrollTop = 0; });
+  assert.equal(await jump.isVisible(), false);
+}
+
 const browsers = [["chrome", chromium, {channel: "chrome"}]];
 if (process.env.WEBKIT_EXECUTABLE) browsers.push(["webkit", webkit, {executablePath: process.env.WEBKIT_EXECUTABLE}]);
 try {
@@ -139,6 +209,7 @@ try {
       for (const width of [390, 1280]) {
         detailRequests = 0;
         parentFinished = false;
+        updateThinking(thinkingStep("thought", 1, 24));
         const page = await browser.newPage({viewport: {width, height: 844}, serviceWorkers: "block", reducedMotion: "reduce"});
         const errors = [];
         page.on("pageerror", error => errors.push(error.message));
@@ -260,15 +331,17 @@ try {
         await toggle.click();
         assert.deepEqual(await list.locator(".agent-task-name").allTextContents(), ["iOS", "Web", "Relay"],
           "the full roster remains available while a turn runs without any new agent activity");
+        await page.keyboard.press("Escape");
+        await checkThinkingScroll(page, `${name}-${width}-thinking-scroll`);
         assert.deepEqual(errors, []);
         await page.close();
-        console.log(`${name} ${width}px: agent activity, detail, live refresh, full roster and older host fallback passed`);
+        console.log(`${name} ${width}px: agent activity, detail, live refresh, full roster and thinking scroll passed`);
       }
     } finally {
       await browser.close();
     }
   }
 } finally {
-  for (const stream of streams) stream.end();
+  for (const stream of [...streams, ...quietStreams]) stream.end();
   await new Promise(resolve => server.close(resolve));
 }

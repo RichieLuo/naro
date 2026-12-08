@@ -4,9 +4,12 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     sync::mpsc::{self, Receiver},
+    time::{Duration, Instant},
 };
 
 pub(super) const NOTIFICATION_SETTINGS_KEY: &str = "notification_settings_v1";
+const IN_APP_TOAST_DURATION: Duration = Duration::from_secs(6);
+const MAX_VISIBLE_TOASTS: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
@@ -30,6 +33,13 @@ impl Default for NotificationSettings {
 pub(super) enum NotificationKind {
     Approval,
     Question,
+    Test,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NotificationDelivery {
+    InApp,
+    System,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -42,10 +52,22 @@ pub(super) struct NotificationTarget {
 pub(super) struct NotificationPayload {
     pub(super) identifier: String,
     pub(super) kind: NotificationKind,
+    pub(super) delivery: NotificationDelivery,
     pub(super) title: String,
     pub(super) subtitle: String,
     pub(super) body: String,
     pub(super) target: NotificationTarget,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct InAppToast {
+    pub(super) id: u64,
+    pub(super) kind: NotificationKind,
+    pub(super) title: String,
+    pub(super) subtitle: String,
+    pub(super) body: String,
+    pub(super) target: Option<NotificationTarget>,
+    pub(super) expires_at: Instant,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -86,9 +108,11 @@ pub(super) fn decode_notification_identifier(identifier: &str) -> Option<Notific
 
 pub(super) struct NotificationCenter {
     handled: HashSet<(NotificationKind, String)>,
+    toasts: Vec<InAppToast>,
+    next_toast_id: u64,
     click_rx: Receiver<NotificationTarget>,
     #[cfg(target_os = "windows")]
-    windows: Option<super::windows::DesktopNotifier>,
+    windows: super::windows::DesktopNotifier,
 }
 
 impl NotificationCenter {
@@ -100,6 +124,8 @@ impl NotificationCenter {
         let _ = click_tx;
         Self {
             handled: HashSet::new(),
+            toasts: Vec::new(),
+            next_toast_id: 1,
             click_rx,
             #[cfg(target_os = "windows")]
             windows: super::windows::DesktopNotifier::new(cc),
@@ -111,14 +137,17 @@ impl NotificationCenter {
         let (_click_tx, click_rx) = mpsc::channel();
         Self {
             handled: HashSet::new(),
+            toasts: Vec::new(),
+            next_toast_id: 1,
             click_rx,
             #[cfg(target_os = "windows")]
-            windows: None,
+            windows: super::windows::DesktopNotifier::for_test(),
         }
     }
 
     pub(super) fn reset_workspace(&mut self) {
         self.handled.clear();
+        self.toasts.retain(|toast| toast.target.is_none());
     }
 
     pub(super) fn drain_clicked(&self) -> Vec<NotificationTarget> {
@@ -129,10 +158,61 @@ impl NotificationCenter {
         targets
     }
 
+    pub(super) fn toasts(&self) -> &[InAppToast] {
+        &self.toasts
+    }
+
+    pub(super) fn dismiss_toast(&mut self, id: u64) {
+        self.toasts.retain(|toast| toast.id != id);
+    }
+
+    pub(super) fn dismiss_for_focused_session(
+        &mut self,
+        matches: impl Fn(&NotificationTarget) -> bool,
+    ) {
+        self.toasts
+            .retain(|toast| toast.target.as_ref().is_none_or(|target| !matches(target)));
+    }
+
+    pub(super) fn prune_expired(&mut self, now: Instant, hovered_id: Option<u64>) {
+        if let Some(id) = hovered_id
+            && let Some(toast) = self.toasts.iter_mut().find(|toast| toast.id == id)
+        {
+            toast.expires_at = toast.expires_at.max(now + Duration::from_secs(2));
+        }
+        self.toasts.retain(|toast| toast.expires_at > now);
+    }
+
+    fn push_toast(
+        &mut self,
+        kind: NotificationKind,
+        title: String,
+        subtitle: String,
+        body: String,
+        target: Option<NotificationTarget>,
+    ) {
+        let id = self.next_toast_id;
+        self.next_toast_id = self.next_toast_id.wrapping_add(1).max(1);
+        self.toasts.insert(
+            0,
+            InAppToast {
+                id,
+                kind,
+                title,
+                subtitle,
+                body,
+                target,
+                expires_at: Instant::now() + IN_APP_TOAST_DURATION,
+            },
+        );
+        self.toasts.truncate(MAX_VISIBLE_TOASTS);
+    }
+
     pub(super) fn collect_notifications<F>(
         &mut self,
         settings: NotificationSettings,
         language: Language,
+        window_focused: bool,
         attention: &[SessionAttention],
         is_focused_session: F,
     ) -> Vec<NotificationPayload>
@@ -150,9 +230,14 @@ impl NotificationCenter {
         }
         self.handled.retain(|key| active_keys.contains(key));
 
+        let delivery = if window_focused {
+            NotificationDelivery::InApp
+        } else {
+            NotificationDelivery::System
+        };
         let mut payloads = Vec::new();
         for entry in attention {
-            let focused = is_focused_session(entry);
+            let focused = window_focused && is_focused_session(entry);
             let session_title = compact_text(
                 if entry.title.trim().is_empty() {
                     entry.provider.label()
@@ -183,6 +268,7 @@ impl NotificationCenter {
                     payloads.push(NotificationPayload {
                         identifier: encode_notification_identifier(&approval.approval_id, &target),
                         kind: NotificationKind::Approval,
+                        delivery,
                         title: language.text("需要权限审批").to_owned(),
                         subtitle: session_title.clone(),
                         body,
@@ -208,6 +294,7 @@ impl NotificationCenter {
                     payloads.push(NotificationPayload {
                         identifier: encode_notification_identifier(&question.question_id, &target),
                         kind: NotificationKind::Question,
+                        delivery,
                         title: language.text("需要回答问题").to_owned(),
                         subtitle: session_title.clone(),
                         body,
@@ -223,27 +310,63 @@ impl NotificationCenter {
         &mut self,
         settings: NotificationSettings,
         language: Language,
+        window_focused: bool,
         attention: &[SessionAttention],
         is_focused_session: F,
     ) where
         F: Fn(&SessionAttention) -> bool,
     {
-        for payload in self.collect_notifications(settings, language, attention, is_focused_session) {
-            self.send(&payload.identifier, &payload.title, &payload.subtitle, &payload.body);
+        let payloads = self.collect_notifications(
+            settings,
+            language,
+            window_focused,
+            attention,
+            is_focused_session,
+        );
+        for payload in payloads {
+            match payload.delivery {
+                NotificationDelivery::InApp => {
+                    self.push_toast(
+                        payload.kind,
+                        payload.title,
+                        payload.subtitle,
+                        payload.body,
+                        Some(payload.target),
+                    );
+                }
+                NotificationDelivery::System => {
+                    self.send_system(
+                        &payload.identifier,
+                        &payload.title,
+                        &payload.subtitle,
+                        &payload.body,
+                    );
+                }
+            }
         }
     }
 
-    pub(super) fn send_test(&self, language: Language) {
-        let id = format!("naro-test:{}", uuid::Uuid::new_v4());
-        self.send(
-            &id,
-            language.text("Naro 通知测试"),
-            "",
-            language.text("这是一条测试通知。需要权限审批或回答问题时，系统会以同样方式提醒你。"),
+    pub(super) fn send_test_in_app(&mut self, language: Language) {
+        self.push_toast(
+            NotificationKind::Test,
+            language.text("Naro 应用内通知测试").to_owned(),
+            String::new(),
+            language.text("当你在 Naro 内查看其他页面或会话时，会以右上角气泡提醒你。").to_owned(),
+            None,
         );
     }
 
-    fn send(&self, identifier: &str, title: &str, subtitle: &str, body: &str) {
+    pub(super) fn send_test_system(&self, language: Language) {
+        let id = format!("naro-test:{}", uuid::Uuid::new_v4());
+        let timestamp = chrono::Local::now().format("%H:%M:%S").to_string();
+        let body = format!(
+            "{} ({timestamp})",
+            language.text("这是一条测试通知。需要权限审批或回答问题时，系统会以同样方式提醒你。")
+        );
+        self.send_system(&id, language.text("Naro 通知测试"), "", &body);
+    }
+
+    fn send_system(&self, identifier: &str, title: &str, subtitle: &str, body: &str) {
         #[cfg(target_os = "macos")]
         {
             super::macos::send_notification(identifier, title, subtitle, body);
@@ -251,15 +374,7 @@ impl NotificationCenter {
         #[cfg(target_os = "windows")]
         {
             let _ = identifier;
-            let combined_title = format!("Naro · {title}");
-            let combined_body = if subtitle.is_empty() {
-                body.to_owned()
-            } else {
-                format!("{subtitle}\n{body}")
-            };
-            if let Some(notifier) = &self.windows {
-                notifier.send(&combined_title, &combined_body);
-            }
+            self.windows.send(title, subtitle, body);
         }
         #[cfg(all(unix, not(target_os = "macos")))]
         {
@@ -340,6 +455,7 @@ mod tests {
         let payloads = center.collect_notifications(
             NotificationSettings::default(),
             Language::Chinese,
+            true,
             &entries,
             |_| true,
         );
@@ -349,10 +465,49 @@ mod tests {
         let later = center.collect_notifications(
             NotificationSettings::default(),
             Language::Chinese,
+            false,
             &entries,
             |_| false,
         );
         assert!(later.is_empty());
+    }
+
+    #[test]
+    fn routes_to_in_app_when_window_focused_and_system_when_unfocused() {
+        let mut center = NotificationCenter::for_test();
+        let in_app_entries = [sample_attention(
+            "conv-1",
+            "run-1",
+            Some(("appr-1", Some("Run shell command"))),
+            None,
+        )];
+        let payloads = center.collect_notifications(
+            NotificationSettings::default(),
+            Language::Chinese,
+            true,
+            &in_app_entries,
+            |_| false,
+        );
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0].delivery, NotificationDelivery::InApp);
+        assert_eq!(payloads[0].kind, NotificationKind::Approval);
+
+        let system_entries = [sample_attention(
+            "conv-2",
+            "run-2",
+            None,
+            Some(("q-1", Some("Continue with migration?"))),
+        )];
+        let payloads = center.collect_notifications(
+            NotificationSettings::default(),
+            Language::Chinese,
+            false,
+            &system_entries,
+            |_| true,
+        );
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0].delivery, NotificationDelivery::System);
+        assert_eq!(payloads[0].kind, NotificationKind::Question);
     }
 
     #[test]
@@ -367,6 +522,7 @@ mod tests {
         let payloads = center.collect_notifications(
             NotificationSettings::default(),
             Language::Chinese,
+            false,
             &entries,
             |_| false,
         );
@@ -383,6 +539,7 @@ mod tests {
         let repeat = center.collect_notifications(
             NotificationSettings::default(),
             Language::Chinese,
+            false,
             &entries,
             |_| false,
         );
@@ -398,6 +555,7 @@ mod tests {
         let payloads = center.collect_notifications(
             NotificationSettings::default(),
             Language::Chinese,
+            false,
             &next,
             |_| false,
         );
@@ -423,6 +581,7 @@ mod tests {
                 question: true,
             },
             Language::Chinese,
+            false,
             &entries,
             |_| false,
         );
@@ -436,6 +595,7 @@ mod tests {
                 question: false,
             },
             Language::Chinese,
+            false,
             &entries,
             |_| false,
         );
@@ -450,6 +610,7 @@ mod tests {
                 question: true,
             },
             Language::Chinese,
+            false,
             &entries,
             |_| false,
         );

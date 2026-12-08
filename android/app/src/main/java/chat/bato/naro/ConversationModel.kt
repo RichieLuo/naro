@@ -42,7 +42,10 @@ internal fun chatJson(vararg pairs: Pair<String, Any?>) =
 
 internal fun segmentChat(value: String): String = Uri.encode(value)
 
-internal val chatEngines = listOf("codex", "claude", "antigravity", "grok")
+internal val chatEngines = listOf("codex", "claude", "antigravity", "grok", "deepseek")
+
+internal fun supportsSteering(provider: String): Boolean =
+    provider == "codex" || provider == "claude" || provider == "antigravity"
 
 internal fun chatEngine(id: String) =
     when (id) {
@@ -50,6 +53,7 @@ internal fun chatEngine(id: String) =
         "claude" -> "Claude Code"
         "antigravity" -> "Antigravity"
         "grok" -> "Grok Build"
+        "deepseek" -> "DeepSeek Harness"
         else -> id
     }
 
@@ -63,10 +67,23 @@ internal fun chatFailure(error: Exception): String {
 
 internal data class ChatImage(val name: String, val url: String = "", val data: ByteArray? = null)
 
+internal const val maxConversationReferences = 5
+internal const val unavailableConversationReference = "引用的会话已删除或不可用。"
+
+internal data class ChatReference(val id: String, val title: String) {
+    fun json() = chatJson("id" to id, "title" to title)
+}
+
+internal fun JSONObject?.chatReferences(): List<ChatReference> =
+    rows("conversation_references").mapNotNull { item ->
+        item.s("id").takeIf { it.isNotBlank() }?.let { ChatReference(it, item.s("title")) }
+    }
+
 internal data class ChatDraft(
     val text: String,
     val images: List<ChatImage>,
     val withdrawn: Boolean = false,
+    val references: List<ChatReference> = emptyList(),
 )
 
 internal data class ChatOutgoing(
@@ -220,6 +237,7 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
         mutableStateOf(target?.projectId ?: prefs.getString("$scope.project", "").orEmpty())
     var draft by mutableStateOf("")
     var images = mutableStateListOf<ChatImage>()
+    val references = mutableStateListOf<ChatReference>()
     var withdrawn by mutableStateOf(false)
     private var unboundDraft: ChatDraft? = null
     val parked = mutableStateListOf<ChatDraft>()
@@ -379,7 +397,8 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
         get() = effort.ifBlank { choice.s("default_reasoning_effort") }
 
     val needsWorkingDirectory get() = cwd.isBlank() && id.isEmpty() && run.isEmpty()
-    val canSubmitDraft get() = (draft.isNotBlank() || images.isNotEmpty()) && !sending && !acting
+    val hasDraft get() = draft.isNotBlank() || images.isNotEmpty() || references.isNotEmpty()
+    val canSubmitDraft get() = hasDraft && !sending && !acting
     val canSend get() = canSubmitDraft && !needsWorkingDirectory
 
     fun assignWelcomeGreeting() {
@@ -913,13 +932,15 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
         }
     }
 
-    fun currentDraft() = ChatDraft(draft, images.toList(), withdrawn)
+    fun currentDraft() = ChatDraft(draft, images.toList(), withdrawn, references.toList())
 
     fun restoreDraft(value: ChatDraft, park: Boolean = true) {
-        if (park && (draft.isNotBlank() || images.isNotEmpty())) parked += currentDraft()
+        if (park && hasDraft) parked += currentDraft()
         draft = value.text
         images.clear()
         images.addAll(value.images)
+        references.clear()
+        references.addAll(value.references)
         withdrawn = value.withdrawn
     }
 
@@ -970,12 +991,14 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
                 "client_message_id" to msg.id,
                 "prompt" to msg.draft.text.trim(),
                 "images" to uploads,
+                "conversation_reference_ids" to JSONArray(msg.draft.references.map { it.id }),
                 "provider" to msg.engine,
             )
         if (msg.runId.isNotEmpty()) {
             val active = snapshot.s("provider").ifBlank { snapshot.s("active_provider").ifBlank { baseProvider } }
             val mode =
-                if (behavior == "steer" && msg.engine != "grok" && msg.engine == active && !msg.draft.withdrawn) "steer"
+                if (behavior == "steer" && supportsSteering(msg.engine) && msg.engine == active &&
+                    !msg.draft.withdrawn && msg.draft.references.isEmpty()) "steer"
                 else "queue"
             body.put("mode", mode)
             if (mode == "queue") body.put("options", msg.options)
@@ -1000,6 +1023,7 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
             JSONObject(result.toString()).apply {
                 put("prompt", msg.draft.text)
                 put("images", JSONArray(msg.draft.images.map { it.name }))
+                put("conversation_references", JSONArray(msg.draft.references.map { it.json() }))
                 put("status", "running")
             }
         val firstSend = id.isBlank()
@@ -1034,8 +1058,11 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
         return msg.acknowledged &&
             entry.s("client_message_id").isEmpty() &&
             entry.s("id") !in msg.previousFollowUps &&
-            entry.s("prompt") == msg.draft.text.trim().ifBlank { "请查看所附图片。" } &&
-            entry.strings("images") == msg.draft.images.map { it.name }
+            entry.s("prompt") == msg.draft.text.trim().ifBlank {
+                if (msg.draft.images.isEmpty()) "已引用其他会话。" else "请查看所附图片。"
+            } &&
+            entry.strings("images") == msg.draft.images.map { it.name } &&
+            entry.chatReferences().map { it.id } == msg.draft.references.map { it.id }
     }
 
     private suspend fun recover(msg: ChatOutgoing): Boolean {
@@ -1103,7 +1130,9 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
             outgoing += msg
             if (id.isEmpty() && run.isEmpty() && localCreatedAt == 0L) {
                 localCreatedAt = System.currentTimeMillis() / 1000
-                title = msg.draft.text.trim().ifEmpty { msg.draft.images.firstOrNull()?.name.orEmpty() }.take(120)
+                title = msg.draft.text.trim().ifEmpty {
+                    msg.draft.images.firstOrNull()?.name ?: msg.draft.references.firstOrNull()?.title.orEmpty()
+                }.take(120)
                 onLocalSession()
             }
             if (retry == null) {
@@ -1130,7 +1159,7 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
                 recover(msg)
             }
             notice = ""
-            if (parked.isNotEmpty() && draft.isBlank() && images.isEmpty())
+            if (parked.isNotEmpty() && !hasDraft)
                 restoreDraft(parked.removeAt(0), false)
         } catch (e: Exception) {
             val error = chatFailure(e)
@@ -1158,7 +1187,7 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
             .s("provider")
             .takeIf { it in chatEngines && it != provider }
             ?.let(::chooseProvider)
-        restoreDraft(ChatDraft(turn.text, images, true))
+        restoreDraft(ChatDraft(turn.text, images, true, turn.entry.chatReferences()))
     }
 
     suspend fun withdraw(entry: JSONObject) = action {
@@ -1180,7 +1209,7 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
             fast = if (it.isNull("fast_mode")) null else it.optBoolean("fast_mode")
             collaboration = it.s("collaboration_mode")
         }
-        restoreDraft(ChatDraft(res.s("prompt"), restored, true))
+        restoreDraft(ChatDraft(res.s("prompt"), restored, true, res.chatReferences()))
         accept(api.get("/api/runs/${segmentChat(run)}"))
     }
 }

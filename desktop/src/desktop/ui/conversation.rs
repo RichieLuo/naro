@@ -90,6 +90,7 @@ impl Desktop {
                         Role::User,
                     );
                     render_prompt_files(ui, &entry.local_files);
+                    render_prompt_references(ui, &entry.conversation_references, &mut self.view.reference_to_open, &self.view.unavailable_references);
                     render_prompt(ui, &entry.text);
                 }
                 Role::Assistant => {
@@ -177,6 +178,7 @@ impl Desktop {
     pub(super) fn render_outgoing(&mut self, ui: &mut Ui, models: &ConversationModels) {
         let mut edit = None;
         let mut retry = None;
+        let pending = self.view.pending();
         for message in &self.view.outgoing {
             // Once the host publishes a queued message, its snapshot supplies the bubble.
             if message.failure.is_none()
@@ -206,13 +208,14 @@ impl Desktop {
                     .collect();
                 self.thumbnails.show(ui, &images, Role::User);
                 render_prompt_files(ui, &message.draft.local_files);
+                render_prompt_references(ui, &message.draft.references, &mut self.view.reference_to_open, &self.view.unavailable_references);
                 let status = match &message.failure {
                     Some(failure) => PromptDelivery::Notice {
                         label: failure.label(),
                         detail: Some(&failure.detail),
                         failed: true,
-                        editable: !self.view.pending(),
-                        retryable: !self.view.pending() && !self.view.stopping,
+                        editable: !pending,
+                        retryable: !pending && !self.view.stopping,
                     },
                     None => PromptDelivery::Sending,
                 };
@@ -273,6 +276,7 @@ impl Desktop {
                     entry.prompt.as_str(),
                     entry.images.as_slice(),
                     entry.local_files.as_slice(),
+                    entry.conversation_references.as_slice(),
                     entry.image_start,
                 )
             });
@@ -281,11 +285,12 @@ impl Desktop {
             snapshot.prompt.as_str(),
             snapshot.images.as_slice(),
             snapshot.local_files.as_slice(),
+            snapshot.conversation_references.as_slice(),
             0,
         );
         let agents = self.view.agents();
         let mut selected_agent = None;
-        for (after, prompt, images, files, image_start) in std::iter::once(first).chain(follow_ups)
+        for (after, prompt, images, files, references, image_start) in std::iter::once(first).chain(follow_ups)
         {
             let reply = replies.iter().find(|reply| reply.after == after);
             if let Some(reply) = reply
@@ -317,6 +322,7 @@ impl Desktop {
                         Role::User,
                     );
                     render_prompt_files(ui, files);
+                    render_prompt_references(ui, references, &mut self.view.reference_to_open, &self.view.unavailable_references);
                     render_prompt_with_delivery(
                         ui,
                         prompt,
@@ -389,6 +395,7 @@ impl Desktop {
                     Role::User,
                 );
                 render_prompt_files(ui, &entry.local_files);
+                render_prompt_references(ui, &entry.conversation_references, &mut self.view.reference_to_open, &self.view.unavailable_references);
                 let label = match (entry.delivery, entry.mode) {
                     (Delivery::Unsent, SendMode::Steer) => "引导未确认",
                     (Delivery::Unsent, SendMode::Queue) => "发送失败",
@@ -498,7 +505,8 @@ impl Desktop {
                             ui.push_id(&entry.id, |ui| {
                                 ui.separator();
                                 let entry_provider = entry.provider.unwrap_or(active_provider);
-                                let entry_can_steer = can_steer && entry_provider == active_provider;
+                                let entry_can_steer = can_steer && entry_provider == active_provider
+                                    && entry.conversation_references.is_empty();
                                 ui.horizontal(|ui| {
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if running {
@@ -546,6 +554,7 @@ impl Desktop {
                                             {
                                                 detail_parts.push(name.to_owned());
                                             }
+                                            detail_parts.extend(entry.conversation_references.iter().map(|reference| reference.title.clone()));
                                             let details = detail_parts.join(" · ");
                                             ui.add(
                                                 AtomLayout::new((
@@ -784,6 +793,34 @@ pub(super) fn render_prompt_files(ui: &mut Ui, files: &[LocalAttachment]) {
             },
         );
     }
+}
+
+fn render_prompt_references(
+    ui: &mut Ui,
+    references: &[ConversationReference],
+    to_open: &mut Option<String>,
+    unavailable: &HashSet<String>,
+) {
+    if references.is_empty() {
+        return;
+    }
+    ui.with_layout(Layout::right_to_left(Align::Min).with_main_wrap(true), |ui| {
+        ui.spacing_mut().item_spacing = vec2(6., 5.);
+        for reference in references.iter().rev() {
+            let available = !unavailable.contains(&reference.id);
+            let language = Language::in_ui(ui);
+            let title = engine::short(&reference.title, 48);
+            let label = if available { format!("{title} ↗") } else { title };
+            let chip = Button::new(RichText::new(label).small()).small();
+            let response = ui.add_enabled(available, chip);
+            if response.clicked() {
+                *to_open = Some(reference.id.clone());
+            }
+            response.on_hover_text(if available { &reference.title } else {
+                language.text(crate::service::references::MISSING_REFERENCE)
+            });
+        }
+    });
 }
 
 #[derive(Default)]
@@ -1363,6 +1400,7 @@ pub(super) fn render_work_steps(
     let running = steps
         .clone()
         .rfind(|step| step.status == StepStatus::Running);
+    let follow_thinking = running.is_some_and(|step| step.kind.is_thinking());
     let summary = match running.map(|step| step.kind) {
         Some(StepKind::Command) => language.text("正在运行命令"),
         Some(StepKind::Tool) => language.text("正在使用工具"),
@@ -1372,10 +1410,13 @@ pub(super) fn render_work_steps(
         _ => language.text("工作过程"),
     };
     ui.add_space(4.);
-    disclosure(
-        ui,
-        "work summary",
-        |ui, openness| {
+    ui.push_id("work summary", |ui| {
+        let id = ui.id();
+        let reset_id = id.with("open work at bottom");
+        let mut state =
+            egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false);
+        let openness = state.openness(ui.ctx());
+        let response = {
             let triangle = egui::Id::new("work disclosure triangle");
             let mut atoms = Atoms::new((
                 Atom::custom(triangle, vec2(8., 8.)),
@@ -1417,22 +1458,31 @@ pub(super) fn render_work_steps(
                 );
             }
             response.on_hover_cursor(egui::CursorIcon::PointingHand)
-        },
-        |ui| {
+        };
+        if response.clicked() {
+            state.toggle(ui);
+            if state.is_open() && follow_thinking {
+                ui.ctx().data_mut(|data| data.insert_temp(reset_id, true));
+            }
+        }
+        state.show_body_unindented(ui, |ui| {
+            let reset = ui.ctx().data_mut(|data| data.remove_temp::<bool>(reset_id)).unwrap_or(false);
             let details = egui::Frame::new()
                 .inner_margin(Margin {
                     left: 12,
                     ..Margin::ZERO
                 })
-                .show(ui, |ui| render_work_step_details(ui, cache, files, steps, links));
+                .show(ui, |ui| {
+                    render_work_step_details(ui, cache, files, steps, links, follow_thinking, reset);
+                });
             let rect = details.response.rect;
             ui.painter().vline(
                 rect.left() + 1.,
                 rect.y_range(),
                 Stroke::new(2., palette.line),
             );
-        },
-    );
+        });
+    });
 }
 
 fn render_work_step_details<'a>(
@@ -1441,16 +1491,29 @@ fn render_work_step_details<'a>(
     files: &mut files::FileViewer,
     steps: impl Iterator<Item = &'a Step>,
     links: ReplyFileLinks<'_>,
+    follow_thinking: bool,
+    reset: bool,
 ) {
     let palette = Palette::of(ui);
     let language = Language::in_ui(ui);
     ui.set_width(ui.available_width());
-    egui::ScrollArea::vertical()
+    let salt = "work steps";
+    let scroll_id = ui.make_persistent_id(egui::Id::new(salt));
+    if follow_thinking && reset {
+        ui.ctx().data_mut(|data| data.remove::<egui::scroll_area::State>(scroll_id));
+    }
+    let previous = if follow_thinking {
+        egui::scroll_area::State::load(ui.ctx(), scroll_id)
+    } else {
+        None
+    };
+    let scroll = egui::ScrollArea::vertical()
         .scroll_source(SCROLL_SOURCE)
-        .id_salt("work steps")
+        .id_salt(salt)
         .max_height(200.)
         .min_scrolled_height(200.)
         .auto_shrink([false, true])
+        .stick_to_bottom(follow_thinking)
         .show(ui, |ui| {
             for (index, step) in steps.enumerate() {
                 if index > 0 {
@@ -1531,6 +1594,40 @@ fn render_work_step_details<'a>(
                 }
             }
         });
+    if !follow_thinking {
+        return;
+    }
+    if previous.map_or(0., |state| state.offset.y) != scroll.state.offset.y {
+        ui.ctx().request_repaint();
+    }
+    let bottom = scroll.content_size.y - scroll.inner_rect.height();
+    if bottom - scroll.state.offset.y <= 1. {
+        return;
+    }
+    let size = vec2(28., 28.);
+    let rect = Rect::from_min_size(scroll.inner_rect.right_bottom() - vec2(12., 6.) - size, size);
+    if !scroll.inner_rect.intersect(ui.clip_rect()).contains_rect(rect) {
+        return;
+    }
+    let label = language.text("回到底部");
+    let response = ui
+        .interact(rect, scroll.id.with("work scroll to bottom"), egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(label);
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
+    let fill = if response.hovered() || response.has_focus() {
+        palette.tint
+    } else {
+        palette.paper
+    };
+    ui.painter().circle(rect.center(), size.x / 2., fill, Stroke::new(1., palette.line));
+    Icon::Down.paint(ui.painter(), rect.center(), palette.ink);
+    if response.clicked() {
+        let mut state = egui::scroll_area::State::default();
+        state.offset.y = bottom;
+        state.store(ui.ctx(), scroll.id);
+        ui.ctx().request_repaint();
+    }
 }
 
 

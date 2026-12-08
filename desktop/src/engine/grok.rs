@@ -1,9 +1,7 @@
 //! Grok Build's Agent Client Protocol over `grok agent stdio`.
-use super::acp::{cancel_permission, native_tool_step, prompt_blocks, update_tool_details};
+use super::acp::{Updates, cancel_permission, prompt_blocks};
 use super::attachments::{HistoryImage, InlineImage, MAX_ENCODED_IMAGE_BYTES, UserAttachment};
-use super::work::{ContextUsage, PlanStep, Step, StepStatus};
 use super::*;
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(18);
@@ -776,145 +774,7 @@ fn observe(
         && params["sessionId"] == session
         && let Some(id) = frame.get("id")
     {
-        if !pending.lock().unwrap().insert(id.clone()) {
-            return Ok(());
-        }
-        let call = &params["toolCall"];
-        let details = call["toolCallId"]
-            .as_str()
-            .and_then(|id| updates.tools.get(id))
-            .cloned()
-            .unwrap_or_default();
-        let mut details = details;
-        update_tool_details(&mut details, call);
-        let choices = params["options"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|choice| {
-                let id = choice["optionId"].as_str()?;
-                Some((
-                    ApprovalOption {
-                        id: id.into(),
-                        label: choice["name"].as_str().unwrap_or(id).into(),
-                        kind: choice["kind"].as_str().unwrap_or_default().into(),
-                    },
-                    json!(id),
-                ))
-            })
-            .collect();
-        let writer = rpc.process.writer.clone();
-        let response_id = id.clone();
-        let active = Arc::clone(pending);
-        if !turn.native_decision(
-            id.clone(),
-            details["title"].as_str().unwrap_or("Grok Build 操作"),
-            serde_json::to_string_pretty(&details).unwrap_or_default(),
-            choices,
-            move |option| {
-                let mut active = active.lock().unwrap();
-                if !active.contains(&response_id) {
-                    return Err("CLI 已结束这次请求".into());
-                }
-                Process::send_to(
-                    &writer,
-                    json!({"jsonrpc":"2.0","id":response_id,"result":{
-                        "outcome":{"outcome":"selected","optionId":option}
-                    }}),
-                )?;
-                active.remove(&response_id);
-                Ok(())
-            },
-        ) {
-            pending.lock().unwrap().remove(id);
-            cancel_permission(rpc, id)?;
-        }
-        return Ok(());
+        return updates.request_permission(rpc, id, params, turn, pending, "Grok Build 操作");
     }
     rpc.reject(frame)
-}
-
-#[derive(Default)]
-struct Updates {
-    tools: HashMap<String, Value>,
-    thought: Option<Step>,
-}
-
-impl Updates {
-    fn finish_thought(&mut self, emit: &mut dyn FnMut(Event)) {
-        if let Some(mut step) = self.thought.take() {
-            step.status = StepStatus::Complete;
-            emit(Event::Step(step));
-        }
-    }
-
-    fn observe(&mut self, update: &Value, emit: &mut dyn FnMut(Event)) {
-        let text = update["content"]["text"].as_str().unwrap_or_default();
-        match update["sessionUpdate"].as_str() {
-            Some("agent_thought_chunk") if !text.is_empty() => {
-                let step = self.thought.get_or_insert_with(|| {
-                    Step::thinking(
-                        format!("grok-thought-{}", uuid::Uuid::new_v4()),
-                        StepStatus::Running,
-                        "",
-                    )
-                });
-                step.text.push_str(cut(
-                    text,
-                    work::MAX_STEP_TEXT.saturating_sub(step.text.len()),
-                ));
-                emit(Event::Step(step.clone()));
-            }
-            Some("agent_message_chunk") if !text.is_empty() => {
-                self.finish_thought(emit);
-                emit(Event::Text(text.into()));
-            }
-            Some("tool_call" | "tool_call_update") => {
-                self.finish_thought(emit);
-                let Some(id) = update["toolCallId"]
-                    .as_str()
-                    .filter(|id| !id.is_empty() && id.len() <= 256)
-                else {
-                    return;
-                };
-                if self.tools.len() >= 128 && !self.tools.contains_key(id) {
-                    return;
-                }
-                let details = self.tools.entry(id.into()).or_default();
-                update_tool_details(details, update);
-                let status = match update["status"].as_str() {
-                    Some("completed") => StepStatus::Complete,
-                    Some("failed") => StepStatus::Failed,
-                    _ => StepStatus::Running,
-                };
-                let step = native_tool_step(id, details, status);
-                if !step.text.is_empty() || step.exit_code.is_some() {
-                    emit(Event::Step(step));
-                }
-                if status != StepStatus::Running {
-                    self.tools.remove(id);
-                }
-            }
-            Some("plan") => emit(Event::Plan(
-                update["entries"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .take(64)
-                    .filter_map(|entry| {
-                        Some(PlanStep {
-                            step: cut(entry["content"].as_str()?, 4096).into(),
-                            status: entry["status"].as_str()?.into(),
-                        })
-                    })
-                    .collect(),
-            )),
-            Some("usage_update") => emit(Event::Context(ContextUsage::new(
-                update["used"].as_u64(),
-                update["size"].as_u64(),
-            ))),
-            Some("turn_completed") => self.finish_thought(emit),
-            _ => {}
-        }
-    }
 }

@@ -8,9 +8,9 @@ use crate::{
     },
     service::{
         AttentionRead, CliImportCandidate, CliImportReport, CliImportScanResult,
-        ConversationOccurrencesResponse, ConversationPatch, ConversationSearchResponse, ConversationSearchScope,
+        ConversationOccurrencesResponse, ConversationPatch, ConversationSearchResponse, ConversationSearchScope, FollowUpRequest,
         NaroConversation, NaroProject, PermissionTarget, ProjectPatch, RunSummary, SendMode,
-        Service, SessionAttention, WorkspaceSnapshot,
+        Service, SessionAttention, WorkspaceSnapshot, references::ReferenceCandidate,
     },
 };
 
@@ -57,6 +57,20 @@ impl Workspace {
         match self {
             Self::Local(service) => service.workspace_snapshot(include_archived),
             Self::Remote(remote) => remote.workspace_snapshot(include_archived),
+        }
+    }
+
+    pub fn reference_candidates(&self) -> Result<Vec<ReferenceCandidate>, String> {
+        match self {
+            Self::Local(service) => service.reference_candidates(),
+            Self::Remote(remote) => remote.reference_candidates(),
+        }
+    }
+
+    pub fn reference_target(&self, id: &str) -> Result<Option<NaroConversation>, String> {
+        match self {
+            Self::Local(service) => service.conversation(id),
+            Self::Remote(remote) => remote.reference_target(id),
         }
     }
 
@@ -347,44 +361,34 @@ impl Workspace {
         request: TurnRequest,
         images: Vec<ImageAttachment>,
     ) -> Result<Option<RunSummary>, SendFailure> {
-        match (self, run_id) {
-            (Self::Local(service), None) => service
-                .start_with_images(request, images)
-                .map(Some)
-                .map_err(SendFailure::rejected),
-            (Self::Remote(remote), None) => remote.start_with_images(request, images).map(Some),
-            (Self::Local(service), Some(id)) => service
-                .run(id)
-                .map_err(SendFailure::rejected)?
-                .follow_up_with_attachments(
-                    mode,
-                    Some(request.provider),
-                    request.prompt,
-                    images,
-                    request.local_files,
-                    Some(request.options),
-                    request.routing_enabled,
-                    request.routing_mode,
-                    request.routing_group_id,
-                    request.client_message_id,
-                )
-                .map(|()| None)
-                .map_err(SendFailure::rejected),
-            (Self::Remote(remote), Some(id)) => remote
-                .follow_up(
-                    id,
-                    mode,
-                    Some(request.provider),
-                    request.prompt,
-                    images,
-                    Some(request.options),
-                    request.routing_enabled,
-                    request.routing_mode,
-                    request.routing_group_id,
-                    request.client_message_id,
-                )
-                .map(|()| None),
+        let Some(id) = run_id else {
+            return match self {
+                Self::Local(service) => service.start_with_images(request, images)
+                    .map(Some).map_err(SendFailure::rejected),
+                Self::Remote(remote) => remote.start_with_images(request, images).map(Some),
+            };
+        };
+        let follow_up = FollowUpRequest {
+            mode,
+            provider: Some(request.provider),
+            prompt: request.prompt,
+            options: Some(request.options),
+            routing_enabled: request.routing_enabled,
+            routing_mode: request.routing_mode,
+            routing_group_id: request.routing_group_id,
+            client_message_id: request.client_message_id,
+            images: Vec::new(),
+            conversation_reference_ids: request.conversation_reference_ids,
+        };
+        match self {
+            Self::Local(service) => {
+                let run = service.run(id).map_err(SendFailure::rejected)?;
+                service.follow_up_with_attachments(&run, follow_up, images, request.local_files, None)
+                    .map_err(SendFailure::rejected)?;
+            }
+            Self::Remote(remote) => remote.follow_up(id, follow_up, images)?,
         }
+        Ok(None)
     }
 
     pub fn run_command(
@@ -420,6 +424,7 @@ impl Workspace {
                             text: draft.prompt,
                             images: draft.images,
                             local_files: draft.local_files,
+                            references: draft.conversation_references,
                             startup: Default::default(),
                             withdrawn: true,
                             provider: draft.provider,
@@ -443,19 +448,20 @@ impl Workspace {
                 } => remote.answer(id, question_id, answers.clone())?,
                 RunCommand::Steer(message_id) => remote.steer_queued(id, message_id)?,
                 RunCommand::Withdraw(message_id) => {
-                    let (text, images, provider, options) = remote.withdraw_queued(id, message_id)?;
-                    let selection = options.map(|opts| super::ModelSelection {
+                    let draft = remote.withdraw_queued(id, message_id)?;
+                    let selection = draft.options.map(|opts| super::ModelSelection {
                         model: opts.model,
                         reasoning_effort: opts.reasoning_effort,
                         fast_mode: opts.fast_mode,
                     });
                     return Ok(Some(ComposerDraft {
-                        text,
-                        images,
-                        local_files: Vec::new(),
+                        text: draft.prompt,
+                        images: draft.images,
+                        local_files: draft.local_files,
+                        references: draft.conversation_references,
                         startup: Default::default(),
                         withdrawn: true,
-                        provider,
+                        provider: draft.provider,
                         selection,
                     }));
                 }

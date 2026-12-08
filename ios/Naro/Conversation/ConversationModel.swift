@@ -126,9 +126,25 @@ struct ConversationSetup: Equatable {
     }
 }
 
+struct ConversationReference: Identifiable, Equatable {
+    static let limit = 5
+    static let unavailable = "引用的会话已删除或不可用。"
+    let id: String
+    let title: String
+
+    init?(_ value: JSON) {
+        guard let id = value["id"].optionalString, !id.isEmpty else { return nil }
+        self.id = id
+        title = value["title"].string
+    }
+
+    var json: JSON { ["id": .text(id), "title": .text(title)] }
+}
+
 struct ConversationDraft: Equatable {
     var text = ""
     var images: [ConversationImage] = []
+    var references: [ConversationReference] = []
     var setup = ConversationSetup()
     var withdrawn = false
     var targetProvider: String? = nil
@@ -138,11 +154,12 @@ struct ConversationDraft: Equatable {
     var collaboration: String? = nil
 
     var prompt: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
-    var hasContent: Bool { !prompt.isEmpty || !images.isEmpty }
+    var hasContent: Bool { !prompt.isEmpty || !images.isEmpty || !references.isEmpty }
 
     mutating func clearContent() {
         text = ""
         images = []
+        references = []
         withdrawn = false
     }
 }
@@ -1140,7 +1157,8 @@ final class ConversationModel {
         submitting = true
         if sessionID == nil, activeRun == nil, localConversationCreatedAt == nil {
             localConversationCreatedAt = .now
-            localConversationTitle = String((outgoing.prompt.isEmpty ? outgoing.images.first?.name ?? "" : outgoing.prompt).prefix(120))
+            let title = outgoing.prompt.isEmpty ? outgoing.images.first?.name ?? outgoing.references.first?.title ?? "" : outgoing.prompt
+            localConversationTitle = String(title.prefix(120))
             inventory?.retainLocalConversation(self)
         }
         draft.clearContent()
@@ -1189,11 +1207,13 @@ final class ConversationModel {
         let message: [String: JSON] = [
             "client_message_id": .text(attempt.id),
             "prompt": .text(outgoing.prompt),
-            "images": .list(outgoing.images.map(\.upload))
+            "images": .list(outgoing.images.map(\.upload)),
+            "conversation_reference_ids": .list(outgoing.references.map { .text($0.id) })
         ]
         do {
             if let activeRun {
-                let mode = (targetEngine != "grok" && targetEngine == activeRunProvider && behavior == "steer" && !outgoing.withdrawn) ? "steer" : "queue"
+                let mode = (SessionInventory.supportsSteering(targetEngine) && targetEngine == activeRunProvider
+                            && behavior == "steer" && !outgoing.withdrawn && outgoing.references.isEmpty) ? "steer" : "queue"
                 var payload = message
                 payload["mode"] = .text(mode)
                 payload["provider"] = .text(targetEngine)
@@ -1326,11 +1346,13 @@ final class ConversationModel {
                 if followUps.contains(where: { $0["client_message_id"].string == item.id }) { return true }
                 guard item.acknowledged else { return false }
                 // Older hosts omit the request ID. Wait for their acknowledgement before matching a new entry.
-                let prompt = item.draft.prompt.isEmpty ? "请查看所附图片。" : item.draft.prompt
+                let prompt = item.draft.prompt.isEmpty
+                    ? (item.draft.images.isEmpty ? "已引用其他会话。" : "请查看所附图片。") : item.draft.prompt
                 guard let legacy = followUps.first(where: {
                     $0["client_message_id"].isNull && !item.priorFollowUps.contains($0["id"].string)
                         && !claimed.contains($0["id"].string) && $0["prompt"].string == prompt
                         && $0["images"].array.map(\.string) == item.draft.images.map(\.name)
+                        && $0["conversation_references"].array.map { $0["id"].string } == item.draft.references.map(\.id)
                 }) else { return false }
                 claimed.insert(legacy["id"].string)
                 return true
@@ -1641,6 +1663,7 @@ final class ConversationModel {
             )
             var replacement = ConversationDraft()
             replacement.text = response["prompt"].string
+            replacement.references = response["conversation_references"].array.compactMap(ConversationReference.init)
             replacement.withdrawn = true
             replacement.setup = draft.setup
             replacement.targetProvider = response["provider"].optionalString

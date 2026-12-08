@@ -20,7 +20,7 @@ pub fn coordinator_tool_definitions() -> Value {
                 "properties": {
                     "spec": {"type":"string","minLength":1,"description":"Self-contained task instructions (goal, scope, constraints, verification evidence). Optional if task_id is provided."},
                     "title": {"type":"string","description":"Short 3-8 word label shown in the Worker Dock UI."},
-                    "agent": {"type":"string","enum":["claude","codex","antigravity","grok"],"description":"Engine to run the worker on (defaults to your own engine)."},
+                    "agent": {"type":"string","enum":["claude","codex","antigravity","grok","deepseek"],"description":"Engine to run the worker on (defaults to your own engine)."},
                     "model": {"type":"string","description":"Optional specific model ID."},
                     "reasoning_effort": {"type":"string","description":"Optional reasoning effort level."},
                     "permission_mode": {"type":"string","description":"Optional permission mode."},
@@ -167,14 +167,26 @@ pub fn worker_tool_definitions() -> Value {
 pub fn tool_definitions_for(role: ToolRole) -> Value {
     match role {
         ToolRole::Browser => Value::Array(crate::browser_bridge::definitions()),
+        ToolRole::ConversationReferences => json!([crate::service::references::tool_definition()]),
+        ToolRole::BrowserAndConversationReferences => {
+            let mut tools = crate::browser_bridge::definitions();
+            tools.push(crate::service::references::tool_definition());
+            Value::Array(tools)
+        }
         ToolRole::Coordinator => coordinator_tool_definitions(),
         ToolRole::Worker => worker_tool_definitions(),
     }
 }
 
 pub fn is_allowed_tool(role: ToolRole, name: &str) -> bool {
+    if name == crate::service::references::READ_TOOL {
+        return role.has_conversation_references();
+    }
     match role {
-        ToolRole::Browser => crate::browser_bridge::operation(name).is_some(),
+        ToolRole::Browser | ToolRole::BrowserAndConversationReferences => {
+            crate::browser_bridge::operation(name).is_some()
+        }
+        ToolRole::ConversationReferences => false,
         ToolRole::Coordinator => matches!(
             name,
             "naro_worker_start"

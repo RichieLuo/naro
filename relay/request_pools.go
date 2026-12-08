@@ -100,6 +100,8 @@ func requestPoolFor(method, path string, contentLength int64) requestPool {
 			return inventoryPool
 		}
 		switch parts[0] {
+		case "conversation-references":
+			return inventoryPool
 		case "runs":
 			if len(parts) == 4 && parts[2] == "images" {
 				return filesPool

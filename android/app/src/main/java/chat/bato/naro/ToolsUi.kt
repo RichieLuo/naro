@@ -81,6 +81,7 @@ internal fun sidebarEngineName(id: String, short: Boolean = false): String =
         "claude" -> if (short) "Claude" else "Claude Code"
         "antigravity" -> "Antigravity"
         "grok" -> if (short) "Grok" else "Grok Build"
+        "deepseek" -> if (short) "DeepSeek" else "DeepSeek Harness"
         else -> id
     }
 
@@ -90,6 +91,7 @@ internal fun engineLogoResource(provider: String): Int? =
         "claude" -> R.drawable.provider_claude
         "antigravity" -> R.drawable.provider_antigravity
         "grok" -> R.drawable.provider_grok
+        "deepseek" -> R.drawable.provider_deepseek
         else -> null
     }
 

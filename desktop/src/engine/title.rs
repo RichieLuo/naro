@@ -21,7 +21,7 @@ pub fn generate(
     let result = match provider {
         Provider::Codex => codex::generate_title(model, prompt, cancel),
         Provider::Claude => claude::generate_title(model, prompt, cancel),
-        Provider::Antigravity | Provider::Grok => return None,
+        Provider::Antigravity | Provider::Grok | Provider::DeepSeek => return None,
     }
     .ok()?;
     let title = result["title"].as_str()?.trim();
@@ -105,7 +105,7 @@ pub fn generate_commit_message(
                 COMMIT_TIMEOUT,
                 &cancel,
             ),
-            Provider::Antigravity | Provider::Grok => continue,
+            Provider::Antigravity | Provider::Grok | Provider::DeepSeek => continue,
         };
         match result {
             Ok(value) => {

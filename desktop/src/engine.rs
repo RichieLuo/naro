@@ -3,6 +3,7 @@ mod antigravity;
 pub mod attachments;
 mod claude;
 mod codex;
+mod deepseek;
 mod grok;
 mod materials;
 mod operations;
@@ -71,10 +72,11 @@ pub enum Provider {
     Claude,
     Antigravity,
     Grok,
+    DeepSeek,
 }
 
 impl Provider {
-    pub const ALL: [Self; 4] = [Self::Codex, Self::Claude, Self::Antigravity, Self::Grok];
+    pub const ALL: [Self; 5] = [Self::Codex, Self::Claude, Self::Antigravity, Self::Grok, Self::DeepSeek];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -82,7 +84,12 @@ impl Provider {
             Self::Claude => "Claude Code",
             Self::Antigravity => "Antigravity",
             Self::Grok => "Grok Build",
+            Self::DeepSeek => "DeepSeek Harness",
         }
+    }
+
+    pub const fn supports_classification(self) -> bool {
+        !matches!(self, Self::DeepSeek)
     }
 
     pub fn supports_steering(self) -> bool {
@@ -119,6 +126,7 @@ pub fn quota(provider: Provider) -> Result<Quota, String> {
         Provider::Claude => claude::quota(),
         Provider::Antigravity => antigravity::quota(),
         Provider::Grok => grok::quota(),
+        Provider::DeepSeek => Err("DeepSeek Harness 的 ACP 接口未提供账号额度。".into()),
     }
 }
 
@@ -320,6 +328,14 @@ pub enum Role {
     Assistant,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ConversationReference {
+    pub id: String,
+    pub title: String,
+}
+
+pub(crate) const CONVERSATION_REFERENCES_HEADER: &str = "[Naro 会话引用]";
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Message {
     pub role: Role,
@@ -332,6 +348,8 @@ pub struct Message {
         serialize_with = "attachments::serialize_local_file_labels"
     )]
     pub local_files: Vec<attachments::LocalAttachment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conversation_references: Vec<ConversationReference>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
     /// Present on user messages for successfully saved Naro turns.
@@ -354,7 +372,8 @@ const PROJECT_ROOTS_HEADER: &str = "[Naro 项目目录]";
 pub fn strip_handoff_preamble(mut text: &str) -> &str {
     while (text.starts_with("[Naro 跨引擎会话交接]") || text.starts_with("[Naro 跨引擎进展同步]")
         || text.starts_with(ROUTED_TASK_HEADER)
-        || text.starts_with(PROJECT_ROOTS_HEADER))
+        || text.starts_with(PROJECT_ROOTS_HEADER)
+        || text.starts_with(CONVERSATION_REFERENCES_HEADER))
         && let Some((_, rest)) = text.split_once(HANDOFF_USER_MARKER)
     {
         text = rest;
@@ -369,6 +388,7 @@ impl Message {
             text,
             attachments: Vec::new(),
             local_files: Vec::new(),
+            conversation_references: Vec::new(),
             turn_id: None,
             client_message_id: None,
             provider: None,
@@ -454,6 +474,8 @@ pub struct TurnRequest {
     pub prompt: String,
     #[serde(default)]
     pub images: Vec<attachments::ImageUpload>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conversation_reference_ids: Vec<String>,
     #[serde(skip)]
     pub local_files: Vec<attachments::LocalAttachment>,
 }
@@ -473,6 +495,7 @@ pub struct FollowUpInput {
     pub prompt: String,
     pub images: Vec<attachments::ImageAttachment>,
     pub local_files: Vec<attachments::LocalAttachment>,
+    pub conversation_references: Vec<ConversationReference>,
     pub provider: Option<Provider>,
     pub options: Option<ModelOptions>,
 }
@@ -676,6 +699,7 @@ pub fn inventory(provider: Provider) -> Result<Inventory, String> {
         Provider::Claude => claude::inventory(),
         Provider::Antigravity => antigravity::inventory(),
         Provider::Grok => grok::inventory(),
+        Provider::DeepSeek => deepseek::inventory(),
     }?;
     result
         .sessions
@@ -689,6 +713,7 @@ pub fn transcript(session: &Session) -> Result<Transcript, String> {
         Provider::Claude => claude::transcript(session),
         Provider::Antigravity => antigravity::transcript(session),
         Provider::Grok => grok::transcript(session),
+        Provider::DeepSeek => deepseek::transcript(session),
     }
 }
 
@@ -698,6 +723,7 @@ pub fn models(provider: Provider) -> Result<ModelCatalog, String> {
         Provider::Claude => claude::models(),
         Provider::Antigravity => antigravity::models(),
         Provider::Grok => grok::models(),
+        Provider::DeepSeek => deepseek::models(),
     }
 }
 
@@ -710,6 +736,7 @@ pub fn validate_permission_mode(provider: Provider, mode: Option<&str>) -> Resul
                 !mode.is_empty() && mode.len() <= 128 && !mode.chars().any(char::is_control)
             }
             Provider::Grok => grok::permission_mode(mode).is_some(),
+            Provider::DeepSeek => false,
         };
         if !supported {
             return Err("此引擎不支持所选权限模式".into());
@@ -754,6 +781,7 @@ fn run_with_history(
         Provider::Claude => claude::run(request, turn, persist_history),
         Provider::Antigravity => antigravity::run(request, turn),
         Provider::Grok => grok::run(request, turn),
+        Provider::DeepSeek => deepseek::run(request, turn),
     }
 }
 

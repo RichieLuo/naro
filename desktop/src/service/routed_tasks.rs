@@ -164,7 +164,8 @@ impl Service {
                 worker.options.approval_policy = Some("never".into());
             }
             let prompt = routed_task_prompt(&ctx.clean_prompt, task, reports);
-            worker.prompt = store::apply_handoff_to_prompt(history.as_deref(), &prompt);
+            let prompt = store::apply_handoff_to_prompt(history.as_deref(), &prompt);
+            worker.prompt = super::references::with_references(&prompt, &ctx.references).into_owned();
 
             let response = RefCell::new((String::new(), String::new()));
             let reported_model = RefCell::new(None);

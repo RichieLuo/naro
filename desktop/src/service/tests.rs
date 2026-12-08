@@ -327,6 +327,7 @@ fn snapshot() -> Snapshot {
         draft: String::new(),
         work: Work::default(),
         images: vec![],
+        conversation_references: Vec::new(),
         local_files: vec![],
         activity: String::new(),
         turn_elapsed_ms: None,
@@ -381,6 +382,7 @@ pub(super) fn follow_up(id: &str, mode: SendMode) -> FollowUp {
         output: format!("Reply to {id}"),
         work: Work::default(),
         images: vec![],
+        conversation_references: Vec::new(),
         local_files: vec![],
         image_start: 0,
         options: None,
@@ -1056,7 +1058,8 @@ fn helper_run_cannot_use_ordinary_followups_or_persistent_approval_options() {
                 routing_enabled: None,
                 routing_mode: None,
                 routing_group_id: None,
-                images: vec![]
+                images: vec![],
+                conversation_reference_ids: Vec::new(),
             })
             .is_err()
     );
@@ -1525,6 +1528,7 @@ fn run_multi_engine_acceptance(root: &Path) {
             routing_mode: None,
             routing_group_id: None,
             images: vec![],
+            conversation_reference_ids: Vec::new(),
         })
         .unwrap();
     // Duplicate follow-up with same client_message_id must deduplicate!
@@ -1539,6 +1543,7 @@ fn run_multi_engine_acceptance(root: &Path) {
             routing_mode: None,
             routing_group_id: None,
             images: vec![],
+            conversation_reference_ids: Vec::new(),
         })
         .unwrap();
     // Queue another Claude Code turn right after Antigravity!
@@ -1560,6 +1565,7 @@ fn run_multi_engine_acceptance(root: &Path) {
             routing_mode: None,
             routing_group_id: None,
             images: vec![],
+            conversation_reference_ids: Vec::new(),
         })
         .unwrap();
     let snap_queued = run_codex.snapshot();
@@ -1880,6 +1886,7 @@ fn run_multi_engine_acceptance(root: &Path) {
                 routing_mode: None,
                 routing_group_id: None,
                 images: Vec::new(),
+                conversation_reference_ids: Vec::new(),
             })
             .unwrap();
         }
@@ -2037,6 +2044,7 @@ fn run_multi_engine_acceptance(root: &Path) {
             routing_mode: None,
             routing_group_id: None,
             images: Vec::new(),
+            conversation_reference_ids: Vec::new(),
         })
         .unwrap();
     queue_run.approve_option(&approval.id, "accept").unwrap();
@@ -2054,7 +2062,7 @@ fn run_multi_engine_acceptance(root: &Path) {
     let persisted = Service::default();
     assert!(
         persisted
-            .completed_client_message_seq(&queue_conv.id, origin_message_id)
+            .completed_client_message(&queue_conv.id, origin_message_id)
             .unwrap()
             .is_some()
     );
@@ -2251,6 +2259,7 @@ fn saved_history_confirms_only_completed_message_ids() {
                     routing: None,
                     client_message_id: Some(id),
                     user_text: "Same prompt",
+                    conversation_references: &[],
                     local_files: &[],
                     images: &[],
                     assistant_text: "Saved output",
@@ -2315,6 +2324,7 @@ fn naro_store_supports_chinese_english_full_text_search_occurrences_and_cascade_
                 routing: None,
                 client_message_id: Some(uuid::Uuid::new_v4()),
                 user_text: "请帮我排查登录态刷新失败的原因",
+                conversation_references: &[],
                 local_files: &[],
                 images: &[],
                 assistant_text: "已定位到 token 过期窗口计算错误，并修复了 refreshAuthMiddleware。",
@@ -3073,6 +3083,7 @@ fn run_task_routing_acceptance(root: &Path) {
         routing_mode: None,
         routing_group_id: None,
         images: vec![],
+        conversation_reference_ids: Vec::new(),
     })
     .unwrap();
     assert_eq!(run4.snapshot().follow_ups[0].mode, SendMode::Queue);
@@ -3664,6 +3675,7 @@ fn real_engine_task_routing_acceptance() {
         routing_mode: None,
         routing_group_id: None,
         images: vec![],
+        conversation_reference_ids: Vec::new(),
     })
     .unwrap();
     let mut edited_cfg = base_config.clone();

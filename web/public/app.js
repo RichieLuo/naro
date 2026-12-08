@@ -16,6 +16,7 @@ const engines = {
   claude: {label: "Claude Code", short: "Claude", steering: true},
   antigravity: {label: "Antigravity", short: "Antigravity", steering: true},
   grok: {label: "Grok Build", short: "Grok", steering: false},
+  deepseek: {label: "DeepSeek Harness", short: "DeepSeek", steering: false, classification: false},
 };
 const providers = Object.keys(engines);
 let availableEngines = null;
@@ -52,7 +53,7 @@ const emptyView = provider => ({
   provider, targetProvider: provider, targetProviderSelected: false, needsModelReselect: null,
   previewModelChange: false, routingMode: "inherit", routingGroupId: null,
   openPanes: ["chat", "routing"], activePane: "chat", routingSide: null, chatTabScroll: null, routingTabScroll: 0,
-  sessionId: null, data: null, messages: [], warning: "", run: null, busy: false, snapshot: null, lastFinished: null, files: [],
+  sessionId: null, data: null, messages: [], warning: "", run: null, busy: false, snapshot: null, lastFinished: null, files: [], references: [],
   earlierRuns: [], runEpoch: 0,
   model: null, runModel: null, runProvider: null, historyModel: null, effort: null, fast: null, fastModel: null,
   permissionMode: undefined, permissionLoad: null, permissionSaving: false, permissionPersistence: true,
@@ -77,6 +78,9 @@ const projectsOpen = new Map();
 const recoveredWithdrawals = new Map();
 const outgoingMessages = new Map();
 const localConversations = new Map();
+const parkedComposerDrafts = new Map();
+const missingReferences = new Set();
+const maxConversationReferences = 5;
 let running = [];
 const finishedRuns = new Set();
 let attention = new Map();
@@ -126,6 +130,8 @@ const composerSettings = [
   [$("compose-tools"), $("compose-tools-panel")],
 ];
 const directoryDialog = $("draft-directory");
+const referenceDialog = $("conversation-reference-picker");
+let referencePicker = null;
 const picker = $("destination-picker");
 const questionDialog = $("question-dialog");
 const deviceDialog = $("device-dialog");
@@ -754,6 +760,7 @@ async function switchDevice(path, hash) {
     const storeDraft = async draft => ({...draft, files: await storeFiles(draft.files)});
     const state = {session, run, provider: view.provider, target: activeTargetProvider(view),
       cwd: view.cwd, location: view.location, prompt: $("prompt").value, withdrawn: view.editingWithdrawn,
+      references: view.references,
       turnSettings: view.turnSettings, collaborationMode: view.collaborationMode,
       targetProviderSelected: Boolean(view.targetProviderSelected), attentionRun: view.attentionRun, title: view.title};
     if (isNewView(view) || !view.sessionId && !view.run && view.localSession) {
@@ -809,6 +816,7 @@ async function restoreDeviceView() {
       rememberLocalConversation(view, entry, state.cwd, state.location?.startsWith("project:") ? state.location.slice(8) : null);
     }
     view.files = restoreFiles(state.files || []);
+    view.references = state.references || [];
     view.otherDrafts = (state.otherDrafts || []).map(draft => ({...draft, files: restoreFiles(draft.files)}));
     view.editingWithdrawn = Boolean(state.withdrawn);
     if (view.localSession) {
@@ -1006,6 +1014,7 @@ function setPaired(value, name, owned = true, clientId) {
     if (filePreviewDialog.open) filePreviewDialog.close();
     closeAgentOverview();
     if (agentDialog.open) agentDialog.close();
+    if (referenceDialog.open) referenceDialog.close();
     usageUI.onPairedChanged(false);
     chatScroll = null;
     $("quota-details").replaceChildren();
@@ -1019,6 +1028,9 @@ function setPaired(value, name, owned = true, clientId) {
     $("refresh").classList.remove("is-spinning");
     for (const target of new Set([view, ...localConversations.values()])) clearFiles(target);
     localConversations.clear();
+    for (const parked of parkedComposerDrafts.values()) clearFiles(parked);
+    parkedComposerDrafts.clear();
+    missingReferences.clear();
     for (const entry of outgoingMessages.values()) releaseFiles(entry.draft.files);
     outgoingMessages.clear();
     for (const {draft} of recoveredWithdrawals.values()) releaseFiles(draft.files);
@@ -2037,6 +2049,10 @@ function applySessionChange(target, updated) {
   }
   if (!updated) {
     forgetHistory(target);
+    markMissingReference(id);
+    const parked = parkedComposerDrafts.get(id);
+    if (parked) clearFiles(parked);
+    parkedComposerDrafts.delete(id);
     for (const [key, local] of localConversations) {
       if (local.sessionId === id) {
         clearFiles(local);
@@ -2080,7 +2096,7 @@ function rememberLocalConversation(target, entry, directory, projectId) {
   const owners = nativeProjects().filter(project => project.roots.includes(directory));
   const project = projectId || (owners.length === 1 ? owners[0].id : null);
   target.localSession = {
-    title: [...(entry.prompt || entry.draft.files[0]?.file.name || "")].slice(0, 120).join(""),
+    title: [...(entry.prompt || entry.draft.files[0]?.file.name || entry.draft.references?.[0]?.title || "")].slice(0, 120).join(""),
     provider: entry.targetProvider, cwd: directory, project_id: project,
     updated: Math.floor(Date.now() / 1000), editor: "",
   };
@@ -2093,29 +2109,39 @@ function releaseConfirmedLocalConversations(leaving = null) {
   for (const [id, target] of localConversations) {
     if (confirmed.has(target.sessionId)) target.workspaceConfirmed = true;
     if ((target !== view || target === leaving) && !target.sending && !target.withdrawing &&
-        !target.localSession.editor && !target.files.length && !target.otherDrafts.length &&
+        !target.localSession.editor && !target.files.length && !target.references.length && !target.otherDrafts.length &&
         target.workspaceConfirmed) {
       localConversations.delete(id);
     }
   }
 }
 
-function leaveConversation() {
+function leaveConversation(preserveDraft = false) {
   closeDraftDirectory();
+  if (referenceDialog.open) referenceDialog.close();
   rememberVisibleRun(view);
   stopWatchingRun();
   if (localConversations.has(view.draftId)) {
     view.localSession.editor = $("prompt").value;
     releaseConfirmedLocalConversations(view);
+  } else if (view.sessionId && !missingReferences.has(view.sessionId) &&
+    (preserveDraft || view.references.length || view.otherDrafts.some(draft => draft.references?.length))) {
+    const text = $("prompt").value;
+    if (text.trim() || view.files.length || view.references.length || view.otherDrafts.length) {
+      parkedComposerDrafts.set(view.sessionId, {
+        text, files: view.files, references: view.references, otherDrafts: view.otherDrafts,
+        withdrawn: view.editingWithdrawn,
+      });
+    }
   } else {
     clearFiles(view);
   }
 }
 
-function openLocalConversation(target, task = null, session = null) {
+function openLocalConversation(target, task = null, session = null, preserveDraft = false) {
   closeComposerSettings();
   if (view !== target) {
-    leaveConversation();
+    leaveConversation(preserveDraft);
     view = target;
     provider = target.provider;
     $("prompt").value = target.localSession.editor;
@@ -2134,11 +2160,11 @@ function openLocalConversation(target, task = null, session = null) {
   return history;
 }
 
-async function openSession(session, task = null) {
+async function openSession(session, task = null, preserveDraft = false) {
   const local = [...localConversations.values()].find(target => target.sessionId === session.id);
-  if (local) return openLocalConversation(local, task, session);
+  if (local) return openLocalConversation(local, task, session, preserveDraft);
   closeComposerSettings();
-  leaveConversation();
+  leaveConversation(preserveDraft);
   provider = session.provider;
   if (finishedRuns.has(task?.id)) task = null;
   const routingMode = session.routing_mode || (session.routing_enabled ? "group" : "inherit");
@@ -2150,7 +2176,15 @@ async function openSession(session, task = null) {
   restoreRecentHistory(target);
   restoreSessionSpeed(target);
   restorePermissionMode(target);
-  $("prompt").value = "";
+  const parked = parkedComposerDrafts.get(session.id);
+  if (parked) {
+    parkedComposerDrafts.delete(session.id);
+    target.files = parked.files;
+    target.references = parked.references;
+    target.otherDrafts = parked.otherDrafts;
+    target.editingWithdrawn = parked.withdrawn;
+  }
+  $("prompt").value = parked?.text || "";
   notice(composerNotice, "");
   drawer(false);
   const history = openSessionHistory(target);
@@ -2447,7 +2481,7 @@ function renderHeader() {
   if (typeof syncGitCwd === "function") syncGitCwd();
 }
 
-function message(role, text, {rendered, work, key, running = false, attachments, local_files: localFiles, delivery,
+function message(role, text, {rendered, work, key, running = false, attachments, local_files: localFiles, conversation_references: references, delivery,
   includeNotes = true, relatedAgents, streamingText = false} = {},
   row = element("article", "", "message " + role)) {
   const parts = [];
@@ -2457,6 +2491,7 @@ function message(role, text, {rendered, work, key, running = false, attachments,
     const bubbleDelivery = sending ? null : delivery;
     if (attachments?.length) parts.push(["images", attachments, () => sentImages(attachments)]);
     if (localFiles?.length) parts.push(["files", localFiles, () => sentFiles(localFiles)]);
+    if (references?.length) parts.push(["references", [references, language], () => sentReferences(references)]);
     if (display || bubbleDelivery) {
       parts.push(["bubble", [display, bubbleDelivery], () => {
         const bubble = element("div", "", "message-bubble");
@@ -2612,6 +2647,10 @@ function visibleWorkStep(step) {
   return Boolean(step.text) || step.status === "running";
 }
 
+function workBottomDistance(list) {
+  return list.scrollHeight - list.clientHeight - list.scrollTop;
+}
+
 function workSteps(steps, html, key, running, previous) {
   const current = steps.findLast(step => step.status === "running");
   const onlyCommands = steps.every(step => step.kind === "command");
@@ -2620,17 +2659,34 @@ function workSteps(steps, html, key, running, previous) {
   const panel = previous || disclosure("turn-work", key + ":work", "", false);
   const summary = panel.firstElementChild;
   const list = previous ? panel.querySelector(".turn-steps") : element("ol", "", "turn-steps");
+  const followThinking = Boolean(current && thinkingWorkStep(current));
   const height = list.scrollHeight;
-  const follow = !previous || height - list.scrollTop - list.clientHeight < 16;
+  const distance = workBottomDistance(list);
+  const jump = previous ? panel.querySelector(".work-scroll-to-bottom") : button("", "work-scroll-to-bottom", () => {
+    list.scrollTop = list.scrollHeight;
+  });
+  const updateJump = () => {
+    jump.hidden = panel.dataset.followThinking !== "true" || !panel.open || workBottomDistance(list) <= 1;
+  };
   if (!previous) {
-    panel.append(list);
+    const body = element("div", "", "work-steps-body");
+    body.append(list, jump);
+    panel.append(body);
     summary.append(element("span", "", "work-label"), element("span", "", "work-count"));
     summary.addEventListener("click", () => {
       if (narrowLayout.matches && !panel.open) view.followLatest = false;
     });
+    list.addEventListener("scroll", updateJump);
+    panel.addEventListener("toggle", () => {
+      if (panel.open && panel.dataset.followThinking === "true") list.scrollTop = list.scrollHeight;
+      updateJump();
+    });
   }
   setText(summary.querySelector(".work-label"), t(label));
   panel.dataset.state = current ? "running" : "idle";
+  panel.dataset.followThinking = String(followThinking);
+  jump.title = t("回到底部");
+  jump.setAttribute("aria-label", jump.title);
   const count = summary.querySelector(".work-count");
   count.hidden = steps.length < 2;
   setText(count, count.hidden ? "" : t("{count} 项", {count: steps.length}));
@@ -2651,13 +2707,15 @@ function workSteps(steps, html, key, running, previous) {
     item.replaceChildren(...parts);
     return item;
   }]));
-  if (running && !narrowLayout.matches && panel.open && follow) {
+  const follow = followThinking ? distance <= 1 : running && !narrowLayout.matches && distance < 16;
+  if (panel.open && follow) {
     if (list.isConnected) {
       if (list.scrollHeight !== height) list.scrollTop = list.scrollHeight;
     } else requestAnimationFrame(() => {
       if (list.isConnected && panel.open) list.scrollTop = list.scrollHeight;
     });
   }
+  updateJump();
   return panel;
 }
 
@@ -2998,7 +3056,7 @@ function liveReplyRows(snap, sent, outgoing, catalog, timeline) {
       if (routingRow) rows.push(routingRow);
     }
     const local = !id && failedStart ? outgoingPrompt(failedStart) : null;
-    rows.push([runPromptKey(snap.id, entry), [entry.prompt, entry.images, entry.image_start, entry.local_files, local], row =>
+    rows.push([runPromptKey(snap.id, entry), [entry.prompt, entry.images, entry.image_start, entry.local_files, entry.conversation_references, local], row =>
       local ? message("user", failedStart.prompt, local, row) : runPrompt(snap.id, entry, row)]);
     for (const step of notes.get(id) || []) {
       rows.push([`${key}:note:${step.id}`, step.text, () => markup(step.text)]);
@@ -3062,7 +3120,7 @@ function renderPendingMessages(snap, pending) {
   const rows = pending.map(entry => {
     const key = `${snap.id}:${entry.id}`;
     const entryEngine = entry.provider || activeEngine;
-    const entryCanSteer = canSteer && entryEngine === activeEngine;
+    const entryCanSteer = canSteer && entryEngine === activeEngine && !entry.conversation_references?.length;
     return [key, [entry, running, entryCanSteer, view.sending, view.withdrawing], () => {
       const row = element("li", "", "queue-row");
       const content = element("div", "", "queue-content");
@@ -3074,6 +3132,7 @@ function renderPendingMessages(snap, pending) {
       content.append(preview, status);
       const attachments = runAttachments(snap.id, entry);
       if (attachments?.length) content.append(sentImages(attachments));
+      if (entry.conversation_references?.length) content.append(sentReferences(entry.conversation_references));
       row.append(content);
       if (running) {
         const actions = element("div", "", "queue-actions");
@@ -3109,7 +3168,7 @@ async function withdrawQueued(runId, messageId) {
       return {file, preview: URL.createObjectURL(file), normalized: true};
     });
     const draft = {
-      prompt: result.prompt, files, withdrawn: true,
+      prompt: result.prompt, files, references: result.conversation_references || [], withdrawn: true,
       provider: result.provider || null, options: result.options || null,
     };
     const submitted = outgoingFor(target).find(entry => entry.runId === runId && entry.serverId === messageId);
@@ -3184,6 +3243,98 @@ function sentFiles(files) {
   return list;
 }
 
+function sentReferences(references) {
+  const list = element("div", "", "sent-files");
+  for (const reference of references) {
+    const link = button("", "sent-file conversation-reference-link", () => openReferencedConversation(reference, link));
+    link.dataset.referenceId = reference.id;
+    link.disabled = missingReferences.has(reference.id);
+    link.title = link.disabled ? t("引用的会话已删除或不可用。") : reference.title;
+    link.setAttribute("aria-label", t("打开引用的会话 {name}", {name: reference.title}));
+    link.append(element("span", reference.title, "sent-file-name"), element("span", "↗", "reference-arrow"));
+    link.lastElementChild.setAttribute("aria-hidden", "true");
+    list.append(link);
+  }
+  return list;
+}
+
+function markMissingReference(id) {
+  missingReferences.add(id);
+  for (const link of document.querySelectorAll(".conversation-reference-link")) {
+    if (link.dataset.referenceId === id) {
+      link.disabled = true;
+      link.title = t("引用的会话已删除或不可用。");
+    }
+  }
+}
+
+async function openReferencedConversation(reference, link) {
+  const source = view;
+  link.disabled = true;
+  try {
+    const result = await api("/conversation-references/" + encodeURIComponent(reference.id));
+    if (view !== source || !paired) return;
+    const target = normalizeConversation(result);
+    if (target.id !== reference.id) throw new Error(t("引用的会话已删除或不可用。"));
+    if (target.id !== source.sessionId) {
+      await openSession(target, running.find(run => convIdOf(run) === target.id), true);
+    }
+  } catch (problem) {
+    if (problem.status === 404 || problem.status === 410) markMissingReference(reference.id);
+    if (view === source) notice(composerNotice,
+      missingReferences.has(reference.id) ? "引用的会话已删除或不可用。" : problem.message);
+  } finally {
+    link.disabled = missingReferences.has(reference.id);
+  }
+}
+
+function renderReferencePicker() {
+  if (!referencePicker?.items) return;
+  const target = referencePicker.target;
+  const query = $("conversation-reference-search").value.trim().toLowerCase();
+  const candidates = referencePicker.items.filter(item => item.id !== target.sessionId &&
+    !target.references.some(reference => reference.id === item.id) &&
+    [item.title, item.project].some(text => text?.toLowerCase().includes(query)));
+  notice($("conversation-reference-status"), candidates.length ? "" : "没有可引用的会话");
+  $("conversation-reference-results").replaceChildren(...candidates.map(item => {
+    const row = element("li");
+    const pick = button("", "reference-picker-row", () => {
+      if (view !== target || target.references.length >= maxConversationReferences) return;
+      target.references.push({id: item.id, title: item.title});
+      referenceDialog.close();
+      renderDraftFiles();
+      renderControls();
+      $("prompt").focus({preventScroll: true});
+    });
+    const label = element("span", "", "reference-result-label");
+    label.append(element("strong", item.title), element("small", item.project));
+    setProviderLogo(pick, item.provider);
+    pick.append(label);
+    row.append(pick);
+    return row;
+  }));
+}
+
+async function openReferencePicker() {
+  closeComposerSettings(true);
+  const state = {target: view, items: null};
+  referencePicker = state;
+  $("conversation-reference-search").value = "";
+  $("conversation-reference-results").replaceChildren();
+  notice($("conversation-reference-status"), "正在加载会话…");
+  referenceDialog.showModal();
+  try {
+    const items = await api("/conversation-references");
+    if (referencePicker !== state || !referenceDialog.open || view !== state.target) return;
+    state.items = Array.isArray(items?.items) ? items.items : [];
+    renderReferencePicker();
+  } catch (problem) {
+    if (referencePicker === state && referenceDialog.open) {
+      notice($("conversation-reference-status"), problem.status === 404 ? "电脑端版本暂不支持引用会话。" : problem.message);
+    }
+  }
+}
+
 function runAttachments(id, entry) {
   const path = "/api/runs/" + encodeURIComponent(id) + "/images/";
   return entry.images?.map((name, index) => ({name, url: path + ((entry.image_start || 0) + index)}));
@@ -3197,7 +3348,8 @@ function runPrompt(id, entry, row, delivery) {
   if (!delivery && entry.id === id && !convIdOf(entry) && entry.status === "failed") {
     delivery = {label: "发送失败", error: entry.error};
   }
-  return message("user", entry.prompt, {attachments: runAttachments(id, entry), local_files: entry.local_files, delivery}, row);
+  return message("user", entry.prompt, {attachments: runAttachments(id, entry), local_files: entry.local_files,
+    conversation_references: entry.conversation_references, delivery}, row);
 }
 
 function outgoingFor(target) {
@@ -3214,6 +3366,7 @@ function outgoingPrompt(entry) {
   const actionable = entry.label && entry.label !== "发送中";
   return {
     attachments: entry.draft.files.map(({file, preview}) => ({name: file.name, url: preview})),
+    conversation_references: entry.draft.references,
     delivery: {
       label: entry.label, error: entry.error,
       retryId: actionable ? entry.id : null,
@@ -3243,7 +3396,8 @@ async function retryOutgoing(id) {
   const targetProvider = entry.targetProvider || activeTargetProvider(target);
   const activeRunProvider = activeRunProviderOf(target);
   const routingActive = routingUI?.resolveSessionRouting(target.routingMode, target.routingGroupId)?.active ?? false;
-  const mode = activeRun && !routingActive && targetProvider === activeRunProvider && engines[targetProvider]?.steering && !entry.draft.withdrawn
+  const mode = activeRun && !routingActive && targetProvider === activeRunProvider && engines[targetProvider]?.steering &&
+    !entry.draft.withdrawn && !entry.draft.references?.length
     ? sendMode : "queue";
   const catalog = models.get(targetProvider);
   const options = {...(entry.options || {})};
@@ -3283,6 +3437,7 @@ async function retryOutgoing(id) {
     const run = activeRun
       ? await api("/runs/" + activeRun + "/messages", {
         mode, provider: targetProvider, prompt: entry.prompt, images,
+        conversation_reference_ids: entry.draft.references?.map(reference => reference.id),
         client_message_id: entry.id, options: mode === "queue" ? options : undefined,
         routing_mode: target.routingMode || "inherit",
         routing_group_id: target.routingGroupId || null,
@@ -3295,6 +3450,7 @@ async function retryOutgoing(id) {
         routing_group_id: target.routingGroupId || null,
         ...options,
         cwd: directory, project_id: projectId, prompt: entry.prompt, images,
+        conversation_reference_ids: entry.draft.references?.map(reference => reference.id),
         ...(entry.turnConfiguration || {}),
       });
     entry.accepted = true;
@@ -3336,10 +3492,12 @@ function legacyFollowUp(entry, entries, claimed) {
   if (!entry.accepted || entry.serverId) return null;
   const names = entry.draft.files.map(({file}) => [...file.name.split(/[\\/]/).at(-1).replace(/[\u0000-\u001f\u007f-\u009f]/g, "")]
     .slice(0, 160).join("").trim() || "image");
-  const prompt = entry.prompt || "请查看所附图片。";
+  const prompt = entry.prompt || (names.length ? "请查看所附图片。" : "已引用其他会话。");
   const matching = entries.filter(record => !record.client_message_id && !claimed.has(record.id) &&
     !entry.previousIds.has(record.id) && record.mode === entry.mode && record.prompt === prompt &&
-    JSON.stringify(record.images || []) === JSON.stringify(names));
+    JSON.stringify(record.images || []) === JSON.stringify(names) &&
+    JSON.stringify((record.conversation_references || []).map(reference => reference.id)) ===
+    JSON.stringify((entry.draft.references || []).map(reference => reference.id)));
   return matching.length === 1 ? matching[0] : null;
 }
 
@@ -3388,10 +3546,10 @@ function reconcileOutgoing(target, snap) {
 
 function showDraft(draft) {
   const editor = $("prompt");
-  if (editor.value.trim() || view.files.length) {
+  if (editor.value.trim() || view.files.length || view.references.length) {
     const model = selectedModel(view);
     view.otherDrafts.push({
-      prompt: editor.value, files: view.files, withdrawn: view.editingWithdrawn,
+      prompt: editor.value, files: view.files, references: view.references, withdrawn: view.editingWithdrawn,
       provider: activeTargetProvider(view),
       options: {model, reasoning_effort: selectedEffort(view, model), fast_mode: selectedFast(view, model), collaboration_mode: null},
       turnSettings: new Map([...view.turnSettings || []].map(([key, value]) => [key, {...value}])),
@@ -3399,6 +3557,7 @@ function showDraft(draft) {
   }
   editor.value = draft.prompt;
   view.files = draft.files;
+  view.references = draft.references || [];
   view.editingWithdrawn = draft.withdrawn;
   view.turnSettings = draft.turnSettings || new Map();
   if (draft.provider && engines[draft.provider]) {
@@ -3442,6 +3601,7 @@ function releaseFiles(files) {
 function clearFiles(target) {
   releaseFiles(target.files);
   target.files = [];
+  target.references = [];
   for (const draft of target.otherDrafts) releaseFiles(draft.files);
   target.otherDrafts = [];
 }
@@ -3471,8 +3631,9 @@ function addImages(files) {
 function renderDraftFiles() {
   const area = $("draft-files");
   const files = view.sending ? [] : view.files;
-  area.hidden = !files.length;
-  renderList(area, files.map(entry => [entry.preview, null, () => {
+  const references = view.sending ? [] : view.references;
+  area.hidden = !files.length && !references.length;
+  const rows = files.map(entry => [entry.preview, null, () => {
     const node = element("div", "", "draft-file");
     const img = new Image();
     img.src = entry.preview;
@@ -3487,7 +3648,23 @@ function renderDraftFiles() {
     remove.setAttribute("aria-label", t("移除 {name}", {name: entry.file.name}));
     node.append(img, element("span",entry.file.name),remove);
     return node;
-  }]));
+  }]);
+  for (const reference of references) {
+    rows.push(["reference:" + reference.id, language, () => {
+      const node = element("div", "", "draft-file draft-reference");
+      node.title = reference.title;
+      const remove = button("×", "icon", () => {
+        if (view.sending) return;
+        view.references = view.references.filter(item => item.id !== reference.id);
+        renderDraftFiles();
+        renderControls();
+      });
+      remove.setAttribute("aria-label", t("移除 {name}", {name: reference.title}));
+      node.append(element("span", reference.title), remove);
+      return node;
+    }]);
+  }
+  renderList(area, rows);
 }
 
 function upload(entry) {
@@ -3512,7 +3689,7 @@ function renderControls() {
   const hasProject = view.sessionId || view.localSession?.cwd || hasDraftDirectory();
   const active = view.busy && Boolean(view.run);
   const draft = $("prompt").value;
-  const hasDraft = Boolean(draft.trim() || view.files.length);
+  const hasDraft = Boolean(draft.trim() || view.files.length || view.references.length);
   const canSend = hasDraft && (active || hasProject || isNew) && !view.permissionLoad && !view.permissionSaving && !sessionPending.has(sessionKey(view));
   const showStop = active && !hasDraft && !sending;
   const action = $("compose-action");
@@ -3531,9 +3708,9 @@ function renderControls() {
   $("switch-draft").hidden = !view.otherDrafts.length;
   $("switch-draft").disabled = view.sending || Boolean(view.withdrawing);
   const imagesDisabled = view.sending || view.files.length >= 4;
-  $("add-images").disabled = $("draft-add-images").disabled = imagesDisabled;
-  $("add-images").hidden = isNew;
-  $("compose-tools").hidden = !isNew;
+  $("draft-add-images").disabled = imagesDisabled;
+  $("open-draft-directory").hidden = !isNew;
+  $("draft-add-reference").disabled = sending || view.references.length >= maxConversationReferences;
   $("project-select").disabled = view.busy;
   $("project-root").disabled = view.busy;
   $("directory").disabled = view.busy;
@@ -3581,7 +3758,8 @@ async function send() {
   const activeRun = target.run;
   const activeRunProvider = activeRunProviderOf(target);
   const routingActive = routingUI?.resolveSessionRouting(target.routingMode, target.routingGroupId)?.active ?? false;
-  const mode = activeRun && !routingActive && targetProvider === activeRunProvider && engines[targetProvider].steering && !target.editingWithdrawn
+  const mode = activeRun && !routingActive && targetProvider === activeRunProvider && engines[targetProvider].steering &&
+    !target.editingWithdrawn && !target.references.length
     ? sendMode : "queue";
   const catalog = models.get(targetProvider);
   const defaultPermission = targetProvider === "codex" ? catalog?.default_permission_mode : null;
@@ -3609,7 +3787,7 @@ async function send() {
     historyLength: target.historyLoaded ? target.messages.length : null,
     previousIds: new Set(target.snapshot?.follow_ups?.map(message => message.id)),
     draft: {
-      prompt: editor.value, files: target.files, withdrawn: target.editingWithdrawn,
+      prompt: editor.value, files: target.files, references: target.references, withdrawn: target.editingWithdrawn,
       provider: targetProvider, options: {...options},
       turnSettings: new Map([...target.turnSettings].map(([key, value]) => [key, {...value}])),
     },
@@ -3624,6 +3802,7 @@ async function send() {
   }
   editor.value = "";
   target.files = [];
+  target.references = [];
   target.editingWithdrawn = false;
   target.followLatest = true;
   renderHeader();
@@ -3642,6 +3821,7 @@ async function send() {
     const run = activeRun
       ? await api("/runs/" + activeRun + "/messages", {
         mode, provider: targetProvider, prompt, images,
+        conversation_reference_ids: entry.draft.references.map(reference => reference.id),
         client_message_id: entry.id, options: mode === "queue" ? options : undefined,
         routing_mode: target.routingMode || "inherit",
         routing_group_id: target.routingGroupId || null,
@@ -3654,6 +3834,7 @@ async function send() {
         routing_group_id: target.routingGroupId || null,
         ...options,
         cwd: directory, project_id: projectId, prompt, images,
+        conversation_reference_ids: entry.draft.references.map(reference => reference.id),
         ...turnConfiguration,
       });
     entry.accepted = true;
@@ -3669,7 +3850,9 @@ async function send() {
     if (!activeRun && paired && outgoingMessages.has(entry.id)) {
       showSubmittedRun(entry, run, options.model);
     }
-    if (view === target && !editor.value.trim() && target.otherDrafts.length) showDraft(target.otherDrafts.shift());
+    if (view === target && !editor.value.trim() && !target.files.length && !target.references.length && target.otherDrafts.length) {
+      showDraft(target.otherDrafts.shift());
+    }
   } catch (problem) {
     if (outgoingMessages.has(entry.id) && !entry.serverId && (!entry.runId || activeRun)) {
       const uncertain = requested && (!problem.status || problem.status === 502 || problem.status === 504);
@@ -4630,11 +4813,13 @@ $("composer").addEventListener("submit", event => {
 $("compose-action").addEventListener("click", event => {
   if (event.currentTarget.type === "button") stop();
 });
-$("add-images").addEventListener("click", () => $("image-files").click());
 $("draft-add-images").addEventListener("click", () => {
   closeComposerSettings(true);
   $("image-files").click();
 });
+$("draft-add-reference").addEventListener("click", openReferencePicker);
+$("conversation-reference-close").addEventListener("click", () => referenceDialog.close());
+$("conversation-reference-search").addEventListener("input", renderReferencePicker);
 $("open-draft-directory").addEventListener("click", openDraftDirectory);
 $("draft-directory-close").addEventListener("click", closeDraftDirectory);
 $("switch-draft").addEventListener("click", () => {

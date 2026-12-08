@@ -231,6 +231,28 @@ fun ConversationScreen(
         }
         var panel by remember { mutableStateOf("") }
         var sheet by remember { mutableStateOf("") }
+        var referenceToOpen by remember { mutableStateOf<String?>(null) }
+        val unavailableReferences = remember { mutableStateListOf<String>() }
+        LaunchedEffect(referenceToOpen) {
+            val id = referenceToOpen ?: return@LaunchedEffect
+            try {
+                val target = SideSession.from(api.get("/api/conversation-references/${segmentChat(id)}"))?.target
+                if (target?.id == id) latestSession(target)
+                else {
+                    unavailableReferences += id
+                    state.notice = unavailableConversationReference
+                }
+            } catch (error: Exception) {
+                if (error is NaroHttpError && error.status in listOf(404, 410)) {
+                    unavailableReferences += id
+                    state.notice = unavailableConversationReference
+                } else {
+                    state.notice = chatFailure(error)
+                }
+            } finally {
+                if (referenceToOpen == id) referenceToOpen = null
+            }
+        }
         var gallery by remember { mutableStateOf<Pair<List<ChatImage>, Int>?>(null) }
         val focus = LocalFocusManager.current
         val list = rememberLazyListState()
@@ -464,7 +486,7 @@ fun ConversationScreen(
                     ) {
                         item(key = "run-status") {
                             Column(Modifier.fillMaxWidth().heightIn(min = 1.dp)) {
-                                ChatRunStatus(state, sendMode, { show(it) })
+                                ChatRunStatus(state, sendMode, { show(it) }, unavailableReferences) { referenceToOpen = it.id }
                                 if (state.previewModelChange) {
                                     ChatTurnModel(state.provider, state.selectedModel)
                                         .changeFrom(recordedModel, state.catalogs)?.let { ChatModelChangeNotice(it) }
@@ -497,6 +519,8 @@ fun ConversationScreen(
                                         state.outgoing.removeAll { it.id == failed.id }
                                         state.restoreDraft(failed.draft)
                                     },
+                                    unavailableReferences = unavailableReferences,
+                                    onReference = { referenceToOpen = it.id },
                                 )
                             }
                         }
@@ -580,6 +604,25 @@ fun ConversationScreen(
                         { image -> gallery = state.images.toList() to state.images.indexOf(image) },
                         { state.images.remove(it) },
                     )
+                if (state.references.isNotEmpty()) {
+                    Row(
+                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        state.references.forEach { reference ->
+                            Row(
+                                Modifier.clip(RoundedCornerShape(10.dp)).background(palette.soft)
+                                    .padding(start = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                ChatLabel(reference.title, 13, modifier = Modifier.widthIn(max = 165.dp), lines = 1)
+                                ChatGlyph("close", tr("移除 {name}").replace("{name}", reference.title)) {
+                                    state.references.remove(reference)
+                                }
+                            }
+                        }
+                    }
+                }
                 Box(
                     Modifier.fillMaxWidth()
                         .padding(start = 8.dp, end = 8.dp, top = 12.dp, bottom = 11.dp)
@@ -647,6 +690,15 @@ fun ConversationScreen(
                                     },
                                 )
                             }
+                            DropdownMenuItem(
+                                text = { ChatLabel(tr("引用会话")) },
+                                enabled = !state.sending && state.references.size < maxConversationReferences,
+                                onClick = {
+                                    attach = false
+                                    panel = ""
+                                    show("references")
+                                },
+                            )
                         }
                     }
                     if (state.catalog.rows("permission_modes").isNotEmpty()) {
@@ -726,8 +778,7 @@ fun ConversationScreen(
                         )
                     }
                     Spacer(Modifier.width(5.dp))
-                    val stop =
-                        state.run.isNotBlank() && state.draft.isBlank() && state.images.isEmpty()
+                    val stop = state.run.isNotBlank() && !state.hasDraft
                     val chooseDestination = state.fresh && state.localCreatedAt == 0L && state.needsWorkingDirectory
                     val active = if (stop) !state.acting else state.canSend || (chooseDestination && state.canSubmitDraft)
                     val label =
@@ -735,7 +786,7 @@ fun ConversationScreen(
                             if (stop) "停止回复"
                             else if (state.run.isBlank()) "发送"
                             else if (
-                                sendMode == "steer" && state.provider != "grok" &&
+                                sendMode == "steer" && state.references.isEmpty() && supportsSteering(state.provider) &&
                                     state.provider ==
                                         state.snapshot.s("provider").ifBlank {
                                             state.snapshot.s("active_provider")
@@ -786,6 +837,10 @@ fun ConversationScreen(
             }
         }
         when (sheet) {
+            "references" -> ChatReferencePicker(state, dismiss = { sheet = "" }) { reference ->
+                if (state.references.size < maxConversationReferences) state.references += reference
+                sheet = ""
+            }
             "destination" -> ChatDestination(state) { sheet = "" }
             "setup" -> ChatSetup(state) { sheet = "" }
             "question" -> ChatQuestion(state) { sheet = "" }

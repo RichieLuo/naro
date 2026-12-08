@@ -48,6 +48,7 @@ pub fn session_action(session: &Session, action: &SessionAction) -> Result<Value
         Provider::Claude => claude::session_action(session, action),
         Provider::Antigravity => Err("Antigravity ACP 1.5.18 does not advertise this session control; no local history was modified".into()),
         Provider::Grok => Err("Grok Build 不支持此原生会话操作。".into()),
+        Provider::DeepSeek => Err("DeepSeek Harness 的 ACP 接口未提供会话修改操作。".into()),
     }
 }
 

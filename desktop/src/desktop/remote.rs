@@ -2,7 +2,7 @@ use super::{HistoryError, SendFailure};
 pub(super) use crate::web::REMOTE_FILE_ACCESS_DENIED;
 use crate::{
     engine::{
-        CodexQuotaResetOutcome, CollaborationMode, Message, Model, ModelCatalog, ModelOptions,
+        CodexQuotaResetOutcome, CollaborationMode, ConversationReference, FollowUpInput, Message, Model, ModelCatalog, ModelOptions,
         PermissionChoice, Provider, QuestionAnswers, Quota, Transcript, TurnRequest,
         attachments::{
             HistoryImage, ImageAttachment, ImageUpload, MAX_IMAGE_SOURCE_BYTES, UserAttachment,
@@ -16,8 +16,8 @@ use crate::{
         Activity, AttentionRead, ConversationOccurrencesResponse, ConversationPatch,
         ConversationSearchResponse, ConversationSearchScope, FollowUpRequest, NaroConversation,
         NaroProject,
-        PermissionTarget, ProjectPatch, RunSummary, SendMode, SessionAttention, Snapshot,
-        WorkspaceSnapshot,
+        PermissionTarget, ProjectPatch, RunSummary, SessionAttention, Snapshot,
+        WorkspaceSnapshot, references::{ReferenceCandidate, ReferenceCandidates},
     },
     web,
 };
@@ -366,6 +366,25 @@ impl RemoteClient {
             self.get(&["workspace"])
                 .query(&[("archived", include_archived)]),
         )?)
+    }
+
+    pub fn reference_candidates(&self) -> Result<Vec<ReferenceCandidate>, String> {
+        let response = self.get(&["conversation-references"]).send()
+            .map_err(|_| CONNECTION_ERROR.to_owned())?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Err("电脑端版本暂不支持引用会话。".into());
+        }
+        let candidates: ReferenceCandidates = read_json(check_response(response)?)?;
+        Ok(candidates.items)
+    }
+
+    pub fn reference_target(&self, id: &str) -> Result<Option<NaroConversation>, String> {
+        let response = self.get(&["conversation-references", id]).send()
+            .map_err(|_| CONNECTION_ERROR.to_owned())?;
+        if matches!(response.status(), StatusCode::NOT_FOUND | StatusCode::GONE) {
+            return Ok(None);
+        }
+        read_json(check_response(response)?).map(Some)
     }
 
     pub fn ensure_project(
@@ -794,31 +813,13 @@ impl RemoteClient {
             .map_err(SendFailure::unconfirmed)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn follow_up(
         &self,
         id: &str,
-        mode: SendMode,
-        provider: Option<Provider>,
-        prompt: String,
+        mut request: FollowUpRequest,
         images: Vec<ImageAttachment>,
-        options: Option<ModelOptions>,
-        routing_enabled: Option<bool>,
-        routing_mode: Option<crate::routing::SessionRoutingMode>,
-        routing_group_id: Option<String>,
-        client_message_id: Option<uuid::Uuid>,
     ) -> Result<(), SendFailure> {
-        let request = FollowUpRequest {
-            client_message_id,
-            mode,
-            provider,
-            prompt,
-            options,
-            routing_enabled,
-            routing_mode,
-            routing_group_id,
-            images: image_uploads(images),
-        };
+        request.images = image_uploads(images);
         self.post_message(
             &["runs", id, "messages"],
             &request,
@@ -875,21 +876,11 @@ impl RemoteClient {
         &self,
         id: &str,
         message_id: &str,
-    ) -> Result<
-        (
-            String,
-            Vec<ImageAttachment>,
-            Option<Provider>,
-            Option<ModelOptions>,
-        ),
-        String,
-    > {
+    ) -> Result<FollowUpInput, String> {
         let draft: WithdrawnMessage = read_json(self.post(
             &["runs", id, "messages", message_id, "withdraw"],
             &json!({}),
         )?)?;
-        let provider = draft.provider;
-        let options = draft.options;
         let uploads = draft
             .images
             .into_iter()
@@ -900,7 +891,15 @@ impl RemoteClient {
             })
             .collect();
         let images = decode_uploads(uploads).map_err(|error| error.to_string())?;
-        Ok((draft.prompt, images, provider, options))
+        Ok(FollowUpInput {
+            id: message_id.to_owned(),
+            prompt: draft.prompt,
+            images,
+            local_files: Vec::new(),
+            conversation_references: draft.conversation_references,
+            provider: draft.provider,
+            options: draft.options,
+        })
     }
 
     pub fn image(&self, run_id: &str, index: usize) -> Result<Vec<u8>, String> {
@@ -1081,6 +1080,7 @@ fn provider_name(provider: Provider) -> &'static str {
         Provider::Claude => "claude",
         Provider::Antigravity => "antigravity",
         Provider::Grok => "grok",
+        Provider::DeepSeek => "deepseek",
     }
 }
 
@@ -1430,6 +1430,8 @@ impl From<LiveSnapshot> for Snapshot {
 struct WithdrawnMessage {
     prompt: String,
     images: Vec<WithdrawnImage>,
+    #[serde(default)]
+    conversation_references: Vec<ConversationReference>,
     #[serde(default)]
     provider: Option<Provider>,
     #[serde(default)]

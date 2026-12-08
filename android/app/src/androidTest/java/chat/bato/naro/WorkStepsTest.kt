@@ -76,6 +76,7 @@ class WorkStepsTest {
         screen.waitForIdle()
         val scroll = body.fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange]
         assertTrue(scroll.value() > 0f)
+        screen.onNodeWithContentDescription("回到底部").assertDoesNotExist()
         screen.onNodeWithText("Last command").performScrollTo().assertIsDisplayed()
         screen.runOnIdle { turn.value = message("complete") }
         screen.onNodeWithText("工作过程").assertIsDisplayed()
@@ -88,5 +89,68 @@ class WorkStepsTest {
         screen.onNodeWithText("Brief thought").assertIsDisplayed()
         val bounds = body.getUnclippedBoundsInRoot()
         assertTrue(bounds.bottom - bounds.top < 200.dp)
+    }
+
+    @Test
+    fun runningThinkingFollowsNewContentOnlyAtTheBottom() {
+        val context = screen.activity
+        val state = ChatState(
+            NaroApi(PairingLink.parse("http://127.0.0.1:18900")!!, PairingVault(context), { null }),
+            context,
+            null,
+        )
+        fun thinking(count: Int, status: String = "running") = ChatTurn(
+            "assistant",
+            "",
+            chatJson("work" to chatJson("steps" to JSONArray(listOf(chatJson(
+                "id" to "thought",
+                "kind" to "reasoning",
+                "status" to status,
+                "text" to (1..count).joinToString("\n\n") { "Thinking line $it" },
+            ))))),
+        )
+        val turn = mutableStateOf(thinking(24))
+        screen.runOnUiThread {
+            context.setContent {
+                NaroAppearance(Preferences(context)) {
+                    ChatMessage(state, turn.value, "", {}, {}, {}, {})
+                }
+            }
+        }
+        val header = screen.onNodeWithText("正在思考")
+        val body = screen.onNode(hasScrollAction())
+        val jump = screen.onNodeWithContentDescription("回到底部")
+        fun position() = body.fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange]
+        fun assertBottom() {
+            val axis = position()
+            assertEquals(axis.maxValue(), axis.value(), 1f)
+            jump.assertDoesNotExist()
+        }
+        body.assertDoesNotExist()
+        header.performClick()
+        assertBottom()
+        screen.runOnIdle { turn.value = thinking(36) }
+        assertBottom()
+
+        body.performTouchInput { swipeDown(durationMillis = 600) }
+        jump.assertIsDisplayed()
+        val reading = position().value()
+        screen.runOnIdle { turn.value = thinking(48) }
+        assertEquals(reading, position().value(), 1f)
+        jump.performClick()
+        assertBottom()
+        screen.runOnIdle { turn.value = thinking(60) }
+        assertBottom()
+
+        body.performTouchInput { swipeDown(durationMillis = 600) }
+        jump.assertIsDisplayed()
+        header.performClick()
+        body.assertDoesNotExist()
+        header.performClick()
+        assertBottom()
+        body.performTouchInput { swipeDown(durationMillis = 600) }
+        jump.assertIsDisplayed()
+        screen.runOnIdle { turn.value = thinking(60, "complete") }
+        jump.assertDoesNotExist()
     }
 }

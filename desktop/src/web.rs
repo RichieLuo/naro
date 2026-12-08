@@ -16,7 +16,7 @@ use crate::{
         Activity, AttentionRead, ConversationOccurrencesResponse, ConversationPatch,
         ConversationSearchResponse, ConversationSearchScope, FollowUpRequest, NaroConversation,
         NaroProject, PermissionTarget, ProjectPatch, RunSummary, Service, Snapshot, StoppedRunOutcome,
-        WorkspaceSnapshot,
+        WorkspaceSnapshot, references::{MISSING_REFERENCE, ReferenceCandidates},
     },
 };
 use auth::Auth;
@@ -571,6 +571,10 @@ fn routes(web: Web) -> Router {
             "/providers/grok.png",
             get(|| async { asset("image/png", include_bytes!("../../web/public/providers/grok.png")) }),
         )
+        .route(
+            "/providers/deepseek.png",
+            get(|| async { asset("image/png", include_bytes!("../../web/public/providers/deepseek.png")) }),
+        )
         .route("/api/access", get(access))
         .route("/api/activity", get(activity))
         .route("/api/pair", post(pair))
@@ -609,6 +613,8 @@ fn routes(web: Web) -> Router {
         )
         .route("/api/conversations", get(list_conversations))
         .route("/api/conversations/search", get(search_conversations))
+        .route("/api/conversation-references", get(reference_candidates))
+        .route("/api/conversation-references/{id}", get(reference_target))
         .route(
             "/api/conversations/{id}/share",
             get(task_share::settings).post(task_share::change).layer(DefaultBodyLimit::max(4096)),
@@ -1799,6 +1805,20 @@ struct WebMessage {
     attachments: Vec<reply::AttachmentPreview>,
 }
 
+async fn reference_candidates(
+    State(web): State<Web>,
+) -> Result<Json<ReferenceCandidates>, ApiError> {
+    blocking(move || Ok(ReferenceCandidates { items: web.service.reference_candidates()? })).await
+}
+
+async fn reference_target(
+    State(web): State<Web>,
+    Path(id): Path<String>,
+) -> Result<Json<NaroConversation>, ApiError> {
+    let Json(target) = blocking(move || web.service.conversation(&id)).await?;
+    target.map(Json).ok_or_else(|| ApiError::missing(MISSING_REFERENCE.into()))
+}
+
 async fn conversation_transcript(
     State(web): State<Web>,
     Path(id): Path<String>,
@@ -1973,7 +1993,7 @@ async fn follow_up(
 ) -> Result<StatusCode, ApiError> {
     let run = web.service.run(&id).map_err(ApiError::missing)?;
     let client_id = source.client_id().map(str::to_owned);
-    let _ = blocking(move || run.follow_up_for_client(request, client_id)).await?;
+    let _ = blocking(move || web.service.follow_up_for_client(&run, request, client_id)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1991,6 +2011,8 @@ async fn steer_queued(
 struct WithdrawnMessage {
     prompt: String,
     images: Vec<WithdrawnImage>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    conversation_references: Vec<engine::ConversationReference>,
     #[serde(skip_serializing_if = "Option::is_none")]
     provider: Option<Provider>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2013,6 +2035,7 @@ async fn withdraw_queued(
         .map_err(|error| ApiError::Message(StatusCode::CONFLICT, error))?;
     Ok(Json(WithdrawnMessage {
         prompt: draft.prompt,
+        conversation_references: draft.conversation_references,
         images: draft
             .images
             .iter()

@@ -5,7 +5,7 @@ use eframe::egui;
 use objc2::{
     MainThreadMarker, msg_send,
     rc::{Retained, autoreleasepool},
-    runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel},
+    runtime::{AnyClass, AnyObject, AnyProtocol, Bool, ClassBuilder, Sel},
     sel,
 };
 use objc2_app_kit::{
@@ -246,6 +246,9 @@ pub(super) fn install_notification_center(
             let superclass = AnyClass::get(c"NSObject").expect("NSObject class");
             let mut builder =
                 ClassBuilder::new(c"NaroNotificationDelegate", superclass).expect("delegate class");
+            if let Some(protocol) = AnyProtocol::get(c"UNUserNotificationCenterDelegate") {
+                builder.add_protocol(protocol);
+            }
             // SAFETY: Method signatures match UNUserNotificationCenterDelegate optional methods.
             unsafe {
                 builder.add_method(
@@ -283,14 +286,9 @@ extern "C-unwind" fn notification_will_present(
     _: Sel,
     _: *mut AnyObject,
     _: *mut AnyObject,
-    completion: *mut DynBlock<dyn Fn(usize)>,
+    completion: &DynBlock<dyn Fn(usize)>,
 ) {
-    if !completion.is_null() {
-        // SAFETY: UserNotifications passes a valid Objective-C completion block.
-        unsafe {
-            (*completion).call((UN_PRESENTATION_OPTIONS,));
-        }
-    }
+    completion.call((UN_PRESENTATION_OPTIONS,));
 }
 
 extern "C-unwind" fn notification_did_receive(
@@ -298,7 +296,7 @@ extern "C-unwind" fn notification_did_receive(
     _: Sel,
     _: *mut AnyObject,
     response: *mut AnyObject,
-    completion: *mut DynBlock<dyn Fn()>,
+    completion: &DynBlock<dyn Fn()>,
 ) {
     if let Some(mtm) = MainThreadMarker::new() {
         #[allow(deprecated)]
@@ -330,12 +328,26 @@ extern "C-unwind" fn notification_did_receive(
             bridge.ctx.request_repaint();
         }
     }
-    if !completion.is_null() {
-        // SAFETY: UserNotifications passes a valid Objective-C completion block.
-        unsafe {
-            (*completion).call(());
-        }
-    }
+    completion.call(());
+}
+
+fn send_osascript_notification(title: String, subtitle: String, body: String) {
+    let _ = std::thread::Builder::new()
+        .name("naro-notify".into())
+        .spawn(move || {
+            let script = if subtitle.is_empty() {
+                "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv) sound name \"default\"\nend run"
+            } else {
+                "on run argv\ndisplay notification (item 3 of argv) with title (item 1 of argv) subtitle (item 2 of argv) sound name \"default\"\nend run"
+            };
+            let mut command = Command::new("osascript");
+            command.arg("-e").arg(script).arg("--").arg(&title);
+            if !subtitle.is_empty() {
+                command.arg(&subtitle);
+            }
+            command.arg(&body);
+            let _ = command.output();
+        });
 }
 
 pub(super) fn send_notification(identifier: &str, title: &str, subtitle: &str, body: &str) {
@@ -346,8 +358,11 @@ pub(super) fn send_notification(identifier: &str, title: &str, subtitle: &str, b
         let title = title.to_owned();
         let subtitle = subtitle.to_owned();
         let body = body.to_owned();
-        let completion = RcBlock::new(move |granted: Bool, _error: *mut AnyObject| {
+        let completion = RcBlock::new(move |granted: Bool, error: *mut AnyObject| {
             if !granted.as_bool() {
+                if !error.is_null() {
+                    send_osascript_notification(title.clone(), subtitle.clone(), body.clone());
+                }
                 return;
             }
             autoreleasepool(|_| {
@@ -394,11 +409,22 @@ pub(super) fn send_notification(identifier: &str, title: &str, subtitle: &str, b
                     if !request.is_null() {
                         let center: *mut AnyObject = msg_send![center_cls, currentNotificationCenter];
                         if !center.is_null() {
-                            let nil_handler: *const AnyObject = std::ptr::null();
+                            let fb_title = title.clone();
+                            let fb_subtitle = subtitle.clone();
+                            let fb_body = body.clone();
+                            let add_handler = RcBlock::new(move |add_error: *mut AnyObject| {
+                                if !add_error.is_null() {
+                                    send_osascript_notification(
+                                        fb_title.clone(),
+                                        fb_subtitle.clone(),
+                                        fb_body.clone(),
+                                    );
+                                }
+                            });
                             let _: () = msg_send![
                                 center,
                                 addNotificationRequest: request,
-                                withCompletionHandler: nil_handler
+                                withCompletionHandler: &*add_handler
                             ];
                         }
                     }
@@ -420,23 +446,5 @@ pub(super) fn send_notification(identifier: &str, title: &str, subtitle: &str, b
     }
 
     // Fallback when running outside a .app bundle (e.g. `cargo run`).
-    let title = title.to_owned();
-    let subtitle = subtitle.to_owned();
-    let body = body.to_owned();
-    let _ = std::thread::Builder::new()
-        .name("naro-notify".into())
-        .spawn(move || {
-            let script = if subtitle.is_empty() {
-                "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv) sound name \"default\"\nend run"
-            } else {
-                "on run argv\ndisplay notification (item 3 of argv) with title (item 1 of argv) subtitle (item 2 of argv) sound name \"default\"\nend run"
-            };
-            let mut command = Command::new("osascript");
-            command.arg("-e").arg(script).arg("--").arg(&title);
-            if !subtitle.is_empty() {
-                command.arg(&subtitle);
-            }
-            command.arg(&body);
-            let _ = command.output();
-        });
+    send_osascript_notification(title.to_owned(), subtitle.to_owned(), body.to_owned());
 }

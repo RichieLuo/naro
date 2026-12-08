@@ -209,6 +209,7 @@ export function createRoutingModule({
     const choices = allowEmpty ? [["", t("未配置（回退会话默认）")]] : [];
     for (const group of allAvailableModels()) {
       for (const item of group.models) {
+        if (allowEmpty && engines[item.provider]?.classification === false) continue;
         const key = encodeTarget(item.provider, item.id);
         choices.push([key, `${group.engineLabel} · ${item.label}`]);
       }

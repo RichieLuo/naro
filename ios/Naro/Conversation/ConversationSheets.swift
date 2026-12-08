@@ -1,5 +1,72 @@
 import SwiftUI
 
+struct ConversationReferencePicker: View {
+    @Environment(\.naroLanguage) private var language
+    @Environment(\.dismiss) private var dismiss
+    let client: NaroClient
+    let excluding: Set<String>
+    let onChoose: (ConversationReference) -> Void
+    @State private var query = ""
+    @State private var candidates: [JSON]?
+    @State private var warning: String?
+
+    var body: some View {
+        NavigationStack {
+            let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rows = (candidates ?? []).filter { item in
+                !excluding.contains(item["id"].string)
+                    && (term.isEmpty || item["title"].string.localizedCaseInsensitiveContains(term)
+                        || item["project"].string.localizedCaseInsensitiveContains(term))
+            }
+            List {
+                if let warning {
+                    Text(language(warning)).foregroundStyle(.secondary)
+                } else if candidates == nil {
+                    ProgressView(language("正在加载会话…"))
+                } else if rows.isEmpty {
+                    Text(language("没有可引用的会话")).foregroundStyle(.secondary)
+                } else {
+                    ForEach(rows.indices, id: \.self) { index in
+                        let row = rows[index]
+                        if let reference = ConversationReference(row) {
+                            Button {
+                                onChoose(reference)
+                            } label: {
+                                HStack(spacing: 10) {
+                                    ProviderLogo(provider: row["provider"].string, size: 20)
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(reference.title).foregroundStyle(.primary).lineLimit(2)
+                                        Text(row["project"].string)
+                                            .font(.footnote).foregroundStyle(.secondary).lineLimit(1)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: language("搜索会话或项目"))
+            .navigationTitle(language("引用会话"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(language("关闭")) { dismiss() }
+                }
+            }
+            .task {
+                do {
+                    candidates = try await client.request("/conversation-references")["items"].array
+                } catch {
+                    if !Task.isCancelled {
+                        warning = (error as? NaroProblem)?.status == 404
+                            ? "电脑端版本暂不支持引用会话。" : error.localizedDescription
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct ConversationSetupSheet: View {
     @Environment(\.naroLanguage) private var language
     @Environment(\.colorScheme) private var colorScheme
