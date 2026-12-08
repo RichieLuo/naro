@@ -91,7 +91,7 @@ impl Desktop {
                     );
                     render_prompt_files(ui, &entry.local_files);
                     render_prompt_references(ui, &entry.conversation_references, &mut self.view.reference_to_open, &self.view.unavailable_references);
-                    render_prompt(ui, &entry.text);
+                    render_prompt(ui, reference_message_text(&entry.text, &entry.conversation_references));
                 }
                 Role::Assistant => {
                     let file_links = ReplyFileLinks::new(cwd, self.remote.as_ref(), &entry.work);
@@ -219,7 +219,8 @@ impl Desktop {
                     },
                     None => PromptDelivery::Sending,
                 };
-                match render_prompt_with_delivery(ui, &message.draft.text, Some(status)) {
+                let text = reference_message_text(&message.draft.text, &message.draft.references);
+                match render_prompt_with_delivery(ui, text, Some(status)) {
                     PromptDeliveryAction::Edit => edit = Some(message.draft.clone()),
                     PromptDeliveryAction::Retry => retry = Some(message.id),
                     PromptDeliveryAction::None => {}
@@ -325,7 +326,7 @@ impl Desktop {
                     render_prompt_references(ui, references, &mut self.view.reference_to_open, &self.view.unavailable_references);
                     render_prompt_with_delivery(
                         ui,
-                        prompt,
+                        reference_message_text(prompt, references),
                         delivery_unconfirmed.then_some(PromptDelivery::Notice {
                             label: "发送未确认",
                             detail: snapshot.error.as_deref(),
@@ -404,7 +405,7 @@ impl Desktop {
                 };
                 render_prompt_with_delivery(
                     ui,
-                    &entry.prompt,
+                    reference_message_text(&entry.prompt, &entry.conversation_references),
                     Some(PromptDelivery::Notice {
                         label,
                         detail: entry.error.as_deref(),
@@ -795,6 +796,17 @@ pub(super) fn render_prompt_files(ui: &mut Ui, files: &[LocalAttachment]) {
     }
 }
 
+pub(super) fn reference_message_text<'a>(
+    text: &'a str,
+    references: &[ConversationReference],
+) -> &'a str {
+    if !references.is_empty() && text == crate::service::references::ONLY_REFERENCE_PROMPT {
+        ""
+    } else {
+        text
+    }
+}
+
 fn render_prompt_references(
     ui: &mut Ui,
     references: &[ConversationReference],
@@ -804,23 +816,122 @@ fn render_prompt_references(
     if references.is_empty() {
         return;
     }
-    ui.with_layout(Layout::right_to_left(Align::Min).with_main_wrap(true), |ui| {
-        ui.spacing_mut().item_spacing = vec2(6., 5.);
-        for reference in references.iter().rev() {
+    for reference in references {
+        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
             let available = !unavailable.contains(&reference.id);
-            let language = Language::in_ui(ui);
-            let title = engine::short(&reference.title, 48);
-            let label = if available { format!("{title} ↗") } else { title };
-            let chip = Button::new(RichText::new(label).small()).small();
-            let response = ui.add_enabled(available, chip);
-            if response.clicked() {
+            if reference_message_card(ui, reference, available).clicked() {
                 *to_open = Some(reference.id.clone());
             }
-            response.on_hover_text(if available { &reference.title } else {
-                language.text(crate::service::references::MISSING_REFERENCE)
-            });
-        }
+        });
+    }
+}
+
+pub(super) fn reference_message_card(
+    ui: &mut Ui,
+    reference: &ConversationReference,
+    available: bool,
+) -> egui::Response {
+    let language = Language::in_ui(ui);
+    let palette = Palette::of(ui);
+    let title = reference_title(ui, reference);
+    let detail = language.text(if available {
+        "引用会话"
+    } else {
+        crate::service::references::MISSING_REFERENCE
     });
+    let label = if available {
+        language.format("打开引用的会话 {name}", &[("name", title)])
+    } else {
+        format!("{title} · {detail}")
+    };
+    let width = (ui.available_width() * 0.82).clamp(1., 340.);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 58.), egui::Sense::hover());
+    let response = ui
+        .add_enabled_ui(available, |ui| {
+            ui.interact(
+                rect,
+                ui.make_persistent_id(("message reference", &reference.id)),
+                egui::Sense::click(),
+            )
+        })
+        .inner;
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, available, &label));
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let active = available && (response.hovered() || response.has_focus());
+        painter.rect_filled(rect, 13, if active { palette.tint } else { palette.soft });
+        painter.rect_stroke(
+            rect,
+            13,
+            Stroke::new(
+                1.,
+                if active {
+                    palette.tint_line
+                } else {
+                    palette.line
+                },
+            ),
+            StrokeKind::Inside,
+        );
+        let tile = Rect::from_center_size(
+            egui::pos2(rect.left() + 28., rect.center().y),
+            vec2(34., 34.),
+        );
+        painter.rect_filled(
+            tile,
+            9,
+            if available {
+                palette.accent_soft
+            } else {
+                palette.paper
+            },
+        );
+        Icon::Chat.paint(
+            painter,
+            tile.center(),
+            if available {
+                palette.accent
+            } else {
+                palette.muted
+            },
+        );
+        let x = tile.right() + 10.;
+        let text_width = (rect.right() - x - if available { 32. } else { 12. }).max(1.);
+        paint_line(
+            ui,
+            egui::pos2(x, rect.top() + 11.),
+            title,
+            14.,
+            if available {
+                palette.ink
+            } else {
+                palette.muted
+            },
+            text_width,
+        );
+        paint_line(
+            ui,
+            egui::pos2(x, rect.top() + 32.),
+            detail,
+            11.5,
+            palette.muted,
+            text_width,
+        );
+        if available {
+            Icon::Right.paint(
+                painter,
+                egui::pos2(rect.right() - 16., rect.center().y),
+                palette.accent,
+            );
+        }
+    }
+    if available {
+        response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(title)
+    } else {
+        response.on_disabled_hover_text(label)
+    }
 }
 
 #[derive(Default)]

@@ -1,4 +1,7 @@
-use crate::routing::{ResolvedSessionRouting, RoutingConfig, RoutingGroup, SessionRoutingMode};
+use crate::{
+    routing::{ResolvedSessionRouting, RoutingConfig, RoutingGroup, SessionRoutingMode},
+    service::references::ReferenceCandidate,
+};
 
 use super::model_picker::{
     EFFORT_PALETTES, ModelPicker, ModelPickerChange, ModelPickerMode, effort_palette_index,
@@ -327,7 +330,12 @@ impl Desktop {
             });
         if reference {
             let request = uuid::Uuid::new_v4();
-            self.reference_picker = Some(ReferencePicker { request, query: String::new(), result: None });
+            self.reference_picker = Some(ReferencePicker {
+                request,
+                query: String::new(),
+                focus_search: true,
+                result: None,
+            });
             self.background(ui.ctx(), move |workspace| {
                 Update::ReferenceCandidates(request, workspace.reference_candidates())
             });
@@ -725,11 +733,7 @@ impl Desktop {
                         }
                     }
                     for (index, reference) in self.view.references.iter().enumerate() {
-                        let label = format!("{}  ×", engine::short(&reference.title, 48));
-                        if ui.add(Button::new(RichText::new(label).small()).small())
-                            .on_hover_text(format!("{} · {}", reference.title, language.text("点击移除")))
-                            .clicked()
-                        {
+                        if draft_reference_chip(ui, reference).clicked() {
                             remove_reference = Some(index);
                         }
                     }
@@ -743,6 +747,7 @@ impl Desktop {
         }
         if let Some(index) = remove_reference {
             self.view.references.remove(index);
+            self.restore_composer_focus = true;
         }
     }
 
@@ -757,79 +762,323 @@ impl Desktop {
                 Update::ReferenceTarget(epoch, id, result)
             });
         }
-        let Some(picker) = &mut self.reference_picker else { return };
+        let Some(picker) = &mut self.reference_picker else {
+            return;
+        };
         let palette = Palette::from_context(ctx);
-        let language = self.language;
-        let mut selected = None;
-        let mut close = false;
+        let width = (ctx.content_rect().width() - 60.).clamp(208., 448.);
         let modal = egui::Modal::new(egui::Id::new("conversation reference picker"))
             .frame(popup(palette, Margin::same(18)).corner_radius(18))
             .backdrop_color(palette.backdrop)
             .show(ctx, |ui| {
-                ui.set_width((ctx.content_rect().width() - 48.).clamp(260., 480.));
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(language.text("引用会话")).size(18.).strong());
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        close = Icon::Close.button(ui, language.text("关闭"), palette.muted).clicked();
-                    });
-                });
-                let search = input::text_edit(ui, TextEdit::singleline(&mut picker.query)
-                    .hint_text(input::hint_text(language.text("搜索会话或项目")))
-                    .desired_width(f32::INFINITY), false);
-                if picker.result.is_none() && !ctx.memory(|memory| memory.has_focus(search.id)) {
-                    search.request_focus();
-                }
-                ui.add_space(6.);
-                match &picker.result {
-                    None => { ui.spinner(); }
-                    Some(Err(error)) => {
-                        ui.colored_label(palette.danger, language.text(error));
-                    }
-                    Some(Ok(candidates)) => {
-                        let query = picker.query.trim().to_lowercase();
-                        egui::ScrollArea::vertical()
-                            .scroll_source(SCROLL_SOURCE)
-                            .max_height((ctx.content_rect().height() * 0.58).clamp(130., 420.))
-                            .show(ui, |ui| {
-                                let mut found = false;
-                                for item in candidates {
-                                    let reference = &item.reference;
-                                    if self.view.id.as_ref() == Some(&reference.id)
-                                        || self.view.references.iter().any(|selected| selected.id == reference.id)
-                                        || !(reference.title.to_lowercase().contains(&query)
-                                            || item.project.to_lowercase().contains(&query))
-                                    {
-                                        continue;
-                                    }
-                                    found = true;
-                                    let row = Button::new((provider_logo(ui, item.provider),
-                                        engine::short(&reference.title, 64), Atom::grow()))
-                                        .frame_when_inactive(false)
-                                        .min_size(vec2(ui.available_width(), 32.))
-                                        .truncate();
-                                    if ui.add(row).on_hover_text(format!("{} · {}", reference.title, item.project)).clicked() {
-                                        selected = Some(reference.clone());
-                                    }
-                                    if !item.project.is_empty() {
-                                        ui.label(RichText::new(&item.project).small().color(palette.muted));
-                                    }
-                                }
-                                if !found {
-                                    ui.label(language.text("没有可引用的会话"));
-                                }
-                            });
-                    }
-                }
+                ui.set_width(width);
+                reference_picker_contents(
+                    ui,
+                    picker,
+                    self.view.id.as_deref(),
+                    &self.view.references,
+                )
             });
+
+        let dismissed = modal.should_close();
+        let (close, selected) = modal.inner;
+        let close = close || dismissed || selected.is_some();
         if let Some(reference) = selected {
             self.view.references.push(reference);
-            close = true;
         }
-        if close || modal.should_close() {
+        if close {
             self.reference_picker = None;
             self.restore_composer_focus = true;
         }
     }
+}
+
+pub(super) fn reference_title<'a>(ui: &Ui, reference: &'a ConversationReference) -> &'a str {
+    if reference.title.trim().is_empty() {
+        Language::in_ui(ui).text("未命名会话")
+    } else {
+        &reference.title
+    }
+}
+
+pub(super) fn draft_reference_chip(
+    ui: &mut Ui,
+    reference: &ConversationReference,
+) -> egui::Response {
+    let palette = Palette::of(ui);
+    let title = reference_title(ui, reference);
+    let label_width = ui.fonts_mut(|fonts| {
+        fonts
+            .layout_no_wrap(
+                title.chars().take(120).collect(),
+                FontId::proportional(12.5),
+                palette.ink,
+            )
+            .size()
+            .x
+    });
+    let max_width = ui.max_rect().width().clamp(1., 290.);
+    let (rect, _) = ui.allocate_exact_size(
+        vec2((label_width.ceil() + 62.).min(max_width), 29.),
+        egui::Sense::hover(),
+    );
+    let remove = Rect::from_center_size(
+        egui::pos2(rect.right() - 15., rect.center().y),
+        vec2(25., 25.),
+    );
+    let base = ui.make_persistent_id(("draft reference", &reference.id));
+    let response = ui.interact(remove, base.with("remove"), egui::Sense::click());
+    let title_hit = Rect::from_min_max(rect.min, egui::pos2(remove.left(), rect.bottom()));
+    ui.interact(title_hit, base.with("title"), egui::Sense::hover())
+        .on_hover_text(title);
+    let language = Language::in_ui(ui);
+    let remove_label = language.format("移除 {name}", &[("name", title)]);
+    response
+        .widget_info(|| WidgetInfo::labeled(WidgetType::Button, response.enabled(), &remove_label));
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect_filled(rect, 9, palette.soft);
+        if response.hovered() || response.has_focus() {
+            painter.rect_filled(remove, 7, palette.accent_soft);
+        }
+        Icon::Chat.paint(
+            painter,
+            egui::pos2(rect.left() + 15., rect.center().y),
+            palette.accent,
+        );
+        let x = rect.left() + 29.;
+        paint_line(
+            ui,
+            egui::pos2(x, rect.center().y - 8.),
+            title,
+            12.5,
+            palette.ink,
+            (remove.left() - x - 4.).max(1.),
+        );
+        Icon::Close.paint(painter, remove.center(), palette.muted);
+    }
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(remove_label)
+}
+
+pub(super) fn reference_picker_contents(
+    ui: &mut Ui,
+    picker: &mut ReferencePicker,
+    current_id: Option<&str>,
+    selected: &[ConversationReference],
+) -> (bool, Option<ConversationReference>) {
+    let palette = Palette::of(ui);
+    let language = Language::in_ui(ui);
+    let close = ui
+        .horizontal(|ui| {
+            ui.label(
+                RichText::new(language.text("引用会话"))
+                    .size(18.)
+                    .strong()
+                    .color(palette.ink),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                Icon::Close
+                    .button(ui, language.text("关闭"), palette.muted)
+                    .clicked()
+            })
+            .inner
+        })
+        .inner;
+
+    ui.add_space(5.);
+    let search_id = ui.make_persistent_id("reference query");
+    if std::mem::take(&mut picker.focus_search) {
+        ui.memory_mut(|memory| memory.request_focus(search_id));
+    }
+    let search_focused = ui.memory(|memory| memory.has_focus(search_id));
+    surface(palette, palette.soft, Margin::symmetric(10, 4))
+        .corner_radius(10)
+        .stroke(Stroke::new(
+            1.,
+            if search_focused {
+                palette.tint_line
+            } else {
+                palette.line
+            },
+        ))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (icon, _) = ui.allocate_exact_size(vec2(17., 24.), egui::Sense::hover());
+                Icon::Search.paint(ui.painter(), icon.center(), palette.muted);
+                let has_query = !picker.query.is_empty();
+                let width = ui.available_width() - if has_query { 34. } else { 0. };
+                let editor = TextEdit::singleline(&mut picker.query)
+                    .hint_text(input::hint_text(language.text("搜索会话或项目")))
+                    .font(FontId::proportional(14.))
+                    .frame(false)
+                    .margin(Margin::ZERO)
+                    .vertical_align(Align::Center)
+                    .min_size(vec2(0., 29.))
+                    .desired_width(width.max(1.));
+                input::text_edit_with_menu(ui, search_id, editor, false, || false);
+                if has_query
+                    && Icon::Close
+                        .button(ui, language.text("清空搜索"), palette.muted)
+                        .clicked()
+                {
+                    picker.query.clear();
+                    ui.memory_mut(|memory| memory.request_focus(search_id));
+                }
+            });
+        });
+
+    ui.add_space(8.);
+    let mut choice = None;
+    match &picker.result {
+        None => reference_picker_status(ui, language.text("正在加载会话…"), palette.muted, true),
+        Some(Err(error)) => {
+            reference_picker_status(ui, language.text(error), palette.danger, false)
+        }
+        Some(Ok(candidates)) => {
+            let query = picker.query.trim().to_lowercase();
+            let matches: Vec<_> = candidates
+                .iter()
+                .filter(|item| {
+                    current_id != Some(item.reference.id.as_str())
+                        && !selected
+                            .iter()
+                            .any(|reference| reference.id == item.reference.id)
+                        && (query.is_empty()
+                            || item.reference.title.to_lowercase().contains(&query)
+                            || item.project.to_lowercase().contains(&query))
+                })
+                .collect();
+            if matches.is_empty() {
+                let text = if query.is_empty() {
+                    "没有可引用的会话"
+                } else {
+                    "没有匹配的会话"
+                };
+                reference_picker_status(ui, language.text(text), palette.muted, false);
+            } else {
+                egui::ScrollArea::vertical()
+                    .id_salt("reference results")
+                    .scroll_source(SCROLL_SOURCE)
+                    .max_height((ui.ctx().content_rect().height() * 0.54).clamp(106., 344.))
+                    .auto_shrink([false, true])
+                    .show_rows(ui, REFERENCE_ROW_HEIGHT, matches.len(), |ui, range| {
+                        for &item in &matches[range] {
+                            if reference_picker_row(ui, item).clicked() {
+                                choice = Some(item.reference.clone());
+                            }
+                        }
+                    });
+            }
+        }
+    }
+    (close, choice)
+}
+
+fn reference_picker_status(ui: &mut Ui, text: &str, color: Color32, loading: bool) {
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), 56.),
+        Layout::top_down(Align::Center),
+        |ui| {
+            ui.add_space(15.);
+            ui.horizontal(|ui| {
+                if loading {
+                    ui.add(egui::Spinner::new().size(13.).color(color));
+                }
+                ui.label(RichText::new(text).size(13.).color(color));
+            });
+        },
+    );
+}
+
+const REFERENCE_ROW_HEIGHT: f32 = 54.;
+
+pub(super) fn reference_picker_row(ui: &mut Ui, item: &ReferenceCandidate) -> egui::Response {
+    let palette = Palette::of(ui);
+    let title = reference_title(ui, &item.reference);
+    let accessible_label = if item.project.is_empty() {
+        title.to_owned()
+    } else {
+        format!("{title} · {}", item.project)
+    };
+    let (rect, _) = ui.allocate_exact_size(
+        vec2(ui.available_width(), REFERENCE_ROW_HEIGHT),
+        egui::Sense::hover(),
+    );
+    let response = ui.interact(
+        rect,
+        ui.make_persistent_id(&item.reference.id),
+        egui::Sense::click(),
+    );
+    response.widget_info(|| {
+        WidgetInfo::labeled(WidgetType::Button, response.enabled(), &accessible_label)
+    });
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        if response.hovered() || response.has_focus() {
+            painter.rect_filled(rect, 10, palette.tint);
+        }
+        if response.has_focus() {
+            painter.rect_stroke(
+                rect,
+                10,
+                Stroke::new(1., palette.tint_line),
+                StrokeKind::Inside,
+            );
+        }
+
+        let tile = Rect::from_center_size(
+            egui::pos2(rect.left() + 25., rect.center().y),
+            vec2(32., 32.),
+        );
+        painter.rect_filled(tile, 9, palette.soft);
+        paint_provider_logo(
+            ui,
+            item.provider,
+            Rect::from_center_size(tile.center(), vec2(17., 17.)),
+        );
+
+        let x = tile.right() + 10.;
+        let width = (rect.right() - x - 36.).max(1.);
+        if item.project.is_empty() {
+            paint_line(
+                ui,
+                egui::pos2(x, rect.center().y - 9.),
+                title,
+                14.,
+                palette.ink,
+                width,
+            );
+        } else {
+            paint_line(
+                ui,
+                egui::pos2(x, rect.top() + 9.),
+                title,
+                14.,
+                palette.ink,
+                width,
+            );
+            paint_line(
+                ui,
+                egui::pos2(x, rect.top() + 29.),
+                &item.project,
+                11.5,
+                palette.muted,
+                width,
+            );
+        }
+        if response.hovered() || response.has_focus() {
+            Icon::Plus.paint(
+                painter,
+                egui::pos2(rect.right() - 17., rect.center().y),
+                palette.accent,
+            );
+        }
+    }
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(accessible_label)
 }
 
 pub(super) fn composer_input(

@@ -86,6 +86,7 @@ pub(super) struct RoutingImportDialog {
 pub(super) struct ReferencePicker {
     pub(super) request: uuid::Uuid,
     pub(super) query: String,
+    pub(super) focus_search: bool,
     pub(super) result: Option<Result<Vec<crate::service::references::ReferenceCandidate>, String>>,
 }
 
@@ -495,7 +496,7 @@ impl OutgoingMessage {
         } else if !self.draft.local_files.is_empty() {
             "请查看所附文件。"
         } else if self.draft.images.is_empty() && !self.draft.references.is_empty() {
-            "已引用其他会话。"
+            crate::service::references::ONLY_REFERENCE_PROMPT
         } else {
             "请查看所附图片。"
         }

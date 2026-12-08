@@ -2,6 +2,122 @@ use super::model_picker::{effort_palette_index, effort_track};
 use super::*;
 use crate::engine::ReasoningChoice;
 
+#[test]
+fn reference_surfaces_keep_click_targets_separate() {
+    use crate::service::references::{ONLY_REFERENCE_PROMPT, ReferenceCandidate};
+    let ctx = egui::Context::default();
+    setup(&ctx);
+    let reference = ConversationReference {
+        id: "source".into(),
+        title: "Review the previous implementation and final rollout details".repeat(4),
+    };
+    let candidate = ReferenceCandidate {
+        reference: reference.clone(),
+        project: "Referenced project".into(),
+        provider: Provider::Codex,
+    };
+    let mut targets = [Rect::NOTHING; 4];
+    let mut draw = |events, targets: &mut [Rect; 4]| {
+        let mut clicked = [false; 4];
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(320., 430.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let row = reference_picker_row(ui, &candidate);
+                    let chip = draft_reference_chip(ui, &reference);
+                    let active = ui
+                        .push_id("active", |ui| reference_message_card(ui, &reference, true))
+                        .inner;
+                    let unavailable = ui
+                        .push_id("unavailable", |ui| {
+                            reference_message_card(ui, &reference, false)
+                        })
+                        .inner;
+                    for (index, target) in [row, chip, active, unavailable].into_iter().enumerate()
+                    {
+                        targets[index] = target.rect;
+                        clicked[index] = target.clicked();
+                        assert!(target.rect.right() <= ui.max_rect().right() + 1.);
+                    }
+                });
+            },
+        );
+        clicked
+    };
+    draw(vec![], &mut targets);
+    draw(vec![], &mut targets);
+    let click = |position| {
+        let mut events = vec![egui::Event::PointerMoved(position)];
+        events.extend([true, false].map(|pressed| egui::Event::PointerButton {
+            pos: position,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }));
+        events
+    };
+    let project_line = targets[0].left_top() + vec2(90., 34.);
+    assert!(draw(click(project_line), &mut targets)[0]);
+    let chip_title = targets[1].center() - vec2(80., 0.);
+    assert!(!draw(click(chip_title), &mut targets)[1]);
+    assert!(draw(click(targets[1].center()), &mut targets)[1]);
+    assert!(draw(click(targets[2].center()), &mut targets)[2]);
+    assert!(!draw(click(targets[3].center()), &mut targets)[3]);
+    assert_eq!(
+        reference_message_text(ONLY_REFERENCE_PROMPT, std::slice::from_ref(&reference)),
+        ""
+    );
+    assert_eq!(
+        reference_message_text("Continue this work", &[reference]),
+        "Continue this work"
+    );
+    assert_eq!(
+        reference_message_text(ONLY_REFERENCE_PROMPT, &[]),
+        ONLY_REFERENCE_PROMPT
+    );
+}
+
+#[test]
+fn reference_picker_focuses_search_and_fits_a_narrow_panel() {
+    let ctx = egui::Context::default();
+    setup(&ctx);
+    let mut picker = ReferencePicker {
+        request: uuid::Uuid::new_v4(),
+        query: String::new(),
+        focus_search: true,
+        result: Some(Ok(Vec::new())),
+    };
+    let mut draw = |events| {
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(300., 350.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.allocate_ui_with_layout(
+                        vec2(230., 0.),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(230.);
+                            reference_picker_contents(ui, &mut picker, None, &[]);
+                            assert!(ui.min_rect().width() <= 231., "{}", ui.min_rect().width());
+                        },
+                    );
+                });
+            },
+        );
+    };
+    draw(vec![]);
+    draw(vec![egui::Event::Text("project".into())]);
+    assert_eq!(picker.query, "project");
+}
+
 #[cfg(test)]
 #[test]
 fn settings_layout_is_compact_and_aligned() {

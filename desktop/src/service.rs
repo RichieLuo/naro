@@ -3477,7 +3477,7 @@ fn validate_message(
         } else if !images.is_empty() {
             *prompt = "请查看所附图片。".into();
         } else if has_references {
-            *prompt = "已引用其他会话。".into();
+            *prompt = references::ONLY_REFERENCE_PROMPT.into();
         }
     }
     let prompt = prompt.trim();
