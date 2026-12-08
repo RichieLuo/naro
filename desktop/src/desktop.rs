@@ -22,6 +22,8 @@ mod ui;
 mod updates;
 mod usage_cache;
 #[cfg(target_os = "windows")]
+mod window_state;
+#[cfg(target_os = "windows")]
 mod windows;
 mod workspace;
 mod conversation_actions;
@@ -70,6 +72,8 @@ use std::{
 use updates::DesktopUpdates;
 use workspace::Workspace;
 
+const DEFAULT_WINDOW_SIZE: [f32; 2] = [1040., 680.];
+
 pub fn run(service: Service, gateway: Gateway, startup: update::Startup) -> eframe::Result {
     #[cfg(target_os = "windows")]
     let brand_bytes = include_bytes!("../assets/narolink-macos.png");
@@ -104,7 +108,7 @@ pub fn run(service: Service, gateway: Gateway, startup: update::Startup) -> efra
     let viewport = egui::ViewportBuilder::default()
         .with_title("Naro")
         .with_app_id(STATE_APP_ID)
-        .with_inner_size([1160., 792.])
+        .with_inner_size(DEFAULT_WINDOW_SIZE)
         .with_min_inner_size([760., 548.])
         .with_icon(egui::IconData {
             rgba: icon.into_raw(),
@@ -128,6 +132,8 @@ pub fn run(service: Service, gateway: Gateway, startup: update::Startup) -> efra
         "Naro",
         eframe::NativeOptions {
             viewport,
+            #[cfg(target_os = "windows")]
+            window_builder: Some(Box::new(window_state::repair_startup_bounds)),
             persistence_path: std::env::var_os("NAROLINK_STATE_DIR")
                 .map(|dir| PathBuf::from(dir).join("app.ron")),
             ..Default::default()
@@ -376,6 +382,8 @@ struct Desktop {
     brand: BrandTextures,
     #[cfg(target_os = "windows")]
     windows_title_bar: Option<Rc<windows::TitleBar>>,
+    #[cfg(target_os = "windows")]
+    window_state: window_state::WindowState,
 }
 
 struct BrandTextures {
@@ -613,6 +621,8 @@ impl Desktop {
             brand,
             #[cfg(target_os = "windows")]
             windows_title_bar: windows::TitleBar::install(cc),
+            #[cfg(target_os = "windows")]
+            window_state: window_state::WindowState::restore(cc.storage),
         };
         app.appearance.apply(&cc.egui_ctx);
         app.initialize_draft(Provider::Codex);
@@ -635,6 +645,8 @@ impl eframe::App for Desktop {
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        #[cfg(target_os = "windows")]
+        self.window_state.observe(input.viewport(), ctx.zoom_factor());
         input::retain_viewport_size_while_minimized(input);
         self.files.filter_input(ctx, input);
         self.chat_menu.filter_input(ctx, input);
@@ -690,6 +702,8 @@ impl eframe::App for Desktop {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        #[cfg(target_os = "windows")]
+        self.window_state.save(storage);
         self.remember_conversation_layout();
         self.model_catalogs.persist(storage);
         self.usage_cache.persist(storage);
