@@ -409,9 +409,21 @@ pub(super) enum Icon {
     Clock,
     Play,
     Bell,
+    Desktop,
+    Phone,
+    Globe,
 }
 
 impl Icon {
+    pub(super) fn device_type(client_type: &str) -> Self {
+        match client_type {
+            "desktop" => Self::Desktop,
+            "ios" | "android" => Self::Phone,
+            "web" => Self::Globe,
+            _ => Self::Devices,
+        }
+    }
+
     pub(super) fn permission(mode: &str) -> Self {
         match mode {
             "request-approval" | "manual" | "default" | "workspace-write" => Self::Lock,
@@ -556,6 +568,10 @@ impl Icon {
         } else {
             1.
         };
+        self.paint_scaled(painter, c, scale, color);
+    }
+
+    pub(super) fn paint_scaled(self, painter: &Painter, c: Pos2, scale: f32, color: Color32) {
         let stroke = Stroke::new(1.45 * scale, color);
         let point = |x, y| c + vec2(x, y) * scale;
         let line = |a: (f32, f32), b: (f32, f32)| {
@@ -567,10 +583,10 @@ impl Icon {
                 stroke,
             ));
         };
-        let rect = |x1, y1, x2, y2, radius| {
+        let rect = |x1, y1, x2, y2, radius: f32| {
             painter.rect_stroke(
                 Rect::from_min_max(point(x1, y1), point(x2, y2)),
-                radius,
+                radius * scale,
                 stroke,
                 StrokeKind::Middle,
             );
@@ -632,6 +648,32 @@ impl Icon {
                 line((-5., 5.), (0., 5.));
                 line((-2.5, 2.), (-2.5, 5.));
                 rect(4.2, -1., 8., 6., 1.);
+            }
+            Self::Desktop => {
+                rect(-6.5, -5., 6.5, 2.5, 1.5);
+                line((0., 2.5), (0., 5.2));
+                line((-3.5, 5.2), (3.5, 5.2));
+            }
+            Self::Phone => {
+                rect(-4., -6.5, 4., 6.5, 1.8);
+                line((-1.4, -4.5), (1.4, -4.5));
+                line((-1.5, 4.6), (1.5, 4.6));
+            }
+            Self::Globe => {
+                painter.circle_stroke(c, 5.8 * scale, stroke);
+                line((-5.6, 0.), (5.6, 0.));
+                let arc_stroke = Stroke::new(1.2 * scale, color);
+                for sign in [-1.0_f32, 1.0_f32] {
+                    let pts: Vec<Pos2> = (-4..=4)
+                        .map(|i| {
+                            let t = i as f32 / 4.0;
+                            let y = t * 5.6;
+                            let x = sign * 2.5 * (1.0 - t * t).max(0.0).sqrt();
+                            point(x, y)
+                        })
+                        .collect();
+                    painter.add(egui::Shape::line(pts, arc_stroke));
+                }
             }
             Self::Agent | Self::AgentSmall => {
                 let ring = Stroke::new(1.25 * scale, color);

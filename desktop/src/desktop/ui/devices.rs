@@ -578,50 +578,101 @@ impl Desktop {
                     .wrap(),
                 );
             } else {
-                for client in &clients {
-                    ui.add_space(6.);
-                    ui.separator();
-                    ui.add_space(6.);
-                    ui.horizontal(|ui| {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .add(
-                                    Button::new(
-                                        RichText::new(language.text("撤销")).color(palette.warn),
-                                    )
-                                    .frame_when_inactive(false),
+                ui.add_space(8.);
+                let mut revoke_client_id = None;
+                device_icon_grid(ui, &clients, 112., |ui, client, tile_width| {
+                    let (rect, card_resp) =
+                        ui.allocate_exact_size(vec2(tile_width, 96.), egui::Sense::hover());
+                    ui.painter().rect(
+                        rect,
+                        10.,
+                        palette.paper,
+                        Stroke::new(1., palette.line),
+                        StrokeKind::Inside,
+                    );
+
+                    let revoke_rect =
+                        Rect::from_min_size(egui::pos2(rect.right() - 24., rect.top() + 4.), vec2(20., 20.));
+                    let revoke_resp = ui
+                        .interact(
+                            revoke_rect,
+                            ui.id().with(("revoke_client", &client.client_id)),
+                            egui::Sense::click(),
+                        )
+                        .on_hover_text(language.text("撤销"))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if revoke_resp.hovered() {
+                        ui.painter()
+                            .rect_filled(revoke_rect, 6., palette.danger_surface);
+                    }
+                    Icon::Close.paint_scaled(
+                        ui.painter(),
+                        revoke_rect.center(),
+                        0.7,
+                        if revoke_resp.hovered() {
+                            palette.danger
+                        } else {
+                            palette.muted
+                        },
+                    );
+                    if revoke_resp.clicked() {
+                        revoke_client_id = Some(client.client_id.clone());
+                    }
+
+                    let badge = Rect::from_center_size(
+                        egui::pos2(rect.center().x, rect.top() + 29.),
+                        vec2(34., 34.),
+                    );
+                    ui.painter().rect_filled(badge, 9., palette.tint);
+                    Icon::device_type(&client.client_type).paint_scaled(
+                        ui.painter(),
+                        badge.center(),
+                        1.2,
+                        palette.accent,
+                    );
+
+                    let text_rect = Rect::from_min_max(
+                        egui::pos2(rect.left() + 8., badge.bottom() + 6.),
+                        egui::pos2(rect.right() - 8., rect.bottom() - 6.),
+                    );
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(text_rect), |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.spacing_mut().item_spacing.y = 2.;
+                            ui.add(
+                                Label::new(RichText::new(&client.name).strong().size(12.5))
+                                    .truncate(),
+                            );
+                            ui.add(
+                                Label::new(
+                                    RichText::new(&client.client_type)
+                                        .size(11.)
+                                        .color(palette.muted),
                                 )
-                                .clicked()
-                            {
-                                match self.gateway.revoke_client(&client.client_id) {
-                                    Ok(report) => {
-                                        self.revocation_report = Some(report);
-                                        self.revocation_error = None;
-                                    }
-                                    Err(err) => self.revocation_error = Some(err),
-                                }
-                            }
-                            let name = format!("{} · {}", client.name, client.client_type);
-                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                ui.add(Label::new(RichText::new(&name).strong().size(14.)).truncate())
-                                    .on_hover_text(name);
-                            });
+                                .truncate(),
+                            );
                         });
                     });
-                    ui.add(
-                        Label::new(
-                            RichText::new(format!(
-                                "{} {}  ·  {} {}",
-                                language.text("授权时间"),
-                                format_unix_time(client.authorized_at),
-                                language.text("最近使用"),
-                                format_unix_time(client.last_used_at),
-                            ))
-                            .size(12.)
-                            .color(palette.muted),
-                        )
-                        .wrap(),
-                    );
+
+                    if !revoke_resp.hovered() {
+                        card_resp.on_hover_text(format!(
+                            "{} · {}\n{} {}\n{} {}",
+                            client.name,
+                            client.client_type,
+                            language.text("授权时间"),
+                            format_unix_time(client.authorized_at),
+                            language.text("最近使用"),
+                            format_unix_time(client.last_used_at),
+                        ));
+                    }
+                });
+                if let Some(client_id) = revoke_client_id {
+                    match self.gateway.revoke_client(&client_id) {
+                        Ok(report) => {
+                            self.revocation_report = Some(report);
+                            self.revocation_error = None;
+                        }
+                        Err(err) => self.revocation_error = Some(err),
+                    }
                 }
             }
             if let Some(report) = &self.revocation_report {
@@ -904,11 +955,11 @@ impl Desktop {
                 );
             }
             for (owned, title) in [(true, "我的电脑"), (false, "其他电脑")] {
-                let mut group = devices
+                let group: Vec<_> = devices
                     .iter()
                     .filter(|device| device.owned == owned)
-                    .peekable();
-                if !owned && group.peek().is_none() {
+                    .collect();
+                if !owned && group.is_empty() {
                     continue;
                 }
                 ui.add_space(8.);
@@ -917,7 +968,7 @@ impl Desktop {
                         .size(13.)
                         .color(palette.muted),
                 );
-                if group.peek().is_none() {
+                if group.is_empty() {
                     if self.account_loading.is_some() && self.account_info.is_none() {
                         ui.horizontal(|ui| {
                             ui.spinner();
@@ -929,36 +980,119 @@ impl Desktop {
                                 .text("在另一台电脑打开 Naro，登录同一账号后，它就会出现在这里。"),
                         );
                     }
-                }
-                for device in group {
-                    ui.add_space(3.);
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .add_enabled(
-                                    can_switch
-                                        && device.online.unwrap_or(true)
-                                        && self.remote.as_ref().is_none_or(|current| {
-                                            current.address() != device.address
-                                        }),
-                                    Button::new(language.text("连接")).min_size(vec2(64., 32.)),
-                                )
-                                .clicked()
-                            {
-                                clicked_device_url = Some(device.address.clone());
-                            }
-                            if let Some(online) = device.online {
-                                device_status(ui, online, "在线", "离线");
-                            }
-                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                                let (icon, _) =
-                                    ui.allocate_exact_size(vec2(18., 22.), egui::Sense::hover());
-                                Icon::Devices.paint(ui.painter(), icon.center(), palette.muted);
-                                ui.add(Label::new(RichText::new(device.name).strong()).truncate())
-                                    .on_hover_text(&device.address);
+                } else {
+                    ui.add_space(6.);
+                    device_icon_grid(ui, &group, 112., |ui, device, tile_width| {
+                        let is_current = self
+                            .remote
+                            .as_ref()
+                            .is_some_and(|current| current.address() == device.address);
+                        let online = device.online.unwrap_or(true);
+                        let enabled = can_switch && online && !is_current;
+                        let sense = if enabled {
+                            egui::Sense::click()
+                        } else {
+                            egui::Sense::hover()
+                        };
+                        let (rect, mut resp) =
+                            ui.allocate_exact_size(vec2(tile_width, 100.), sense);
+                        let fill = if is_current {
+                            palette.tint
+                        } else if enabled && resp.hovered() {
+                            palette.soft
+                        } else {
+                            palette.paper
+                        };
+                        let stroke = if is_current || (enabled && resp.hovered()) {
+                            Stroke::new(1., palette.tint_line)
+                        } else {
+                            Stroke::new(1., palette.line)
+                        };
+                        ui.painter()
+                            .rect(rect, 10., fill, stroke, StrokeKind::Inside);
+
+                        let badge = Rect::from_center_size(
+                            egui::pos2(rect.center().x, rect.top() + 29.),
+                            vec2(34., 34.),
+                        );
+                        let badge_fill = if is_current {
+                            palette.paper
+                        } else {
+                            palette.tint
+                        };
+                        ui.painter().rect_filled(badge, 9., badge_fill);
+                        Icon::Desktop.paint_scaled(
+                            ui.painter(),
+                            badge.center(),
+                            1.2,
+                            if online {
+                                palette.accent
+                            } else {
+                                palette.muted
+                            },
+                        );
+                        if let Some(is_online) = device.online {
+                            let dot_center = egui::pos2(badge.right() - 1., badge.top() + 1.);
+                            ui.painter().circle_filled(dot_center, 4.5, fill);
+                            ui.painter().circle_filled(
+                                dot_center,
+                                3.,
+                                if is_online {
+                                    palette.online
+                                } else {
+                                    palette.muted
+                                },
+                            );
+                        }
+
+                        let text_rect = Rect::from_min_max(
+                            egui::pos2(rect.left() + 8., badge.bottom() + 6.),
+                            egui::pos2(rect.right() - 8., rect.bottom() - 6.),
+                        );
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(text_rect), |ui| {
+                            ui.vertical_centered(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.;
+                                let name_color = if online {
+                                    palette.ink
+                                } else {
+                                    palette.muted
+                                };
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(device.name)
+                                            .strong()
+                                            .size(12.5)
+                                            .color(name_color),
+                                    )
+                                    .truncate(),
+                                );
+                                let (status_text, status_color) = if is_current {
+                                    (language.text("已连接"), palette.accent)
+                                } else if !online {
+                                    (language.text("离线"), palette.muted)
+                                } else if can_switch {
+                                    (language.text("连接"), palette.accent)
+                                } else {
+                                    (language.text("连接"), palette.muted)
+                                };
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(status_text)
+                                            .size(11.)
+                                            .color(status_color),
+                                    )
+                                    .truncate(),
+                                );
                             });
                         });
+
+                        if enabled {
+                            resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        }
+                        if resp.clicked() {
+                            clicked_device_url = Some(device.address.clone());
+                        }
+                        resp.on_hover_text(&device.address);
                     });
                 }
             }
@@ -1150,6 +1284,31 @@ impl Desktop {
         if modal.inner || modal.should_close() {
             self.privacy_dialog = false;
         }
+    }
+}
+
+pub(super) fn device_icon_grid<T>(
+    ui: &mut Ui,
+    items: &[T],
+    min_tile_width: f32,
+    mut draw_tile: impl FnMut(&mut Ui, &T, f32),
+) {
+    let gap = 8.;
+    let avail = ui.available_width().max(min_tile_width);
+    let cols = ((avail + gap) / (min_tile_width + gap))
+        .floor()
+        .max(2.) as usize;
+    let tile_width = ((avail - gap * (cols - 1) as f32) / cols as f32).max(84.);
+    for (row_idx, row) in items.chunks(cols).enumerate() {
+        if row_idx > 0 {
+            ui.add_space(gap);
+        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for item in row {
+                draw_tile(ui, item, tile_width);
+            }
+        });
     }
 }
 
