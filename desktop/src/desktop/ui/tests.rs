@@ -16,6 +16,7 @@ fn reference_surfaces_keep_click_targets_separate() {
         project: "Referenced project".into(),
         project_id: "referenced".into(),
         provider: Provider::Codex,
+        linked_providers: Vec::new(),
     };
     let mut targets = [Rect::NOTHING; 4];
     let mut draw = |events, targets: &mut [Rect; 4]| {
@@ -123,6 +124,7 @@ fn reference_picker_places_the_current_project_first_and_keeps_project_identity(
         project_id: project_id.into(),
         project: project.into(),
         provider: Provider::Codex,
+        linked_providers: Vec::new(),
     };
     let items = [
         candidate("other", "foreign", "Shared title", "Newest elsewhere"),
@@ -175,6 +177,7 @@ fn reference_picker_keeps_room_for_results_with_few_matches() {
         project_id: "here".into(),
         project: "Workspace".into(),
         provider: Provider::Codex,
+        linked_providers: Vec::new(),
     }]));
     for expected_size in [vec2(760., 460.), vec2(400., 330.)] {
         let mut rect = Rect::NOTHING;
@@ -222,6 +225,7 @@ fn reference_picker_toggles_project_rows_and_keeps_browse_state_during_search() 
         project_id: id.into(),
         project: project.into(),
         provider: Provider::Codex,
+        linked_providers: Vec::new(),
     })
     .collect()));
     let draw = |picker: &mut ReferencePicker, events| {

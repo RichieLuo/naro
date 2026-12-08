@@ -1,5 +1,8 @@
 use super::*;
-use crate::{service::task_share::valid_title, web::task_share::ShareAction};
+use crate::{
+    service::task_share::{sanitize_share_title, valid_title},
+    web::task_share::ShareAction,
+};
 
 pub(super) fn action_menu_row(ui: &mut Ui, label: &str) -> bool {
     let label = Language::in_ui(ui).text(label);
@@ -853,10 +856,20 @@ impl Desktop {
             return;
         }
         if action_menu_row(ui, "任务分享") {
+            let title = self
+                .view
+                .session
+                .as_ref()
+                .map(|conv| conv.title.as_str())
+                .filter(|title| !title.trim().is_empty())
+                .or(self.view.title.as_deref())
+                .map(sanitize_share_title)
+                .filter(|title| !title.is_empty())
+                .unwrap_or_else(|| self.language.text("未命名会话").to_owned());
             self.open_action(ActionBody::TaskShare {
                 conversation_id: id.clone(),
                 settings: None,
-                title: self.language.text("任务进度").to_owned(),
+                title,
                 content: Default::default(),
             });
             self.request_task_share(ctx, id, None);

@@ -548,9 +548,9 @@ async function start() {
       } else if (request.method === "GET" && request.url === "/history/fixture") {
         data = {address: "http://127.0.0.1:" + controlPort + devicePath, code: historyDevice.code()};
       } else if (localOnly && request.method === "POST" && request.url === "/conversation-reference-fixture") {
-        async function seed(provider, prompt, title) {
+        async function seed(provider, prompt, title, cwd = historyDevice.cwd) {
           const run = await startRun(historyDevice, {
-            provider, prompt, session_id: undefined, images: [], fast_mode: undefined, reasoning_effort: "medium",
+            provider, prompt, cwd, session_id: undefined, images: [], fast_mode: undefined, reasoning_effort: "medium",
           });
           const finished = await waitFor(async () => {
             const result = await runRequest(historyDevice, "/" + run.id);
@@ -562,7 +562,12 @@ async function start() {
         }
         const source = await seed("claude", "Record work in source", "Earlier conversation");
         const target = await seed("antigravity", "Open the current work", "Current conversation");
-        data = {address: historyDevice.address, code: historyDevice.code(), source: source.conversation_id, target};
+        await hostRequest(historyDevice, "/projects/" + target.project_id, {name: "Naro"}, "PATCH");
+        const otherProject = path.join(historyDevice.deviceRoot, "我们是一家人");
+        await mkdir(otherProject, {recursive: true});
+        const other = await seed("claude", "改进图片预览的加载速度", "优化图片预览速度", otherProject);
+        data = {address: historyDevice.address, code: historyDevice.code(), source: source.conversation_id, target,
+          other_project: other.project_id};
       } else if (localOnly && request.method === "DELETE" && /^\/conversation-reference-fixture\/[a-f0-9-]+$/.test(url.pathname)) {
         await hostRequest(historyDevice, "/conversations/" + url.pathname.split("/").at(-1), undefined, "DELETE");
         data = {};

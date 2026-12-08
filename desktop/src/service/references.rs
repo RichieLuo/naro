@@ -25,6 +25,8 @@ pub(crate) struct ReferenceCandidate {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub project_id: String,
     pub provider: Provider,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked_providers: Vec<Provider>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -167,9 +169,9 @@ impl Service {
 
     pub(crate) fn reference_candidates(&self) -> Result<Vec<ReferenceCandidate>, String> {
         let db = self.db()?;
-        let mut stmt = db
-            .as_ref()
-            .unwrap()
+        let conn = db.as_ref().unwrap();
+        let mut bindings_by_conv = store::load_linked_providers(conn)?;
+        let mut stmt = conn
             .prepare(
                 "SELECT c.id, c.title, p.name, c.last_provider, p.id
              FROM conversations c JOIN projects p ON p.id = c.project_id
@@ -181,12 +183,19 @@ impl Service {
             )
             .map_err(|_| DB_ERROR)?;
         stmt.query_map([], |row| {
+            let id: String = row.get(0)?;
+            let provider = store::parse_provider(&row.get::<_, String>(3)?)
+                .unwrap_or(Provider::Codex);
+            let mut linked_providers = bindings_by_conv.remove(&id).unwrap_or_default();
+            if !linked_providers.contains(&provider) {
+                linked_providers.push(provider);
+            }
             Ok(ReferenceCandidate {
-                reference: ConversationReference::local(row.get(0)?, row.get(1)?),
+                reference: ConversationReference::local(id, row.get(1)?),
                 project: row.get(2)?,
                 project_id: row.get(4)?,
-                provider: store::parse_provider(&row.get::<_, String>(3)?)
-                    .unwrap_or(Provider::Codex),
+                provider,
+                linked_providers,
             })
         })
         .map_err(|_| DB_ERROR)?

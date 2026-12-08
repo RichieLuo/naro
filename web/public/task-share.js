@@ -72,7 +72,9 @@ let showingRouting = false;
 function render(data) {
   const chat = $("conversation");
   const atEnd = firstRender || chat.scrollHeight - chat.scrollTop - chat.clientHeight < 48;
-  $("chat-title").textContent = data.title;
+  const title = data.title?.trim() || "Naro";
+  $("chat-title").textContent = title;
+  document.title = title && title !== "Naro" ? `${title} · Naro` : "Naro · 任务分享";
   $("status").textContent = labels.operation[data.operation] || labels.status[data.status] || "状态未知";
   const steps = JSON.stringify(data.steps);
   if (steps !== lastSteps) {
@@ -110,6 +112,7 @@ function clear(status) {
   messageRows = [];
   showingRouting = false;
   $("chat-title").textContent = "Naro";
+  document.title = "Naro · 任务分享";
   $("status").textContent = status;
   $("share-plan").hidden = $("history-limit").hidden = $("routing-group").hidden = true;
   $("conversation-panes").removeAttribute("data-shared-routing");

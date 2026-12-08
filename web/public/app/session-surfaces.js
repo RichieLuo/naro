@@ -158,6 +158,14 @@ export function createSessionSurfaces({
 
   const shareOptions = [["user", "我的消息"], ["assistant", "智能体回复"], ["routing", "路由记录"]];
 
+  function defaultShareTitle(target) {
+    const raw = (target?.data?.title || target?.title || target?.localSession?.title || "")
+      .replace(/[\u0000-\u001f\u007f]/g, " ")
+      .trim();
+    const text = raw || t("未命名会话");
+    return Array.from(text).slice(0, 80).join("").trim() || t("未命名会话");
+  }
+
   async function requestShare(state, action) {
     if (!activeSurface(state) || state.pending) return;
     state.pending = true;
@@ -214,7 +222,7 @@ export function createSessionSurfaces({
       body.append(sessionStatus("请先在目标电脑启用 Naro 远程连接。"));
       sessionFooter(state, "刷新", () => requestShare(state));
     } else {
-      const title = sessionField(body, "公开标题", sessionInput(t("任务进度")));
+      const title = sessionField(body, "公开标题", sessionInput(defaultShareTitle(state.target)));
       title.required = true;
       title.maxLength = 80;
       body.append(sessionStatus("链接持有者无需登录。任务进度始终可见，勾选的内容会持续更新，包括后续消息。"));

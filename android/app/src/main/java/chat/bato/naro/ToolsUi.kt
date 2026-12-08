@@ -180,6 +180,11 @@ internal fun ToolIcon(type: String, color: Color, size: Dp = 19.dp) {
                     drawCircle(color, 6.6f, Offset(10f, 10f), style = Stroke(1.9f))
                     line(15, 15, 21, 21)
                 }
+                "computer" -> {
+                    poly(2, 4, 22, 4, 22, 16, 2, 16, 2, 4)
+                    line(12, 16, 12, 21)
+                    line(7, 21, 17, 21)
+                }
                 "folder" -> poly(2, 6, 9, 6, 11, 8, 21, 8, 21, 19, 2, 19, 2, 6)
                 "down" -> poly(5, 9, 12, 16, 19, 9)
                 "right" -> poly(9, 5, 16, 12, 9, 19)

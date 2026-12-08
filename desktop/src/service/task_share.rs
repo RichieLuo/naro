@@ -1,7 +1,10 @@
 //! Public progress uses explicitly selected fields, never the private transcript DTO.
 use super::{Service, Status};
 use crate::{
-    engine::{self, Provider, work::RunOperation},
+    engine::{
+        self, Provider,
+        work::{RunOperation, StepKind},
+    },
     routing::{
         ResolvedSessionRouting, RoutedTaskStatus, RoutingOutcome, RoutingRuleKind,
         SessionRoutingMode,
@@ -171,6 +174,19 @@ struct StoredRouting {
     tasks: Vec<StoredRoutedTask>,
 }
 
+#[derive(Default, Deserialize)]
+struct StoredAssistantWork {
+    #[serde(default)]
+    steps: Vec<StoredWorkStep>,
+}
+
+#[derive(Deserialize)]
+struct StoredWorkStep {
+    kind: StepKind,
+    #[serde(default)]
+    text: String,
+}
+
 #[derive(Deserialize)]
 struct StoredRoutedTask {
     status: Option<RoutedTaskStatus>,
@@ -233,6 +249,42 @@ impl From<&crate::routing::TurnRoutingDecision> for PublicRouting {
                 .collect(),
         }
     }
+}
+
+pub(crate) fn sanitize_share_title(title: &str) -> String {
+    let cleaned = title
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect::<String>();
+    let truncated: String = cleaned.trim().chars().take(MAX_TITLE_CHARS).collect();
+    truncated.trim().to_owned()
+}
+
+fn resolved_share_title(share_title: String, conversation_title: &str) -> String {
+    if matches!(
+        share_title.trim(),
+        "任务进度" | "Task progress" | "タスクの進捗"
+    ) {
+        let fallback = sanitize_share_title(conversation_title);
+        if !fallback.is_empty() {
+            return fallback;
+        }
+    }
+    share_title
+}
+
+fn assistant_reply_with_notes<'a>(
+    text: &str,
+    steps: impl Iterator<Item = (StepKind, &'a str)>,
+) -> String {
+    let mut parts = steps
+        .filter(|(kind, step_text)| *kind == StepKind::Note && !step_text.trim().is_empty())
+        .map(|(_, step_text)| step_text.trim_matches(['\r', '\n']))
+        .collect::<Vec<_>>();
+    if !text.trim().is_empty() {
+        parts.push(text.trim_matches(['\r', '\n']));
+    }
+    parts.join("\n\n")
 }
 
 pub(crate) fn valid_token(token: &str) -> bool {
@@ -339,13 +391,14 @@ impl Service {
         let share = conn.query_row(
             "SELECT s.conversation_id, s.title, s.show_user, s.show_assistant, s.show_routing,
                     c.routing_mode, c.routing_group_id, COALESCE(c.default_provider, c.last_provider),
-                    COALESCE(c.default_model, c.last_model)
+                    COALESCE(c.default_model, c.last_model), c.title
              FROM task_shares s JOIN conversations c ON c.id = s.conversation_id WHERE s.token = ?1",
             [token],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?,
                 ShareContent { user: row.get(2)?, assistant: row.get(3)?, routing: row.get(4)? },
                 row.get::<_, String>(5)?, row.get::<_, Option<String>>(6)?,
-                row.get::<_, String>(7)?, row.get::<_, Option<String>>(8)?)),
+                row.get::<_, String>(7)?, row.get::<_, Option<String>>(8)?,
+                row.get::<_, String>(9)?)),
         ).optional().map_err(|_| DB_ERROR)?;
         let Some((
             id,
@@ -355,12 +408,13 @@ impl Service {
             routing_group,
             default_provider,
             default_model,
+            conversation_title,
         )) = share
         else {
             return Ok(None);
         };
         let mut progress = PublicProgress {
-            title,
+            title: resolved_share_title(title, &conversation_title),
             content,
             status: ProgressStatus::Idle,
             operation: None,
@@ -421,7 +475,8 @@ impl Service {
             let mut stmt = conn
                 .prepare(
                     "SELECT CASE WHEN ?2 THEN user_text END, CASE WHEN ?3 THEN assistant_text END,
-                        CASE WHEN ?4 THEN routing_json END, status FROM conversation_turns
+                        CASE WHEN ?3 THEN assistant_work_json END, CASE WHEN ?4 THEN routing_json END,
+                        status FROM conversation_turns
                  WHERE conversation_id = ?1 ORDER BY turn_seq DESC LIMIT ?5",
                 )
                 .map_err(|_| DB_ERROR)?;
@@ -435,14 +490,29 @@ impl Service {
                         MAX_TURNS + 1
                     ],
                     |row| {
-                        let routing: Option<String> = row.get(2)?;
+                        let assistant_text: Option<String> = row.get(1)?;
+                        let assistant_work: Option<String> = row.get(2)?;
+                        let routing: Option<String> = row.get(3)?;
+                        let status: String = row.get(4)?;
+                        let assistant = assistant_text.map(|text| {
+                            let work = assistant_work
+                                .as_deref()
+                                .and_then(|json| {
+                                    serde_json::from_str::<StoredAssistantWork>(json).ok()
+                                })
+                                .unwrap_or_default();
+                            limited(&assistant_reply_with_notes(
+                                &text,
+                                work.steps.iter().map(|step| (step.kind, step.text.as_str())),
+                            ))
+                        });
                         Ok(PublicTurn {
                             user: row.get::<_, Option<String>>(0)?.map(|text| limited(&text)),
-                            assistant: row.get::<_, Option<String>>(1)?.map(|text| limited(&text)),
+                            assistant,
                             routing: routing
                                 .and_then(|json| serde_json::from_str::<PublicRouting>(&json).ok())
                                 .map(PublicRouting::bound),
-                            failed: row.get::<_, String>(3)? == "failed",
+                            failed: status == "failed",
                             ..PublicTurn::default()
                         })
                     },
@@ -508,7 +578,16 @@ impl Service {
                         .skip(persisted)
                         .map(|(index, (user, reply))| PublicTurn {
                             user: content.user.then(|| limited(user)),
-                            assistant: content.assistant.then(|| limited(&reply.text)),
+                            assistant: content.assistant.then(|| {
+                                limited(&assistant_reply_with_notes(
+                                    &reply.text,
+                                    reply
+                                        .work
+                                        .steps
+                                        .iter()
+                                        .map(|step| (step.kind, step.text.as_str())),
+                                ))
+                            }),
                             routing: if content.routing {
                                 reply.routing.as_ref().map(PublicRouting::from)
                             } else {
@@ -820,5 +899,96 @@ pub(crate) mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn task_share_includes_interrupted_note_steps_and_resolves_legacy_title() {
+        use super::super::tests::test_run;
+        use crate::engine::work::{Step, StepStatus};
+        use std::{path::PathBuf, sync::Arc};
+
+        let service = fixture();
+        let interrupted_work = json!({
+            "plan": [{"step": "private-plan", "status": "inProgress"}],
+            "steps": [
+                {"id": "reason-1", "kind": "reasoning", "status": "interrupted", "text": "private-thinking"},
+                {"id": "cmd-1", "kind": "command", "status": "interrupted", "text": "private-command"},
+                {"id": "note-1", "kind": "note", "status": "complete", "text": "First progress note"},
+                {"id": "note-2", "kind": "note", "status": "interrupted", "text": "Interrupted partial note"}
+            ]
+        });
+        service
+            .db()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .execute(
+                "INSERT INTO conversation_turns (conversation_id, turn_seq, provider, native_session_id,
+                    user_text, assistant_text, assistant_work_json, routing_json, status, error, created_at, updated_at)
+                 VALUES ('conversation', 2, 'codex', 'private-session', 'Follow-up prompt', '', ?1, NULL, 'stopped', NULL, 2, 2)",
+                [interrupted_work.to_string()],
+            )
+            .unwrap();
+        service
+            .enable_task_share(
+                "conversation",
+                "任务进度",
+                ShareContent {
+                    user: true,
+                    assistant: true,
+                    routing: false,
+                },
+            )
+            .unwrap();
+
+        let run = Arc::new(test_run(PathBuf::new()));
+        {
+            let mut state = run.edit(false);
+            state.info.run.conversation_id = "conversation".into();
+            state.info.prompt = "Live prompt".into();
+            state.info.output.clear();
+            state.info.saved_turn_seqs.clear();
+            state.info.work.steps.push(Step {
+                id: "live-note".into(),
+                kind: StepKind::Note,
+                status: StepStatus::Running,
+                after: None,
+                text_offset: None,
+                text: "Live commentary note".into(),
+                exit_code: None,
+                operation: None,
+            });
+            state.info.work.steps.push(Step {
+                id: "live-cmd".into(),
+                kind: StepKind::Command,
+                status: StepStatus::Running,
+                after: None,
+                text_offset: None,
+                text: "private-live-cmd".into(),
+                exit_code: None,
+                operation: None,
+            });
+        }
+        service.0.runs.lock().unwrap().insert("run".into(), run);
+
+        let data = serde_json::to_value(
+            service
+                .public_task_progress(&token(&service))
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(data["title"], "Private title");
+        assert_eq!(
+            data["turns"][1]["assistant"],
+            "First progress note\n\nInterrupted partial note"
+        );
+        assert_eq!(data["turns"][2]["assistant"], "Live commentary note");
+        for private in ["private-thinking", "private-command", "private-live-cmd", "private-plan"] {
+            assert!(
+                !data.to_string().contains(private),
+                "public response included {private}"
+            );
+        }
     }
 }

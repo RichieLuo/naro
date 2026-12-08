@@ -1631,6 +1631,20 @@ fn run_multi_engine_acceptance(root: &Path) {
     let restarted = Service::default();
     let restored_record = restarted.conversation_record(&conv_id).unwrap().unwrap();
     assert_eq!(restored_record.bindings.len(), 3);
+    let candidates = restarted.reference_candidates().unwrap();
+    let reference = candidates
+        .iter()
+        .find(|candidate| candidate.reference.id == conv_id)
+        .unwrap();
+    let listed = restarted
+        .conversations(None, true)
+        .unwrap()
+        .into_iter()
+        .find(|row| row.id == conv_id)
+        .unwrap();
+    assert_eq!(reference.provider, listed.last_provider);
+    assert_eq!(reference.linked_providers, listed.linked_providers);
+    assert_eq!(reference.linked_providers.len(), 3);
     assert_eq!(
         restored_record
             .bindings

@@ -26,8 +26,10 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
+import java.io.File
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.text.DateFormat
@@ -40,6 +42,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Rule
@@ -1068,6 +1071,103 @@ class SidebarToolsTest {
         }
     }
 
+    @Test
+    fun referencePickerGroupsSearchesAndAttachesFromOtherDevice() {
+        SidebarServer().use { server ->
+            val prefix = "references-${UUID.randomUUID()}-"
+            val context = object : ContextWrapper(app.activity.applicationContext) {
+                override fun getApplicationContext(): Context = this
+                override fun getSharedPreferences(name: String, mode: Int) =
+                    baseContext.getSharedPreferences(prefix + name, mode)
+            }
+            val origin = server.origin
+            val current = "$origin/devices/${"a".repeat(32)}/"
+            val source = "$origin/devices/${"b".repeat(32)}/"
+            val vault = PairingVault(context)
+            vault.write("account", json("relay" to origin, "user_id" to "owner", "token" to "fixture"))
+            for (address in listOf(current, source)) {
+                vault.write("cookie:$address", json("cookie" to "naro_device_v2=fixture", "expires" to Long.MAX_VALUE))
+            }
+            val saved = JSONArray(listOf(
+                json("address" to current, "name" to "我的 MacBook"),
+                json("address" to source, "name" to "工作室 Mac"),
+            ))
+            context.getSharedPreferences("naro.directory", Context.MODE_PRIVATE).edit()
+                .putString("selected", current).putString("devices", saved.toString())
+                .putString("owner:$current", "owner").putString("owner:$source", "owner").apply()
+
+            val directory = DeviceDirectory(context)
+            val state = ChatState(requireNotNull(directory.client), context,
+                ConversationTarget("codex", "current", "/fixture/naro", projectId = "naro"))
+            val instrumentation = InstrumentationRegistry.getInstrumentation()
+            val capture = InstrumentationRegistry.getArguments().getString("captureReferencePicker")
+            var attached by mutableStateOf<ChatReference?>(null)
+            try {
+                app.activityRule.scenario.onActivity { activity ->
+                    val prefs = Preferences(context)
+                    prefs.change("appearance", if (capture == "dark") "dark" else "light")
+                    activity.setContent {
+                        NaroAppearance(prefs) {
+                            Box(Modifier.fillMaxSize().background(NaroTheme.colors.paper)) {
+                                ChatReferencePicker(state, directory, dismiss = {}) { attached = it }
+                            }
+                        }
+                    }
+                }
+                val first = "优化移动端会话卡片和项目分组"
+                awaitText(first)
+                val multiEngineRow = hasAnyAncestor(hasTestTag("conversation.referenceOption.picker"))
+                for (provider in listOf("codex", "claude")) {
+                    app.onAllNodes(multiEngineRow and hasTestTag("conversation.referenceEngine.$provider"), useUnmergedTree = true)
+                        .assertCountEquals(1)
+                        .onFirst().assertIsDisplayed()
+                }
+                val project = app.onNodeWithText("Naro")
+                val otherProject = app.onNodeWithText("我们是一家人")
+                if (capture != null) {
+                    app.waitForIdle()
+                    File(app.activity.filesDir, "reference-picker-$capture.png").outputStream().use {
+                        instrumentation.uiAutomation.takeScreenshot().compress(Bitmap.CompressFormat.PNG, 100, it)
+                    }
+                }
+                assertTrue(project.getUnclippedBoundsInRoot().top < otherProject.getUnclippedBoundsInRoot().top)
+                project.performClick()
+                app.onNodeWithText(first).assertDoesNotExist()
+                val search = app.onNodeWithTag("conversation.referenceSearch")
+                search.performClick().performTextInput("字体")
+                app.onNodeWithText("排查字体回退与图片长按").assertIsDisplayed()
+                search.performTextClearance()
+                app.onNodeWithText(first).assertDoesNotExist()
+                search.performImeAction()
+                project.performClick()
+                app.onNodeWithText(first).assertIsDisplayed()
+
+                val searchTop = search.getUnclippedBoundsInRoot().top
+                val results = app.onNodeWithTag("conversation.referenceList")
+                val reports = "conversation.referenceProject.reports"
+                results.performScrollToNode(hasTestTag(reports))
+                app.onNodeWithTag(reports).performClick()
+                results.performScrollToNode(hasText("运营工具会话 18"))
+                assertEquals(searchTop.value, search.getUnclippedBoundsInRoot().top.value, 4f)
+                search.assertIsDisplayed()
+
+                app.onNodeWithText("工作室 Mac").performClick()
+                awaitText("核对跨设备消息记录")
+                app.onNode(hasAnyAncestor(hasTestTag("conversation.referenceOption.studio")) and
+                    hasTestTag("conversation.referenceEngine.codex"), useUnmergedTree = true).assertIsDisplayed()
+                app.onNodeWithText("核对跨设备消息记录").performClick()
+                app.waitUntil(8000) { attached?.id == "remote-studio" }
+                assertEquals("studio", attached?.conversationId)
+                assertTrue(server.requests.contains("POST /devices/${"b".repeat(32)}/api/conversation-references/studio/grant"))
+            } finally {
+                directory.close()
+                for (name in listOf("naro.directory", "naro.pairing", "naro.settings")) {
+                    context.getSharedPreferences(name, Context.MODE_PRIVATE).edit().clear().apply()
+                }
+            }
+        }
+    }
+
     private fun awaitText(value: String) {
         app.waitUntil(8000) { app.onAllNodesWithText(value).fetchSemanticsNodes().isNotEmpty() }
     }
@@ -1198,6 +1298,28 @@ private class SidebarServer : Closeable {
 
     private fun response(path: String): String =
         when (path) {
+            "/devices/${"a".repeat(32)}/api/conversation-references" ->
+                """{"items":[
+                    {"id":"other","title":"整理员工线体验","project_id":"family","project":"我们是一家人","provider":"claude"},
+                    {"id":"current","title":"当前正在聊的会话","project_id":"naro","project":"Naro","provider":"codex"},
+                    {"id":"picker","title":"优化移动端会话卡片和项目分组","project_id":"naro","project":"Naro","provider":"claude","linked_providers":["codex","claude","codex"]},
+                    {"id":"fonts","title":"排查字体回退与图片长按","project_id":"naro","project":"Naro","provider":"claude"},
+                    {"id":"remote","title":"检查跨设备会话的在线状态","project_id":"naro","project":"Naro","provider":"antigravity"},
+                    {"id":"router","title":"对齐模型路由与权限设置","project_id":"naro","project":"Naro","provider":"grok"},
+                    {"id":"storybook","title":"调整历史记录导出","project_id":"family","project":"我们是一家人","provider":"codex"},
+                    {"id":"report","title":"设计月度报告模板","project_id":"reports","project":"运营工具","provider":"claude"},
+                    ${(1..18).joinToString(",") {
+                        """{"id":"report-$it","title":"运营工具会话 $it","project_id":"reports","project":"运营工具","provider":"codex"}"""
+                    }},
+                    {"id":"assets","title":"整理素材库","project_id":"assets","project":"设计素材","provider":"codex"}
+                ]}"""
+            "/devices/${"b".repeat(32)}/api/conversation-references" ->
+                """{"items":[{"id":"studio","title":"核对跨设备消息记录","project_id":"shared","project":"跨端联调","provider":"codex"}]}"""
+            "/devices/${"a".repeat(32)}/api/conversation-references/context" ->
+                """{"device_id":"${"a".repeat(32)}"}"""
+            "/devices/${"b".repeat(32)}/api/conversation-references/studio/grant" -> """{"grant":"fixture"}"""
+            "/devices/${"a".repeat(32)}/api/conversation-references/link" ->
+                """{"id":"remote-studio","conversation_id":"studio","title":"核对跨设备消息记录","device_id":"${"b".repeat(32)}","device_name":"工作室 Mac"}"""
             "/api/conversations/linked" ->
                 if (longHistory) {
                     val count = if (expiredReply) 31 else 30

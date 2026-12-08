@@ -2325,28 +2325,33 @@ fn row_to_project(row: &rusqlite::Row<'_>) -> rusqlite::Result<NaroProject> {
     })
 }
 
+pub(super) fn load_linked_providers(
+    conn: &Connection,
+) -> Result<HashMap<String, Vec<Provider>>, String> {
+    let mut bindings_by_conv: HashMap<String, Vec<Provider>> = HashMap::new();
+    let mut stmt = conn
+        .prepare("SELECT conversation_id, provider FROM conversation_bindings ORDER BY created_at ASC")
+        .map_err(|_| DB_ERROR)?;
+    let rows = stmt
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+        .map_err(|_| DB_ERROR)?;
+    for (conv_id, provider_str) in rows.filter_map(Result::ok) {
+        if let Some(provider) = parse_provider(&provider_str) {
+            let entry = bindings_by_conv.entry(conv_id).or_default();
+            if !entry.contains(&provider) {
+                entry.push(provider);
+            }
+        }
+    }
+    Ok(bindings_by_conv)
+}
+
 fn load_conversations(
     conn: &Connection,
     project_id: Option<&str>,
     include_archived: bool,
 ) -> Result<Vec<NaroConversation>, String> {
-    let mut bindings_by_conv: HashMap<String, Vec<Provider>> = HashMap::new();
-    {
-        let mut stmt = conn
-            .prepare("SELECT conversation_id, provider FROM conversation_bindings ORDER BY created_at ASC")
-            .map_err(|_| DB_ERROR)?;
-        let rows = stmt
-            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
-            .map_err(|_| DB_ERROR)?;
-        for (conv_id, provider_str) in rows.filter_map(Result::ok) {
-            if let Some(provider) = parse_provider(&provider_str) {
-                let entry = bindings_by_conv.entry(conv_id).or_default();
-                if !entry.contains(&provider) {
-                    entry.push(provider);
-                }
-            }
-        }
-    }
+    let mut bindings_by_conv = load_linked_providers(conn)?;
 
     let mut turn_counts: HashMap<String, i64> = HashMap::new();
     {

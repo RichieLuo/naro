@@ -206,6 +206,18 @@ struct ConversationUnsentFollowUp: Identifiable {
     var id: String { entry["id"].string }
 }
 
+struct ConversationHistoryRow: Identifiable, Equatable {
+    let id: String
+    let index: Int
+    let token: Int
+    let entry: JSON
+    let modelChange: ConversationModelChange?
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.id == rhs.id && lhs.token == rhs.token && lhs.modelChange == rhs.modelChange
+    }
+}
+
 @MainActor
 @Observable
 final class ConversationModel {
@@ -222,12 +234,26 @@ final class ConversationModel {
     var draft = ConversationDraft()
     var parkedDrafts: [ConversationDraft] = []
     var startupDraft: ConversationDraft?
-    var snapshot: JSON?
+    var snapshot: JSON? {
+        didSet {
+            snapshotVersion &+= 1
+            let present = snapshot != nil
+            if hasSnapshot != present { hasSnapshot = present }
+        }
+    }
+    private(set) var hasSnapshot = false
+    private(set) var snapshotVersion = 0
     private(set) var turnClockStartedAt: ContinuousClock.Instant?
     private(set) var finishedTurnElapsed: Int?
     var history: [JSON] = []
+    private(set) var historyRows: [ConversationHistoryRow] = []
+    private(set) var historyLastModel: ConversationTurnModel?
+    private(set) var historyVersion = 0
+    @ObservationIgnored private var nextRowToken = 1
+    @ObservationIgnored private var latestHistoryUsage: JSON?
     private(set) var recordedAgents: [JSON]?
     var historyLoading = false
+    @ObservationIgnored private var historyRequestInFlight = false
     var showHistoryLoading: Bool {
         (restoredHistory || sessionID == nil || client.historyCacheScope == nil)
             && cachedHistoryReport == nil && (historyLoading || runID != nil)
@@ -290,21 +316,21 @@ final class ConversationModel {
     private var historyRequestWarning = ""
     @ObservationIgnored private var cachedHistoryReport: JSON?
     private var permissionLoaded = false
-    private var permissionPersistent = true
-    private var permissionRevision = 0
-    private var retiredRunIDs: Set<String> = []
-    private var runSelectedAt: ContinuousClock.Instant?
-    private var completedReplyRunID: String?
-    private var unavailableRunID: String?
+    @ObservationIgnored private var permissionPersistent = true
+    @ObservationIgnored private var permissionRevision = 0
+    @ObservationIgnored private var retiredRunIDs: Set<String> = []
+    @ObservationIgnored private var runSelectedAt: ContinuousClock.Instant?
+    @ObservationIgnored private var completedReplyRunID: String?
+    @ObservationIgnored private var unavailableRunID: String?
     @ObservationIgnored private var checkingRunID: String?
-    private var locallyStartedRun: String?
-    private var localHistoryCount = 0
-    private var historyEpoch = 0
+    @ObservationIgnored private var locallyStartedRun: String?
+    @ObservationIgnored private var localHistoryCount = 0
+    @ObservationIgnored private var historyEpoch = 0
     private var restoredHistory = false
-    private var optionsRevision = 0
+    @ObservationIgnored private var optionsRevision = 0
     @ObservationIgnored private var modelsRequestRevision: Int?
-    private var setupsByLocation: [String: ConversationSetup] = [:]
-    private var offlineNotice = false
+    @ObservationIgnored private var setupsByLocation: [String: ConversationSetup] = [:]
+    @ObservationIgnored private var offlineNotice = false
 
     let onChange: () async -> Void
     private let onLiveActivity: (ConversationLiveActivityEvent) -> Void
@@ -339,15 +365,12 @@ final class ConversationModel {
         let liveUsage = snapshot?["replies"].array.reversed().lazy.compactMap {
             $0["work"]["context"].isNull ? nil : $0["work"]["context"]
         }.first
-        let historyUsage = history.reversed().lazy.compactMap {
-            $0["work"]["context"].isNull ? nil : $0["work"]["context"]
-        }.first
         return ConversationContext(
             session: session,
             sessionID: sessionID,
             cwd: cwd,
             runID: runID,
-            usage: liveUsage ?? historyUsage,
+            usage: liveUsage ?? latestHistoryUsage,
             starting: submitting,
             model: selectedModel
         )
@@ -634,25 +657,37 @@ final class ConversationModel {
 
     @discardableResult
     func loadHistory(refresh: Bool = false) async -> Bool {
-        guard let id = sessionID, !historyLoading || refresh else { return false }
+        guard let id = sessionID, !historyRequestInFlight || refresh else { return false }
         historyEpoch += 1
         let epoch = historyEpoch
         let provider = destination.provider
         let scope = client.historyCacheScope
         let key = scope.map { ConversationHistoryCache.Key(scope: $0, provider: provider, sessionID: id) }
         let cache = ConversationHistoryCache.shared
-        historyLoading = true
-        defer { if epoch == historyEpoch { historyLoading = false } }
+        historyRequestInFlight = true
+        if history.isEmpty && cachedHistoryReport == nil && !historyLoading {
+            historyLoading = true
+        }
+        defer {
+            if epoch == historyEpoch {
+                historyRequestInFlight = false
+                if historyLoading { historyLoading = false }
+            }
+        }
         if !restoredHistory, let key {
             let cached = await cache.read(key)
             guard !Task.isCancelled, epoch == historyEpoch, id == sessionID, client.historyCacheScope == scope else { return false }
             restoredHistory = true
             if let cached {
                 cachedHistoryReport = cached
-                historyModel = cached["model"].optionalString
-                historyEffort = cached["reasoning_effort"].optionalString
-                transcriptWarning = cached["warning"].string
-                recordedAgents = cached["agents"].isNull ? nil : cached["agents"].array
+                let nextModel = cached["model"].optionalString
+                if historyModel != nextModel { historyModel = nextModel }
+                let nextEffort = cached["reasoning_effort"].optionalString
+                if historyEffort != nextEffort { historyEffort = nextEffort }
+                let nextWarning = cached["warning"].string
+                if transcriptWarning != nextWarning { transcriptWarning = nextWarning }
+                let nextAgents = cached["agents"].isNull ? nil : cached["agents"].array
+                if recordedAgents != nextAgents { recordedAgents = nextAgents }
                 reconcile(cached["messages"].array, revision: cached["revision"].optionalString)
             }
         }
@@ -677,7 +712,7 @@ final class ConversationModel {
             clearOfflineNotice()
             let previousPermissionQuery = permissionQuery()
             let conversation = value["conversation"].isNull ? value["session"] : value["conversation"]
-            session = conversation
+            if session != conversation { session = conversation }
             if let owner = conversation["last_provider"].optionalString ?? conversation["provider"].optionalString,
                let convID = conversation["id"].optionalString,
                SessionInventory.providers.contains(owner), !convID.isEmpty {
@@ -691,7 +726,7 @@ final class ConversationModel {
                 followActiveProvider(active["provider"].optionalString ?? conversation["last_provider"].optionalString ?? destination.provider)
             }
             refreshPermission(ifChangedFrom: previousPermissionQuery)
-            historyRequestWarning = ""
+            if !historyRequestWarning.isEmpty { historyRequestWarning = "" }
             if !report.isNull {
                 let messages = report["messages"].array
                 let revision = report["revision"].optionalString
@@ -699,13 +734,16 @@ final class ConversationModel {
                 // An active run or a failed history read can return an empty report.
                 if messages.isEmpty, warning == "Claude Code 的原始会话文件已经移动或清理" {
                     clearHistory()
-                    historyRequestWarning = warning
+                    if historyRequestWarning != warning { historyRequestWarning = warning }
                     update = .remove
                 } else if !messages.isEmpty || revision != nil || (warning.isEmpty && active.isNull) {
-                    historyModel = report["model"].optionalString
-                    historyEffort = report["reasoning_effort"].optionalString
-                    transcriptWarning = warning
-                    recordedAgents = report["agents"].isNull ? nil : report["agents"].array
+                    let nextModel = report["model"].optionalString
+                    if historyModel != nextModel { historyModel = nextModel }
+                    let nextEffort = report["reasoning_effort"].optionalString
+                    if historyEffort != nextEffort { historyEffort = nextEffort }
+                    if transcriptWarning != warning { transcriptWarning = warning }
+                    let nextAgents = report["agents"].isNull ? nil : report["agents"].array
+                    if recordedAgents != nextAgents { recordedAgents = nextAgents }
                     reconcile(messages, revision: revision, authoritative: warning.isEmpty && active.isNull)
                     loadedReply = warning.isEmpty && active.isNull && history.contains { $0["role"].string == "assistant" }
                     if report != cachedHistoryReport {
@@ -713,13 +751,14 @@ final class ConversationModel {
                         update = .replace(report)
                     }
                 } else {
-                    historyRequestWarning = warning
+                    if historyRequestWarning != warning { historyRequestWarning = warning }
                 }
             }
         } catch {
             if !(error is CancellationError), !Task.isCancelled, epoch == historyEpoch,
                sessionID == id, client.historyCacheScope == scope {
-                historyRequestWarning = error.localizedDescription
+                let message = error.localizedDescription
+                if historyRequestWarning != message { historyRequestWarning = message }
                 let status = Self.status(error)
                 if status == 404 || status == 410 ||
                     (status == 400 && historyRequestWarning == "找不到这个原始会话，请刷新历史") {
@@ -763,7 +802,7 @@ final class ConversationModel {
 
     private func displaySavedReply(_ id: String, selectedAt: ContinuousClock.Instant?) async -> CompletedReplyDisplay {
         guard sessionID != nil else { return .expiredUnbound }
-        guard !historyLoading, await loadHistory(refresh: true), !Task.isCancelled,
+        guard !historyRequestInFlight, await loadHistory(refresh: true), !Task.isCancelled,
               !submitting, runID == nil, runSelectedAt == selectedAt else { return .unavailable }
         // While the expired run's partial snapshot remains on screen, its reply on disk
         // has yet to match the displayed turn.
@@ -772,24 +811,72 @@ final class ConversationModel {
         return .displayed
     }
 
+    private func updateHistory(_ messages: [JSON], forceRowsRebuild: Bool = false) {
+        let changed = history != messages
+        guard changed || forceRowsRebuild else { return }
+        if changed {
+            history = messages
+            latestHistoryUsage = messages.reversed().lazy.compactMap {
+                $0["work"]["context"].isNull ? nil : $0["work"]["context"]
+            }.first
+            historyVersion &+= 1
+        }
+        let previous = historyRows
+        let provider = destination.provider
+        var lastModel: ConversationTurnModel?
+        var rows: [ConversationHistoryRow] = []
+        rows.reserveCapacity(messages.count)
+        for index in messages.indices {
+            let entry = messages[index]
+            let role = entry["role"].string
+            let modelChange: ConversationModelChange?
+            if role == "assistant", index > 0, messages[index - 1]["role"].string == "user" {
+                modelChange = nil
+            } else {
+                let next = index + 1
+                let reply: JSON? = role == "user" && next < messages.count && messages[next]["role"].string == "assistant"
+                    ? messages[next] : nil
+                let engine = reply?["provider"].optionalString ?? entry["provider"].optionalString ?? provider
+                let identity = ConversationTurnModel(engine, reply?["model"].optionalString, fallback: entry["model"].optionalString)
+                modelChange = identity.record(after: &lastModel)
+            }
+            let token: Int
+            if index < previous.count, previous[index].entry == entry {
+                token = previous[index].token
+            } else {
+                token = nextRowToken
+                nextRowToken &+= 1
+            }
+            rows.append(ConversationHistoryRow(
+                id: "history-\(index)",
+                index: index,
+                token: token,
+                entry: entry,
+                modelChange: modelChange
+            ))
+        }
+        if historyRows != rows { historyRows = rows }
+        if historyLastModel != lastModel { historyLastModel = lastModel }
+    }
+
     private func clearHistory() {
         cachedHistoryReport = nil
-        history = []
-        finishedTurnElapsed = nil
-        recordedAgents = nil
-        historyModel = nil
-        historyEffort = nil
-        transcriptWarning = ""
-        transcriptRevision = nil
+        updateHistory([])
+        if finishedTurnElapsed != nil { finishedTurnElapsed = nil }
+        if recordedAgents != nil { recordedAgents = nil }
+        if historyModel != nil { historyModel = nil }
+        if historyEffort != nil { historyEffort = nil }
+        if !transcriptWarning.isEmpty { transcriptWarning = "" }
+        if transcriptRevision != nil { transcriptRevision = nil }
     }
 
     private func reconcile(_ messages: [JSON], revision: String?, authoritative: Bool = false) {
         guard let snapshot else {
             if transcriptRevision != revision || history.count != messages.count {
-                finishedTurnElapsed = nil
+                if finishedTurnElapsed != nil { finishedTurnElapsed = nil }
             }
-            history = messages
-            transcriptRevision = revision
+            updateHistory(messages)
+            if transcriptRevision != revision { transcriptRevision = revision }
             return
         }
         let followUps = snapshot["follow_ups"].array
@@ -802,8 +889,8 @@ final class ConversationModel {
                 && matchesPrompts(prompts, in: messages[$0...], allowPartial: runID != nil)
         }) else {
             if runID != nil || unavailable {
-                history = messages
-                transcriptRevision = revision
+                updateHistory(messages)
+                if transcriptRevision != revision { transcriptRevision = revision }
             }
             return
         }
@@ -815,8 +902,8 @@ final class ConversationModel {
             self.snapshot = nil
             runModel = nil
             completedReplyRunID = unavailableRunID
-            history = messages
-            transcriptRevision = revision
+            updateHistory(messages)
+            if transcriptRevision != revision { transcriptRevision = revision }
             return
         }
         if runID == nil, !unavailable,
@@ -825,11 +912,11 @@ final class ConversationModel {
             finishedTurnElapsed = snapshot["turn_elapsed_ms"].optionalInt
             self.snapshot = nil
             runModel = nil
-            history = messages
-            transcriptRevision = revision
+            updateHistory(messages)
+            if transcriptRevision != revision { transcriptRevision = revision }
         } else {
-            history = Array(messages[..<index])
-            if runID != nil || unavailable { transcriptRevision = revision }
+            updateHistory(Array(messages[..<index]))
+            if (runID != nil || unavailable), transcriptRevision != revision { transcriptRevision = revision }
         }
     }
 
@@ -1433,9 +1520,13 @@ final class ConversationModel {
         let previous = outboxKey
         let previousEffortsKey = sessionEffortsKey
         let previousEfforts = savedEfforts
+        let providerChanged = destination.provider != provider
         sessionID = id
         destination.provider = provider
         destination.sessionID = id
+        if providerChanged && !history.isEmpty {
+            updateHistory(history, forceRowsRebuild: true)
+        }
         restoreSessionEfforts()
         if let key = sessionEffortsKey, let previousEffortsKey, previousEffortsKey != key, !previousEfforts.isEmpty {
             for (engine, choices) in previousEfforts {
@@ -1464,10 +1555,11 @@ final class ConversationModel {
             // A live snapshot can temporarily cover its persisted history suffix.
             // Restore that suffix as soon as a newer run takes its place.
             if snapshot != nil, let cachedHistoryReport {
-                history = cachedHistoryReport["messages"].array
-                transcriptRevision = cachedHistoryReport["revision"].optionalString
+                updateHistory(cachedHistoryReport["messages"].array)
+                let rev = cachedHistoryReport["revision"].optionalString
+                if transcriptRevision != rev { transcriptRevision = rev }
             }
-            snapshot = nil
+            if snapshot != nil { snapshot = nil }
             turnClockStartedAt = nil
             finishedTurnElapsed = nil
             dismissedApproval = nil

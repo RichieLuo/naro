@@ -8,8 +8,8 @@ struct RemoteFilePreview: View {
     @Environment(\.naroLanguage) private var language
     @Environment(\.dismiss) private var dismiss
     @State private var file: JSON?
-    @State private var document: FileMarkup?
-    @State private var highlighted: FileMarkup?
+    @State private var document: RenderedFileMarkup?
+    @State private var highlighted: AttributedString?
     @State private var image: UIImage?
     @State private var error: String?
     @State private var loading = true
@@ -96,8 +96,7 @@ struct RemoteFilePreview: View {
 
             if !source, let document {
                 ScrollView {
-                    FileMarkupBlock(node: document)
-                        .textSelection(.enabled)
+                    FileMarkupBlock(rendered: document)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding()
                 }
@@ -114,7 +113,7 @@ struct RemoteFilePreview: View {
                 })
             } else {
                 ScrollView([.horizontal, .vertical]) {
-                    Text(highlighted?.inline(preservingWhitespace: true) ?? AttributedString(file["text"].string))
+                    Text(highlighted ?? AttributedString(file["text"].string))
                         .font(.system(.subheadline, design: .monospaced))
                         .textSelection(.enabled)
                         .fixedSize(horizontal: true, vertical: false)
@@ -134,8 +133,8 @@ struct RemoteFilePreview: View {
                 let content = try await client.request(path)
                 file = content
                 image = nil
-                document = content["html"].optionalString.flatMap(FileMarkup.read)
-                highlighted = content["code_html"].optionalString.flatMap(FileMarkup.read)
+                document = content["html"].optionalString.flatMap(FileMarkup.render)
+                highlighted = content["code_html"].optionalString.flatMap { FileMarkup.read($0)?.inline(preservingWhitespace: true) }
             } else {
                 let (data, _) = try await client.data(path)
                 guard let decoded = UIImage(data: data) else {
@@ -161,6 +160,13 @@ struct FileMarkup {
     var text = ""
     var children: [FileMarkup] = []
 
+    private static let renderedCache: NSCache<NSString, RenderedFileMarkup> = {
+        let cache = NSCache<NSString, RenderedFileMarkup>()
+        cache.countLimit = 256
+        cache.totalCostLimit = 16 * 1024 * 1024
+        return cache
+    }()
+
     static func read(_ html: String) -> FileMarkup? {
         let parser = XMLParser(data: Data(("<document>" + html + "</document>").utf8))
         let reader = FileMarkupReader()
@@ -169,13 +175,26 @@ struct FileMarkup {
         return parser.parse() ? reader.result : nil
     }
 
+    static func render(_ html: String) -> RenderedFileMarkup? {
+        let key = html as NSString
+        if let cached = renderedCache.object(forKey: key) {
+            return cached
+        }
+        guard let root = read(html) else { return nil }
+        let rendered = RenderedFileMarkup(node: root)
+        renderedCache.setObject(rendered, forKey: key, cost: max(1, html.utf8.count))
+        return rendered
+    }
+
     var plain: String {
-        text + children.map(\.plain).joined()
+        if children.isEmpty { return text }
+        var output = text
+        for child in children { output += child.plain }
+        return output
     }
 
     func inline(preservingWhitespace: Bool = false) -> AttributedString {
-        let content = preservingWhitespace ? self.text
-            : self.text.replacingOccurrences(of: #"[\t\n\r\f ]+"#, with: " ", options: .regularExpression)
+        let content = preservingWhitespace ? self.text : Self.collapseWhitespace(self.text)
         var text = AttributedString(content)
         if tag == "br" { return AttributedString("\n") }
         if tag == "input" { return AttributedString(attributes["checked"] == nil ? "☐" : "☑") }
@@ -201,6 +220,40 @@ struct FileMarkup {
             break
         }
         return text
+    }
+
+    private static func collapseWhitespace(_ input: String) -> String {
+        var needsCollapse = false
+        var previousSpace = false
+        for byte in input.utf8 {
+            let isSpace = byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D || byte == 0x0C
+            if isSpace {
+                if byte != 0x20 || previousSpace {
+                    needsCollapse = true
+                    break
+                }
+                previousSpace = true
+            } else {
+                previousSpace = false
+            }
+        }
+        guard needsCollapse else { return input }
+        var output = String()
+        output.reserveCapacity(input.utf8.count)
+        var inSpace = false
+        for scalar in input.unicodeScalars {
+            let v = scalar.value
+            if v == 0x20 || v == 0x09 || v == 0x0A || v == 0x0D || v == 0x0C {
+                if !inSpace {
+                    output.append(" ")
+                    inSpace = true
+                }
+            } else {
+                output.unicodeScalars.append(scalar)
+                inSpace = false
+            }
+        }
+        return output
     }
 
     private var tokenColor: Color? {
@@ -265,118 +318,204 @@ private final class FileMarkupReader: NSObject, XMLParserDelegate {
     }
 }
 
-struct FileMarkupBlock: View {
-    @Environment(\.naroLanguage) private var language
-    let node: FileMarkup
+final class RenderedFileMarkup: @unchecked Sendable {
+    struct TableCell {
+        let isHeader: Bool
+        let text: AttributedString
+    }
 
-    var body: some View {
+    indirect enum Block {
+        case blocks([Block])
+        case heading(Int, AttributedString)
+        case list(ordered: Bool, start: Int, items: [Block])
+        case quote([Block])
+        case rule
+        case code(language: String?, plain: String, attributed: AttributedString)
+        case table([[TableCell]])
+        case paragraph(AttributedString)
+    }
+
+    let root: Block
+
+    init(node: FileMarkup) {
+        self.root = Self.build(node)
+    }
+
+    private static let inlineTags: Set<String> = [
+        "#text", "a", "code", "strong", "b", "em", "i", "del", "s", "br", "span", "input"
+    ]
+
+    private static func build(_ node: FileMarkup) -> Block {
         switch node.tag {
         case "document", "li":
-            blocks(node.children)
-        case "h1", "h2", "h3", "h4", "h5", "h6":
-            Text(node.inline())
-                .font(node.tag == "h1" ? .title.bold() : node.tag == "h2" ? .title2.bold() : .headline)
-                .accessibilityAddTraits(.isHeader)
+            return .blocks(buildBlocks(node.children))
+        case "h1": return .heading(1, node.inline())
+        case "h2": return .heading(2, node.inline())
+        case "h3": return .heading(3, node.inline())
+        case "h4": return .heading(4, node.inline())
+        case "h5": return .heading(5, node.inline())
+        case "h6": return .heading(6, node.inline())
         case "ul", "ol":
             let start = Int(node.attributes["start"] ?? "") ?? 1
-            let items = node.children.filter { $0.tag == "li" }
+            let items = node.children.filter { $0.tag == "li" }.map(build)
+            return .list(ordered: node.tag == "ol", start: start, items: items)
+        case "blockquote":
+            return .quote(buildBlocks(node.children))
+        case "hr":
+            return .rule
+        case "pre":
+            let first = node.children.first
+            let language: String? = if let cls = first?.attributes["class"], cls.hasPrefix("language-") {
+                String(cls.dropFirst(9))
+            } else {
+                nil
+            }
+            let attributed = first?.inline(preservingWhitespace: true) ?? node.inline(preservingWhitespace: true)
+            return .code(language: language, plain: node.plain, attributed: attributed)
+        case "table":
+            let rawRows = node.children.flatMap { child in
+                child.tag == "tr" ? [child] : child.children.filter { $0.tag == "tr" }
+            }
+            let rows: [[TableCell]] = rawRows.map { row in
+                row.children.filter { $0.tag == "th" || $0.tag == "td" }.map { cell in
+                    TableCell(isHeader: cell.tag == "th", text: cell.inline())
+                }
+            }
+            return .table(rows)
+        default:
+            return .paragraph(node.inline())
+        }
+    }
+
+    private static func buildBlocks(_ children: [FileMarkup]) -> [Block] {
+        var grouped: [FileMarkup] = []
+        for child in children {
+            if inlineTags.contains(child.tag) {
+                if grouped.last?.tag == "inline" {
+                    grouped[grouped.count - 1].children.append(child)
+                } else if child.tag != "#text" || !child.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    grouped.append(FileMarkup(tag: "inline", children: [child]))
+                }
+            } else {
+                grouped.append(child)
+            }
+        }
+        return grouped.map(build)
+    }
+}
+
+struct FileMarkupBlock: View, Equatable {
+    let rendered: RenderedFileMarkup
+
+    init(rendered: RenderedFileMarkup) {
+        self.rendered = rendered
+    }
+
+    init(node: FileMarkup) {
+        self.rendered = RenderedFileMarkup(node: node)
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.rendered === rhs.rendered
+    }
+
+    var body: some View {
+        FileMarkupNodeView(block: rendered.root)
+    }
+}
+
+private struct FileMarkupNodeView: View {
+    @Environment(\.naroLanguage) private var language
+    let block: RenderedFileMarkup.Block
+
+    var body: some View {
+        switch block {
+        case .blocks(let children):
+            VStack(alignment: .leading, spacing: 13) {
+                ForEach(Array(children.enumerated()), id: \.offset) { _, child in
+                    FileMarkupNodeView(block: child)
+                }
+            }
+        case .heading(let level, let text):
+            Text(text)
+                .font(level == 1 ? .title.bold() : level == 2 ? .title2.bold() : .headline)
+                .textSelection(.enabled)
+                .accessibilityAddTraits(.isHeader)
+        case .list(let ordered, let start, let items):
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(Array(items.enumerated()), id: \.offset) { index, item in
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(node.tag == "ol" ? "\(start.addingReportingOverflow(index).partialValue)." : "•")
+                        Text(ordered ? "\(start.addingReportingOverflow(index).partialValue)." : "•")
                             .foregroundStyle(.secondary)
                             .frame(minWidth: 12, alignment: .trailing)
-                            .accessibilityHidden(node.tag == "ul")
-                        FileMarkupBlock(node: item)
+                            .accessibilityHidden(!ordered)
+                        FileMarkupNodeView(block: item)
                     }
                 }
             }
-        case "blockquote":
+        case .quote(let children):
             HStack(alignment: .top, spacing: 10) {
                 Rectangle().fill(Color.accentColor.opacity(0.5)).frame(width: 3)
-                blocks(node.children).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 13) {
+                    ForEach(Array(children.enumerated()), id: \.offset) { _, child in
+                        FileMarkupNodeView(block: child)
+                    }
+                }
+                .foregroundStyle(.secondary)
             }
             .fixedSize(horizontal: false, vertical: true)
-        case "hr":
+        case .rule:
             Divider()
-        case "pre":
+        case .code(let syntax, let plain, let attributed):
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
-                    if let tag = node.children.first?.attributes["class"],
-                       tag.hasPrefix("language-") {
-                        Text(tag.dropFirst(9)).font(.caption.monospaced()).foregroundStyle(.secondary)
-                    }
+                    Text(syntax?.isEmpty == false ? syntax! : language("代码", "Code", "コード"))
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
                     Spacer()
-                    Button {
-                        UIPasteboard.general.string = node.plain
-                    } label: {
-                        Image(systemName: "doc.on.doc").accessibilityLabel(language("复制代码"))
+                    ConversationCopy(text: plain) { image in
+                        image.font(.system(size: 14))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 44, height: 38)
+                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(.borderless)
+                    .accessibilityIdentifier("conversation.codeCopy")
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
+                .padding(.leading, 12)
                 Divider()
                 ScrollView(.horizontal) {
-                    Text(node.children.first?.inline(preservingWhitespace: true) ?? node.inline(preservingWhitespace: true))
+                    Text(attributed)
                         .font(.system(.subheadline, design: .monospaced))
+                        .textSelection(.enabled)
                         .fixedSize(horizontal: true, vertical: false)
                         .padding(12)
                 }
             }
             .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10))
-        case "table":
-            table
-        default:
-            Text(node.inline())
-        }
-    }
-
-    private func blocks(_ children: [FileMarkup]) -> some View {
-        let inlineTags = ["#text", "a", "code", "strong", "b", "em", "i", "del", "s", "br", "span", "input"]
-        var blocks: [FileMarkup] {
-            var grouped: [FileMarkup] = []
-            for child in children {
-                if inlineTags.contains(child.tag) {
-                    if grouped.last?.tag == "inline" {
-                        grouped[grouped.count - 1].children.append(child)
-                    } else if child.tag != "#text" || !child.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        grouped.append(FileMarkup(tag: "inline", children: [child]))
-                    }
-                } else {
-                    grouped.append(child)
-                }
-            }
-            return grouped
-        }
-        return VStack(alignment: .leading, spacing: 13) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
-                FileMarkupBlock(node: block)
-            }
-        }
-    }
-
-    private var table: some View {
-        let rows = node.children.flatMap { child in
-            child.tag == "tr" ? [child] : child.children.filter { $0.tag == "tr" }
-        }
-        return ScrollView(.horizontal) {
-            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 0) {
-                ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
-                    GridRow {
-                        ForEach(Array(row.children.filter { $0.tag == "th" || $0.tag == "td" }.enumerated()), id: \.offset) { _, cell in
-                            Text(cell.inline())
-                                .fontWeight(cell.tag == "th" ? .semibold : .regular)
-                                .padding(.vertical, 8)
-                                .padding(.horizontal, 7)
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+        case .table(let rows):
+            ScrollView(.horizontal) {
+                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 0) {
+                    ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                        GridRow {
+                            ForEach(Array(row.enumerated()), id: \.offset) { _, cell in
+                                Text(cell.text)
+                                    .fontWeight(cell.isHeader ? .semibold : .regular)
+                                    .textSelection(.enabled)
+                                    .padding(.vertical, 8)
+                                    .padding(.horizontal, 7)
+                            }
                         }
+                        Divider()
                     }
-                    Divider()
                 }
+                .padding(.horizontal, 4)
             }
-            .padding(.horizontal, 4)
+            .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10))
+        case .paragraph(let text):
+            Text(text)
+                .textSelection(.enabled)
         }
-        .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 10))
     }
 }
 

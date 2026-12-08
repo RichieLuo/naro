@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-struct ConversationImageReference: Identifiable {
+struct ConversationImageReference: Identifiable, Equatable {
     let name: String
     var path: String? = nil
     var data: Data? = nil
@@ -27,15 +27,15 @@ struct ConversationImageReference: Identifiable {
     }
 }
 
-struct ConversationDeliveryNotice {
-    enum Activity { case sending, steering }
+struct ConversationDeliveryNotice: Equatable {
+    enum Activity: Equatable { case sending, steering }
 
     let label: String
     var error: String? = nil
     var activity: Activity? = nil
 }
 
-struct ConversationTurnModel {
+struct ConversationTurnModel: Equatable {
     let provider: String
     let model: String?
 
@@ -61,7 +61,7 @@ struct ConversationTurnModel {
     }
 }
 
-struct ConversationModelChange: View {
+struct ConversationModelChange: View, Equatable {
     @Environment(\.naroLanguage) private var language
     @Environment(\.colorScheme) private var colorScheme
     @Environment(ModelCatalogCache.self) private var catalogs
@@ -69,6 +69,11 @@ struct ConversationModelChange: View {
     let from: String
     let toProvider: String
     let to: String
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.fromProvider == rhs.fromProvider && lhs.from == rhs.from
+            && lhs.toProvider == rhs.toProvider && lhs.to == rhs.to
+    }
 
     var body: some View {
         let palette = NaroWorkspacePalette(colorScheme)
@@ -94,7 +99,7 @@ struct ConversationModelChange: View {
     }
 }
 
-struct ConversationMessage: View {
+struct ConversationMessage: View, Equatable {
     @Environment(\.naroLanguage) private var language
     @Environment(\.colorScheme) private var colorScheme
     @ScaledMetric(relativeTo: .body) private var proseSpacing = 7.0
@@ -102,6 +107,7 @@ struct ConversationMessage: View {
     @State private var showMoreFiles = false
     let client: NaroClient
     let entry: JSON
+    var rowToken: Int? = nil
     var searchTerm: String?
     var isRunning = false
     var localImages: [ConversationImageReference] = []
@@ -115,6 +121,26 @@ struct ConversationMessage: View {
     var userMessageAccessibilityLabel: String? = nil
     var onImage: (ConversationImageReference) -> Void
     var onFile: (String) -> Void
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        guard lhs.client === rhs.client,
+              lhs.searchTerm == rhs.searchTerm,
+              lhs.isRunning == rhs.isRunning,
+              lhs.localImages == rhs.localImages,
+              lhs.delivery == rhs.delivery,
+              lhs.unavailableReferences == rhs.unavailableReferences,
+              lhs.userMessageAccessibilityLabel == rhs.userMessageAccessibilityLabel,
+              (lhs.onEdit != nil) == (rhs.onEdit != nil),
+              (lhs.onRetry != nil) == (rhs.onRetry != nil),
+              (lhs.onReference != nil) == (rhs.onReference != nil),
+              (lhs.onAgentActivity != nil) == (rhs.onAgentActivity != nil) else {
+            return false
+        }
+        if let leftToken = lhs.rowToken, let rightToken = rhs.rowToken {
+            return leftToken == rightToken
+        }
+        return lhs.entry == rhs.entry
+    }
 
     private var text: String { entry["text"].string }
     private var links: [String: String] { entry["rendered"]["file_links"].object.mapValues(\.string) }
@@ -219,7 +245,16 @@ struct ConversationMessage: View {
     }
 
     private var userText: AttributedString {
-        var value = AttributedString(text.replacingOccurrences(of: "\\s+$", with: "", options: .regularExpression))
+        var end = text.endIndex
+        while end > text.startIndex {
+            let before = text.index(before: end)
+            if text[before].isWhitespace {
+                end = before
+            } else {
+                break
+            }
+        }
+        var value = AttributedString(String(text[..<end]))
         if let searchTerm { highlightOccurrences(searchTerm, in: &value) }
         return value
     }
@@ -230,6 +265,7 @@ struct ConversationMessage: View {
             if !work["plan"].array.isEmpty { plan(work["plan"].array) }
             ForEach(Array(work["steps"].array.filter({ $0["kind"].string == "note" && !$0["text"].string.isEmpty }).enumerated()), id: \.offset) { _, note in
                 ChatMarkdown(text: note["text"].string, links: links, highlight: searchTerm, onFile: onFile)
+                    .equatable()
             }
             ForEach(parts) { part in
                 switch part {
@@ -265,7 +301,7 @@ struct ConversationMessage: View {
     private var copyButton: some View {
         ConversationCopy(text: text) { image in
             image.font(.caption.weight(.medium))
-                .frame(width: 38, height: 32)
+                .frame(width: 44, height: 38)
                 .contentShape(Rectangle())
                 .foregroundStyle(.secondary)
         }
@@ -309,6 +345,9 @@ struct ConversationMessage: View {
         let unlisted = agents.filter { !listedAgents.contains($0.id) }
         if !unlisted.isEmpty {
             events.append((0, 0, .agentActivity("unlisted", .init(action: "", agents: unlisted))))
+        }
+        if events.isEmpty {
+            return text.isEmpty ? [] : [.text(0, text)]
         }
         events.sort { ($0.offset, $0.position) < ($1.offset, $1.position) }
         var result: [Part] = []
@@ -462,10 +501,10 @@ struct ConversationMessage: View {
 
     @ViewBuilder
     private func markdown(_ text: String, html: String?) -> some View {
-        if searchTerm == nil, let html, let document = FileMarkup.read(html) {
-            FileMarkupBlock(node: document)
+        if searchTerm == nil, let html, let document = FileMarkup.render(html) {
+            FileMarkupBlock(rendered: document)
+                .equatable()
                 .lineSpacing(proseSpacing)
-                .textSelection(.enabled)
                 .environment(\.openURL, OpenURLAction { url in
                     if url.scheme == "naro-preview" {
                         switch url.host {
@@ -486,6 +525,7 @@ struct ConversationMessage: View {
         } else {
             ChatMarkdown(text: text, links: links, highlight: searchTerm,
                          isStreaming: isRunning || entry["naro_streaming_text"].bool, onFile: onFile)
+                .equatable()
         }
     }
 

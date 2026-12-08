@@ -1,4 +1,6 @@
 .shared-conversation { height: 100dvh; grid-template-rows: auto minmax(0, 1fr); }
+.share-brand-title { display: flex; align-items: center; gap: .6rem; min-width: 0; }
+.share-brand-logo { flex: none; border-radius: 8px; }
 .share-read-only { flex: none; }
 .share-routing-heading { font-size: .86rem; font-weight: 600; }
 .shared-conversation .conversation-panes[data-shared-routing] {

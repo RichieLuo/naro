@@ -545,6 +545,7 @@ final class ConversationFlowUITests: XCTestCase {
             let code: String
             let source: String
             let target: Run
+            let other_project: String
         }
         let device: Device
         do { device = try await control("history/fixture") }
@@ -568,12 +569,24 @@ final class ConversationFlowUITests: XCTestCase {
             predicate: NSPredicate(format: "hittable == true"), object: addReference
         )], timeout: 8)
         addReference.coordinate(withNormalizedOffset: CGVector(dx: 0.37, dy: 0.5)).tap()
-        XCTAssertTrue(app.navigationBars["引用会话"].waitForExistence(timeout: 8))
-        let search = app.searchFields.firstMatch
+        XCTAssertTrue(app.staticTexts["conversation.referencePickerTitle"].waitForExistence(timeout: 8))
+        let search = app.textFields["conversation.referenceSearch"]
         XCTAssertTrue(search.waitForExistence(timeout: 8))
+        let source = app.buttons["conversation.referenceOption." + fixture.source]
+        XCTAssertTrue(source.waitForExistence(timeout: 8))
+        XCTAssertEqual(source.value as? String, "Claude Code")
+        let project = app.buttons["conversation.referenceProject." + (try XCTUnwrap(fixture.target.project_id))]
+        let otherProject = app.buttons["conversation.referenceProject." + fixture.other_project]
+        XCTAssertTrue(otherProject.exists)
+        XCTAssertLessThan(project.frame.minY, otherProject.frame.minY)
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "Reference picker"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+        project.tap()
+        XCTAssertTrue(source.waitForNonExistence(timeout: 5))
         search.tap()
         search.typeText("Earlier")
-        let source = app.staticTexts["Earlier conversation"]
         XCTAssertTrue(source.waitForExistence(timeout: 8))
         source.tap()
         XCTAssertTrue(app.buttons["移除 Earlier conversation"].waitForExistence(timeout: 8))

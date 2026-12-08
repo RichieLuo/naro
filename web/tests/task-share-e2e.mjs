@@ -58,7 +58,9 @@ test("shared conversation and routing are read-only and disappear after revocati
     assert.match(await page.locator(".rt-stage .rt-src").innerText(), /Naro 会话/);
     assert.equal(await page.locator(".rt-report-task").count(), 1);
     assert.equal(new URL(page.url()).pathname, "/share/");
-    assert.equal(await page.locator("main a, main img, main button, main input, main textarea, main summary").count(), 0);
+    assert.equal(await page.locator('head link[rel="icon"]').getAttribute("href"), "/icons/192.png");
+    assert.equal(await page.locator("header img.naro-brand").count(), 1);
+    assert.equal(await page.locator("main a, main button, main input, main textarea, main summary, #conversation-panes img").count(), 0);
     const desktop = await page.locator("#conversation-panes").evaluate(el => Array.from(el.children, child => child.getBoundingClientRect().toJSON()));
     assert.ok(desktop[1].left >= desktop[0].right);
     await page.setViewportSize({width:390, height:844});
@@ -117,6 +119,7 @@ test("session menu opens sharing with all optional content off and can revoke it
     await page.getByRole("button", {name:"任务分享"}).click();
     const dialog = page.locator("#session-dialog");
     await dialog.getByLabel("公开标题").waitFor();
+    assert.equal(await dialog.getByLabel("公开标题").inputValue(), "Private task");
     const options = dialog.getByRole("checkbox");
     assert.equal(await options.count(), 3);
     for (const box of await options.all()) assert.equal(await box.isChecked(), false);

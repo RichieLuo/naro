@@ -33,7 +33,7 @@ struct ConversationView: View {
     @FocusState private var composing: Bool
     @State private var keyboardVisible = false
     @State private var activeSheet: ConversationSheet?
-    @State private var composerPanel: ComposerPanel?
+    @State private var composerPanel: ComposerPanelChoice?
     @State private var agentActivityScope: [ConversationAgent]?
     @State private var questionDraft = ConversationQuestionDraft()
     @State private var imagePreview: ConversationGallery?
@@ -42,28 +42,13 @@ struct ConversationView: View {
     @State private var chooseFiles = false
     @State private var referenceToOpen: ConversationReference?
     @State private var unavailableReferences: Set<String> = []
-    @State private var scrollState = ConversationScrollState()
-    @State private var bottomPosition: CGFloat?
-    @State private var positionRequest = 0
+    @State private var scrollController = ConversationScrollController()
     @State private var search: ConversationStaging?
     @State private var positionedSearch = false
-    @State private var viewportHeight: CGFloat = 600
-    @State private var contentHeight: CGFloat = 0
     @State private var reviewedFailure: SessionAttention.Failure?
     @State private var shownFailureRunID: String?
     @State private var completionWithoutHistory: String?
     @State private var shownCompletionRunID: String?
-
-    private var followLatest: Bool { scrollState.followLatest }
-    private var userScrolling: Bool { scrollState.userScrolling }
-    private var bottomDistance: CGFloat? { bottomPosition.map { $0 - viewportHeight } }
-    private var latestVisible: Bool {
-        bottomDistance.map { $0 <= ConversationScrollState.bottomTolerance } == true && !userScrolling
-    }
-
-    private var showsJumpToLatest: Bool {
-        !followLatest && contentHeight > viewportHeight && (bottomDistance ?? 0) > ConversationScrollState.bottomTolerance
-    }
 
     private var palette: NaroWorkspacePalette { NaroWorkspacePalette(colorScheme) }
 
@@ -112,20 +97,96 @@ struct ConversationView: View {
     }
 
     private func conversation(composerBottomPadding: CGFloat) -> some View {
-        transcript
+        ConversationTranscriptView(
+            client: client,
+            model: model,
+            scrollController: scrollController,
+            pendingBehavior: pendingBehavior,
+            search: $search,
+            positionedSearch: $positionedSearch,
+            unavailableReferences: unavailableReferences,
+            reviewedFailure: reviewedFailure,
+            completionWithoutHistory: completionWithoutHistory,
+            shownFailureRunID: $shownFailureRunID,
+            shownCompletionRunID: $shownCompletionRunID,
+            sidebarSwipeEnabled: sidebarSwipeEnabled && composerPanel == nil && activeSheet == nil
+                && imagePreview == nil && !choosePhotos && !chooseFiles,
+            nextWelcomeGreetingIndex: $nextWelcomeGreetingIndex,
+            onSidebarDrag: onSidebarDrag,
+            onEditOutgoing: { outgoing in
+                model.editOutgoing(outgoing)
+                composing = true
+            },
+            onReference: { referenceToOpen = $0 },
+            onAgentActivity: { agents in
+                composing = false
+                agentActivityScope = agents
+                composerPanel = .agents
+            },
+            onImage: { showImage($0) },
+            onFile: { path in
+                composing = false
+                activeSheet = .file(path)
+            },
+            onOpenQuestion: { id, question in
+                activeSheet = .question(id, question)
+            },
+            onOpenApproval: { approval, mode in
+                composing = false
+                activeSheet = .approval(approval, mode)
+            },
+            onWithdrawFocused: { composing = true }
+        )
             .environment(client.modelCatalogs)
             .naroSafeAreaBar(edge: .bottom, spacing: 0) {
-                VStack(spacing: 0) {
-                    agentPill
-                    composer
-                }
-                .padding(.bottom, composerBottomPadding)
+                ConversationComposerBar(
+                    client: client,
+                    model: model,
+                    inventory: inventory,
+                    pendingBehavior: pendingBehavior,
+                    keyboardVisible: keyboardVisible,
+                    composerBottomPadding: composerBottomPadding,
+                    composing: $composing,
+                    composerPanel: $composerPanel,
+                    agentActivityScope: $agentActivityScope,
+                    activeSheet: $activeSheet,
+                    choosePhotos: $choosePhotos,
+                    chooseFiles: $chooseFiles,
+                    onShowImage: { image, refs in showImage(image, in: refs) },
+                    onPaste: paste,
+                    onSent: {
+                        search = nil
+                        scrollController.resume()
+                    }
+                )
             }
             .background(alignment: .bottom) {
-                if effortDisplay == .color,
-                   let color = ConversationEffortControl.color(for: model.reasoningEfforts, selection: model.effectiveEffort) {
-                    ComposerEffortWave(color: color)
-                }
+                ConversationEffortWaveBackdrop(model: model, effortDisplay: effortDisplay)
+            }
+            .background {
+                ConversationSideEffectsObserver(
+                    client: client,
+                    model: model,
+                    inventory: inventory,
+                    target: target,
+                    running: running,
+                    canReadAttention: canReadAttention,
+                    scenePhase: scenePhase,
+                    scrollUI: scrollController.ui,
+                    activeSheet: $activeSheet,
+                    composerPanel: $composerPanel,
+                    questionDraft: $questionDraft,
+                    composing: $composing,
+                    reviewedFailure: $reviewedFailure,
+                    shownFailureRunID: $shownFailureRunID,
+                    completionWithoutHistory: $completionWithoutHistory,
+                    shownCompletionRunID: $shownCompletionRunID,
+                    imagePreviewActive: imagePreview != nil,
+                    choosePhotos: choosePhotos,
+                    chooseFiles: chooseFiles,
+                    onContext: onContext,
+                    onSession: onSession
+                )
             }
             .foregroundStyle(palette.ink)
             .tint(palette.accent)
@@ -167,12 +228,6 @@ struct ConversationView: View {
         .task(id: model.runID) {
             if let id = model.runID { await model.watch(id) }
         }
-        .onChange(of: attentionToRead?.failure, initial: true) { _, failure in
-            if let failure { reviewedFailure = failure }
-        }
-        .task(id: visibleAttention) {
-            if let receipt = visibleAttention { await readAttention(receipt) }
-        }
         .task(id: scenePhase) {
             guard scenePhase == .active else { return }
             while !Task.isCancelled {
@@ -189,9 +244,6 @@ struct ConversationView: View {
             }
             model.setDestination(value)
         }
-        .onChange(of: inventory?.activityRequestedAt) { _, requestedAt in
-            model.acceptRunning(running, requestedAt: requestedAt)
-        }
         .onChange(of: model.helperStore.accessRevision) { _, _ in
             model.clearHelperAuthorization()
             if case .helpers = activeSheet { activeSheet = nil }
@@ -205,11 +257,10 @@ struct ConversationView: View {
         .onChange(of: showLatestRevision) { _, _ in
             search = nil
             positionedSearch = false
-            scrollState.resume()
-            requestPosition()
+            scrollController.hasSearchPending = false
+            scrollController.resume()
+            scrollController.requestPosition()
         }
-        .onChange(of: model.context, initial: true) { _, value in onContext(value) }
-        .onChange(of: model.session, initial: true) { _, value in if let value { onSession(value) } }
         .onChange(of: staged) { _, _ in consumeStaging() }
         .onChange(of: composing) { _, focused in if focused { composerPanel = nil } }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { note in
@@ -228,26 +279,7 @@ struct ConversationView: View {
                 keyboardVisible = false
             }
         }
-        .onChange(of: agentPanelAgents.isEmpty) { _, empty in
-            if empty && composerPanel == .agents { composerPanel = nil }
-        }
         .onChange(of: activeSheet?.id) { _, id in if id != nil { composerPanel = nil } }
-        .onChange(of: model.question?["id"].optionalString) { _, id in
-            questionDraft = ConversationQuestionDraft()
-            if let id, let request = model.question {
-                if activeSheet == nil || activeSheet?.isQuestion == true {
-                    composing = false
-                    activeSheet = .question(id, request)
-                }
-            } else if activeSheet?.isQuestion == true {
-                activeSheet = nil
-            }
-        }
-        .onChange(of: model.approval?["id"].optionalString) { _, id in
-            if case .approval(let approval, _) = activeSheet, approval["id"].string != id {
-                activeSheet = nil
-            }
-        }
         .sheet(item: $activeSheet, content: sheet)
         .task(id: referenceToOpen?.id) {
             guard let reference = referenceToOpen else { return }
@@ -317,146 +349,394 @@ struct ConversationView: View {
         }
     }
 
-    private var attentionToRead: SessionAttention.Receipt? {
-        guard canReadAttention, scenePhase == .active, client.online, !userScrolling,
-              followLatest || latestVisible,
-              activeSheet == nil, imagePreview == nil, !choosePhotos, !chooseFiles else { return nil }
-        var current = target
-        current.provider = model.destination.provider
-        current.sessionID = model.sessionID
-        return inventory?.attention(for: current, runID: model.runID ?? model.snapshot?["id"].optionalString)?.receipt
+    private var composerCornerRadius: CGFloat {
+        Self.composerCornerRadius(keyboardVisible: keyboardVisible)
     }
 
-    private var displayedFailure: SessionAttention.Failure? {
-        guard let reviewedFailure else { return nil }
-        if liveFailureRunID == reviewedFailure.runID { return nil }
-        return reviewedFailure
-    }
-
-    private var liveFailureRunID: String? {
-        model.snapshot?["error"].optionalString == nil ? nil : model.snapshot?["id"].optionalString
-    }
-
-    private var visibleAttention: SessionAttention.Receipt? {
-        guard var receipt = attentionToRead else { return nil }
-        if let failure = receipt.failure, failure.runID != shownFailureRunID, failure.runID != liveFailureRunID {
-            receipt.failure = nil
+    fileprivate static func composerCornerRadius(keyboardVisible: Bool) -> CGFloat {
+        let isPhone = UIDevice.current.userInterfaceIdiom == .phone
+        if isPhone {
+            return keyboardVisible ? 26 : DeviceCorner.composerRadius
         }
-        if receipt.reply == completionWithoutHistory, completionWithoutHistory != shownCompletionRunID {
-            receipt.reply = nil
-        }
-        return receipt.payload.isEmpty ? nil : receipt
+        return 30
     }
 
-    private func readAttention(_ receipt: SessionAttention.Receipt) async {
-        guard let inventory else { return }
-        while !Task.isCancelled, visibleAttention == receipt {
-            var read = receipt
-            if receipt.failure != nil {
-                read.reply = nil
-            } else if let reply = receipt.reply, shownCompletionRunID != reply {
-                switch await model.displayCompletedReply(reply) {
-                case .displayed: break
-                case .expiredUnbound:
-                    completionWithoutHistory = reply
-                    return
-                case .unavailable: read.reply = nil
+    private var agentPanelAgents: [ConversationAgent] {
+        if composerPanel == .agents, let scope = agentActivityScope {
+            return scope.map { ConversationAgent.current($0, in: model) }
+        }
+        return ConversationAgent.forComposer(in: model)
+    }
+
+    @ViewBuilder private func composerPanelView(_ panel: ComposerPanelChoice, viewportHeight: CGFloat) -> some View {
+        let maxHeight = min(496, max(1, viewportHeight - 8))
+        switch panel {
+        case .models:
+            ConversationModelPanel(
+                model: model,
+                maxHeight: maxHeight,
+                viewportHeight: viewportHeight,
+                cornerRadius: UIDevice.current.userInterfaceIdiom == .phone ? composerCornerRadius : 24,
+                onDismiss: { composerPanel = nil }
+            )
+        case .permissions:
+            ConversationPermissionPanel(model: model, maxHeight: maxHeight, onDismiss: { composerPanel = nil })
+        case .agents:
+            ConversationAgentPanel(agents: agentPanelAgents, maxHeight: maxHeight, onDismiss: { composerPanel = nil }) { agent in
+                composerPanel = nil
+                activeSheet = .agent(agent)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func sheet(_ sheet: ConversationSheet) -> some View {
+        switch sheet {
+        case .references:
+            ConversationReferencePicker(
+                client: client, directory: directory, currentID: model.sessionID,
+                currentProject: model.destination.projectID ?? destination.projectID, attached: model.draft.references
+            ) {
+                guard model.draft.references.count < ConversationReference.limit else { return }
+                model.draft.references.append($0)
+                activeSheet = nil
+            }
+            .presentationDetents([.large])
+        case .setup:
+            ConversationSetupSheet(model: model, inventory: inventory, destination: destination,
+                                   destinationTitle: destinationTitle, onChooseDestination: onChooseDestination)
+        case .destination:
+            if let inventory {
+                NavigationStack {
+                    SessionDestinationPicker(inventory: inventory, selection: destination, onChoose: onChooseDestination)
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button(language("取消")) { activeSheet = nil }
+                            }
+                        }
                 }
             }
-            guard !Task.isCancelled, visibleAttention == receipt else { return }
-            if !read.payload.isEmpty, latestVisible {
-                // The reader may reopen the sidebar after the content has appeared.
-                let acknowledgement = Task { await inventory.acknowledge(read) }
-                if await acknowledgement.value { return }
-            } else if !latestVisible {
-                try? await Task.sleep(for: .milliseconds(100))
-                continue
+        case .question(let id, let request):
+            ConversationQuestionSheet(id: id, request: request, submit: model.answer, draft: $questionDraft)
+        case .approval(let approval, let mode):
+            ApprovalDetailsSheet(approval: approval, mode: mode)
+        case .file(let path):
+            NavigationStack {
+                RemoteFilePreview(client: client, path: path)
             }
-            try? await Task.sleep(for: .seconds(2))
+        case .agent(let agent):
+            ConversationAgentDetailSheet(model: model, selected: agent, destinationTitle: destinationTitle)
+        case .helpers:
+            ConversationHelperAuthorizationView(model: model)
+        case .helperActivity:
+            ConversationCollaborationView(store: model.helperStore, selection: model.helperSelection)
         }
     }
 
-    private var transcript: some View {
-        let history = model.historyForDisplay
-        let snapshot = model.snapshot
-        let provider = model.destination.provider
-        var lastModel: ConversationTurnModel?
-        let historyChanges = historyModelChanges(history, provider: provider, lastModel: &lastModel)
-        let turns = snapshot.map(ConversationRunTurns.init)
-        let liveChanges = turns?.modelChanges(provider: provider, lastModel: &lastModel) ?? [:]
-        let recordedModel = lastModel
-        let preview = model.previewModelChange
-            ? ConversationTurnModel(model.targetProvider, model.selectedModel).change(from: recordedModel)
-            : nil
-        let outgoingMessages = model.outgoingMessages
-        let earlierUnsent = model.earlierUnsent
-        let transcriptIsEmpty = history.isEmpty && snapshot == nil && outgoingMessages.isEmpty && earlierUnsent.isEmpty
-            && displayedFailure == nil && completionWithoutHistory == nil
+    private func consumeStaging() {
+        guard let value = staged else { return }
+        staged = nil
+        if value.showTurnID != nil || value.searchTerm != nil {
+            search = value
+            positionedSearch = false
+            scrollController.hasSearchPending = true
+            scrollController.pause()
+        }
+        if value.showSetup {
+            composing = false
+            activeSheet = .setup
+        } else if value.prompt != nil {
+            composing = true
+        }
+        Task {
+            await model.stage(value)
+            if value.showTurnID != nil || value.searchTerm != nil { await model.loadHistory() }
+        }
+    }
+
+    private func showImage(_ image: ConversationImageReference, in references: [ConversationImageReference]? = nil) {
+        composing = false
+        var seen: Set<String> = []
+        var images = (references ?? transcriptImages()).filter { $0.canPreview && seen.insert($0.id).inserted }
+        let selected = images.firstIndex { $0.id == image.id } ?? images.count
+        if selected == images.count { images.append(image) }
+        imagePreview = ConversationGallery(images: images, selected: selected)
+    }
+
+    private func transcriptImages() -> [ConversationImageReference] {
+        var images = model.historyForDisplay.flatMap(ConversationImageReference.inMessage)
+        for failed in model.earlierUnsent {
+            images += conversationRunImages(failed.runID, entry: failed.entry)
+        }
+        if let snapshot = model.snapshot {
+            let turns = ConversationRunTurns(snapshot)
+            images += conversationRunImages(turns.runID, entry: snapshot)
+            if let reply = turns.reply() { images += ConversationImageReference.inMessage(reply) }
+            for entry in turns.sent {
+                images += conversationRunImages(turns.runID, entry: entry)
+                if let reply = turns.reply(after: entry["id"].optionalString) {
+                    images += ConversationImageReference.inMessage(reply)
+                }
+            }
+            for entry in turns.unsettled + turns.queued {
+                images += conversationRunImages(turns.runID, entry: entry)
+            }
+        }
+        for outgoing in model.outgoingMessages {
+            images += outgoing.draft.images.map(ConversationImageReference.init)
+        }
+        return images
+    }
+
+    private func paste(_ providers: [NSItemProvider]) {
+        for provider in providers where provider.canLoadObject(ofClass: UIImage.self) {
+            _ = provider.loadObject(ofClass: UIImage.self) { value, error in
+                let data = (value as? UIImage)?.pngData()
+                Task { @MainActor in
+                    if let data { await addImage(data, name: "image.png") }
+                    else if let error { model.report(error) }
+                }
+            }
+        }
+    }
+
+    private func addImage(_ source: Data, name: String?) async {
+        let ext = UIImage.naroImageExtension(source)
+        let prepared = await Task.detached(priority: .userInitiated) {
+            ConversationAttachmentImage.prepare(source, originalExtension: ext)
+        }.value
+        guard !Task.isCancelled else { return }
+        guard model.draft.images.count < 4 else {
+            model.notice = "最多可以附加四张图片。"
+            return
+        }
+        guard let (data, format) = prepared, UIImage(data: data) != nil else {
+            model.notice = "请选择 PNG、JPEG、GIF 或 WebP 图片。"
+            return
+        }
+        guard model.draft.images.reduce(data.count, { $0 + $1.data.count }) <= 12 * 1024 * 1024 else {
+            model.notice = "图片总大小不能超过 12 MiB。"
+            return
+        }
+        let stem = name.map { ($0 as NSString).deletingPathExtension } ?? "image"
+        let acceptedName = format == ext ? name ?? "image.\(format)" : "\(stem).\(format)"
+        model.draft.images.append(ConversationImage(name: acceptedName, data: data))
+        model.notice = ""
+    }
+}
+
+fileprivate enum ComposerPanelChoice { case models, permissions, agents }
+
+@MainActor
+fileprivate func conversationRunImages(_ id: String, entry: JSON) -> [ConversationImageReference] {
+    entry["images"].array.enumerated().map { index, name in
+        ConversationImageReference(
+            name: name.string,
+            path: "/api/runs/\(NaroClient.segment(id))/images/\(entry["image_start"].int + index)"
+        )
+    }
+}
+
+@MainActor
+@Observable
+fileprivate final class ConversationScrollUIState {
+    var showsJumpToLatest = false
+    var isNearBottom = true
+    var isLatestVisible = false
+    var canReadAttention = true
+    var positionRequest = 0
+}
+
+@MainActor
+fileprivate final class ConversationScrollController {
+    var state = ConversationScrollState()
+    var bottomPosition: CGFloat?
+    var directBottomDistance: CGFloat?
+    var contentHeight: CGFloat = 0
+    var viewportHeight: CGFloat = 600
+    var hasSearchPending = false
+    let ui = ConversationScrollUIState()
+
+    var bottomDistance: CGFloat? { directBottomDistance ?? bottomPosition.map { $0 - viewportHeight } }
+
+    private func syncUI() {
+        let distance = bottomDistance
+        let nearBottom = distance.map { $0 <= ConversationScrollState.bottomTolerance } == true
+        let latestVisible = nearBottom && !state.userScrolling
+        let showsJump = !state.followLatest && contentHeight > viewportHeight
+            && (distance ?? 0) > ConversationScrollState.bottomTolerance
+        let canRead = !state.userScrolling && (state.followLatest || latestVisible)
+        if ui.isNearBottom != nearBottom { ui.isNearBottom = nearBottom }
+        if ui.isLatestVisible != latestVisible { ui.isLatestVisible = latestVisible }
+        if ui.showsJumpToLatest != showsJump { ui.showsJumpToLatest = showsJump }
+        if ui.canReadAttention != canRead { ui.canReadAttention = canRead }
+    }
+
+    func updateCoarseGeometry(
+        nearBottom: Bool,
+        needsFollowSnap: Bool,
+        isScrollable: Bool,
+        contentHeight: CGFloat
+    ) {
+        directBottomDistance = nearBottom
+            ? (needsFollowSnap ? 2 : 0)
+            : ConversationScrollState.bottomTolerance + 1
+        self.contentHeight = isScrollable ? max(contentHeight, viewportHeight + 1) : min(contentHeight, viewportHeight)
+        let latestVisible = nearBottom && !state.userScrolling
+        let showsJump = !state.followLatest && isScrollable && !nearBottom
+        let canRead = !state.userScrolling && (state.followLatest || latestVisible)
+        if ui.isNearBottom != nearBottom { ui.isNearBottom = nearBottom }
+        if ui.isLatestVisible != latestVisible { ui.isLatestVisible = latestVisible }
+        if ui.showsJumpToLatest != showsJump { ui.showsJumpToLatest = showsJump }
+        if ui.canReadAttention != canRead { ui.canReadAttention = canRead }
+        if needsFollowSnap { requestPosition() }
+    }
+
+    func updateBottomPosition(_ position: CGFloat?) {
+        bottomPosition = position
+        syncUI()
+    }
+
+    func updateContentHeight(_ height: CGFloat) {
+        guard contentHeight != height else { return }
+        contentHeight = height
+        syncUI()
+        requestPosition()
+    }
+
+    func updateViewportHeight(_ height: CGFloat) {
+        guard viewportHeight != height else { return }
+        viewportHeight = height
+        syncUI()
+        requestPosition()
+    }
+
+    func beginInteraction(offset: Double) {
+        let hadPendingFollow = state.followLatest || hasSearchPending
+        state.beginInteraction(offset: offset)
+        syncUI()
+        if hadPendingFollow {
+            // Cancel any follow request queued before this touch without touching transcript state.
+            ui.positionRequest &+= 1
+        }
+    }
+
+    func endInteraction(offset: Double, distanceFromBottom: Double? = nil) {
+        if let distanceFromBottom {
+            directBottomDistance = CGFloat(distanceFromBottom)
+        }
+        state.endInteraction(offset: offset, distanceFromBottom: distanceFromBottom ?? Double(bottomDistance ?? .infinity))
+        syncUI()
+        if state.followLatest { requestPosition() }
+    }
+
+    func pause() {
+        let hadPendingFollow = state.followLatest || hasSearchPending
+        state.pause()
+        syncUI()
+        if hadPendingFollow { ui.positionRequest &+= 1 }
+    }
+
+    func resume() {
+        state.resume()
+        syncUI()
+    }
+
+    func requestPosition() {
+        guard !state.userScrolling, state.followLatest || hasSearchPending else { return }
+        ui.positionRequest &+= 1
+    }
+
+    func scrollToLatest(_ reader: ScrollViewProxy) {
+        // An explicit anchor pins long threads to the end instead of merely revealing the
+        // sentinel's estimated frame. Leave short threads at the top.
+        let anchor: UnitPoint? = contentHeight > viewportHeight ? .bottom : nil
+        reader.scrollTo("conversation-bottom", anchor: anchor)
+    }
+}
+
+private struct ConversationTranscriptView: View {
+    @Environment(\.naroLanguage) private var language
+    @Environment(\.colorScheme) private var colorScheme
+    let client: NaroClient
+    let model: ConversationModel
+    let scrollController: ConversationScrollController
+    let pendingBehavior: String
+    @Binding var search: ConversationStaging?
+    @Binding var positionedSearch: Bool
+    let unavailableReferences: Set<String>
+    let reviewedFailure: SessionAttention.Failure?
+    let completionWithoutHistory: String?
+    @Binding var shownFailureRunID: String?
+    @Binding var shownCompletionRunID: String?
+    let sidebarSwipeEnabled: Bool
+    @Binding var nextWelcomeGreetingIndex: Int
+    let onSidebarDrag: (ConversationSidebarDrag) -> Void
+    let onEditOutgoing: (ConversationOutgoing) -> Void
+    let onReference: (ConversationReference) -> Void
+    let onAgentActivity: ([ConversationAgent]) -> Void
+    let onImage: (ConversationImageReference) -> Void
+    let onFile: (String) -> Void
+    let onOpenQuestion: (String, JSON) -> Void
+    let onOpenApproval: (JSON, String?) -> Void
+    let onWithdrawFocused: () -> Void
+
+    @State private var emptyViewportHeight: CGFloat = 600
+
+    private var palette: NaroWorkspacePalette { NaroWorkspacePalette(colorScheme) }
+
+    var body: some View {
+        let rows = model.historyRows
+        let transcriptIsEmpty = rows.isEmpty && !model.hasSnapshot && model.outgoingMessages.isEmpty
+            && model.earlierUnsent.isEmpty && reviewedFailure == nil && completionWithoutHistory == nil
         let loadingTranscript = transcriptIsEmpty && model.showHistoryLoading
 
-        return ScrollViewReader { reader in
+        ScrollViewReader { reader in
             ScrollView {
                 VStack(spacing: 0) {
-                    VStack(alignment: .leading, spacing: 17) {
+                    LazyVStack(alignment: .leading, spacing: 17) {
                         if transcriptIsEmpty && !loadingTranscript {
-                            emptyTranscript(viewportHeight: viewportHeight)
+                            emptyTranscript(viewportHeight: emptyViewportHeight)
                         }
-                        // One measured history container: a nested LazyVStack can
-                        // replace the height of long offscreen Markdown replies with
-                        // estimates when scrolling in the opposite direction. Its
-                        // eager tail then moves underneath the current viewport,
-                        // trapping the reader around the lazy/eager boundary. Keep
-                        // rows in the same parent as history grows, with real heights.
-                        historyMessages(history, modelChanges: historyChanges)
+                        ForEach(rows) { row in
+                            ConversationHistoryRowView(
+                                client: client,
+                                row: row,
+                                searchTerm: highlight(for: row.entry),
+                                unavailableReferences: row.entry["conversation_references"].array.isEmpty ? [] : unavailableReferences,
+                                onReference: onReference,
+                                findAgent: { ConversationAgent.find($0, in: model) },
+                                onAgentActivity: onAgentActivity,
+                                onImage: onImage,
+                                onFile: onFile
+                            )
+                            .equatable()
+                            .id(row.id)
+                        }
                         if !model.historyWarning.isEmpty {
                             Text(language(model.historyWarning))
                                 .font(.footnote)
                                 .foregroundStyle(.secondary)
                                 .textSelection(.enabled)
                         }
-                        ForEach(earlierUnsent) { failed in
-                            unsettledMessage(failed.entry, runID: failed.runID)
-                        }
-                        if let snapshot, let turns {
-                            liveTranscript(snapshot, turns: turns, modelChanges: liveChanges)
-                        } else if model.runID == nil, let elapsed = model.finishedTurnElapsed {
-                            elapsedText(elapsed / 1000, running: false)
-                        }
-                        if let failure = displayedFailure {
-                            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                                Image(systemName: "exclamationmark.circle.fill").accessibilityHidden(true)
-                                Text(language(failure.message))
-                                    .textSelection(.enabled)
-                                    .accessibilityIdentifier("conversation.runError")
-                            }
-                            .font(.footnote)
-                            .foregroundStyle(palette.danger)
-                            .task(id: failure.runID) { shownFailureRunID = failure.runID }
-                        }
-                        if let completionWithoutHistory {
-                            Text(language("回复已完成，原会话未保存。", "Reply complete. The original conversation was not saved.", "返信は完了しました。元の会話は保存されていません。"))
-                                .font(.footnote)
-                                .foregroundStyle(palette.muted)
-                                .task(id: completionWithoutHistory) { shownCompletionRunID = completionWithoutHistory }
-                        }
-                        ForEach(outgoingMessages) { outgoing in
-                            if outgoing.delivery == .sending,
-                               let change = ConversationTurnModel(outgoing.targetProvider, outgoing.options["model"]?.optionalString)
-                                .change(from: recordedModel) {
-                                change
-                            }
-                            outgoingMessage(outgoing)
-                        }
-                        if let preview { preview }
-                        if let question = model.question {
-                            Button {
-                                activeSheet = .question(question["id"].string, question)
-                            } label: {
-                                Label(language("需要你的回答", "Answer requested", "回答が必要です"), systemImage: "questionmark.bubble")
-                                    .frame(maxWidth: .infinity)
-                            }
-                            .naroGlassButton(prominent: true)
-                        }
+                        ConversationLiveSection(
+                            client: client,
+                            model: model,
+                            pendingBehavior: pendingBehavior,
+                            unavailableReferences: unavailableReferences,
+                            reviewedFailure: reviewedFailure,
+                            completionWithoutHistory: completionWithoutHistory,
+                            shownFailureRunID: $shownFailureRunID,
+                            shownCompletionRunID: $shownCompletionRunID,
+                            onEditOutgoing: onEditOutgoing,
+                            onReference: onReference,
+                            onAgentActivity: onAgentActivity,
+                            onImage: onImage,
+                            onFile: onFile,
+                            onOpenQuestion: onOpenQuestion,
+                            onOpenApproval: onOpenApproval,
+                            onWithdrawFocused: onWithdrawFocused
+                        )
                     }
                     .padding(.horizontal, 16)
                     .padding(.top, 12)
@@ -468,21 +748,12 @@ struct ConversationView: View {
                         .frame(maxWidth: .infinity)
                         .frame(height: 14)
                         .id("conversation-bottom")
-                        .background {
-                            GeometryReader { anchor in
-                                Color.clear.preference(key: ConversationBottomKey.self, value: anchor.frame(in: .named("conversation-scroll")).maxY)
-                            }
-                        }
+                        .modifier(LegacyBottomAnchorReporter())
                 }
-                .onGeometryChange(for: CGFloat.self) { proxy in
-                    proxy.size.height
-                } action: { height in
-                    contentHeight = height
-                }
+                .modifier(LegacyContentHeightReporter(scrollController: scrollController))
                 .background {
                     ConversationSidebarSwipe(
-                        enabled: sidebarSwipeEnabled && composerPanel == nil && activeSheet == nil
-                            && imagePreview == nil && !choosePhotos && !chooseFiles,
+                        enabled: sidebarSwipeEnabled,
                         onDrag: onSidebarDrag
                     )
                 }
@@ -495,35 +766,19 @@ struct ConversationView: View {
             .onGeometryChange(for: CGFloat.self) { proxy in
                 proxy.size.height
             } action: { height in
-                viewportHeight = height
+                scrollController.updateViewportHeight(height)
+                if transcriptIsEmpty && abs(emptyViewportHeight - height) > 1 {
+                    emptyViewportHeight = height
+                }
             }
             .refreshable {
                 if model.sessionID != nil { await model.loadHistory(refresh: true) }
                 else { await model.loadModels(refresh: true) }
             }
             .modifier(ConversationUserScrollTracker(
-                bottomDistance: bottomDistance,
-                onBegin: { offset in
-                    scrollState.beginInteraction(offset: offset)
-                    positionRequest += 1 // Cancel any follow request queued before this touch.
-                },
-                onEnd: { offset in
-                    // The bottom marker and viewport share a coordinate space that already excludes the bars.
-                    scrollState.endInteraction(offset: offset, distanceFromBottom: bottomDistance ?? .infinity)
-                    if followLatest { requestPosition() }
-                },
-                onFallbackDrag: {
-                    scrollState.pause()
-                    positionRequest += 1
-                },
-                onFallbackReturn: {
-                    scrollState.resume()
-                    requestPosition()
-                }
+                scrollController: scrollController
             ))
-            .onPreferenceChange(ConversationBottomKey.self) { position in
-                bottomPosition = position
-            }
+            .modifier(LegacyBottomPreferenceReceiver(scrollController: scrollController))
             .overlay {
                 if loadingTranscript {
                     ProgressView().controlSize(.small)
@@ -533,48 +788,34 @@ struct ConversationView: View {
                 }
             }
             .overlay(alignment: .bottomTrailing) {
-                if !transcriptIsEmpty && showsJumpToLatest {
-                    Button {
-                        search = nil
-                        scrollState.resume()
-                        withAnimation(.snappy) { scrollToLatest(reader) }
-                    } label: {
-                        Image(systemName: "arrow.down")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(palette.ink)
-                            .frame(width: 44, height: 44)
-                            .naroGlass(
-                                in: Circle(),
-                                interactive: true,
-                                fallbackStroke: palette.line
-                            )
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .padding(.trailing, 16)
-                    .padding(.bottom, 12)
-                    .transition(.scale(scale: 0.8).combined(with: .opacity))
-                    .accessibilityLabel(language("滚动到底部", "Jump to latest", "最新に移動"))
+                ConversationJumpToLatestOverlay(
+                    scrollUI: scrollController.ui,
+                    transcriptIsEmpty: transcriptIsEmpty
+                ) {
+                    search = nil
+                    scrollController.hasSearchPending = false
+                    scrollController.resume()
+                    withAnimation(.snappy) { scrollController.scrollToLatest(reader) }
                 }
             }
-            // Bottom-distance changes must not animate the growing transcript's
-            // layout or its automatic scroll correction.
-            .onChange(of: model.historyForDisplay, initial: true) { _, _ in requestPosition() }
-            .onChange(of: model.snapshot) { _, _ in requestPosition() }
-            .onChange(of: displayedFailure) { _, _ in requestPosition() }
-            .onChange(of: completionWithoutHistory) { _, _ in requestPosition() }
-            .onChange(of: model.outgoingMessages.map(\.delivery)) { _, _ in requestPosition() }
-            .onChange(of: search) { _, _ in requestPosition() }
-            .onChange(of: viewportHeight) { _, _ in requestPosition() }
-            .onChange(of: contentHeight) { _, _ in requestPosition() }
-            .task(id: positionRequest) {
-                // Let this layout pass settle and collapse concurrent model/height
-                // notifications into one scroll, never a second anchoring mechanism.
-                await Task.yield()
-                guard !Task.isCancelled, !userScrolling else { return }
-                position(reader)
+            .background {
+                ConversationScrollPositionDriver(
+                    reader: reader,
+                    model: model,
+                    scrollController: scrollController,
+                    scrollUI: scrollController.ui,
+                    search: search,
+                    positionedSearch: $positionedSearch,
+                    reviewedFailure: reviewedFailure,
+                    completionWithoutHistory: completionWithoutHistory
+                )
             }
         }
+    }
+
+    private func highlight(for entry: JSON) -> String? {
+        guard let search, search.showTurnID == nil || entry["turn_id"].optionalString == search.showTurnID else { return nil }
+        return search.searchTerm
     }
 
     private func emptyTranscript(viewportHeight: CGFloat) -> some View {
@@ -643,532 +884,229 @@ struct ConversationView: View {
             nextWelcomeGreetingIndex = (index + 1) % Self.welcomeGreetings.count
         }
     }
+}
 
-    @ViewBuilder
-    private var smartTeamsFeatureBar: some View {
-        let enabled = model.displayedHelperAuthorization?.enabled == true
-        if enabled {
-            let profiles = model.displayedHelperAuthorization?.profiles ?? []
-            HStack(spacing: 8) {
-                Button {
-                    composing = false
-                    composerPanel = nil
-                    activeSheet = .helpers
-                } label: {
-                    HStack(spacing: 6) {
-                        ConversationTeamMark(size: 14)
-                            .foregroundStyle(palette.accent)
-                        Text(language("智能团队", "Smart Teams", "スマートチーム"))
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(palette.accent)
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 4) {
-                                ForEach(profiles.prefix(4)) { profile in
-                                    Text(profile.displayName)
-                                        .font(.system(size: 11, weight: .medium))
-                                        .foregroundStyle(palette.ink)
-                                        .lineLimit(1)
-                                        .padding(.horizontal, 7)
-                                        .padding(.vertical, 2)
-                                        .background(palette.paper, in: Capsule())
-                                        .overlay {
-                                            Capsule().strokeBorder(palette.tintLine, lineWidth: 0.5)
-                                        }
-                                }
-                                if profiles.count > 4 {
-                                    Text("+\(profiles.count - 4)")
-                                        .font(.system(size: 11, weight: .medium))
-                                        .foregroundStyle(palette.muted)
-                                }
-                            }
-                        }
-                        Text(language("管理", "Edit", "管理"))
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(palette.accent)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("conversation.helpers.strip")
+private struct ConversationHistoryRowView: View, Equatable {
+    let client: NaroClient
+    let row: ConversationHistoryRow
+    let searchTerm: String?
+    let unavailableReferences: Set<String>
+    let onReference: (ConversationReference) -> Void
+    let findAgent: (String) -> ConversationAgent?
+    let onAgentActivity: ([ConversationAgent]) -> Void
+    let onImage: (ConversationImageReference) -> Void
+    let onFile: (String) -> Void
 
-                Button {
-                    composing = false
-                    composerPanel = nil
-                    Task { try? await model.disableHelpers() }
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(palette.muted)
-                        .frame(width: 24, height: 24)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(language("关闭智能团队", "Disable Smart Teams", "スマートチームをオフ"))
-                .accessibilityIdentifier("conversation.helpers.toggle")
-            }
-            .padding(.horizontal, 10)
-            .frame(maxWidth: .infinity, minHeight: 34)
-            .background(palette.tint, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .strokeBorder(palette.tintLine, lineWidth: 0.5)
-            }
-            .frame(maxWidth: 736)
-            .padding(.horizontal, 12)
-            .frame(maxWidth: .infinity)
-            .padding(.top, 4)
-            .padding(.bottom, 2)
-        }
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.client === rhs.client
+            && lhs.row == rhs.row
+            && lhs.searchTerm == rhs.searchTerm
+            && lhs.unavailableReferences == rhs.unavailableReferences
     }
 
-    private var smartTeamsToolbarButton: some View {
-        let enabled = model.displayedHelperAuthorization?.enabled == true
-        let count = max(model.displayedHelperAuthorization?.profiles.count ?? 0, 1)
-        return Button {
-            composing = false
-            composerPanel = nil
-            activeSheet = .helpers
-        } label: {
-            HStack(spacing: 3) {
-                ConversationTeamMark()
-                if enabled {
-                    Text("\(count)")
-                        .font(.system(size: 12, weight: .semibold))
-                }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 17) {
+            if let change = row.modelChange {
+                change.equatable()
             }
-            .foregroundStyle(enabled ? palette.accent : palette.muted)
-            .padding(.horizontal, enabled ? 8 : 0)
-            .frame(minWidth: 34, minHeight: 34)
-            .background(
-                enabled ? palette.tint : Color.clear,
-                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            ConversationMessage(
+                client: client,
+                entry: row.entry,
+                rowToken: row.token,
+                searchTerm: searchTerm,
+                unavailableReferences: unavailableReferences,
+                onReference: onReference,
+                findAgent: findAgent,
+                onAgentActivity: onAgentActivity,
+                onImage: onImage,
+                onFile: onFile
             )
-            .overlay {
-                if enabled {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(palette.tintLine, lineWidth: 0.5)
-                }
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(language("智能团队", "Smart Teams", "スマートチーム"))
-        .accessibilityIdentifier("conversation.helpers")
-    }
-
-    private var composerCornerRadius: CGFloat {
-        let isPhone = UIDevice.current.userInterfaceIdiom == .phone
-        if isPhone {
-            return keyboardVisible ? 26 : DeviceCorner.composerRadius
-        }
-        return 30
-    }
-
-    private var composer: some View {
-        @Bindable var model = model
-        // 手机上静止时输入框与屏幕圆角同心：半径 = 屏幕圆角 - 边距；打开输入法后离开屏幕底角，恢复 26pt 圆角。
-        let isPhone = UIDevice.current.userInterfaceIdiom == .phone
-        let phoneConcentric = isPhone && !keyboardVisible
-        let sideInset = isPhone ? DeviceCorner.composerInset : 18
-        let cornerRadius = composerCornerRadius
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        // 文字左上角离圆角弧线的斜向距离要和边上的留白接近，所以圆角越大，文字越往里缩。
-        let textInset = phoneConcentric ? max(0, (cornerRadius - (cornerRadius - 12) / 2.0.squareRoot()).rounded() - 18) : 0
-        let highlighted = composing || composerPanel != nil
-        return VStack(alignment: .leading, spacing: 0) {
-            if model.draft.withdrawn || !model.parkedDrafts.isEmpty {
-                HStack(spacing: 6) {
-                    if model.draft.withdrawn {
-                        Label(language("正在修改已撤回的消息"), systemImage: "pencil.line")
-                            .font(.caption)
-                            .foregroundStyle(palette.muted)
-                    }
-                    Spacer()
-                    if !model.parkedDrafts.isEmpty {
-                        Button(language("切换草稿")) { model.switchDraft() }
-                            .font(.caption)
-                            .frame(minHeight: 44)
-                            .disabled(model.submitting || model.acting != nil)
-                    }
-                }
-                .padding(.horizontal, 9)
-            }
-            if !model.draft.images.isEmpty { draftImages }
-            if !model.draft.references.isEmpty { draftReferences }
-            TextField(
-                language("消息", "Message", "メッセージ"),
-                text: $model.draft.text,
-                prompt: Text(language("输入消息…", "Enter a message…", "メッセージを入力…"))
-                    .foregroundColor(palette.placeholder),
-                axis: .vertical
-            )
-                .foregroundStyle(palette.ink)
-                .font(.system(size: isPhone ? 17 : 16))
-                .lineLimit(2...5)
-                .focused($composing)
-                .padding(.horizontal, isPhone ? textInset : 4)
-                .padding(.top, isPhone ? 3 + textInset : 7)
-                .padding(.bottom, isPhone ? 8 - min(textInset, 4) : 6)
-                .accessibilityLabel(language("消息", "Message", "メッセージ"))
-                .accessibilityIdentifier("conversation.composer")
-            HStack(spacing: 0) {
-                HStack(spacing: 6) {
-                    attachButton
-                    if !model.permissions.isEmpty { permissionButton }
-                }
-                .fixedSize()
-                Spacer(minLength: 4)
-                HStack(spacing: 5) {
-                    if model.supportsFast { fastButton }
-                    modelButton.layoutPriority(1)
-                    composeAction
-                }
-                .layoutPriority(1)
-            }
-            if !model.notice.isEmpty {
-                HStack(alignment: .top) {
-                    Text(language(model.notice))
-                        .font(.footnote)
-                        .textSelection(.enabled)
-                    Spacer()
-                    Button { model.notice = "" } label: {
-                        Image(systemName: "xmark")
-                            .font(.caption.weight(.semibold))
-                            .padding(3)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(language("关闭"))
-                }
-                .foregroundStyle(palette.danger)
-                .padding(.horizontal, 6)
-                .padding(.top, 5)
-            }
-        }
-        // 静止时底部 36pt 圆形按钮按 44pt 触控区居中，可见内边距 = 18 贴合大圆角；键盘弹起恢复 26pt 圆角时收紧到 14。
-        .padding(.horizontal, phoneConcentric ? 18 : (isPhone ? 14 : 12))
-        .padding(.top, phoneConcentric ? 12 : (isPhone ? 10 : 8))
-        .padding(.bottom, phoneConcentric ? 14 : (isPhone ? 10 : 8))
-        .frame(maxWidth: 736)
-        .background {
-            if effortDisplay == .color { shape.fill(palette.paper) }
-        }
-        .naroGlass(
-            in: shape,
-            tint: highlighted ? palette.accent.opacity(colorScheme == .dark ? 0.08 : 0.04) : nil,
-            fallbackFill: palette.paper,
-            fallbackStroke: highlighted ? palette.tintLine : palette.line
-        )
-        .anchorPreference(key: ConversationComposerBounds.self, value: .bounds) { .init(composer: $0) }
-        .padding(.horizontal, sideInset)
-        .frame(maxWidth: .infinity)
-        .padding(.top, 4)
-    }
-
-    private var fastButton: some View {
-        ConversationFastControl(isOn: model.effectiveFast, identifier: "conversation.fast") {
-            composerPanel = nil
-            let wasFast = model.effectiveFast
-            model.toggleFast()
-            if model.effectiveFast != wasFast {
-                UISelectionFeedbackGenerator().selectionChanged()
-            }
+            .equatable()
         }
     }
+}
 
-    private var permissionButton: some View {
-        let permission = ConversationPermissionPresentation(model: model, language: language)
-        let danger = permission.icon == "lock.open"
-        let expanded = composerPanel == .permissions
-        let pillFill: Color = expanded
-            ? palette.accent.opacity(colorScheme == .dark ? 0.22 : 0.14)
-            : (danger ? palette.danger.opacity(colorScheme == .dark ? 0.20 : 0.12) : .clear)
-        return Button {
-            togglePanel(.permissions)
-        } label: {
-            Image(systemName: permission.icon)
-                .font(.system(size: 14.5, weight: .semibold))
-                .foregroundStyle(danger ? palette.danger : (expanded ? palette.accent : palette.muted))
-                .frame(width: 36, height: 36)
-                .background(pillFill, in: Circle())
-                .frame(width: 36, height: 44)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(model.permissionLoading)
-        .accessibilityLabel(permission.accessibilityLabel)
-        .accessibilityIdentifier("conversation.permissions")
-    }
+private struct ConversationJumpToLatestOverlay: View {
+    @Environment(\.naroLanguage) private var language
+    @Environment(\.colorScheme) private var colorScheme
+    let scrollUI: ConversationScrollUIState
+    let transcriptIsEmpty: Bool
+    let onJump: () -> Void
 
-    private enum ComposerPanel { case models, permissions, agents }
-
-    private var agentPanelAgents: [ConversationAgent] {
-        if composerPanel == .agents, let scope = agentActivityScope {
-            return scope.map { ConversationAgent.current($0, in: model) }
-        }
-        return ConversationAgent.forComposer(in: model)
-    }
-
-    @ViewBuilder
-    private var agentPill: some View {
-        let team = ConversationAgent.forComposer(in: model)
-        let agents = team.isEmpty ? agentPanelAgents : team
-        if !agents.isEmpty {
-            let expanded = composerPanel == .agents
-            Button {
-                agentActivityScope = nil
-                togglePanel(.agents)
-            } label: {
-                Label(ConversationAgent.countLabel(agents.count, language), systemImage: ConversationAgent.icon)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(expanded ? palette.accent : palette.muted)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
+    var body: some View {
+        if !transcriptIsEmpty && scrollUI.showsJumpToLatest {
+            let palette = NaroWorkspacePalette(colorScheme)
+            Button(action: onJump) {
+                Image(systemName: "arrow.down")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(palette.ink)
+                    .frame(width: 44, height: 44)
                     .naroGlass(
-                        in: Capsule(),
+                        in: Circle(),
                         interactive: true,
-                        tint: expanded ? palette.accent.opacity(colorScheme == .dark ? 0.24 : 0.13) : nil,
-                        fallbackFill: expanded ? palette.tint : nil,
-                        fallbackStroke: expanded ? palette.tintLine : palette.line
+                        fallbackStroke: palette.line
                     )
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
-            .accessibilityIdentifier("conversation.agents")
-            .accessibilityAddTraits(expanded ? .isSelected : [])
-            .anchorPreference(key: ConversationComposerBounds.self, value: .bounds) { .init(agents: $0) }
+            .padding(.trailing, 16)
+            .padding(.bottom, 12)
+            .transition(.scale(scale: 0.8).combined(with: .opacity))
+            .accessibilityLabel(language("滚动到底部", "Jump to latest", "最新に移動"))
         }
     }
+}
 
-    private func togglePanel(_ panel: ComposerPanel) {
-        composing = false
-        composerPanel = composerPanel == panel ? nil : panel
+private struct ConversationScrollPositionDriver: View {
+    let reader: ScrollViewProxy
+    let model: ConversationModel
+    let scrollController: ConversationScrollController
+    let scrollUI: ConversationScrollUIState
+    let search: ConversationStaging?
+    @Binding var positionedSearch: Bool
+    let reviewedFailure: SessionAttention.Failure?
+    let completionWithoutHistory: String?
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            // Bottom-distance changes must not animate the growing transcript's
+            // layout or its automatic scroll correction.
+            .onChange(of: model.historyVersion, initial: true) { _, _ in scrollController.requestPosition() }
+            .onChange(of: model.snapshotVersion) { _, _ in scrollController.requestPosition() }
+            .onChange(of: reviewedFailure) { _, _ in scrollController.requestPosition() }
+            .onChange(of: completionWithoutHistory) { _, _ in scrollController.requestPosition() }
+            .onChange(of: model.outgoingMessages.map(\.delivery)) { _, _ in scrollController.requestPosition() }
+            .onChange(of: search) { _, value in
+                scrollController.hasSearchPending = value != nil && !positionedSearch
+                scrollController.requestPosition()
+            }
+            .task(id: scrollUI.positionRequest) {
+                // Let this layout pass settle and collapse concurrent model/height
+                // notifications into one scroll, never a second anchoring mechanism.
+                await Task.yield()
+                guard !Task.isCancelled, !scrollController.state.userScrolling else { return }
+                position()
+            }
     }
 
-    @ViewBuilder private func composerPanelView(_ panel: ComposerPanel, viewportHeight: CGFloat) -> some View {
-        let maxHeight = min(496, max(1, viewportHeight - 8))
-        switch panel {
-        case .models:
-            ConversationModelPanel(
-                model: model,
-                maxHeight: maxHeight,
-                viewportHeight: viewportHeight,
-                cornerRadius: UIDevice.current.userInterfaceIdiom == .phone ? composerCornerRadius : 24,
-                onDismiss: { composerPanel = nil }
-            )
-        case .permissions:
-            ConversationPermissionPanel(model: model, maxHeight: maxHeight, onDismiss: { composerPanel = nil })
-        case .agents:
-            ConversationAgentPanel(agents: agentPanelAgents, maxHeight: maxHeight, onDismiss: { composerPanel = nil }) { agent in
-                composerPanel = nil
-                activeSheet = .agent(agent)
+    private func position() {
+        guard !scrollController.state.userScrolling, !model.newConversation || !model.outgoingMessages.isEmpty else { return }
+        if let search, !positionedSearch {
+            let matches = model.history.indices.filter { index in
+                search.showTurnID == nil || model.history[index]["turn_id"].optionalString == search.showTurnID
             }
+            let best = matches.first {
+                guard let term = search.searchTerm, !term.isEmpty else { return false }
+                return model.history[$0]["text"].string.localizedCaseInsensitiveContains(term)
+            } ?? matches.first
+            if let best {
+                positionedSearch = true
+                scrollController.hasSearchPending = false
+                scrollController.pause()
+                reader.scrollTo("history-\(best)", anchor: .center)
+            }
+        } else if scrollController.state.followLatest,
+                  let bottomDistance = scrollController.bottomDistance, bottomDistance > 1 {
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) { scrollController.scrollToLatest(reader) }
         }
     }
+}
 
-    private var attachButton: some View {
-        Menu {
-            Button {
-                composerPanel = nil
-                choosePhotos = true
-            } label: {
-                Label(language("照片图库", "Photo Library", "写真ライブラリ"), systemImage: "photo.on.rectangle")
-            }
-            Button {
-                composerPanel = nil
-                chooseFiles = true
-            } label: {
-                Label(language("从文件选取", "Choose File", "ファイルを選択"), systemImage: "folder")
-            }
-            PasteButton(supportedContentTypes: [.image]) { providers in
-                composerPanel = nil
-                paste(providers)
-            }
-            .labelStyle(.titleAndIcon)
-            Button {
-                composing = false
-                composerPanel = nil
-                activeSheet = .references
-            } label: {
-                Label(language("引用会话"), systemImage: "bubble.left.and.text.bubble.right")
-            }
-            .disabled(model.submitting || model.draft.references.count >= ConversationReference.limit)
-            .accessibilityIdentifier("conversation.addReference")
-            Button {
-                composing = false
-                activeSheet = .setup
-            } label: {
-                Label(language("会话配置", "Session setup", "セッション設定"), systemImage: "slider.horizontal.3")
-            }
-            .accessibilityIdentifier("conversation.setup")
-        } label: {
-            Image(systemName: "plus")
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(palette.ink)
-                .frame(width: 36, height: 36)
-                .background(palette.ink.opacity(colorScheme == .dark ? 0.10 : 0.06), in: Circle())
-                .frame(width: 36, height: 44)
-                .contentShape(Rectangle())
-        }
-        .accessibilityLabel(language("附件与会话配置", "Attachments and setup", "添付ファイルと設定"))
-        .accessibilityIdentifier("conversation.attach")
+private struct ConversationLiveSection: View {
+    @Environment(\.naroLanguage) private var language
+    @Environment(\.colorScheme) private var colorScheme
+    let client: NaroClient
+    let model: ConversationModel
+    let pendingBehavior: String
+    let unavailableReferences: Set<String>
+    let reviewedFailure: SessionAttention.Failure?
+    let completionWithoutHistory: String?
+    @Binding var shownFailureRunID: String?
+    @Binding var shownCompletionRunID: String?
+    let onEditOutgoing: (ConversationOutgoing) -> Void
+    let onReference: (ConversationReference) -> Void
+    let onAgentActivity: ([ConversationAgent]) -> Void
+    let onImage: (ConversationImageReference) -> Void
+    let onFile: (String) -> Void
+    let onOpenQuestion: (String, JSON) -> Void
+    let onOpenApproval: (JSON, String?) -> Void
+    let onWithdrawFocused: () -> Void
+
+    private var palette: NaroWorkspacePalette { NaroWorkspacePalette(colorScheme) }
+
+    private var liveFailureRunID: String? {
+        model.snapshot?["error"].optionalString == nil ? nil : model.snapshot?["id"].optionalString
     }
 
-    private var modelButton: some View {
-        let fallback = model.modelsLoading
-            ? language("正在读取模型…")
-            : (model.needsModelReselect != nil ? language("请重新选择模型") : language("选择模型"))
-        let title = model.currentModel?["label"].optionalString ?? model.selectedModel ?? fallback
-        let effort = model.reasoningEfforts.first { $0.id == model.effectiveEffort }?.label
-        let summary = [title, effort.map { language($0) }].compactMap { $0 }.joined(separator: " · ")
-        let expanded = composerPanel == .models
-        return Button {
-            togglePanel(.models)
-        } label: {
-            HStack(spacing: 4) {
-                Text(effortDisplay == .text ? summary : title)
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .lineLimit(1)
-                    .allowsTightening(true)
-                    .minimumScaleFactor(0.82)
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .bold))
-                    .rotationEffect(.degrees(expanded ? 180 : 0))
-            }
-            .foregroundStyle(expanded ? palette.ink : palette.muted)
-            .padding(.horizontal, 9)
-            .frame(height: 36)
-            .background(
-                expanded
-                    ? palette.accent.opacity(colorScheme == .dark ? 0.24 : 0.14)
-                    : palette.ink.opacity(colorScheme == .dark ? 0.08 : 0.05),
-                in: Capsule()
-            )
-            .frame(minHeight: 44)
-            .contentShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(language("模型设置"))
-        .accessibilityValue(summary)
-        .accessibilityIdentifier("conversation.models")
+    private var displayedFailure: SessionAttention.Failure? {
+        guard let reviewedFailure else { return nil }
+        if liveFailureRunID == reviewedFailure.runID { return nil }
+        return reviewedFailure
     }
 
-    private var composeAction: some View {
-        let stop = model.runID != nil && !model.draft.hasContent
-        let inProgress = model.submitting || model.stopping
-        let chooseDestination = model.newConversation && model.needsWorkingDirectory && inventory != nil
-        let canSend = model.canSend || (chooseDestination && model.canSubmitDraft)
-        let foreground = stop ? palette.danger : (canSend ? palette.onAccent : palette.muted)
-        let background = stop
-            ? palette.danger.opacity(colorScheme == .dark ? 0.24 : 0.16)
-            : (canSend ? palette.accent : palette.ink.opacity(colorScheme == .dark ? 0.10 : 0.06))
-        return Button {
-            composerPanel = nil
-            if stop {
-                Task { await model.stop() }
-            } else if chooseDestination {
-                composing = false
-                activeSheet = .destination
-            } else {
-                composing = false
-                search = nil
-                scrollState.resume()
-                model.send(behavior: pendingBehavior)
+    var body: some View {
+        let snapshot = model.snapshot
+        let provider = model.destination.provider
+        var lastModel = model.historyLastModel
+        let turns = snapshot.map(ConversationRunTurns.init)
+        let liveChanges = turns?.modelChanges(provider: provider, lastModel: &lastModel) ?? [:]
+        let recordedModel = lastModel
+        let preview = model.previewModelChange
+            ? ConversationTurnModel(model.targetProvider, model.selectedModel).change(from: recordedModel)
+            : nil
+        let outgoingMessages = model.outgoingMessages
+        let earlierUnsent = model.earlierUnsent
+
+        Group {
+            ForEach(earlierUnsent) { failed in
+                unsettledMessage(failed.entry, runID: failed.runID)
             }
-        } label: {
-            Group {
-                if inProgress {
-                    ProgressView().tint(foreground).controlSize(.small)
-                } else if stop {
-                    RoundedRectangle(cornerRadius: 2.5).frame(width: 11, height: 11)
-                } else {
-                    Image(systemName: "arrow.up").font(.system(size: 15.5, weight: .bold))
+            if let snapshot, let turns {
+                liveTranscript(snapshot, turns: turns, modelChanges: liveChanges)
+            } else if model.runID == nil, let elapsed = model.finishedTurnElapsed {
+                elapsedText(elapsed / 1000, running: false)
+            }
+            if let failure = displayedFailure {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: "exclamationmark.circle.fill").accessibilityHidden(true)
+                    Text(language(failure.message))
+                        .textSelection(.enabled)
+                        .accessibilityIdentifier("conversation.runError")
                 }
+                .font(.footnote)
+                .foregroundStyle(palette.danger)
+                .task(id: failure.runID) { shownFailureRunID = failure.runID }
             }
-            .foregroundStyle(foreground)
-            .frame(width: 36, height: 36)
-            .background(background, in: Circle())
-            .overlay {
-                if canSend && !stop {
-                    Circle()
-                        .strokeBorder(.white.opacity(colorScheme == .dark ? 0.22 : 0.35), lineWidth: 0.75)
-                }
+            if let completionWithoutHistory {
+                Text(language("回复已完成，原会话未保存。", "Reply complete. The original conversation was not saved.", "返信は完了しました。元の会話は保存されていません。"))
+                    .font(.footnote)
+                    .foregroundStyle(palette.muted)
+                    .task(id: completionWithoutHistory) { shownCompletionRunID = completionWithoutHistory }
             }
-            .frame(width: 36, height: 44)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .disabled(inProgress || (!stop && !canSend))
-        .accessibilityLabel(language(stop ? "停止" : "发送"))
-        .accessibilityIdentifier(stop ? "conversation.stop" : "conversation.send")
-        .keyboardShortcut(stop ? nil : KeyboardShortcut(.return, modifiers: .command))
-    }
-
-    private var draftReferences: some View {
-        ScrollView(.horizontal) {
-            HStack(spacing: 6) {
-                ForEach(model.draft.references) { reference in
-                    Button {
-                        model.draft.references.removeAll { $0.id == reference.id }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "bubble.left")
-                            Text(reference.title).lineLimit(1)
-                            Image(systemName: "xmark")
-                        }
-                        .font(.footnote)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 7)
-                        .background(palette.soft, in: Capsule())
-                        .frame(minHeight: 44)
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(palette.ink)
-                    .accessibilityLabel(language("移除 {name}", ["name": reference.title]))
+            ForEach(outgoingMessages) { outgoing in
+                if outgoing.delivery == .sending,
+                   let change = ConversationTurnModel(outgoing.targetProvider, outgoing.options["model"]?.optionalString)
+                    .change(from: recordedModel) {
+                    change.equatable()
                 }
+                outgoingMessage(outgoing)
+            }
+            if let preview { preview.equatable() }
+            if let question = model.question {
+                Button {
+                    onOpenQuestion(question["id"].string, question)
+                } label: {
+                    Label(language("需要你的回答", "Answer requested", "回答が必要です"), systemImage: "questionmark.bubble")
+                        .frame(maxWidth: .infinity)
+                }
+                .naroGlassButton(prominent: true)
             }
         }
-        .scrollIndicators(.hidden)
-    }
-
-    private var draftImages: some View {
-        ScrollView(.horizontal) {
-            HStack(spacing: 8) {
-                ForEach(model.draft.images) { item in
-                    let reference = ConversationImageReference(item)
-                    ZStack(alignment: .topTrailing) {
-                        Button {
-                            showImage(reference, in: model.draft.images.map(ConversationImageReference.init))
-                        } label: {
-                            if let image = UIImage(data: item.data) {
-                                Image(uiImage: image)
-                                    .resizable()
-                                    .scaledToFill()
-                                    .frame(width: 62, height: 62)
-                                    .clipped()
-                                    .clipShape(RoundedRectangle(cornerRadius: 9))
-                            }
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(item.name)
-                        Button {
-                            model.draft.images.removeAll { $0.id == item.id }
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .symbolRenderingMode(.palette)
-                                .foregroundStyle(.white, .black.opacity(0.7))
-                                .font(.system(size: 19))
-                                .padding(2)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(language("移除图片", "Remove image", "画像を削除"))
-                    }
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.top, 9)
-        }
-        .scrollIndicators(.hidden)
     }
 
     private func liveTranscript(
@@ -1272,10 +1210,10 @@ struct ConversationView: View {
         delivery: ConversationDeliveryNotice? = nil
     ) -> some View {
         VStack(alignment: .leading, spacing: 16) {
-            let attachments: [JSON] = runImages(runID, entry: entry).map { image in
+            let attachments: [JSON] = conversationRunImages(runID, entry: entry).map { image in
                 ["name": .text(image.name), "url": image.path.map(JSON.text) ?? .null]
             }
-            if let modelChange { modelChange }
+            if let modelChange { modelChange.equatable() }
             message([
                 "role": "user",
                 "text": entry["prompt"],
@@ -1301,8 +1239,7 @@ struct ConversationView: View {
         }
         let images = outgoing.draft.images.map(ConversationImageReference.init)
         let onEdit: (() -> Void)? = delivery.activity == .sending || model.submitting ? nil : {
-            model.editOutgoing(outgoing)
-            composing = true
+            onEditOutgoing(outgoing)
         }
         let onRetry: (() -> Void)? = delivery.activity == .sending || model.submitting || model.stopping ? nil : {
             Task { await model.retryOutgoing(outgoing, behavior: pendingBehavior) }
@@ -1316,28 +1253,22 @@ struct ConversationView: View {
     }
 
     private func message(
-        _ entry: JSON, searchTerm: String? = nil, running: Bool = false,
+        _ entry: JSON, running: Bool = false,
         delivery: ConversationDeliveryNotice? = nil, localImages: [ConversationImageReference] = [],
         onEdit: (() -> Void)? = nil, onRetry: (() -> Void)? = nil
     ) -> some View {
         ConversationMessage(
-            client: client, entry: entry, searchTerm: searchTerm, isRunning: running,
+            client: client, entry: entry, isRunning: running,
             localImages: localImages, delivery: delivery,
             onEdit: onEdit, onRetry: onRetry,
             unavailableReferences: unavailableReferences,
-            onReference: { referenceToOpen = $0 },
+            onReference: onReference,
             findAgent: { ConversationAgent.find($0, in: model) },
-            onAgentActivity: { agents in
-                composing = false
-                agentActivityScope = agents
-                composerPanel = .agents
-            },
-            onImage: { showImage($0) },
-            onFile: { path in
-                composing = false
-                activeSheet = .file(path)
-            }
+            onAgentActivity: onAgentActivity,
+            onImage: onImage,
+            onFile: onFile
         )
+        .equatable()
     }
 
     private func queueRow(_ entry: JSON, runID: String) -> some View {
@@ -1360,13 +1291,13 @@ struct ConversationView: View {
             if !entry["prompt"].string.isEmpty {
                 Text(entry["prompt"].string).lineLimit(3).textSelection(.enabled)
             }
-            let images = runImages(runID, entry: entry)
+            let images = conversationRunImages(runID, entry: entry)
             if !images.isEmpty {
-                ConversationImageStrip(client: client, references: images, anchor: .trailing) { showImage($0) }
+                ConversationImageStrip(client: client, references: images, anchor: .trailing, onSelect: onImage)
             }
             ForEach(references) { reference in
                 ConversationReferenceLink(reference: reference, unavailable: unavailableReferences.contains(reference.id)) {
-                    referenceToOpen = reference
+                    onReference(reference)
                 }
             }
             HStack(spacing: 5) {
@@ -1380,7 +1311,7 @@ struct ConversationView: View {
                     Button(language("撤回修改")) {
                         Task {
                             await model.withdraw(id)
-                            if model.draft.withdrawn { composing = true }
+                            if model.draft.withdrawn { onWithdrawFocused() }
                         }
                     }
                     if canSteer {
@@ -1408,8 +1339,7 @@ struct ConversationView: View {
             .lineLimit(1)
 
             Button {
-                composing = false
-                activeSheet = .approval(approval, snapshot["active_permission_mode"]["label"].optionalString)
+                onOpenApproval(approval, snapshot["active_permission_mode"]["label"].optionalString)
             } label: {
                 HStack(spacing: 8) {
                     Text(preview.summary ?? language("查看审批详情"))
@@ -1474,215 +1404,559 @@ struct ConversationView: View {
             .naroGlassButton(prominent: kind == "allow_once")
         }
     }
+}
 
-    @ViewBuilder
-    private func sheet(_ sheet: ConversationSheet) -> some View {
-        switch sheet {
-        case .references:
-            ConversationReferencePicker(
-                client: client, directory: directory, currentID: model.sessionID,
-                currentProject: model.destination.projectID ?? destination.projectID, attached: model.draft.references
-            ) {
-                guard model.draft.references.count < ConversationReference.limit else { return }
-                model.draft.references.append($0)
-                activeSheet = nil
+private struct ConversationComposerBar: View {
+    @Environment(\.naroLanguage) private var language
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.naroEffortDisplay) private var effortDisplay
+    let client: NaroClient
+    let model: ConversationModel
+    let inventory: SessionInventory?
+    let pendingBehavior: String
+    let keyboardVisible: Bool
+    let composerBottomPadding: CGFloat
+    var composing: FocusState<Bool>.Binding
+    @Binding var composerPanel: ComposerPanelChoice?
+    @Binding var agentActivityScope: [ConversationAgent]?
+    @Binding var activeSheet: ConversationSheet?
+    @Binding var choosePhotos: Bool
+    @Binding var chooseFiles: Bool
+    let onShowImage: (ConversationImageReference, [ConversationImageReference]) -> Void
+    let onPaste: ([NSItemProvider]) -> Void
+    let onSent: () -> Void
+
+    private var palette: NaroWorkspacePalette { NaroWorkspacePalette(colorScheme) }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ConversationAgentPill(
+                model: model,
+                composerPanel: $composerPanel,
+                agentActivityScope: $agentActivityScope,
+                composing: composing
+            )
+            composer
+        }
+        .padding(.bottom, composerBottomPadding)
+    }
+
+    private func togglePanel(_ panel: ComposerPanelChoice) {
+        composing.wrappedValue = false
+        composerPanel = composerPanel == panel ? nil : panel
+    }
+
+    private var composer: some View {
+        @Bindable var model = model
+        // 手机上静止时输入框与屏幕圆角同心：半径 = 屏幕圆角 - 边距；打开输入法后离开屏幕底角，恢复 26pt 圆角。
+        let isPhone = UIDevice.current.userInterfaceIdiom == .phone
+        let phoneConcentric = isPhone && !keyboardVisible
+        let sideInset = isPhone ? DeviceCorner.composerInset : 18
+        let cornerRadius = ConversationView.composerCornerRadius(keyboardVisible: keyboardVisible)
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        // 文字左上角离圆角弧线的斜向距离要和边上的留白接近，所以圆角越大，文字越往里缩。
+        let textInset = phoneConcentric ? max(0, (cornerRadius - (cornerRadius - 12) / 2.0.squareRoot()).rounded() - 18) : 0
+        let highlighted = composing.wrappedValue || composerPanel != nil
+        return VStack(alignment: .leading, spacing: 0) {
+            if model.draft.withdrawn || !model.parkedDrafts.isEmpty {
+                HStack(spacing: 6) {
+                    if model.draft.withdrawn {
+                        Label(language("正在修改已撤回的消息"), systemImage: "pencil.line")
+                            .font(.caption)
+                            .foregroundStyle(palette.muted)
+                    }
+                    Spacer()
+                    if !model.parkedDrafts.isEmpty {
+                        Button(language("切换草稿")) { model.switchDraft() }
+                            .font(.caption)
+                            .frame(minHeight: 44)
+                            .disabled(model.submitting || model.acting != nil)
+                    }
+                }
+                .padding(.horizontal, 9)
             }
-            .presentationDetents([.large])
-        case .setup:
-            ConversationSetupSheet(model: model, inventory: inventory, destination: destination,
-                                   destinationTitle: destinationTitle, onChooseDestination: onChooseDestination)
-        case .destination:
-            if let inventory {
-                NavigationStack {
-                    SessionDestinationPicker(inventory: inventory, selection: destination, onChoose: onChooseDestination)
-                        .toolbar {
-                            ToolbarItem(placement: .cancellationAction) {
-                                Button(language("取消")) { activeSheet = nil }
+            if !model.draft.images.isEmpty { draftImages }
+            if !model.draft.references.isEmpty { draftReferences }
+            TextField(
+                language("消息", "Message", "メッセージ"),
+                text: $model.draft.text,
+                prompt: Text(language("输入消息…", "Enter a message…", "メッセージを入力…"))
+                    .foregroundColor(palette.placeholder),
+                axis: .vertical
+            )
+                .foregroundStyle(palette.ink)
+                .font(.system(size: isPhone ? 17 : 16))
+                .lineLimit(2...5)
+                .focused(composing)
+                .padding(.horizontal, isPhone ? textInset : 4)
+                .padding(.top, isPhone ? 3 + textInset : 7)
+                .padding(.bottom, isPhone ? 8 - min(textInset, 4) : 6)
+                .accessibilityLabel(language("消息", "Message", "メッセージ"))
+                .accessibilityIdentifier("conversation.composer")
+            HStack(spacing: 0) {
+                HStack(spacing: 6) {
+                    attachButton
+                    if !model.permissions.isEmpty { permissionButton }
+                }
+                .fixedSize()
+                Spacer(minLength: 4)
+                HStack(spacing: 5) {
+                    if model.supportsFast { fastButton }
+                    modelButton.layoutPriority(1)
+                    composeAction
+                }
+                .layoutPriority(1)
+            }
+            if !model.notice.isEmpty {
+                HStack(alignment: .top) {
+                    Text(language(model.notice))
+                        .font(.footnote)
+                        .textSelection(.enabled)
+                    Spacer()
+                    Button { model.notice = "" } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption.weight(.semibold))
+                            .padding(3)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(language("关闭"))
+                }
+                .foregroundStyle(palette.danger)
+                .padding(.horizontal, 6)
+                .padding(.top, 5)
+            }
+        }
+        // 静止时底部 36pt 圆形按钮按 44pt 触控区居中，可见内边距 = 18 贴合大圆角；键盘弹起恢复 26pt 圆角时收紧到 14。
+        .padding(.horizontal, phoneConcentric ? 18 : (isPhone ? 14 : 12))
+        .padding(.top, phoneConcentric ? 12 : (isPhone ? 10 : 8))
+        .padding(.bottom, phoneConcentric ? 14 : (isPhone ? 10 : 8))
+        .frame(maxWidth: 736)
+        .background {
+            if effortDisplay == .color { shape.fill(palette.paper) }
+        }
+        .naroGlass(
+            in: shape,
+            tint: highlighted ? palette.accent.opacity(colorScheme == .dark ? 0.08 : 0.04) : nil,
+            fallbackFill: palette.paper,
+            fallbackStroke: highlighted ? palette.tintLine : palette.line
+        )
+        .anchorPreference(key: ConversationComposerBounds.self, value: .bounds) { .init(composer: $0) }
+        .padding(.horizontal, sideInset)
+        .frame(maxWidth: .infinity)
+        .padding(.top, 4)
+    }
+
+    private var fastButton: some View {
+        ConversationFastControl(isOn: model.effectiveFast, identifier: "conversation.fast") {
+            composerPanel = nil
+            let wasFast = model.effectiveFast
+            model.toggleFast()
+            if model.effectiveFast != wasFast {
+                UISelectionFeedbackGenerator().selectionChanged()
+            }
+        }
+    }
+
+    private var permissionButton: some View {
+        let permission = ConversationPermissionPresentation(model: model, language: language)
+        let danger = permission.icon == "lock.open"
+        let expanded = composerPanel == .permissions
+        let pillFill: Color = expanded
+            ? palette.accent.opacity(colorScheme == .dark ? 0.22 : 0.14)
+            : (danger ? palette.danger.opacity(colorScheme == .dark ? 0.20 : 0.12) : .clear)
+        return Button {
+            togglePanel(.permissions)
+        } label: {
+            Image(systemName: permission.icon)
+                .font(.system(size: 14.5, weight: .semibold))
+                .foregroundStyle(danger ? palette.danger : (expanded ? palette.accent : palette.muted))
+                .frame(width: 36, height: 36)
+                .background(pillFill, in: Circle())
+                .frame(width: 36, height: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(model.permissionLoading)
+        .accessibilityLabel(permission.accessibilityLabel)
+        .accessibilityIdentifier("conversation.permissions")
+    }
+
+    private var attachButton: some View {
+        Menu {
+            Button {
+                composerPanel = nil
+                choosePhotos = true
+            } label: {
+                Label(language("照片图库", "Photo Library", "写真ライブラリ"), systemImage: "photo.on.rectangle")
+            }
+            Button {
+                composerPanel = nil
+                chooseFiles = true
+            } label: {
+                Label(language("从文件选取", "Choose File", "ファイルを選択"), systemImage: "folder")
+            }
+            PasteButton(supportedContentTypes: [.image]) { providers in
+                composerPanel = nil
+                onPaste(providers)
+            }
+            .labelStyle(.titleAndIcon)
+            Button {
+                composing.wrappedValue = false
+                composerPanel = nil
+                activeSheet = .references
+            } label: {
+                Label(language("引用会话"), systemImage: "bubble.left.and.text.bubble.right")
+            }
+            .disabled(model.submitting || model.draft.references.count >= ConversationReference.limit)
+            .accessibilityIdentifier("conversation.addReference")
+            Button {
+                composing.wrappedValue = false
+                activeSheet = .setup
+            } label: {
+                Label(language("会话配置", "Session setup", "セッション設定"), systemImage: "slider.horizontal.3")
+            }
+            .accessibilityIdentifier("conversation.setup")
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(palette.ink)
+                .frame(width: 36, height: 36)
+                .background(palette.ink.opacity(colorScheme == .dark ? 0.10 : 0.06), in: Circle())
+                .frame(width: 36, height: 44)
+                .contentShape(Rectangle())
+        }
+        .accessibilityLabel(language("附件与会话配置", "Attachments and setup", "添付ファイルと設定"))
+        .accessibilityIdentifier("conversation.attach")
+    }
+
+    private var modelButton: some View {
+        let fallback = model.modelsLoading
+            ? language("正在读取模型…")
+            : (model.needsModelReselect != nil ? language("请重新选择模型") : language("选择模型"))
+        let title = model.currentModel?["label"].optionalString ?? model.selectedModel ?? fallback
+        let effort = model.reasoningEfforts.first { $0.id == model.effectiveEffort }?.label
+        let summary = [title, effort.map { language($0) }].compactMap { $0 }.joined(separator: " · ")
+        let expanded = composerPanel == .models
+        return Button {
+            togglePanel(.models)
+        } label: {
+            HStack(spacing: 4) {
+                Text(effortDisplay == .text ? summary : title)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .lineLimit(1)
+                    .allowsTightening(true)
+                    .minimumScaleFactor(0.82)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .bold))
+                    .rotationEffect(.degrees(expanded ? 180 : 0))
+            }
+            .foregroundStyle(expanded ? palette.ink : palette.muted)
+            .padding(.horizontal, 9)
+            .frame(height: 36)
+            .background(
+                expanded
+                    ? palette.accent.opacity(colorScheme == .dark ? 0.24 : 0.14)
+                    : palette.ink.opacity(colorScheme == .dark ? 0.08 : 0.05),
+                in: Capsule()
+            )
+            .frame(minHeight: 44)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(language("模型设置"))
+        .accessibilityValue(summary)
+        .accessibilityIdentifier("conversation.models")
+    }
+
+    private var composeAction: some View {
+        let stop = model.runID != nil && !model.draft.hasContent
+        let inProgress = model.submitting || model.stopping
+        let chooseDestination = model.newConversation && model.needsWorkingDirectory && inventory != nil
+        let canSend = model.canSend || (chooseDestination && model.canSubmitDraft)
+        let foreground = stop ? palette.danger : (canSend ? palette.onAccent : palette.muted)
+        let background = stop
+            ? palette.danger.opacity(colorScheme == .dark ? 0.24 : 0.16)
+            : (canSend ? palette.accent : palette.ink.opacity(colorScheme == .dark ? 0.10 : 0.06))
+        return Button {
+            composerPanel = nil
+            if stop {
+                Task { await model.stop() }
+            } else if chooseDestination {
+                composing.wrappedValue = false
+                activeSheet = .destination
+            } else {
+                composing.wrappedValue = false
+                onSent()
+                model.send(behavior: pendingBehavior)
+            }
+        } label: {
+            Group {
+                if inProgress {
+                    ProgressView().tint(foreground).controlSize(.small)
+                } else if stop {
+                    RoundedRectangle(cornerRadius: 2.5).frame(width: 11, height: 11)
+                } else {
+                    Image(systemName: "arrow.up").font(.system(size: 15.5, weight: .bold))
+                }
+            }
+            .foregroundStyle(foreground)
+            .frame(width: 36, height: 36)
+            .background(background, in: Circle())
+            .overlay {
+                if canSend && !stop {
+                    Circle()
+                        .strokeBorder(.white.opacity(colorScheme == .dark ? 0.22 : 0.35), lineWidth: 0.75)
+                }
+            }
+            .frame(width: 36, height: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(inProgress || (!stop && !canSend))
+        .accessibilityLabel(language(stop ? "停止" : "发送"))
+        .accessibilityIdentifier(stop ? "conversation.stop" : "conversation.send")
+        .keyboardShortcut(stop ? nil : KeyboardShortcut(.return, modifiers: .command))
+    }
+
+    private var draftReferences: some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: 6) {
+                ForEach(model.draft.references) { reference in
+                    Button {
+                        model.draft.references.removeAll { $0.id == reference.id }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "bubble.left")
+                            Text(reference.title).lineLimit(1)
+                            Image(systemName: "xmark")
+                        }
+                        .font(.footnote)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 7)
+                        .background(palette.soft, in: Capsule())
+                        .frame(minHeight: 44)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(palette.ink)
+                    .accessibilityLabel(language("移除 {name}", ["name": reference.title]))
+                }
+            }
+        }
+        .scrollIndicators(.hidden)
+    }
+
+    private var draftImages: some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: 8) {
+                ForEach(model.draft.images) { item in
+                    let reference = ConversationImageReference(item)
+                    ZStack(alignment: .topTrailing) {
+                        Button {
+                            onShowImage(reference, model.draft.images.map(ConversationImageReference.init))
+                        } label: {
+                            if let image = UIImage(data: item.data) {
+                                Image(uiImage: image)
+                                    .resizable()
+                                    .scaledToFill()
+                                    .frame(width: 62, height: 62)
+                                    .clipped()
+                                    .clipShape(RoundedRectangle(cornerRadius: 9))
                             }
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(item.name)
+                        Button {
+                            model.draft.images.removeAll { $0.id == item.id }
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .symbolRenderingMode(.palette)
+                                .foregroundStyle(.white, .black.opacity(0.7))
+                                .font(.system(size: 19))
+                                .padding(2)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(language("移除图片", "Remove image", "画像を削除"))
+                    }
                 }
             }
-        case .question(let id, let request):
-            ConversationQuestionSheet(id: id, request: request, submit: model.answer, draft: $questionDraft)
-        case .approval(let approval, let mode):
-            ApprovalDetailsSheet(approval: approval, mode: mode)
-        case .file(let path):
-            NavigationStack {
-                RemoteFilePreview(client: client, path: path)
+            .padding(.horizontal, 12)
+            .padding(.top, 9)
+        }
+        .scrollIndicators(.hidden)
+    }
+}
+
+private struct ConversationAgentPill: View {
+    @Environment(\.naroLanguage) private var language
+    @Environment(\.colorScheme) private var colorScheme
+    let model: ConversationModel
+    @Binding var composerPanel: ComposerPanelChoice?
+    @Binding var agentActivityScope: [ConversationAgent]?
+    var composing: FocusState<Bool>.Binding
+
+    var body: some View {
+        let team = ConversationAgent.forComposer(in: model)
+        let agents: [ConversationAgent] = if !team.isEmpty {
+            team
+        } else if composerPanel == .agents, let scope = agentActivityScope {
+            scope.map { ConversationAgent.current($0, in: model) }
+        } else {
+            []
+        }
+        if !agents.isEmpty {
+            let palette = NaroWorkspacePalette(colorScheme)
+            let expanded = composerPanel == .agents
+            Button {
+                agentActivityScope = nil
+                composing.wrappedValue = false
+                composerPanel = composerPanel == .agents ? nil : .agents
+            } label: {
+                Label(ConversationAgent.countLabel(agents.count, language), systemImage: ConversationAgent.icon)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(expanded ? palette.accent : palette.muted)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .naroGlass(
+                        in: Capsule(),
+                        interactive: true,
+                        tint: expanded ? palette.accent.opacity(colorScheme == .dark ? 0.24 : 0.13) : nil,
+                        fallbackFill: expanded ? palette.tint : nil,
+                        fallbackStroke: expanded ? palette.tintLine : palette.line
+                    )
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
             }
-        case .agent(let agent):
-            ConversationAgentDetailSheet(model: model, selected: agent, destinationTitle: destinationTitle)
-        case .helpers:
-            ConversationHelperAuthorizationView(model: model)
-        case .helperActivity:
-            ConversationCollaborationView(store: model.helperStore, selection: model.helperSelection)
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("conversation.agents")
+            .accessibilityAddTraits(expanded ? .isSelected : [])
+            .anchorPreference(key: ConversationComposerBounds.self, value: .bounds) { .init(agents: $0) }
         }
     }
+}
 
-    private func consumeStaging() {
-        guard let value = staged else { return }
-        staged = nil
-        if value.showTurnID != nil || value.searchTerm != nil {
-            search = value
-            positionedSearch = false
-            scrollState.pause()
-        }
-        if value.showSetup {
-            composing = false
-            activeSheet = .setup
-        } else if value.prompt != nil {
-            composing = true
-        }
-        Task {
-            await model.stage(value)
-            if value.showTurnID != nil || value.searchTerm != nil { await model.loadHistory() }
+private struct ConversationEffortWaveBackdrop: View {
+    let model: ConversationModel
+    let effortDisplay: NaroEffortDisplay
+
+    var body: some View {
+        if effortDisplay == .color,
+           let color = ConversationEffortControl.color(for: model.reasoningEfforts, selection: model.effectiveEffort) {
+            ComposerEffortWave(color: color)
         }
     }
+}
 
-    private func historyID(_ index: Int) -> String { "history-\(index)" }
+private struct ConversationSideEffectsObserver: View {
+    let client: NaroClient
+    let model: ConversationModel
+    let inventory: SessionInventory?
+    let target: ConversationTarget
+    let running: [JSON]
+    let canReadAttention: Bool
+    let scenePhase: ScenePhase
+    let scrollUI: ConversationScrollUIState
+    @Binding var activeSheet: ConversationSheet?
+    @Binding var composerPanel: ComposerPanelChoice?
+    @Binding var questionDraft: ConversationQuestionDraft
+    var composing: FocusState<Bool>.Binding
+    @Binding var reviewedFailure: SessionAttention.Failure?
+    @Binding var shownFailureRunID: String?
+    @Binding var completionWithoutHistory: String?
+    @Binding var shownCompletionRunID: String?
+    let imagePreviewActive: Bool
+    let choosePhotos: Bool
+    let chooseFiles: Bool
+    let onContext: (ConversationContext) -> Void
+    let onSession: (JSON) -> Void
 
-    private func historyMessages(_ history: [JSON], modelChanges: [Int: ConversationModelChange]) -> some View {
-        ForEach(history.indices, id: \.self) { index in
-            let entry = history[index]
-            if let change = modelChanges[index] { change }
-            message(entry, searchTerm: highlight(for: entry))
-                .id(historyID(index))
+    private var attentionToRead: SessionAttention.Receipt? {
+        guard canReadAttention, scenePhase == .active, client.online, scrollUI.canReadAttention,
+              activeSheet == nil, !imagePreviewActive, !choosePhotos, !chooseFiles else { return nil }
+        var current = target
+        current.provider = model.destination.provider
+        current.sessionID = model.sessionID
+        return inventory?.attention(for: current, runID: model.runID ?? model.snapshot?["id"].optionalString)?.receipt
+    }
+
+    private var liveFailureRunID: String? {
+        model.snapshot?["error"].optionalString == nil ? nil : model.snapshot?["id"].optionalString
+    }
+
+    private var visibleAttention: SessionAttention.Receipt? {
+        guard var receipt = attentionToRead else { return nil }
+        if let failure = receipt.failure, failure.runID != shownFailureRunID, failure.runID != liveFailureRunID {
+            receipt.failure = nil
         }
-    }
-
-    private func historyModelChanges(
-        _ history: [JSON], provider: String, lastModel: inout ConversationTurnModel?
-    ) -> [Int: ConversationModelChange] {
-        var changes: [Int: ConversationModelChange] = [:]
-        for (index, entry) in history.enumerated() {
-            let role = entry["role"].string
-            if role == "assistant", index > 0, history[index - 1]["role"].string == "user" { continue }
-            let next = index + 1
-            let reply: JSON? = role == "user" && next < history.count && history[next]["role"].string == "assistant"
-                ? history[next] : nil
-            let engine = reply?["provider"].optionalString ?? entry["provider"].optionalString ?? provider
-            let identity = ConversationTurnModel(engine, reply?["model"].optionalString, fallback: entry["model"].optionalString)
-            changes[index] = identity.record(after: &lastModel)
+        if receipt.reply == completionWithoutHistory, completionWithoutHistory != shownCompletionRunID {
+            receipt.reply = nil
         }
-        return changes
+        return receipt.payload.isEmpty ? nil : receipt
     }
 
-    private func highlight(for entry: JSON) -> String? {
-        guard let search, search.showTurnID == nil || entry["turn_id"].optionalString == search.showTurnID else { return nil }
-        return search.searchTerm
-    }
-
-    private func requestPosition() {
-        guard !userScrolling, followLatest || (search != nil && !positionedSearch) else { return }
-        positionRequest += 1
-    }
-
-    private func position(_ reader: ScrollViewProxy) {
-        guard !userScrolling, !model.newConversation || !model.outgoingMessages.isEmpty else { return }
-        if let search, !positionedSearch {
-            let matches = model.history.indices.filter { index in
-                search.showTurnID == nil || model.history[index]["turn_id"].optionalString == search.showTurnID
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .onChange(of: inventory?.activityRequestedAt) { _, requestedAt in
+                model.acceptRunning(running, requestedAt: requestedAt)
             }
-            let best = matches.first {
-                guard let term = search.searchTerm, !term.isEmpty else { return false }
-                return model.history[$0]["text"].string.localizedCaseInsensitiveContains(term)
-            } ?? matches.first
-            if let best {
-                positionedSearch = true
-                scrollState.pause()
-                reader.scrollTo(historyID(best), anchor: .center)
+            .onChange(of: model.context, initial: true) { _, value in onContext(value) }
+            .onChange(of: model.session, initial: true) { _, value in if let value { onSession(value) } }
+            .onChange(of: attentionToRead?.failure, initial: true) { _, failure in
+                if let failure { reviewedFailure = failure }
             }
-        } else if followLatest, let bottomDistance, bottomDistance > 1 {
-            var transaction = Transaction()
-            transaction.disablesAnimations = true
-            withTransaction(transaction) { scrollToLatest(reader) }
-        }
-    }
-
-    private func scrollToLatest(_ reader: ScrollViewProxy) {
-        // An explicit anchor pins long threads to the end instead of merely revealing the
-        // sentinel's estimated frame. Leave short threads at the top.
-        let anchor: UnitPoint? = contentHeight > viewportHeight ? .bottom : nil
-        reader.scrollTo("conversation-bottom", anchor: anchor)
-    }
-
-    private func showImage(_ image: ConversationImageReference, in references: [ConversationImageReference]? = nil) {
-        composing = false
-        var seen: Set<String> = []
-        var images = (references ?? transcriptImages()).filter { $0.canPreview && seen.insert($0.id).inserted }
-        let selected = images.firstIndex { $0.id == image.id } ?? images.count
-        if selected == images.count { images.append(image) }
-        imagePreview = ConversationGallery(images: images, selected: selected)
-    }
-
-    private func transcriptImages() -> [ConversationImageReference] {
-        var images = model.historyForDisplay.flatMap(ConversationImageReference.inMessage)
-        for failed in model.earlierUnsent {
-            images += runImages(failed.runID, entry: failed.entry)
-        }
-        if let snapshot = model.snapshot {
-            let turns = ConversationRunTurns(snapshot)
-            images += runImages(turns.runID, entry: snapshot)
-            if let reply = turns.reply() { images += ConversationImageReference.inMessage(reply) }
-            for entry in turns.sent {
-                images += runImages(turns.runID, entry: entry)
-                if let reply = turns.reply(after: entry["id"].optionalString) {
-                    images += ConversationImageReference.inMessage(reply)
+            .task(id: visibleAttention) {
+                if let receipt = visibleAttention { await readAttention(receipt) }
+            }
+            .onChange(of: model.question?["id"].optionalString) { _, id in
+                questionDraft = ConversationQuestionDraft()
+                if let id, let request = model.question {
+                    if activeSheet == nil || activeSheet?.isQuestion == true {
+                        composing.wrappedValue = false
+                        activeSheet = .question(id, request)
+                    }
+                } else if activeSheet?.isQuestion == true {
+                    activeSheet = nil
                 }
             }
-            for entry in turns.unsettled + turns.queued {
-                images += runImages(turns.runID, entry: entry)
-            }
-        }
-        for outgoing in model.outgoingMessages {
-            images += outgoing.draft.images.map(ConversationImageReference.init)
-        }
-        return images
-    }
-
-    private func runImages(_ id: String, entry: JSON) -> [ConversationImageReference] {
-        entry["images"].array.enumerated().map { index, name in
-            ConversationImageReference(
-                name: name.string,
-                path: "/api/runs/\(NaroClient.segment(id))/images/\(entry["image_start"].int + index)"
-            )
-        }
-    }
-
-    private func paste(_ providers: [NSItemProvider]) {
-        for provider in providers where provider.canLoadObject(ofClass: UIImage.self) {
-            _ = provider.loadObject(ofClass: UIImage.self) { value, error in
-                let data = (value as? UIImage)?.pngData()
-                Task { @MainActor in
-                    if let data { await addImage(data, name: "image.png") }
-                    else if let error { model.report(error) }
+            .onChange(of: model.approval?["id"].optionalString) { _, id in
+                if case .approval(let approval, _) = activeSheet, approval["id"].string != id {
+                    activeSheet = nil
                 }
             }
-        }
+            .onChange(of: composerPanel == .agents ? ConversationAgent.forComposer(in: model).isEmpty : false) { _, empty in
+                if empty && composerPanel == .agents { composerPanel = nil }
+            }
     }
 
-    private func addImage(_ source: Data, name: String?) async {
-        let ext = UIImage.naroImageExtension(source)
-        let prepared = await Task.detached(priority: .userInitiated) {
-            ConversationAttachmentImage.prepare(source, originalExtension: ext)
-        }.value
-        guard !Task.isCancelled else { return }
-        guard model.draft.images.count < 4 else {
-            model.notice = "最多可以附加四张图片。"
-            return
+    private func readAttention(_ receipt: SessionAttention.Receipt) async {
+        guard let inventory else { return }
+        while !Task.isCancelled, visibleAttention == receipt {
+            var read = receipt
+            if receipt.failure != nil {
+                read.reply = nil
+            } else if let reply = receipt.reply, shownCompletionRunID != reply {
+                switch await model.displayCompletedReply(reply) {
+                case .displayed: break
+                case .expiredUnbound:
+                    completionWithoutHistory = reply
+                    return
+                case .unavailable: read.reply = nil
+                }
+            }
+            guard !Task.isCancelled, visibleAttention == receipt else { return }
+            if !read.payload.isEmpty, scrollUI.isLatestVisible {
+                // The reader may reopen the sidebar after the content has appeared.
+                let acknowledged = read
+                let acknowledgement = Task { await inventory.acknowledge(acknowledged) }
+                if await acknowledgement.value { return }
+            } else if !scrollUI.isLatestVisible {
+                try? await Task.sleep(for: .milliseconds(100))
+                continue
+            }
+            try? await Task.sleep(for: .seconds(2))
         }
-        guard let (data, format) = prepared, UIImage(data: data) != nil else {
-            model.notice = "请选择 PNG、JPEG、GIF 或 WebP 图片。"
-            return
-        }
-        guard model.draft.images.reduce(data.count, { $0 + $1.data.count }) <= 12 * 1024 * 1024 else {
-            model.notice = "图片总大小不能超过 12 MiB。"
-            return
-        }
-        let stem = name.map { ($0 as NSString).deletingPathExtension } ?? "image"
-        let acceptedName = format == ext ? name ?? "image.\(format)" : "\(stem).\(format)"
-        model.draft.images.append(ConversationImage(name: acceptedName, data: data))
-        model.notice = ""
     }
 }
 
@@ -1734,7 +2008,7 @@ private struct ConversationRunTurns {
     }
 }
 
-private enum ConversationSheet: Identifiable {
+fileprivate enum ConversationSheet: Identifiable {
     case setup, references, destination, helpers, helperActivity, question(String, JSON), file(String), agent(ConversationAgent)
     case approval(JSON, String?)
 
@@ -1891,26 +2165,93 @@ private struct ConversationScrollAnchor: ViewModifier {
     }
 }
 
+private struct LegacyBottomAnchorReporter: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 18, *) {
+            content
+        } else {
+            content.background {
+                GeometryReader { anchor in
+                    Color.clear.preference(key: ConversationBottomKey.self, value: anchor.frame(in: .named("conversation-scroll")).maxY)
+                }
+            }
+        }
+    }
+}
+
+private struct LegacyContentHeightReporter: ViewModifier {
+    let scrollController: ConversationScrollController
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18, *) {
+            content
+        } else {
+            content.onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.height
+            } action: { height in
+                scrollController.updateContentHeight(height)
+            }
+        }
+    }
+}
+
+private struct LegacyBottomPreferenceReceiver: ViewModifier {
+    let scrollController: ConversationScrollController
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18, *) {
+            content
+        } else {
+            content.onPreferenceChange(ConversationBottomKey.self) { position in
+                scrollController.updateBottomPosition(position)
+            }
+        }
+    }
+}
+
 private struct ConversationUserScrollTracker: ViewModifier {
-    let bottomDistance: CGFloat?
-    let onBegin: (Double) -> Void
-    let onEnd: (Double) -> Void
-    let onFallbackDrag: () -> Void
-    let onFallbackReturn: () -> Void
+    private struct CoarseGeometry: Equatable {
+        let nearBottom: Bool
+        let needsFollowSnap: Bool
+        let isScrollable: Bool
+        let contentHeight: Int
+    }
+
+    let scrollController: ConversationScrollController
     @State private var fallbackCoastingToBottom = false
 
     func body(content: Content) -> some View {
         if #available(iOS 18, *) {
             content
+                .onScrollGeometryChange(for: CoarseGeometry.self) { geometry in
+                    let visibleHeight = max(0, geometry.containerSize.height - geometry.contentInsets.top - geometry.contentInsets.bottom)
+                    let maxOffset = geometry.contentSize.height + geometry.contentInsets.bottom - geometry.containerSize.height
+                    let distance = maxOffset - geometry.contentOffset.y
+                    return CoarseGeometry(
+                        nearBottom: distance <= ConversationScrollState.bottomTolerance,
+                        needsFollowSnap: distance > 1,
+                        isScrollable: geometry.contentSize.height > visibleHeight,
+                        contentHeight: Int(geometry.contentSize.height.rounded())
+                    )
+                } action: { _, next in
+                    scrollController.updateCoarseGeometry(
+                        nearBottom: next.nearBottom,
+                        needsFollowSnap: next.needsFollowSnap,
+                        isScrollable: next.isScrollable,
+                        contentHeight: CGFloat(next.contentHeight)
+                    )
+                }
                 .onScrollPhaseChange { _, phase, context in
                     let geometry = context.geometry
                     switch phase {
                     case .tracking, .interacting:
                         // Pause on touch-down, not after a per-frame delta passes
                         // an arbitrary threshold. Keep it paused during inertia.
-                        onBegin(geometry.contentOffset.y)
+                        scrollController.beginInteraction(offset: geometry.contentOffset.y)
                     case .idle:
-                        onEnd(geometry.contentOffset.y)
+                        let maxOffset = geometry.contentSize.height + geometry.contentInsets.bottom - geometry.containerSize.height
+                        let distance = maxOffset - geometry.contentOffset.y
+                        scrollController.endInteraction(offset: geometry.contentOffset.y, distanceFromBottom: Double(distance))
                     default:
                         break
                     }
@@ -1920,24 +2261,47 @@ private struct ConversationUserScrollTracker: ViewModifier {
                 .simultaneousGesture(DragGesture(minimumDistance: 3).onChanged { value in
                     if abs(value.translation.height) > abs(value.translation.width) {
                         fallbackCoastingToBottom = false
-                        onFallbackDrag()
+                        scrollController.pause()
                     }
                 }.onEnded { value in
-                    guard value.translation.height < -abs(value.translation.width), let bottomDistance else { return }
+                    guard value.translation.height < -abs(value.translation.width),
+                          let bottomDistance = scrollController.bottomDistance else { return }
                     if bottomDistance <= ConversationScrollState.bottomTolerance {
-                        onFallbackReturn()
+                        scrollController.resume()
+                        scrollController.requestPosition()
                     } else {
                         let remainingTravel = value.translation.height - value.predictedEndTranslation.height
                         fallbackCoastingToBottom = bottomDistance - remainingTravel <= ConversationScrollState.bottomTolerance
                     }
                 })
-                .onChange(of: (bottomDistance ?? .infinity) <= ConversationScrollState.bottomTolerance) { _, reachedBottom in
-                    if reachedBottom && fallbackCoastingToBottom {
-                        fallbackCoastingToBottom = false
-                        onFallbackReturn()
+                .background {
+                    FallbackBottomReturnObserver(
+                        scrollUI: scrollController.ui,
+                        coastingToBottom: $fallbackCoastingToBottom
+                    ) {
+                        scrollController.resume()
+                        scrollController.requestPosition()
                     }
                 }
         }
+    }
+}
+
+private struct FallbackBottomReturnObserver: View {
+    let scrollUI: ConversationScrollUIState
+    @Binding var coastingToBottom: Bool
+    let onReturn: () -> Void
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .onChange(of: scrollUI.isNearBottom) { _, reachedBottom in
+                if reachedBottom && coastingToBottom {
+                    coastingToBottom = false
+                    onReturn()
+                }
+            }
     }
 }
 
@@ -1963,12 +2327,18 @@ private struct ComposerEffortWave: View {
     @Environment(\.colorScheme) private var colorScheme
     let color: Color
 
+    // The ambient wave moves slowly (47-73s periods) under a wide blur, so
+    // rendering at 1/4 resolution and 10 fps looks identical while cutting GPU cost dramatically.
+    private static let renderScale: CGFloat = 0.25
+
     var body: some View {
         let moving = !reduceMotion && scenePhase == .active
         let dark = colorScheme == .dark
         GeometryReader { proxy in
             let height = min(proxy.size.height, min(320, max(180, proxy.size.height * 0.38)))
-            TimelineView(.animation(minimumInterval: 1.0 / 24, paused: !moving)) { timeline in
+            let scaledWidth = max(1, (proxy.size.width * Self.renderScale).rounded(.up))
+            let scaledHeight = max(1, (height * Self.renderScale).rounded(.up))
+            TimelineView(.animation(minimumInterval: 1.0 / 10, paused: !moving)) { timeline in
                 let seconds = moving ? timeline.date.timeIntervalSinceReferenceDate : 0
                 Canvas { context, size in
                     let longWave = phase(seconds, period: 61)
@@ -1976,7 +2346,7 @@ private struct ComposerEffortWave: View {
                     let swell = phase(seconds, period: 73)
 
                     context.drawLayer { layer in
-                        layer.addFilter(.blur(radius: height * 0.08))
+                        layer.addFilter(.blur(radius: size.height * 0.08))
                         let wave = contour(in: size) { x in
                             0.40
                                 - 0.16 * sin(x * 6.6 + longWave + 0.55)
@@ -1985,13 +2355,13 @@ private struct ComposerEffortWave: View {
                         }
                         layer.fill(wave, with: .linearGradient(
                             Gradient(colors: [.clear, color.opacity(dark ? 0.29 : 0.17)]),
-                            startPoint: CGPoint(x: 0, y: height * 0.05),
-                            endPoint: CGPoint(x: 0, y: height)
+                            startPoint: CGPoint(x: 0, y: size.height * 0.05),
+                            endPoint: CGPoint(x: 0, y: size.height)
                         ))
                     }
 
                     context.drawLayer { layer in
-                        layer.addFilter(.blur(radius: height * 0.06))
+                        layer.addFilter(.blur(radius: size.height * 0.06))
                         let wave = contour(in: size) { x in
                             0.66
                                 - 0.13 * sin(x * 5.4 - swell + 2.5)
@@ -1999,12 +2369,15 @@ private struct ComposerEffortWave: View {
                         }
                         layer.fill(wave, with: .linearGradient(
                             Gradient(colors: [.clear, color.opacity(dark ? 0.24 : 0.15)]),
-                            startPoint: CGPoint(x: 0, y: height * 0.30),
-                            endPoint: CGPoint(x: 0, y: height)
+                            startPoint: CGPoint(x: 0, y: size.height * 0.30),
+                            endPoint: CGPoint(x: 0, y: size.height)
                         ))
                     }
                 }
-                .frame(height: height)
+                .frame(width: scaledWidth, height: scaledHeight)
+                .scaleEffect(1 / Self.renderScale, anchor: .bottom)
+                .frame(width: proxy.size.width, height: height, alignment: .bottom)
+                .clipped()
                 .frame(maxHeight: .infinity, alignment: .bottom)
             }
         }
@@ -2021,7 +2394,7 @@ private struct ComposerEffortWave: View {
         // Extend outside the canvas so the blur softens the crest and keeps the edges filled.
         let inset = size.height * 0.3
         let span = size.width + 2 * inset
-        let steps = 64
+        let steps = 40
         let bottom = size.height + inset
         var path = Path()
         path.move(to: CGPoint(x: -inset, y: bottom))
