@@ -25,6 +25,8 @@
   "搜索会话或项目": ["Search conversations or projects", "会話またはプロジェクトを検索"],
   "清空搜索": ["Clear search", "検索をクリア"],
   "当前项目": ["Current project", "現在のプロジェクト"],
+  "展开 {name}": ["Expand {name}", "{name} を展開"],
+  "收起 {name}": ["Collapse {name}", "{name} を折りたたむ"],
   "正在加载会话…": ["Loading conversations…", "会話を読み込み中…"],
   "没有可引用的会话": ["No conversations to reference", "参照できる会話がありません"],
   "打开引用的会话 {name}": ["Open referenced conversation {name}", "参照先の会話 {name} を開く"],

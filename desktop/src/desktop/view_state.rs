@@ -88,6 +88,21 @@ pub(super) struct ReferencePicker {
     pub(super) query: String,
     pub(super) focus_search: bool,
     pub(super) result: Option<Result<Vec<crate::service::references::ReferenceCandidate>, String>>,
+    pub(super) project_expansion: HashMap<egui::Id, bool>,
+    pub(super) search_project_expansion: HashMap<egui::Id, bool>,
+}
+
+impl ReferencePicker {
+    pub(super) fn new(request: uuid::Uuid) -> Self {
+        Self {
+            request,
+            query: String::new(),
+            focus_search: true,
+            result: None,
+            project_expansion: HashMap::new(),
+            search_project_expansion: HashMap::new(),
+        }
+    }
 }
 
 #[derive(Default)]

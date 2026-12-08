@@ -124,21 +124,128 @@ internal fun ChatPermissions(s: ChatState) {
     val p = NaroTheme.colors
     val scope = rememberCoroutineScope()
     val chosen = s.permission.ifBlank { s.catalog.s("default_permission_mode") }
-    ChatLabel(tr(if (s.provider == "antigravity") "CLI 执行模式" else "权限"), 16, true)
-    if (s.run.isNotBlank()) ChatLabel(tr("下条开启新回复的消息使用此设置。"), 13, color = p.muted)
-    if (s.provider != "codex" && s.catalog.s("default_permission_mode").isBlank())
-        ChatChoice(tr("跟随会话"), chosen.isEmpty()) { scope.launch { s.choosePermission("") } }
-    s.catalog.rows("permission_modes").forEach { opt ->
-        ChatChoice(tr(opt.s("label")), chosen == opt.s("id")) {
-            scope.launch { s.choosePermission(opt.s("id")) }
+    ChatLabel(
+        tr(if (s.provider == "antigravity") "CLI 执行模式" else "权限"),
+        13,
+        true,
+        p.muted,
+        Modifier.padding(horizontal = 4.dp),
+    )
+    HorizontalDivider(color = p.line, thickness = 1.dp)
+    if (s.run.isNotBlank()) {
+        Box(
+            Modifier.fillMaxWidth()
+                .clip(RoundedCornerShape(9.dp))
+                .background(p.soft)
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+        ) {
+            ChatLabel(tr("下条开启新回复的消息使用此设置。"), 12, color = p.muted)
         }
     }
-    s.catalog
-        .rows("permission_modes")
-        .firstOrNull { it.s("id") == chosen }
-        ?.s("description")
-        ?.takeIf { it.isNotEmpty() }
-        ?.let { ChatLabel(tr(it), 13, color = p.muted) }
+    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        if (s.provider != "codex" && s.catalog.s("default_permission_mode").isBlank()) {
+            PermissionChoiceRow(
+                icon = "permissions",
+                label = tr("跟随会话"),
+                description = "",
+                selected = chosen.isEmpty(),
+                highRisk = false,
+            ) {
+                scope.launch { s.choosePermission("") }
+            }
+        }
+        s.catalog.rows("permission_modes").forEach { opt ->
+            val id = opt.s("id")
+            val icon = permissionModeIcon(id)
+            val desc = opt.s("description")
+            PermissionChoiceRow(
+                icon = icon,
+                label = tr(opt.s("label")),
+                description = if (desc.isNotEmpty()) tr(desc) else "",
+                selected = chosen == id,
+                highRisk = icon == "unlock",
+            ) {
+                scope.launch { s.choosePermission(id) }
+            }
+        }
+    }
+}
+
+private fun permissionModeIcon(mode: String): String =
+    when (mode) {
+        "",
+        "request-approval",
+        "manual",
+        "default" -> "lock"
+        "full-access",
+        "bypassPermissions",
+        "turbo" -> "unlock"
+        "approve-for-me",
+        "auto" -> "shield"
+        else -> "permissions"
+    }
+
+@Composable
+private fun PermissionChoiceRow(
+    icon: String,
+    label: String,
+    description: String,
+    selected: Boolean,
+    highRisk: Boolean,
+    onClick: () -> Unit,
+) {
+    val p = NaroTheme.colors
+    val shape = RoundedCornerShape(11.dp)
+    val badgeBg =
+        when {
+            highRisk && selected -> p.danger.copy(alpha = .14f)
+            selected -> p.accent.copy(alpha = .14f)
+            else -> p.soft
+        }
+    val iconColor =
+        when {
+            highRisk -> p.danger
+            selected -> p.accent
+            else -> p.muted
+        }
+    val rowBg =
+        when {
+            selected && highRisk -> p.dangerSurface
+            selected -> p.tint
+            else -> Color.Transparent
+        }
+    val border =
+        when {
+            selected && highRisk -> BorderStroke(1.dp, p.danger.copy(alpha = .32f))
+            selected -> BorderStroke(1.dp, p.tintLine)
+            else -> null
+        }
+    val checkColor = if (highRisk) p.danger else p.accent
+    val rowModifier =
+        Modifier.fillMaxWidth()
+            .clip(shape)
+            .background(rowBg)
+            .let { if (border != null) it.border(border, shape) else it }
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 9.dp)
+
+    Row(
+        rowModifier,
+        verticalAlignment = if (description.isEmpty()) Alignment.CenterVertically else Alignment.Top,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(
+            Modifier.size(28.dp).clip(RoundedCornerShape(8.dp)).background(badgeBg),
+            contentAlignment = Alignment.Center,
+        ) {
+            ChatIcon(icon, iconColor)
+        }
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            ChatLabel(label, 14, selected)
+            if (description.isNotEmpty()) ChatLabel(description, 12, color = p.muted)
+        }
+        if (selected) ChatIcon("check", checkColor)
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

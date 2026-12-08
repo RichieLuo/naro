@@ -330,12 +330,7 @@ impl Desktop {
             });
         if reference {
             let request = uuid::Uuid::new_v4();
-            self.reference_picker = Some(ReferencePicker {
-                request,
-                query: String::new(),
-                focus_search: true,
-                result: None,
-            });
+            self.reference_picker = Some(ReferencePicker::new(request));
             self.background(ui.ctx(), move |workspace| {
                 Update::ReferenceCandidates(request, workspace.reference_candidates())
             });
@@ -645,46 +640,75 @@ impl Desktop {
         egui::Popup::menu(&trigger)
             .align(egui::RectAlign::TOP_START)
             .gap(7.)
-            .frame(popup(palette, Margin::same(12)))
+            .frame(popup(palette, Margin::same(10)))
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
-                ui.set_width(228.);
-                ui.label(RichText::new(category).strong().size(15.));
-                if let Some(label) = &running_label {
-                    ui.label(RichText::new(label).color(palette.muted).size(12.));
-                }
-                if busy {
+                ui.set_width(296.);
+                ui.spacing_mut().item_spacing.y = 5.;
+                ui.horizontal(|ui| {
+                    ui.add_space(4.);
                     ui.label(
-                        RichText::new(language.text("下条开启新回复的消息使用此设置。"))
+                        RichText::new(category)
                             .color(palette.muted)
-                            .size(12.),
+                            .strong()
+                            .size(13.),
                     );
+                });
+                let line_rect = ui.allocate_space(vec2(ui.available_width(), 1.)).1;
+                ui.painter().hline(
+                    line_rect.x_range(),
+                    line_rect.center().y,
+                    egui::Stroke::new(1., palette.line),
+                );
+                if running_label.is_some() || busy {
+                    egui::Frame::new()
+                        .fill(palette.soft)
+                        .corner_radius(8.)
+                        .inner_margin(Margin::symmetric(9, 7))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            if let Some(label) = &running_label {
+                                ui.label(RichText::new(label).color(palette.muted).size(12.));
+                            }
+                            if busy {
+                                ui.label(
+                                    RichText::new(language.text("下条开启新回复的消息使用此设置。"))
+                                        .color(palette.muted)
+                                        .size(12.),
+                                );
+                            }
+                        });
                 }
                 ui.add_enabled_ui(!self.view.pending() && !self.permission_pending, |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.;
                     if follows_session
-                        && model_row(ui, language.text("跟随会话"), selected.is_none())
+                        && permission_row(
+                            ui,
+                            Icon::Sliders,
+                            language.text("跟随会话"),
+                            None,
+                            selected.is_none(),
+                            false,
+                        )
                     {
                         selection = Some(None);
                     }
                     for mode in choices {
-                        if model_row(
+                        let mode_icon = Icon::permission(&mode.id);
+                        let desc = (!mode.description.is_empty())
+                            .then(|| language.text(&mode.description));
+                        if permission_row(
                             ui,
+                            mode_icon,
                             language.text(&mode.label),
+                            desc,
                             selected == Some(mode.id.as_str()),
+                            matches!(mode_icon, Icon::Unlock),
                         ) {
                             selection = Some(Some(mode.id.clone()));
                         }
                     }
                 });
-                if let Some(mode) = permission
-                    && !mode.description.is_empty()
-                {
-                    ui.label(
-                        RichText::new(language.text(&mode.description))
-                            .color(palette.muted)
-                            .size(12.),
-                    );
-                }
             });
         if let Some(mode) = selection {
             self.save_permission_mode(ui.ctx(), mode);
@@ -968,6 +992,9 @@ pub(super) fn reference_picker_contents(
         .inner;
 
     ui.add_space(8.);
+    if query_changed {
+        picker.search_project_expansion.clear();
+    }
     let mut choice = None;
     match &picker.result {
         None => reference_picker_status(ui, language.text("正在加载会话…"), palette.muted, true),
@@ -986,14 +1013,26 @@ pub(super) fn reference_picker_contents(
                 };
                 reference_picker_status(ui, language.text(text), palette.muted, false);
             } else {
+                let searching = !query.is_empty();
+                let expansion = if searching {
+                    &mut picker.search_project_expansion
+                } else {
+                    &mut picker.project_expansion
+                };
                 let rows: Vec<_> = groups
                     .iter()
-                    .flat_map(|group| {
-                        std::iter::once(ReferencePickerRow::Project(group)).chain(
+                    .enumerate()
+                    .flat_map(|(index, group)| {
+                        let open = expansion
+                            .get(&group.id)
+                            .copied()
+                            .unwrap_or(searching || index == 0);
+                        std::iter::once(ReferencePickerRow::Project(group, open)).chain(
                             group
                                 .sessions
                                 .iter()
                                 .copied()
+                                .take(if open { group.sessions.len() } else { 0 })
                                 .map(ReferencePickerRow::Session),
                         )
                     })
@@ -1011,8 +1050,11 @@ pub(super) fn reference_picker_contents(
                 list.show_rows(ui, REFERENCE_ROW_HEIGHT, rows.len(), |ui, range| {
                     for row in &rows[range] {
                         match row {
-                            ReferencePickerRow::Project(group) => {
-                                reference_project_heading(ui, group)
+                            ReferencePickerRow::Project(group, open) => {
+                                if reference_project_heading(ui, group, *open).clicked() {
+                                    expansion.insert(group.id, !open);
+                                    ui.ctx().request_repaint();
+                                }
                             }
                             ReferencePickerRow::Session(item)
                                 if reference_picker_row(ui, item).clicked() =>
@@ -1046,6 +1088,7 @@ fn reference_picker_status(ui: &mut Ui, text: &str, color: Color32, loading: boo
 }
 
 pub(super) struct ReferenceProjectGroup<'a> {
+    id: egui::Id,
     pub(super) name: &'a str,
     pub(super) current: bool,
     pub(super) sessions: Vec<&'a ReferenceCandidate>,
@@ -1085,6 +1128,7 @@ pub(super) fn reference_project_groups<'a>(
         let index = *indices.entry(key).or_insert_with(|| {
             let index = groups.len();
             groups.push(ReferenceProjectGroup {
+                id: egui::Id::new(key),
                 name: &item.project,
                 current: current_project.is_some_and(|(id, name)| {
                     if legacy {
@@ -1106,11 +1150,15 @@ pub(super) fn reference_project_groups<'a>(
 }
 
 enum ReferencePickerRow<'a> {
-    Project(&'a ReferenceProjectGroup<'a>),
+    Project(&'a ReferenceProjectGroup<'a>, bool),
     Session(&'a ReferenceCandidate),
 }
 
-fn reference_project_heading(ui: &mut Ui, group: &ReferenceProjectGroup<'_>) {
+fn reference_project_heading(
+    ui: &mut Ui,
+    group: &ReferenceProjectGroup<'_>,
+    open: bool,
+) -> egui::Response {
     let palette = Palette::of(ui);
     let language = Language::in_ui(ui);
     let name = if group.name.is_empty() {
@@ -1119,35 +1167,58 @@ fn reference_project_heading(ui: &mut Ui, group: &ReferenceProjectGroup<'_>) {
         group.name
     };
     let badge = group.current.then(|| language.text("当前项目"));
-    let (rect, response) = ui.allocate_exact_size(
+    let (rect, _) = ui.allocate_exact_size(
         vec2(ui.available_width(), REFERENCE_ROW_HEIGHT),
         egui::Sense::hover(),
     );
+    let heading = rect.shrink2(vec2(0., 4.));
+    let response = ui.interact(
+        heading,
+        ui.make_persistent_id(group.id),
+        egui::Sense::click(),
+    );
+    let action = if open {
+        "收起 {name}"
+    } else {
+        "展开 {name}"
+    };
+    let label = language.format(action, &[("name", name)]);
     response.widget_info(|| {
         WidgetInfo::labeled(
-            WidgetType::Label,
-            true,
-            badge.map_or_else(|| name.to_owned(), |badge| format!("{name} · {badge}")),
+            WidgetType::CollapsingHeader,
+            response.enabled(),
+            badge.map_or_else(|| label.clone(), |badge| format!("{label} · {badge}")),
         )
     });
-    let heading = rect.shrink2(vec2(0., 4.));
     let painter = ui.painter();
     painter.rect_filled(
         heading,
         8,
-        if group.current {
+        if response.hovered() || response.has_focus() {
+            palette.accent_soft
+        } else if group.current {
             palette.tint
         } else {
             palette.soft
         },
     );
+    if response.has_focus() {
+        painter.rect_stroke(
+            heading,
+            8,
+            Stroke::new(1., palette.tint_line),
+            StrokeKind::Inside,
+        );
+    }
     let origin = egui::pos2(heading.left() + 13., heading.center().y);
     let color = if group.current {
         palette.accent
     } else {
         palette.muted
     };
-    Icon::Folder.paint(painter, origin + vec2(5., 0.), color);
+    let chevron = if open { Icon::Down } else { Icon::Right };
+    chevron.paint(painter, origin, color);
+    Icon::Folder.paint(painter, origin + vec2(20., 0.), color);
     let badge_width = badge.map_or(0., |badge| {
         let font = FontId::proportional(11.5);
         let width = ui.fonts_mut(|fonts| {
@@ -1172,12 +1243,13 @@ fn reference_project_heading(ui: &mut Ui, group: &ReferenceProjectGroup<'_>) {
     });
     paint_line(
         ui,
-        origin + vec2(23., -9.),
+        origin + vec2(38., -9.),
         name,
         14.,
         palette.ink,
-        (heading.width() - 48. - badge_width).max(1.),
+        (heading.width() - 63. - badge_width).max(1.),
     );
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 const REFERENCE_ROW_HEIGHT: f32 = 42.;
@@ -1443,4 +1515,113 @@ fn routing_group_label(language: Language, group: &RoutingGroup) -> String {
         "{group}（{count} 条规则）",
         &[("group", &group.name), ("count", &count.to_string())],
     )
+}
+
+fn permission_row(
+    ui: &mut Ui,
+    icon: Icon,
+    label: &str,
+    description: Option<&str>,
+    selected: bool,
+    high_risk: bool,
+) -> bool {
+    let palette = Palette::of(ui);
+    let bg_idx = ui.painter().add(egui::Shape::Noop);
+    let badge_bg = if high_risk && selected {
+        palette.danger.gamma_multiply(0.14)
+    } else if selected {
+        palette.accent.gamma_multiply(0.14)
+    } else {
+        palette.soft
+    };
+    let icon_color = if high_risk {
+        palette.danger
+    } else if selected {
+        palette.accent
+    } else {
+        palette.muted
+    };
+    let check_color = if high_risk {
+        palette.danger
+    } else {
+        palette.accent
+    };
+
+    let inner = egui::Frame::new()
+        .inner_margin(Margin::symmetric(9, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.;
+                let (badge_rect, _) = ui.allocate_exact_size(vec2(26., 26.), egui::Sense::hover());
+                ui.painter().rect_filled(badge_rect, 7., badge_bg);
+                icon.paint(ui.painter(), badge_rect.center(), icon_color);
+
+                let text_width = (ui.available_width() - if selected { 24. } else { 4. }).max(60.);
+                ui.allocate_ui_with_layout(
+                    vec2(text_width, 0.),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.;
+                        let mut title = RichText::new(label).color(palette.ink).size(13.5);
+                        if selected {
+                            title = title.strong();
+                        }
+                        ui.add(egui::Label::new(title).wrap());
+                        if let Some(desc) = description {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(desc).color(palette.muted).size(11.5),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    },
+                );
+
+                if selected {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                        let (check_rect, _) =
+                            ui.allocate_exact_size(vec2(16., 18.), egui::Sense::hover());
+                        Icon::Check.paint(ui.painter(), check_rect.center(), check_color);
+                    });
+                }
+            });
+        });
+
+    let rect = inner.response.rect;
+    let response = ui.interact(
+        rect,
+        ui.make_persistent_id(("permission_row", label)),
+        egui::Sense::click(),
+    );
+    let hovered = response.hovered() || response.has_focus();
+    let (fill, stroke) = if selected && high_risk {
+        (
+            palette.danger_surface,
+            egui::Stroke::new(1., palette.danger.gamma_multiply(0.32)),
+        )
+    } else if selected {
+        (palette.tint, egui::Stroke::new(1., palette.tint_line))
+    } else if hovered {
+        (palette.soft, egui::Stroke::NONE)
+    } else {
+        (Color32::TRANSPARENT, egui::Stroke::NONE)
+    };
+    ui.painter().set(
+        bg_idx,
+        egui::Shape::rect_filled(rect, 10., fill),
+    );
+    if stroke != egui::Stroke::NONE {
+        ui.painter().rect_stroke(
+            rect,
+            10.,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+    }
+    if hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response.clicked()
 }

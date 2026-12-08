@@ -86,12 +86,8 @@ fn reference_surfaces_keep_click_targets_separate() {
 fn reference_picker_focuses_search_and_fits_a_narrow_panel() {
     let ctx = egui::Context::default();
     setup(&ctx);
-    let mut picker = ReferencePicker {
-        request: uuid::Uuid::new_v4(),
-        query: String::new(),
-        focus_search: true,
-        result: Some(Ok(Vec::new())),
-    };
+    let mut picker = ReferencePicker::new(uuid::Uuid::new_v4());
+    picker.result = Some(Ok(Vec::new()));
     let mut draw = |events| {
         let _ = ctx.run(
             egui::RawInput {
@@ -176,20 +172,16 @@ fn reference_picker_keeps_room_for_results_with_few_matches() {
     use crate::service::references::ReferenceCandidate;
     let ctx = egui::Context::default();
     setup(&ctx);
-    let mut picker = ReferencePicker {
-        request: uuid::Uuid::new_v4(),
-        query: String::new(),
-        focus_search: true,
-        result: Some(Ok(vec![ReferenceCandidate {
-            reference: ConversationReference {
-                id: "source".into(),
-                title: "Result from this project".into(),
-            },
-            project_id: "here".into(),
-            project: "Workspace".into(),
-            provider: Provider::Codex,
-        }])),
-    };
+    let mut picker = ReferencePicker::new(uuid::Uuid::new_v4());
+    picker.result = Some(Ok(vec![ReferenceCandidate {
+        reference: ConversationReference {
+            id: "source".into(),
+            title: "Result from this project".into(),
+        },
+        project_id: "here".into(),
+        project: "Workspace".into(),
+        provider: Provider::Codex,
+    }]));
     for expected_size in [vec2(760., 460.), vec2(400., 330.)] {
         let mut rect = Rect::NOTHING;
         for _ in 0..3 {
@@ -218,6 +210,85 @@ fn reference_picker_keeps_room_for_results_with_few_matches() {
             "{rect:?}"
         );
     }
+}
+
+#[test]
+fn reference_picker_toggles_project_rows_and_keeps_browse_state_during_search() {
+    use crate::service::references::ReferenceCandidate;
+    let ctx = egui::Context::default();
+    setup(&ctx);
+    let mut picker = ReferencePicker::new(uuid::Uuid::new_v4());
+    picker.result = Some(Ok([
+        ("here", "Current workspace", "Result here"),
+        ("other", "Other workspace", "Result elsewhere"),
+    ]
+    .into_iter()
+    .map(|(id, project, title)| ReferenceCandidate {
+        reference: ConversationReference {
+            id: format!("{id}-conversation"),
+            title: title.into(),
+        },
+        project_id: id.into(),
+        project: project.into(),
+        provider: Provider::Codex,
+    })
+    .collect()));
+    let draw = |picker: &mut ReferencePicker, events| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(760., 460.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                show_reference_picker(ctx, picker, None, Some(("here", "Current workspace")), &[]);
+            },
+        )
+        .shapes
+        .into_iter()
+        .filter_map(|clipped| {
+            if let egui::Shape::Text(text) = clipped.shape {
+                Some((text.galley.text().to_owned(), text.pos))
+            } else {
+                None
+            }
+        })
+        .collect::<HashMap<_, _>>()
+    };
+    let click = |position| {
+        let mut events = vec![egui::Event::PointerMoved(position)];
+        events.extend([true, false].map(|pressed| egui::Event::PointerButton {
+            pos: position,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }));
+        events
+    };
+    draw(&mut picker, vec![]);
+    let initial = draw(&mut picker, vec![]);
+    assert!(initial.contains_key("Result here"));
+    assert!(!initial.contains_key("Result elsewhere"));
+    draw(
+        &mut picker,
+        click(initial["Current workspace"] + vec2(3., 7.)),
+    );
+    let collapsed = draw(&mut picker, vec![]);
+    assert!(!collapsed.contains_key("Result here"));
+    draw(
+        &mut picker,
+        click(collapsed["Other workspace"] + vec2(3., 7.)),
+    );
+    assert!(draw(&mut picker, vec![]).contains_key("Result elsewhere"));
+
+    picker.query = "Result".into();
+    let searching = draw(&mut picker, vec![]);
+    assert!(searching.contains_key("Result here"));
+    assert!(searching.contains_key("Result elsewhere"));
+    picker.query.clear();
+    let restored = draw(&mut picker, vec![]);
+    assert!(!restored.contains_key("Result here"));
+    assert!(restored.contains_key("Result elsewhere"));
 }
 
 #[cfg(test)]
