@@ -385,7 +385,9 @@ private fun ChatWorkStep(
             "interrupted" -> p.warning
             else -> p.muted
         }
-    Row(
+    var open by rememberSaveable(step.s("id")) { mutableStateOf(false) }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    Row(Modifier.fillMaxWidth().clickable { open = !open },
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -411,6 +413,38 @@ private fun ChatWorkStep(
             overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
             color = color,
         )
+        Text(if (open) "⌃" else "⌄", fontSize = 12.sp, color = p.muted)
+    }
+    if (open) {
+        val shape = RoundedCornerShape(10.dp)
+        val edit = step.isEditStep()
+        val statusText =
+            when (step.s("status")) {
+                "running" -> "进行中"
+                "complete" -> "已完成"
+                "failed" -> "未成功"
+                "interrupted" -> "已中断"
+                else -> ""
+            } + (step.optInt("exit_code", 0).let { if (it != 0) " · $it" else "" })
+        Column(
+            Modifier.fillMaxWidth().clip(shape).background(p.soft).border(1.dp, p.line, shape)
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            ChatLabel(if (edit) tr("文件") else "Shell", 12, color = p.muted)
+            SelectionContainer {
+                Text(
+                    chatHighlight(if (edit) text else "$ " + text, term, p),
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 12.sp,
+                    lineHeight = 18.sp,
+                    color = p.ink,
+                )
+            }
+            if (statusText.isNotBlank())
+                Text(tr(statusText), Modifier.fillMaxWidth(), color = color, fontSize = 12.sp, textAlign = androidx.compose.ui.text.style.TextAlign.End)
+        }
+    }
     }
 }
 

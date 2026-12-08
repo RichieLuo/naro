@@ -2760,9 +2760,20 @@ function workSteps(steps, html, key, running, previous) {
         parts.push(body);
       } else {
         const line = step.text.split("\n").find(l => l.trim())?.trim() || "";
-        const row = element("code", line, "step-line");
-        row.title = step.text;
-        parts.push(element("span", "", isEditWorkStep(step) ? "step-icon edit" : "step-icon"), row);
+        const row = button("", "step-row", () => {
+          item.dataset.open = item.dataset.open === "true" ? "false" : "true";
+          row.setAttribute("aria-expanded", item.dataset.open);
+        });
+        row.setAttribute("aria-expanded", item.dataset.open === "true" ? "true" : "false");
+        row.append(element("span", "", isEditWorkStep(step) ? "step-icon edit" : "step-icon"), element("code", line, "step-line"), element("span", "", "step-chevron"));
+        const detail = element("div", "", "step-detail");
+        const status = workStatuses[step.status];
+        detail.append(
+          element("div", isEditWorkStep(step) ? t("文件") : "Shell", "step-detail-title"),
+          element("pre", isEditWorkStep(step) ? step.text : "$ " + step.text, "step-detail-text"),
+          element("div", status ? t(status) + (step.exit_code ? " · " + step.exit_code : "") : "", "step-detail-status " + (step.status || "")),
+        );
+        parts.push(row, detail);
       }
     }
     item.replaceChildren(...parts);

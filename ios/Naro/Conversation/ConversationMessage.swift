@@ -447,15 +447,15 @@ struct ConversationMessage: View {
                 markdown(text, html: rendered["work_steps"][step["id"].string].optionalString)
                     .font(.footnote)
             } else {
-                HStack(spacing: 8) {
-                    Image(systemName: isEditStep(step) ? "pencil" : "terminal").font(.caption).foregroundStyle(tint)
-                    Text(text.split(whereSeparator: \.isNewline).first { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.map(String.init) ?? "")
-                        .font(.caption.monospaced())
-                        .foregroundStyle(tint)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                WorkCommandRow(
+                    text: text,
+                    edit: isEditStep(step),
+                    tint: tint,
+                    title: isEditStep(step) ? language("文件") : "Shell",
+                    status: status.isEmpty ? "" : language(statusName(status)) + (step["exit_code"].optionalInt.map { $0 != 0 ? " · \($0)" : "" } ?? ""),
+                    statusTint: status == "running" ? palette.accent : tint,
+                    palette: palette
+                )
             }
         }
     }
@@ -679,6 +679,61 @@ private extension EnvironmentValues {
     @Entry var fileDisclosureExpansion: Binding<Bool>? = nil
 }
 
+private struct WorkCommandRow: View {
+    let text: String
+    let edit: Bool
+    let tint: Color
+    let title: String
+    let status: String
+    let statusTint: Color
+    let palette: NaroWorkspacePalette
+    @State private var open = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(.easeOut(duration: 0.15)) { open.toggle() }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: edit ? "pencil" : "terminal").font(.caption).foregroundStyle(tint)
+                    Text(text.split(whereSeparator: \.isNewline).first { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.map(String.init) ?? "")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(tint)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.down")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(palette.muted)
+                        .rotationEffect(.degrees(open ? 180 : 0))
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            if open {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(title).font(.caption).foregroundStyle(palette.muted)
+                    Text(edit ? text : "$ " + text)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(palette.ink)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if !status.isEmpty {
+                        Text(status)
+                            .font(.caption)
+                            .foregroundStyle(statusTint)
+                            .frame(maxWidth: .infinity, alignment: .trailing)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(palette.soft, in: RoundedRectangle(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.line, lineWidth: 1))
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
 private struct WorkStepsPanel<Content: View>: View {
     @Environment(\.naroLanguage) private var language
     @Environment(\.colorScheme) private var colorScheme

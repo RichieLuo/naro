@@ -1648,7 +1648,9 @@ fn render_work_step_details<'a>(
                     _ => palette.muted,
                 };
                 let line = step.text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
-                ui.horizontal(|ui| {
+                let open_id = ui.make_persistent_id(("work step open", &step.id));
+                let open = ui.data(|data| data.get_temp::<bool>(open_id)).unwrap_or(false);
+                let row = ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.;
                     let (icon, _) = ui.allocate_exact_size(vec2(14., 18.), egui::Sense::hover());
                     if is_edit_step(step) {
@@ -1656,13 +1658,64 @@ fn render_work_step_details<'a>(
                     } else {
                         Icon::Terminal.paint(ui.painter(), icon.center(), color);
                     }
-                    ui.add(
-                        Label::new(RichText::new(line).monospace().size(12.5).color(color))
-                            .truncate()
-                            .selectable(true),
-                    )
-                    .on_hover_text(&step.text);
+                    ui.scope(|ui| {
+                        ui.set_max_width((ui.available_width() - 22.).max(0.));
+                        ui.add(
+                            Label::new(RichText::new(line).monospace().size(12.5).color(color))
+                                .truncate()
+                                .selectable(false),
+                        );
+                    });
                 });
+                let response = ui
+                    .interact(row.response.rect, open_id.with("click"), egui::Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                let chevron = egui::pos2(row.response.rect.right() - 8., row.response.rect.center().y);
+                let flip = if open { -1. } else { 1. };
+                ui.painter().add(egui::Shape::line(
+                    [vec2(-3.5, -2.), vec2(0., 2.), vec2(3.5, -2.)]
+                        .into_iter()
+                        .map(|point| chevron + vec2(point.x, point.y * flip))
+                        .collect(),
+                    Stroke::new(1.3, palette.muted),
+                ));                if response.clicked() {
+                    ui.data_mut(|data| data.insert_temp(open_id, !open));
+                }
+                if open {
+                    ui.add_space(4.);
+                    egui::Frame::new()
+                        .fill(palette.soft)
+                        .stroke(Stroke::new(1., palette.line))
+                        .corner_radius(10)
+                        .inner_margin(Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let title = if is_edit_step(step) { language.text("文件") } else { "Shell".into() };
+                            ui.label(RichText::new(title).size(12.).color(palette.muted));
+                            ui.add_space(4.);
+                            let text = if is_edit_step(step) { step.text.clone() } else { format!("$ {}", step.text) };
+                            ui.add(
+                                Label::new(RichText::new(text).monospace().size(12.5).color(palette.ink))
+                                    .wrap()
+                                    .selectable(true),
+                            );
+                            let (status, status_color) = match step.status {
+                                StepStatus::Running => (language.text("进行中"), palette.accent),
+                                StepStatus::Complete => (language.text("已完成"), palette.muted),
+                                StepStatus::Failed => (language.text("未成功"), palette.danger),
+                                StepStatus::Interrupted => (language.text("已中断"), palette.warn),
+                            };
+                            let status = match step.exit_code {
+                                Some(code) if code != 0 => format!("{status} · {code}"),
+                                _ => status.to_string(),
+                            };
+                            ui.add_space(6.);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(RichText::new(status).size(12.).color(status_color));
+                            });
+                        });
+                    ui.add_space(4.);
+                }
                 ui.add_space(2.);
             }
         });
