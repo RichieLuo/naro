@@ -26,12 +26,14 @@ mod composer;
 mod conversation;
 mod conversation_tabs;
 mod devices;
+mod effort_wave;
 mod model_picker;
 mod quota;
 mod scheduler;
 mod scheduler_integration;
 mod settings;
 mod sidebar;
+mod thinking_fidget;
 #[cfg(test)]
 mod tests;
 
@@ -39,6 +41,8 @@ use action_dialog::*;
 use composer::*;
 use conversation::*;
 use devices::*;
+#[cfg(test)]
+use effort_wave::*;
 use quota::*;
 #[cfg(test)]
 use settings::*;
@@ -51,6 +55,8 @@ pub(super) use settings::{
 };
 pub(super) use agents::AgentInspection;
 pub(super) use collaboration::HelperForms;
+pub(super) use effort_wave::EffortWaveState;
+pub(super) use thinking_fidget::ThinkingFidgetState;
 
 const COLUMN: f32 = 744.;
 const TITLE_BAR_HEIGHT: f32 = 38.;
@@ -471,6 +477,7 @@ impl Desktop {
                 centered(ui, COLUMN, |ui| self.composer(ui, ctx, editor_max_height));
                 background
             });
+        self.effort_wave.set_composer_rect(composer.response.rect);
         if let (Some(wave), Some((painter, slot))) = (&wave, composer.inner) {
             painter.with_clip_rect(composer.response.rect).set(slot, wave.clone());
         }
@@ -494,6 +501,7 @@ impl Desktop {
             self.view.unavailable_attention_reply = Some(reply.clone());
         }
         let conversation_visible = self.paint_conversation_panes(ctx, has_routing_tab, wave);
+        self.paint_thinking_fidget(ctx, chat_bounds, composer.response.rect, has_routing_tab);
         let snapshot = self.view.snapshot.as_ref();
         show_approval_details(
             ctx,

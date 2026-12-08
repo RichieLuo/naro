@@ -2267,6 +2267,7 @@ fn saved_history_confirms_only_completed_message_ids() {
                     status,
                     error: None,
                 },
+                None,
             )
             .unwrap();
     }
@@ -2276,6 +2277,115 @@ fn saved_history_confirms_only_completed_message_ids() {
     assert_eq!(messages.len(), 6);
     assert_eq!(messages[0]["client_message_id"], completed_id.to_string());
     assert!(messages[1..].iter().all(|message| message.get("client_message_id").is_none()));
+}
+
+#[test]
+fn interrupted_checkpoints_are_recovered_once_in_delivery_order() {
+    let state = tempfile::tempdir().unwrap();
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    store::init_schema(&conn).unwrap();
+    let service = Service::default();
+    *service.0.store.lock().unwrap() = Some(conn);
+    let project = service.ensure_project(state.path(), None).unwrap();
+    let conversation = service
+        .create_conversation(
+            &project.id,
+            state.path(),
+            None,
+            "Recovered conversation",
+            false,
+            Provider::Codex,
+            None,
+            None,
+            None,
+            crate::routing::SessionRoutingMode::Off,
+            None,
+            Provider::Codex,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .conversation;
+    let id = &conversation.id;
+    let segment = |prompt: &str, reply: &str| TurnSegmentToPersist {
+        provider: Provider::Codex,
+        model: None,
+        reasoning_effort: None,
+        fast_mode: None,
+        default_provider: Provider::Codex,
+        default_model: None,
+        default_reasoning_effort: None,
+        default_fast_mode: None,
+        routing: None,
+        client_message_id: Some(uuid::Uuid::new_v4()),
+        user_text: prompt.into(),
+        references: Vec::new(),
+        local_files: Vec::new(),
+        images: Vec::new(),
+        assistant_text: reply.into(),
+        assistant_work: Work::default(),
+    };
+    let finished_id = uuid::Uuid::new_v4().to_string();
+    let finished = segment("Earlier question", "Earlier reply");
+    service
+        .save_turn_checkpoints(id, &finished_id, 0, "native", std::slice::from_ref(&finished))
+        .unwrap();
+    service
+        .record_conversation_turn(
+            id,
+            finished.record("native", "completed", None),
+            Some((&finished_id, 0)),
+        )
+        .unwrap();
+    let run_id = uuid::Uuid::new_v4().to_string();
+    let lease = checkpoints::Lease::new(state.path(), &run_id).unwrap();
+    let mut turns = [
+        segment("Sent question", ""),
+        segment("Sent follow-up", "Partial answer"),
+    ];
+    turns[1]
+        .assistant_work
+        .record(Step::thinking("step".into(), StepStatus::Running, "Working"));
+    service
+        .save_turn_checkpoints(id, &run_id, 0, "native", &turns[..1])
+        .unwrap();
+    service
+        .save_turn_checkpoints(id, &run_id, 0, "native", &turns)
+        .unwrap();
+    let recover = || {
+        let mut db = service.0.store.lock().unwrap();
+        store::recover_turn_checkpoints(db.as_mut().unwrap(), state.path()).unwrap();
+    };
+    recover();
+    assert_eq!(service.transcript(id, false).unwrap().messages.len(), 2);
+    drop(lease);
+    recover();
+    recover();
+    let history = service.transcript(id, false).unwrap();
+    assert_eq!(
+        history
+            .messages
+            .iter()
+            .map(|entry| entry.text.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "Earlier question",
+            "Earlier reply",
+            "Sent question",
+            "Sent follow-up",
+            "Partial answer",
+        ],
+    );
+    assert_eq!(history.messages[4].work.steps[0].status, StepStatus::Interrupted);
+    assert!(history.warning.is_some());
+    assert!(
+        service
+            .completed_client_message(id, turns[0].client_message_id.unwrap())
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -2332,6 +2442,7 @@ fn naro_store_supports_chinese_english_full_text_search_occurrences_and_cascade_
                 status: "complete",
                 error: None,
             },
+            None,
         )
         .unwrap();
     service

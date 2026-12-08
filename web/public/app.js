@@ -10,6 +10,8 @@ import {createSessionSurfaces} from "/app/session-surfaces.js";
 import {createUsageModule} from "/app/usage.js";
 import {createCryptoHelpers} from "/app/crypto.js";
 import {createScanner} from "/app/scanner.js";
+import {createThinkingFidget} from "/app/thinking-fidget.js";
+import {createEffortWave} from "/app/effort-wave.js";
 
 const engines = {
   codex: {label: "Codex", short: "Codex", steering: true},
@@ -1329,6 +1331,7 @@ function drawer(open) {
   $("chat-page").inert = open;
   $("open-drawer").setAttribute("aria-expanded", String(open));
   syncRunningSpinners();
+  thinkingFidget.sync();
   if (open) {
     $("close-drawer").focus({preventScroll: true});
     const strip = $("device-tab-list");
@@ -2448,6 +2451,20 @@ function openRunning(task) {
   watchRun(target);
 }
 
+const effortWave = createEffortWave({
+  chatPage: $("chat-page"),
+  getView: () => view,
+  isNewView,
+  reducedMotion,
+});
+
+const thinkingFidget = createThinkingFidget({
+  chatPage: $("chat-page"),
+  getView: () => view,
+  isNewView,
+  reducedMotion,
+});
+
 // Session controls deliberately separate actions from per-draft configuration.
 function renderHeader() {
   const isNew = isNewView(view);
@@ -2478,6 +2495,8 @@ function renderHeader() {
     view.greeting ??= nextWelcomeGreeting();
     setText($("welcome-greeting"), t(view.greeting));
   } else if (!isNew) closeDraftDirectory();
+  effortWave.sync();
+  thinkingFidget.sync();
   if (typeof syncGitCwd === "function") syncGitCwd();
 }
 
@@ -2880,6 +2899,7 @@ function renderMessages() {
 
 function renderRun() {
   renderRoutingView();
+  thinkingFidget.sync();
   const snap = view.snapshot;
   const approvalDialog = $("approval-details");
   if (approvalDialog.open && approvalDialog.dataset.approval !== snap?.approval?.id) approvalDialog.close();
@@ -3715,6 +3735,7 @@ function renderControls() {
   $("project-root").disabled = view.busy;
   $("directory").disabled = view.busy;
   renderModels();
+  thinkingFidget.sync();
 }
 
 function hasDraftDirectory() {
@@ -4640,6 +4661,7 @@ const {render: renderEffortDisplayChoice} = bindDropdown($("effort-display"), va
   localStorage.setItem(effortDisplayKey, value);
   renderEffortDisplayChoice(value);
   renderModels();
+  effortWave.sync();
 });
 const {render: renderAppearanceChoice} = bindDropdown($("appearance"), value => {
   window.naroAppearance.set(value);
@@ -5018,6 +5040,8 @@ if ("ResizeObserver" in window) {
 }
 document.addEventListener("visibilitychange", () => {
   syncRunningSpinners();
+  effortWave.sync();
+  thinkingFidget.sync();
   refreshRunClock();
   if (document.visibilityState === "visible") {
     syncLocalTimeZone();
@@ -5031,7 +5055,11 @@ window.addEventListener("focus", () => {
   scheduleAttentionRead();
 });
 window.addEventListener("pageshow", syncLocalTimeZone);
-reducedMotion.addEventListener("change", syncRunningSpinners);
+reducedMotion.addEventListener("change", () => {
+  syncRunningSpinners();
+  effortWave.sync();
+  thinkingFidget.sync();
+});
 window.addEventListener("online", () => {
   loadModels(activeTargetProvider(view));
   syncRunning();
@@ -5354,6 +5382,7 @@ function renderRoutingView() {
 function focusConversationTab(pane) {
   view.activePane = pane;
   renderRoutingView();
+  thinkingFidget.sync();
   paneTabs[pane].tab.focus({preventScroll: true});
 }
 

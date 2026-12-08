@@ -118,8 +118,8 @@ pub(super) fn permission_mode(id: &str) -> Option<PermissionChoice> {
         )),
         "bypassPermissions" => Some(PermissionChoice::new(
             id,
-            "完全访问",
-            "Grok Build 自动批准需要审批的工具操作。",
+            "自动批准",
+            "Grok Build 自动批准常规工具操作，部分命令仍需确认。",
         )),
         _ => None,
     }

@@ -1,3 +1,4 @@
+mod checkpoints;
 mod importer;
 pub(crate) mod references;
 mod routed_tasks;
@@ -629,6 +630,37 @@ struct TurnSegmentToPersist {
     images: Vec<ImageAttachment>,
     assistant_text: String,
     assistant_work: Work,
+}
+
+impl TurnSegmentToPersist {
+    fn record<'a>(
+        &'a self,
+        native_session_id: &'a str,
+        status: &'a str,
+        error: Option<&'a str>,
+    ) -> store::NewTurnRecord<'a> {
+        store::NewTurnRecord {
+            provider: self.provider,
+            native_session_id,
+            model: self.model.as_deref(),
+            reasoning_effort: self.reasoning_effort.as_deref(),
+            fast_mode: self.fast_mode,
+            default_provider: self.default_provider,
+            default_model: self.default_model.as_deref(),
+            default_reasoning_effort: self.default_reasoning_effort.as_deref(),
+            default_fast_mode: self.default_fast_mode,
+            routing: self.routing.as_ref(),
+            client_message_id: self.client_message_id,
+            user_text: &self.user_text,
+            conversation_references: &self.references,
+            local_files: &self.local_files,
+            images: &self.images,
+            assistant_text: &self.assistant_text,
+            assistant_work: &self.assistant_work,
+            status,
+            error,
+        }
+    }
 }
 
 impl Service {
@@ -1919,7 +1951,22 @@ impl Service {
             revision: watch::Sender::new(RunRevision::default()),
         });
 
-        let admit = (|| -> Result<(), String> {
+        let run_ctx = TurnRunContext {
+            conversation_id: (!conversation_id.is_empty()).then(|| conversation_id.clone()),
+            clean_prompt,
+            references,
+            reference_client_id: origin_client_id,
+            client_message_id: request.client_message_id,
+            worktree: conv_worktree,
+            default_provider,
+            default_model,
+            routing_default_options: default_options.clone(),
+            default_reasoning_effort: default_options.reasoning_effort,
+            default_fast_mode: default_options.fast_mode,
+            initial_images,
+            initial_local_files,
+        };
+        let admit = (|| -> Result<Option<checkpoints::Lease>, String> {
             let leases = self.0.workspaces.lock().unwrap();
             leases.admit(&run.workspace, run.helper_lease_id.as_deref())?;
             if !request.materials_only {
@@ -1953,18 +2000,35 @@ impl Service {
             if active.len() >= 16 || runs.len() >= 128 {
                 return Err("运行任务过多，请稍后重试".into());
             }
+            let checkpoint = if let Some(conv_id) = run_ctx.conversation_id.as_deref() {
+                let lease = checkpoints::Lease::new(&crate::settings::state_dir()?, &summary.id)?;
+                let segments = run.view.lock().unwrap().turn_segments(0, &request, &run_ctx);
+                self.save_turn_checkpoints(
+                    conv_id,
+                    &summary.id,
+                    0,
+                    request.session_id.as_deref().unwrap_or(""),
+                    &segments,
+                )?;
+                Some(lease)
+            } else {
+                None
+            };
             runs.insert(summary.id.clone(), run.clone());
             if !helper_run {
                 self.notify_task_share_change();
             }
-            Ok(())
+            Ok(checkpoint)
         })();
-        if let Err(error) = admit {
-            if created_fresh_conversation && !conversation_id.is_empty() {
-                let _ = self.delete_conversation(&conversation_id);
+        let checkpoint = match admit {
+            Ok(checkpoint) => checkpoint,
+            Err(error) => {
+                if created_fresh_conversation && !conversation_id.is_empty() {
+                    let _ = self.delete_conversation(&conversation_id);
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
+        };
 
         if created_fresh_conversation && !request.materials_only && !conversation_id.is_empty() {
             self.generate_title(
@@ -1972,31 +2036,24 @@ impl Service {
                 conversation_id.clone(),
                 target_provider,
                 configured_model,
-                &clean_prompt,
+                &run_ctx.clean_prompt,
             );
         }
 
-        let run_ctx = TurnRunContext {
-            conversation_id: (!conversation_id.is_empty()).then_some(conversation_id),
-            clean_prompt,
-            references,
-            reference_client_id: origin_client_id,
-            client_message_id: request.client_message_id,
-            worktree: conv_worktree,
-            default_provider,
-            default_model,
-            routing_default_options: default_options.clone(),
-            default_reasoning_effort: default_options.reasoning_effort,
-            default_fast_mode: default_options.fast_mode,
-            initial_images,
-            initial_local_files,
-        };
         let service = self.clone();
         let start = std::thread::Builder::new()
             .name(format!("narolink-{}", request.provider.label()))
-            .spawn(move || service.run_turns(&run, request, images, run_ctx));
+            .spawn(move || {
+                let _checkpoint = checkpoint;
+                service.run_turns(&run, request, images, run_ctx)
+            });
         if start.is_err() {
             self.0.runs.lock().unwrap().remove(&summary.id);
+            if created_fresh_conversation {
+                let _ = self.delete_conversation(&conversation_id);
+            } else {
+                let _ = self.discard_turn_checkpoints(&summary.id);
+            }
             return Err("无法启动 CLI 后台任务".into());
         }
         Ok(summary)
@@ -2009,6 +2066,7 @@ impl Service {
         mut images: Vec<ImageAttachment>,
         mut ctx: TurnRunContext,
     ) {
+        let run_id = run.view.lock().unwrap().info.run.id.clone();
         let mut persisted_segments: usize = 0;
         let mut retried_without_binding = false;
         loop {
@@ -2066,6 +2124,27 @@ impl Service {
             } else {
                 None
             });
+            let checkpoint_write = Mutex::new(());
+            let save_checkpoint = || -> Result<(), String> {
+                let Some(conv_id) = &ctx.conversation_id else {
+                    return Ok(());
+                };
+                // A steering acknowledgement and the periodic save can arrive together.
+                let _write = checkpoint_write.lock().unwrap();
+                let native_session = turn_native_session.lock().unwrap().clone();
+                let segments = run
+                    .view
+                    .lock()
+                    .unwrap()
+                    .turn_segments(persisted_segments, &request, &ctx);
+                self.save_turn_checkpoints(
+                    conv_id,
+                    &run_id,
+                    persisted_segments,
+                    native_session.as_deref().unwrap_or(""),
+                    &segments,
+                )
+            };
             let turn_native_cwd: Mutex<Option<PathBuf>> = Mutex::new(None);
             let event = |task_index, event| match event {
                 Event::Session { id, .. } => {
@@ -2216,6 +2295,7 @@ impl Service {
                 Event::Activity(label) => run.edit(false).info.activity = label,
                 Event::Steered { id, result } => {
                     let mut state = run.edit(false);
+                    let mut delivered = false;
                     if let Some(index) = state
                         .info
                         .follow_ups
@@ -2223,9 +2303,16 @@ impl Service {
                         .position(|entry| entry.id == id)
                     {
                         match result {
-                            Ok(()) => state.mark_sent(index),
+                            Ok(()) => {
+                                state.mark_sent(index);
+                                delivered = true;
+                            }
                             Err(error) => state.mark_unsent(index, error),
                         }
+                    }
+                    drop(state);
+                    if delivered && let Err(error) = save_checkpoint() {
+                        eprintln!("Naro: {error}");
                     }
                 }
                 Event::Approve {
@@ -2317,15 +2404,41 @@ impl Service {
                 emit: &main_event,
                 next_steering: &next_steering,
             };
-            let mut result = if !ctx.references.is_empty() && reference_tool.is_none() {
-                Err("本轮无法引用其他会话。".into())
-            } else if routed_tasks.is_empty() {
-                if !ctx.references.is_empty() {
-                    engine_request.prompt = references::with_references(&request.prompt, &ctx.references).into_owned();
+            let mut execute = || {
+                if !ctx.references.is_empty() && reference_tool.is_none() {
+                    Err("本轮无法引用其他会话。".into())
+                } else if routed_tasks.is_empty() {
+                    if !ctx.references.is_empty() {
+                        engine_request.prompt =
+                            references::with_references(&request.prompt, &ctx.references)
+                                .into_owned();
+                    }
+                    engine::check_cancel(turn.cancel)
+                        .and_then(|()| engine::run(&engine_request, &turn))
+                } else {
+                    self.run_routed_tasks(
+                        run,
+                        &engine_request,
+                        &ctx,
+                        &turn,
+                        routed_segment,
+                        &routed_tasks,
+                        &event,
+                    )
                 }
-                engine::check_cancel(turn.cancel).and_then(|()| engine::run(&engine_request, &turn))
+            };
+            let mut result = if ctx.conversation_id.is_some() {
+                // The first prompt is already durable. Save a queued prompt before calling its CLI.
+                let ready = if persisted_segments > 0 {
+                    save_checkpoint()
+                } else {
+                    Ok(())
+                };
+                ready.and_then(|()| {
+                    checkpoints::during_turn(run.subscribe(), &save_checkpoint, execute)
+                })
             } else {
-                self.run_routed_tasks(run, &engine_request, &ctx, &turn, routed_segment, &routed_tasks, &event)
+                execute()
             };
             drop(reference_tool);
             if let Some(token) = &browser_token {
@@ -2379,6 +2492,7 @@ impl Service {
 
             // Collect every newly completed segment (initial turn + any steered follow-ups)
             // so each prompt/reply pair is stored as its own ordered `turn_seq`.
+            let first_segment = persisted_segments;
             let segments_to_persist: Vec<TurnSegmentToPersist> = {
                 let mut state = run.edit(false);
                 state.info.work.finish(cancelled);
@@ -2389,110 +2503,13 @@ impl Service {
                 state.questions.clear();
                 state.close_steering();
 
-                let total_segments = state.sent + 1;
-                let draft = std::mem::take(&mut state.info.draft);
-                let mut segments = Vec::new();
-                for seg in persisted_segments..total_segments {
-                    let is_last = seg + 1 == total_segments;
-                    if seg == 0 {
-                        let mut text = state.info.output.clone();
-                        if is_last && !draft.is_empty() {
-                            if !text.is_empty() {
-                                text.push_str("\n\n");
-                            }
-                            text.push_str(&draft);
-                        }
-                        let model = state
-                            .info
-                            .initial_model
-                            .clone()
-                            .or_else(|| state.info.reported_model.clone())
-                            .or_else(|| state.info.run.model.clone());
-                        segments.push(TurnSegmentToPersist {
-                            provider: state
-                                .info
-                                .initial_provider
-                                .unwrap_or(state.info.run.provider),
-                            model,
-                            reasoning_effort: request.options.reasoning_effort.clone(),
-                            fast_mode: request.options.fast_mode,
-                            default_provider: ctx.default_provider,
-                            default_model: ctx.default_model.clone(),
-                            default_reasoning_effort: ctx.default_reasoning_effort.clone(),
-                            default_fast_mode: ctx.default_fast_mode,
-                            routing: state.info.initial_routing.clone(),
-                            client_message_id: ctx.client_message_id,
-                            user_text: ctx.clean_prompt.clone(),
-                            references: state.info.conversation_references.clone(),
-                            local_files: ctx.initial_local_files.clone(),
-                            images: ctx.initial_images.clone(),
-                            assistant_text: text,
-                            assistant_work: state.info.work.clone(),
-                        });
-                    } else {
-                        let entry = &state.info.follow_ups[seg - 1];
-                        let mut text = entry.output.clone();
-                        if is_last && !draft.is_empty() {
-                            if !text.is_empty() {
-                                text.push_str("\n\n");
-                            }
-                            text.push_str(&draft);
-                        }
-                        let entry_images = (entry.image_start
-                            ..entry.image_start + entry.images.len())
-                            .filter_map(|idx| state.images.get(&idx).cloned())
-                            .collect();
-                        let model = entry
-                            .model
-                            .clone()
-                            .or_else(|| state.info.reported_model.clone())
-                            .or_else(|| state.info.run.model.clone());
-                        let entry_default_provider = entry
-                            .default_provider
-                            .unwrap_or(ctx.default_provider);
-                        let entry_default_model = entry
-                            .default_options
-                            .as_ref()
-                            .and_then(|o| o.model.clone())
-                            .filter(|id| !id.eq_ignore_ascii_case("default"))
-                            .or_else(|| ctx.default_model.clone());
-                        let entry_default_effort = entry
-                            .default_options
-                            .as_ref()
-                            .and_then(|o| o.reasoning_effort.clone())
-                            .or_else(|| ctx.default_reasoning_effort.clone());
-                        let entry_default_fast = entry
-                            .default_options
-                            .as_ref()
-                            .and_then(|o| o.fast_mode)
-                            .or(ctx.default_fast_mode);
-                        segments.push(TurnSegmentToPersist {
-                            provider: entry.provider.unwrap_or(request.provider),
-                            model,
-                            reasoning_effort: request.options.reasoning_effort.clone(),
-                            fast_mode: request.options.fast_mode,
-                            default_provider: entry_default_provider,
-                            default_model: entry_default_model,
-                            default_reasoning_effort: entry_default_effort,
-                            default_fast_mode: entry_default_fast,
-                            routing: entry.routing.clone(),
-                            client_message_id: entry.client_message_id,
-                            user_text: entry.prompt.clone(),
-                            references: entry.conversation_references.clone(),
-                            local_files: entry.local_files.clone(),
-                            images: entry_images,
-                            assistant_text: text,
-                            assistant_work: entry.work.clone(),
-                        });
-                    }
-                }
-                persisted_segments = total_segments;
+                let segments = state.turn_segments(first_segment, &request, &ctx);
+                state.info.draft.clear();
                 segments
             };
+            persisted_segments += segments_to_persist.len();
 
-            if !run.helper_run
-                && let Some(conv_id) = &ctx.conversation_id
-            {
+            if let Some(conv_id) = &ctx.conversation_id {
                 let status = if cancelled {
                     "stopped"
                 } else if result.is_ok() {
@@ -2504,35 +2521,20 @@ impl Service {
                     let native_sid = current_native_session.as_deref().unwrap_or("");
                     self.update_conversation_cwd(conv_id, &request.cwd, ctx.worktree.as_deref())?;
                     let seg_count = segments_to_persist.len();
-                    for (idx, seg) in segments_to_persist.into_iter().enumerate() {
+                    for (idx, seg) in segments_to_persist.iter().enumerate() {
                         let is_last = idx + 1 == seg_count;
                         let turn_seq = self.record_conversation_turn(
                             conv_id,
-                            store::NewTurnRecord {
-                                provider: seg.provider,
-                                native_session_id: native_sid,
-                                model: seg.model.as_deref(),
-                                reasoning_effort: seg.reasoning_effort.as_deref(),
-                                fast_mode: seg.fast_mode,
-                                default_provider: seg.default_provider,
-                                default_model: seg.default_model.as_deref(),
-                                default_reasoning_effort: seg.default_reasoning_effort.as_deref(),
-                                default_fast_mode: seg.default_fast_mode,
-                                routing: seg.routing.as_ref(),
-                                client_message_id: seg.client_message_id,
-                                user_text: &seg.user_text,
-                                conversation_references: &seg.references,
-                                local_files: &seg.local_files,
-                                images: &seg.images,
-                                assistant_text: &seg.assistant_text,
-                                assistant_work: &seg.assistant_work,
-                                status: if is_last { status } else { "completed" },
-                                error: if !is_last || cancelled {
-                                    None
-                                } else {
+                            seg.record(
+                                native_sid,
+                                if is_last { status } else { "completed" },
+                                if is_last && !cancelled {
                                     result.as_ref().err().map(String::as_str)
+                                } else {
+                                    None
                                 },
-                            },
+                            ),
+                            Some((&run_id, first_segment + idx)),
                         )?;
                         run.edit(false).info.saved_turn_seqs.push(turn_seq);
                     }
@@ -3407,6 +3409,79 @@ impl State {
         self.output_bytes += text.len();
         self.output().push_str(text);
         self.info.activity = "正在回复".into();
+    }
+
+    fn turn_segments(
+        &self,
+        first: usize,
+        request: &TurnRequest,
+        ctx: &TurnRunContext,
+    ) -> Vec<TurnSegmentToPersist> {
+        (first..=self.sent)
+            .map(|index| {
+                let entry = index
+                    .checked_sub(1)
+                    .map(|index| &self.info.follow_ups[index]);
+                let defaults = entry.and_then(|entry| entry.default_options.as_ref());
+                let mut text = entry.map_or(&self.info.output, |entry| &entry.output).clone();
+                if index == self.sent && !self.info.draft.is_empty() {
+                    if !text.is_empty() {
+                        text.push_str("\n\n");
+                    }
+                    text.push_str(&self.info.draft);
+                }
+                TurnSegmentToPersist {
+                    provider: match entry {
+                        Some(entry) => entry.provider.unwrap_or(request.provider),
+                        None => self.info.initial_provider.unwrap_or(self.info.run.provider),
+                    },
+                    model: entry
+                        .map_or_else(|| self.info.initial_model.clone(), |entry| entry.model.clone())
+                        .or_else(|| self.info.reported_model.clone())
+                        .or_else(|| self.info.run.model.clone()),
+                    reasoning_effort: request.options.reasoning_effort.clone(),
+                    fast_mode: request.options.fast_mode,
+                    default_provider: entry
+                        .and_then(|entry| entry.default_provider)
+                        .unwrap_or(ctx.default_provider),
+                    default_model: defaults
+                        .and_then(|options| options.model.clone())
+                        .filter(|id| !id.eq_ignore_ascii_case("default"))
+                        .or_else(|| ctx.default_model.clone()),
+                    default_reasoning_effort: defaults
+                        .and_then(|options| options.reasoning_effort.clone())
+                        .or_else(|| ctx.default_reasoning_effort.clone()),
+                    default_fast_mode: defaults
+                        .and_then(|options| options.fast_mode)
+                        .or(ctx.default_fast_mode),
+                    routing: entry.map_or_else(
+                        || self.info.initial_routing.clone(),
+                        |entry| entry.routing.clone(),
+                    ),
+                    client_message_id: entry
+                        .map_or(ctx.client_message_id, |entry| entry.client_message_id),
+                    user_text: entry.map_or(&ctx.clean_prompt, |entry| &entry.prompt).clone(),
+                    references: entry
+                        .map_or(&self.info.conversation_references, |entry| {
+                            &entry.conversation_references
+                        })
+                        .clone(),
+                    local_files: entry
+                        .map_or(&ctx.initial_local_files, |entry| &entry.local_files)
+                        .clone(),
+                    images: entry.map_or_else(
+                        || ctx.initial_images.clone(),
+                        |entry| {
+                            (entry.image_start..entry.image_start + entry.images.len())
+                                .filter_map(|index| self.images.get(&index).cloned())
+                                .collect()
+                        },
+                    ),
+                    assistant_text: text,
+                    assistant_work: entry.map_or(&self.info.work, |entry| &entry.work).clone(),
+                }
+            })
+            .collect()
     }
 
     fn close_steering(&mut self) {

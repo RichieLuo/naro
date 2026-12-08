@@ -1266,6 +1266,33 @@ code.step-text { font-size: .78rem; }
   overflow: hidden;
   pointer-events: none;
   background: linear-gradient(to top, var(--effort-wash), transparent 62%);
+  --effort-follow-x: 50%;
+  --effort-follow-y: .5;
+  --effort-follow-weight: 0;
+}
+.composer-effort-wave::before,
+.composer-effort-wave::after {
+  content: "";
+  position: absolute;
+  bottom: 0;
+  left: var(--effort-follow-x);
+  background: radial-gradient(ellipse closest-side at center, var(--effort-crest) 6%, transparent 100%);
+  background-size: 100% 200%;
+  background-repeat: no-repeat;
+  transform-origin: center bottom;
+  will-change: left, transform, opacity;
+}
+.composer-effort-wave::before {
+  width: 74%;
+  height: 76%;
+  opacity: calc(var(--effort-follow-weight) * .62);
+  transform: translateX(-50%) scaleY(calc(.78 + var(--effort-follow-y) * .22));
+}
+.composer-effort-wave::after {
+  width: 48%;
+  height: 98%;
+  opacity: calc(var(--effort-follow-weight) * (.82 + var(--effort-follow-y) * .18));
+  transform: translateX(-50%) scaleY(calc(.76 + var(--effort-follow-y) * .24));
 }
 .composer-effort-wave > span {
   position: absolute;
@@ -1275,19 +1302,20 @@ code.step-text { font-size: .78rem; }
   background-size: 100% 200%;
   background-repeat: no-repeat;
   transform-origin: center bottom;
+  opacity: calc(var(--crest-opacity, 1) * (1 - var(--effort-follow-weight) * .62));
   animation: composer-effort-drift 41s ease-in-out infinite;
 }
 .composer-effort-wave > span:nth-child(1) {
-  left: -16%; width: 66%; height: 69%; opacity: .75;
+  left: -16%; width: 66%; height: 69%; --crest-opacity: .75;
 }
 .composer-effort-wave > span:nth-child(2) {
-  left: 23%; width: 67%; height: 95%;
+  left: 23%; width: 67%; height: 95%; --crest-opacity: 1;
   animation-duration: 57s;
   animation-delay: -18s;
   animation-direction: reverse;
 }
 .composer-effort-wave > span:nth-child(3) {
-  left: 67%; width: 53%; height: 75%; opacity: .85;
+  left: 67%; width: 53%; height: 75%; --crest-opacity: .85;
   animation-duration: 73s;
   animation-delay: -41s;
 }
@@ -1295,6 +1323,13 @@ code.step-text { font-size: .78rem; }
   0%, 100% { transform: translateX(-11%) scaleY(.94); }
   31% { transform: translateX(9%) scaleY(1.05); }
   66% { transform: translateX(16%) scaleY(.84); }
+}
+.composer-effort-wave > .composer-effort-physics {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
 }
 .composer-wrap > .composer, .agent-popover { pointer-events: auto; }
 .agent-overview { position: relative; z-index: 2; display: grid; justify-items: center; width: min(100%, var(--column)); margin: 0 auto; }
@@ -1931,7 +1966,9 @@ code.step-text { font-size: .78rem; }
   .rail, .main { transition: none; }
   .running-spinner { transform: none; }
   .loading-spinner, .icon.is-spinning > .refresh-mark, .connection::before { animation: none; }
-  .composer-effort-wave > span { animation: none; }
+  .composer-effort-wave::before, .composer-effort-wave::after { display: none; }
+  .composer-effort-wave > span { animation: none; opacity: var(--crest-opacity, 1); }
+  .composer-effort-wave > .composer-effort-physics { display: none; }
   .effort-particles { display: none; }
 }
 

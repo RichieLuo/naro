@@ -300,6 +300,8 @@ struct Desktop {
     language: Language,
     appearance: style::Appearance,
     show_effort_text: bool,
+    effort_wave: ui::EffortWaveState,
+    thinking_fidget: ui::ThinkingFidgetState,
     send_mode: SendMode,
     notification_settings: notifications::NotificationSettings,
     notification_settings_dirty: bool,
@@ -518,6 +520,8 @@ impl Desktop {
                 .storage
                 .and_then(|storage| storage.get_string("effort_display"))
                 .is_some_and(|value| value == "text"),
+            effort_wave: ui::EffortWaveState::default(),
+            thinking_fidget: ui::ThinkingFidgetState::default(),
             send_mode: cc
                 .storage
                 .and_then(|storage| eframe::get_value(storage, "send_mode"))

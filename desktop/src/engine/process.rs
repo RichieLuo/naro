@@ -15,6 +15,8 @@ use std::time::Duration;
 mod tests;
 #[cfg(windows)]
 mod windows_codex;
+#[cfg(all(test, target_os = "windows"))]
+mod windows_shim_tests;
 
 /// Upper bound for each serialized CLI frame.
 const MAX_INPUT_FRAME: usize = 24 * 1024 * 1024;
@@ -175,6 +177,14 @@ fn command_for_executable(
             command.arg(script).env("PATH", &path);
             return Ok(command);
         }
+        // Portable installs expose a small forwarding shim on PATH whose real
+        // Node script lives in another tree (for example
+        // `%USERPROFILE%\.local\bin\dsh.cmd` -> `~\nodejs24\...\bin.js`).
+        // Follow the shim instead of requiring the npm package beside it.
+        #[cfg(windows)]
+        if let Some(command) = forwarded_shim_command(provider, &executable, parent, &path) {
+            return Ok(command);
+        }
         return Err("Unsupported CLI shim; choose the native executable or install the standard npm package".into());
     }
     let mut command = if javascript_cli(&executable) {
@@ -188,6 +198,151 @@ fn command_for_executable(
     // npm entrypoints use /usr/bin/env node, and their children need this PATH too.
     command.env("PATH", path);
     Ok(command)
+}
+
+#[cfg(windows)]
+const SHIM_TEXT_LIMIT: u64 = 256 * 1024;
+
+/// Resolve a Windows forwarding shim to the Node runtime and script it names.
+#[cfg(windows)]
+fn forwarded_shim_command(
+    provider: Provider,
+    shim: &Path,
+    parent: &Path,
+    path: &OsStr,
+) -> Option<Command> {
+    let text = read_shim_text(shim)?;
+    let script = shim_script(provider, &text, parent)?;
+    let node = shim_node(&text, parent).or_else(|| node_next_to_install(&script, path))?;
+    let mut command = Command::new(node);
+    command.arg(script).env("PATH", path);
+    Some(command)
+}
+
+#[cfg(windows)]
+fn read_shim_text(shim: &Path) -> Option<String> {
+    let metadata = std::fs::metadata(shim).ok()?;
+    if !metadata.is_file() || metadata.len() > SHIM_TEXT_LIMIT {
+        return None;
+    }
+    String::from_utf8(std::fs::read(shim).ok()?).ok()
+}
+
+#[cfg(windows)]
+fn cli_script_marker(provider: Provider) -> Option<&'static str> {
+    match provider {
+        Provider::Codex => Some("node_modules/@openai/codex/bin/codex.js"),
+        Provider::Claude => Some("node_modules/@anthropic-ai/claude-code/cli.js"),
+        Provider::DeepSeek => Some("node_modules/@deepseek-ai/dsh/lib/bin.js"),
+        Provider::Antigravity | Provider::Grok => None,
+    }
+}
+
+#[cfg(windows)]
+fn shim_script(provider: Provider, text: &str, parent: &Path) -> Option<PathBuf> {
+    let marker = cli_script_marker(provider)?;
+    let (start, length) = find_shim_marker(text, marker)?;
+    let token = token_around(text, start, length)?;
+    let script = expand_shim_token(&token, parent)?;
+    script.is_file().then_some(script)
+}
+
+/// Locate `marker` while treating `/` and `\` as the same separator.
+#[cfg(windows)]
+fn find_shim_marker(text: &str, marker: &str) -> Option<(usize, usize)> {
+    let haystack = text.replace('/', "\\").to_ascii_lowercase();
+    let needle = marker.replace('/', "\\").to_ascii_lowercase();
+    haystack.find(&needle).map(|index| (index, needle.len()))
+}
+
+/// Return the quoted or delimiter-bounded token that contains `start..start+length`.
+#[cfg(windows)]
+fn token_around(text: &str, start: usize, length: usize) -> Option<String> {
+    let bytes = text.as_bytes();
+    let end_of_marker = start.checked_add(length)?.min(bytes.len());
+    // Prefer an enclosing double quote so paths may contain spaces.
+    if let Some(open) = text.get(..start).and_then(|prefix| prefix.rfind('"'))
+        && let Some(close) = text
+            .get(end_of_marker..)
+            .and_then(|suffix| suffix.find('"'))
+    {
+        let token = text.get(open + 1..end_of_marker + close)?.trim();
+        if !token.is_empty() {
+            return Some(token.to_owned());
+        }
+    }
+    let delimiter = |byte: u8| {
+        matches!(
+            byte,
+            b'"' | b'\'' | b' ' | b'\t' | b'\r' | b'\n' | b'=' | b'&' | b'(' | b')' | b'^' | b','
+        )
+    };
+    let begin = (0..start)
+        .rev()
+        .find(|&index| delimiter(bytes[index]))
+        .map_or(0, |index| index + 1);
+    let end = (end_of_marker..bytes.len())
+        .find(|&index| delimiter(bytes[index]))
+        .unwrap_or(bytes.len());
+    let token = text.get(begin..end)?.trim();
+    (!token.is_empty()).then(|| token.to_owned())
+}
+
+/// Expand batch-file references to the shim's own folder (`%dp0%`, `%~dp0%`).
+#[cfg(windows)]
+fn expand_shim_token(token: &str, parent: &Path) -> Option<PathBuf> {
+    let mut value = token.trim().trim_matches('"').to_owned();
+    let parent = parent.to_string_lossy();
+    for needle in ["%~dp0%", "%dp0%", "%~dp0"] {
+        if let Some(index) = value
+            .to_ascii_lowercase()
+            .find(&needle.to_ascii_lowercase())
+        {
+            value.replace_range(index..index + needle.len(), &parent);
+        }
+    }
+    let path = PathBuf::from(value.replace('/', "\\"));
+    path.is_absolute().then_some(path)
+}
+
+#[cfg(windows)]
+fn shim_node(text: &str, parent: &Path) -> Option<PathBuf> {
+    let haystack = text.replace('/', "\\").to_ascii_lowercase();
+    let needle = "node.exe";
+    let mut search = 0;
+    while let Some(relative) = haystack[search..].find(needle) {
+        let index = search + relative;
+        if let Some(token) = token_around(text, index, needle.len())
+            && let Some(path) = expand_shim_token(&token, parent)
+            && path.is_file()
+        {
+            return Some(path);
+        }
+        search = index + needle.len();
+    }
+    None
+}
+
+/// Fall back to a `node.exe` beside the `node_modules` tree that holds the script.
+#[cfg(windows)]
+fn node_next_to_install(script: &Path, path: &OsStr) -> Option<PathBuf> {
+    let mut current = script.parent();
+    while let Some(directory) = current {
+        if directory
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("node_modules"))
+        {
+            if let Some(root) = directory.parent() {
+                let node = root.join("node.exe");
+                if node.is_file() {
+                    return Some(node);
+                }
+            }
+            break;
+        }
+        current = directory.parent();
+    }
+    executable_on_path("node", path)
 }
 
 fn cli_search_path() -> Result<OsString, String> {

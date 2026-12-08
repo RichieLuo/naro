@@ -11,8 +11,42 @@ const LABEL: &str = "DeepSeek Harness";
 const SIGN_IN: &str = "请在目标电脑通过 DeepSeek Harness 配置凭据，或设置 DEEPSEEK_API_KEY。";
 const CONTROL: Duration = Duration::from_secs(18);
 const SHUTDOWN: Duration = Duration::from_secs(3);
+const DEFAULT_PERMISSION_MODE: &str = "workspace-write";
 
-fn connect(cwd: &Path, patch: Option<&Path>, cancel: &AtomicBool) -> Result<Rpc, String> {
+pub(super) fn permission_mode(id: &str) -> Option<PermissionChoice> {
+    match id {
+        "workspace-write" => Some(PermissionChoice::new(
+            id,
+            "请求批准",
+            "可以编辑工作区。需要授权的操作在 Naro 中审批。",
+        )),
+        "danger-full-access" => Some(PermissionChoice::new(
+            id,
+            "完全访问",
+            "使用本机账户的文件和网络权限运行，自动批准操作，无需审批。",
+        )),
+        "read-only" => Some(PermissionChoice::new(
+            id,
+            "只读",
+            "只读沙箱，修改或执行命令需在 Naro 中审批。",
+        )),
+        _ => None,
+    }
+}
+
+fn permission_modes() -> Vec<PermissionChoice> {
+    ["workspace-write", "danger-full-access", "read-only"]
+        .into_iter()
+        .filter_map(permission_mode)
+        .collect()
+}
+
+fn connect(
+    cwd: &Path,
+    patch: Option<&Path>,
+    permission_mode: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<Rpc, String> {
     let mut args = vec!["--profile", "acp"];
     if let Some(patch) = patch {
         args.extend([
@@ -20,7 +54,11 @@ fn connect(cwd: &Path, patch: Option<&Path>, cancel: &AtomicBool) -> Result<Rpc,
             patch.to_str().ok_or("DeepSeek Harness 配置路径无效")?,
         ]);
     }
-    let mut rpc = Rpc::start(Provider::DeepSeek, cwd, &args, true)?;
+    let env: Vec<(&str, &str)> = permission_mode
+        .map(|mode| ("DSH_PERMISSION_MODE", mode))
+        .into_iter()
+        .collect();
+    let mut rpc = Rpc::start_with_env(Provider::DeepSeek, cwd, &args, &env, true)?;
     let reply = rpc
         .control(
             "initialize",
@@ -108,7 +146,7 @@ fn close_session(rpc: &mut Rpc, id: &str) {
 
 pub(super) fn inventory() -> Result<Inventory, String> {
     let cancel = AtomicBool::new(false);
-    let mut rpc = connect(&current_workspace(), None, &cancel)?;
+    let mut rpc = connect(&current_workspace(), None, None, &cancel)?;
     let mut inventory = Inventory::default();
     let mut cursors = HashSet::new();
     let mut ids = HashSet::new();
@@ -234,12 +272,14 @@ pub(super) fn models() -> Result<ModelCatalog, String> {
     );
     std::fs::write(&patch, config_patch).map_err(|_| "无法写入 DeepSeek Harness 临时配置")?;
     let cancel = AtomicBool::new(false);
-    let mut rpc = connect(scratch.path(), Some(&patch), &cancel)?;
+    let mut rpc = connect(scratch.path(), Some(&patch), None, &cancel)?;
     let (id, state) = open_session(&mut rpc, scratch.path(), None, None, &cancel)?;
     let model_option = config(&state, "model").ok_or("DeepSeek Harness 未返回模型目录")?;
     let current = &model_option["currentValue"];
     let mut catalog = ModelCatalog {
         default_model: public_model_id(current),
+        permission_modes: permission_modes(),
+        default_permission_mode: Some(DEFAULT_PERMISSION_MODE),
         ..ModelCatalog::default()
     };
     let deadline = Instant::now() + Duration::from_secs(6);
@@ -316,7 +356,12 @@ pub(super) fn run(request: &TurnRequest, turn: &Turn<'_>) -> Result<(), String> 
         .as_ref()
         .map(crate::orchestration_bridge::McpBridge::new)
         .transpose()?;
-    let mut rpc = connect(&request.cwd, None, turn.cancel)?;
+    let mode = request
+        .options
+        .permission_mode
+        .as_deref()
+        .unwrap_or(DEFAULT_PERMISSION_MODE);
+    let mut rpc = connect(&request.cwd, None, Some(mode), turn.cancel)?;
     let (id, state) = open_session(
         &mut rpc,
         &request.cwd,
@@ -326,6 +371,9 @@ pub(super) fn run(request: &TurnRequest, turn: &Turn<'_>) -> Result<(), String> 
     )?;
 
     let outcome = (|| {
+        if let Some(choice) = permission_mode(mode) {
+            turn.send(Event::PermissionMode(choice));
+        }
         if let Some(model) = configure(&mut rpc, &id, state, &request.options, turn.cancel)? {
             turn.send(Event::Model(model.clone()));
             turn.send(Event::ReportedModel {
@@ -423,4 +471,20 @@ fn harness_tool_kind(update: &Value) -> std::borrow::Cow<'_, Value> {
     let mut value = update.clone();
     value["kind"] = json!(kind);
     std::borrow::Cow::Owned(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deepseek_permission_modes_expose_and_validate_dsh_presets() {
+        let modes = permission_modes();
+        let ids: Vec<_> = modes.iter().map(|mode| mode.id.as_str()).collect();
+        assert_eq!(ids, ["workspace-write", "danger-full-access", "read-only"]);
+        assert!(validate_permission_mode(Provider::DeepSeek, Some("workspace-write")).is_ok());
+        assert!(validate_permission_mode(Provider::DeepSeek, Some("danger-full-access")).is_ok());
+        assert!(validate_permission_mode(Provider::DeepSeek, Some("read-only")).is_ok());
+        assert!(validate_permission_mode(Provider::DeepSeek, Some("unknown")).is_err());
+    }
 }
