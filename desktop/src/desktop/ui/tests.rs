@@ -3769,6 +3769,35 @@ fn effort_wave_crest_y_stays_within_the_wave_bounds() {
 }
 
 #[test]
+fn new_session_project_name_appears_centered_below_the_greeting() {
+    let ctx = egui::Context::default();
+    setup(&ctx);
+    let home = HomePlayground::new(0);
+    let greeting = "想让什么跑起来？";
+    let project = "订单系统";
+    let draw = |project_name| {
+        ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.vertical_centered(|ui| home.show_greeting(ui, 0., greeting, project_name));
+            });
+        })
+    };
+    let text_position = |output: &egui::FullOutput, label| {
+        output.shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos),
+            _ => None,
+        })
+    };
+
+    let output = draw(Some(project));
+    let title = text_position(&output, greeting).unwrap();
+    let subtitle = text_position(&output, project).unwrap();
+    assert_eq!(subtitle.x, title.x);
+    assert!(subtitle.y > title.y);
+    assert!(text_position(&draw(None), project).is_none());
+}
+
+#[test]
 fn home_logo_click_advances_the_existing_greeting_cycle() {
     let mut view = View::new(Provider::Codex);
     let mut next = 0;

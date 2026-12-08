@@ -291,7 +291,13 @@ impl HomePlayground {
         Some((self.combo, if self.combo == 0 { 0.55 } else { 0.76 }))
     }
 
-    pub(super) fn show_greeting(&self, ui: &mut Ui, time: f64, greeting: &str) {
+    pub(super) fn show_greeting(
+        &self,
+        ui: &mut Ui,
+        time: f64,
+        greeting: &str,
+        project_name: Option<&str>,
+    ) {
         let language = Language::in_ui(ui);
         let palette = Palette::of(ui);
         let progress = self
@@ -309,6 +315,14 @@ impl HomePlayground {
             .halign(Align::Center)
             .wrap(),
         );
+        if let Some(name) = project_name {
+            ui.add_visible(
+                !self.active,
+                Label::new(RichText::new(name).size(14.).color(palette.muted))
+                    .halign(Align::Center)
+                    .truncate(),
+            );
+        }
         if let Some((combo, opacity)) = self.score(time) {
             let mut caption = language.format("连击 {count}", &[("count", &combo.to_string())]);
             if self.best > 0 {

@@ -1,17 +1,57 @@
 use super::*;
 
+#[derive(Default)]
+struct DraftProjectRoot;
+
+impl egui::cache::ComputerMut<&Path, PathBuf> for DraftProjectRoot {
+    fn compute(&mut self, folder: &Path) -> PathBuf {
+        crate::service::resolve_project_root(folder)
+    }
+}
+
+type DraftProjectRootCache = egui::cache::FrameCache<PathBuf, DraftProjectRoot>;
+
 impl Desktop {
     pub(super) fn new_session_welcome(&mut self, ui: &mut Ui) {
         let time = ui.input(|input| input.time);
         ui.vertical_centered(|ui| {
             self.home_logo(ui, time);
             ui.add_space(12.);
+            let greeting = self.view.welcome_greeting(&mut self.next_welcome_greeting);
             self.home_playground.show_greeting(
                 ui,
                 time,
-                self.view.welcome_greeting(&mut self.next_welcome_greeting),
+                greeting,
+                self.draft_project_name(ui.ctx()),
             );
         });
+    }
+
+    fn draft_project_name(&self, ctx: &egui::Context) -> Option<&str> {
+        let project = self
+            .view
+            .project_id
+            .as_deref()
+            .and_then(|id| self.project_by_id(id))
+            .or_else(|| {
+                self.projects
+                    .iter()
+                    .find(|project| project.root_path == self.folder)
+            });
+        if let Some(project) = project {
+            return Some(&project.name);
+        }
+        if self.remote.is_some() || !self.folder.is_absolute() || self.projects.is_empty() {
+            return None;
+        }
+
+        let root = ctx.memory_mut(|memory| {
+            memory.caches.cache::<DraftProjectRootCache>().get(self.folder.as_path())
+        });
+        self.projects
+            .iter()
+            .find(|project| project.root_path == root)
+            .map(|project| project.name.as_str())
     }
 
     pub(super) fn conversation(&mut self, ui: &mut Ui) {
@@ -1650,6 +1690,7 @@ fn render_work_step_details<'a>(
                 let line = step.text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
                 let open_id = ui.make_persistent_id(("work step open", &step.id));
                 let open = ui.data(|data| data.get_temp::<bool>(open_id)).unwrap_or(false);
+                let full_width = ui.available_width();
                 let row = ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.;
                     let (icon, _) = ui.allocate_exact_size(vec2(14., 18.), egui::Sense::hover());
@@ -1659,7 +1700,7 @@ fn render_work_step_details<'a>(
                         Icon::Terminal.paint(ui.painter(), icon.center(), color);
                     }
                     ui.scope(|ui| {
-                        ui.set_max_width((ui.available_width() - 22.).max(0.));
+                        ui.set_width((full_width - 14. - 8. - 24.).max(0.));
                         ui.add(
                             Label::new(RichText::new(line).monospace().size(12.5).color(color))
                                 .truncate()
@@ -1667,10 +1708,14 @@ fn render_work_step_details<'a>(
                         );
                     });
                 });
+                let row_rect = egui::Rect::from_min_size(
+                    row.response.rect.min,
+                    vec2(full_width, row.response.rect.height()),
+                );
                 let response = ui
-                    .interact(row.response.rect, open_id.with("click"), egui::Sense::click())
+                    .interact(row_rect, open_id.with("click"), egui::Sense::click())
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
-                let chevron = egui::pos2(row.response.rect.right() - 8., row.response.rect.center().y);
+                let chevron = egui::pos2(row_rect.right() - 8., row_rect.center().y);
                 let flip = if open { -1. } else { 1. };
                 ui.painter().add(egui::Shape::line(
                     [vec2(-3.5, -2.), vec2(0., 2.), vec2(3.5, -2.)]
