@@ -36,6 +36,21 @@ pub fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool, String> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|e| e.to_string())?;
+    let cols = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|e| e.to_string())?;
+    for c in cols {
+        if c.map_err(|e| e.to_string())? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl Store {
     pub fn open(dir: &Path) -> Result<Self, String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("无法创建编排数据目录：{e}"))?;
@@ -62,10 +77,45 @@ impl Store {
                revision INTEGER NOT NULL DEFAULT 1,
                consumer_generation INTEGER NOT NULL DEFAULT 0,
                origin_client_id TEXT,
+               team_id TEXT,
+               coordinator_conversation_id TEXT,
                created_at INTEGER NOT NULL,
                updated_at INTEGER NOT NULL
              );
              CREATE INDEX IF NOT EXISTS idx_runs_coord ON runs(coordinator_provider, coordinator_session_id);
+             CREATE TABLE IF NOT EXISTS teams (
+               id TEXT PRIMARY KEY,
+               name TEXT NOT NULL,
+               description TEXT NOT NULL DEFAULT '',
+               dispatch_mode TEXT NOT NULL DEFAULT 'confirm_before_dispatch',
+               default_workspace_policy TEXT NOT NULL DEFAULT 'shared',
+               watchdog_timeout_secs INTEGER NOT NULL DEFAULT 300,
+               created_at INTEGER NOT NULL,
+               updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS team_members (
+               id TEXT NOT NULL,
+               team_id TEXT NOT NULL,
+               name TEXT NOT NULL,
+               role_description TEXT NOT NULL DEFAULT '',
+               is_manager INTEGER NOT NULL DEFAULT 0,
+               provider TEXT NOT NULL,
+               model TEXT,
+               reasoning_effort TEXT,
+               permission_mode TEXT,
+               system_prompt TEXT NOT NULL DEFAULT '',
+               sort_order INTEGER NOT NULL DEFAULT 0,
+               PRIMARY KEY (team_id, id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_team_members_team ON team_members(team_id);
+             CREATE TABLE IF NOT EXISTS team_session_bindings (
+               provider TEXT NOT NULL,
+               session_id TEXT NOT NULL,
+               team_id TEXT NOT NULL,
+               bound_at INTEGER NOT NULL,
+               PRIMARY KEY (provider, session_id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_team_bindings_team ON team_session_bindings(team_id);
              CREATE TABLE IF NOT EXISTS tasks (
                id TEXT PRIMARY KEY,
                run_id TEXT NOT NULL,
@@ -142,6 +192,18 @@ impl Store {
                created_at INTEGER NOT NULL,
                answered_at INTEGER
              );
+             CREATE TABLE IF NOT EXISTS dispatch_plans (
+               id TEXT PRIMARY KEY,
+               run_id TEXT NOT NULL,
+               team_id TEXT NOT NULL,
+               summary TEXT NOT NULL DEFAULT '',
+               items_json TEXT NOT NULL DEFAULT '[]',
+               status TEXT NOT NULL,
+               feedback TEXT,
+               created_at INTEGER NOT NULL,
+               updated_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_plans_run ON dispatch_plans(run_id, status);
              CREATE TABLE IF NOT EXISTS mutation_receipts (
                request_id TEXT PRIMARY KEY,
                method TEXT NOT NULL,
@@ -152,8 +214,56 @@ impl Store {
         )
         .map_err(|e| format!("无法初始化编排数据库表：{e}"))?;
         let mut store = Self { conn };
+        store.migrate_columns()?;
         store.reconcile_on_startup()?;
         Ok(store)
+    }
+
+    /// Idempotent column migrations for databases created before a schema was extended.
+    fn migrate_columns(&mut self) -> Result<(), String> {
+        let run_cols: &[(&str, &str)] = &[
+            ("team_id", "TEXT"),
+            ("coordinator_conversation_id", "TEXT"),
+        ];
+        for (column, ty) in run_cols {
+            if !column_exists(&self.conn, "runs", column)? {
+                self.conn
+                    .execute_batch(&format!("ALTER TABLE runs ADD COLUMN {column} {ty};"))
+                    .map_err(|e| format!("无法为 runs 表补充 {column} 列：{e}"))?;
+            }
+        }
+        self.conn
+            .execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_runs_conversation
+                 ON runs(coordinator_provider, coordinator_conversation_id);",
+            )
+            .map_err(|e| format!("无法为 runs 表建立会话索引：{e}"))?;
+        let dispatch_cols: &[(&str, &str)] = &[
+            ("member_id", "TEXT"),
+            ("member_name", "TEXT"),
+            ("wave_id", "TEXT"),
+            ("rework_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("last_activity_at", "INTEGER"),
+        ];
+        for (column, ty) in dispatch_cols {
+            if !column_exists(&self.conn, "dispatches", column)? {
+                self.conn
+                    .execute_batch(&format!("ALTER TABLE dispatches ADD COLUMN {column} {ty};"))
+                    .map_err(|e| format!("无法为 dispatches 表补充 {column} 列：{e}"))?;
+            }
+        }
+        let task_cols: &[(&str, &str)] = &[
+            ("member_id", "TEXT"),
+            ("workspace_policy", "TEXT"),
+        ];
+        for (column, ty) in task_cols {
+            if !column_exists(&self.conn, "tasks", column)? {
+                self.conn
+                    .execute_batch(&format!("ALTER TABLE tasks ADD COLUMN {column} {ty};"))
+                    .map_err(|e| format!("无法为 tasks 表补充 {column} 列：{e}"))?;
+            }
+        }
+        Ok(())
     }
 
     fn reconcile_on_startup(&mut self) -> Result<(), String> {
@@ -253,8 +363,9 @@ impl Store {
                     id, objective, coordinator_provider, coordinator_session_id,
                     coordinator_run_id, coordinator_model, coordinator_reasoning_effort,
                     coordinator_permission_mode, cwd, status, revision,
-                    consumer_generation, origin_client_id, created_at, updated_at
-                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)
+                    consumer_generation, origin_client_id, team_id,
+                    coordinator_conversation_id, created_at, updated_at
+                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
                  ON CONFLICT(id) DO UPDATE SET
                     objective = excluded.objective,
                     coordinator_session_id = excluded.coordinator_session_id,
@@ -266,6 +377,8 @@ impl Store {
                     status = excluded.status,
                     revision = excluded.revision,
                     consumer_generation = excluded.consumer_generation,
+                    team_id = excluded.team_id,
+                    coordinator_conversation_id = excluded.coordinator_conversation_id,
                     updated_at = excluded.updated_at",
                 params![
                     run.id,
@@ -281,6 +394,8 @@ impl Store {
                     run.revision as i64,
                     run.consumer_generation as i64,
                     run.origin_client_id,
+                    run.team_id,
+                    run.coordinator_conversation_id,
                     run.created_at,
                     run.updated_at,
                 ],
@@ -295,7 +410,8 @@ impl Store {
                 "SELECT id, objective, coordinator_provider, coordinator_session_id,
                         coordinator_run_id, coordinator_model, coordinator_reasoning_effort,
                         coordinator_permission_mode, cwd, status, revision,
-                        consumer_generation, origin_client_id, created_at, updated_at
+                        consumer_generation, origin_client_id, created_at, updated_at, team_id,
+                        coordinator_conversation_id
                  FROM runs WHERE id = ?1",
                 params![id],
                 row_to_run,
@@ -314,11 +430,34 @@ impl Store {
                 "SELECT id, objective, coordinator_provider, coordinator_session_id,
                         coordinator_run_id, coordinator_model, coordinator_reasoning_effort,
                         coordinator_permission_mode, cwd, status, revision,
-                        consumer_generation, origin_client_id, created_at, updated_at
+                        consumer_generation, origin_client_id, created_at, updated_at, team_id,
+                        coordinator_conversation_id
                  FROM runs
                  WHERE coordinator_provider = ?1 AND coordinator_session_id = ?2
                  ORDER BY updated_at DESC LIMIT 1",
                 params![provider_str(provider), session_id],
+                row_to_run,
+            )
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn find_run_by_conversation(
+        &self,
+        provider: Provider,
+        conversation_id: &str,
+    ) -> Result<Option<OrchestrationRun>, String> {
+        self.conn
+            .query_row(
+                "SELECT id, objective, coordinator_provider, coordinator_session_id,
+                        coordinator_run_id, coordinator_model, coordinator_reasoning_effort,
+                        coordinator_permission_mode, cwd, status, revision,
+                        consumer_generation, origin_client_id, created_at, updated_at, team_id,
+                        coordinator_conversation_id
+                 FROM runs
+                 WHERE coordinator_provider = ?1 AND coordinator_conversation_id = ?2
+                 ORDER BY updated_at DESC LIMIT 1",
+                params![provider_str(provider), conversation_id],
                 row_to_run,
             )
             .optional()
@@ -332,7 +471,8 @@ impl Store {
                 "SELECT id, objective, coordinator_provider, coordinator_session_id,
                         coordinator_run_id, coordinator_model, coordinator_reasoning_effort,
                         coordinator_permission_mode, cwd, status, revision,
-                        consumer_generation, origin_client_id, created_at, updated_at
+                        consumer_generation, origin_client_id, created_at, updated_at, team_id,
+                        coordinator_conversation_id
                  FROM runs ORDER BY updated_at DESC LIMIT ?1",
             )
             .map_err(|e| e.to_string())?;
@@ -356,15 +496,17 @@ impl Store {
         let deps_json = serde_json::to_string(&task.deps).map_err(|e| e.to_string())?;
         self.conn
             .execute(
-                "INSERT INTO tasks(id, run_id, parent_task_id, title, spec, deps_json, status, result_summary, created_at, completed_at)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+                "INSERT INTO tasks(id, run_id, parent_task_id, title, spec, deps_json, status, result_summary, created_at, completed_at, member_id, workspace_policy)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
                  ON CONFLICT(id) DO UPDATE SET
                     title = excluded.title,
                     spec = excluded.spec,
                     deps_json = excluded.deps_json,
                     status = excluded.status,
                     result_summary = excluded.result_summary,
-                    completed_at = excluded.completed_at",
+                    completed_at = excluded.completed_at,
+                    member_id = excluded.member_id,
+                    workspace_policy = excluded.workspace_policy",
                 params![
                     task.id,
                     task.run_id,
@@ -376,6 +518,8 @@ impl Store {
                     task.result_summary,
                     task.created_at,
                     task.completed_at,
+                    task.member_id,
+                    task.workspace_policy.map(workspace_policy_str),
                 ],
             )
             .map_err(|e| e.to_string())?;
@@ -385,7 +529,7 @@ impl Store {
     pub fn get_task(&self, id: &str) -> Result<Option<TaskNode>, String> {
         self.conn
             .query_row(
-                "SELECT id, run_id, parent_task_id, title, spec, deps_json, status, result_summary, created_at, completed_at
+                "SELECT id, run_id, parent_task_id, title, spec, deps_json, status, result_summary, created_at, completed_at, member_id, workspace_policy
                  FROM tasks WHERE id = ?1",
                 params![id],
                 row_to_task,
@@ -398,7 +542,7 @@ impl Store {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, run_id, parent_task_id, title, spec, deps_json, status, result_summary, created_at, completed_at
+                "SELECT id, run_id, parent_task_id, title, spec, deps_json, status, result_summary, created_at, completed_at, member_id, workspace_policy
                  FROM tasks WHERE run_id = ?1 ORDER BY created_at ASC",
             )
             .map_err(|e| e.to_string())?;
@@ -451,13 +595,22 @@ impl Store {
                     worker_session_id, worker_run_id, status, outcome, summary, files_modified_json,
                     output, error, reported_model, progress_note, progress_updated_at,
                     approval_json, question_json, retry_of_dispatch_id, failure_count, depth,
-                    keep_open, cleared, origin_client_id, created_at, updated_at, ended_at
+                    keep_open, cleared, origin_client_id, created_at, updated_at, ended_at,
+                    member_id, member_name, wave_id, rework_count, last_activity_at
                  ) VALUES(
                     ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,
-                    ?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35
+                    ?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,
+                    ?36,?37,?38,?39,?40
                  )
                  ON CONFLICT(id) DO UPDATE SET
                     title = excluded.title,
+                    task_id = excluded.task_id,
+                    spec = excluded.spec,
+                    provider = excluded.provider,
+                    model = excluded.model,
+                    reasoning_effort = excluded.reasoning_effort,
+                    permission_mode = excluded.permission_mode,
+                    worktree_mode = excluded.worktree_mode,
                     worktree_path = excluded.worktree_path,
                     worktree_branch = excluded.worktree_branch,
                     base_commit = excluded.base_commit,
@@ -478,7 +631,12 @@ impl Store {
                     keep_open = excluded.keep_open,
                     cleared = excluded.cleared,
                     updated_at = excluded.updated_at,
-                    ended_at = excluded.ended_at",
+                    ended_at = excluded.ended_at,
+                    member_id = excluded.member_id,
+                    member_name = excluded.member_name,
+                    wave_id = excluded.wave_id,
+                    rework_count = excluded.rework_count,
+                    last_activity_at = excluded.last_activity_at",
                 params![
                     d.id,
                     d.run_id,
@@ -515,6 +673,11 @@ impl Store {
                     d.created_at,
                     d.updated_at,
                     d.ended_at,
+                    d.member_id,
+                    d.member_name,
+                    d.wave_id,
+                    d.rework_count as i64,
+                    d.last_activity_at,
                 ],
             )
             .map_err(|e| e.to_string())?;
@@ -529,7 +692,8 @@ impl Store {
                         worker_session_id, worker_run_id, status, outcome, summary, files_modified_json,
                         output, error, reported_model, progress_note, progress_updated_at,
                         approval_json, question_json, retry_of_dispatch_id, failure_count, depth,
-                        keep_open, cleared, origin_client_id, created_at, updated_at, ended_at
+                        keep_open, cleared, origin_client_id, created_at, updated_at, ended_at,
+                        member_id, member_name, wave_id, rework_count, last_activity_at
                  FROM dispatches WHERE id = ?1",
                 params![id],
                 row_to_dispatch,
@@ -547,7 +711,8 @@ impl Store {
                         worker_session_id, worker_run_id, status, outcome, summary, files_modified_json,
                         output, error, reported_model, progress_note, progress_updated_at,
                         approval_json, question_json, retry_of_dispatch_id, failure_count, depth,
-                        keep_open, cleared, origin_client_id, created_at, updated_at, ended_at
+                        keep_open, cleared, origin_client_id, created_at, updated_at, ended_at,
+                        member_id, member_name, wave_id, rework_count, last_activity_at
                  FROM dispatches WHERE run_id = ?1 ORDER BY created_at ASC",
             )
             .map_err(|e| e.to_string())?;
@@ -569,11 +734,36 @@ impl Store {
                         worker_session_id, worker_run_id, status, outcome, summary, files_modified_json,
                         output, error, reported_model, progress_note, progress_updated_at,
                         approval_json, question_json, retry_of_dispatch_id, failure_count, depth,
-                        keep_open, cleared, origin_client_id, created_at, updated_at, ended_at
+                        keep_open, cleared, origin_client_id, created_at, updated_at, ended_at,
+                        member_id, member_name, wave_id, rework_count, last_activity_at
                  FROM dispatches
                  WHERE provider = ?1 AND worker_session_id = ?2
                  ORDER BY updated_at DESC LIMIT 1",
                 params![provider_str(provider), session_id],
+                row_to_dispatch,
+            )
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn find_dispatch_by_member(
+        &self,
+        run_id: &str,
+        member_id: &str,
+    ) -> Result<Option<WorkerDispatch>, String> {
+        self.conn
+            .query_row(
+                "SELECT id, run_id, task_id, title, spec, provider, model, reasoning_effort,
+                        permission_mode, worktree_mode, worktree_path, worktree_branch, base_commit,
+                        worker_session_id, worker_run_id, status, outcome, summary, files_modified_json,
+                        output, error, reported_model, progress_note, progress_updated_at,
+                        approval_json, question_json, retry_of_dispatch_id, failure_count, depth,
+                        keep_open, cleared, origin_client_id, created_at, updated_at, ended_at,
+                        member_id, member_name, wave_id, rework_count, last_activity_at
+                 FROM dispatches
+                 WHERE run_id = ?1 AND member_id = ?2
+                 ORDER BY updated_at DESC LIMIT 1",
+                params![run_id, member_id],
                 row_to_dispatch,
             )
             .optional()
@@ -654,7 +844,7 @@ impl Store {
                  FROM messages
                  WHERE to_actor = 'coordinator'
                    AND delivered_at IS NULL
-                   AND msg_type IN ('worker_done', 'question', 'escalation')
+                   AND msg_type IN ('worker_done', 'question', 'escalation', 'plan_rejected', 'watchdog_alert', 'user_intervention')
                  ORDER BY created_at ASC",
             )
             .map_err(|e| e.to_string())?;
@@ -739,12 +929,19 @@ impl Store {
             .into_iter()
             .filter(|q| q.status == "pending")
             .collect();
+        let team = run
+            .team_id
+            .as_deref()
+            .and_then(|tid| self.get_team(tid).ok().flatten());
+        let pending_plan = self.latest_pending_plan_for_run(run_id)?;
         Ok(Some(RunSnapshot {
             run,
             tasks,
             dispatches,
             messages,
             pending_questions,
+            team,
+            pending_plan,
         }))
     }
 
@@ -760,16 +957,313 @@ impl Store {
                 .into_iter()
                 .filter(|q| q.status == "pending")
                 .collect();
+            let team = run
+                .team_id
+                .as_deref()
+                .and_then(|tid| self.get_team(tid).ok().flatten());
+            let pending_plan = self.latest_pending_plan_for_run(&run.id)?;
             out.push(RunSnapshot {
                 run,
                 tasks,
                 dispatches,
                 messages,
                 pending_questions,
+                team,
+                pending_plan,
             });
         }
         Ok(out)
     }
+
+    pub fn list_teams(&self) -> Result<Vec<TeamPreset>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, name, description, dispatch_mode, default_workspace_policy,
+                        watchdog_timeout_secs, created_at, updated_at
+                 FROM teams ORDER BY created_at ASC, id ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let teams = stmt
+            .query_map([], row_to_team)
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for team in teams {
+            let mut team = team.map_err(|e| e.to_string())?;
+            team.members = self.list_team_members(&team.id)?;
+            out.push(team);
+        }
+        Ok(out)
+    }
+
+    pub fn get_team(&self, team_id: &str) -> Result<Option<TeamPreset>, String> {
+        let team = self
+            .conn
+            .query_row(
+                "SELECT id, name, description, dispatch_mode, default_workspace_policy,
+                        watchdog_timeout_secs, created_at, updated_at
+                 FROM teams WHERE id = ?1",
+                params![team_id],
+                row_to_team,
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        match team {
+            Some(mut t) => {
+                t.members = self.list_team_members(team_id)?;
+                Ok(Some(t))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn list_team_members(&self, team_id: &str) -> Result<Vec<TeamMemberPreset>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, name, role_description, is_manager, provider, model,
+                        reasoning_effort, permission_mode, system_prompt, sort_order
+                 FROM team_members WHERE team_id = ?1 ORDER BY sort_order ASC, id ASC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![team_id], row_to_member)
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn save_team(&self, team: &TeamPreset) -> Result<TeamPreset, String> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO teams(id, name, description, dispatch_mode, default_workspace_policy,
+                               watchdog_timeout_secs, created_at, updated_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                description = excluded.description,
+                dispatch_mode = excluded.dispatch_mode,
+                default_workspace_policy = excluded.default_workspace_policy,
+                watchdog_timeout_secs = excluded.watchdog_timeout_secs,
+                updated_at = excluded.updated_at",
+            params![
+                team.id,
+                team.name,
+                team.description,
+                dispatch_mode_str(team.dispatch_mode),
+                workspace_policy_str(team.default_workspace_policy),
+                team.watchdog_timeout_secs as i64,
+                team.created_at,
+                team.updated_at,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+
+        tx.execute("DELETE FROM team_members WHERE team_id = ?1", params![team.id])
+            .map_err(|e| e.to_string())?;
+        for m in &team.members {
+            tx.execute(
+                "INSERT INTO team_members(id, team_id, name, role_description, is_manager,
+                                          provider, model, reasoning_effort, permission_mode,
+                                          system_prompt, sort_order)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                params![
+                    m.id,
+                    team.id,
+                    m.name,
+                    m.role_description,
+                    i64::from(m.is_manager),
+                    provider_str(m.provider),
+                    m.model,
+                    m.reasoning_effort,
+                    m.permission_mode,
+                    m.system_prompt,
+                    m.sort_order as i64,
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(team.clone())
+    }
+
+    pub fn delete_team(&self, team_id: &str) -> Result<bool, String> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM team_members WHERE team_id = ?1", params![team_id])
+            .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM team_session_bindings WHERE team_id = ?1",
+            params![team_id],
+        )
+        .map_err(|e| e.to_string())?;
+        let deleted = tx
+            .execute("DELETE FROM teams WHERE id = ?1", params![team_id])
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(deleted > 0)
+    }
+
+    pub fn bind_session_team(
+        &self,
+        binding: &TeamSessionBinding,
+    ) -> Result<TeamSessionBinding, String> {
+        self.conn
+            .execute(
+                "INSERT INTO team_session_bindings(provider, session_id, team_id, bound_at)
+                 VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(provider, session_id) DO UPDATE SET
+                    team_id = excluded.team_id,
+                    bound_at = excluded.bound_at",
+                params![
+                    provider_str(binding.provider),
+                    binding.session_id,
+                    binding.team_id,
+                    binding.bound_at,
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(binding.clone())
+    }
+
+    pub fn unbind_session_team(&self, provider: Provider, session_id: &str) -> Result<bool, String> {
+        let n = self
+            .conn
+            .execute(
+                "DELETE FROM team_session_bindings WHERE provider = ?1 AND session_id = ?2",
+                params![provider_str(provider), session_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(n > 0)
+    }
+
+    pub fn get_session_team_binding(
+        &self,
+        provider: Provider,
+        session_id: &str,
+    ) -> Result<Option<TeamSessionBinding>, String> {
+        self.conn
+            .query_row(
+                "SELECT provider, session_id, team_id, bound_at
+                 FROM team_session_bindings WHERE provider = ?1 AND session_id = ?2",
+                params![provider_str(provider), session_id],
+                row_to_binding,
+            )
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn list_session_team_bindings(&self) -> Result<Vec<TeamSessionBinding>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT provider, session_id, team_id, bound_at
+                 FROM team_session_bindings ORDER BY bound_at DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], row_to_binding)
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
+
+    pub fn upsert_plan(&self, plan: &DispatchPlan) -> Result<(), String> {
+        let items_json = serde_json::to_string(&plan.items).map_err(|e| e.to_string())?;
+        self.conn
+            .execute(
+                "INSERT INTO dispatch_plans(id, run_id, team_id, summary, items_json, status, feedback, created_at, updated_at)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+                 ON CONFLICT(id) DO UPDATE SET
+                    summary = excluded.summary,
+                    items_json = excluded.items_json,
+                    status = excluded.status,
+                    feedback = excluded.feedback,
+                    updated_at = excluded.updated_at",
+                params![
+                    plan.id,
+                    plan.run_id,
+                    plan.team_id,
+                    plan.summary,
+                    items_json,
+                    plan.status,
+                    plan.feedback,
+                    plan.created_at,
+                    plan.updated_at,
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn get_plan(&self, id: &str) -> Result<Option<DispatchPlan>, String> {
+        self.conn
+            .query_row(
+                "SELECT id, run_id, team_id, summary, items_json, status, feedback, created_at, updated_at
+                 FROM dispatch_plans WHERE id = ?1",
+                params![id],
+                row_to_plan,
+            )
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn latest_pending_plan_for_run(&self, run_id: &str) -> Result<Option<DispatchPlan>, String> {
+        self.conn
+            .query_row(
+                "SELECT id, run_id, team_id, summary, items_json, status, feedback, created_at, updated_at
+                 FROM dispatch_plans WHERE run_id = ?1 AND status = 'pending'
+                 ORDER BY updated_at DESC LIMIT 1",
+                params![run_id],
+                row_to_plan,
+            )
+            .optional()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn has_approved_plan_for_run(&self, run_id: &str) -> Result<bool, String> {
+        let exists: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM dispatch_plans WHERE run_id = ?1 AND status = 'approved' LIMIT 1",
+                params![run_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        Ok(exists.is_some())
+    }
+
+    /// Mark any `pending` plans for a run as `superseded`.
+    pub fn supersede_pending_plans(&self, run_id: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE dispatch_plans SET status = 'superseded', updated_at = ?2
+                 WHERE run_id = ?1 AND status = 'pending'",
+                params![run_id, now_unix()],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+fn row_to_plan(r: &rusqlite::Row<'_>) -> rusqlite::Result<DispatchPlan> {
+    let items_json: String = r.get(4)?;
+    let items: Vec<DispatchPlanItem> = serde_json::from_str(&items_json).unwrap_or_default();
+    Ok(DispatchPlan {
+        id: r.get(0)?,
+        run_id: r.get(1)?,
+        team_id: r.get(2)?,
+        summary: r.get(3)?,
+        items,
+        status: r.get(5)?,
+        feedback: r.get(6)?,
+        created_at: r.get(7)?,
+        updated_at: r.get(8)?,
+    })
 }
 
 fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<OrchestrationRun> {
@@ -789,6 +1283,8 @@ fn row_to_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<OrchestrationRun> {
         origin_client_id: r.get(12)?,
         created_at: r.get(13)?,
         updated_at: r.get(14)?,
+        team_id: r.get(15)?,
+        coordinator_conversation_id: r.get(16)?,
     })
 }
 
@@ -806,6 +1302,11 @@ fn row_to_task(r: &rusqlite::Row<'_>) -> rusqlite::Result<TaskNode> {
         result_summary: r.get(7)?,
         created_at: r.get(8)?,
         completed_at: r.get(9)?,
+        member_id: r.get(10)?,
+        workspace_policy: r
+            .get::<_, Option<String>>(11)?
+            .as_deref()
+            .map(parse_workspace_policy),
     })
 }
 
@@ -849,6 +1350,11 @@ fn row_to_dispatch(r: &rusqlite::Row<'_>) -> rusqlite::Result<WorkerDispatch> {
         created_at: r.get(32)?,
         updated_at: r.get(33)?,
         ended_at: r.get(34)?,
+        member_id: r.get(35)?,
+        member_name: r.get(36)?,
+        wave_id: r.get(37)?,
+        rework_count: r.get::<_, i64>(38)? as u32,
+        last_activity_at: r.get(39)?,
     })
 }
 
@@ -878,5 +1384,71 @@ fn row_to_question(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingQuestion> {
         answer_body: r.get(5)?,
         created_at: r.get(6)?,
         answered_at: r.get(7)?,
+    })
+}
+
+fn dispatch_mode_str(mode: DispatchMode) -> &'static str {
+    match mode {
+        DispatchMode::ConfirmBeforeDispatch => "confirm_before_dispatch",
+        DispatchMode::AutoDispatch => "auto_dispatch",
+    }
+}
+
+fn parse_dispatch_mode(s: &str) -> DispatchMode {
+    match s {
+        "auto_dispatch" => DispatchMode::AutoDispatch,
+        _ => DispatchMode::ConfirmBeforeDispatch,
+    }
+}
+
+fn workspace_policy_str(policy: WorkspacePolicy) -> &'static str {
+    match policy {
+        WorkspacePolicy::Shared => "shared",
+        WorkspacePolicy::Worktree => "worktree",
+    }
+}
+
+fn parse_workspace_policy(s: &str) -> WorkspacePolicy {
+    match s {
+        "worktree" => WorkspacePolicy::Worktree,
+        _ => WorkspacePolicy::Shared,
+    }
+}
+
+fn row_to_team(r: &rusqlite::Row<'_>) -> rusqlite::Result<TeamPreset> {
+    Ok(TeamPreset {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        description: r.get(2)?,
+        dispatch_mode: parse_dispatch_mode(&r.get::<_, String>(3)?),
+        default_workspace_policy: parse_workspace_policy(&r.get::<_, String>(4)?),
+        watchdog_timeout_secs: r.get::<_, i64>(5)? as u64,
+        created_at: r.get(6)?,
+        updated_at: r.get(7)?,
+        members: Vec::new(),
+    })
+}
+
+fn row_to_member(r: &rusqlite::Row<'_>) -> rusqlite::Result<TeamMemberPreset> {
+    Ok(TeamMemberPreset {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        role_description: r.get(2)?,
+        is_manager: r.get::<_, i64>(3)? != 0,
+        provider: parse_provider(&r.get::<_, String>(4)?),
+        model: r.get(5)?,
+        reasoning_effort: r.get(6)?,
+        permission_mode: r.get(7)?,
+        system_prompt: r.get(8)?,
+        sort_order: r.get::<_, i64>(9)? as i32,
+    })
+}
+
+fn row_to_binding(r: &rusqlite::Row<'_>) -> rusqlite::Result<TeamSessionBinding> {
+    Ok(TeamSessionBinding {
+        provider: parse_provider(&r.get::<_, String>(0)?),
+        session_id: r.get(1)?,
+        team_id: r.get(2)?,
+        bound_at: r.get(3)?,
     })
 }

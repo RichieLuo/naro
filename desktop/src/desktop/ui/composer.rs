@@ -7,15 +7,19 @@ use super::model_picker::{
     ModelPicker, ModelPickerChange, ModelPickerMode, model_row,
 };
 use super::*;
+use crate::desktop::team_workspace::TeamTabId;
 
 impl Desktop {
     pub(super) fn composer(&mut self, ui: &mut Ui, ctx: &egui::Context, editor_max_height: f32) {
         let palette = Palette::of(ui);
         let language = Language::in_ui(ui);
         let editor_id = ui.make_persistent_id(("prompt", self.epoch));
+        let member_focused = self.focused_member_dispatch_id();
         self.composer_focus = Some(editor_id);
-        self.follow_up_queue(ui);
-        self.composer_agents(ui);
+        if member_focused.is_none() {
+            self.follow_up_queue(ui);
+            self.composer_agents(ui);
+        }
         // Smart Teams / Orchestration banner hidden in this version.
         if self.restore_composer_focus
             && self.action_dialog.is_none()
@@ -58,8 +62,31 @@ impl Desktop {
             .corner_radius(14)
             .stroke(Stroke::new(1., palette.composer_border));
         frame.show(ui, |ui| {
-            let busy = self.view.busy();
-            let running = self.view.run.is_some();
+            let member_running = member_focused.as_deref().is_some_and(|id| {
+                self.team_workspace
+                    .members
+                    .get(id)
+                    .is_some_and(|member| member.live_run_id().is_some())
+            });
+            let member_pending = member_focused.as_deref().is_some_and(|id| {
+                self.team_workspace
+                    .members
+                    .get(id)
+                    .is_some_and(|member| member.pending_send)
+            });
+            let busy = if member_focused.is_some() {
+                member_pending
+            } else {
+                self.view.busy()
+            };
+            let running = if member_focused.is_some() {
+                member_running
+            } else {
+                self.view.run.is_some()
+            };
+            if let Some(dispatch_id) = member_focused.as_deref() {
+                self.member_composer_hint(ui, dispatch_id);
+            }
             if self.view.editing_withdrawn || !self.view.other_drafts.is_empty() {
                 ui.horizontal(|ui| {
                     if self.view.editing_withdrawn {
@@ -108,23 +135,51 @@ impl Desktop {
                             self.home_playground.dismiss();
                             self.choose_draft_directory();
                         }
-                        self.permission_settings(ui, busy);
-                        self.composer_routing_indicator(ui);
+                        if let Some(dispatch_id) = member_focused.as_deref() {
+                            self.member_permission_settings(ui, dispatch_id);
+                        } else {
+                            self.permission_settings(ui, busy);
+                        }
+                        if member_focused.is_none() {
+                            self.composer_routing_indicator(ui);
+                        }
                         // Smart Teams / Orchestration button hidden in this version.
                     });
 
                     let has_draft = self.view.has_draft();
-                    let ready = !self.view.pending()
-                        && !self.native_pending()
+                    let member_has_target = member_focused.as_deref().is_some_and(|id| {
+                        self.team_workspace
+                            .members
+                            .get(id)
+                            .is_some_and(|member| member.conversation_id.is_some())
+                    });
+                    let ready = !self.native_pending()
                         && !self.view.stopping
                         && !self.permission_pending
                         && !self.run_command_pending
                         && self.remote_error.is_none()
                         && !self.view.ime_composing
                         && has_draft
-                        && (running || self.view.id.is_some() || self.view.is_new() || self.has_working_directory());
+                        && if member_focused.is_some() {
+                            !member_pending && (member_running || member_has_target)
+                        } else {
+                            !self.view.pending()
+                                && (running || self.view.id.is_some() || self.view.is_new() || self.has_working_directory())
+                        };
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if running && !has_draft && !self.view.pending() {
+                        if member_focused.is_some() {
+                            if member_running && !has_draft && !member_pending {
+                                self.compose_member_stop(ui, member_focused.as_deref().unwrap());
+                            } else {
+                                self.compose_member_send(
+                                    ui,
+                                    ctx,
+                                    ready,
+                                    send_shortcut,
+                                    member_focused.as_deref().unwrap(),
+                                );
+                            }
+                        } else if running && !has_draft && !self.view.pending() {
                             self.compose_stop(ui);
                         } else {
                             self.compose_send(ui, ctx, ready, send_shortcut);
@@ -133,7 +188,13 @@ impl Desktop {
                         ui.allocate_ui_with_layout(
                             vec2(model_width, 34.),
                             Layout::right_to_left(Align::Center),
-                            |ui| self.model_settings(ui, ctx),
+                            |ui| {
+                                if let Some(dispatch_id) = member_focused.as_deref() {
+                                    self.member_model_settings(ui, ctx, dispatch_id);
+                                } else {
+                                    self.model_settings(ui, ctx);
+                                }
+                            },
                         );
                     });
                 },
@@ -396,6 +457,264 @@ impl Desktop {
             && let Some(id) = &self.view.run
         {
             self.run_command(ui.ctx(), id.clone(), RunCommand::Stop);
+        }
+    }
+
+    fn member_composer_hint(&mut self, ui: &mut Ui, dispatch_id: &str) {
+        let palette = Palette::of(ui);
+        let language = Language::in_ui(ui);
+        let Some(name) = self
+            .team_workspace
+            .members
+            .get(dispatch_id)
+            .map(|member| member.member_name.clone())
+        else {
+            return;
+        };
+        let mut back = false;
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(language.format(
+                    "正在对「{name}」发言 · 完成后自动汇报主管",
+                    &[("name", &name)],
+                ))
+                .size(11.5)
+                .color(palette.muted),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.add(Button::new(language.text("切回主管")).small()).clicked() {
+                    back = true;
+                }
+            });
+        });
+        if back {
+            self.team_workspace.focus(TeamTabId::Manager);
+            ui.ctx().request_repaint();
+        }
+        ui.add_space(2.);
+    }
+
+    pub(super) fn compose_member_send(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &egui::Context,
+        ready: bool,
+        send_shortcut: bool,
+        dispatch_id: &str,
+    ) {
+        let palette = Palette::of(ui);
+        let language = Language::in_ui(ui);
+        let pending = self
+            .team_workspace
+            .members
+            .get(dispatch_id)
+            .is_some_and(|member| member.pending_send);
+        let label = if pending {
+            language.text("发送中")
+        } else {
+            language.text("发送")
+        };
+        let ready_t = ctx.animate_bool_with_time(ui.id().with("member_send_ready"), ready, 0.14);
+        let fill = lerp_color(palette.send_disabled, palette.composer_text, ready_t);
+        let text = lerp_color(palette.send_disabled_text, palette.paper, ready_t);
+        let action = solid(ui, fill, palette.send_hover, |ui| {
+            ui.visuals_mut().disabled_alpha = 1.;
+            ui.add_enabled_ui(ready, |ui| {
+                let button = Icon::Send
+                    .label(RichText::new(label).color(text))
+                    .min_size(vec2(84., 34.))
+                    .atom_ui(ui);
+                Icon::Send.paint_in(ui, &button, text);
+                button.response
+            })
+            .inner
+        });
+        if action
+            .on_hover_text(language.text("Enter 发送 · Shift+Enter 换行"))
+            .clicked()
+            || (send_shortcut && ready)
+        {
+            self.home_playground.dismiss();
+            self.send_to_team_member(ctx, dispatch_id.to_owned());
+        }
+    }
+
+    pub(super) fn compose_member_stop(&mut self, ui: &mut Ui, dispatch_id: &str) {
+        let palette = Palette::of(ui);
+        let language = Language::in_ui(ui);
+        let label = language.text("停止");
+        let action = solid(ui, palette.danger_surface, palette.danger_hover, |ui| {
+            ui.add_enabled_ui(!self.run_command_pending, |ui| {
+                let button = Icon::Stop
+                    .label(RichText::new(label).color(palette.danger))
+                    .min_size(vec2(84., 34.))
+                    .atom_ui(ui);
+                Icon::Stop.paint_in(ui, &button, palette.danger);
+                button.response
+            })
+            .inner
+        });
+        if action.clicked() {
+            self.stop_team_member(ui.ctx(), dispatch_id);
+        }
+    }
+
+    pub(super) fn member_model_settings(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &egui::Context,
+        dispatch_id: &str,
+    ) {
+        let (provider, model_id, reasoning_effort, fast_mode) = {
+            let Some(member) = self.team_workspace.members.get(dispatch_id) else {
+                return;
+            };
+            (
+                member.provider,
+                member.selection.model.clone(),
+                member.selection.reasoning_effort.clone(),
+                member.selection.fast_mode,
+            )
+        };
+        let catalog = self.models.get(&provider);
+        let catalog_entry = self.model_catalog_entry(provider);
+        let available_providers = [provider];
+        let picker = ModelPicker {
+            provider,
+            available_providers: &available_providers,
+            catalog,
+            catalog_entry,
+            model: model_id.as_deref(),
+            reasoning_effort: reasoning_effort.as_deref(),
+            fast_mode,
+            needs_reselect: None,
+            mode: ModelPickerMode::Conversation {
+                show_effort_text: self.show_effort_text,
+            },
+        }
+        .show(ui);
+        if let Some(change) = picker.change {
+            if let Some(member) = self.team_workspace.members.get_mut(dispatch_id) {
+                member.user_model_overridden = true;
+                match change {
+                    ModelPickerChange::Provider(next) => {
+                        member.provider = next;
+                        member.selection = ModelSelection::default();
+                    }
+                    ModelPickerChange::Model {
+                        id,
+                        retained_effort,
+                    } => {
+                        member.selection.model = id;
+                        member.selection.reasoning_effort = retained_effort;
+                        member.selection.fast_mode = None;
+                    }
+                    ModelPickerChange::Effort { model, effort } => {
+                        member.selection.model = Some(model);
+                        member.selection.reasoning_effort = effort;
+                    }
+                    ModelPickerChange::Speed { model, fast } => {
+                        member.selection.model = Some(model);
+                        member.selection.fast_mode = Some(fast);
+                    }
+                }
+            }
+        }
+        if picker.opened || picker.refresh {
+            self.load_models(ctx, provider, picker.refresh);
+        }
+    }
+
+    pub(super) fn member_permission_settings(&mut self, ui: &mut Ui, dispatch_id: &str) {
+        let palette = Palette::of(ui);
+        let language = Language::in_ui(ui);
+        let (provider, permission_mode) = {
+            let Some(member) = self.team_workspace.members.get(dispatch_id) else {
+                return;
+            };
+            (member.provider, member.permission_mode.clone())
+        };
+        let Some(catalog) = self
+            .models
+            .get(&provider)
+            .filter(|catalog| !catalog.permission_modes.is_empty())
+        else {
+            return;
+        };
+        let category = if provider == Provider::Antigravity {
+            language.text("CLI 执行模式")
+        } else {
+            language.text("权限")
+        };
+        let choices = &catalog.permission_modes;
+        let default: Option<&str> = catalog.default_permission_mode;
+        let selected: Option<&str> = permission_mode
+            .as_deref()
+            .filter(|id| choices.iter().any(|mode| mode.id == *id))
+            .or(default);
+        let permission = choices
+            .iter()
+            .find(|mode| Some(mode.id.as_str()) == selected.as_deref());
+        let description = if let Some(mode) = permission {
+            language.format(
+                "{category}：{mode}",
+                &[("category", category), ("mode", language.text(&mode.label))],
+            )
+        } else {
+            category.to_owned()
+        };
+        let icon = permission.map_or(Icon::Lock, |mode| Icon::permission(&mode.id));
+        let color = if matches!(icon, Icon::Unlock) {
+            palette.danger
+        } else {
+            palette.composer_text
+        };
+        let trigger = composer_tool(ui, icon, &description, color);
+        let mut selection = None;
+        egui::Popup::menu(&trigger)
+            .align(egui::RectAlign::TOP_START)
+            .gap(7.)
+            .frame(popup(palette, Margin::same(10)))
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.set_width(296.);
+                ui.spacing_mut().item_spacing.y = 5.;
+                ui.horizontal(|ui| {
+                    ui.add_space(4.);
+                    ui.label(
+                        RichText::new(category)
+                            .color(palette.muted)
+                            .strong()
+                            .size(13.),
+                    );
+                });
+                let line_rect = ui.allocate_space(vec2(ui.available_width(), 1.)).1;
+                ui.painter().hline(
+                    line_rect.x_range(),
+                    line_rect.center().y,
+                    egui::Stroke::new(1., palette.line),
+                );
+                for mode in choices {
+                    let mode_icon = Icon::permission(&mode.id);
+                    let desc = (!mode.description.is_empty())
+                        .then(|| language.text(&mode.description));
+                    if permission_row(
+                        ui,
+                        mode_icon,
+                        language.text(&mode.label),
+                        desc,
+                        selected == Some(mode.id.as_str()),
+                        matches!(mode_icon, Icon::Unlock),
+                    ) {
+                        selection = Some(Some(mode.id.clone()));
+                    }
+                }
+            });
+        if let Some(mode) = selection
+            && let Some(member) = self.team_workspace.members.get_mut(dispatch_id)
+        {
+            member.permission_mode = mode;
+            member.user_permission_overridden = true;
         }
     }
 

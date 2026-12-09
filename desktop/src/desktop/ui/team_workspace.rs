@@ -1,0 +1,1481 @@
+//! Phase 3A/3B team UI: the dynamic sub-tab bar, the single-focus member pane,
+//! and the 3B custom split/grid engine (`paint_team_grid`).
+//!
+//! The bar only appears when the current conversation is a team session that has
+//! actually dispatched at least one member (plan B — no dispatch, no tab). Each
+//! tab drives `self.team_workspace.focused`; the member pane renders the member's
+//! full stream through the shared `render_conversation_stream` renderer. In grid
+//! mode every slot owns an independent `ScrollArea` while the single fixed composer
+//! at the bottom keeps following the focused slot.
+
+use super::*;
+use crate::{
+    desktop::team_workspace::{MemberPaneState, TeamLayoutMode, TeamTabId},
+    service::QuestionRequest,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MemberStatusKind {
+    Working,
+    Reworking,
+    Waiting,
+    Failed,
+    Completed,
+    Idle,
+}
+
+impl MemberStatusKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Working => "工作中",
+            Self::Reworking => "返工中",
+            Self::Waiting => "待处理",
+            Self::Failed => "异常",
+            Self::Completed => "已完成",
+            Self::Idle => "空闲",
+        }
+    }
+}
+
+fn member_status(member: &MemberPaneState) -> (MemberStatusKind, &'static str) {
+    let live = matches!(member.status.as_str(), "starting" | "running")
+        || member.direct_run_id.is_some();
+    if live && member.rework_count > 0 {
+        return (MemberStatusKind::Reworking, MemberStatusKind::Reworking.label());
+    }
+    if live {
+        return (MemberStatusKind::Working, MemberStatusKind::Working.label());
+    }
+    if matches!(
+        member.status.as_str(),
+        "waiting_approval" | "waiting_user" | "waiting_answer"
+    ) || member.approval.is_some()
+        || member.question.is_some()
+        || member
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.approval.is_some() || snapshot.question.is_some())
+    {
+        return (MemberStatusKind::Waiting, MemberStatusKind::Waiting.label());
+    }
+    if matches!(member.status.as_str(), "failed" | "circuit_broken") {
+        return (MemberStatusKind::Failed, MemberStatusKind::Failed.label());
+    }
+    if member.status == "completed" {
+        return (MemberStatusKind::Completed, MemberStatusKind::Completed.label());
+    }
+    (MemberStatusKind::Idle, MemberStatusKind::Idle.label())
+}
+
+fn status_color(kind: MemberStatusKind, palette: Palette) -> Color32 {
+    match kind {
+        MemberStatusKind::Working | MemberStatusKind::Reworking => palette.accent,
+        MemberStatusKind::Waiting => palette.approval,
+        MemberStatusKind::Failed => palette.danger,
+        MemberStatusKind::Completed => palette.online,
+        MemberStatusKind::Idle => palette.muted,
+    }
+}
+
+fn member_agents(transcript: &Transcript, snapshot: Option<&Snapshot>) -> Vec<Agent> {
+    let history = transcript
+        .messages
+        .iter()
+        .rev()
+        .flat_map(|message| &message.work.agents);
+    let live = snapshot.into_iter().flat_map(|snapshot| {
+        snapshot
+            .follow_ups
+            .iter()
+            .rev()
+            .map(|reply| &reply.work)
+            .chain(std::iter::once(&snapshot.work))
+            .flat_map(|work| &work.agents)
+    });
+    agents::merge_agents(
+        live.chain(transcript.agents.iter().flatten())
+            .chain(history),
+    )
+}
+
+/// Gap between two grid slots (and the draggable divider thickness).
+const TEAM_GAP: f32 = 6.;
+
+/// Compute the visible slot rects and the draggable divider handles for a layout.
+/// Divider handles are `(rect, vertical)` where `vertical` means it resizes the
+/// horizontal split (`split_x`).
+fn team_grid_geometry(
+    bounds: Rect,
+    layout: TeamLayoutMode,
+    split_x: f32,
+    split_y: f32,
+) -> (Vec<Rect>, Vec<(Rect, bool)>) {
+    let sx = split_x.clamp(0.22, 0.78);
+    let sy = split_y.clamp(0.22, 0.78);
+    let mut rects = Vec::new();
+    let mut dividers: Vec<(Rect, bool)> = Vec::new();
+    match layout {
+        TeamLayoutMode::Single => rects.push(bounds),
+        TeamLayoutMode::SplitHorizontal => {
+            let w = (bounds.width() - TEAM_GAP).max(1.);
+            let x = bounds.left() + w * sx;
+            rects.push(bounds.with_max_x(x));
+            rects.push(bounds.with_min_x(x + TEAM_GAP));
+            dividers.push((Rect::from_x_y_ranges(x..=(x + TEAM_GAP), bounds.y_range()), true));
+        }
+        TeamLayoutMode::SplitVertical => {
+            let h = (bounds.height() - TEAM_GAP).max(1.);
+            let y = bounds.top() + h * sy;
+            rects.push(bounds.with_max_y(y));
+            rects.push(bounds.with_min_y(y + TEAM_GAP));
+            dividers.push((Rect::from_x_y_ranges(bounds.x_range(), y..=(y + TEAM_GAP)), false));
+        }
+        TeamLayoutMode::GridFour => {
+            let w = (bounds.width() - TEAM_GAP).max(1.);
+            let h = (bounds.height() - TEAM_GAP).max(1.);
+            let x = bounds.left() + w * sx;
+            let y = bounds.top() + h * sy;
+            rects.push(Rect::from_min_max(bounds.min, egui::pos2(x, y)));
+            rects.push(Rect::from_min_max(
+                egui::pos2(x + TEAM_GAP, bounds.top()),
+                egui::pos2(bounds.right(), y),
+            ));
+            rects.push(Rect::from_min_max(
+                egui::pos2(bounds.left(), y + TEAM_GAP),
+                egui::pos2(x, bounds.bottom()),
+            ));
+            rects.push(Rect::from_min_max(egui::pos2(x + TEAM_GAP, y + TEAM_GAP), bounds.max));
+            dividers.push((Rect::from_x_y_ranges(x..=(x + TEAM_GAP), bounds.y_range()), true));
+            dividers.push((Rect::from_x_y_ranges(bounds.x_range(), y..=(y + TEAM_GAP)), false));
+        }
+        TeamLayoutMode::GridThree => {
+            let w = (bounds.width() - TEAM_GAP).max(1.);
+            let x = bounds.left() + w * sx;
+            let right_col = bounds.with_min_x(x + TEAM_GAP);
+            let rh = (right_col.height() - TEAM_GAP).max(1.);
+            let y = right_col.top() + rh * sy;
+            rects.push(bounds.with_max_x(x));
+            rects.push(right_col.with_max_y(y));
+            rects.push(right_col.with_min_y(y + TEAM_GAP));
+            dividers.push((Rect::from_x_y_ranges(x..=(x + TEAM_GAP), bounds.y_range()), true));
+            dividers.push((
+                Rect::from_x_y_ranges(right_col.x_range(), y..=(y + TEAM_GAP)),
+                false,
+            ));
+        }
+    }
+    (rects, dividers)
+}
+
+impl Desktop {
+    /// Render the horizontal sub-tab bar above the conversation, only for team
+    /// sessions that have dispatched at least one member. The right side carries
+    /// the compact layout switcher (hidden when there is a single tab).
+    pub(super) fn team_sub_tab_bar(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        if self.view.is_new() || self.team_workspace.tabs.len() <= 1 {
+            return;
+        }
+        ui.add_space(4.);
+        ui.horizontal(|ui| {
+            let tabs = self.team_workspace.tabs.clone();
+            let reserved = 208.;
+            let tabs_width = (ui.available_width() - reserved).max(1.);
+            ui.allocate_ui_with_layout(
+                vec2(tabs_width, 28.),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    egui::ScrollArea::horizontal()
+                        .id_salt("team sub-tabs")
+                        .scroll_source(SCROLL_SOURCE)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.;
+                                for tab in tabs {
+                                    let selected = self.team_workspace.focused == tab;
+                                    let response = match &tab {
+                                        TeamTabId::Manager => {
+                                            let working = self.view.run.is_some()
+                                                || self
+                                                    .team_workspace
+                                                    .members
+                                                    .values()
+                                                    .any(MemberPaneState::is_live);
+                                            let (kind, label) = if working {
+                                                (MemberStatusKind::Working, MemberStatusKind::Working.label())
+                                            } else {
+                                                (MemberStatusKind::Idle, MemberStatusKind::Idle.label())
+                                            };
+                                            let name = self
+                                                .team_manager_name()
+                                                .unwrap_or_else(|| "主管".to_owned());
+                                            team_sub_tab(
+                                                ui,
+                                                Some(self.view.provider),
+                                                &name,
+                                                kind,
+                                                label,
+                                                selected,
+                                            )
+                                        }
+                                        TeamTabId::Member(dispatch_id) => {
+                                            match self.team_workspace.members.get(dispatch_id) {
+                                                Some(member) => {
+                                                    let (kind, label) = member_status(member);
+                                                    team_sub_tab(
+                                                        ui,
+                                                        Some(member.provider),
+                                                        &member.member_name,
+                                                        kind,
+                                                        label,
+                                                        selected,
+                                                    )
+                                                }
+                                                None => team_sub_tab(
+                                                    ui,
+                                                    None,
+                                                    "成员",
+                                                    MemberStatusKind::Idle,
+                                                    "空闲",
+                                                    selected,
+                                                ),
+                                            }
+                                        }
+                                    };
+                                    response.dnd_set_drag_payload((self.epoch, tab.clone()));
+                                    if response.clicked() {
+                                        if self.team_workspace.layout == TeamLayoutMode::Single {
+                                            self.team_workspace.focus(tab.clone());
+                                        } else {
+                                            // Bring the clicked tab into the previously-focused
+                                            // slot (swap if it already lives elsewhere).
+                                            let old_focused = self.team_workspace.focused.clone();
+                                            let index = self
+                                                .team_workspace
+                                                .slot_of(&old_focused)
+                                                .unwrap_or(0);
+                                            self.team_workspace.assign_slot(index, tab.clone());
+                                        }
+                                        if let TeamTabId::Member(dispatch_id) = tab
+                                            && let Some(member) =
+                                                self.team_workspace.members.get(&dispatch_id)
+                                        {
+                                            self.load_models(ctx, member.provider, false);
+                                        }
+                                        ctx.request_repaint();
+                                    }
+                                }
+                            });
+                        });
+                },
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                self.team_layout_switcher(ui, ctx);
+            });
+        });
+        ui.add_space(4.);
+    }
+
+    /// Compact layout mode switcher (single / split / grid).
+    fn team_layout_switcher(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let palette = Palette::of(ui);
+        let language = Language::in_ui(ui);
+        let current = self.team_workspace.layout;
+        let options: [(TeamLayoutMode, &str); 5] = [
+            (TeamLayoutMode::Single, "单屏"),
+            (TeamLayoutMode::SplitHorizontal, "左右"),
+            (TeamLayoutMode::SplitVertical, "上下"),
+            (TeamLayoutMode::GridThree, "3格"),
+            (TeamLayoutMode::GridFour, "4宫格"),
+        ];
+        ui.spacing_mut().item_spacing.x = 4.;
+        for (mode, label) in options {
+            let selected = current == mode;
+            let text = language.text(label);
+            let galley = ui
+                .painter()
+                .layout_no_wrap(text.to_owned(), FontId::proportional(11.5), palette.ink);
+            let width = galley.size().x + 16.;
+            let (rect, response) =
+                ui.allocate_exact_size(vec2(width, 24.), egui::Sense::click());
+            response.widget_info(|| {
+                WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, &text)
+            });
+            if ui.is_rect_visible(rect) {
+                let fill = if selected {
+                    palette.accent
+                } else if response.hovered() {
+                    palette.soft
+                } else {
+                    palette.canvas
+                };
+                ui.painter().rect(
+                    rect,
+                    7.,
+                    fill,
+                    Stroke::new(1., if selected { palette.accent } else { palette.line }),
+                    StrokeKind::Inside,
+                );
+                let color = if selected { palette.on_accent } else { palette.muted };
+                ui.painter().galley(
+                    egui::pos2(rect.center().x - galley.size().x * 0.5, rect.center().y - galley.size().y * 0.5),
+                    galley,
+                    color,
+                );
+            }
+            if response.on_hover_text(text).clicked() {
+                self.team_workspace.set_layout(mode);
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    fn team_manager_name(&self) -> Option<String> {
+        let conv_id = self.view.id.as_deref()?;
+        let snapshot = self
+            .collaborations
+            .run_for_conversation(self.view.provider, conv_id)?;
+        snapshot.team.as_ref().and_then(|team| {
+            crate::desktop::collaboration::Collaborations::manager_of(team)
+                .map(|manager| manager.name.clone())
+        })
+    }
+
+    /// A human-readable label for a tab, used by the slot swap dropdowns.
+    fn team_tab_display_label(&self, tab: &TeamTabId) -> String {
+        match tab {
+            TeamTabId::Manager => self.team_manager_name().unwrap_or_else(|| "主管".to_owned()),
+            TeamTabId::Member(id) => self
+                .team_workspace
+                .members
+                .get(id)
+                .map(|m| {
+                    if m.member_name.trim().is_empty() {
+                        m.title.clone()
+                    } else {
+                        m.member_name.clone()
+                    }
+                })
+                .unwrap_or_else(|| "成员".to_owned()),
+        }
+    }
+
+    /// Render the focused member pane. Falls back to the manager conversation for
+    /// `TeamTabId::Manager` (single mode only; grids use `paint_team_grid`).
+    pub(super) fn paint_team_pane(&mut self, ui: &mut Ui, tab: TeamTabId) {
+        let TeamTabId::Member(dispatch_id) = tab else {
+            self.conversation(ui);
+            return;
+        };
+        let Some(member) = self.team_workspace.members.get(&dispatch_id).cloned() else {
+            let palette = Palette::of(ui);
+            ui.label(
+                RichText::new(Language::in_ui(ui).text("该成员已清空"))
+                    .color(palette.muted)
+                    .size(13.),
+            );
+            return;
+        };
+        let name = member.member_name.clone();
+        let title = member.title.clone();
+        let provider = member.provider;
+        let model_label = self.member_model_label(&member);
+        let (status_kind, status_label) = member_status(&member);
+        let branch = member.worktree_branch.clone();
+        let rework = member.rework_count;
+        let error = member.error.clone();
+
+        let back = self.paint_member_info_bar(
+            ui,
+            &name,
+            &title,
+            provider,
+            &model_label,
+            status_kind,
+            status_label,
+            branch.as_deref(),
+            rework,
+            error.as_deref(),
+        );
+        if back {
+            self.team_workspace.focus(TeamTabId::Manager);
+            ui.ctx().request_repaint();
+            return;
+        }
+
+        let ctx = ui.ctx().clone();
+        self.paint_member_actions(ui, &ctx, &dispatch_id);
+        self.paint_member_approval_question(ui, &ctx, &dispatch_id);
+        self.paint_member_stream(ui, &member);
+    }
+
+    /// Paint the 3B multi-slot grid, filling the whole remaining chat area so every
+    /// slot manages its own `ScrollArea` and uses the full screen width/height.
+    pub(super) fn paint_team_grid(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let palette = Palette::of(ui);
+        let bounds = ui.available_rect_before_wrap();
+        let slots = self.team_workspace.slots.clone();
+        let focused = self.team_workspace.focused.clone();
+        let (rects, dividers) = team_grid_geometry(
+            bounds,
+            self.team_workspace.layout,
+            self.team_workspace.split_x,
+            self.team_workspace.split_y,
+        );
+
+        // Draggable dividers (adjust split_x / split_y).
+        for (index, (div_rect, vertical)) in dividers.iter().enumerate() {
+            let id = ui.id().with(("team divider", index));
+            let response = ui
+                .interact(*div_rect, id, egui::Sense::drag())
+                .on_hover_and_drag_cursor(if *vertical {
+                    egui::CursorIcon::ResizeHorizontal
+                } else {
+                    egui::CursorIcon::ResizeVertical
+                });
+            let stroke = Stroke::new(
+                1.,
+                if response.hovered() || response.dragged() {
+                    palette.accent
+                } else {
+                    palette.line
+                },
+            );
+            if *vertical {
+                ui.painter().vline(div_rect.center().x, div_rect.y_range(), stroke);
+            } else {
+                ui.painter()
+                    .hline(div_rect.x_range(), div_rect.center().y, stroke);
+            }
+            if response.dragged()
+                && let Some(pointer) = response.interact_pointer_pos()
+            {
+                if *vertical {
+                    let ratio = ((pointer.x - bounds.left() - TEAM_GAP / 2.)
+                        / (bounds.width() - TEAM_GAP).max(1.))
+                        .clamp(0.22, 0.78);
+                    self.team_workspace.split_x = ratio;
+                } else {
+                    let ratio = ((pointer.y - bounds.top() - TEAM_GAP / 2.)
+                        / (bounds.height() - TEAM_GAP).max(1.))
+                        .clamp(0.22, 0.78);
+                    self.team_workspace.split_y = ratio;
+                }
+                ctx.request_repaint();
+            }
+        }
+
+        // Paint every slot with its own title bar + scroll area.
+        for (index, rect) in rects.iter().enumerate() {
+            let tab = slots
+                .get(index)
+                .cloned()
+                .unwrap_or(TeamTabId::Manager);
+            let is_focused = focused == tab;
+            self.paint_team_slot(ui, ctx, index, *rect, tab, is_focused);
+        }
+
+        // Drag a sub-tab onto a slot to swap it in.
+        self.team_slot_drop(ui, ctx, &rects, bounds);
+    }
+
+    fn paint_team_slot(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &egui::Context,
+        index: usize,
+        rect: Rect,
+        tab: TeamTabId,
+        focused: bool,
+    ) {
+        let palette = Palette::of(ui);
+        let mut pane = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+        pane.set_clip_rect(rect);
+
+        // Focus outline (accent for focused, thin line otherwise).
+        let stroke = Stroke::new(if focused { 1.5 } else { 1. }, if focused { palette.accent } else { palette.line });
+        pane.painter()
+            .rect_stroke(rect.shrink(0.5), 8., stroke, StrokeKind::Inside);
+
+        // Click anywhere in the slot focuses it (non-consuming read, so buttons
+        // and text selection keep working). The `rect_contains_pointer` guard
+        // keeps the focus switch from firing when an overlay — a Worktree Diff
+        // dialog, the settings page, or a slot title-bar dropdown — is covering
+        // the slot: it is false whenever another egui layer/area sits on top of
+        // the pointer, so clicks inside popups can never leak through.
+        let clicked = ui.rect_contains_pointer(rect)
+            && ctx.input(|input| input.pointer.any_pressed());
+        if clicked && !focused {
+            self.team_workspace.focus(tab.clone());
+            if let TeamTabId::Member(id) = &tab
+                && let Some(member) = self.team_workspace.members.get(id)
+            {
+                self.load_models(ctx, member.provider, false);
+            }
+            ctx.request_repaint();
+        }
+
+        let title_h = 30.;
+        let title_rect =
+            Rect::from_min_max(rect.min, egui::pos2(rect.max.x, (rect.min.y + title_h).min(rect.max.y)));
+        self.paint_slot_title_bar(&mut pane, ctx, index, title_rect, &tab, focused);
+
+        let content_rect = Rect::from_min_max(
+            egui::pos2(rect.min.x + 8., title_rect.max.y),
+            egui::pos2(rect.max.x - 8., rect.max.y),
+        );
+        let mut content_ui = pane.new_child(
+            egui::UiBuilder::new()
+                .id(("team slot content", index, self.epoch))
+                .max_rect(content_rect),
+        );
+        content_ui.set_clip_rect(content_rect);
+        egui::ScrollArea::vertical()
+            .id_salt(("team slot", index))
+            .scroll_source(SCROLL_SOURCE)
+            .auto_shrink([false, false])
+            .show(&mut content_ui, |ui| {
+                ui.add_space(4.);
+                self.paint_team_slot_body(ui, ctx, tab);
+                ui.add_space(12.);
+            });
+    }
+
+    fn paint_slot_title_bar(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &egui::Context,
+        index: usize,
+        rect: Rect,
+        tab: &TeamTabId,
+        focused: bool,
+    ) {
+        let palette = Palette::of(ui);
+        let (name, provider, kind, label, model_label, rework, branch) = match tab {
+            TeamTabId::Manager => {
+                let working = self.view.run.is_some()
+                    || self
+                        .team_workspace
+                        .members
+                        .values()
+                        .any(MemberPaneState::is_live);
+                let (kind, label) = if working {
+                    (MemberStatusKind::Working, MemberStatusKind::Working.label())
+                } else {
+                    (MemberStatusKind::Idle, MemberStatusKind::Idle.label())
+                };
+                let name = self.team_manager_name().unwrap_or_else(|| "主管".to_owned());
+                (
+                    name,
+                    Some(self.view.provider),
+                    kind,
+                    label,
+                    self.view.provider.label().to_owned(),
+                    0u32,
+                    None,
+                )
+            }
+            TeamTabId::Member(id) => match self.team_workspace.members.get(id).cloned() {
+                Some(member) => {
+                    let (kind, label) = member_status(&member);
+                    let model_label = self.member_model_label(&member);
+                    (
+                        member.member_name,
+                        Some(member.provider),
+                        kind,
+                        label,
+                        model_label,
+                        member.rework_count,
+                        member.worktree_branch.clone(),
+                    )
+                }
+                None => (
+                    "成员".to_owned(),
+                    None,
+                    MemberStatusKind::Idle,
+                    "空闲",
+                    String::new(),
+                    0,
+                    None,
+                ),
+            },
+        };
+
+        ui.painter().rect_filled(
+            rect,
+            0.,
+            if focused { palette.tint } else { palette.soft },
+        );
+
+        let tab_labels: Vec<(TeamTabId, String)> = self
+            .team_workspace
+            .tabs
+            .iter()
+            .map(|t| (t.clone(), self.team_tab_display_label(t)))
+            .collect();
+
+        let mut bar = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect.shrink2(vec2(8., 0.)))
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        bar.spacing_mut().item_spacing.x = 6.;
+
+        if let Some(provider) = provider {
+            let logo_rect =
+                Rect::from_center_size(bar.cursor().min + vec2(7., 0.), vec2(14., 14.));
+            paint_provider_logo(&bar, provider, logo_rect);
+            bar.add_space(16.);
+        }
+        bar.label(RichText::new(&name).strong().size(12.5).color(palette.ink));
+        let dot_color = status_color(kind, palette);
+        let (dot, _) = bar.allocate_exact_size(vec2(8., 8.), egui::Sense::hover());
+        bar.painter().circle_filled(dot.center(), 3.5, dot_color);
+        bar.label(RichText::new(label).size(11.).color(dot_color));
+        if !model_label.is_empty() {
+            bar.label(RichText::new(model_label).size(10.5).color(palette.muted));
+        }
+        if rework > 0 {
+            bar.label(
+                RichText::new(format!("返工 {rework} 次"))
+                    .size(10.5)
+                    .color(palette.warn),
+            );
+        }
+        if let Some(branch) = branch.as_deref().filter(|branch| !branch.is_empty()) {
+            bar.label(
+                RichText::new(branch)
+                    .monospace()
+                    .size(10.5)
+                    .color(palette.muted),
+            )
+            .on_hover_text(branch);
+        }
+
+        bar.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 5.;
+            if ui
+                .add(
+                    Button::new(
+                        RichText::new("单屏")
+                            .size(11.)
+                            .color(if focused { palette.accent } else { palette.muted }),
+                    )
+                    .frame(false),
+                )
+                .on_hover_text("仅显示当前格位（切回单屏）")
+                .clicked()
+            {
+                self.team_workspace.focus(tab.clone());
+                self.team_workspace.set_layout(TeamLayoutMode::Single);
+                ctx.request_repaint();
+            }
+            let selected_label = tab_labels
+                .iter()
+                .find(|(t, _)| t == tab)
+                .map(|(_, label)| label.clone())
+                .unwrap_or_else(|| name.clone());
+            egui::ComboBox::from_id_salt(("team slot swap", index))
+                .width(110.)
+                .selected_text(selected_label)
+                .show_ui(ui, |ui| {
+                    for (t, label) in &tab_labels {
+                        if ui.selectable_label(t == tab, label).clicked() {
+                            self.team_workspace.assign_slot(index, t.clone());
+                            ctx.request_repaint();
+                        }
+                    }
+                });
+        });
+    }
+
+    fn paint_team_slot_body(&mut self, ui: &mut Ui, ctx: &egui::Context, tab: TeamTabId) {
+        match tab {
+            TeamTabId::Manager => self.conversation(ui),
+            TeamTabId::Member(dispatch_id) => {
+                let Some(member) = self.team_workspace.members.get(&dispatch_id).cloned() else {
+                    let palette = Palette::of(ui);
+                    ui.label(
+                        RichText::new(Language::in_ui(ui).text("该成员已清空"))
+                            .color(palette.muted)
+                            .size(13.),
+                    );
+                    return;
+                };
+                if let Some(error) = member.error.as_deref().filter(|error| !error.is_empty()) {
+                    ui.label(RichText::new(error).size(11.).color(Palette::of(ui).danger));
+                }
+                self.paint_member_actions(ui, ctx, &dispatch_id);
+                self.paint_member_approval_question(ui, ctx, &dispatch_id);
+                self.paint_member_stream(ui, &member);
+            }
+        }
+    }
+
+    fn paint_member_stream(&mut self, ui: &mut Ui, member: &MemberPaneState) {
+        let transcript = member.transcript.clone();
+        let snapshot = member.snapshot.clone();
+        let cwd = member.cwd.clone();
+        let provider = member.provider;
+        let output = member.output.clone();
+        let agents = member_agents(&transcript, snapshot.as_ref());
+        let _ = self.render_conversation_stream(
+            ui,
+            &transcript,
+            snapshot.as_ref(),
+            &cwd,
+            provider,
+            &agents,
+        );
+
+        // Fallback: history may not be loaded yet (fresh dispatch or app restore).
+        // Show the dispatch's accumulated output so the pane is never blank.
+        if transcript.messages.is_empty() && snapshot.is_none() && !output.trim().is_empty() {
+            ui.add_space(6.);
+            let work = Work::default();
+            let links = ReplyFileLinks::new(&cwd, self.remote.as_ref(), &work);
+            render_document(ui, &mut self.markdown, &mut self.files, &output, links);
+        }
+    }
+
+    /// Render any pending approval / question inside the member pane. Orchestration
+    /// worker approvals go through `collaborations.action`; user-steered direct runs
+    /// go through `run_command` on the direct run id.
+    fn paint_member_approval_question(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &egui::Context,
+        dispatch_id: &str,
+    ) {
+        let Some(member) = self.team_workspace.members.get(dispatch_id).cloned() else {
+            return;
+        };
+        let snapshot = member.snapshot.clone();
+        let title = member.title.clone();
+        let direct_run = member.direct_run_id.clone();
+        let dispatch_approval = member.approval.clone();
+        let dispatch_question = member.question.clone();
+
+        if let Some(run_id) = direct_run.as_deref() {
+            if let Some(approval) = snapshot.as_ref().and_then(|snapshot| snapshot.approval.clone()) {
+                self.paint_member_direct_approval(ui, ctx, run_id, &approval);
+            }
+            if let Some(question) = snapshot.as_ref().and_then(|snapshot| snapshot.question.clone()) {
+                self.paint_member_direct_question(ui, ctx, run_id, &question);
+            }
+        } else {
+            let approval = dispatch_approval
+                .or_else(|| snapshot.as_ref().and_then(|snapshot| snapshot.approval.clone()));
+            if let Some(approval) = approval {
+                self.paint_member_orch_approval(ui, ctx, dispatch_id, &title, &approval);
+            }
+            let question = dispatch_question
+                .or_else(|| snapshot.as_ref().and_then(|snapshot| snapshot.question.clone()));
+            if let Some(question) = question {
+                self.paint_member_orch_question(ui, ctx, dispatch_id, &title, &question);
+            }
+        }
+    }
+
+    fn paint_member_direct_approval(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &egui::Context,
+        run_id: &str,
+        approval: &Approval,
+    ) {
+        if let Some(command) = render_approval(ui, approval, self.run_command_pending) {
+            self.run_command(ctx, run_id.to_owned(), command);
+        }
+    }
+
+    fn paint_member_direct_question(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &egui::Context,
+        run_id: &str,
+        question: &QuestionRequest,
+    ) {
+        let key_prefix = format!("team:direct:{run_id}");
+        if let Some(answers) = self.paint_member_question_card(ui, "等待你回答", &key_prefix, question)
+        {
+            self.run_command(
+                ctx,
+                run_id.to_owned(),
+                RunCommand::Answer {
+                    question_id: question.id.clone(),
+                    answers,
+                },
+            );
+        }
+    }
+
+    fn paint_member_orch_approval(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &egui::Context,
+        dispatch_id: &str,
+        member_title: &str,
+        approval: &Approval,
+    ) {
+        let palette = Palette::of(ui);
+        surface(palette, palette.tint, Margin::symmetric(12, 9))
+            .corner_radius(11)
+            .stroke(Stroke::new(1., palette.accent))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.painter().circle_filled(
+                        ui.cursor().min + vec2(5., 8.),
+                        4.,
+                        Color32::from_rgb(217, 119, 6),
+                    );
+                    ui.add_space(12.);
+                    ui.label(
+                        RichText::new(format!("{member_title} · 需要审批：{}", approval.title))
+                            .strong()
+                            .size(12.5)
+                            .color(palette.ink),
+                    );
+                });
+                if !approval.details.is_empty() {
+                    ui.add_space(4.);
+                    ui.add(
+                        Label::new(
+                            RichText::new(&approval.details)
+                                .monospace()
+                                .size(11.5)
+                                .color(palette.muted),
+                        )
+                        .wrap()
+                        .selectable(true),
+                    );
+                }
+                ui.add_space(6.);
+                let busy = self
+                    .collaborations
+                    .writing
+                    .contains(&format!("approve:{dispatch_id}"));
+                ui.horizontal_wrapped(|ui| {
+                    if approval.options.is_empty() {
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                Button::new(
+                                    RichText::new("允许").color(palette.on_accent),
+                                )
+                                .fill(palette.accent)
+                                .corner_radius(7.),
+                            )
+                            .clicked()
+                        {
+                            self.collaborations.action(
+                                ctx,
+                                format!("approve:{dispatch_id}"),
+                                serde_json::json!({
+                                    "action": "approve",
+                                    "dispatch_id": dispatch_id,
+                                    "approval_id": approval.id,
+                                    "allow": true
+                                }),
+                            );
+                        }
+                        if ui
+                            .add_enabled(!busy, Button::new("拒绝").corner_radius(7.))
+                            .clicked()
+                        {
+                            self.collaborations.action(
+                                ctx,
+                                format!("approve:{dispatch_id}"),
+                                serde_json::json!({
+                                    "action": "approve",
+                                    "dispatch_id": dispatch_id,
+                                    "approval_id": approval.id,
+                                    "allow": false
+                                }),
+                            );
+                        }
+                    } else {
+                        for option in &approval.options {
+                            let reject = matches!(
+                                option.kind.as_str(),
+                                "reject_once" | "reject_always"
+                            );
+                            let button = if reject {
+                                Button::new(&option.label).corner_radius(7.)
+                            } else {
+                                Button::new(
+                                    RichText::new(&option.label).color(palette.on_accent),
+                                )
+                                .fill(palette.accent)
+                                .corner_radius(7.)
+                            };
+                            if ui.add_enabled(!busy, button).clicked() {
+                                self.collaborations.action(
+                                    ctx,
+                                    format!("approve:{dispatch_id}"),
+                                    serde_json::json!({
+                                        "action": "approve",
+                                        "dispatch_id": dispatch_id,
+                                        "approval_id": approval.id,
+                                        "option_id": option.id
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                });
+            });
+        ui.add_space(6.);
+    }
+
+    fn paint_member_orch_question(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &egui::Context,
+        dispatch_id: &str,
+        member_title: &str,
+        question: &QuestionRequest,
+    ) {
+        let key_prefix = format!("team:{dispatch_id}");
+        if let Some(answers) =
+            self.paint_member_question_card(ui, &format!("{member_title} · 等待你回答"), &key_prefix, question)
+        {
+            self.collaborations.action(
+                ctx,
+                format!("answer:{dispatch_id}"),
+                serde_json::json!({
+                    "action": "answer_question",
+                    "dispatch_id": dispatch_id,
+                    "question_id": question.id,
+                    "answers": answers
+                }),
+            );
+        }
+        ui.add_space(6.);
+    }
+
+    /// Render the question card, returning the collected answers when submitted.
+    fn paint_member_question_card(
+        &mut self,
+        ui: &mut Ui,
+        title: &str,
+        key_prefix: &str,
+        question: &QuestionRequest,
+    ) -> Option<QuestionAnswers> {
+        let palette = Palette::of(ui);
+        let mut submitted = None;
+        surface(palette, palette.tint, Margin::symmetric(12, 9))
+            .corner_radius(11)
+            .stroke(Stroke::new(1., palette.accent))
+            .show(ui, |ui| {
+                ui.strong(title);
+                let mut answers = QuestionAnswers::new();
+                let mut valid = !question.questions.is_empty();
+                for item in &question.questions {
+                    let key = format!("{key_prefix}:{}:{}", question.id, item.id);
+                    let mut draft = self
+                        .view
+                        .helper_forms
+                        .questions
+                        .remove(&key)
+                        .unwrap_or_else(|| QuestionDraft {
+                            use_custom: item.options.is_empty() && item.allow_custom,
+                            ..Default::default()
+                        });
+                    ui.push_id((&question.id, &item.id), |ui| draft.show(ui, item));
+                    let values = draft.answers(item);
+                    valid &= item.accepts(&values);
+                    answers.insert(item.id.clone(), values);
+                    self.view.helper_forms.questions.insert(key, draft);
+                }
+                if ui
+                    .add_enabled(
+                        valid,
+                        Button::new(RichText::new("提交回答").color(palette.on_accent))
+                            .fill(palette.accent)
+                            .corner_radius(7.),
+                    )
+                    .clicked()
+                {
+                    submitted = Some(answers);
+                }
+            });
+        submitted
+    }
+
+    fn member_model_label(&self, member: &MemberPaneState) -> String {
+        match member.selection.model.as_deref() {
+            Some(id) => self
+                .models
+                .get(&member.provider)
+                .and_then(|catalog| catalog.models.iter().find(|model| model.id == id))
+                .map(|model| model.label.trim())
+                .filter(|label| !label.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| id.to_owned()),
+            None => member.provider.label().to_owned(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_member_info_bar(
+        &mut self,
+        ui: &mut Ui,
+        name: &str,
+        title: &str,
+        provider: Provider,
+        model_label: &str,
+        status_kind: MemberStatusKind,
+        status_label: &str,
+        branch: Option<&str>,
+        rework: u32,
+        error: Option<&str>,
+    ) -> bool {
+        let palette = Palette::of(ui);
+        let language = Language::in_ui(ui);
+        let mut back = false;
+        surface(palette, palette.soft, Margin::symmetric(11, 7))
+            .corner_radius(10)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 7.;
+                    Icon::Agent.paint(
+                        ui.painter(),
+                        egui::pos2(ui.cursor().min.x + 8., ui.cursor().center().y),
+                        palette.muted,
+                    );
+                    ui.add_space(12.);
+                    ui.label(RichText::new(name).strong().size(12.5).color(palette.ink));
+                    ui.add(AtomLayout::new((
+                        provider_logo(ui, provider),
+                        RichText::new(model_label).size(11.5).color(palette.muted),
+                    )));
+                    let dot_color = status_color(status_kind, palette);
+                    ui.horizontal(|ui| {
+                        let (dot, _) = ui.allocate_exact_size(vec2(8., 8.), egui::Sense::hover());
+                        ui.painter().circle_filled(dot.center(), 3.5, dot_color);
+                        ui.label(RichText::new(language.text(status_label)).size(11.5).color(dot_color));
+                    });
+                    if let Some(branch) = branch.filter(|branch| !branch.is_empty()) {
+                        ui.label(
+                            RichText::new(branch).monospace().size(11.).color(palette.muted),
+                        )
+                        .on_hover_text(branch);
+                    }
+                    if rework > 0 {
+                        ui.label(
+                            RichText::new(language.format(
+                                "返工 {count} 次",
+                                &[("count", &rework.to_string())],
+                            ))
+                            .size(11.)
+                            .color(palette.warn),
+                        );
+                    }
+                    if !title.is_empty() {
+                        ui.label(RichText::new(title).size(11.).color(palette.muted));
+                    }
+                    if let Some(error) = error {
+                        ui.label(RichText::new(error).size(11.).color(palette.danger));
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button(language.text("返回主管")).clicked() {
+                            back = true;
+                        }
+                    });
+                });
+            });
+        ui.add_space(4.);
+        back
+    }
+
+    /// Lightweight member action row: Worktree Diff/merge/cleanup and the in-pane
+    /// "打回重做" feedback input. Shared between single and grid mode.
+    fn paint_member_actions(&mut self, ui: &mut Ui, ctx: &egui::Context, dispatch_id: &str) {
+        let palette = Palette::of(ui);
+        let language = Language::in_ui(ui);
+        let Some(member) = self.team_workspace.members.get(dispatch_id).cloned() else {
+            return;
+        };
+        let branch = member.worktree_branch.clone();
+        let status = member.status.clone();
+        let reject_open = member.reject_open;
+        let cleanup_confirm = member.cleanup_confirm;
+
+        let has_worktree = branch.as_deref().is_some_and(|branch| !branch.is_empty());
+        let non_running = matches!(status.as_str(), "completed" | "failed" | "stopped");
+        if !has_worktree && !non_running {
+            return;
+        }
+
+        let mut do_diff = false;
+        let mut do_merge = false;
+        let mut do_cleanup = false;
+        let mut toggle_reject = false;
+        let mut toggle_cleanup = false;
+        let mut do_reject = false;
+
+        surface(palette, palette.soft, Margin::symmetric(11, 6))
+            .corner_radius(8)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.;
+                    if has_worktree {
+                        if ui
+                            .add(
+                                Button::new(
+                                    RichText::new("查看 Diff").size(11.5).color(palette.ink),
+                                )
+                                .corner_radius(7.),
+                            )
+                            .clicked()
+                        {
+                            do_diff = true;
+                        }
+                        if ui
+                            .add(
+                                Button::new(
+                                    RichText::new("合并分支").size(11.5).color(palette.accent),
+                                )
+                                .corner_radius(7.),
+                            )
+                            .clicked()
+                        {
+                            do_merge = true;
+                        }
+                        if cleanup_confirm {
+                            if ui
+                                .add(
+                                    Button::new(
+                                        RichText::new("确认清理").size(11.5).color(palette.danger),
+                                    )
+                                    .corner_radius(7.),
+                                )
+                                .clicked()
+                            {
+                                do_cleanup = true;
+                            }
+                            if ui
+                                .add(
+                                    Button::new(
+                                        RichText::new("取消").size(11.5).color(palette.muted),
+                                    )
+                                    .corner_radius(7.),
+                                )
+                                .clicked()
+                            {
+                                toggle_cleanup = true;
+                            }
+                        } else if ui
+                            .add(
+                                Button::new(
+                                    RichText::new("清理 Worktree")
+                                        .size(11.5)
+                                        .color(palette.muted),
+                                )
+                                .corner_radius(7.),
+                            )
+                            .clicked()
+                        {
+                            toggle_cleanup = true;
+                        }
+                    }
+                    if non_running && ui
+                        .add(
+                            Button::new(
+                                RichText::new("打回重做").size(11.5).color(palette.warn),
+                            )
+                            .corner_radius(7.),
+                        )
+                        .clicked()
+                    {
+                        toggle_reject = true;
+                    }
+                });
+                if reject_open {
+                    ui.add_space(4.);
+                    let mut feedback = member.reject_feedback.clone();
+                    input::text_edit(
+                        ui,
+                        TextEdit::singleline(&mut feedback)
+                            .desired_width(f32::INFINITY)
+                            .hint_text(input::hint_text(language.text(
+                                "填写打回意见，提交后成员在原文上下文继续修改…",
+                            ))),
+                        false,
+                    );
+                    if let Some(m) = self.team_workspace.members.get_mut(dispatch_id) {
+                        m.reject_feedback = feedback.clone();
+                    }
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                !feedback.trim().is_empty(),
+                                Button::new(RichText::new("提交打回").color(palette.on_accent))
+                                    .fill(palette.warn)
+                                    .corner_radius(7.),
+                            )
+                            .clicked()
+                        {
+                            do_reject = true;
+                        }
+                    });
+                }
+            });
+        ui.add_space(4.);
+
+        if do_diff {
+            self.collaborations.load_diff(
+                ctx,
+                dispatch_id.to_owned(),
+                member.title.clone(),
+            );
+        }
+        if do_merge {
+            self.collaborations.action(
+                ctx,
+                format!("merge:{dispatch_id}"),
+                serde_json::json!({"action": "merge_worktree", "dispatch_id": dispatch_id}),
+            );
+        }
+        if do_cleanup {
+            self.collaborations.action(
+                ctx,
+                format!("cleanup:{dispatch_id}"),
+                serde_json::json!({
+                    "action": "cleanup_worktree",
+                    "dispatch_id": dispatch_id,
+                    "delete_branch": true
+                }),
+            );
+        }
+        if let Some(m) = self.team_workspace.members.get_mut(dispatch_id) {
+            if toggle_reject {
+                m.reject_open = !m.reject_open;
+                if !m.reject_open {
+                    m.reject_feedback.clear();
+                }
+            }
+            if toggle_cleanup {
+                m.cleanup_confirm = !m.cleanup_confirm;
+            }
+            if do_reject {
+                let feedback = if m.reject_feedback.trim().is_empty() {
+                    "用户未填写具体修改意见，请重新与用户确认需求。".to_owned()
+                } else {
+                    m.reject_feedback.trim().to_owned()
+                };
+                m.reject_open = false;
+                m.reject_feedback.clear();
+                self.collaborations.action(
+                    ctx,
+                    format!("reject:{dispatch_id}"),
+                    serde_json::json!({
+                        "action": "reject_member",
+                        "dispatch_id": dispatch_id,
+                        "message": feedback
+                    }),
+                );
+            }
+        }
+    }
+
+    /// Highlight a slot under the dragged sub-tab and swap it in on release.
+    fn team_slot_drop(
+        &mut self,
+        ui: &Ui,
+        ctx: &egui::Context,
+        rects: &[Rect],
+        bounds: Rect,
+    ) {
+        let Some(payload) = egui::DragAndDrop::payload::<(u64, TeamTabId)>(ctx) else {
+            return;
+        };
+        if payload.0 != self.epoch {
+            return;
+        }
+        let Some(pointer) = ctx
+            .pointer_latest_pos()
+            .filter(|point| bounds.contains(*point))
+        else {
+            return;
+        };
+        let Some(index) = rects.iter().position(|rect| rect.contains(pointer)) else {
+            return;
+        };
+        let target = rects[index];
+        let accent = Palette::of(ui).accent;
+        ui.painter().rect(
+            target.shrink(2.),
+            6.,
+            accent.gamma_multiply(0.13),
+            Stroke::new(1.5, accent),
+            StrokeKind::Inside,
+        );
+        if ctx.input(|input| input.pointer.any_released()) {
+            egui::DragAndDrop::take_payload::<(u64, TeamTabId)>(ctx);
+            let tab = payload.1.clone();
+            // Never allow dropping a tab onto a slot already holding the same slot's
+            // target in a way that duplicates — assign_slot swaps instead.
+            self.team_workspace.assign_slot(index, tab);
+            ctx.request_repaint();
+        }
+    }
+}
+
+fn team_sub_tab(
+    ui: &mut Ui,
+    provider: Option<Provider>,
+    name: &str,
+    kind: MemberStatusKind,
+    status_label: &str,
+    selected: bool,
+) -> egui::Response {
+    let palette = Palette::of(ui);
+    let name = name.trim();
+    let name = if name.is_empty() { "成员" } else { name };
+    let label = format!("{name} · {status_label}");
+    let name_color = if selected { palette.ink } else { palette.muted };
+    let dot_color = status_color(kind, palette);
+    let name_galley = ui.painter().layout_no_wrap(
+        name.to_owned(),
+        FontId::proportional(12.5),
+        name_color,
+    );
+    let status_galley = ui.painter().layout_no_wrap(
+        status_label.to_owned(),
+        FontId::proportional(11.),
+        dot_color,
+    );
+    let name_w = name_galley.size().x;
+    let status_w = status_galley.size().x;
+    let logo_w = if provider.is_some() { 16. } else { 0. };
+    let gap = 6.;
+    let dot_w = 8.;
+    let width = 12. + logo_w + gap
+        + name_w + gap
+        + dot_w + gap
+        + status_w + 12.;
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(width, 28.), egui::Sense::click_and_drag());
+    response.widget_info(|| {
+        WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, &label)
+    });
+    if ui.is_rect_visible(rect) {
+        let fill = if selected {
+            palette.tint
+        } else if response.hovered() || response.has_focus() {
+            palette.accent_soft
+        } else {
+            palette.soft
+        };
+        ui.painter().rect_filled(rect, 9., fill);
+        if response.has_focus() {
+            ui.painter().rect_stroke(
+                rect,
+                9.,
+                Stroke::new(1., palette.tint_line),
+                StrokeKind::Inside,
+            );
+        }
+        let mut x = rect.left() + 12.;
+        if let Some(provider) = provider {
+            let logo_rect = Rect::from_center_size(egui::pos2(x + 7., rect.center().y), vec2(14., 14.));
+            paint_provider_logo(ui, provider, logo_rect);
+            x += logo_w + gap;
+        }
+        let name_pos = egui::pos2(x, rect.center().y - name_galley.size().y * 0.5);
+        ui.painter().galley(name_pos, name_galley, name_color);
+        x += name_w + gap;
+        ui.painter().circle_filled(egui::pos2(x + dot_w / 2., rect.center().y), 3.5, dot_color);
+        x += dot_w + gap;
+        let status_pos = egui::pos2(x, rect.center().y - status_galley.size().y * 0.5);
+        ui.painter().galley(status_pos, status_galley, dot_color);
+    }
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::orchestration::WorkerDispatch;
+
+    fn dispatch(status: &str, rework: u32) -> WorkerDispatch {
+        WorkerDispatch {
+            id: "d1".into(),
+            run_id: "run-1".into(),
+            task_id: "task-1".into(),
+            title: String::new(),
+            spec: String::new(),
+            provider: Provider::Codex,
+            model: None,
+            reasoning_effort: None,
+            permission_mode: None,
+            worktree_mode: "current".into(),
+            worktree_path: None,
+            worktree_branch: None,
+            base_commit: None,
+            worker_session_id: None,
+            worker_run_id: None,
+            status: status.into(),
+            outcome: None,
+            summary: String::new(),
+            files_modified: Vec::new(),
+            output: String::new(),
+            error: None,
+            reported_model: None,
+            progress_note: None,
+            progress_updated_at: None,
+            approval: None,
+            question: None,
+            retry_of_dispatch_id: None,
+            failure_count: 0,
+            depth: 0,
+            keep_open: false,
+            cleared: false,
+            origin_client_id: None,
+            created_at: 0,
+            updated_at: 0,
+            ended_at: None,
+            member_id: Some("frontend".into()),
+            member_name: Some("前端开发".into()),
+            wave_id: None,
+            rework_count: rework,
+            last_activity_at: None,
+        }
+    }
+
+    #[test]
+    fn member_status_classification_distinguishes_all_states() {
+        assert_eq!(member_status(&MemberPaneState::from_dispatch(&dispatch("running", 0), "/work")).0, MemberStatusKind::Working);
+        assert_eq!(member_status(&MemberPaneState::from_dispatch(&dispatch("starting", 0), "/work")).0, MemberStatusKind::Working);
+        assert_eq!(member_status(&MemberPaneState::from_dispatch(&dispatch("running", 2), "/work")).0, MemberStatusKind::Reworking);
+        assert_eq!(member_status(&MemberPaneState::from_dispatch(&dispatch("waiting_approval", 0), "/work")).0, MemberStatusKind::Waiting);
+        assert_eq!(member_status(&MemberPaneState::from_dispatch(&dispatch("waiting_answer", 0), "/work")).0, MemberStatusKind::Waiting);
+        assert_eq!(member_status(&MemberPaneState::from_dispatch(&dispatch("failed", 0), "/work")).0, MemberStatusKind::Failed);
+        assert_eq!(member_status(&MemberPaneState::from_dispatch(&dispatch("circuit_broken", 0), "/work")).0, MemberStatusKind::Failed);
+        assert_eq!(member_status(&MemberPaneState::from_dispatch(&dispatch("completed", 0), "/work")).0, MemberStatusKind::Completed);
+        assert_eq!(member_status(&MemberPaneState::from_dispatch(&dispatch("", 0), "/work")).0, MemberStatusKind::Idle);
+    }
+
+    #[test]
+    fn grid_geometry_slot_counts_match_layout() {
+        let bounds = Rect::from_min_size(egui::Pos2::ZERO, vec2(1200., 800.));
+        for (layout, expected) in [
+            (TeamLayoutMode::Single, 1),
+            (TeamLayoutMode::SplitHorizontal, 2),
+            (TeamLayoutMode::SplitVertical, 2),
+            (TeamLayoutMode::GridThree, 3),
+            (TeamLayoutMode::GridFour, 4),
+        ] {
+            let (rects, _) = team_grid_geometry(bounds, layout, 0.5, 0.5);
+            assert_eq!(rects.len(), expected, "{layout:?}");
+            // Every rect stays inside bounds and is non-empty.
+            for rect in &rects {
+                assert!(rect.width() > 0. && rect.height() > 0., "{layout:?} empty slot");
+                assert!(bounds.contains_rect(*rect), "{layout:?} slot outside bounds");
+            }
+        }
+    }
+}

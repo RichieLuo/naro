@@ -44,6 +44,43 @@ impl Desktop {
         )
     }
 
+    /// Resolve the team that should take over the next turn: the session's explicit
+    /// selection wins, otherwise fall back to the persisted session binding.
+    pub(super) fn effective_team_id(
+        &self,
+        provider: Provider,
+        session_id: Option<&str>,
+    ) -> Option<String> {
+        session_id.and_then(|sid| {
+            super::resolve_team_id(
+                self.view.selected_team_id.as_deref(),
+                &self.collaborations.team_bindings,
+                provider,
+                sid,
+            )
+        })
+    }
+
+    /// Persist a brand-new session's chosen team once a real `session_id` arrives.
+    pub(super) fn maybe_bind_selected_team(&mut self, ctx: &egui::Context) {
+        if self.view.team_bind_sent {
+            return;
+        }
+        let Some(team_id) = self.view.selected_team_id.clone() else {
+            return;
+        };
+        let Some(session_id) = self.view.id.clone() else {
+            return;
+        };
+        self.view.team_bind_sent = true;
+        self.collaborations.bind_session_team(
+            ctx,
+            self.view.target_provider,
+            session_id,
+            Some(team_id),
+        );
+    }
+
     pub(super) fn open(&mut self, ctx: &egui::Context, conversation: NaroConversation) {
         if !self.can_navigate_in_workspace() {
             return;
@@ -188,6 +225,7 @@ impl Desktop {
     ) {
         self.settings_page = None;
         self.scheduled_tasks.open = false;
+        self.teams_page.open = false;
         self.pair_dialog = false;
         self.quota_dialog = false;
         self.privacy_dialog = false;
@@ -540,7 +578,9 @@ impl Desktop {
                 "conversation_reference_ids": self.view.references.iter().map(|reference| &reference.id).collect::<Vec<_>>(),
                 "images": [],
                 "local_files": self.view.local_files,
-                "orchestration": null,
+                "orchestration": self
+                    .effective_team_id(target_provider, self.view.id.as_deref())
+                    .map(|team_id| serde_json::json!({ "enabled": true, "team_id": team_id })),
             }),
             self.view.local_files.clone(),
         ) {
@@ -668,7 +708,9 @@ impl Desktop {
                 "conversation_reference_ids": draft.references.iter().map(|reference| &reference.id).collect::<Vec<_>>(),
                 "images": [],
                 "local_files": draft.local_files,
-                "orchestration": null,
+                "orchestration": self
+                    .effective_team_id(target_provider, self.view.id.as_deref())
+                    .map(|team_id| serde_json::json!({ "enabled": true, "team_id": team_id })),
             }),
             draft.local_files.clone(),
         ) {

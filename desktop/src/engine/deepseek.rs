@@ -1,5 +1,6 @@
 //! DeepSeek Harness over the official `dsh --profile acp` stdio interface.
 mod history;
+mod live_text;
 
 use super::acp::{Updates, cancel_permission, prompt_blocks};
 use super::*;
@@ -378,7 +379,19 @@ pub(super) fn run(request: &TurnRequest, turn: &Turn<'_>) -> Result<(), String> 
         .as_deref()
         .unwrap_or(DEFAULT_PERMISSION_MODE);
     let cwd = strip_windows_verbatim(&request.cwd);
-    let mut rpc = connect(&cwd, None, Some(mode), turn.cancel)?;
+    let live_text_overlay = live_text::Overlay::new().ok();
+    let mut rpc = if let Some(overlay) = &live_text_overlay {
+        match connect(&cwd, Some(&overlay.path), Some(mode), turn.cancel) {
+            Err(_) if !turn.cancel.load(Ordering::Acquire) => {
+                // Older/custom DSH installations need not support the overlay.
+                // Fall back before opening a session or submitting its prompt.
+                connect(&cwd, None, Some(mode), turn.cancel)?
+            }
+            result => result?,
+        }
+    } else {
+        connect(&cwd, None, Some(mode), turn.cancel)?
+    };
     let (id, state) = open_session(
         &mut rpc,
         &cwd,
@@ -447,6 +460,7 @@ pub(super) fn run(request: &TurnRequest, turn: &Turn<'_>) -> Result<(), String> 
 
         let pending = Arc::new(Mutex::new(HashSet::new()));
         let mut updates = Updates::default();
+        let mut preview = live_text::Preview::default();
         let mut emit = |event| turn.send(event);
         let reply = rpc.request(
             "session/prompt",
@@ -457,8 +471,20 @@ pub(super) fn run(request: &TurnRequest, turn: &Turn<'_>) -> Result<(), String> 
                 let params = &frame["params"];
                 if params["sessionId"] == id {
                     match frame["method"].as_str() {
+                        Some(live_text::METHOD) if frame.get("id").is_none() => {
+                            if params["type"] == "delta" {
+                                updates.finish_thought(&mut emit);
+                            }
+                            preview.observe(params, &mut emit);
+                            return Ok(());
+                        }
                         Some("session/update") => {
-                            updates.observe(&harness_tool_kind(&params["update"]), &mut emit);
+                            let update = &params["update"];
+                            if preview.confirm(update, &mut emit) {
+                                updates.finish_thought(&mut emit);
+                            } else {
+                                updates.observe(&harness_tool_kind(update), &mut emit);
+                            }
                             return Ok(());
                         }
                         Some("session/request_permission")
@@ -474,6 +500,7 @@ pub(super) fn run(request: &TurnRequest, turn: &Turn<'_>) -> Result<(), String> 
                 rpc.reject(frame)
             },
         );
+        preview.clear(&mut emit);
         let outstanding = std::mem::take(&mut *pending.lock().unwrap());
         if turn.cancel.load(Ordering::Acquire) {
             let _ = rpc.send(json!({"method":"session/cancel", "params":{"sessionId":id}}));

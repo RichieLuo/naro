@@ -58,6 +58,9 @@ impl std::fmt::Debug for ToolConnection {
 pub struct TurnOrchestration {
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Optional team that should take over this turn (see `TeamPreset`).
+    #[serde(default)]
+    pub team_id: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -110,6 +113,13 @@ pub struct OrchestrationRun {
     pub origin_client_id: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+    /// Team this run belongs to (set when a team takes over the session).
+    #[serde(default)]
+    pub team_id: Option<String>,
+    /// Naro conversation id anchoring the coordinator (priority anchor for
+    /// `wake_loop`; fallback is the native engine `coordinator_session_id`).
+    #[serde(default)]
+    pub coordinator_conversation_id: Option<String>,
 }
 
 /// A DAG Task node belonging to an OrchestrationRun.
@@ -126,6 +136,12 @@ pub struct TaskNode {
     pub result_summary: Option<String>,
     pub created_at: i64,
     pub completed_at: Option<i64>,
+    /// Team member this task is assigned to (team mode).
+    #[serde(default)]
+    pub member_id: Option<String>,
+    /// Workspace policy chosen for this task (team mode).
+    #[serde(default)]
+    pub workspace_policy: Option<WorkspacePolicy>,
 }
 
 /// One Worker execution attempt (Dispatch) — first-class live session in Naro.
@@ -170,6 +186,22 @@ pub struct WorkerDispatch {
     pub created_at: i64,
     pub updated_at: i64,
     pub ended_at: Option<i64>,
+    /// Team member id this dispatch belongs to (team mode).
+    #[serde(default)]
+    pub member_id: Option<String>,
+    /// Human-readable member name snapshot (team mode).
+    #[serde(default)]
+    pub member_name: Option<String>,
+    /// Same-wave dispatch grouping id (populated from an approved plan; wave
+    /// aggregation itself lands in phase 2B).
+    #[serde(default)]
+    pub wave_id: Option<String>,
+    /// Rework/rejection count for this member's sub-session.
+    #[serde(default)]
+    pub rework_count: u32,
+    /// Last activity timestamp, feeding the 2B Watchdog timeout sweep.
+    #[serde(default)]
+    pub last_activity_at: Option<i64>,
 }
 
 impl WorkerDispatch {
@@ -227,6 +259,12 @@ pub struct RunSnapshot {
     pub dispatches: Vec<WorkerDispatch>,
     pub messages: Vec<MailMessage>,
     pub pending_questions: Vec<PendingQuestion>,
+    /// Team preset attached to this run (when `run.team_id` is set).
+    #[serde(default)]
+    pub team: Option<TeamPreset>,
+    /// The current pending (awaiting approval) dispatch plan, if any.
+    #[serde(default)]
+    pub pending_plan: Option<DispatchPlan>,
 }
 
 /// Lightweight UI action payload for `/api/orchestration/actions`.
@@ -235,6 +273,8 @@ pub struct UiAction {
     pub action: String,
     #[serde(default)]
     pub run_id: Option<String>,
+    #[serde(default)]
+    pub plan_id: Option<String>,
     #[serde(default)]
     pub dispatch_id: Option<String>,
     #[serde(default)]
@@ -259,4 +299,124 @@ pub struct UiAction {
     pub settings: Option<OrchestrationSettings>,
     #[serde(default)]
     pub extra: Option<Value>,
+}
+
+/// How a team coordinator hands work to its members.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DispatchMode {
+    /// Review the proposed plan before dispatching workers (default).
+    #[default]
+    ConfirmBeforeDispatch,
+    /// Dispatch workers automatically without a review step.
+    AutoDispatch,
+}
+
+/// Workspace isolation policy for a team.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspacePolicy {
+    /// Share the current working directory (default).
+    #[default]
+    Shared,
+    /// Use an independent Git worktree branch per worker.
+    Worktree,
+}
+
+/// A reusable team member role preset. `id` is unique within a team and is
+/// used to address this member when dispatching work.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct TeamMemberPreset {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub role_description: String,
+    /// Whether this member is the team manager. Exactly one member per team must be the manager.
+    pub is_manager: bool,
+    pub provider: Provider,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub permission_mode: Option<String>,
+    #[serde(default)]
+    pub system_prompt: String,
+    #[serde(default)]
+    pub sort_order: i32,
+}
+
+/// A reusable team configuration preset.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct TeamPreset {
+    #[serde(default)]
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub dispatch_mode: DispatchMode,
+    #[serde(default)]
+    pub default_workspace_policy: WorkspacePolicy,
+    #[serde(default = "default_watchdog_timeout_secs")]
+    pub watchdog_timeout_secs: u64,
+    #[serde(default)]
+    pub members: Vec<TeamMemberPreset>,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+fn default_watchdog_timeout_secs() -> u64 {
+    300
+}
+
+/// Binds an ordinary (or new) conversation session to a team, so a session can
+/// pick a team up front or be taken over by a team mid-flight.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct TeamSessionBinding {
+    pub provider: Provider,
+    pub session_id: String,
+    pub team_id: String,
+    pub bound_at: i64,
+}
+
+/// One item inside a team coordinator's proposed dispatch plan.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct DispatchPlanItem {
+    /// Unique short key within the plan (e.g. `frontend_ui` / `t1`), referenced by `deps`.
+    pub task_key: String,
+    /// Target team member id (must be a non-manager member of the team).
+    pub member_id: String,
+    pub title: String,
+    /// Self-contained task description and acceptance criteria.
+    pub spec: String,
+    /// Upstream `task_key`s that must complete before this item becomes ready.
+    #[serde(default)]
+    pub deps: Vec<String>,
+    /// Workspace isolation for this item; defaults to the team's
+    /// `default_workspace_policy` when not explicitly chosen.
+    #[serde(default)]
+    pub workspace_policy: WorkspacePolicy,
+}
+
+/// A coordinator-authored plan awaiting user approval (`pending | approved |
+/// rejected | superseded`). Once approved, its items are materialized into DAG
+/// `TaskNode`s and the ready first wave is auto-dispatched.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct DispatchPlan {
+    #[serde(default)]
+    pub id: String,
+    pub run_id: String,
+    pub team_id: String,
+    /// Overall plan and division-of-labour rationale.
+    pub summary: String,
+    pub items: Vec<DispatchPlanItem>,
+    pub status: String, // pending | approved | rejected | superseded
+    /// Rejection or revision feedback from the user.
+    #[serde(default)]
+    pub feedback: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
 }

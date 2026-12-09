@@ -31,6 +31,7 @@ mod conversation_actions;
 mod model_cache;
 mod poll;
 mod reference_actions;
+mod team_workspace;
 #[cfg(test)]
 mod tests;
 mod view_state;
@@ -225,6 +226,10 @@ enum Update {
     AttentionRead(SessionAttention, AttentionRead, bool),
     Snapshot(u64, String, Result<Option<Snapshot>, String>),
     OutgoingSnapshot(u64, String, Result<Option<Snapshot>, String>),
+    TeamSnapshot(String, String, Result<Option<Snapshot>, String>),
+    TeamTranscript(String, Result<Option<Transcript>, String>),
+    MemberSubmitted(String, uuid::Uuid, Result<Option<RunSummary>, SendFailure>),
+    TeamStop(String, String, Result<(), String>),
     Permission(u64, Result<Option<String>, String>),
     RunCommand(String, RunCommand, Result<Option<ComposerDraft>, String>),
     GitStatus(u64, Result<crate::git::GitStatus, String>),
@@ -259,6 +264,8 @@ struct Desktop {
     service: Service,
     scheduler: Option<crate::scheduler::Scheduler>,
     scheduled_tasks: ui::ScheduledTasks,
+    teams_page: ui::TeamsState,
+    plan_approval: ui::PlanApprovalState,
     remote: Option<RemoteClient>,
     local_view: Option<SavedView>,
     inactive_devices: HashMap<String, (RemoteClient, SavedView)>,
@@ -297,6 +304,7 @@ struct Desktop {
     recent_run: Option<String>,
     title_revision: u64,
     view: View,
+    team_workspace: team_workspace::TeamWorkspaceState,
     next_welcome_greeting: usize,
     history_serial: u64,
     parked_outgoing: HashMap<OutgoingConversation, ParkedOutgoing>,
@@ -447,6 +455,8 @@ impl Desktop {
             service,
             scheduler: scheduler.ok(),
             scheduled_tasks: Default::default(),
+            teams_page: Default::default(),
+            plan_approval: Default::default(),
             remote: None,
             local_view: None,
             inactive_devices: Default::default(),
@@ -491,6 +501,7 @@ impl Desktop {
             recent_run: None,
             title_revision: 0,
             view: View::new(initial_provider),
+            team_workspace: team_workspace::TeamWorkspaceState::default(),
             next_welcome_greeting: cc
                 .storage
                 .and_then(|storage| eframe::get_value(storage, "next_welcome_greeting"))

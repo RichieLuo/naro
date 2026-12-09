@@ -1,4 +1,5 @@
 use super::thumbnails::{PromptImage, RemoteImage, ThumbnailSource, Thumbnails};
+use super::team_workspace::TeamLayoutMode;
 use super::{style::*, *};
 use crate::{
     engine::{
@@ -35,6 +36,8 @@ mod scheduler;
 mod scheduler_integration;
 mod settings;
 mod sidebar;
+mod teams;
+mod team_workspace;
 mod thinking_fidget;
 #[cfg(test)]
 mod tests;
@@ -52,6 +55,7 @@ use sidebar::*;
 
 pub(super) use devices::{DeviceTab, PairingQr, QuestionForm};
 pub(super) use scheduler::SchedulerState as ScheduledTasks;
+pub(super) use teams::{PlanApprovalState, TeamsState};
 pub(super) use settings::{
     SettingsTab, settings_divider, settings_primary_button, settings_row,
 };
@@ -408,7 +412,9 @@ fn show_chat_scroll(
 impl Desktop {
     pub(super) fn paint(&mut self, ctx: &egui::Context) {
         let palette = Palette::from_context(ctx);
-        let chat_page = self.settings_page.is_none() && !self.scheduled_tasks.open;
+        let chat_page = self.settings_page.is_none()
+            && !self.scheduled_tasks.open
+            && !self.teams_page.open;
         let animate_home = chat_page && effort_wave::motion_allowed(ctx);
         self.home_playground.set_motion(animate_home);
         self.home_playground.observe_input(ctx);
@@ -449,6 +455,16 @@ impl Desktop {
             self.chat_menu.hide(ctx);
             self.files.hide_menu(ctx);
             self.paint_scheduler_page(ctx, &header);
+            self.settings(ctx);
+            self.privacy_modal(ctx);
+            self.paint_cli_import_dialog(ctx);
+            self.paint_in_app_notifications(ctx);
+            return;
+        }
+        if self.teams_page.open {
+            self.chat_menu.hide(ctx);
+            self.files.hide_menu(ctx);
+            self.paint_teams_page(ctx, &header);
             self.settings(ctx);
             self.privacy_modal(ctx);
             self.paint_cli_import_dialog(ctx);
@@ -504,7 +520,11 @@ impl Desktop {
                     let slot = painter.add(egui::Shape::Noop);
                     (painter, slot)
                 });
-                centered(ui, COLUMN, |ui| self.composer(ui, ctx, editor_max_height));
+                centered(ui, COLUMN, |ui| {
+                    self.team_chips(ui, ctx);
+                    self.plan_approval_card(ui, ctx);
+                    self.composer(ui, ctx, editor_max_height);
+                });
                 background
             });
         self.effort_wave.set_composer_rect(composer.response.rect);
@@ -545,6 +565,11 @@ impl Desktop {
         self.settings(ctx);
         self.privacy_modal(ctx);
         self.pending_pairing_modal(ctx);
+        // Surface any freshly-loaded Worktree diff and mount its modal.
+        if let Some(diff) = self.collaborations.pending_diff.take() {
+            self.view.helper_authorization.diff_modal = Some(diff);
+        }
+        self.paint_worktree_diff_modal(ctx);
         if self.quota_dialog {
             self.paint_quota_dialog(ctx);
         } else {
@@ -741,36 +766,51 @@ impl Desktop {
             return false;
         }
         let empty = self.view.is_new();
-        let welcome_offset = (ui.available_height() * 0.375 - 51.).max(0.);
         self.chat_menu.begin(ui);
-        let reset_scroll = std::mem::take(&mut self.view.reset_chat_scroll);
-        let _chat = show_chat_scroll(
-            ui,
-            self.epoch,
-            reset_scroll,
-            !empty || !self.view.outgoing.is_empty(),
-            |ui| {
-                if empty {
-                    ui.add_space(welcome_offset);
-                    centered(ui, 450., |ui| self.new_session_welcome(ui));
-                    if !self.view.outgoing.is_empty() {
-                        ui.add_space(20.);
+        self.team_sub_tab_bar(ui, ctx);
+
+        // In team grid mode the whole remaining area belongs to the custom grid:
+        // every slot manages its own ScrollArea instead of being squeezed into the
+        // single centered column below.
+        let grid_mode = self.team_workspace.layout != TeamLayoutMode::Single
+            && self.team_workspace.tabs.len() > 1;
+
+        if grid_mode && !empty {
+            self.paint_team_grid(ui, ctx);
+        } else {
+            let welcome_offset = (ui.available_height() * 0.375 - 51.).max(0.);
+            let reset_scroll = std::mem::take(&mut self.view.reset_chat_scroll);
+            let _chat = show_chat_scroll(
+                ui,
+                self.epoch,
+                reset_scroll,
+                !empty || !self.view.outgoing.is_empty(),
+                |ui| {
+                    if empty {
+                        ui.add_space(welcome_offset);
+                        centered(ui, 450., |ui| self.new_session_welcome(ui));
+                        if !self.view.outgoing.is_empty() {
+                            ui.add_space(20.);
+                            centered(ui, COLUMN, |ui| {
+                                self.render_outgoing(ui, &ConversationModels::default());
+                            });
+                        }
+                    } else {
+                        ui.add_space(24.);
                         centered(ui, COLUMN, |ui| {
-                            self.render_outgoing(ui, &ConversationModels::default());
+                            let tab = self.team_workspace.focused.clone();
+                            self.paint_team_pane(ui, tab);
                         });
                     }
-                } else {
-                    ui.add_space(24.);
-                    centered(ui, COLUMN, |ui| self.conversation(ui));
-                }
-                #[cfg(target_os = "windows")]
-                visualization::inline::scroll_chat(ui);
-                ui.add_space(20.);
-                if std::mem::take(&mut self.view.reveal_outgoing) {
-                    ui.scroll_to_cursor(Some(Align::Max));
-                }
-            },
-        );
+                    #[cfg(target_os = "windows")]
+                    visualization::inline::scroll_chat(ui);
+                    ui.add_space(20.);
+                    if std::mem::take(&mut self.view.reveal_outgoing) {
+                        ui.scroll_to_cursor(Some(Align::Max));
+                    }
+                },
+            );
+        }
         if let Some(path) = self.chat_menu.show(ui) {
             let cwd = self
                 .view
@@ -889,6 +929,39 @@ impl Desktop {
                     }
                 }
                 if self.view.id.is_some() {
+                    let bound_team = self
+                        .view
+                        .id
+                        .as_deref()
+                        .and_then(|sid| self.effective_team_id(self.view.target_provider, Some(sid)))
+                        .and_then(|team_id| {
+                            self.collaborations
+                                .team_by_id(&team_id)
+                                .map(|team| team.name.clone())
+                        });
+                    let takeover_label = bound_team
+                        .clone()
+                        .unwrap_or_else(|| language.text("团队接管").to_owned());
+                    let takeover_active = bound_team.is_some();
+                    let takeover_trigger = header_action(
+                        ui,
+                        Icon::Team,
+                        (!compact).then_some(takeover_label.as_str()),
+                        if takeover_active {
+                            language.text("当前会话已由团队接管")
+                        } else {
+                            language.text("团队接管")
+                        },
+                        takeover_active,
+                        takeover_active,
+                    );
+                    egui::Popup::menu(&takeover_trigger)
+                        .frame(popup(palette, Margin::same(8)))
+                        .show(|ui| {
+                            ui.set_width(224.);
+                            self.team_takeover_menu(ui, ctx);
+                        });
+
                     let trigger = Icon::More.button(ui, language.text("会话操作"), palette.muted);
                     egui::Popup::menu(&trigger)
                         .frame(popup(palette, Margin::same(8)))

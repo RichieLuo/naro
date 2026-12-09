@@ -34,7 +34,8 @@ fn dag_tasks_unlock_and_worker_tools_settle_cleanly() {
     )
     .unwrap();
 
-    // Prepare coordinator turn (default enabled, zero profile config required).
+    // Prepare coordinator turn bound to a team (orchestration is team-only in 2A).
+    let team = orch.save_team(team_fixture("", "研发团队")).unwrap();
     let mut req: crate::engine::TurnRequest = serde_json::from_value(json!({
         "provider": "codex",
         "session_id": "coord-sess-1",
@@ -42,10 +43,14 @@ fn dag_tasks_unlock_and_worker_tools_settle_cleanly() {
         "prompt": "Refactor auth module in phases"
     }))
     .unwrap();
+    req.orchestration = Some(TurnOrchestration {
+        enabled: true,
+        team_id: Some(team.id.clone()),
+    });
     let coord_token = orch
         .prepare_coordinator(&mut req, "parent-run-1", None)
         .unwrap()
-        .expect("coordinator should get orchestration token by default");
+        .expect("coordinator should get orchestration token for a team turn");
     assert!(req.helper_tools.is_some());
     assert_eq!(req.helper_tools.as_ref().unwrap().role, ToolRole::Coordinator);
 
@@ -129,6 +134,11 @@ fn dag_tasks_unlock_and_worker_tools_settle_cleanly() {
             created_at: ts,
             updated_at: ts,
             ended_at: None,
+            member_id: None,
+            member_name: None,
+            wave_id: None,
+            rework_count: 0,
+            last_activity_at: None,
         })
         .unwrap();
     }
@@ -245,6 +255,8 @@ fn git_worktree_create_diff_merge_and_cleanup_roundtrip() {
     run(&repo.0, &["config", "user.name", "Naro Test"]);
     run(&repo.0, &["config", "user.email", "test@naro.local"]);
     run(&repo.0, &["config", "commit.gpgsign", "false"]);
+    run(&repo.0, &["config", "core.autocrlf", "false"]);
+    run(&repo.0, &["config", "core.safecrlf", "false"]);
     std::fs::write(repo.0.join("app.txt"), "v1\n").unwrap();
     run(&repo.0, &["add", "."]);
     run(&repo.0, &["commit", "-m", "init"]);
@@ -288,7 +300,7 @@ fn git_worktree_create_diff_merge_and_cleanup_roundtrip() {
 fn mcp_bridge_enforces_coordinator_vs_worker_tool_scoping() {
     let coord_tools = crate::orchestration_bridge::tool_definitions_for(ToolRole::Coordinator);
     let worker_tools = crate::orchestration_bridge::tool_definitions_for(ToolRole::Worker);
-    assert_eq!(coord_tools.as_array().unwrap().len(), 8);
+    assert_eq!(coord_tools.as_array().unwrap().len(), 11);
     assert_eq!(worker_tools.as_array().unwrap().len(), 4);
 
     assert!(crate::orchestration_bridge::is_allowed_tool(
@@ -307,4 +319,1603 @@ fn mcp_bridge_enforces_coordinator_vs_worker_tool_scoping() {
         ToolRole::Worker,
         "naro_worker_start"
     ));
+}
+
+fn team_member(id: &str, name: &str, is_manager: bool) -> TeamMemberPreset {
+    TeamMemberPreset {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        role_description: String::new(),
+        is_manager,
+        provider: Provider::Codex,
+        model: None,
+        reasoning_effort: None,
+        permission_mode: None,
+        system_prompt: String::new(),
+        sort_order: 0,
+    }
+}
+
+fn team_fixture(id: &str, name: &str) -> TeamPreset {
+    TeamPreset {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        description: String::new(),
+        dispatch_mode: DispatchMode::ConfirmBeforeDispatch,
+        default_workspace_policy: WorkspacePolicy::Shared,
+        watchdog_timeout_secs: 300,
+        members: vec![
+            team_member("lead", "架构主管", true),
+            team_member("frontend", "前端开发", false),
+        ],
+        created_at: 0,
+        updated_at: 0,
+    }
+}
+
+fn test_orchestrator(dir: &TempDir) -> Orchestrator {
+    let service = crate::service::Service::default();
+    Orchestrator::open_at(
+        service,
+        "http://127.0.0.1:9/api/local/orchestration-tools".into(),
+        &dir.0,
+    )
+    .unwrap()
+}
+
+#[test]
+fn team_crud_preserves_created_at_and_cascades_delete() {
+    let dir = TempDir::new("team-crud");
+    let orch = test_orchestrator(&dir);
+
+    // Create: id is generated with a `team_` prefix, timestamps are stamped.
+    let saved = orch.save_team(team_fixture("", "研发团队")).unwrap();
+    assert!(saved.id.starts_with("team_"));
+    assert_eq!(saved.members.len(), 2);
+    assert!(saved.created_at > 0);
+    assert_eq!(saved.updated_at, saved.created_at);
+    let created_at = saved.created_at;
+    let team_id = saved.id.clone();
+
+    // Query and list.
+    let got = orch.get_team(&team_id).unwrap().unwrap();
+    assert_eq!(got.id, team_id);
+    assert_eq!(got.members.len(), 2);
+    assert_eq!(orch.list_teams().unwrap().len(), 1);
+
+    // Update: preserve created_at, member add/remove and order are respected.
+    let mut updated = saved.clone();
+    updated.name = "研发团队（改）".to_owned();
+    updated.members = vec![
+        team_member("lead", "架构主管", true),
+        team_member("backend", "后端开发", false),
+        team_member("frontend", "前端开发", false),
+    ];
+    let saved2 = orch.save_team(updated).unwrap();
+    assert_eq!(saved2.id, team_id);
+    assert_eq!(saved2.created_at, created_at);
+    assert!(saved2.updated_at >= saved2.created_at);
+    let ids: Vec<&str> = saved2.members.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, vec!["lead", "backend", "frontend"]);
+
+    // Bind a session to the team, then delete the team and verify cascading cleanup.
+    let binding = orch
+        .bind_session_team(Provider::Claude, "sess-1".to_owned(), team_id.clone())
+        .unwrap();
+    assert_eq!(binding.team_id, team_id);
+    assert_eq!(orch.list_session_team_bindings().unwrap().len(), 1);
+
+    assert!(orch.delete_team(&team_id).unwrap());
+    assert!(orch.get_team(&team_id).unwrap().is_none());
+    assert!(orch.list_session_team_bindings().unwrap().is_empty());
+    assert!(!orch.delete_team(&team_id).unwrap());
+}
+
+#[test]
+fn team_validation_rejects_bad_input_and_autofills_member_ids() {
+    let dir = TempDir::new("team-validation");
+    let orch = test_orchestrator(&dir);
+
+    // Empty (after trim) name.
+    assert!(orch.save_team(team_fixture("", "   ")).is_err());
+
+    // Zero managers.
+    let mut no_manager = team_fixture("", "团队");
+    no_manager.members = vec![team_member("lead", "成员", false)];
+    assert!(orch.save_team(no_manager).unwrap_err().contains("主管"));
+
+    // Multiple managers.
+    let mut two_managers = team_fixture("", "团队");
+    two_managers.members = vec![
+        team_member("a", "甲", true),
+        team_member("b", "乙", true),
+    ];
+    assert!(orch.save_team(two_managers).unwrap_err().contains("主管"));
+
+    // Duplicate member id.
+    let mut dup = team_fixture("", "团队");
+    dup.members = vec![
+        team_member("dup", "甲", true),
+        team_member("dup", "乙", false),
+    ];
+    assert!(orch.save_team(dup).unwrap_err().contains("重复"));
+
+    // Empty member ids are auto-generated to distinct stable short IDs.
+    let mut auto = team_fixture("", "团队");
+    auto.members = vec![
+        team_member("", "架构主管", true),
+        team_member("", "前端开发", false),
+    ];
+    let saved = orch.save_team(auto).unwrap();
+    assert!(saved.members[0].id.starts_with("m_"));
+    assert_ne!(saved.members[0].id, saved.members[1].id);
+}
+
+#[test]
+fn old_database_migrates_runs_team_id_column() {
+    let dir = TempDir::new("migrate");
+    let db_path = dir.0.join("orchestration.db");
+
+    // Simulate a pre-team-era database: `runs` table exists without `team_id`.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE runs (
+                id TEXT PRIMARY KEY,
+                objective TEXT NOT NULL,
+                coordinator_provider TEXT NOT NULL,
+                coordinator_session_id TEXT,
+                coordinator_run_id TEXT,
+                coordinator_model TEXT,
+                coordinator_reasoning_effort TEXT,
+                coordinator_permission_mode TEXT,
+                cwd TEXT NOT NULL,
+                status TEXT NOT NULL,
+                revision INTEGER NOT NULL DEFAULT 1,
+                consumer_generation INTEGER NOT NULL DEFAULT 0,
+                origin_client_id TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO runs(id, objective, coordinator_provider, cwd, status, revision, consumer_generation, created_at, updated_at)
+             VALUES('run-old', 'objective', 'codex', '/tmp', 'active', 1, 0, 1, 1)",
+            [],
+        )
+        .unwrap();
+    }
+
+    // Opening the Store applies the idempotent migration.
+    let store = store::Store::open(&dir.0).unwrap();
+
+    // Existing rows survive and read back with `team_id = None`.
+    let run = store.get_run("run-old").unwrap().unwrap();
+    assert_eq!(run.id, "run-old");
+    assert_eq!(run.team_id, None);
+
+    // The new column is fully writable and readable.
+    let mut with_team = run.clone();
+    with_team.team_id = Some("team_x".to_owned());
+    store.upsert_run(&with_team).unwrap();
+    let back = store.get_run("run-old").unwrap().unwrap();
+    assert_eq!(back.team_id.as_deref(), Some("team_x"));
+
+    // Re-opening is a no-op (idempotent).
+    let store2 = store::Store::open(&dir.0).unwrap();
+    assert_eq!(store2.get_run("run-old").unwrap().unwrap().team_id.as_deref(), Some("team_x"));
+}
+
+#[test]
+fn session_team_binding_override_and_unbind() {
+    let dir = TempDir::new("team-bindings");
+    let orch = test_orchestrator(&dir);
+
+    let team_a = orch.save_team(team_fixture("", "团队 A")).unwrap();
+    let team_b = orch.save_team(team_fixture("", "团队 B")).unwrap();
+
+    // Bind to a session.
+    let b1 = orch
+        .bind_session_team(Provider::Claude, "sess-override".to_owned(), team_a.id.clone())
+        .unwrap();
+    assert_eq!(b1.team_id, team_a.id);
+
+    // Override (team takeover): same session rebinds to a different team.
+    let b2 = orch
+        .bind_session_team(Provider::Claude, "sess-override".to_owned(), team_b.id.clone())
+        .unwrap();
+    assert_eq!(b2.team_id, team_b.id);
+    let bindings = orch.list_session_team_bindings().unwrap();
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0].team_id, team_b.id);
+
+    // Query by session.
+    let got = orch
+        .get_session_team_binding(Provider::Claude, "sess-override")
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.team_id, team_b.id);
+
+    // Unknown team is rejected.
+    assert!(orch
+        .bind_session_team(Provider::Claude, "sess-x".to_owned(), "team_missing".to_owned())
+        .is_err());
+
+    // Empty session id is rejected.
+    assert!(orch
+        .bind_session_team(Provider::Claude, "   ".to_owned(), team_a.id.clone())
+        .is_err());
+
+    // Unbind.
+    assert!(orch
+        .unbind_session_team(Provider::Claude, "sess-override")
+        .unwrap());
+    assert!(orch
+        .get_session_team_binding(Provider::Claude, "sess-override")
+        .unwrap()
+        .is_none());
+    assert!(!orch
+        .unbind_session_team(Provider::Claude, "sess-override")
+        .unwrap());
+}
+
+/// A team whose worker members use an offline provider so `approve_plan`'s
+/// first-wave auto-dispatch never spawns a real CLI during tests.
+fn team_fixture_offline() -> TeamPreset {
+    let mut team = team_fixture("", "研发团队");
+    for m in &mut team.members {
+        if !m.is_manager {
+            m.provider = Provider::DeepSeek;
+        }
+    }
+    team
+}
+
+fn member_dispatch(run_id: &str, member_id: &str) -> WorkerDispatch {
+    let ts = store::now_unix();
+    WorkerDispatch {
+        id: format!("disp-{member_id}"),
+        run_id: run_id.to_owned(),
+        task_id: format!("task-{member_id}"),
+        title: "任务".into(),
+        spec: "自包含说明".into(),
+        provider: Provider::Codex,
+        model: None,
+        reasoning_effort: None,
+        permission_mode: None,
+        worktree_mode: "current".into(),
+        worktree_path: None,
+        worktree_branch: None,
+        base_commit: None,
+        worker_session_id: None,
+        worker_run_id: None,
+        status: "completed".into(),
+        outcome: Some("succeeded".into()),
+        summary: String::new(),
+        files_modified: vec![],
+        output: "已完成".into(),
+        error: None,
+        reported_model: None,
+        progress_note: None,
+        progress_updated_at: None,
+        approval: None,
+        question: None,
+        retry_of_dispatch_id: None,
+        failure_count: 0,
+        depth: 1,
+        keep_open: false,
+        cleared: false,
+        origin_client_id: None,
+        created_at: ts,
+        updated_at: ts,
+        ended_at: Some(ts),
+        member_id: Some(member_id.to_owned()),
+        member_name: None,
+        wave_id: None,
+        rework_count: 0,
+        last_activity_at: None,
+    }
+}
+
+fn team_turn_request(dir: &std::path::Path, team_id: &str) -> crate::engine::TurnRequest {
+    let mut req: crate::engine::TurnRequest = serde_json::from_value(json!({
+        "provider": "codex",
+        "session_id": format!("sess-{}", team_id),
+        "cwd": dir,
+        "prompt": "请拆解任务"
+    }))
+    .unwrap();
+    req.orchestration = Some(TurnOrchestration {
+        enabled: true,
+        team_id: Some(team_id.to_owned()),
+    });
+    req
+}
+
+#[test]
+fn team_roster_prompt_includes_manager_prompt_and_mode_rules() {
+    let mut team = TeamPreset {
+        id: "team_x".into(),
+        name: "研发团队".into(),
+        description: "负责全栈研发".into(),
+        dispatch_mode: DispatchMode::ConfirmBeforeDispatch,
+        default_workspace_policy: WorkspacePolicy::Shared,
+        watchdog_timeout_secs: 300,
+        members: vec![
+            TeamMemberPreset {
+                id: "lead".into(),
+                name: "架构主管".into(),
+                role_description: "统筹拆解与验收".into(),
+                is_manager: true,
+                provider: Provider::Claude,
+                model: Some("claude-4".into()),
+                reasoning_effort: None,
+                permission_mode: None,
+                system_prompt: "你是严苛的架构主管。".into(),
+                sort_order: 0,
+            },
+            TeamMemberPreset {
+                id: "frontend".into(),
+                name: "前端开发".into(),
+                role_description: "负责 UI".into(),
+                is_manager: false,
+                provider: Provider::Codex,
+                model: Some("codex-1".into()),
+                reasoning_effort: None,
+                permission_mode: None,
+                system_prompt: String::new(),
+                sort_order: 1,
+            },
+        ],
+        created_at: 0,
+        updated_at: 0,
+    };
+
+    let prompt = super::prompts::team_coordinator_instructions(&team, None, &[]);
+    assert!(prompt.contains("架构主管"));
+    assert!(prompt.contains("你是严苛的架构主管"));
+    assert!(prompt.contains("frontend"));
+    assert!(prompt.contains("前端开发"));
+    assert!(prompt.contains("负责 UI"));
+    assert!(prompt.contains("codex"));
+    assert!(prompt.contains("先审后派"));
+    assert!(prompt.contains("naro_team_propose_plan"));
+
+    team.dispatch_mode = DispatchMode::AutoDispatch;
+    let auto = super::prompts::team_coordinator_instructions(&team, None, &[]);
+    assert!(auto.contains("自动派发"));
+    assert!(!auto.contains("先审后派"));
+}
+
+#[test]
+fn confirm_before_dispatch_gate_blocks_worker_start() {
+    let dir = TempDir::new("gate");
+    let orch = test_orchestrator(&dir);
+    let team = orch.save_team(team_fixture("", "研发团队")).unwrap();
+    let mut req = team_turn_request(&dir.0, &team.id);
+    let token = orch
+        .prepare_coordinator(&mut req, "r1", None)
+        .unwrap()
+        .unwrap();
+    let err = orch
+        .call_tool(
+            &token,
+            "naro_worker_start",
+            json!({"member_id": "frontend", "spec": "做点事"}),
+        )
+        .unwrap_err();
+    assert!(err.contains("先审后派"));
+}
+
+#[test]
+fn propose_plan_validates_member_task_key_and_cycles() {
+    let dir = TempDir::new("propose");
+    let orch = test_orchestrator(&dir);
+    let team = orch.save_team(team_fixture("", "研发团队")).unwrap();
+    let mut req = team_turn_request(&dir.0, &team.id);
+    let token = orch
+        .prepare_coordinator(&mut req, "r1", None)
+        .unwrap()
+        .unwrap();
+
+    // Unknown member.
+    let err = orch
+        .call_tool(
+            &token,
+            "naro_team_propose_plan",
+            json!({"summary": "s", "items": [{"task_key": "t1", "member_id": "ghost", "title": "t", "spec": "s"}]}),
+        )
+        .unwrap_err();
+    assert!(err.contains("名册"));
+
+    // Manager cannot be a worker.
+    let err = orch
+        .call_tool(
+            &token,
+            "naro_team_propose_plan",
+            json!({"summary": "s", "items": [{"task_key": "t1", "member_id": "lead", "title": "t", "spec": "s"}]}),
+        )
+        .unwrap_err();
+    assert!(err.contains("主管"));
+
+    // Duplicate task_key.
+    let err = orch
+        .call_tool(
+            &token,
+            "naro_team_propose_plan",
+            json!({"summary": "s", "items": [
+                {"task_key": "t1", "member_id": "frontend", "title": "a", "spec": "s"},
+                {"task_key": "t1", "member_id": "frontend", "title": "b", "spec": "s"}
+            ]}),
+        )
+        .unwrap_err();
+    assert!(err.contains("重复"));
+
+    // Dependency cycle.
+    let err = orch
+        .call_tool(
+            &token,
+            "naro_team_propose_plan",
+            json!({"summary": "s", "items": [
+                {"task_key": "t1", "member_id": "frontend", "title": "a", "spec": "s", "deps": ["t2"]},
+                {"task_key": "t2", "member_id": "frontend", "title": "b", "spec": "s", "deps": ["t1"]}
+            ]}),
+        )
+        .unwrap_err();
+    assert!(err.contains("成环"));
+}
+
+#[test]
+fn approve_plan_creates_dag_with_overrides_and_reject_plan_writes_mailbox() {
+    let dir = TempDir::new("plan");
+    let orch = test_orchestrator(&dir);
+    let mut team = team_fixture_offline();
+    team.members.push(TeamMemberPreset {
+        provider: Provider::DeepSeek,
+        ..team_member("backend", "后端开发", false)
+    });
+    let team = orch.save_team(team).unwrap();
+    let mut req = team_turn_request(&dir.0, &team.id);
+    let token = orch
+        .prepare_coordinator(&mut req, "r1", None)
+        .unwrap()
+        .unwrap();
+
+    let proposed = orch
+        .call_tool(
+            &token,
+            "naro_team_propose_plan",
+            json!({
+                "summary": "分两步",
+                "items": [
+                    {"task_key": "t1", "member_id": "frontend", "title": "UI", "spec": "做 UI"},
+                    {"task_key": "t2", "member_id": "backend", "title": "API", "spec": "做 API", "deps": ["t1"]}
+                ]
+            }),
+        )
+        .unwrap();
+    let run_id = proposed["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(proposed["status"], "pending");
+
+    // Approve with workspace_policy / member_id overrides.
+    let res = orch
+        .ui_action(
+            serde_json::from_value(json!({
+                "action": "approve_plan",
+                "run_id": run_id,
+                "extra": {"overrides": {
+                    "t1": {"workspace_policy": "worktree"},
+                    "t2": {"member_id": "frontend"}
+                }}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(res["status"], "approved");
+
+    let snap = orch.snapshot(&run_id).unwrap().unwrap();
+    assert_eq!(snap.tasks.len(), 2);
+    let t1 = snap.tasks.iter().find(|t| t.title == "UI").unwrap();
+    let t2 = snap.tasks.iter().find(|t| t.title == "API").unwrap();
+    assert_eq!(t1.status, "ready");
+    assert_eq!(t2.status, "pending");
+    assert_eq!(t2.deps, vec![t1.id.clone()]);
+    assert_eq!(t1.workspace_policy, Some(WorkspacePolicy::Worktree));
+    assert_eq!(t1.member_id.as_deref(), Some("frontend"));
+    assert_eq!(t2.member_id.as_deref(), Some("frontend"));
+
+    // Propose a second plan and reject it.
+    let proposed2 = orch
+        .call_tool(
+            &token,
+            "naro_team_propose_plan",
+            json!({
+                "summary": "二稿",
+                "items": [{"task_key": "t1", "member_id": "frontend", "title": "X", "spec": "Y"}]
+            }),
+        )
+        .unwrap();
+    let plan_id = proposed2["plan_id"].as_str().unwrap().to_owned();
+    let res2 = orch
+        .ui_action(
+            serde_json::from_value(json!({
+                "action": "reject_plan",
+                "run_id": run_id,
+                "plan_id": plan_id,
+                "message": "改一下"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(res2["status"], "rejected");
+
+    let snap2 = orch.snapshot(&run_id).unwrap().unwrap();
+    assert!(snap2
+        .messages
+        .iter()
+        .any(|m| m.msg_type == "plan_rejected" && m.body == "改一下"));
+}
+
+#[test]
+fn old_database_migrates_dispatches_and_tasks_new_columns() {
+    let dir = TempDir::new("migrate-dt");
+    let db_path = dir.0.join("orchestration.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE tasks (
+                id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                parent_task_id TEXT,
+                title TEXT NOT NULL,
+                spec TEXT NOT NULL,
+                deps_json TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL,
+                result_summary TEXT,
+                created_at INTEGER NOT NULL,
+                completed_at INTEGER
+             );
+             CREATE TABLE dispatches (
+                id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                title TEXT NOT NULL,
+                spec TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                model TEXT,
+                reasoning_effort TEXT,
+                permission_mode TEXT,
+                worktree_mode TEXT NOT NULL DEFAULT 'current',
+                worktree_path TEXT,
+                worktree_branch TEXT,
+                base_commit TEXT,
+                worker_session_id TEXT,
+                worker_run_id TEXT,
+                status TEXT NOT NULL,
+                outcome TEXT,
+                summary TEXT NOT NULL DEFAULT '',
+                files_modified_json TEXT NOT NULL DEFAULT '[]',
+                output TEXT NOT NULL DEFAULT '',
+                error TEXT,
+                reported_model TEXT,
+                progress_note TEXT,
+                progress_updated_at INTEGER,
+                approval_json TEXT,
+                question_json TEXT,
+                retry_of_dispatch_id TEXT,
+                failure_count INTEGER NOT NULL DEFAULT 0,
+                depth INTEGER NOT NULL DEFAULT 1,
+                keep_open INTEGER NOT NULL DEFAULT 0,
+                cleared INTEGER NOT NULL DEFAULT 0,
+                origin_client_id TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                ended_at INTEGER
+             );",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO tasks(id, run_id, title, spec, deps_json, status, created_at)
+             VALUES('task-old','run-old','t','s','[]','ready',1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO dispatches(id, run_id, task_id, title, spec, provider, worktree_mode,
+                                    status, summary, files_modified_json, output, failure_count,
+                                    depth, keep_open, cleared, created_at, updated_at)
+             VALUES('disp-old','run-old','task-old','t','s','codex','current','completed','','[]','',0,1,0,0,1,1)",
+            [],
+        )
+        .unwrap();
+    }
+
+    let store = store::Store::open(&dir.0).unwrap();
+    let d = store.get_dispatch("disp-old").unwrap().unwrap();
+    assert_eq!(d.member_id, None);
+    assert_eq!(d.rework_count, 0);
+    assert_eq!(d.last_activity_at, None);
+    let t = store.get_task("task-old").unwrap().unwrap();
+    assert_eq!(t.member_id, None);
+    assert_eq!(t.workspace_policy, None);
+
+    let mut d2 = d.clone();
+    d2.member_id = Some("frontend".into());
+    d2.rework_count = 3;
+    d2.last_activity_at = Some(9);
+    store.upsert_dispatch(&d2).unwrap();
+    assert_eq!(store.get_dispatch("disp-old").unwrap().unwrap().rework_count, 3);
+
+    let mut t2 = t.clone();
+    t2.member_id = Some("frontend".into());
+    t2.workspace_policy = Some(WorkspacePolicy::Worktree);
+    store.upsert_task(&t2).unwrap();
+    assert_eq!(
+        store.get_task("task-old").unwrap().unwrap().workspace_policy,
+        Some(WorkspacePolicy::Worktree)
+    );
+
+    let store2 = store::Store::open(&dir.0).unwrap();
+    assert_eq!(
+        store2
+            .get_dispatch("disp-old")
+            .unwrap()
+            .unwrap()
+            .member_id
+            .as_deref(),
+        Some("frontend")
+    );
+}
+
+#[test]
+fn member_reject_increments_rework_and_inspect_reads() {
+    let dir = TempDir::new("rework");
+    let orch = test_orchestrator(&dir);
+    let team = orch.save_team(team_fixture("", "研发团队")).unwrap();
+    let mut req = team_turn_request(&dir.0, &team.id);
+    let token = orch
+        .prepare_coordinator(&mut req, "r1", None)
+        .unwrap()
+        .unwrap();
+
+    // Establish the run (task_create triggers ensure_run).
+    let created = orch
+        .call_tool(&token, "naro_task_create", json!({"spec": "build", "title": "Build"}))
+        .unwrap();
+    let run_id = created["run_id"].as_str().unwrap().to_owned();
+
+    {
+        let s = orch.0.store.lock().unwrap();
+        s.upsert_dispatch(&member_dispatch(&run_id, "frontend"))
+            .unwrap();
+    }
+
+    let rej = orch
+        .call_tool(
+            &token,
+            "naro_member_reject",
+            json!({"member_id": "frontend", "feedback": "重做 UI"}),
+        )
+        .unwrap();
+    assert_eq!(rej["rework_count"], 1);
+
+    let insp = orch
+        .call_tool(&token, "naro_member_inspect", json!({"member_id": "frontend"}))
+        .unwrap();
+    assert_eq!(insp["member_id"], "frontend");
+    assert_eq!(insp["rework_count"], 1);
+    assert_eq!(insp["status"], "running");
+}
+
+#[test]
+fn ui_action_reject_member_shares_rework_logic_and_resets_task() {
+    let dir = TempDir::new("ui-reject");
+    let orch = test_orchestrator(&dir);
+    let team = orch.save_team(team_fixture("", "研发团队")).unwrap();
+    let mut req = team_turn_request(&dir.0, &team.id);
+    let token = orch
+        .prepare_coordinator(&mut req, "r1", None)
+        .unwrap()
+        .unwrap();
+    let created = orch
+        .call_tool(&token, "naro_task_create", json!({"spec": "build", "title": "Build"}))
+        .unwrap();
+    let run_id = created["run_id"].as_str().unwrap().to_owned();
+
+    {
+        let s = orch.0.store.lock().unwrap();
+        let d = member_dispatch(&run_id, "frontend");
+        // The dispatch's task already completed; the reject must reset it.
+        s.upsert_task(&TaskNode {
+            id: d.task_id.clone(),
+            run_id: run_id.clone(),
+            parent_task_id: None,
+            title: "Build".into(),
+            spec: "build".into(),
+            deps: vec![],
+            status: "completed".into(),
+            result_summary: Some("done".into()),
+            created_at: 1,
+            completed_at: Some(1),
+            member_id: Some("frontend".into()),
+            workspace_policy: None,
+        })
+        .unwrap();
+        s.upsert_dispatch(&d).unwrap();
+    }
+
+    let action: UiAction = serde_json::from_value(json!({
+        "action": "reject_member",
+        "dispatch_id": "disp-frontend",
+        "message": "重做 UI"
+    }))
+    .unwrap();
+    let res = orch.ui_action(action).unwrap();
+    assert_eq!(res["rework_count"], 1);
+    assert_eq!(res["status"], "running");
+    assert_eq!(res["dispatch_id"], "disp-frontend");
+
+    let s = orch.0.store.lock().unwrap();
+    let d = s.get_dispatch("disp-frontend").unwrap().unwrap();
+    assert_eq!(d.rework_count, 1);
+    assert_eq!(d.status, "running");
+    let t = s.get_task("task-frontend").unwrap().unwrap();
+    assert_eq!(t.status, "dispatched");
+    assert_eq!(t.result_summary, None);
+    assert_eq!(t.completed_at, None);
+}
+
+#[test]
+fn ui_action_reject_member_rolls_back_on_wake_failure() {
+    let dir = TempDir::new("ui-reject-rollback");
+    let orch = test_orchestrator(&dir);
+    {
+        let s = orch.0.store.lock().unwrap();
+        // Point at a non-existent run so `deliver_to_worker` -> `launch_worker_turn`
+        // fails after the rework counters were already bumped.
+        let mut d = member_dispatch("ghost-run", "frontend");
+        d.status = "completed".into();
+        d.outcome = Some("succeeded".into());
+        s.upsert_dispatch(&d).unwrap();
+    }
+
+    let action: UiAction = serde_json::from_value(json!({
+        "action": "reject_member",
+        "dispatch_id": "disp-frontend",
+        "message": "重做"
+    }))
+    .unwrap();
+    let err = orch.ui_action(action).unwrap_err();
+    assert!(err.contains("无法唤醒") || err.contains("未找到编排运行记录"), "{err}");
+
+    // The fake "running" state must be rolled back to the original status.
+    let s = orch.0.store.lock().unwrap();
+    let d = s.get_dispatch("disp-frontend").unwrap().unwrap();
+    assert_eq!(d.status, "completed");
+    assert_eq!(d.rework_count, 1);
+    assert!(d.error.as_deref().unwrap_or_default().contains("返工唤醒失败"));
+}
+
+#[test]
+fn non_team_ordinary_conversation_prepare_returns_none() {
+    let dir = TempDir::new("zero");
+    let orch = test_orchestrator(&dir);
+    let mut req: crate::engine::TurnRequest = serde_json::from_value(json!({
+        "provider": "codex",
+        "session_id": "ordinary-sess",
+        "cwd": dir.0,
+        "prompt": "帮我写首诗"
+    }))
+    .unwrap();
+    let token = orch.prepare_coordinator(&mut req, "r1", None).unwrap();
+    assert!(token.is_none());
+    assert!(req.helper_tools.is_none());
+}
+
+#[test]
+fn same_role_reuse_points_at_new_task_and_preserves_old_task() {
+    let dir = TempDir::new("reuse-task");
+    let orch = test_orchestrator(&dir);
+    let mut team = team_fixture("", "研发团队");
+    team.dispatch_mode = DispatchMode::AutoDispatch;
+    let team = orch.save_team(team).unwrap();
+    let mut req = team_turn_request(&dir.0, &team.id);
+    let token = orch
+        .prepare_coordinator(&mut req, "r1", None)
+        .unwrap()
+        .unwrap();
+
+    // Establish the run and a completed task_A.
+    let created = orch
+        .call_tool(&token, "naro_task_create", json!({"spec": "A", "title": "任务A"}))
+        .unwrap();
+    let run_id = created["run_id"].as_str().unwrap().to_owned();
+    let task_a = created["task_id"].as_str().unwrap().to_owned();
+    {
+        let s = orch.0.store.lock().unwrap();
+        let mut t = s.get_task(&task_a).unwrap().unwrap();
+        t.status = "completed".into();
+        s.upsert_task(&t).unwrap();
+    }
+    // An idle dispatch for "frontend" already points at task_A.
+    {
+        let s = orch.0.store.lock().unwrap();
+        let mut d = member_dispatch(&run_id, "frontend");
+        d.task_id = task_a.clone();
+        d.status = "completed".into();
+        s.upsert_dispatch(&d).unwrap();
+    }
+
+    // New task_B (dispatched).
+    let created_b = orch
+        .call_tool(&token, "naro_task_create", json!({"spec": "B", "title": "任务B"}))
+        .unwrap();
+    let task_b = created_b["task_id"].as_str().unwrap().to_owned();
+    let member = team.members.iter().find(|m| m.id == "frontend").unwrap().clone();
+    let task_b_node = orch
+        .0
+        .store
+        .lock()
+        .unwrap()
+        .get_task(&task_b)
+        .unwrap()
+        .unwrap();
+
+    // Apply the same-role reuse (DB-only helper, no CLI launch).
+    let reused = orch
+        .apply_member_reuse(&run_id, &member, &task_b_node, None, None, None, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(reused.task_id, task_b);
+
+    // The persistence is durable: the member's dispatch now points at task_B.
+    let persisted = orch
+        .0
+        .store
+        .lock()
+        .unwrap()
+        .find_dispatch_by_member(&run_id, "frontend")
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted.task_id, task_b);
+
+    // Old task_A is preserved as completed (never overwritten).
+    let old = orch
+        .0
+        .store
+        .lock()
+        .unwrap()
+        .get_task(&task_a)
+        .unwrap()
+        .unwrap();
+    assert_eq!(old.status, "completed");
+
+    // New task_B is tagged to the member but keeps its own status.
+    let newt = orch
+        .0
+        .store
+        .lock()
+        .unwrap()
+        .get_task(&task_b)
+        .unwrap()
+        .unwrap();
+    assert_eq!(newt.status, "ready");
+    assert_eq!(newt.member_id.as_deref(), Some("frontend"));
+}
+
+#[test]
+fn approve_and_reject_reject_non_pending_plans() {
+    let dir = TempDir::new("plan-gate");
+    let orch = test_orchestrator(&dir);
+    let team = orch.save_team(team_fixture_offline()).unwrap();
+    let mut req = team_turn_request(&dir.0, &team.id);
+    let token = orch
+        .prepare_coordinator(&mut req, "r1", None)
+        .unwrap()
+        .unwrap();
+
+    let proposed = orch
+        .call_tool(
+            &token,
+            "naro_team_propose_plan",
+            json!({"summary": "s", "items": [{"task_key": "t1", "member_id": "frontend", "title": "t", "spec": "s"}]}),
+        )
+        .unwrap();
+    let run_id = proposed["run_id"].as_str().unwrap().to_owned();
+    let plan_id = proposed["plan_id"].as_str().unwrap().to_owned();
+
+    let res = orch
+        .ui_action(
+            serde_json::from_value(json!({"action": "approve_plan", "run_id": run_id, "plan_id": plan_id}))
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(res["status"], "approved");
+
+    // Re-approving an already-approved plan is blocked.
+    let err = orch
+        .ui_action(
+            serde_json::from_value(json!({"action": "approve_plan", "run_id": run_id, "plan_id": plan_id}))
+                .unwrap(),
+        )
+        .unwrap_err();
+    assert!(err.contains("pending"));
+
+    // Rejecting an already-approved plan is blocked.
+    let err = orch
+        .ui_action(
+            serde_json::from_value(json!({"action": "reject_plan", "run_id": run_id, "plan_id": plan_id, "message": "no"}))
+                .unwrap(),
+        )
+        .unwrap_err();
+    assert!(err.contains("pending"));
+
+    // Reject a fresh plan once, then a second reject is blocked.
+    let proposed2 = orch
+        .call_tool(
+            &token,
+            "naro_team_propose_plan",
+            json!({"summary": "s2", "items": [{"task_key": "t1", "member_id": "frontend", "title": "t", "spec": "s"}]}),
+        )
+        .unwrap();
+    let plan_id2 = proposed2["plan_id"].as_str().unwrap().to_owned();
+    let res2 = orch
+        .ui_action(
+            serde_json::from_value(json!({"action": "reject_plan", "run_id": run_id, "plan_id": plan_id2, "message": "no"}))
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(res2["status"], "rejected");
+    let err = orch
+        .ui_action(
+            serde_json::from_value(json!({"action": "reject_plan", "run_id": run_id, "plan_id": plan_id2, "message": "again"}))
+                .unwrap(),
+        )
+        .unwrap_err();
+    assert!(err.contains("pending"));
+}
+
+#[test]
+fn approve_plan_first_wave_does_not_double_open_same_member() {
+    let dir = TempDir::new("wave-dedup");
+    let orch = test_orchestrator(&dir);
+    let team = orch.save_team(team_fixture_offline()).unwrap();
+    let mut req = team_turn_request(&dir.0, &team.id);
+    let token = orch
+        .prepare_coordinator(&mut req, "r1", None)
+        .unwrap()
+        .unwrap();
+
+    let proposed = orch
+        .call_tool(
+            &token,
+            "naro_team_propose_plan",
+            json!({
+                "summary": "两项",
+                "items": [
+                    {"task_key": "a", "member_id": "frontend", "title": "A", "spec": "A"},
+                    {"task_key": "b", "member_id": "frontend", "title": "B", "spec": "B"}
+                ]
+            }),
+        )
+        .unwrap();
+    let run_id = proposed["run_id"].as_str().unwrap().to_owned();
+
+    let res = orch
+        .ui_action(
+            serde_json::from_value(json!({"action": "approve_plan", "run_id": run_id}))
+                .unwrap(),
+        )
+        .unwrap();
+    // Only the FIRST ready task of a member is attempted in the first wave.
+    assert_eq!(res["first_wave_launched"].as_array().unwrap().len(), 1);
+
+    let snap = orch.snapshot(&run_id).unwrap().unwrap();
+    let frontend_dispatches = snap
+        .dispatches
+        .iter()
+        .filter(|d| d.member_id.as_deref() == Some("frontend"))
+        .count();
+    // The same member must never be double-opened in the same wave.
+    assert!(frontend_dispatches <= 1);
+    let dispatched = snap
+        .tasks
+        .iter()
+        .filter(|t| t.member_id.as_deref() == Some("frontend") && t.status == "dispatched")
+        .count();
+    let ready = snap
+        .tasks
+        .iter()
+        .filter(|t| t.member_id.as_deref() == Some("frontend") && t.status == "ready")
+        .count();
+    assert!(dispatched <= 1);
+    assert_eq!(dispatched + ready, 2);
+}
+
+fn mail(run_id: &str, from_actor: &str, msg_type: &str) -> MailMessage {
+    MailMessage {
+        id: format!("msg-{}-{msg_type}", from_actor.replace(':', "-")),
+        run_id: run_id.to_owned(),
+        from_actor: from_actor.to_owned(),
+        to_actor: "coordinator".into(),
+        msg_type: msg_type.to_owned(),
+        subject: "subject".into(),
+        body: "body".into(),
+        thread_id: None,
+        delivered_at: None,
+        read_at: None,
+        created_at: 0,
+    }
+}
+
+#[test]
+fn wave_barrier_holds_until_wave_settles_or_urgent_arrives() {
+    let mut a = member_dispatch("run", "a");
+    a.id = "disp-a".into();
+    a.wave_id = Some("wave-1".into());
+    a.status = "completed".into();
+
+    let mut b = member_dispatch("run", "b");
+    b.id = "disp-b".into();
+    b.wave_id = Some("wave-1".into());
+    b.status = "running".into();
+
+    let done_a = mail("run", "dispatch:disp-a", "worker_done");
+    let dispatches = vec![a.clone(), b.clone()];
+    // First sibling done while the second is still running -> hold.
+    assert!(runtime::should_hold_batch_for_wave(&[done_a.clone()], &dispatches));
+
+    // Both settled -> deliver the whole wave in one go.
+    let mut b_done = b.clone();
+    b_done.status = "completed".into();
+    let done_b = mail("run", "dispatch:disp-b", "worker_done");
+    assert!(!runtime::should_hold_batch_for_wave(
+        &[done_a, done_b],
+        &[a.clone(), b_done]
+    ));
+
+    // Urgent / interrupt messages always bypass the barrier.
+    for urgent in ["question", "escalation", "watchdog_alert", "user_intervention"] {
+        let m = mail("run", "dispatch:disp-a", urgent);
+        assert!(
+            !runtime::should_hold_batch_for_wave(&[m], &dispatches),
+            "{urgent} should bypass the wave barrier"
+        );
+    }
+
+    // Empty wave_id (single dispatch) delivers immediately.
+    let mut c = member_dispatch("run", "c");
+    c.id = "disp-c".into();
+    c.status = "completed".into();
+    assert!(!runtime::should_hold_batch_for_wave(
+        &[mail("run", "dispatch:disp-c", "worker_done")],
+        &[c]
+    ));
+}
+
+#[test]
+fn direct_worker_turn_finished_writes_intervention_and_merges_files() {
+    let dir = TempDir::new("direct-cb");
+    let orch = test_orchestrator(&dir);
+    let team = orch.save_team(team_fixture("", "研发团队")).unwrap();
+    let mut req = team_turn_request(&dir.0, &team.id);
+    let token = orch
+        .prepare_coordinator(&mut req, "r1", None)
+        .unwrap()
+        .unwrap();
+    let created = orch
+        .call_tool(&token, "naro_task_create", json!({"spec": "x", "title": "X"}))
+        .unwrap();
+    let run_id = created["run_id"].as_str().unwrap().to_owned();
+
+    {
+        let s = orch.0.store.lock().unwrap();
+        let mut d = member_dispatch(&run_id, "frontend");
+        d.worker_session_id = Some("conv-direct".into());
+        d.member_name = Some("前端开发".into());
+        d.files_modified = vec!["a.txt".into()];
+        s.upsert_dispatch(&d).unwrap();
+    }
+
+    orch.on_direct_worker_turn_finished(
+        Provider::Codex,
+        "conv-direct",
+        "把 a 改成 b",
+        "已完成 b 修改",
+        &["b.txt".into()],
+        false,
+    );
+
+    let snap = orch.snapshot(&run_id).unwrap().unwrap();
+    let d = snap
+        .dispatches
+        .iter()
+        .find(|d| d.member_id.as_deref() == Some("frontend"))
+        .unwrap();
+    assert!(d.files_modified.contains(&"a.txt".to_owned()));
+    assert!(d.files_modified.contains(&"b.txt".to_owned()));
+    assert!(d.output.contains("已完成 b 修改"));
+    let msg = snap
+        .messages
+        .iter()
+        .find(|m| m.msg_type == "user_intervention")
+        .unwrap();
+    assert_eq!(msg.to_actor, "coordinator");
+    assert!(msg.body.contains("前端开发"));
+    assert!(msg.body.contains("把 a 改成 b"));
+}
+
+#[test]
+fn direct_worker_turn_finished_ignores_cancelled_and_unknown_sessions() {
+    let dir = TempDir::new("direct-noop");
+    let orch = test_orchestrator(&dir);
+    let team = orch.save_team(team_fixture("", "研发团队")).unwrap();
+    let mut req = team_turn_request(&dir.0, &team.id);
+    let token = orch
+        .prepare_coordinator(&mut req, "r1", None)
+        .unwrap()
+        .unwrap();
+    let created = orch
+        .call_tool(&token, "naro_task_create", json!({"spec": "x", "title": "X"}))
+        .unwrap();
+    let run_id = created["run_id"].as_str().unwrap().to_owned();
+
+    {
+        let s = orch.0.store.lock().unwrap();
+        let mut d = member_dispatch(&run_id, "frontend");
+        d.worker_session_id = Some("conv-a".into());
+        s.upsert_dispatch(&d).unwrap();
+    }
+
+    orch.on_direct_worker_turn_finished(
+        Provider::Codex,
+        "conv-a",
+        "x",
+        "y",
+        &["f.txt".into()],
+        true,
+    );
+    orch.on_direct_worker_turn_finished(Provider::Codex, "conv-unknown", "x", "y", &[], false);
+    orch.on_direct_worker_turn_finished(Provider::Codex, "", "x", "y", &[], false);
+
+    let snap = orch.snapshot(&run_id).unwrap().unwrap();
+    assert!(!snap.messages.iter().any(|m| m.msg_type == "user_intervention"));
+}
+
+#[test]
+fn watchdog_flags_silent_running_member_with_cooldown_and_skips_waiting() {
+    let dir = TempDir::new("watchdog");
+    let orch = test_orchestrator(&dir);
+    let mut team = team_fixture("", "研发团队");
+    team.watchdog_timeout_secs = 60;
+    let team = orch.save_team(team).unwrap();
+    let mut req = team_turn_request(&dir.0, &team.id);
+    let token = orch
+        .prepare_coordinator(&mut req, "r1", None)
+        .unwrap()
+        .unwrap();
+    let created = orch
+        .call_tool(&token, "naro_task_create", json!({"spec": "x", "title": "X"}))
+        .unwrap();
+    let run_id = created["run_id"].as_str().unwrap().to_owned();
+
+    {
+        let s = orch.0.store.lock().unwrap();
+        let mut running = member_dispatch(&run_id, "frontend");
+        running.id = "disp-run".into();
+        running.status = "running".into();
+        running.last_activity_at = Some(1000);
+        running.updated_at = 1000;
+        s.upsert_dispatch(&running).unwrap();
+
+        // waiting_approval must never be flagged as silently stuck.
+        let mut waiting = member_dispatch(&run_id, "frontend");
+        waiting.id = "disp-wait".into();
+        waiting.member_id = Some("qa".into());
+        waiting.status = "waiting_approval".into();
+        waiting.last_activity_at = Some(1000);
+        waiting.updated_at = 1000;
+        s.upsert_dispatch(&waiting).unwrap();
+    }
+
+    let emitted = orch.check_watchdog_at(1120);
+    assert_eq!(emitted, 1);
+    let snap = orch.snapshot(&run_id).unwrap().unwrap();
+    assert_eq!(
+        snap.messages
+            .iter()
+            .filter(|m| m.msg_type == "watchdog_alert")
+            .count(),
+        1
+    );
+    assert!(snap
+        .messages
+        .iter()
+        .any(|m| m.msg_type == "watchdog_alert" && m.body.contains("frontend")));
+
+    // Same cooldown window: no duplicate alert.
+    assert_eq!(orch.check_watchdog_at(1121), 0);
+}
+
+#[test]
+fn watchdog_timeout_zero_skips_sweep() {
+    let dir = TempDir::new("watchdog-off");
+    let orch = test_orchestrator(&dir);
+    let mut team = team_fixture("", "研发团队");
+    team.watchdog_timeout_secs = 0;
+    let team = orch.save_team(team).unwrap();
+    let mut req = team_turn_request(&dir.0, &team.id);
+    let token = orch
+        .prepare_coordinator(&mut req, "r1", None)
+        .unwrap()
+        .unwrap();
+    let created = orch
+        .call_tool(&token, "naro_task_create", json!({"spec": "x", "title": "X"}))
+        .unwrap();
+    let run_id = created["run_id"].as_str().unwrap().to_owned();
+
+    {
+        let s = orch.0.store.lock().unwrap();
+        let mut d = member_dispatch(&run_id, "frontend");
+        d.status = "running".into();
+        d.last_activity_at = Some(1000);
+        d.updated_at = 1000;
+        s.upsert_dispatch(&d).unwrap();
+    }
+
+    assert_eq!(orch.check_watchdog_at(2000), 0);
+    let snap = orch.snapshot(&run_id).unwrap().unwrap();
+    assert!(!snap.messages.iter().any(|m| m.msg_type == "watchdog_alert"));
+}
+
+#[test]
+fn desktop_approval_overrides_serialize_into_backend_contract() {
+    let dir = TempDir::new("overrides-dt");
+    let orch = test_orchestrator(&dir);
+    let mut team = team_fixture_offline();
+    team.members.push(TeamMemberPreset {
+        provider: Provider::DeepSeek,
+        ..team_member("backend", "后端开发", false)
+    });
+    let team = orch.save_team(team).unwrap();
+    let mut req = team_turn_request(&dir.0, &team.id);
+    let token = orch
+        .prepare_coordinator(&mut req, "r1", None)
+        .unwrap()
+        .unwrap();
+
+    let proposed = orch
+        .call_tool(
+            &token,
+            "naro_team_propose_plan",
+            json!({
+                "summary": "s",
+                "items": [
+                    {"task_key": "t1", "member_id": "frontend", "title": "UI", "spec": "做 UI"},
+                    {"task_key": "t2", "member_id": "backend", "title": "API", "spec": "做 API"}
+                ]
+            }),
+        )
+        .unwrap();
+    let run_id = proposed["run_id"].as_str().unwrap().to_owned();
+
+    // Mirrors the desktop approval card's `build_plan_overrides` output shape.
+    let overrides = json!({
+        "t1": {"member_id": "backend", "workspace_policy": "worktree"},
+        "t2": {"workspace_policy": "shared"}
+    });
+    let res = orch
+        .ui_action(
+            serde_json::from_value(json!({
+                "action": "approve_plan",
+                "run_id": run_id,
+                "extra": {"overrides": overrides}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(res["status"], "approved");
+
+    let snap = orch.snapshot(&run_id).unwrap().unwrap();
+    let t1 = snap.tasks.iter().find(|t| t.title == "UI").unwrap();
+    let t2 = snap.tasks.iter().find(|t| t.title == "API").unwrap();
+    assert_eq!(t1.member_id.as_deref(), Some("backend"));
+    assert_eq!(t1.workspace_policy, Some(WorkspacePolicy::Worktree));
+    assert_eq!(t2.workspace_policy, Some(WorkspacePolicy::Shared));
+}
+
+fn e2e_worker(id: &str, name: &str, provider: Provider) -> TeamMemberPreset {
+    let mut member = team_member(id, name, false);
+    member.provider = provider;
+    member
+}
+
+/// Full end-to-end state-machine loop over the real `Store` + `Orchestrator`,
+/// chaining every phases-1–3 contract with simulated state advancement (no
+/// external LLM network): team creation → session binding → coordinator roster
+/// injection → the ConfirmBeforeDispatch hard gate → propose/approve a 3-item
+/// DAG with overrides → wave aggregation + DAG unlock → direct-intervention
+/// callback → rework rejection → watchdog silence sweep.
+#[test]
+fn end_to_end_team_collaboration_full_flow() {
+    let dir = TempDir::new("e2e-team");
+    let orch = test_orchestrator(&dir);
+
+    // (1) Custom 4-member team: 1 manager + frontend + backend + test.
+    let team = orch
+        .save_team(TeamPreset {
+            id: String::new(),
+            name: "端到端全栈团队".into(),
+            description: "主管 + 前端 + 后端 + 测试".into(),
+            dispatch_mode: DispatchMode::ConfirmBeforeDispatch,
+            default_workspace_policy: WorkspacePolicy::Shared,
+            watchdog_timeout_secs: 300,
+            members: vec![
+                TeamMemberPreset {
+                    id: "lead".into(),
+                    name: "架构主管".into(),
+                    role_description: "统筹拆解与验收".into(),
+                    is_manager: true,
+                    provider: Provider::Claude,
+                    model: Some("claude-4".into()),
+                    reasoning_effort: None,
+                    permission_mode: None,
+                    system_prompt: "你是严苛的架构主管，先审后派。".into(),
+                    sort_order: 0,
+                },
+                e2e_worker("frontend", "前端开发", Provider::Codex),
+                e2e_worker("backend", "后端开发", Provider::DeepSeek),
+                e2e_worker("test", "测试工程师", Provider::DeepSeek),
+            ],
+            created_at: 0,
+            updated_at: 0,
+        })
+        .unwrap();
+    assert_eq!(team.members.len(), 4);
+
+    // (2) Bind the main session to the team, then prepare a coordinator turn.
+    orch.bind_session_team(Provider::Claude, "sess-e2e".to_owned(), team.id.clone())
+        .unwrap();
+    let mut req: crate::engine::TurnRequest = serde_json::from_value(json!({
+        "provider": "claude",
+        "session_id": "sess-e2e",
+        "cwd": dir.0,
+        "prompt": "请为登录功能拆解协作任务"
+    }))
+    .unwrap();
+    let token = orch
+        .prepare_coordinator(&mut req, "parent-run-1", None)
+        .unwrap()
+        .expect("bound session should resolve the team and inject coordinator tools");
+    let instructions = req.helper_tools.as_ref().unwrap().instructions.clone();
+    assert!(instructions.contains("架构主管"));
+    assert!(instructions.contains("你是严苛的架构主管"));
+    assert!(instructions.contains("前端开发"));
+    assert!(instructions.contains("backend"));
+    assert!(instructions.contains("测试工程师"));
+
+    // An unbound ordinary single conversation stays 100% untouched.
+    let mut ordinary: crate::engine::TurnRequest = serde_json::from_value(json!({
+        "provider": "codex",
+        "session_id": "ordinary-sess",
+        "cwd": dir.0,
+        "prompt": "帮我写首诗"
+    }))
+    .unwrap();
+    assert!(orch.prepare_coordinator(&mut ordinary, "r1", None).unwrap().is_none());
+    assert!(ordinary.helper_tools.is_none());
+
+    // (3) ConfirmBeforeDispatch hard gate blocks worker start before approval.
+    let err = orch
+        .call_tool(
+            &token,
+            "naro_worker_start",
+            json!({"member_id": "frontend", "spec": "先做点事"}),
+        )
+        .unwrap_err();
+    assert!(err.contains("先审后派"), "{err}");
+
+    // (4) The manager proposes a 3-item DAG (frontend+backend wave 1, test wave 2).
+    let proposed = orch
+        .call_tool(
+            &token,
+            "naro_team_propose_plan",
+            json!({
+                "summary": "登录功能三波协作",
+                "items": [
+                    {"task_key": "fe", "member_id": "frontend", "title": "前端 UI", "spec": "实现登录页"},
+                    {"task_key": "be", "member_id": "backend", "title": "后端 API", "spec": "实现登录接口"},
+                    {"task_key": "qa", "member_id": "test", "title": "集成测试", "spec": "端到端验证", "deps": ["fe", "be"]}
+                ]
+            }),
+        )
+        .unwrap();
+    let run_id = proposed["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(proposed["status"], "pending");
+
+    // (5) User approves with overrides: `fe` -> worktree, `qa` reassigned to backend.
+    let res = orch
+        .ui_action(
+            serde_json::from_value(json!({
+                "action": "approve_plan",
+                "run_id": run_id,
+                "extra": {"overrides": {
+                    "fe": {"workspace_policy": "worktree"},
+                    "qa": {"member_id": "backend"}
+                }}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(res["status"], "approved");
+    assert_eq!(res["tasks_created"], 3);
+    let plan_id = res["plan_id"].as_str().unwrap().to_owned();
+
+    // Three TaskNodes materialized with real deps and the overrides applied.
+    let snap = orch.snapshot(&run_id).unwrap().unwrap();
+    let t_fe = snap.tasks.iter().find(|t| t.title == "前端 UI").unwrap().clone();
+    let t_be = snap.tasks.iter().find(|t| t.title == "后端 API").unwrap().clone();
+    let t_qa = snap.tasks.iter().find(|t| t.title == "集成测试").unwrap().clone();
+    assert_eq!(t_qa.deps, vec![t_fe.id.clone(), t_be.id.clone()]);
+    assert_eq!(t_fe.workspace_policy, Some(WorkspacePolicy::Worktree));
+    assert_eq!(t_fe.member_id.as_deref(), Some("frontend"));
+    assert_eq!(t_be.member_id.as_deref(), Some("backend"));
+    assert_eq!(t_qa.member_id.as_deref(), Some("backend"));
+
+    // Re-approving the already-approved plan is rejected.
+    let err = orch
+        .ui_action(
+            serde_json::from_value(json!({
+                "action": "approve_plan",
+                "run_id": run_id,
+                "plan_id": plan_id
+            }))
+            .unwrap(),
+        )
+        .unwrap_err();
+    assert!(err.contains("pending"), "{err}");
+
+    // (6) Wave aggregation + DAG unlock, settled through the real `naro_worker_done`
+    // path. The first-wave tasks are re-normalized to `ready` (the `approve_plan`
+    // auto-dispatch may have already flipped them) and two member sub-sessions are
+    // simulated deterministically.
+    {
+        let store = orch.0.store.lock().unwrap();
+        for tid in [&t_fe.id, &t_be.id] {
+            if let Some(mut t) = store.get_task(tid).unwrap() {
+                t.status = "ready".into();
+                store.upsert_task(&t).unwrap();
+            }
+        }
+    }
+    let ts = store::now_unix();
+    let wave = "wave-1".to_owned();
+    let mut fe_disp = member_dispatch(&run_id, "frontend");
+    fe_disp.id = "disp-frontend".into();
+    fe_disp.task_id = t_fe.id.clone();
+    fe_disp.provider = Provider::Codex;
+    fe_disp.member_name = Some("前端开发".into());
+    fe_disp.status = "running".into();
+    fe_disp.wave_id = Some(wave.clone());
+    fe_disp.worker_session_id = Some("conv-frontend".into());
+    fe_disp.last_activity_at = Some(ts);
+    let mut be_disp = member_dispatch(&run_id, "backend");
+    be_disp.id = "disp-backend".into();
+    be_disp.task_id = t_be.id.clone();
+    be_disp.provider = Provider::DeepSeek;
+    be_disp.member_name = Some("后端开发".into());
+    be_disp.status = "running".into();
+    be_disp.wave_id = Some(wave.clone());
+    be_disp.last_activity_at = Some(ts);
+    {
+        let store = orch.0.store.lock().unwrap();
+        store.upsert_dispatch(&fe_disp).unwrap();
+        store.upsert_dispatch(&be_disp).unwrap();
+    }
+    let fe_tok = "f".repeat(64);
+    let be_tok = "b".repeat(64);
+    {
+        let mut tokens = orch.0.tokens.lock().unwrap();
+        tokens.insert(fe_tok.clone(), runtime::TokenGrant::Worker {
+            run_id: run_id.clone(),
+            dispatch_id: "disp-frontend".into(),
+        });
+        tokens.insert(be_tok.clone(), runtime::TokenGrant::Worker {
+            run_id: run_id.clone(),
+            dispatch_id: "disp-backend".into(),
+        });
+    }
+
+    // Frontend finishes while backend is still running -> the wave barrier holds.
+    let fe_done = orch
+        .call_tool(&fe_tok, "naro_worker_done", json!({
+            "outcome": "succeeded",
+            "summary": "登录页已实现",
+            "files_modified": ["ui.rs"]
+        }))
+        .unwrap();
+    assert_eq!(fe_done["unblocked_tasks"], 0);
+    {
+        let store = orch.0.store.lock().unwrap();
+        let fe_now = store.get_dispatch("disp-frontend").unwrap().unwrap();
+        let be_now = store.get_dispatch("disp-backend").unwrap().unwrap();
+        assert!(runtime::should_hold_batch_for_wave(
+            &[mail(&run_id, "dispatch:disp-frontend", "worker_done")],
+            &[fe_now, be_now],
+        ));
+    }
+
+    // Backend finishes -> the barrier releases and the wave-2 test node unlocks.
+    let be_done = orch
+        .call_tool(&be_tok, "naro_worker_done", json!({
+            "outcome": "succeeded",
+            "summary": "登录接口已实现",
+            "files_modified": ["api.rs"]
+        }))
+        .unwrap();
+    assert_eq!(be_done["unblocked_tasks"], 1);
+    {
+        let store = orch.0.store.lock().unwrap();
+        let fe_now = store.get_dispatch("disp-frontend").unwrap().unwrap();
+        let be_now = store.get_dispatch("disp-backend").unwrap().unwrap();
+        assert!(!runtime::should_hold_batch_for_wave(
+            &[
+                mail(&run_id, "dispatch:disp-frontend", "worker_done"),
+                mail(&run_id, "dispatch:disp-backend", "worker_done"),
+            ],
+            &[fe_now, be_now],
+        ));
+    }
+    let snap = orch.snapshot(&run_id).unwrap().unwrap();
+    assert_eq!(
+        snap.tasks.iter().find(|t| t.title == "集成测试").unwrap().status,
+        "ready"
+    );
+
+    // (7) A direct user steering of the frontend sub-session is auto-relayed.
+    orch.on_direct_worker_turn_finished(
+        Provider::Codex,
+        "conv-frontend",
+        "把密码登录改成邮箱登录",
+        "已改为邮箱登录",
+        &["email.rs".into()],
+        false,
+    );
+    let snap = orch.snapshot(&run_id).unwrap().unwrap();
+    let fe_disp = snap.dispatches.iter().find(|d| d.id == "disp-frontend").unwrap();
+    assert!(fe_disp.files_modified.contains(&"ui.rs".to_owned()));
+    assert!(fe_disp.files_modified.contains(&"email.rs".to_owned()));
+    let msg = snap.messages.iter().find(|m| m.msg_type == "user_intervention").unwrap();
+    assert_eq!(msg.to_actor, "coordinator");
+    assert!(msg.body.contains("前端开发"));
+    assert!(msg.body.contains("邮箱登录"));
+
+    // (8) Rework rejection (coordinator tool) + watchdog silence sweep.
+    let rej = orch
+        .call_tool(&token, "naro_member_reject", json!({
+            "dispatch_id": "disp-frontend",
+            "feedback": "登录页样式重做"
+        }))
+        .unwrap();
+    assert_eq!(rej["rework_count"], 1);
+    {
+        let store = orch.0.store.lock().unwrap();
+        assert_eq!(store.get_dispatch("disp-frontend").unwrap().unwrap().rework_count, 1);
+        assert_eq!(store.get_task(&t_fe.id).unwrap().unwrap().status, "dispatched");
+    }
+
+    // A silent running member past the 300s timeout trips exactly one alert.
+    {
+        let store = orch.0.store.lock().unwrap();
+        let mut stale = member_dispatch(&run_id, "test");
+        stale.id = "disp-stale".into();
+        stale.status = "running".into();
+        stale.last_activity_at = Some(1000);
+        stale.updated_at = 1000;
+        store.upsert_dispatch(&stale).unwrap();
+    }
+    assert_eq!(orch.check_watchdog_at(1000 + 300 + 1), 1);
+    let snap = orch.snapshot(&run_id).unwrap().unwrap();
+    assert!(snap.messages.iter().any(|m| m.msg_type == "watchdog_alert"));
 }

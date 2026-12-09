@@ -325,6 +325,7 @@ fn snapshot() -> Snapshot {
         prompt: "Original prompt".into(),
         output: "Original reply".into(),
         draft: String::new(),
+        text_preview: String::new(),
         work: Work::default(),
         images: vec![],
         conversation_references: Vec::new(),
@@ -827,6 +828,25 @@ fn repeated_steering_keeps_previous_replies_before_their_follow_up() {
     assert_eq!(replies[2].text, "Reply to steer-2");
     assert_eq!(replies[3].after, Some("queue"));
     assert_eq!(replies[3].text, "Reply to queue\n\nStreaming continuation");
+}
+
+#[test]
+fn native_text_preview_extends_the_current_reply_without_changing_committed_text() {
+    let mut snapshot = snapshot();
+    snapshot.output = "First paragraph".into();
+    snapshot.text_preview = " continues…".into();
+    assert_eq!(snapshot.replies()[0].text, "First paragraph continues…");
+    assert_eq!(snapshot.output, "First paragraph");
+
+    // A remote desktop gets the same provisional text from the wire snapshot.
+    let wire = serde_json::to_value(&snapshot).unwrap();
+    let restored: Snapshot = serde_json::from_value(wire).unwrap();
+    assert_eq!(restored.replies()[0].text, "First paragraph continues…");
+
+    snapshot.follow_ups.push(follow_up("queued", SendMode::Queue));
+    let replies = snapshot.replies();
+    assert_eq!(replies[0].text, "First paragraph");
+    assert_eq!(replies[1].text, "Reply to queued continues…");
 }
 
 #[test]

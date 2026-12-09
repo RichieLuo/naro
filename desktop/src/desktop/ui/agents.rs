@@ -148,7 +148,7 @@ impl View {
     }
 }
 
-fn merge_agents<'a>(agents: impl Iterator<Item = &'a Agent>) -> Vec<Agent> {
+pub(super) fn merge_agents<'a>(agents: impl Iterator<Item = &'a Agent>) -> Vec<Agent> {
     let mut positions = HashMap::new();
     let mut merged: Vec<Agent> = Vec::new();
     for agent in agents {

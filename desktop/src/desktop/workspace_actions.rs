@@ -656,6 +656,8 @@ impl Desktop {
     }
 
     pub(super) fn open_settings(&mut self) {
+        self.scheduled_tasks.open = false;
+        self.teams_page.open = false;
         let mut config = settings::task_routing_config()
             .unwrap_or_else(|_| self.routing_config.clone());
         if config.groups.is_empty() {

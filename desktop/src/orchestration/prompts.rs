@@ -1,5 +1,16 @@
 //! Orca-inspired Coordinator Guide and Worker Preamble templates for Naro Orchestration.
+use super::model::{DispatchMode, DispatchPlan, TeamPreset, WorkerDispatch};
 use crate::engine::Provider;
+
+fn provider_label(p: Provider) -> &'static str {
+    match p {
+        Provider::Claude => "claude (Claude Code)",
+        Provider::Codex => "codex (Codex)",
+        Provider::Antigravity => "antigravity (Antigravity)",
+        Provider::Grok => "grok (Grok Build)",
+        Provider::DeepSeek => "deepseek (DeepSeek Harness)",
+    }
+}
 
 pub const COORDINATOR_FALLBACK_INSTRUCTIONS: &str = "Naro Orchestration is active. Dispatch parallel workers with naro_worker_start and end your turn; Naro will automatically wake you when workers report back or ask questions.";
 
@@ -61,6 +72,116 @@ Available engines on this machine: {} (default if omitted: `{}`).
         },
         default_engine,
         default_engine
+    )
+}
+
+/// Team coordinator guide: roster, role positioning, manager system prompt, and
+/// the team's dispatch rhythm (ConfirmBeforeDispatch vs AutoDispatch).
+pub fn team_coordinator_instructions(
+    team: &TeamPreset,
+    pending_plan: Option<&DispatchPlan>,
+    active_members: &[WorkerDispatch],
+) -> String {
+    let manager = team.members.iter().find(|m| m.is_manager);
+    let manager_name = manager.map(|m| m.name.as_str()).unwrap_or("主管");
+    let manager_prompt = manager.map(|m| m.system_prompt.trim()).unwrap_or("");
+    let manager_prompt_line = if manager_prompt.is_empty() {
+        String::new()
+    } else {
+        format!("\n## 主管自定义角色提示词\n{manager_prompt}")
+    };
+
+    let mut roster = String::new();
+    for m in team.members.iter().filter(|m| !m.is_manager) {
+        let engine = provider_label(m.provider);
+        let model = m
+            .model
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| format!("，模型 `{s}`"))
+            .unwrap_or_default();
+        let role = if m.role_description.trim().is_empty() {
+            String::new()
+        } else {
+            format!("（{}）", m.role_description.trim())
+        };
+        roster.push_str(&format!(
+            "- `{}`：{}{}{model}\n",
+            m.id, m.name, role
+        ));
+        let engine_line = format!("    引擎/模型：{engine}{model}\n");
+        roster.push_str(&engine_line);
+    }
+    if roster.is_empty() {
+        roster.push_str("（本团队暂无可用成员）\n");
+    }
+
+    // Active member statuses (same-role session reuse makes these the canonical tabs).
+    let mut active = String::new();
+    if active_members.is_empty() {
+        active.push_str("当前没有正在运行或最近活跃的成员子会话。\n");
+    } else {
+        for d in active_members {
+            active.push_str(&format!(
+                "- `{}`（dispatch `{}`）：状态 `{}`，返工 {} 次{}\n",
+                d.member_id.as_deref().unwrap_or(&d.task_id),
+                d.id,
+                d.status,
+                d.rework_count,
+                d.progress_note
+                    .as_deref()
+                    .map(|n| format!("，进度：{}", n))
+                    .unwrap_or_default()
+            ));
+        }
+    }
+
+    let pending = match pending_plan {
+        Some(plan) => format!(
+            "\n## 当前待审批方案\n方案 `{}`（状态 `{}`）：{}\n",
+            plan.id, plan.status, plan.summary
+        ),
+        None => String::new(),
+    };
+
+    let dispatch_rules = match team.dispatch_mode {
+        DispatchMode::ConfirmBeforeDispatch => {
+            r#"
+## 派发节奏（先审后派 · ConfirmBeforeDispatch）
+1. 先与需求方（用户）沟通，把需求、范围、验收标准与分工定型。
+2. 调用 `naro_team_propose_plan` 提交结构化《方案与分工单》，等待用户在界面审批。
+3. **严禁在审批通过前直接调用 `naro_worker_start`**：未审批的启动会被硬闸门拒绝。
+4. 用户审批通过后（`approve_plan`），Naro 会自动创建任务 DAG 并拉起首波成员；之后你在被唤醒时按需推进后续波次。"#
+        }
+        DispatchMode::AutoDispatch => {
+            r#"
+## 派发节奏（自动派发 · AutoDispatch）
+你可以直接调用 `naro_worker_start(member_id=...)` 派活给团队成员；也可以先用 `naro_task_create` 建好 DAG 再按波次派发。无需等待用户审批。"#
+        }
+    };
+
+    format!(
+        r#"[Naro 团队编排]
+你是团队“{team_name}”的主管（{manager_name}），负责把用户需求拆解并派发给下面的成员，汇总与验收他们的成果。{team_desc}
+{manager_prompt_line}
+
+## 团队名册
+{roster}
+## 成员当前状态
+{active}
+{pending}
+{dispatch_rules}
+
+## 验收与返工
+- 收到成员汇报后，若通过则推进下一波或向用户总结；若不通过，调用 `naro_member_reject` 打回原成员子会话返工（保留完整上下文）。
+- 若想查看成员完整过程细节，调用 `naro_member_inspect` 读取其状态、进度、最近输出与改动文件。
+- 每个成员对应唯一一个子会话（子 Tab）：同一角色默认复用既有子会话续聊，不要为同一角色重复派发并发子会话。"#,
+        team_name = team.name,
+        team_desc = if team.description.trim().is_empty() {
+            String::new()
+        } else {
+            format!("团队简介：{}", team.description.trim())
+        },
     )
 }
 

@@ -2422,6 +2422,7 @@ mod sidebar_tests {
             reply: true,
             error: true,
             approval: true,
+            team_attention: false,
         };
         for (scale, theme) in [
             (1., egui::ThemePreference::Light),
@@ -3267,6 +3268,84 @@ fn expanded_work_panel_renders_thinking_markdown() {
     assert!(labels.clone().any(|text| text == "思考"));
     assert!(labels.clone().any(|text| text == "Checking files"));
     assert!(!labels.clone().any(|text| text.contains("**")));
+}
+
+#[test]
+fn work_panel_preserves_manual_expansion_as_steps_grow_past_96() {
+    let ctx = egui::Context::default();
+    setup(&ctx);
+    ctx.style_mut(|style| style.animation_time = 0.);
+    let mut cache = egui_commonmark::CommonMarkCache::default();
+    let mut files = files::FileViewer::default();
+    let mut render = |work: &Work, events| {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(640., 460.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    render_reply(
+                        ui,
+                        &mut cache,
+                        &mut files,
+                        "",
+                        work,
+                        ReplyFileLinks::Local(Path::new("/tmp")),
+                        None,
+                    );
+                });
+            },
+        )
+    };
+    let visible_text = |frame: &egui::FullOutput, label: &str| {
+        frame.shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.text() == label => {
+                let center = text.visual_bounding_rect().center();
+                clipped.clip_rect.contains(center).then_some(center)
+            }
+            _ => None,
+        })
+    };
+    let click = |pos| {
+        let mut events = vec![egui::Event::PointerMoved(pos)];
+        events.extend([true, false].map(|pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }));
+        events
+    };
+    let record = |work: &mut Work, index| {
+        let text = format!("Command {index}");
+        let mut step = Step::thinking(text.clone(), StepStatus::Running, &text);
+        step.kind = StepKind::Command;
+        step.text_offset = Some(0);
+        work.record(step);
+    };
+
+    let mut work = Work::default();
+    for index in 0..96 {
+        record(&mut work, index);
+    }
+    let collapsed = render(&work, vec![]);
+    assert!(visible_text(&collapsed, "Command 0").is_none());
+    let header = visible_text(&collapsed, "正在运行命令").unwrap();
+    render(&work, click(header));
+    assert!(visible_text(&render(&work, vec![]), "Command 0").is_some());
+
+    record(&mut work, 96);
+    let still_open = render(&work, vec![]);
+    assert!(visible_text(&still_open, "97 项").is_some());
+    assert!(visible_text(&still_open, "Command 0").is_some());
+
+    render(&work, click(header));
+    record(&mut work, 97);
+    let still_closed = render(&work, vec![]);
+    assert!(visible_text(&still_closed, "98 项").is_some());
+    assert!(visible_text(&still_closed, "Command 0").is_none());
 }
 
 #[test]

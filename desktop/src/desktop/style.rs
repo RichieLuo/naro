@@ -413,6 +413,7 @@ pub(super) enum Icon {
     Desktop,
     Phone,
     Globe,
+    Team,
 }
 
 impl Icon {
@@ -921,6 +922,14 @@ impl Icon {
                     (-4.2, 2.2),
                 ]);
                 path(&[(-1.5, 5.2), (0., 5.8), (1.5, 5.2)]);
+            }
+            Self::Team => {
+                let head = Stroke::new(1.3 * scale, color);
+                // Three-person team: two heads in back, one leading in front.
+                for (x, y, r) in [(-4.4, -3.6, 2.2), (4.4, -3.6, 2.2), (0., -1.6, 2.4)] {
+                    painter.circle_stroke(point(x, y), r * scale, head);
+                }
+                path(&[(-4.4, 1.9), (0., 3.9), (4.4, 1.9)]);
             }
             Self::Left => path(&[(1.8, -3.8), (-2., 0.), (1.8, 3.8)]),
             Self::Chat => {

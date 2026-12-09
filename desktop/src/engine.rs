@@ -579,6 +579,10 @@ pub enum Event {
     Text(String),
     Answer(String),
     Draft(String),
+    /// A provisional prefix of the next native text chunk, with no paragraph break.
+    TextPreview(String),
+    /// Replace the provisional text with the canonical chunk; empty discards it.
+    CommitTextPreview(String),
     Step(work::Step),
     Agent(work::Agent),
     AgentActivity(work::AgentActivity),

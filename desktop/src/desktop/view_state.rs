@@ -491,6 +491,10 @@ pub(super) struct View {
     pub(super) run_provider: Option<Provider>,
     pub(super) run_model: Option<String>,
     pub(super) permission_mode: Option<String>,
+    /// Team chosen for a brand-new session (before a real `session_id` exists).
+    pub(super) selected_team_id: Option<String>,
+    /// Guards the one-shot `bind_session_team` call once the session gets an id.
+    pub(super) team_bind_sent: bool,
     pub(super) helper_authorization: collaboration::Draft,
     pub(super) helper_forms: ui::HelperForms,
     pub(super) question_form: Option<ui::QuestionForm>,
@@ -651,6 +655,8 @@ impl View {
             run_provider: None,
             run_model: None,
             permission_mode: None,
+            selected_team_id: None,
+            team_bind_sent: false,
             helper_authorization: collaboration::Draft::default(),
             helper_forms: ui::HelperForms::default(),
             question_form: None,
@@ -785,6 +791,39 @@ impl View {
             view.selection = model.clone();
         }
         view
+    }
+
+    /// Select a team for the current (typically brand-new) session and immediately
+    /// mirror the manager's engine, model, reasoning effort and permission mode.
+    pub(super) fn select_team(
+        &mut self,
+        team_id: String,
+        manager: Option<&crate::orchestration::TeamMemberPreset>,
+    ) {
+        self.selected_team_id = Some(team_id);
+        self.team_bind_sent = false;
+        let Some(manager) = manager else { return };
+        self.target_provider = manager.provider;
+        self.target_provider_explicit = true;
+        if self.is_new() {
+            self.provider = manager.provider;
+            if manager.provider != Provider::Claude {
+                self.startup.worktree.clear();
+            }
+        }
+        self.selection = ModelSelection {
+            model: manager.model.clone(),
+            reasoning_effort: manager.reasoning_effort.clone(),
+            fast_mode: None,
+        };
+        self.permission_mode = manager.permission_mode.clone();
+        self.needs_model_reselect = None;
+    }
+
+    /// Leave team mode and return this session to a plain single conversation.
+    pub(super) fn clear_team(&mut self) {
+        self.selected_team_id = None;
+        self.team_bind_sent = false;
     }
 
     pub(super) fn selected_model<'a>(&'a self, catalog: Option<&'a ModelCatalog>) -> Option<&'a str> {
@@ -1141,5 +1180,114 @@ pub(super) fn initial_delivery_unconfirmed(snapshot: &Snapshot) -> bool {
             .follow_ups
             .iter()
             .any(|entry| entry.delivery == crate::service::Delivery::Sent)
+}
+
+/// Resolve the team that should take over a turn: the session's explicit team
+/// selection wins over the persisted binding, and both fall back to `None`.
+pub(super) fn resolve_team_id(
+    selected_team_id: Option<&str>,
+    team_bindings: &[crate::orchestration::TeamSessionBinding],
+    provider: Provider,
+    session_id: &str,
+) -> Option<String> {
+    selected_team_id.map(str::to_owned).or_else(|| {
+        team_bindings
+            .iter()
+            .find(|binding| binding.provider == provider && binding.session_id == session_id)
+            .map(|binding| binding.team_id.clone())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::orchestration::{TeamMemberPreset, TeamSessionBinding};
+
+    fn binding(team_id: &str) -> TeamSessionBinding {
+        TeamSessionBinding {
+            provider: Provider::Codex,
+            session_id: "sess-1".into(),
+            team_id: team_id.into(),
+            bound_at: 0,
+        }
+    }
+
+    #[test]
+    fn resolve_team_id_prefers_selection_then_binding_then_none() {
+        assert_eq!(
+            resolve_team_id(Some("selected"), &[binding("bound")], Provider::Codex, "sess-1"),
+            Some("selected".to_owned())
+        );
+        assert_eq!(
+            resolve_team_id(None, &[binding("bound")], Provider::Codex, "sess-1"),
+            Some("bound".to_owned())
+        );
+        assert_eq!(resolve_team_id(None, &[], Provider::Codex, "sess-1"), None);
+    }
+
+    #[test]
+    fn selecting_a_team_mirrors_the_manager_configuration() {
+        let manager = TeamMemberPreset {
+            id: "lead".into(),
+            name: "主管".into(),
+            role_description: String::new(),
+            is_manager: true,
+            provider: Provider::Claude,
+            model: Some("opus".into()),
+            reasoning_effort: Some("high".into()),
+            permission_mode: Some("acceptEdits".into()),
+            system_prompt: String::new(),
+            sort_order: 0,
+        };
+        let mut view = View::new(Provider::Codex);
+        view.select_team("team-1".into(), Some(&manager));
+        assert_eq!(view.selected_team_id.as_deref(), Some("team-1"));
+        assert_eq!(view.target_provider, Provider::Claude);
+        assert_eq!(view.provider, Provider::Claude);
+        assert_eq!(view.selection.model.as_deref(), Some("opus"));
+        assert_eq!(view.selection.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(view.permission_mode.as_deref(), Some("acceptEdits"));
+
+        // Clearing returns the view to a plain single conversation.
+        view.clear_team();
+        assert_eq!(view.selected_team_id, None);
+    }
+
+    #[test]
+    fn session_team_switch_and_unbind_resolve_immediately() {
+        let provider = Provider::Codex;
+        let session_id = "sess-1";
+        let mut view = View::new(provider);
+
+        // New session selects team A before a real session id exists.
+        view.select_team("team-A".into(), None);
+        assert_eq!(
+            resolve_team_id(view.selected_team_id.as_deref(), &[], provider, session_id),
+            Some("team-A".to_owned())
+        );
+
+        // After the session gets an id, the persisted binding also resolves to A.
+        let bound_a = [binding("team-A")];
+        assert_eq!(
+            resolve_team_id(view.selected_team_id.as_deref(), &bound_a, provider, session_id),
+            Some("team-A".to_owned())
+        );
+
+        // Switching to team B takes effect immediately even before bindings refresh.
+        view.select_team("team-B".into(), None);
+        assert_eq!(
+            resolve_team_id(view.selected_team_id.as_deref(), &bound_a, provider, session_id),
+            Some("team-B".to_owned())
+        );
+
+        // Unbinding clears the selection and drops the local binding cache entry.
+        view.clear_team();
+        let mut bindings = vec![binding("team-A")];
+        bindings.retain(|b| !(b.provider == provider && b.session_id == session_id));
+        assert_eq!(
+            resolve_team_id(view.selected_team_id.as_deref(), &bindings, provider, session_id),
+            None
+        );
+    }
 }
 

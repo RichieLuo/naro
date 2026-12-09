@@ -1,0 +1,1125 @@
+//! Multi-member real-time streaming state for Naro smart teams (phase 3A).
+//!
+//! This module owns the *data* for the dynamic sub-tab bar and the member panes:
+//! which members have actually been dispatched (plan B — no dispatch, no tab),
+//! each member's live `Snapshot` / `Transcript`, and the per-member model and
+//! permission overrides the user tweaks in the single fixed composer. It is
+//! deliberately free of any `self.view` coupling so phase 3B can drop several
+//! `TeamTabId`s into a custom split/grid without touching the manager view.
+
+use super::*;
+use crate::{
+    orchestration::{RunSnapshot, WorkerDispatch},
+    service::{Approval, QuestionRequest},
+};
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+/// Identity of a sub-tab in the team workspace. `Manager` always comes first;
+/// `Member` keys are dispatch ids so a re-dispatched role keeps one unique tab.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum TeamTabId {
+    Manager,
+    Member(String),
+}
+
+/// How the visible team panes are laid out (phase 3B custom split / grid).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TeamLayoutMode {
+    /// Single pane showing only the focused tab (1 slot).
+    Single,
+    /// Left / right two-pane split (2 slots).
+    SplitHorizontal,
+    /// Top / bottom two-pane split (2 slots).
+    SplitVertical,
+    /// One main slot on the left + two stacked slots on the right (3 slots).
+    GridThree,
+    /// 2×2 four-pane grid (4 slots).
+    GridFour,
+}
+
+impl TeamLayoutMode {
+    /// Number of visible slots for this mode.
+    pub fn slot_count(self) -> usize {
+        match self {
+            Self::Single => 1,
+            Self::SplitHorizontal | Self::SplitVertical => 2,
+            Self::GridThree => 3,
+            Self::GridFour => 4,
+        }
+    }
+
+    /// The largest layout that fits `n` distinct tabs without duplicating a pane.
+    fn from_slot_count(n: usize) -> Self {
+        match n {
+            0 | 1 => Self::Single,
+            2 => Self::SplitHorizontal,
+            3 => Self::GridThree,
+            _ => Self::GridFour,
+        }
+    }
+}
+
+/// Clamp range for the split ratios.
+const SPLIT_MIN: f32 = 0.22;
+const SPLIT_MAX: f32 = 0.78;
+
+/// Per-member pane state: history, live snapshot, and the model/permission
+/// overrides bound to the single fixed composer when this member is focused.
+#[derive(Clone)]
+pub struct MemberPaneState {
+    /// Keys `members` and provides a stable tab identity even when a pane is
+    /// rendered detached from its map entry (phase 3B grids).
+    #[allow(dead_code)]
+    pub dispatch_id: String,
+    pub member_id: Option<String>,
+    pub member_name: String,
+    pub title: String,
+    pub provider: Provider,
+    pub conversation_id: Option<String>,
+    pub run_id: Option<String>,
+    pub cwd: PathBuf,
+    pub selection: ModelSelection,
+    pub permission_mode: Option<String>,
+    pub user_model_overridden: bool,
+    pub user_permission_overridden: bool,
+    pub transcript: Transcript,
+    pub transcript_loading: bool,
+    pub transcript_loaded_conv: Option<String>,
+    pub transcript_dirty: bool,
+    pub last_transcript_refresh: Option<Instant>,
+    pub last_dispatch_ended_at: Option<i64>,
+    pub snapshot: Option<Snapshot>,
+    pub snapshot_pending: bool,
+    pub direct_run_id: Option<String>,
+    pub pending_send: bool,
+    pub error: Option<String>,
+    pub status: String,
+    pub rework_count: u32,
+    pub worktree_branch: Option<String>,
+    pub output: String,
+    /// Orchestration-worker approval / question (from the dispatch), if any.
+    pub approval: Option<Approval>,
+    pub question: Option<QuestionRequest>,
+    /// Transient UI state for the in-pane "打回重做" feedback row.
+    pub reject_open: bool,
+    pub reject_feedback: String,
+    /// Transient UI state for the two-step "清理 Worktree" confirmation.
+    pub cleanup_confirm: bool,
+}
+
+impl MemberPaneState {
+    pub fn from_dispatch(dispatch: &WorkerDispatch, run_cwd: &str) -> Self {
+        let mut state = Self {
+            dispatch_id: dispatch.id.clone(),
+            member_id: dispatch.member_id.clone(),
+            member_name: String::new(),
+            title: dispatch.title.clone(),
+            provider: dispatch.provider,
+            conversation_id: dispatch.worker_session_id.clone(),
+            run_id: dispatch.worker_run_id.clone(),
+            cwd: PathBuf::new(),
+            selection: ModelSelection {
+                model: dispatch.model.clone(),
+                reasoning_effort: dispatch.reasoning_effort.clone(),
+                fast_mode: None,
+            },
+            permission_mode: dispatch.permission_mode.clone(),
+            user_model_overridden: false,
+            user_permission_overridden: false,
+            transcript: Transcript::default(),
+            transcript_loading: false,
+            transcript_loaded_conv: None,
+            transcript_dirty: false,
+            last_transcript_refresh: None,
+            last_dispatch_ended_at: None,
+            snapshot: None,
+            snapshot_pending: false,
+            direct_run_id: None,
+            pending_send: false,
+            error: None,
+            status: dispatch.status.clone(),
+            rework_count: dispatch.rework_count,
+            worktree_branch: dispatch.worktree_branch.clone(),
+            output: dispatch.output.clone(),
+            approval: dispatch.approval.clone(),
+            question: dispatch.question.clone(),
+            reject_open: false,
+            reject_feedback: String::new(),
+            cleanup_confirm: false,
+        };
+        state.member_name = member_name(&state.member_id, &dispatch.member_name);
+        state.cwd = member_cwd(dispatch, run_cwd);
+        state
+    }
+
+    /// Refresh non-user-editable fields from a fresh dispatch while preserving
+    /// any model/permission the user just picked in the composer. Also tracks
+    /// `transcript_dirty` so a finished round triggers exactly one history reload.
+    pub fn sync_from_dispatch(&mut self, dispatch: &WorkerDispatch, run_cwd: &str) {
+        let was_worker_live = self.is_worker_live();
+        self.member_id = dispatch.member_id.clone();
+        self.member_name = member_name(&self.member_id, &dispatch.member_name);
+        self.title = dispatch.title.clone();
+        // A user-overridden engine/model must survive snapshot refreshes: only
+        // reset provider + selection when the user has not hand-picked them.
+        if !self.user_model_overridden {
+            self.provider = dispatch.provider;
+            self.selection = ModelSelection {
+                model: dispatch.model.clone(),
+                reasoning_effort: dispatch.reasoning_effort.clone(),
+                fast_mode: None,
+            };
+        }
+        self.conversation_id = dispatch.worker_session_id.clone();
+        self.run_id = dispatch.worker_run_id.clone();
+        self.cwd = member_cwd(dispatch, run_cwd);
+        self.status = dispatch.status.clone();
+        self.rework_count = dispatch.rework_count;
+        self.worktree_branch = dispatch.worktree_branch.clone();
+        self.output = dispatch.output.clone();
+        self.approval = dispatch.approval.clone();
+        self.question = dispatch.question.clone();
+        if !self.user_permission_overridden {
+            self.permission_mode = dispatch.permission_mode.clone();
+        }
+
+        // Transcript dirtiness: first conversation id, a worker round ending, or
+        // a non-live dispatch whose `ended_at` changed under us.
+        if self.transcript_loaded_conv.as_deref() != dispatch.worker_session_id.as_deref() {
+            self.transcript_dirty = true;
+        }
+        if was_worker_live && !self.is_worker_live() {
+            self.transcript_dirty = true;
+        }
+        if !self.is_worker_live() {
+            if self
+                .last_dispatch_ended_at
+                .is_some_and(|previous| Some(previous) != dispatch.ended_at)
+            {
+                self.transcript_dirty = true;
+            }
+            self.last_dispatch_ended_at = dispatch.ended_at;
+        }
+    }
+
+    /// True only while the dispatched worker itself is actively running (or
+    /// blocked on approval/user input) *and* still carries a worker run id.
+    /// The backend keeps the last `worker_run_id` after a task finishes, so a
+    /// `completed`/`failed`/`stopped`/`circuit_broken` member is never "live".
+    pub fn is_worker_live(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "starting" | "running" | "waiting_approval" | "waiting_user"
+        ) && self.run_id.is_some()
+    }
+
+    /// The run id to stream / steer / stop right now: a user-steered direct run
+    /// always wins; otherwise the worker run only counts while the worker is live.
+    pub fn live_run_id(&self) -> Option<&str> {
+        if let Some(direct) = self.direct_run_id.as_deref() {
+            return Some(direct);
+        }
+        if self.is_worker_live() {
+            self.run_id.as_deref()
+        } else {
+            None
+        }
+    }
+
+    /// Whether this member currently has anything live to stream.
+    pub fn is_live(&self) -> bool {
+        self.live_run_id().is_some()
+    }
+}
+
+fn member_name(member_id: &Option<String>, snapshot: &Option<String>) -> String {
+    snapshot
+        .as_ref()
+        .filter(|name| !name.trim().is_empty())
+        .or(member_id.as_ref())
+        .cloned()
+        .unwrap_or_else(|| "成员".to_owned())
+}
+
+fn member_cwd(dispatch: &WorkerDispatch, run_cwd: &str) -> PathBuf {
+    dispatch
+        .worktree_path
+        .as_ref()
+        .filter(|path| !path.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(run_cwd))
+}
+
+/// The whole team workspace state, hung off `Desktop`.
+pub struct TeamWorkspaceState {
+    pub active_run_id: Option<String>,
+    pub tabs: Vec<TeamTabId>,
+    pub focused: TeamTabId,
+    pub members: HashMap<String, MemberPaneState>,
+    pub layout: TeamLayoutMode,
+    pub split_x: f32,
+    pub split_y: f32,
+    pub slots: Vec<TeamTabId>,
+}
+
+impl Default for TeamWorkspaceState {
+    fn default() -> Self {
+        Self {
+            active_run_id: None,
+            tabs: vec![TeamTabId::Manager],
+            focused: TeamTabId::Manager,
+            members: HashMap::new(),
+            layout: TeamLayoutMode::Single,
+            split_x: 0.5,
+            split_y: 0.5,
+            slots: vec![TeamTabId::Manager],
+        }
+    }
+}
+
+impl TeamWorkspaceState {
+    /// Plan B: only dispatched (non-cleared) members produce a tab.
+    pub fn plan_tabs(dispatches: &[WorkerDispatch]) -> Vec<TeamTabId> {
+        let mut tabs = vec![TeamTabId::Manager];
+        for dispatch in dispatches.iter().filter(|dispatch| !dispatch.cleared) {
+            tabs.push(TeamTabId::Member(dispatch.id.clone()));
+        }
+        tabs
+    }
+
+    pub fn reset(&mut self) {
+        self.active_run_id = None;
+        self.tabs = vec![TeamTabId::Manager];
+        self.focused = TeamTabId::Manager;
+        self.members.clear();
+        self.layout = TeamLayoutMode::Single;
+        self.split_x = 0.5;
+        self.split_y = 0.5;
+        self.slots = vec![TeamTabId::Manager];
+    }
+
+    /// Reset focus when the open conversation's team run changes.
+    pub fn switch_run(&mut self, run_id: Option<String>) {
+        if self.active_run_id != run_id {
+            self.reset();
+            self.active_run_id = run_id;
+        }
+    }
+
+    pub fn sync_tabs(&mut self, snapshot: &RunSnapshot) {
+        let tabs = Self::plan_tabs(&snapshot.dispatches);
+        if !tabs.contains(&self.focused) {
+            self.focused = TeamTabId::Manager;
+        }
+        self.tabs = tabs;
+        self.reconcile_slots();
+    }
+
+    pub fn sync_members(&mut self, snapshot: &RunSnapshot) {
+        let run_cwd = snapshot.run.cwd.clone();
+        let active: HashSet<String> = snapshot
+            .dispatches
+            .iter()
+            .filter(|dispatch| !dispatch.cleared)
+            .map(|dispatch| dispatch.id.clone())
+            .collect();
+        self.members.retain(|id, _| active.contains(id));
+        for dispatch in snapshot.dispatches.iter().filter(|dispatch| !dispatch.cleared) {
+            match self.members.get_mut(&dispatch.id) {
+                Some(member) => member.sync_from_dispatch(dispatch, &run_cwd),
+                None => {
+                    self.members
+                        .insert(dispatch.id.clone(), MemberPaneState::from_dispatch(dispatch, &run_cwd));
+                }
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn member(&self, dispatch_id: &str) -> Option<&MemberPaneState> {
+        self.members.get(dispatch_id)
+    }
+
+    #[allow(dead_code)]
+    pub fn member_mut(&mut self, dispatch_id: &str) -> Option<&mut MemberPaneState> {
+        self.members.get_mut(dispatch_id)
+    }
+
+    pub fn focused_member_id(&self) -> Option<&str> {
+        match &self.focused {
+            TeamTabId::Member(id) => Some(id.as_str()),
+            TeamTabId::Manager => None,
+        }
+    }
+
+    pub fn focus(&mut self, tab: TeamTabId) {
+        self.focused = tab.clone();
+        if self.layout == TeamLayoutMode::Single {
+            self.slots = vec![tab];
+        }
+    }
+
+    /// The slot index currently holding `tab`, if any.
+    pub fn slot_of(&self, tab: &TeamTabId) -> Option<usize> {
+        self.slots.iter().position(|slot| slot == tab)
+    }
+
+    /// Switch the layout mode, preserving already-selected slots and filling any
+    /// newly-created slots from `self.tabs` (never showing the same tab twice, and
+    /// always keeping `focused` in a visible slot).
+    pub fn set_layout(&mut self, mode: TeamLayoutMode) {
+        self.layout = mode;
+        self.split_x = self.split_x.clamp(SPLIT_MIN, SPLIT_MAX);
+        self.split_y = self.split_y.clamp(SPLIT_MIN, SPLIT_MAX);
+        if mode == TeamLayoutMode::Single {
+            self.slots = vec![self.focused.clone()];
+            return;
+        }
+        self.fill_slots();
+    }
+
+    /// Switch a slot to `tab`. If `tab` already lives in another slot the two
+    /// slots swap so the same conversation never appears twice, and `focused`
+    /// follows the new tab.
+    pub fn assign_slot(&mut self, slot_index: usize, tab: TeamTabId) {
+        if self.layout == TeamLayoutMode::Single || self.slots.is_empty() {
+            self.focused = tab.clone();
+            self.slots = vec![tab];
+            return;
+        }
+        let index = slot_index.min(self.slots.len() - 1);
+        if let Some(existing) = self.slot_of(&tab) {
+            self.slots.swap(index, existing);
+        } else {
+            self.slots[index] = tab.clone();
+        }
+        self.focused = tab;
+    }
+
+    /// Reconcile `slots` after `sync_tabs`: drop slots whose dispatch id no longer
+    /// exists, de-duplicate, re-fill to the layout's slot count, and force single
+    /// mode whenever `tabs.len() <= 1`. Never leaves a dangling id or an out-of-
+    /// range slot behind.
+    pub fn reconcile_slots(&mut self) {
+        self.split_x = self.split_x.clamp(SPLIT_MIN, SPLIT_MAX);
+        self.split_y = self.split_y.clamp(SPLIT_MIN, SPLIT_MAX);
+        if self.tabs.len() <= 1 {
+            self.layout = TeamLayoutMode::Single;
+            self.focused = TeamTabId::Manager;
+            self.slots = vec![TeamTabId::Manager];
+            return;
+        }
+        if !self.tabs.contains(&self.focused) {
+            self.focused = TeamTabId::Manager;
+        }
+        let valid: HashSet<TeamTabId> = self.tabs.iter().cloned().collect();
+        let mut seen = HashSet::new();
+        self.slots.retain(|tab| valid.contains(tab) && seen.insert(tab.clone()));
+        if self.layout == TeamLayoutMode::Single {
+            self.slots = vec![self.focused.clone()];
+            return;
+        }
+        self.fill_slots();
+    }
+
+    /// Shared slot-fill: de-duplicate, keep `focused` visible, then pad/trim to
+    /// `self.layout.slot_count()` using tabs not yet shown (in `self.tabs` order).
+    /// The layout is first clamped to the number of available tabs so a slot is
+    /// never duplicated and `slots` never holds a dangling id.
+    fn fill_slots(&mut self) {
+        let available = self.tabs.len().max(1);
+        if self.layout.slot_count() > available {
+            self.layout = TeamLayoutMode::from_slot_count(available);
+        }
+        let target = self.layout.slot_count();
+        let valid: HashSet<TeamTabId> = self.tabs.iter().cloned().collect();
+        let mut seen = HashSet::new();
+        self.slots.retain(|tab| valid.contains(tab) && seen.insert(tab.clone()));
+
+        // When trimming, never drop the focused tab out of view.
+        if self.slots.len() > target
+            && let Some(pos) = self.slots.iter().position(|tab| *tab == self.focused)
+            && pos >= target
+        {
+            self.slots.swap(0, pos);
+        }
+        self.slots.truncate(target);
+
+        while self.slots.len() < target {
+            let next = self
+                .tabs
+                .iter()
+                .find(|tab| !self.slots.contains(tab))
+                .cloned();
+            let Some(tab) = next else { break };
+            self.slots.push(tab);
+        }
+        if !self.slots.contains(&self.focused) && !self.slots.is_empty() {
+            self.slots[0] = self.focused.clone();
+        }
+    }
+}
+
+impl Desktop {
+    /// The dispatch id of the member the single composer is currently aimed at.
+    pub(super) fn focused_member_dispatch_id(&self) -> Option<String> {
+        self.team_workspace.focused_member_id().map(str::to_owned)
+    }
+
+    /// Resolve the current view's team run snapshot, if any.
+    fn team_run_snapshot(&self) -> Option<Arc<RunSnapshot>> {
+        if self.view.is_new() {
+            return None;
+        }
+        self.view
+            .id
+            .as_deref()
+            .and_then(|conv_id| self.collaborations.run_for_conversation(self.view.provider, conv_id))
+    }
+
+    /// Called from `poll.rs`: keep tabs/members in sync with the current team run
+    /// and stream live snapshots + transcripts for each dispatched member.
+    pub(super) fn sync_and_poll_team_workspace(&mut self, ctx: &egui::Context) {
+        let Some(snapshot) = self.team_run_snapshot() else {
+            self.team_workspace.switch_run(None);
+            return;
+        };
+        let run_id = snapshot.run.id.clone();
+        self.team_workspace.switch_run(Some(run_id));
+        self.team_workspace.sync_tabs(&snapshot);
+        self.team_workspace.sync_members(&snapshot);
+
+        let dispatch_ids: Vec<String> = self.team_workspace.members.keys().cloned().collect();
+        for dispatch_id in dispatch_ids {
+            self.poll_team_member(ctx, &dispatch_id);
+        }
+
+        if self
+            .team_workspace
+            .members
+            .values()
+            .any(MemberPaneState::is_live)
+        {
+            ctx.request_repaint_after(Duration::from_millis(400));
+        }
+    }
+
+    fn poll_team_member(&mut self, ctx: &egui::Context, dispatch_id: &str) {
+        let (run_id, remote) = match self.team_workspace.members.get(dispatch_id) {
+            Some(member) => (member.live_run_id().map(str::to_owned), self.remote.is_some()),
+            None => return,
+        };
+        if let Some(run_id) = run_id {
+            if remote {
+                let in_flight = self
+                    .team_workspace
+                    .members
+                    .get(dispatch_id)
+                    .is_some_and(|member| member.snapshot_pending);
+                if in_flight {
+                    return;
+                }
+                if let Some(member) = self.team_workspace.members.get_mut(dispatch_id) {
+                    member.snapshot_pending = true;
+                }
+                let remote = self.remote.clone().expect("remote branch");
+                let dispatch_id = dispatch_id.to_owned();
+                self.background(ctx, move |_| {
+                    Update::TeamSnapshot(dispatch_id, run_id.clone(), remote.snapshot(&run_id))
+                });
+            } else {
+                let result: Result<Option<Snapshot>, String> = match self.service.run(&run_id) {
+                    Ok(run) => Ok(Some(run.snapshot())),
+                    Err(_) => Ok(None),
+                };
+                if let Some(member) = self.team_workspace.members.get_mut(dispatch_id) {
+                    apply_member_snapshot(member, &run_id, result.unwrap_or(None));
+                }
+            }
+        }
+        self.poll_team_transcript(ctx, dispatch_id);
+    }
+
+    fn poll_team_transcript(&mut self, ctx: &egui::Context, dispatch_id: &str) {
+        let (conv_id, should_load) = match self.team_workspace.members.get(dispatch_id) {
+            Some(member) => {
+                let Some(conv_id) = member.conversation_id.clone() else {
+                    return;
+                };
+                if member.transcript_loading {
+                    return;
+                }
+                let dirty = member.transcript_dirty
+                    || member.transcript_loaded_conv.as_deref() != Some(conv_id.as_str());
+                // First attempt fires immediately; retries back off for 3 seconds.
+                let backoff_ok = member
+                    .last_transcript_refresh
+                    .is_none_or(|attempt| attempt.elapsed() >= Duration::from_secs(3));
+                (conv_id, dirty && backoff_ok)
+            }
+            None => return,
+        };
+        if !should_load {
+            return;
+        }
+        if let Some(member) = self.team_workspace.members.get_mut(dispatch_id) {
+            member.transcript_loading = true;
+        }
+        let dispatch_id = dispatch_id.to_owned();
+        self.background(ctx, move |workspace| {
+            let result = workspace
+                .history(&conv_id, true, None)
+                .map(|(_, transcript, _)| transcript)
+                .map_err(|error| error.message);
+            Update::TeamTranscript(dispatch_id, result)
+        });
+    }
+
+    /// Send the single composer draft to the focused team member.
+    pub(super) fn send_to_team_member(&mut self, ctx: &egui::Context, dispatch_id: String) {
+        if !self.view.has_draft() {
+            return;
+        }
+        let Some(member) = self.team_workspace.members.get(&dispatch_id) else {
+            self.note = Some("该成员已不存在".into());
+            return;
+        };
+        let Some(conversation_id) = member.conversation_id.clone() else {
+            self.note = Some("该成员尚未建立子会话".into());
+            return;
+        };
+        let provider = member.provider;
+        let cwd = member.cwd.clone();
+        let selection = member.selection.clone();
+        let permission_mode = member.permission_mode.clone();
+        let run_id = member.live_run_id().map(str::to_owned);
+
+        let message_id = uuid::Uuid::new_v4();
+        let catalog = self.models.get(&provider);
+        let model = selection
+            .model
+            .clone()
+            .or_else(|| catalog.and_then(|catalog| catalog.default_model.clone()));
+        let options = ModelOptions {
+            model,
+            reasoning_effort: selection.reasoning_effort.clone(),
+            fast_mode: selection.fast_mode,
+            permission_mode,
+            approval_policy: None,
+            collaboration_mode: None,
+        };
+        let request = TurnRequest {
+            materials_only: false,
+            orchestration: None,
+            helper_tools: None,
+            provider,
+            conversation_id: Some(conversation_id),
+            client_message_id: Some(message_id),
+            session_id: None,
+            cwd,
+            additional_directories: Vec::new(),
+            context_files: Vec::new(),
+            agent: None,
+            worktree: None,
+            project_id: self.view.project_id.clone(),
+            routing_enabled: None,
+            routing_mode: None,
+            routing_group_id: None,
+            options,
+            prompt: std::mem::take(&mut self.view.draft),
+            images: Vec::new(),
+            conversation_reference_ids: Vec::new(),
+            local_files: std::mem::take(&mut self.view.local_files),
+        };
+        let mode = if run_id.is_some() && provider.supports_steering() {
+            self.send_mode
+        } else {
+            SendMode::Queue
+        };
+        let images = std::mem::take(&mut self.view.attachments);
+        if let Some(member) = self.team_workspace.members.get_mut(&dispatch_id) {
+            member.pending_send = true;
+            member.error = None;
+        }
+        self.note = None;
+        self.background(ctx, move |workspace| {
+            Update::MemberSubmitted(
+                dispatch_id,
+                message_id,
+                workspace.submit(run_id.as_deref(), mode, request, images),
+            )
+        });
+    }
+
+    /// Stop the focused team member's live run (orchestration worker or direct run).
+    pub(super) fn stop_team_member(&mut self, ctx: &egui::Context, dispatch_id: &str) {
+        let (worker_live, direct_run) = match self.team_workspace.members.get(dispatch_id) {
+            Some(member) => (member.is_worker_live(), member.direct_run_id.clone()),
+            None => return,
+        };
+        if worker_live {
+            self.collaborations.action(
+                ctx,
+                format!("stop-worker:{dispatch_id}"),
+                serde_json::json!({"action": "stop_worker", "dispatch_id": dispatch_id}),
+            );
+        }
+        if let Some(run_id) = direct_run {
+            let dispatch_id = dispatch_id.to_owned();
+            if let Some(remote) = self.remote.clone() {
+                self.background(ctx, move |_| {
+                    let result = remote.stop(&run_id).map(|_| ());
+                    Update::TeamStop(dispatch_id, run_id, result)
+                });
+            } else {
+                let result = self
+                    .service
+                    .run(&run_id)
+                    .map(|run| run.stop());
+                if let Some(member) = self.team_workspace.members.get_mut(&dispatch_id) {
+                    member.direct_run_id = None;
+                    member.snapshot = None;
+                    if let Err(problem) = result {
+                        member.error = Some(problem);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn apply_member_snapshot(member: &mut MemberPaneState, run_id: &str, snapshot: Option<Snapshot>) {
+    match snapshot {
+        Some(snapshot) => {
+            let finished = snapshot.status != Status::Running;
+            let was_running = member
+                .snapshot
+                .as_ref()
+                .is_some_and(|previous| previous.status == Status::Running);
+            member.snapshot = Some(snapshot);
+            if was_running && finished {
+                // A live stream just settled: reload history once it's persisted.
+                member.transcript_dirty = true;
+            }
+            if finished && member.direct_run_id.as_deref() == Some(run_id) {
+                member.direct_run_id = None;
+            }
+        }
+        None => {
+            if member.direct_run_id.as_deref() == Some(run_id) {
+                member.direct_run_id = None;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::orchestration::{OrchestrationRun, WorkerDispatch};
+
+    fn dispatch(id: &str, member_id: &str, status: &str, cleared: bool) -> WorkerDispatch {
+        WorkerDispatch {
+            id: id.into(),
+            run_id: "run-1".into(),
+            task_id: format!("task-{id}"),
+            title: format!("任务 {id}"),
+            spec: String::new(),
+            provider: Provider::Codex,
+            model: Some("gpt-5".into()),
+            reasoning_effort: Some("high".into()),
+            permission_mode: Some("acceptEdits".into()),
+            worktree_mode: "current".into(),
+            worktree_path: None,
+            worktree_branch: None,
+            base_commit: None,
+            worker_session_id: Some(format!("conv-{id}")),
+            worker_run_id: Some(format!("run-{id}")),
+            status: status.into(),
+            outcome: None,
+            summary: String::new(),
+            files_modified: Vec::new(),
+            output: String::new(),
+            error: None,
+            reported_model: None,
+            progress_note: None,
+            progress_updated_at: None,
+            approval: None,
+            question: None,
+            retry_of_dispatch_id: None,
+            failure_count: 0,
+            depth: 0,
+            keep_open: false,
+            cleared,
+            origin_client_id: None,
+            created_at: 0,
+            updated_at: 0,
+            ended_at: None,
+            member_id: Some(member_id.into()),
+            member_name: None,
+            wave_id: None,
+            rework_count: 0,
+            last_activity_at: None,
+        }
+    }
+
+    fn snapshot(dispatches: Vec<WorkerDispatch>) -> RunSnapshot {
+        RunSnapshot {
+            run: OrchestrationRun {
+                id: "run-1".into(),
+                objective: String::new(),
+                coordinator_provider: Provider::Codex,
+                coordinator_session_id: None,
+                coordinator_run_id: None,
+                coordinator_model: None,
+                coordinator_reasoning_effort: None,
+                coordinator_permission_mode: None,
+                cwd: "/work".into(),
+                status: "active".into(),
+                revision: 1,
+                consumer_generation: 1,
+                origin_client_id: None,
+                created_at: 0,
+                updated_at: 0,
+                team_id: None,
+                coordinator_conversation_id: Some("main-conv".into()),
+            },
+            tasks: Vec::new(),
+            dispatches,
+            messages: Vec::new(),
+            pending_questions: Vec::new(),
+            team: None,
+            pending_plan: None,
+        }
+    }
+
+    #[test]
+    fn plan_b_dynamic_tabs_only_for_dispatched_members() {
+        // Zero dispatches -> only the manager tab.
+        assert_eq!(TeamWorkspaceState::plan_tabs(&[]), vec![TeamTabId::Manager]);
+        // Two dispatches -> Manager + one tab each.
+        let tabs = TeamWorkspaceState::plan_tabs(&[
+            dispatch("d1", "frontend", "running", false),
+            dispatch("d2", "backend", "completed", false),
+        ]);
+        assert_eq!(
+            tabs,
+            vec![
+                TeamTabId::Manager,
+                TeamTabId::Member("d1".into()),
+                TeamTabId::Member("d2".into()),
+            ]
+        );
+        // Cleared dispatches never generate a tab.
+        let tabs = TeamWorkspaceState::plan_tabs(&[
+            dispatch("d1", "frontend", "running", false),
+            dispatch("d2", "backend", "completed", true),
+        ]);
+        assert_eq!(tabs, vec![TeamTabId::Manager, TeamTabId::Member("d1".into())]);
+    }
+
+    #[test]
+    fn switching_runs_resets_focus_back_to_manager() {
+        let mut state = TeamWorkspaceState::default();
+        state.focus(TeamTabId::Member("d1".into()));
+        state.switch_run(Some("run-1".into()));
+        assert_eq!(state.focused, TeamTabId::Manager);
+        assert!(state.tabs == vec![TeamTabId::Manager]);
+        state.focus(TeamTabId::Member("d1".into()));
+        // Same run: focus is preserved.
+        state.switch_run(Some("run-1".into()));
+        assert_eq!(state.focused, TeamTabId::Member("d1".into()));
+        // Clearing (no team run) resets.
+        state.switch_run(None);
+        assert_eq!(state.focused, TeamTabId::Manager);
+        assert!(state.members.is_empty());
+    }
+
+    #[test]
+    fn sync_members_preserves_manual_model_and_permission_overrides() {
+        let mut state = TeamWorkspaceState::default();
+        let snap = snapshot(vec![dispatch("d1", "frontend", "running", false)]);
+        state.sync_members(&snap);
+        assert_eq!(state.members["d1"].selection.model.as_deref(), Some("gpt-5"));
+        assert_eq!(state.members["d1"].permission_mode.as_deref(), Some("acceptEdits"));
+
+        // The user tweaks the model and permission in the composer.
+        let member = state.members.get_mut("d1").unwrap();
+        member.selection.model = Some("claude-opus".into());
+        member.user_model_overridden = true;
+        member.permission_mode = Some("fullAuto".into());
+        member.user_permission_overridden = true;
+
+        // A snapshot refresh must not clobber the user's picks.
+        let snap = snapshot(vec![dispatch("d1", "frontend", "running", false)]);
+        state.sync_members(&snap);
+        assert_eq!(state.members["d1"].selection.model.as_deref(), Some("claude-opus"));
+        assert_eq!(state.members["d1"].permission_mode.as_deref(), Some("fullAuto"));
+
+        // Non-overridden fields still refresh.
+        assert_eq!(state.members["d1"].title, "任务 d1");
+    }
+
+    #[test]
+    fn cleared_member_is_dropped_and_focus_falls_back() {
+        let mut state = TeamWorkspaceState::default();
+        state.sync_tabs(&snapshot(vec![dispatch("d1", "frontend", "running", false)]));
+        state.focus(TeamTabId::Member("d1".into()));
+        state.sync_tabs(&snapshot(vec![dispatch("d1", "frontend", "completed", true)]));
+        assert_eq!(state.tabs, vec![TeamTabId::Manager]);
+        assert_eq!(state.focused, TeamTabId::Manager);
+    }
+
+    #[test]
+    fn member_cwd_prefers_worktree_path_over_run_cwd() {
+        let mut d = dispatch("d1", "frontend", "running", false);
+        d.worktree_path = Some("/work/branch-1".into());
+        let member = MemberPaneState::from_dispatch(&d, "/work");
+        assert_eq!(member.cwd, PathBuf::from("/work/branch-1"));
+        d.worktree_path = None;
+        let member = MemberPaneState::from_dispatch(&d, "/work");
+        assert_eq!(member.cwd, PathBuf::from("/work"));
+    }
+
+    #[test]
+    fn member_model_override_never_touches_the_manager_view() {
+        let mut view = super::View::new(Provider::Codex);
+        view.selection = ModelSelection {
+            model: Some("manager-model".into()),
+            reasoning_effort: Some("low".into()),
+            fast_mode: None,
+        };
+        let mut state = TeamWorkspaceState::default();
+        state.sync_members(&snapshot(vec![dispatch("d1", "frontend", "running", false)]));
+        // The user focuses the member and tweaks its model in the composer.
+        let member = state.members.get_mut("d1").unwrap();
+        member.selection.model = Some("member-model".into());
+        member.selection.reasoning_effort = Some("high".into());
+        member.user_model_overridden = true;
+        // The manager view's selection is untouched.
+        assert_eq!(view.selection.model.as_deref(), Some("manager-model"));
+        assert_eq!(view.selection.reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(state.members["d1"].selection.model.as_deref(), Some("member-model"));
+    }
+
+    #[test]
+    fn live_run_id_ignores_stale_worker_run_and_prefers_direct() {
+        // A completed member still carries its old worker_run_id from the backend.
+        let member =
+            MemberPaneState::from_dispatch(&dispatch("d1", "frontend", "completed", false), "/work");
+        assert_eq!(member.run_id.as_deref(), Some("run-d1"));
+        assert!(!member.is_worker_live());
+        assert_eq!(member.live_run_id(), None);
+
+        // A running member is worker-live and streams its worker run.
+        let mut member =
+            MemberPaneState::from_dispatch(&dispatch("d1", "frontend", "running", false), "/work");
+        assert!(member.is_worker_live());
+        assert_eq!(member.live_run_id(), Some("run-d1"));
+
+        // A user-steered direct run always wins, even while the worker is still live.
+        member.direct_run_id = Some("direct-run".into());
+        assert_eq!(member.live_run_id(), Some("direct-run"));
+
+        // waiting_approval is still a live worker (blocked, but running).
+        let member = MemberPaneState::from_dispatch(
+            &dispatch("d1", "frontend", "waiting_approval", false),
+            "/work",
+        );
+        assert!(member.is_worker_live());
+        assert_eq!(member.live_run_id(), Some("run-d1"));
+
+        // failed / stopped / circuit_broken are never live.
+        for status in ["failed", "stopped", "circuit_broken"] {
+            let member = MemberPaneState::from_dispatch(&dispatch("d1", "frontend", status, false), "/work");
+            assert!(!member.is_worker_live(), "{status} should not be live");
+            assert_eq!(member.live_run_id(), None);
+        }
+    }
+
+    #[test]
+    fn provider_override_survives_snapshot_refresh() {
+        let mut state = TeamWorkspaceState::default();
+        state.sync_members(&snapshot(vec![dispatch("d1", "frontend", "running", false)]));
+        {
+            let member = state.members.get_mut("d1").unwrap();
+            member.provider = Provider::Claude;
+            member.selection.model = Some("opus".into());
+            member.user_model_overridden = true;
+        }
+        // A snapshot refresh must not clobber the user's engine or model choice.
+        state.sync_members(&snapshot(vec![dispatch("d1", "frontend", "running", false)]));
+        assert_eq!(state.members["d1"].provider, Provider::Claude);
+        assert_eq!(state.members["d1"].selection.model.as_deref(), Some("opus"));
+    }
+
+    #[test]
+    fn worker_round_ending_marks_transcript_dirty() {
+        let mut member =
+            MemberPaneState::from_dispatch(&dispatch("d1", "frontend", "running", false), "/work");
+        member.transcript_loaded_conv = Some("conv-d1".into());
+        member.transcript_dirty = false;
+        assert!(!member.transcript_dirty);
+
+        // The worker finishes but the backend still reports the old worker_run_id.
+        member.sync_from_dispatch(&dispatch("d1", "frontend", "completed", false), "/work");
+        assert!(member.transcript_dirty);
+
+        // A subsequent identical sync does not re-dirty (no repeated reload).
+        member.transcript_dirty = false;
+        member.sync_from_dispatch(&dispatch("d1", "frontend", "completed", false), "/work");
+        assert!(!member.transcript_dirty);
+    }
+
+    fn layout_state(tabs: &[TeamTabId], focused: TeamTabId) -> TeamWorkspaceState {
+        let mut state = TeamWorkspaceState {
+            tabs: tabs.to_vec(),
+            focused,
+            ..TeamWorkspaceState::default()
+        };
+        state.reconcile_slots();
+        state
+    }
+
+    #[test]
+    fn layout_mode_slot_counts_and_auto_fill() {
+        let mut state = layout_state(
+            &[
+                TeamTabId::Manager,
+                TeamTabId::Member("d1".into()),
+                TeamTabId::Member("d2".into()),
+                TeamTabId::Member("d3".into()),
+            ],
+            TeamTabId::Manager,
+        );
+
+        // Single -> one slot holding the focused tab.
+        state.set_layout(TeamLayoutMode::Single);
+        assert_eq!(state.slots, vec![TeamTabId::Manager]);
+
+        // SplitHorizontal -> two slots, no duplicates, focused kept visible.
+        state.set_layout(TeamLayoutMode::SplitHorizontal);
+        assert_eq!(state.slots.len(), 2);
+        assert!(state.slots.contains(&TeamTabId::Manager));
+        assert_eq!(state.slot_of(&TeamTabId::Manager), Some(0));
+
+        // SplitVertical -> still two slots.
+        state.set_layout(TeamLayoutMode::SplitVertical);
+        assert_eq!(state.slots.len(), 2);
+
+        // GridThree -> three slots.
+        state.set_layout(TeamLayoutMode::GridThree);
+        assert_eq!(state.slots.len(), 3);
+
+        // GridFour -> four slots, all four distinct tabs shown.
+        state.set_layout(TeamLayoutMode::GridFour);
+        assert_eq!(state.slots.len(), 4);
+        let distinct: HashSet<_> = state.slots.iter().cloned().collect();
+        assert_eq!(distinct.len(), 4);
+        assert_eq!(distinct, state.tabs.iter().cloned().collect::<HashSet<_>>());
+    }
+
+    #[test]
+    fn set_layout_preserves_selected_slots_when_expanding() {
+        let mut state = layout_state(
+            &[
+                TeamTabId::Manager,
+                TeamTabId::Member("d1".into()),
+                TeamTabId::Member("d2".into()),
+            ],
+            TeamTabId::Member("d1".into()),
+        );
+        state.set_layout(TeamLayoutMode::SplitHorizontal);
+        // The user explicitly assigns d2 into slot 1 (d1 is focused in slot 0).
+        state.assign_slot(1, TeamTabId::Member("d2".into()));
+        assert_eq!(
+            state.slots,
+            vec![TeamTabId::Member("d1".into()), TeamTabId::Member("d2".into())]
+        );
+
+        // Expanding to GridThree keeps d1 + d2 and fills the third slot with Manager.
+        state.set_layout(TeamLayoutMode::GridThree);
+        assert_eq!(
+            state.slots,
+            vec![
+                TeamTabId::Member("d1".into()),
+                TeamTabId::Member("d2".into()),
+                TeamTabId::Manager,
+            ]
+        );
+    }
+
+    #[test]
+    fn assign_slot_swaps_when_tab_already_shown() {
+        let mut state = layout_state(
+            &[
+                TeamTabId::Manager,
+                TeamTabId::Member("d1".into()),
+                TeamTabId::Member("d2".into()),
+            ],
+            TeamTabId::Manager,
+        );
+        state.set_layout(TeamLayoutMode::SplitHorizontal);
+        // slots == [Manager, d1] initially (focused first, then first unshown tab).
+        assert_eq!(state.slots.len(), 2);
+
+        // Assign d1 into slot 0; d1 already lives in slot 1, so the two swap.
+        state.assign_slot(0, TeamTabId::Member("d1".into()));
+        assert_eq!(
+            state.slots,
+            vec![TeamTabId::Member("d1".into()), TeamTabId::Manager]
+        );
+        assert_eq!(state.focused, TeamTabId::Member("d1".into()));
+        // No duplicates.
+        let distinct: HashSet<_> = state.slots.iter().cloned().collect();
+        assert_eq!(distinct.len(), 2);
+    }
+
+    #[test]
+    fn reconcile_slots_cleans_dangling_ids_and_keeps_focus_valid() {
+        let mut state = layout_state(
+            &[
+                TeamTabId::Manager,
+                TeamTabId::Member("d1".into()),
+                TeamTabId::Member("d2".into()),
+            ],
+            TeamTabId::Member("d2".into()),
+        );
+        state.set_layout(TeamLayoutMode::GridThree);
+        assert_eq!(state.slots.len(), 3);
+        assert_eq!(state.slot_of(&TeamTabId::Member("d2".into())), Some(0));
+
+        // Simulate d2 being cleared: tabs shrink to [Manager, d1], focus d2 gone.
+        state.sync_tabs(&snapshot(vec![
+            dispatch("d1", "frontend", "running", false),
+            dispatch("d2", "backend", "completed", true),
+        ]));
+        // Focus fell back to Manager, dangling d2 slot removed, no duplicates.
+        assert_eq!(state.focused, TeamTabId::Manager);
+        assert_eq!(state.slots.len(), 2);
+        assert!(!state.slots.contains(&TeamTabId::Member("d2".into())));
+        let distinct: HashSet<_> = state.slots.iter().cloned().collect();
+        assert_eq!(distinct.len(), 2);
+    }
+
+    #[test]
+    fn reconcile_slots_falls_back_to_single_when_tabs_shrink() {
+        let mut state = layout_state(
+            &[TeamTabId::Manager, TeamTabId::Member("d1".into())],
+            TeamTabId::Member("d1".into()),
+        );
+        state.set_layout(TeamLayoutMode::SplitHorizontal);
+        assert_eq!(state.slots.len(), 2);
+
+        // d1 cleared -> only the manager remains, force Single.
+        state.sync_tabs(&snapshot(vec![dispatch("d1", "frontend", "completed", true)]));
+        assert_eq!(state.layout, TeamLayoutMode::Single);
+        assert_eq!(state.slots, vec![TeamTabId::Manager]);
+        assert_eq!(state.focused, TeamTabId::Manager);
+    }
+}

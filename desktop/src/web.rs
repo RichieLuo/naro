@@ -714,6 +714,10 @@ fn routes(web: Web) -> Router {
         .route("/api/orchestration/runs", get(orchestration_runs))
         .route("/api/orchestration/settings", get(orchestration_settings))
         .route("/api/orchestration/actions", post(orchestration_action))
+        .route("/api/orchestration/teams", get(orchestration_teams))
+        .route("/api/orchestration/teams/save", post(orchestration_team_save))
+        .route("/api/orchestration/teams/delete", post(orchestration_team_delete))
+        .route("/api/orchestration/teams/bind", post(orchestration_team_bind))
         .route(
             crate::browser_bridge::PATH,
             post(browser::exchange).layer(DefaultBodyLimit::max(32 * 1024)),
@@ -1946,7 +1950,7 @@ async fn start_turn(
     }
     let mut request = request;
     if source.is_remote() && orchestration_remote_access(&source).is_err() {
-        request.orchestration = Some(crate::orchestration::TurnOrchestration { enabled: false });
+        request.orchestration = Some(crate::orchestration::TurnOrchestration { enabled: false, team_id: None });
     }
     let client_id = source.client_id().map(str::to_owned);
     blocking(move || web.service.start_for_client(request, client_id)).await
@@ -2313,6 +2317,77 @@ async fn orchestration_action(
         orchestration_remote_access(&source)?;
     }
     blocking(move || web.orchestrator.ui_action(action)).await
+}
+
+async fn orchestration_teams(
+    State(web): State<Web>,
+    Extension(source): Extension<RequestSource>,
+) -> Result<Json<Value>, ApiError> {
+    orchestration_remote_access(&source)?;
+    blocking(move || {
+        let teams = web.orchestrator.list_teams()?;
+        let bindings = web.orchestrator.list_session_team_bindings()?;
+        Ok(json!({ "teams": teams, "bindings": bindings }))
+    })
+    .await
+}
+
+async fn orchestration_team_save(
+    State(web): State<Web>,
+    Extension(source): Extension<RequestSource>,
+    Json(team): Json<crate::orchestration::TeamPreset>,
+) -> Result<Json<crate::orchestration::TeamPreset>, ApiError> {
+    orchestration_remote_access(&source)?;
+    blocking(move || web.orchestrator.save_team(team)).await
+}
+
+#[derive(Deserialize)]
+struct TeamDeleteRequest {
+    team_id: String,
+}
+
+async fn orchestration_team_delete(
+    State(web): State<Web>,
+    Extension(source): Extension<RequestSource>,
+    Json(req): Json<TeamDeleteRequest>,
+) -> Result<Json<Value>, ApiError> {
+    orchestration_remote_access(&source)?;
+    blocking(move || {
+        let deleted = web.orchestrator.delete_team(&req.team_id)?;
+        Ok(json!({ "deleted": deleted }))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct TeamBindRequest {
+    provider: Provider,
+    session_id: String,
+    team_id: Option<String>,
+}
+
+async fn orchestration_team_bind(
+    State(web): State<Web>,
+    Extension(source): Extension<RequestSource>,
+    Json(req): Json<TeamBindRequest>,
+) -> Result<Json<Value>, ApiError> {
+    orchestration_remote_access(&source)?;
+    blocking(move || {
+        let team_id = req.team_id.as_deref().map(str::trim).unwrap_or("");
+        let binding = if team_id.is_empty() {
+            web.orchestrator
+                .unbind_session_team(req.provider, &req.session_id)?;
+            None
+        } else {
+            Some(web.orchestrator.bind_session_team(
+                req.provider,
+                req.session_id,
+                team_id.to_owned(),
+            )?)
+        };
+        Ok(json!({ "binding": binding }))
+    })
+    .await
 }
 
 #[derive(Deserialize)]

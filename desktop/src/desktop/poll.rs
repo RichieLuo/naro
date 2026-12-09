@@ -314,6 +314,77 @@ impl Desktop {
                         Err(detail) => self.view.mark_missing_run(&id, &detail),
                     }
                 }
+                Update::TeamSnapshot(dispatch_id, run_id, result) => {
+                    let Some(member) = self.team_workspace.members.get_mut(&dispatch_id) else {
+                        continue;
+                    };
+                    member.snapshot_pending = false;
+                    match result {
+                        Ok(Some(snapshot)) => {
+                            let finished = snapshot.status != Status::Running;
+                            member.snapshot = Some(snapshot);
+                            if finished && member.direct_run_id.as_deref() == Some(run_id.as_str()) {
+                                member.direct_run_id = None;
+                            }
+                        }
+                        Ok(None) => {
+                            if member.direct_run_id.as_deref() == Some(run_id.as_str()) {
+                                member.direct_run_id = None;
+                            }
+                        }
+                        Err(problem) => member.error = Some(problem),
+                    }
+                }
+                Update::TeamTranscript(dispatch_id, result) => {
+                    let Some(member) = self.team_workspace.members.get_mut(&dispatch_id) else {
+                        continue;
+                    };
+                    member.transcript_loading = false;
+                    member.last_transcript_refresh = Some(Instant::now());
+                    match result {
+                        Ok(Some(transcript)) => {
+                            member.transcript = transcript;
+                            member.transcript_loaded_conv = member.conversation_id.clone();
+                            member.transcript_dirty = false;
+                            // The finished round is now persisted: drop the stale
+                            // snapshot so the same turn isn't shown twice.
+                            if member.live_run_id().is_none() {
+                                member.snapshot = None;
+                            }
+                            member.error = None;
+                        }
+                        Ok(None) => {}
+                        Err(problem) => member.error = Some(problem),
+                    }
+                }
+                Update::MemberSubmitted(dispatch_id, _message_id, result) => {
+                    let Some(member) = self.team_workspace.members.get_mut(&dispatch_id) else {
+                        continue;
+                    };
+                    member.pending_send = false;
+                    match result {
+                        Ok(Some(run)) => {
+                            member.direct_run_id = Some(run.id);
+                            member.error = None;
+                        }
+                        Ok(None) => {
+                            member.error = None;
+                        }
+                        Err(failure) => {
+                            member.error = Some(failure.detail.clone());
+                            self.note = Some(failure.detail);
+                        }
+                    }
+                }
+                Update::TeamStop(dispatch_id, _run_id, result) => {
+                    if let Some(member) = self.team_workspace.members.get_mut(&dispatch_id) {
+                        member.direct_run_id = None;
+                        member.snapshot = None;
+                        if let Err(problem) = result {
+                            member.error = Some(problem);
+                        }
+                    }
+                }
                 Update::Permission(serial, result) if serial == self.permission_serial => {
                     self.finish_permission(result);
                 }
@@ -957,6 +1028,8 @@ impl Desktop {
         } else {
             400
         };
+        self.sync_and_poll_team_workspace(ctx);
+        self.maybe_bind_selected_team(ctx);
         ctx.request_repaint_after(Duration::from_millis(interval));
     }
 
@@ -1008,6 +1081,7 @@ impl Desktop {
         let conversation_visible = window_focused
             && self.settings_page.is_none()
             && !self.scheduled_tasks.open
+            && !self.teams_page.open
             && !self.pair_dialog
             && !self.quota_dialog
             && !self.privacy_dialog;

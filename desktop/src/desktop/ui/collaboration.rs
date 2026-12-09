@@ -9,7 +9,7 @@ use serde_json::json;
 
 #[derive(Default)]
 pub(in crate::desktop) struct HelperForms {
-    questions: HashMap<String, QuestionDraft>,
+    pub(super) questions: HashMap<String, QuestionDraft>,
 }
 
 const EXAMPLE_PROMPTS: [(&str, &str, &str); 3] = [
@@ -1101,7 +1101,7 @@ impl Desktop {
         }
     }
 
-    fn paint_worktree_diff_modal(&mut self, ctx: &egui::Context) {
+    pub(super) fn paint_worktree_diff_modal(&mut self, ctx: &egui::Context) {
         let Some((dispatch_id, title, diff)) = self.view.helper_authorization.diff_modal.clone()
         else {
             return;

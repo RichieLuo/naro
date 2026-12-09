@@ -2,7 +2,6 @@ use super::{attachments::UserAttachment, cut, short};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
 
-const MAX_STEPS: usize = 96;
 const MAX_AGENT_ACTIVITY: usize = 96;
 pub const MAX_AGENTS: usize = 64;
 const MAX_CHANGED_FILES: usize = 128;
@@ -393,27 +392,6 @@ impl Work {
             step.operation = step.operation.or(previous.operation);
             *previous = step;
         } else {
-            if self.steps.len() == MAX_STEPS {
-                let index = if let Some(index) = self
-                    .steps
-                    .iter()
-                    .position(|step| step.kind != StepKind::Note)
-                {
-                    index
-                } else if step.kind == StepKind::Note {
-                    0
-                } else {
-                    return;
-                };
-                self.steps.remove(index);
-                for activity in &mut self.agent_activity {
-                    if let Some(position) = &mut activity.step_index
-                        && *position > index
-                    {
-                        *position -= 1;
-                    }
-                }
-            }
             self.steps.push(step);
         }
     }
@@ -484,7 +462,7 @@ mod tests {
         note.after = Some("steer".into());
         note.status = StepStatus::Complete;
         work.record(note);
-        for index in 0..MAX_STEPS + 4 {
+        for index in 0..150 {
             work.record(Step {
                 id: index.to_string(),
                 kind: StepKind::Command,
@@ -496,10 +474,13 @@ mod tests {
                 operation: None,
             });
         }
-        assert_eq!(work.steps.len(), MAX_STEPS);
+        assert_eq!(work.steps.len(), 151);
         assert_eq!(work.steps[0].kind, StepKind::Note);
         assert_eq!(work.steps[0].status, StepStatus::Complete);
         assert!(work.steps[0].after.is_none());
+        for (index, step) in work.steps[1..].iter().enumerate() {
+            assert_eq!(step.id, index.to_string());
+        }
     }
 }
 

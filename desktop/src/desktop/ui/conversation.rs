@@ -488,6 +488,283 @@ impl Desktop {
         }
     }
 
+    /// Reusable rich renderer for a transcript + optional live snapshot. The
+    /// member sub-tab panes (and later 3B grid panes) render through here so they
+    /// get the same Markdown, code highlight, work steps, file previews and
+    /// thinking rendering as the manager conversation — never a text-only stub.
+    pub(super) fn render_conversation_stream(
+        &mut self,
+        ui: &mut Ui,
+        transcript: &Transcript,
+        snapshot: Option<&Snapshot>,
+        cwd: &Path,
+        provider: Provider,
+        agents: &[Agent],
+    ) -> Option<Agent> {
+        let palette = Palette::of(ui);
+        let language = Language::in_ui(ui);
+        let shown = transcript.messages.len().saturating_sub(300);
+        if shown > 0 {
+            ui.label(
+                RichText::new(language.text("显示本会话最近 300 条消息。"))
+                    .color(palette.muted)
+                    .size(12.),
+            );
+        }
+        let mut selected_agent = None;
+        let mut models = ConversationModels::default();
+        let mut reference_to_open = None;
+        let unavailable_references = HashSet::new();
+        let history = &transcript.messages;
+        for (index, entry) in history.iter().enumerate() {
+            if snapshot.is_some_and(|snapshot| snapshot.renders_saved_message(entry)) {
+                continue;
+            }
+            let change = models.record_history(history, index, provider);
+            if index < shown {
+                continue;
+            }
+            if let Some(change) = change.filter(|_| index > shown) {
+                render_model_change(ui, &self.models, change);
+            }
+            if entry.role == Role::User
+                && let Some(routing) = entry.routing.as_ref()
+            {
+                render_routing_decision(ui, &self.models, routing);
+            }
+            ui.push_id(("team message", index), |ui| match entry.role {
+                Role::User => {
+                    self.thumbnails.show(
+                        ui,
+                        &history_images(&entry.attachments, self.remote.as_ref()),
+                        Role::User,
+                    );
+                    render_prompt_files(ui, &entry.local_files);
+                    render_prompt_references(
+                        ui,
+                        &entry.conversation_references,
+                        &mut reference_to_open,
+                        &unavailable_references,
+                    );
+                    render_prompt(
+                        ui,
+                        reference_message_text(&entry.text, &entry.conversation_references),
+                    );
+                }
+                Role::Assistant => {
+                    let file_links = ReplyFileLinks::new(cwd, self.remote.as_ref(), &entry.work);
+                    for step in entry
+                        .work
+                        .steps
+                        .iter()
+                        .filter(|step| step.kind == StepKind::Note)
+                    {
+                        render_progress_note(
+                            ui,
+                            &mut self.markdown,
+                            &mut self.files,
+                            &step.id,
+                            &step.text,
+                            file_links,
+                        );
+                    }
+                    if let Some(agent) = render_reply(
+                        ui,
+                        &mut self.markdown,
+                        &mut self.files,
+                        &entry.text,
+                        &entry.work,
+                        file_links,
+                        Some(agents),
+                    ) {
+                        selected_agent = Some(agent);
+                    }
+                    show_reply_images(
+                        ui,
+                        &mut self.thumbnails,
+                        &entry.text,
+                        &entry.work,
+                        file_links,
+                    );
+                }
+            });
+            ui.add_space(10.);
+        }
+        if let Some(snapshot) = snapshot {
+            if let Some(agent) = self.render_stream_snapshot(
+                ui,
+                snapshot,
+                cwd,
+                agents,
+                &mut models,
+                &mut reference_to_open,
+                &unavailable_references,
+            ) {
+                selected_agent = Some(agent);
+            }
+        }
+        selected_agent
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_stream_snapshot(
+        &mut self,
+        ui: &mut Ui,
+        snapshot: &Snapshot,
+        cwd: &Path,
+        agents: &[Agent],
+        models: &mut ConversationModels,
+        reference_to_open: &mut Option<ConversationReference>,
+        unavailable_references: &HashSet<String>,
+    ) -> Option<Agent> {
+        let palette = Palette::of(ui);
+        let language = Language::in_ui(ui);
+        let remote = self
+            .remote
+            .as_ref()
+            .map(|client| (client, snapshot.run.id.as_str()));
+        let replies = snapshot.replies();
+        let run = if remote.is_none() {
+            self.service.run(&snapshot.run.id).ok()
+        } else {
+            None
+        };
+        let follow_ups = snapshot
+            .follow_ups
+            .iter()
+            .filter(|entry| entry.delivery == Delivery::Sent)
+            .map(|entry| {
+                (
+                    Some(entry.id.as_str()),
+                    entry.prompt.as_str(),
+                    entry.images.as_slice(),
+                    entry.local_files.as_slice(),
+                    entry.conversation_references.as_slice(),
+                    entry.image_start,
+                )
+            });
+        let first = (
+            None,
+            snapshot.prompt.as_str(),
+            snapshot.images.as_slice(),
+            snapshot.local_files.as_slice(),
+            snapshot.conversation_references.as_slice(),
+            0,
+        );
+        let mut selected_agent = None;
+        for (after, prompt, images, files, references, image_start) in
+            std::iter::once(first).chain(follow_ups)
+        {
+            let reply = replies.iter().find(|reply| reply.after == after);
+            if let Some(reply) = reply
+                && !(after.is_none() && initial_delivery_unconfirmed(snapshot))
+                && let Some(change) = models.record_turn(
+                    reply.provider.unwrap_or(snapshot.run.provider),
+                    reply.model.as_deref(),
+                    reply.routing.as_ref(),
+                )
+            {
+                render_model_change(ui, &self.models, change);
+            }
+            if let Some(routing) = reply.and_then(|r| r.routing.as_ref()) {
+                render_routing_decision(ui, &self.models, routing);
+            }
+            ui.push_id((&snapshot.run.id, after), |ui| {
+                self.thumbnails.show(
+                    ui,
+                    &run_images(run.as_deref(), remote, images, image_start),
+                    Role::User,
+                );
+                render_prompt_files(ui, files);
+                render_prompt_references(ui, references, reference_to_open, unavailable_references);
+                render_prompt_with_delivery(
+                    ui,
+                    reference_message_text(prompt, references),
+                    None,
+                );
+                for reply in &replies {
+                    let file_links = ReplyFileLinks::new(cwd, self.remote.as_ref(), reply.work);
+                    for step in reply.work.steps.iter().filter(|step| {
+                        step.kind == StepKind::Note && step.after.as_deref() == after
+                    }) {
+                        render_progress_note(
+                            ui,
+                            &mut self.markdown,
+                            &mut self.files,
+                            &step.id,
+                            &step.text,
+                            file_links,
+                        );
+                    }
+                }
+                if let Some(reply) = reply {
+                    let file_links = ReplyFileLinks::new(cwd, self.remote.as_ref(), reply.work);
+                    if let Some(agent) = render_reply(
+                        ui,
+                        &mut self.markdown,
+                        &mut self.files,
+                        &reply.text,
+                        reply.work,
+                        file_links,
+                        Some(agents),
+                    ) {
+                        selected_agent = Some(agent);
+                    }
+                    show_reply_images(
+                        ui,
+                        &mut self.thumbnails,
+                        &reply.text,
+                        reply.work,
+                        file_links,
+                    );
+                }
+            });
+        }
+        let running = snapshot.status == Status::Running;
+        let activity = match snapshot.status {
+            Status::Running if snapshot.activity.is_empty() => Some("正在回复"),
+            Status::Running => Some(snapshot.activity.as_str()),
+            Status::Stopped => Some("已停止"),
+            _ => None,
+        };
+        if activity.is_some() || snapshot.turn_elapsed_ms.is_some() {
+            ui.horizontal_wrapped(|ui| {
+                if running {
+                    run_indicator::show(ui, 14.);
+                }
+                if let Some(activity) = activity {
+                    ui.label(
+                        RichText::new(language.text(activity))
+                            .color(palette.muted)
+                            .size(13.),
+                    );
+                }
+                if let Some(elapsed_ms) = snapshot.turn_elapsed_ms {
+                    ui.label(
+                        RichText::new(language.elapsed(elapsed_ms / 1000, running))
+                            .color(palette.muted)
+                            .size(13.),
+                    );
+                }
+            });
+        }
+        if !initial_delivery_unconfirmed(snapshot)
+            && let Some(error) = &snapshot.error
+        {
+            ui.label(RichText::new(language.text(error)).color(palette.warn));
+        }
+        // Read-only pending-approval/question hint; interactive approval in the
+        // member sub-tab arrives with phase 3B.
+        if snapshot.approval.is_some() || snapshot.question.is_some() {
+            ui.label(
+                RichText::new(language.text("该成员等待审批或回答"))
+                    .color(palette.approval)
+                    .size(12.),
+            );
+        }
+        selected_agent
+    }
+
     pub(super) fn follow_up_queue(&mut self, ui: &mut Ui) {
         let palette = Palette::of(ui);
         enum Action {

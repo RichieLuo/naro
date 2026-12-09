@@ -25,6 +25,9 @@ pub fn coordinator_tool_definitions() -> Value {
                     "reasoning_effort": {"type":"string","description":"Optional reasoning effort level."},
                     "permission_mode": {"type":"string","description":"Optional permission mode."},
                     "worktree": {"type":"string","enum":["current","new"],"default":"current","description":"'current' shares the workspace (default); 'new' creates an isolated Git worktree & branch for parallel code edits."},
+                    "workspace_policy": {"type":"string","enum":["shared","worktree"],"description":"Team workspace policy for this worker (defaults to the team default)."},
+                    "member_id": {"type":"string","description":"Target team member id from the roster (required in team mode)."},
+                    "new_session": {"type":"boolean","default":false,"description":"Force a fresh sub-session instead of reusing the member's existing idle sub-session."},
                     "task_id": {"type":"string","description":"Optional existing ready DAG task_id from naro_task_create."},
                     "keep_open": {"type":"boolean","default":false,"description":"Keep the worker highlighted after completion."},
                     "request_id": request_id
@@ -93,6 +96,8 @@ pub fn coordinator_tool_definitions() -> Value {
                     "title": {"type":"string","description":"Short task title."},
                     "spec": {"type":"string","minLength":1,"description":"Self-contained task specification."},
                     "deps": {"type":"array","items":{"type":"string"},"description":"Optional list of task_ids that must complete before this task becomes ready."},
+                    "member_id": {"type":"string","description":"Team member id this task is assigned to (team mode)."},
+                    "workspace_policy": {"type":"string","enum":["shared","worktree"],"description":"Workspace policy for this task (team mode)."},
                     "request_id": request_id
                 },
                 "required": ["spec"]
@@ -105,6 +110,60 @@ pub fn coordinator_tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "ready_only": {"type":"boolean","default":false,"description":"Only return tasks whose dependencies are satisfied and ready to start."}
+                },
+                "required": []
+            }
+        },
+        {
+            "name": "naro_team_propose_plan",
+            "description": "Submit a structured plan + division of labour for the team and wait for the user to approve it in the UI. Do NOT call naro_worker_start before approval (it will be rejected).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "summary": {"type":"string","minLength":1,"description":"Overall plan and division-of-labour rationale."},
+                    "items": {
+                        "type":"array",
+                        "minItems":1,
+                        "description":"Plan items, one per dispatched unit of work.",
+                        "items": {
+                            "type":"object",
+                            "properties": {
+                                "task_key": {"type":"string","minLength":1,"description":"Unique short key within this plan (referenced by deps)."},
+                                "member_id": {"type":"string","minLength":1,"description":"Non-manager team member id from the roster."},
+                                "title": {"type":"string","minLength":1,"description":"Short task title."},
+                                "spec": {"type":"string","minLength":1,"description":"Self-contained task description + acceptance criteria."},
+                                "deps": {"type":"array","items":{"type":"string"},"description":"Optional upstream task_keys that must complete first."},
+                                "workspace_policy": {"type":"string","enum":["shared","worktree"],"description":"Workspace isolation (defaults to team default)."}
+                            },
+                            "required": ["task_key", "member_id", "title", "spec"]
+                        }
+                    }
+                },
+                "required": ["summary", "items"]
+            }
+        },
+        {
+            "name": "naro_member_reject",
+            "description": "Reject a member's report and send it back for rework (reopens its same sub-session with full context).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "member_id": {"type":"string","description":"Member id from the roster."},
+                    "dispatch_id": {"type":"string","description":"Specific dispatch id (alternative to member_id)."},
+                    "feedback": {"type":"string","minLength":1,"description":"Clear rejection reason and required changes."}
+                },
+                "required": ["feedback"]
+            }
+        },
+        {
+            "name": "naro_member_inspect",
+            "description": "Read-only inspect of a member's status, progress, rework count, recent output/files, worktree diff, and conversation excerpt.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "member_id": {"type":"string","description":"Member id from the roster."},
+                    "dispatch_id": {"type":"string","description":"Specific dispatch id (alternative to member_id)."},
+                    "max_chars": {"type":"integer","minimum":500,"description":"Max characters for the conversation excerpt (default 12000)."}
                 },
                 "required": []
             }
@@ -197,6 +256,9 @@ pub fn is_allowed_tool(role: ToolRole, name: &str) -> bool {
                 | "naro_worker_stop"
                 | "naro_task_create"
                 | "naro_task_list"
+                | "naro_team_propose_plan"
+                | "naro_member_reject"
+                | "naro_member_inspect"
         ),
         ToolRole::Worker => matches!(
             name,

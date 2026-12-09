@@ -172,6 +172,9 @@ impl Service {
             let on_event = |event| match event {
                 Event::Text(text) => append_task_output(&mut response.borrow_mut().0, &text),
                 Event::Draft(text) => append_task_output(&mut response.borrow_mut().1, &text),
+                Event::CommitTextPreview(text) => {
+                    append_task_output(&mut response.borrow_mut().0, &text)
+                }
                 Event::Answer(text) => {
                     let (output, draft) = &mut *response.borrow_mut();
                     draft.clear();

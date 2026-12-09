@@ -37,6 +37,7 @@ pub(super) struct SidebarAttention {
     pub(super) reply: bool,
     pub(super) error: bool,
     pub(super) approval: bool,
+    pub(super) team_attention: bool,
 }
 
 impl SidebarAttention {
@@ -51,6 +52,7 @@ impl SidebarAttention {
             (self.reply, SidebarMark::Reply),
             (self.error, SidebarMark::Error),
             (self.approval, SidebarMark::Approval),
+            (self.team_attention, SidebarMark::Attention),
         ]
         .into_iter()
         .filter_map(|(show, mark)| show.then_some(mark))
@@ -81,6 +83,7 @@ pub(super) enum SidebarMark {
     Reply,
     Error,
     Approval,
+    Attention,
 }
 
 impl SidebarMark {
@@ -89,6 +92,7 @@ impl SidebarMark {
             Self::Reply => "未读回复",
             Self::Error => "会话出错",
             Self::Approval => "权限待确认",
+            Self::Attention => "团队需关注",
         }
     }
 
@@ -104,6 +108,11 @@ impl SidebarMark {
                 painter.circle_filled(at + vec2(0., 2.5), 0.8, palette.danger);
             }
             Self::Approval => Icon::Lock.paint(painter, at, palette.approval),
+            Self::Attention => {
+                let stroke = Stroke::new(1.4, palette.warn);
+                painter.circle_stroke(at, 5.5, stroke);
+                painter.circle_filled(at, 1.3, palette.warn);
+            }
         }
     }
 }
@@ -764,6 +773,57 @@ impl Desktop {
                 }
 
                 ui.add_space(4.);
+                let team_count = self.collaborations.teams.len();
+                let teams_btn = Button::new((
+                    Icon::Team.atom(),
+                    RichText::new(language.text("智能团队"))
+                        .size(13.)
+                        .color(palette.ink),
+                    Atom::grow(),
+                ))
+                .corner_radius(8)
+                .min_size(vec2(width, 32.))
+                .frame_when_inactive(false)
+                .atom_ui(ui);
+                Icon::Team.paint_in(
+                    ui,
+                    &teams_btn,
+                    if teams_btn.response.hovered() {
+                        palette.accent
+                    } else {
+                        palette.muted
+                    },
+                );
+                if team_count > 0 {
+                    let badge_text = team_count.to_string();
+                    let galley = ui.painter().layout_no_wrap(
+                        badge_text,
+                        FontId::proportional(11.),
+                        palette.accent,
+                    );
+                    let badge_w = (galley.size().x + 12.).max(20.);
+                    let badge_rect = Rect::from_center_size(
+                        egui::pos2(
+                            teams_btn.response.rect.right() - badge_w / 2. - 8.,
+                            teams_btn.response.rect.center().y,
+                        ),
+                        vec2(badge_w, 18.),
+                    );
+                    ui.painter()
+                        .rect_filled(badge_rect, 9., palette.tint);
+                    ui.painter().galley(
+                        badge_rect.center() - galley.size() / 2.,
+                        galley,
+                        palette.accent,
+                    );
+                }
+                if teams_btn.response.clicked() {
+                    self.teams_page.open = true;
+                    self.settings_page = None;
+                    self.scheduled_tasks.open = false;
+                    ctx.memory_mut(|memory| memory.stop_text_input());
+                }
+
                 let enabled_schedules = self.enabled_scheduled_task_count();
                 let sched_btn = Button::new((
                     Icon::Clock.atom(),
@@ -810,6 +870,8 @@ impl Desktop {
                 }
                 if sched_btn.response.clicked() {
                     self.scheduled_tasks.open = true;
+                    self.settings_page = None;
+                    self.teams_page.open = false;
                     ctx.memory_mut(|memory| memory.stop_text_input());
                 }
                 ui.add_space(8.);
@@ -1092,7 +1154,14 @@ impl Desktop {
         let language = self.language;
         let archived = self.sidebar_archived;
         let query = self.search.trim().to_lowercase();
-        let running = self.running.clone();
+        // Worker sub-runs dispatched out of a team run never get their own sidebar
+        // rows: they collapse into the single team main session.
+        let running: Vec<RunSummary> = self
+            .running
+            .iter()
+            .filter(|run| !self.collaborations.contains_run(run))
+            .cloned()
+            .collect();
         let running_ids: HashSet<_> = running
             .iter()
             .map(|run| run.conversation_id.as_str())
@@ -1109,6 +1178,7 @@ impl Desktop {
             .conversations
             .iter()
             .filter(|conv| conv.archived == archived)
+            .filter(|conv| !self.collaborations.is_worker_conversation(&conv.id))
         {
             let project_name = self
                 .project_by_id(&conv.project_id)
@@ -1226,6 +1296,8 @@ impl Desktop {
                     && !listed_conv_ids.contains(entry.conversation_id.as_str())
                     && !running_ids.contains(entry.conversation_id.as_str())
                     && !running.iter().any(|run| run.id == entry.run_id)
+                    && !self.collaborations.is_worker_conversation(&entry.conversation_id)
+                    && !self.collaborations.is_worker_run(&entry.run_id)
             })
             .cloned()
             .collect();
@@ -1405,7 +1477,14 @@ impl Desktop {
                             rows.into_iter().partition(|row| row.pinned);
                         for row in pinned_rows.into_iter().chain(other_rows) {
                             let selected = self.view.id.as_deref() == Some(row.id.as_str());
-                            let is_running = running_ids.contains(row.id.as_str());
+                            let team_summary = self.collaborations.team_run_summary(row.last_provider, &row.id);
+                            let is_running = running_ids.contains(row.id.as_str())
+                                || team_summary.as_ref().is_some_and(|s| s.any_live);
+                            let mut attention =
+                                SidebarAttention::from(self.conversation_attention(&row.id));
+                            if team_summary.as_ref().is_some_and(|s| s.needs_attention) {
+                                attention.team_attention = true;
+                            }
                             let providers = if row.linked_providers.len() > 1 {
                                 row.linked_providers.clone()
                             } else {
@@ -1421,9 +1500,7 @@ impl Desktop {
                                         17.,
                                         row.pinned,
                                         is_running,
-                                        SidebarAttention::from(
-                                            self.conversation_attention(&row.id),
-                                        ),
+                                        attention,
                                     )
                                 })
                                 .inner;

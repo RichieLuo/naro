@@ -387,6 +387,8 @@ pub struct Snapshot {
     pub output: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub draft: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    text_preview: String,
     #[serde(skip)]
     pub work: Work,
     pub images: Vec<String>,
@@ -487,6 +489,9 @@ impl Snapshot {
             };
         }
         current.append_text(&self.draft);
+        if !self.text_preview.is_empty() {
+            current.text.to_mut().push_str(&self.text_preview);
+        }
         replies.push(current);
         replies
     }
@@ -1558,6 +1563,7 @@ impl Service {
                     prompt: prompt.to_owned(),
                     output: String::new(),
                     draft: String::new(),
+                    text_preview: String::new(),
                     work: Work::default(),
                     images: Vec::new(),
                     local_files: Vec::new(),
@@ -1903,8 +1909,20 @@ impl Service {
         let workspace =
             workspace::Workspace::resolve(&request.cwd, &request.additional_directories)?;
 
-        // Smart Teams / Orchestration is hidden & disabled for user conversations in this release.
-        let orchestration_token: Option<String> = None;
+        // Smart Teams: activate the coordinator lifecycle ONLY for team turns.
+        // Ordinary single conversations resolve to Ok(None) and stay 100% untouched.
+        let mut orchestrator_weak = crate::orchestration::WeakOrchestrator::default();
+        let orchestration_token: Option<String> = if !helper_run && !request.materials_only {
+            match self.orchestrator() {
+                Some(host) => {
+                    orchestrator_weak = host.downgrade();
+                    host.prepare_coordinator(&mut request, &summary.id, origin_client_id.clone())?
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
 
         let initial_images = images.clone();
         let initial_local_files = request.local_files.clone();
@@ -1914,7 +1932,7 @@ impl Service {
             helper_lease_id,
             helper_run,
             orchestration_token,
-            orchestrator: Default::default(),
+            orchestrator: orchestrator_weak,
             origin_client_id: origin_client_id.clone(),
             view: Mutex::new(State {
                 composer_permission: request.options.permission_mode.clone(),
@@ -1927,6 +1945,7 @@ impl Service {
                     prompt: clean_prompt.clone(),
                     output: String::new(),
                     draft: String::new(),
+                    text_preview: String::new(),
                     work: Work::default(),
                     images: image_names(&images),
                     local_files: request.local_files.clone(),
@@ -2073,7 +2092,7 @@ impl Service {
         let run_id = run.view.lock().unwrap().info.run.id.clone();
         let mut persisted_segments: usize = 0;
         let mut retried_without_binding = false;
-        loop {
+        let turn_cancelled = loop {
             let (routed_segment, routed_tasks) = {
                 let state = run.view.lock().unwrap();
                 let tasks = state.info.run.routing.as_ref().map(|decision| decision.tasks.clone());
@@ -2190,6 +2209,18 @@ impl Service {
                             eprintln!("Naro: {error}");
                         }
                     }
+                    // Anchor the coordinator context to the Naro conversation id
+                    // (priority) with the native session id as fallback, so it matches
+                    // what `wake_loop` passes as `TurnRequest.conversation_id`.
+                    if let Some(token) = &run.orchestration_token
+                        && let Some(host) = self.orchestrator()
+                    {
+                        host.coordinator_session_started(
+                            token,
+                            &id,
+                            ctx.conversation_id.as_deref(),
+                        );
+                    }
                 }
                 Event::Model(model) => {
                     let mut state = run.edit(false);
@@ -2245,6 +2276,22 @@ impl Service {
                         if !state.output().is_empty() {
                             state.append_text("\n\n");
                         }
+                        state.append_text(&text);
+                    }
+                }
+                Event::TextPreview(text) => {
+                    let mut state = run.edit(true);
+                    let limit = (4 * 1024 * 1024usize)
+                        .saturating_sub(state.output_bytes + state.info.text_preview.len());
+                    state.info.text_preview.push_str(engine::cut(&text, limit));
+                    if !state.info.text_preview.is_empty() {
+                        state.info.activity = "正在回复".into();
+                    }
+                }
+                Event::CommitTextPreview(text) => {
+                    let mut state = run.edit(false);
+                    state.info.text_preview.clear();
+                    if !text.is_empty() {
                         state.append_text(&text);
                     }
                 }
@@ -2761,7 +2808,7 @@ impl Service {
                                 eprintln!("Naro: {problem}");
                             }
                             drop(state);
-                            break;
+                            break cancelled;
                         }
                     }
                 }
@@ -2786,7 +2833,47 @@ impl Service {
                 eprintln!("Naro: {problem}");
             }
             drop(state);
-            break;
+            break cancelled;
+        };
+
+        // Coordinator turn finished (normal, failed, or cancelled): release the token
+        // exactly once. `Run::drop` is a redundant idempotent fallback.
+        if let Some(token) = &run.orchestration_token
+            && let Some(host) = self.orchestrator()
+        {
+            host.coordinator_turn_finished(token, turn_cancelled);
+        }
+
+        // Direct member sub-session intervention: when the user messages a dispatched
+        // worker's conversation directly (NOT a coordinator turn and NOT an
+        // orchestration-internal worker run), auto-relay the finished turn back to the
+        // coordinator mailbox — zero manual buttons or conversation references.
+        if !run.helper_run
+            && run.orchestration_token.is_none()
+            && let Some(conv_id) = ctx.conversation_id.clone()
+            && let Some(host) = self.orchestrator()
+        {
+            let snap = run.snapshot();
+            let reply_text = snap
+                .replies()
+                .into_iter()
+                .map(|r| r.text.into_owned())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let changed_files: Vec<String> = snap
+                .work
+                .changes
+                .iter()
+                .map(|c| c.path.clone())
+                .collect();
+            host.on_direct_worker_turn_finished(
+                snap.run.provider,
+                &conv_id,
+                &ctx.clean_prompt,
+                &reply_text,
+                &changed_files,
+                turn_cancelled,
+            );
         }
     }
 
@@ -2947,6 +3034,18 @@ impl Service {
 
     pub fn release_update_restart(&self) {
         self.0.restarting_for_update.store(false, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        // Redundant idempotent fallback: the normal path releases the token at turn
+        // end, so this only fires when a Run is torn down without a clean finish.
+        if let Some(token) = self.orchestration_token.take()
+            && let Some(host) = self.orchestrator.upgrade()
+        {
+            host.coordinator_turn_finished(&token, true);
+        }
     }
 }
 
