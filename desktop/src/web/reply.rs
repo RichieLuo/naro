@@ -6,6 +6,9 @@ use crate::engine::{
     },
     work::{ReplyPart, StepKind, Work},
 };
+use crate::file_citation::{
+    VISUALIZATION_FRAGMENT, is_html_file, markdown_links, markdown_links_with,
+};
 use crate::file_preview::{
     MAX_MARKDOWN_BYTES, MAX_REPLY_IMAGE_PREVIEWS, local_file, read_file, reply_image_file,
     reply_image_link, supported_image,
@@ -24,17 +27,17 @@ use std::{
 };
 use url::Url;
 
-// Help both conversation surfaces render identical Markdown without sharing preview permissions.
+const MARKDOWN_OPTIONS: Options = Options::ENABLE_TABLES
+    .union(Options::ENABLE_STRIKETHROUGH)
+    .union(Options::ENABLE_TASKLISTS);
+
 fn render_markdown_events(
     text: &str,
     mut map: impl for<'a> FnMut(Event<'a>) -> Option<Event<'a>>,
 ) -> String {
-    let options =
-        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-    let text = crate::file_citation::markdown_links(text, options);
     let mut events = Vec::new();
     let mut code_block: Option<(String, String)> = None;
-    for event in Parser::new_ext(&text, options) {
+    for event in Parser::new_ext(text, MARKDOWN_OPTIONS) {
         if let Some((_, buf)) = &mut code_block {
             match event {
                 Event::Text(chunk) => buf.push_str(&chunk),
@@ -88,7 +91,8 @@ fn render_markdown_events(
 }
 
 pub(super) fn render_read_only_markdown(text: &str) -> String {
-    render_markdown_events(text, |event| match event {
+    let text = markdown_links(text, MARKDOWN_OPTIONS);
+    render_markdown_events(&text, |event| match event {
         Event::Start(Tag::Link { .. } | Tag::Image { .. })
         | Event::End(TagEnd::Link | TagEnd::Image) => None,
         Event::TaskListMarker(checked) => {
@@ -113,12 +117,25 @@ pub(super) struct Rendered {
     // Text links keep their bare keys for older clients. Image links carry their preview URL.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     file_links: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    references: Vec<ReferenceSpan>,
 }
 
 #[derive(Serialize)]
 struct RenderedSection {
     offset: usize,
     rendered: Rendered,
+}
+
+#[derive(Serialize)]
+struct ReferenceSpan {
+    offset: usize,
+    source: String,
+    markdown: String,
+    label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+    visualization: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -146,10 +163,22 @@ pub(super) struct FilePreview {
     file_links: BTreeMap<String, String>,
 }
 
+#[derive(Serialize)]
+pub(super) struct VisualizationPreview {
+    html: String,
+}
+
 #[derive(Clone)]
 enum PreviewSource {
-    File { path: PathBuf, root: PathBuf },
-    Text { path: PathBuf, root: PathBuf },
+    File {
+        path: PathBuf,
+        root: PathBuf,
+    },
+    Text {
+        path: PathBuf,
+        root: PathBuf,
+        visualization: bool,
+    },
     Inline(InlineImage),
 }
 
@@ -346,14 +375,37 @@ impl Previews {
         Ok(image)
     }
 
-    pub(super) fn file(&self, key: &str) -> Option<Result<FilePreview, &'static str>> {
-        let PreviewSource::Text { path, root } = self.documents.lock().unwrap().source(key)? else {
+    fn document(&self, key: &str) -> Option<(PathBuf, PathBuf, bool)> {
+        let PreviewSource::Text {
+            path,
+            root,
+            visualization,
+        } = self.documents.lock().unwrap().source(key)?
+        else {
             return None;
         };
         // A path registered for a reply must still refer to a file in the same workspace.
         if !path.starts_with(&root) || path.canonicalize().ok().as_ref() != Some(&path) {
             return None;
         }
+        Some((path, root, visualization))
+    }
+
+    pub(super) fn visualization(
+        &self,
+        key: &str,
+    ) -> Option<Result<VisualizationPreview, &'static str>> {
+        let (path, _, visualization) = self.document(key)?;
+        if !visualization || !is_html_file(&path) {
+            return None;
+        }
+        Some(read_file(&path).map(|file| VisualizationPreview {
+            html: crate::visualization::frame_document(&file.text),
+        }))
+    }
+
+    pub(super) fn file(&self, key: &str) -> Option<Result<FilePreview, &'static str>> {
+        let (path, root, _) = self.document(key)?;
         let name = path.file_name()?.to_string_lossy().into_owned();
         let file = read_file(&path).map(|file| {
             let rendered = (file.markdown && file.text.len() <= MAX_MARKDOWN_BYTES).then(|| {
@@ -388,7 +440,7 @@ pub(super) struct ReplyRenderer<'a> {
 
 impl ReplyRenderer<'_> {
     pub(super) fn render_reply(&self, text: &str, work: &Work) -> Rendered {
-        let mut rendered = self.render(text, &work.images);
+        let mut rendered = self.render_with_references(text, &work.images, true);
         for step in work
             .steps
             .iter()
@@ -425,15 +477,56 @@ impl ReplyRenderer<'_> {
     }
 
     pub(super) fn render(&self, text: &str, generated: &[PathBuf]) -> Rendered {
+        self.render_with_references(text, generated, false)
+    }
+
+    fn render_with_references(
+        &self,
+        text: &str,
+        generated: &[PathBuf],
+        reference_spans: bool,
+    ) -> Rendered {
         let mut rendered = Rendered {
             html: String::new(),
             previews: Vec::new(),
             sections: Vec::new(),
             work_steps: BTreeMap::new(),
             file_links: BTreeMap::new(),
+            references: Vec::new(),
+        };
+        let mut references = Vec::new();
+        let mut byte_offset = 0;
+        let mut scalar_offset = 0;
+        let markdown = if reference_spans {
+            markdown_links_with(text, MARKDOWN_OPTIONS, |range, reference| {
+                scalar_offset += text[byte_offset..range.start].chars().count();
+                let source = &text[range.clone()];
+                let standalone = text[..range.start]
+                    .rsplit('\n')
+                    .next()
+                    .is_some_and(|line| line.trim().is_empty())
+                    && text[range.end..]
+                        .split('\n')
+                        .next()
+                        .is_some_and(|line| line.trim().is_empty());
+                let visualization =
+                    standalone && reference.target.ends_with(VISUALIZATION_FRAGMENT);
+                references.push((
+                    scalar_offset,
+                    source,
+                    reference.markdown.clone(),
+                    reference.label.clone(),
+                    reference.target.clone(),
+                    visualization,
+                ));
+                scalar_offset += source.chars().count();
+                byte_offset = range.end;
+            })
+        } else {
+            markdown_links(text, MARKDOWN_OPTIONS)
         };
         let mut links = Vec::new();
-        rendered.html = render_markdown_events(text, |event| match event {
+        rendered.html = render_markdown_events(&markdown, |event| match event {
             Event::Start(Tag::Link {
                 dest_url,
                 title,
@@ -476,6 +569,26 @@ impl ReplyRenderer<'_> {
                 .then_some(Event::End(TagEnd::Link)),
             event => Some(event),
         });
+        rendered.references = references
+            .into_iter()
+            .map(|(offset, source, markdown, label, target, visualization)| {
+                let url = rendered.file_links.get(&target).map(|key| {
+                    if key.starts_with('/') {
+                        key.clone()
+                    } else {
+                        format!("/api/file-previews/{key}")
+                    }
+                });
+                ReferenceSpan {
+                    offset,
+                    source: source.to_owned(),
+                    markdown,
+                    label,
+                    url,
+                    visualization,
+                }
+            })
+            .collect();
         for path in generated {
             if let Some(preview) = self.local_image(path)
                 && rendered.previews.len() < MAX_REPLY_IMAGE_PREVIEWS
@@ -511,13 +624,19 @@ impl ReplyRenderer<'_> {
         if !path.starts_with(root) || supported_image(&path) || !path.is_file() {
             return None;
         }
-        let key = format!("{:x}", self.store.path_hash(root, &path).finalize());
+        let visualization = target.ends_with(VISUALIZATION_FRAGMENT) && is_html_file(&path);
+        let mut hash = self.store.path_hash(root, &path);
+        if visualization {
+            hash.update([0, b'v']);
+        }
+        let key = format!("{:x}", hash.finalize());
         rendered.file_links.insert(target.to_owned(), key.clone());
         Some(self.store.insert(
             key,
             PreviewSource::Text {
                 path,
                 root: root.to_owned(),
+                visualization,
             },
         ))
     }
@@ -591,14 +710,38 @@ mod tests {
             serde_json::json!({ "path": path }),
         );
         let previews = Previews::new();
-        let rendered = previews
-            .for_workspace(workspace.path())
-            .render(&marker, &[]);
+        let renderer = previews.for_workspace(workspace.path());
+        let prefix = "🧑🏽‍💻 Before\n\n";
+        let rendered = renderer.render_reply(
+            &format!("{prefix}{marker}\n\nAfter\n\n`{marker}`"),
+            &Work::default(),
+        );
         let key = rendered.file_links.values().next().unwrap();
         assert!(rendered.html.contains(&format!(
             r#"href="/api/file-previews/{key}">animation.html</a>"#
         )));
         assert_eq!(previews.file(key).unwrap().unwrap().text, fragment);
+        let [reference] = rendered.references.as_slice() else {
+            panic!("only the standalone marker should be registered");
+        };
+        assert_eq!(reference.offset, prefix.chars().count());
+        assert_eq!(reference.source, marker);
+        assert!(reference.visualization);
+        assert_eq!(
+            reference.url.as_deref(),
+            Some(format!("/api/file-previews/{key}").as_str())
+        );
+        let html = previews.visualization(key).unwrap().unwrap().html;
+        assert!(html.contains("Content-Security-Policy"));
+        assert!(html.ends_with(fragment));
+
+        let plain = renderer.render("[HTML source](animation.html)", &[]);
+        let ordinary_key = plain.file_links.values().next().unwrap();
+        assert_ne!(key, ordinary_key);
+        assert!(previews.visualization(ordinary_key).is_none());
+        let inline = renderer.render_reply(&format!("See {marker}."), &Work::default());
+        assert!(!inline.references[0].visualization);
+
         let outside = tempfile::tempdir().unwrap();
         let rendered = previews.for_workspace(outside.path()).render(&marker, &[]);
         assert!(rendered.file_links.is_empty());
@@ -738,6 +881,7 @@ mod tests {
                 PreviewSource::Text {
                     path: root.join("details.md"),
                     root,
+                    visualization: false,
                 },
             ),
         ];

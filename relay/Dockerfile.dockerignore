@@ -2,11 +2,12 @@
 !relay/
 !relay/Dockerfile
 !relay/go.mod
-!relay/relay.go
-!relay/relay_stream.go
-!relay/relay_ws.go
+!relay/go.sum
+!relay/schema.sql
+!relay/*.go
 !web/
 !web/go.mod
 !web/embed.go
+!web/visualization-csp.txt
 !web/public/
 !web/public/**

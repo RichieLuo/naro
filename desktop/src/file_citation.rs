@@ -15,6 +15,20 @@ const PATH_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
 
 /// Translate Codex's file and visualization references into Markdown links for display.
 pub(crate) fn markdown_links(source: &str, options: Options) -> Cow<'_, str> {
+    markdown_links_with(source, options, |_, _| {})
+}
+
+pub(crate) struct ReferenceLink {
+    pub markdown: String,
+    pub target: String,
+    pub label: String,
+}
+
+pub(crate) fn markdown_links_with(
+    source: &str,
+    options: Options,
+    mut reference: impl FnMut(std::ops::Range<usize>, &ReferenceLink),
+) -> Cow<'_, str> {
     if !source.contains(DIRECTIVE) && !source.contains(VISUALIZATION) {
         return Cow::Borrowed(source);
     }
@@ -53,8 +67,9 @@ pub(crate) fn markdown_links(source: &str, options: Options) -> Cow<'_, str> {
                 continue;
             };
             markdown.push_str(&source[cursor..start]);
-            markdown.push_str(&link);
+            markdown.push_str(&link.markdown);
             cursor = start + length;
+            reference(start..cursor, &link);
         }
     }
     if cursor == 0 {
@@ -71,7 +86,7 @@ struct Visualization {
     title: Option<String>,
 }
 
-fn reference_link(source: &str) -> Option<(usize, String)> {
+fn reference_link(source: &str) -> Option<(usize, ReferenceLink)> {
     if let Some(body) = source.strip_prefix(DIRECTIVE) {
         let (length, path) = citation_path(body)?;
         return Some((DIRECTIVE.len() + length, file_link(&path, None, "")?));
@@ -146,7 +161,7 @@ fn citation_path(body: &str) -> Option<(usize, Cow<'_, str>)> {
     }
 }
 
-fn file_link(path: &str, title: Option<&str>, fragment: &str) -> Option<String> {
+fn file_link(path: &str, title: Option<&str>, fragment: &str) -> Option<ReferenceLink> {
     if path.starts_with("//") || path.starts_with('\\') || path.chars().any(char::is_control) {
         return None;
     }
@@ -180,19 +195,25 @@ fn file_link(path: &str, title: Option<&str>, fragment: &str) -> Option<String> 
         return None;
     }
 
-    let mut link = String::from("[");
-    for ch in title.unwrap_or(name).chars() {
+    let label = title.unwrap_or(name);
+    let mut markdown = String::from("[");
+    for ch in label.chars() {
         if matches!(
             ch,
             '&' | '<' | '>' | '[' | ']' | '*' | '_' | '`' | '~' | '|' | '\\'
         ) {
-            let _ = write!(link, "&#{};", ch as u32);
+            let _ = write!(markdown, "&#{};", ch as u32);
         } else {
-            link.push(ch);
+            markdown.push(ch);
         }
     }
-    let _ = write!(link, "](<{target}{fragment}>)");
-    Some(link)
+    let target = format!("{target}{fragment}");
+    let _ = write!(markdown, "](<{target}>)");
+    Some(ReferenceLink {
+        markdown,
+        target,
+        label: label.to_owned(),
+    })
 }
 
 #[cfg(test)]

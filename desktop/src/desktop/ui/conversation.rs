@@ -964,7 +964,7 @@ pub(super) fn render_document(
                 }
             }
             ReplyFileLinks::Remote(client, links) => {
-                if let Some(key) = markdown::render_remote(ui, cache, text, links) {
+                if let Some(key) = markdown::render_remote(ui, cache, text, links, Some(client)) {
                     files.open_remote(ui.ctx(), client, key);
                 }
             }

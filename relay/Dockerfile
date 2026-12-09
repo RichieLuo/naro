@@ -6,7 +6,7 @@ ARG TARGETARCH
 RUN apk add --no-cache ca-certificates
 WORKDIR /src/relay
 
-COPY web/go.mod web/embed.go /src/web/
+COPY web/go.mod web/embed.go web/visualization-csp.txt /src/web/
 COPY web/public /src/web/public
 COPY relay/go.mod relay/go.sum ./
 RUN go mod download

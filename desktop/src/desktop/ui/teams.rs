@@ -4,14 +4,17 @@
 use super::model_picker::{ModelPicker, ModelPickerChange, ModelPickerMode};
 use super::settings::{
     settings_danger_button, settings_divider, settings_input, settings_primary_button,
-    settings_row, settings_section, settings_segmented,
+    settings_row, settings_secondary_button, settings_section, settings_segmented,
     settings_sidebar_width,
 };
 use super::*;
 use crate::{
     desktop::collaboration::{TeamMutationKind, TeamMutationOutcome},
     engine::ModelCatalog,
-    orchestration::{DispatchMode, DispatchPlan, TeamMemberPreset, TeamPreset, WorkspacePolicy},
+    orchestration::{
+        DispatchMode, DispatchPlan, MAX_TEAM_IMPORT_BYTES, TeamMemberPreset, TeamPreset,
+        WorkspacePolicy,
+    },
 };
 use eframe::egui::{
     self, Align, Atom, Button, Color32, FontId, Label, Layout, Margin, RichText, Stroke,
@@ -19,11 +22,14 @@ use eframe::egui::{
 };
 use std::collections::{HashMap, HashSet};
 
+const MASTER_ROLE_NAME: &str = "Master";
+
 pub(in crate::desktop) struct TeamsState {
     pub open: bool,
     selected_id: Option<String>,
     creating: bool,
     loaded_team_id: Option<String>,
+    pending_new_id: Option<String>,
     pending_new_name: Option<String>,
     pending_write: Option<PendingWrite>,
     seen_mutation_seq: u64,
@@ -34,10 +40,19 @@ pub(in crate::desktop) struct TeamsState {
     /// Index into `form.members` of the role currently open in the editor modal.
     /// Always reset/clamped whenever the draft or the selected team changes.
     editing_member: Option<usize>,
+    import_dialog: Option<TeamImportDialog>,
+}
+
+#[derive(Default)]
+struct TeamImportDialog {
+    json: String,
+    error: Option<String>,
 }
 
 enum PendingWrite {
     Save { is_new: bool, name: String },
+    Duplicate { name: String },
+    Import { name: String },
     Delete { id: String },
 }
 
@@ -48,6 +63,7 @@ impl Default for TeamsState {
             selected_id: None,
             creating: false,
             loaded_team_id: None,
+            pending_new_id: None,
             pending_new_name: None,
             pending_write: None,
             seen_mutation_seq: 0,
@@ -56,6 +72,7 @@ impl Default for TeamsState {
             notice: None,
             confirm_delete: None,
             editing_member: None,
+            import_dialog: None,
         }
     }
 }
@@ -65,18 +82,14 @@ impl TeamsState {
         self.creating = true;
         self.selected_id = None;
         self.loaded_team_id = None;
+        self.pending_new_id = None;
         self.pending_new_name = None;
         self.pending_write = None;
         self.confirm_delete = None;
         self.error = None;
         self.notice = None;
         self.form = TeamForm {
-            members: vec![MemberForm {
-                provider: default_provider,
-                name: "主管".into(),
-                is_manager: true,
-                ..Default::default()
-            }],
+            members: vec![MemberForm::new_manager(default_provider)],
             ..TeamForm::default()
         };
         self.editing_member = None;
@@ -86,6 +99,7 @@ impl TeamsState {
         self.creating = true;
         self.selected_id = None;
         self.loaded_team_id = None;
+        self.pending_new_id = None;
         self.pending_new_name = None;
         self.pending_write = None;
         self.confirm_delete = None;
@@ -95,15 +109,41 @@ impl TeamsState {
         self.editing_member = None;
     }
 
-    fn on_created(&mut self, name: String) {
+    fn finish_new_team(&mut self, name: String, saved_id: Option<String>, notice: &'static str) {
         self.creating = false;
-        self.selected_id = None;
-        self.loaded_team_id = None;
-        self.pending_new_name = Some(name);
+        if let Some(id) = saved_id {
+            self.pending_new_id = Some(id);
+            self.pending_new_name = None;
+        } else {
+            self.selected_id = None;
+            self.loaded_team_id = None;
+            self.pending_new_id = None;
+            self.pending_new_name = Some(name);
+        }
         self.confirm_delete = None;
         self.error = None;
-        self.notice = Some("已保存团队".into());
+        self.notice = Some(notice.into());
         self.editing_member = None;
+    }
+
+    fn on_created(&mut self, name: String, saved_id: Option<String>) {
+        self.finish_new_team(name, saved_id, "已保存团队");
+    }
+
+    fn on_duplicated(&mut self, name: String, saved_id: Option<String>) {
+        self.finish_new_team(name, saved_id, "已复制团队");
+    }
+
+    fn on_imported(&mut self, name: String, saved_id: Option<String>) {
+        self.import_dialog = None;
+        self.finish_new_team(name, saved_id, "已导入团队");
+    }
+
+    fn open_import_dialog(&mut self) {
+        self.import_dialog = Some(TeamImportDialog::default());
+        self.confirm_delete = None;
+        self.error = None;
+        self.notice = None;
     }
 
     fn on_updated(&mut self) {
@@ -193,7 +233,9 @@ impl TeamsState {
         self.seen_mutation_seq = seq;
         let Some(outcome) = outcome else { return };
         let matches = match &self.pending_write {
-            Some(PendingWrite::Save { .. }) => outcome.kind() == TeamMutationKind::Save,
+            Some(PendingWrite::Save { .. } | PendingWrite::Duplicate { .. } | PendingWrite::Import { .. }) => {
+                outcome.kind() == TeamMutationKind::Save
+            }
             Some(PendingWrite::Delete { .. }) => outcome.kind() == TeamMutationKind::Delete,
             None => false,
         };
@@ -205,10 +247,26 @@ impl TeamsState {
             PendingWrite::Save { is_new, name } => {
                 if outcome.ok {
                     if is_new {
-                        self.on_created(name);
+                        self.on_created(name, outcome.saved_team_id.clone());
                     } else {
                         self.on_updated();
                     }
+                } else {
+                    self.error = outcome.error.clone();
+                }
+            }
+            PendingWrite::Duplicate { name } => {
+                if outcome.ok {
+                    self.on_duplicated(name, outcome.saved_team_id.clone());
+                } else {
+                    self.error = outcome.error.clone();
+                }
+            }
+            PendingWrite::Import { name } => {
+                if outcome.ok {
+                    self.on_imported(name, outcome.saved_team_id.clone());
+                } else if let Some(dialog) = &mut self.import_dialog {
+                    dialog.error = outcome.error.clone();
                 } else {
                     self.error = outcome.error.clone();
                 }
@@ -231,6 +289,14 @@ impl TeamsState {
         if self.creating {
             return;
         }
+        if let Some(id) = self.pending_new_id.clone()
+            && teams.iter().any(|t| t.id == id)
+        {
+            self.pending_new_id = None;
+            self.pending_new_name = None;
+            self.selected_id = Some(id);
+            self.loaded_team_id = None;
+        }
         if let Some(id) = &self.selected_id
             && !teams.iter().any(|t| &t.id == id)
         {
@@ -239,7 +305,9 @@ impl TeamsState {
             self.editing_member = None;
         }
         if self.selected_id.is_none() {
-            if let Some(name) = self.pending_new_name.clone() {
+            if self.pending_new_id.is_some() {
+                // Still waiting for the async refresh to include the newly created team.
+            } else if let Some(name) = self.pending_new_name.clone() {
                 if let Some(team) = teams.iter().rev().find(|t| t.name == name) {
                     self.pending_new_name = None;
                     self.selected_id = Some(team.id.clone());
@@ -290,6 +358,15 @@ impl Default for MemberForm {
 }
 
 impl MemberForm {
+    fn new_manager(provider: Provider) -> Self {
+        Self {
+            name: MASTER_ROLE_NAME.into(),
+            provider,
+            is_manager: true,
+            ..Self::default()
+        }
+    }
+
     fn from_member(member: &TeamMemberPreset) -> Self {
         Self {
             name: member.name.clone(),
@@ -354,11 +431,7 @@ impl Default for TeamForm {
             dispatch_mode: DispatchMode::ConfirmBeforeDispatch,
             default_workspace_policy: WorkspacePolicy::Shared,
             watchdog_timeout_secs: "300".into(),
-            members: vec![MemberForm {
-                name: "主管".into(),
-                is_manager: true,
-                ..Default::default()
-            }],
+            members: vec![MemberForm::new_manager(Provider::Codex)],
         }
     }
 }
@@ -500,11 +573,7 @@ fn template_software_team() -> TeamForm {
         name: "软件研发团队".into(),
         description: "从需求到交付的研发协作团队，主管拆解任务并分派给各角色。".into(),
         members: vec![
-            MemberForm {
-                name: "主管".into(),
-                is_manager: true,
-                ..Default::default()
-            },
+            MemberForm::new_manager(Provider::Codex),
             template_member("前端", "frontend", Provider::Claude, "负责界面与交互实现。"),
             template_member("后端", "backend", Provider::Codex, "负责服务与数据层实现。"),
             template_member("测试", "qa", Provider::Claude, "负责用例设计与回归验证。"),
@@ -518,11 +587,7 @@ fn template_research_team() -> TeamForm {
         name: "调研评审团队".into(),
         description: "先调研、再交叉评审的协作团队，适合方案对比与技术选型。".into(),
         members: vec![
-            MemberForm {
-                name: "主管".into(),
-                is_manager: true,
-                ..Default::default()
-            },
+            MemberForm::new_manager(Provider::Codex),
             template_member("调研员", "researcher", Provider::Claude, "负责资料收集与方案调研。"),
             template_member("评审员", "reviewer", Provider::Codex, "负责交叉评审与风险把关。"),
         ],
@@ -598,6 +663,9 @@ fn tr(language: Language, zh: &'static str, en: &'static str, ja: &'static str) 
 pub(in crate::desktop) enum TeamsAction {
     Back,
     Save(TeamPreset),
+    Duplicate(TeamPreset),
+    Import(TeamPreset),
+    Export(TeamPreset),
     Delete { id: String },
     Launch { id: String },
     RefreshModels { provider: Provider },
@@ -756,6 +824,22 @@ pub(in crate::desktop) fn show_teams_page(
                 state.begin_create(default_provider);
             }
 
+            if ui
+                .add_enabled(
+                    !state.is_busy(),
+                    Button::new(
+                        RichText::new(t("导入 JSON", "Import JSON", "JSON インポート"))
+                            .size(12.5)
+                            .color(palette.ink),
+                    )
+                    .corner_radius(8)
+                    .min_size(vec2(width, 30.)),
+                )
+                .clicked()
+            {
+                state.open_import_dialog();
+            }
+
             ui.add_space(6.);
 
             egui::ScrollArea::vertical()
@@ -792,6 +876,7 @@ pub(in crate::desktop) fn show_teams_page(
                             state.confirm_delete = None;
                             state.error = None;
                             state.notice = None;
+                            state.pending_new_id = None;
                             state.pending_new_name = None;
                             state.pending_write = None;
                             state.editing_member = None;
@@ -880,14 +965,29 @@ pub(in crate::desktop) fn show_teams_page(
                                     );
                                 }
                                 ui.add_space(18.);
-                                if settings_primary_button(
-                                    ui,
-                                    t("新建团队", "New team", "新しいチーム"),
-                                )
-                                .clicked()
-                                {
-                                    state.begin_create(default_provider);
-                                }
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(8., 0.);
+                                    if settings_primary_button(
+                                        ui,
+                                        t("新建团队", "New team", "新しいチーム"),
+                                    )
+                                    .clicked()
+                                    {
+                                        state.begin_create(default_provider);
+                                    }
+                                    if ui
+                                        .add_enabled_ui(!state.is_busy(), |ui| {
+                                            settings_secondary_button(
+                                                ui,
+                                                t("导入 JSON", "Import JSON", "JSON インポート"),
+                                            )
+                                        })
+                                        .inner
+                                        .clicked()
+                                    {
+                                        state.open_import_dialog();
+                                    }
+                                });
                                 ui.add_space(10.);
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing = vec2(8., 0.);
@@ -973,6 +1073,8 @@ pub(in crate::desktop) fn show_teams_page(
         language,
         &mut actions,
     );
+
+    render_team_import_modal(ctx, state, language, &mut actions);
 
     actions
 }
@@ -1095,15 +1197,10 @@ fn team_sidebar_item(
 const ORG_MANAGER_W: f32 = 232.;
 const ORG_MANAGER_H: f32 = 100.;
 const ORG_NODE_W: f32 = 176.;
+const ORG_NODE_MIN_W: f32 = 144.;
 const ORG_NODE_H: f32 = 92.;
 const ORG_GAP_X: f32 = 12.;
-const ORG_ROW_GAP: f32 = 32.;
 const ORG_TRUNK: f32 = 28.;
-
-enum OrgChartAction {
-    Edit(usize),
-    Add,
-}
 
 /// A short, single-line summary of a role's model/effort/permission for the
 /// compact org-chart cards. Values are always derived from the current draft.
@@ -1148,149 +1245,48 @@ fn org_node_frame(ui: &mut Ui, rect: Rect, manager: bool, hovered: bool, content
     ui.painter()
         .rect(rect, 10., fill, Stroke::new(1., border), StrokeKind::Inside);
     let inner = rect.shrink2(vec2(10., 8.));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
-        ui.set_clip_rect(rect.shrink(1.));
-        ui.set_max_width(inner.width());
-        ui.spacing_mut().item_spacing = vec2(6., 2.);
-        content(ui);
-    });
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+    child.set_clip_rect(ui.clip_rect().intersect(rect.shrink(1.)));
+    child.spacing_mut().item_spacing = vec2(6., 2.);
+    child.style_mut().interaction.selectable_labels = false;
+    content(&mut child);
 }
 
-fn paint_dashed_outline(ui: &Ui, rect: Rect, color: Color32) {
-    const DASH: f32 = 6.;
-    const GAP: f32 = 4.;
-    let painter = ui.painter();
-    let stroke = Stroke::new(1., color);
-    let mut x = rect.left();
-    while x < rect.right() {
-        let end = (x + DASH).min(rect.right());
-        painter.line_segment([egui::pos2(x, rect.top()), egui::pos2(end, rect.top())], stroke);
-        painter.line_segment(
-            [egui::pos2(x, rect.bottom()), egui::pos2(end, rect.bottom())],
-            stroke,
-        );
-        x = end + GAP;
-    }
-    let mut y = rect.top();
-    while y < rect.bottom() {
-        let end = (y + DASH).min(rect.bottom());
-        painter.line_segment([egui::pos2(rect.left(), y), egui::pos2(rect.left(), end)], stroke);
-        painter.line_segment(
-            [egui::pos2(rect.right(), y), egui::pos2(rect.right(), end)],
-            stroke,
-        );
-        y = end + GAP;
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 fn render_org_chart(
     ui: &mut Ui,
     state: &TeamsState,
     model_catalogs: &ModelCatalogCache,
     scope: &ModelCatalogScope,
     language: Language,
-) -> Option<OrgChartAction> {
+) -> Option<usize> {
     let palette = Palette::of(ui);
     let t = |zh, en, ja| tr(language, zh, en, ja);
-    let member_count = state.form.members.len();
-    let manager_index = state
-        .form
-        .members
+    let members = &state.form.members;
+    let manager_index = members
         .iter()
         .position(|member| member.is_manager)
         .unwrap_or(0);
-    let member_indices: Vec<usize> = (0..member_count).filter(|index| *index != manager_index).collect();
-    // `None` denotes the trailing "add member" node.
-    let nodes: Vec<Option<usize>> = member_indices
-        .iter()
-        .copied()
-        .map(Some)
-        .chain(std::iter::once(None))
-        .collect();
-
+    let manager = members.get(manager_index)?;
     let width = ui.available_width().max(1.);
-    let per_row = ((width + ORG_GAP_X) / (ORG_NODE_W + ORG_GAP_X))
-        .floor()
-        .max(1.) as usize;
-    let node_w = ORG_NODE_W
-        .min(((width - ORG_GAP_X * (per_row - 1) as f32) / per_row as f32).max(96.));
-    let manager_w = ORG_MANAGER_W.min(width);
-    let rows = nodes.len().div_ceil(per_row);
-    let base = nodes.len() / rows;
-    let extra = nodes.len() % rows;
-    let row_sizes: Vec<usize> = (0..rows).map(|row| base + usize::from(row < extra)).collect();
-
-    let origin = ui.available_rect_before_wrap().min;
-    let manager_rect = Rect::from_min_size(
-        egui::pos2(origin.x + (width - manager_w) * 0.5, origin.y),
-        vec2(manager_w, ORG_MANAGER_H),
+    let (manager_row, _) =
+        ui.allocate_exact_size(vec2(width, ORG_MANAGER_H), egui::Sense::hover());
+    let manager_rect = Rect::from_center_size(
+        manager_row.center(),
+        vec2(ORG_MANAGER_W.min(width), ORG_MANAGER_H),
     );
-    let mut row_groups: Vec<Vec<Rect>> = Vec::new();
-    let mut y = origin.y + ORG_MANAGER_H + ORG_TRUNK;
-    for size in &row_sizes {
-        let row_width = *size as f32 * node_w + size.saturating_sub(1) as f32 * ORG_GAP_X;
-        let start_x = origin.x + (width - row_width) * 0.5;
-        let group: Vec<Rect> = (0..*size)
-            .map(|index| {
-                Rect::from_min_size(
-                    egui::pos2(start_x + index as f32 * (node_w + ORG_GAP_X), y),
-                    vec2(node_w, ORG_NODE_H),
-                )
-            })
-            .collect();
-        row_groups.push(group);
-        y += ORG_NODE_H + ORG_ROW_GAP;
-    }
-    let total_height = (y - ORG_ROW_GAP - origin.y).max(ORG_MANAGER_H);
-    ui.allocate_exact_size(vec2(width, total_height), egui::Sense::hover());
 
-    // Orthogonal connectors: trunk from the manager, one horizontal rail per
-    // row, then a short vertical drop to every child's top edge.
-    let painter = ui.painter();
-    let stroke = Stroke::new(1.5, palette.line);
-    let spine_x = manager_rect.center().x;
-    let mut from = egui::pos2(spine_x, manager_rect.bottom());
-    for group in &row_groups {
-        let branch_y = group[0].top() - 16.;
-        painter.line_segment([from, egui::pos2(from.x, branch_y)], stroke);
-        let centers: Vec<f32> = group.iter().map(|rect| rect.center().x).collect();
-        painter.line_segment(
-            [
-                egui::pos2(centers[0], branch_y),
-                egui::pos2(centers[centers.len() - 1], branch_y),
-            ],
-            stroke,
-        );
-        let mut anchor = group[0];
-        for (rect, center_x) in group.iter().zip(centers) {
-            painter.line_segment(
-                [egui::pos2(center_x, branch_y), egui::pos2(center_x, rect.top())],
-                stroke,
-            );
-            if (center_x - spine_x).abs() < (anchor.center().x - spine_x).abs() {
-                anchor = *rect;
-            }
-        }
-        from = egui::pos2(anchor.center().x, anchor.bottom());
-    }
-
-    let mut action = None;
-
-    // Manager node (always the centred top card).
-    {
-        let member = &state.form.members[manager_index];
+    let manager_clicked = {
         let catalog = model_catalogs
-            .entry(scope, member.provider)
+            .entry(scope, manager.provider)
             .and_then(|entry| entry.catalog.as_ref());
         let (model_brief, effort_brief, permission_brief) =
-            org_role_briefs(member, catalog, language);
-        let name = if member.name.trim().is_empty() {
-            t("主管", "Manager", "マネージャー").to_owned()
+            org_role_briefs(manager, catalog, language);
+        let name = if manager.name.trim().is_empty() {
+            MASTER_ROLE_NAME.to_owned()
         } else {
-            member.name.trim().to_owned()
+            manager.name.trim().to_owned()
         };
-        let description = member.role_description.trim().to_owned();
+        let description = manager.role_description.trim();
         let response = ui.interact(
             manager_rect,
             ui.make_persistent_id("org-chart-manager"),
@@ -1301,7 +1297,7 @@ fn render_org_chart(
                 ui.spacing_mut().item_spacing = vec2(6., 0.);
                 let (logo_rect, _) =
                     ui.allocate_exact_size(vec2(16., 16.), egui::Sense::hover());
-                super::paint_provider_logo(ui, member.provider, logo_rect);
+                super::paint_provider_logo(ui, manager.provider, logo_rect);
                 let label = ui.add(
                     Label::new(
                         RichText::new(&name)
@@ -1315,12 +1311,7 @@ fn render_org_chart(
             });
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = vec2(6., 0.);
-                status_pill(
-                    ui,
-                    t("主管", "Manager", "マネージャー"),
-                    palette.tint,
-                    palette.accent,
-                );
+                status_pill(ui, MASTER_ROLE_NAME, palette.tint, palette.accent);
                 ui.add(
                     Label::new(
                         RichText::new(format!("{model_brief} · {effort_brief}"))
@@ -1343,114 +1334,133 @@ fn render_org_chart(
                 .truncate(),
             );
         });
-        if response.clicked() {
-            action = Some(OrgChartAction::Edit(manager_index));
-        }
         response
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(format!(
                 "{} · {}",
                 name,
                 t("点击编辑角色", "Click to edit role", "クリックして役割を編集")
-            ));
+            ))
+            .clicked()
+            .then_some(manager_index)
+    };
+
+    let peer_count = members.len() - 1;
+    if peer_count == 0 {
+        return manager_clicked;
     }
 
-    // Member row(s) + the trailing dashed "add member" node.
-    let mut node_index = 0usize;
-    for group in &row_groups {
-        for rect in group {
-            let Some(index) = nodes[node_index] else {
-                node_index += 1;
-                paint_dashed_outline(ui, *rect, palette.tint_line);
-                let response = ui.interact(
-                    *rect,
-                    ui.make_persistent_id("org-chart-add"),
-                    egui::Sense::click(),
-                );
-                ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(8., 6.))), |ui| {
-                    ui.set_clip_rect(rect.shrink(1.));
-                    ui.centered_and_justified(|ui| {
-                        ui.add(
-                            Label::new(
-                                RichText::new(t(
-                                    "+ 添加成员",
-                                    "+ Add member",
-                                    "+ メンバー追加",
-                                ))
-                                .size(12.)
-                                .color(palette.accent),
-                            ),
-                        );
-                    });
-                });
-                if response.clicked() {
-                    action = Some(OrgChartAction::Add);
-                }
-                response.on_hover_cursor(egui::CursorIcon::PointingHand);
-                continue;
-            };
+    let gaps = (peer_count - 1) as f32 * ORG_GAP_X;
+    let node_w = ((width - gaps) / peer_count as f32).clamp(ORG_NODE_MIN_W.min(width), ORG_NODE_W);
+    let row_width = peer_count as f32 * node_w + gaps;
+    let stroke = Stroke::new(1.5, palette.line);
+    let rail_y = ui.available_rect_before_wrap().top() + ORG_TRUNK / 2.;
+    ui.painter().line_segment(
+        [
+            manager_rect.center_bottom(),
+            egui::pos2(manager_rect.center().x, rail_y),
+        ],
+        stroke,
+    );
 
-            let member = &state.form.members[index];
-            let catalog = model_catalogs
-                .entry(scope, member.provider)
-                .and_then(|entry| entry.catalog.as_ref());
-            let (model_brief, effort_brief, permission_brief) =
-                org_role_briefs(member, catalog, language);
-            let name = if member.name.trim().is_empty() {
-                format!("{} {}", index + 1, t("成员", "Member", "メンバー"))
-            } else {
-                member.name.trim().to_owned()
-            };
-            let description = member.role_description.trim().to_owned();
-            let response = ui.interact(
-                *rect,
-                ui.make_persistent_id(("org-chart-member", index)),
-                egui::Sense::click(),
+    // Every peer connects to the same rail. Only the peer row moves when it scrolls.
+    let peer_clicked = egui::ScrollArea::horizontal()
+        .id_salt("team role peers")
+        .scroll_source(SCROLL_SOURCE)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            let (row, _) = ui.allocate_exact_size(
+                vec2(row_width.max(width), ORG_TRUNK + ORG_NODE_H),
+                egui::Sense::hover(),
             );
-            org_node_frame(ui, *rect, false, response.hovered(), |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(5., 0.);
-                    let (logo_rect, _) =
-                        ui.allocate_exact_size(vec2(14., 14.), egui::Sense::hover());
-                    super::paint_provider_logo(ui, member.provider, logo_rect);
-                    let label = ui.add(
-                        Label::new(RichText::new(&name).size(12.5).strong().color(palette.ink))
-                            .truncate(),
-                    );
-                    label.on_hover_text(name.clone());
-                });
-                ui.add(
-                    Label::new(
-                        RichText::new(format!("{model_brief} · {effort_brief}"))
-                            .size(10.5)
-                            .color(palette.muted),
-                    )
-                    .truncate(),
-                );
-                ui.add(
-                    Label::new(RichText::new(&permission_brief).size(10.).color(palette.muted))
-                        .truncate(),
-                );
-                ui.add(
-                    Label::new(RichText::new(description).size(10.).color(palette.muted))
-                        .truncate(),
-                );
-            });
-            if response.clicked() {
-                action = Some(OrgChartAction::Edit(index));
-            }
-            response
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(format!(
-                    "{} · {}",
-                    name,
-                    t("点击编辑角色", "Click to edit role", "クリックして役割を編集")
-                ));
-            node_index += 1;
-        }
-    }
+            let first_center_x = row.center().x - (row_width - node_w) * 0.5;
+            let last_center_x = first_center_x + row_width - node_w;
+            ui.painter().hline(first_center_x..=last_center_x, rail_y, stroke);
 
-    action
+            let mut clicked = None;
+            for (column, (index, member)) in members
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| *index != manager_index)
+                .enumerate()
+            {
+                let x = first_center_x + column as f32 * (node_w + ORG_GAP_X);
+                let rect = Rect::from_min_size(
+                    egui::pos2(x - node_w * 0.5, row.top() + ORG_TRUNK),
+                    vec2(node_w, ORG_NODE_H),
+                );
+                ui.painter().vline(x, rail_y..=rect.top(), stroke);
+                if ui.is_rect_visible(rect) {
+                    let catalog = model_catalogs
+                        .entry(scope, member.provider)
+                        .and_then(|entry| entry.catalog.as_ref());
+                    if render_org_member(ui, rect, index, member, catalog, language) {
+                        clicked = Some(index);
+                    }
+                }
+            }
+            clicked
+        })
+        .inner;
+    manager_clicked.or(peer_clicked)
+}
+
+fn render_org_member(
+    ui: &mut Ui,
+    rect: Rect,
+    index: usize,
+    member: &MemberForm,
+    catalog: Option<&ModelCatalog>,
+    language: Language,
+) -> bool {
+    let palette = Palette::of(ui);
+    let t = |zh, en, ja| tr(language, zh, en, ja);
+    let (model_brief, effort_brief, permission_brief) = org_role_briefs(member, catalog, language);
+    let name = if member.name.trim().is_empty() {
+        format!("{} {}", index + 1, t("成员", "Member", "メンバー"))
+    } else {
+        member.name.trim().to_owned()
+    };
+    let response = ui.interact(
+        rect,
+        ui.make_persistent_id(("org-chart-member", index)),
+        egui::Sense::click(),
+    );
+    org_node_frame(ui, rect, false, response.hovered(), |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = vec2(5., 0.);
+            let (logo_rect, _) = ui.allocate_exact_size(vec2(14., 14.), egui::Sense::hover());
+            super::paint_provider_logo(ui, member.provider, logo_rect);
+            ui.add(
+                Label::new(RichText::new(&name).size(12.5).strong().color(palette.ink)).truncate(),
+            )
+            .on_hover_text(name.clone());
+        });
+        ui.add(
+            Label::new(
+                RichText::new(format!("{model_brief} · {effort_brief}"))
+                    .size(10.5)
+                    .color(palette.muted),
+            )
+            .truncate(),
+        );
+        ui.add(
+            Label::new(RichText::new(permission_brief).size(10.).color(palette.muted)).truncate(),
+        );
+        ui.add(
+            Label::new(
+                RichText::new(member.role_description.trim()).size(10.).color(palette.muted),
+            )
+            .truncate(),
+        );
+    });
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(format!(
+            "{name} · {}",
+            t("点击编辑角色", "Click to edit role", "クリックして役割を編集")
+        ))
+        .clicked()
 }
 
 /// Centred "edit role" modal. All edits mutate the current `TeamForm` draft in
@@ -1805,6 +1815,177 @@ fn render_member_editor_modal(
     }
 }
 
+fn read_team_json(path: &std::path::Path) -> Result<String, &'static str> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| {
+            file.take((MAX_TEAM_IMPORT_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|_| "无法读取团队 JSON 文件")?;
+    if bytes.len() > MAX_TEAM_IMPORT_BYTES {
+        return Err("团队 JSON 不能超过 256 KiB");
+    }
+    String::from_utf8(bytes).map_err(|_| "无法读取团队 JSON 文件")
+}
+
+fn export_team_filename(name: &str) -> String {
+    let cleaned: String = name
+        .trim()
+        .chars()
+        .map(|ch| {
+            if matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+                || ch.is_control()
+            {
+                '-'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "naro-team.json".into()
+    } else {
+        format!("{trimmed}.json")
+    }
+}
+
+fn render_team_import_modal(
+    ctx: &egui::Context,
+    state: &mut TeamsState,
+    language: Language,
+    actions: &mut Vec<TeamsAction>,
+) {
+    if state.import_dialog.is_none() {
+        return;
+    }
+    let palette = Palette::from_context(ctx);
+    let t = |zh, en, ja| tr(language, zh, en, ja);
+    let pending = matches!(state.pending_write, Some(PendingWrite::Import { .. }));
+    let busy = state.is_busy();
+    let mut submit = false;
+    let mut close = false;
+
+    let Some(dialog) = &mut state.import_dialog else {
+        return;
+    };
+
+    let modal = egui::Modal::new(egui::Id::new("naro team json import"))
+        .frame(popup(palette, Margin::same(18)).corner_radius(18))
+        .backdrop_color(palette.backdrop)
+        .show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 64.).clamp(280., 600.));
+            ui.spacing_mut().item_spacing = vec2(8., 10.);
+            ui.label(
+                RichText::new(t("导入团队 JSON", "Import team JSON", "チーム JSON をインポート"))
+                    .size(17.)
+                    .strong()
+                    .color(palette.ink),
+            );
+            ui.add(
+                Label::new(
+                    RichText::new(t(
+                        "粘贴 Naro 智能团队 JSON，或选择 JSON 文件。导入会新建团队，不会覆盖现有团队。",
+                        "Paste Naro Smart Team JSON or choose a JSON file. Importing creates a new team without overwriting existing ones.",
+                        "Naro スマートチームの JSON を貼り付けるかファイルを選択してください。既存のチームは上書きされず新規作成されます。",
+                    ))
+                    .size(12.5)
+                    .color(palette.muted),
+                )
+                .wrap(),
+            );
+            if ui
+                .add_enabled(
+                    !pending,
+                    Button::new(
+                        RichText::new(t(
+                            "选择 JSON 文件",
+                            "Choose JSON file",
+                            "JSON ファイルを選択",
+                        ))
+                        .size(12.5)
+                        .color(palette.ink),
+                    )
+                    .corner_radius(7)
+                    .min_size(vec2(0., 28.)),
+                )
+                .clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("JSON", &["json"])
+                    .pick_file()
+            {
+                match read_team_json(&path) {
+                    Ok(json) => {
+                        dialog.json = json;
+                        dialog.error = None;
+                    }
+                    Err(error) => dialog.error = Some(error.into()),
+                }
+            }
+            if egui::ScrollArea::vertical()
+                .max_height((ctx.content_rect().height() * 0.42).max(64.))
+                .show(ui, |ui| {
+                    ui.add_enabled(
+                        !pending,
+                        TextEdit::multiline(&mut dialog.json)
+                            .font(egui::TextStyle::Monospace)
+                            .hint_text(input::hint_text(t(
+                                "团队 JSON",
+                                "Team JSON",
+                                "チーム JSON",
+                            )))
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(9),
+                    )
+                })
+                .inner
+                .changed()
+            {
+                dialog.error = None;
+            }
+            if let Some(error) = &dialog.error {
+                ui.add(Label::new(RichText::new(error).size(12.5).color(palette.danger)).wrap());
+            }
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let label = if pending {
+                        t("正在导入…", "Importing…", "インポート中…")
+                    } else {
+                        t("导入", "Import", "インポート")
+                    };
+                    submit = ui
+                        .add_enabled_ui(!busy && !dialog.json.trim().is_empty(), |ui| {
+                            settings_primary_button(ui, label)
+                        })
+                        .inner
+                        .clicked();
+                    close = ui
+                        .add_enabled_ui(!pending, |ui| {
+                            settings_secondary_button(ui, t("取消", "Cancel", "キャンセル"))
+                        })
+                        .inner
+                        .clicked();
+                });
+            });
+        });
+
+    if submit {
+        match TeamPreset::import_json(&dialog.json) {
+            Ok(team) => {
+                dialog.error = None;
+                actions.push(TeamsAction::Import(team));
+            }
+            Err(error) => {
+                dialog.error = Some(error);
+            }
+        }
+    } else if close || (!pending && modal.should_close()) {
+        state.import_dialog = None;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_detail_body(
     ui: &mut Ui,
@@ -1828,13 +2009,97 @@ fn render_detail_body(
         } else {
             t("新建团队", "New team", "新しいチーム").to_owned()
         };
-        ui.label(
-            RichText::new(heading_text)
-                .size(20.)
-                .strong()
-                .color(palette.ink),
-        );
-        if selected_team.is_none() {
+        if let Some(team) = selected_team {
+            let busy = state.is_busy();
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing = vec2(8., 0.);
+                if state.confirm_delete.as_deref() == Some(team.id.as_str()) {
+                    if ui
+                        .add(
+                            Button::new(
+                                RichText::new(t("取消", "Cancel", "キャンセル"))
+                                    .size(12.5)
+                                    .color(palette.muted),
+                            )
+                            .corner_radius(7)
+                            .min_size(vec2(0., 28.)),
+                        )
+                        .clicked()
+                    {
+                        state.confirm_delete = None;
+                    }
+                    if ui
+                        .add_enabled_ui(!busy, |ui| {
+                            settings_danger_button(ui, t("确认删除", "Confirm delete", "削除する"))
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        actions.push(TeamsAction::Delete { id: team.id.clone() });
+                    }
+                } else {
+                    if ui
+                        .add_enabled_ui(!busy, |ui| {
+                            settings_danger_button(ui, t("删除团队", "Delete", "削除"))
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        state.confirm_delete = Some(team.id.clone());
+                    }
+                    if ui
+                        .add_enabled_ui(!busy, |ui| {
+                            settings_secondary_button(
+                                ui,
+                                t("导出 JSON", "Export JSON", "JSON エクスポート"),
+                            )
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        match state.form.to_team(String::new()) {
+                            Ok(export_team) => {
+                                state.error = None;
+                                actions.push(TeamsAction::Export(export_team));
+                            }
+                            Err(error) => state.error = Some(error),
+                        }
+                    }
+                    if ui
+                        .add_enabled_ui(!busy, |ui| {
+                            settings_secondary_button(ui, t("复制团队", "Duplicate", "複製"))
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        state.error = None;
+                        state.confirm_delete = None;
+                        actions.push(TeamsAction::Duplicate(team.duplicate()));
+                    }
+                }
+                if settings_primary_button(ui, t("立即开启", "Start now", "今すぐ開始")).clicked() {
+                    actions.push(TeamsAction::Launch { id: team.id.clone() });
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(
+                        Label::new(
+                            RichText::new(&heading_text)
+                                .size(20.)
+                                .strong()
+                                .color(palette.ink),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(heading_text.clone());
+                });
+            });
+        } else {
+            ui.label(
+                RichText::new(heading_text)
+                    .size(20.)
+                    .strong()
+                    .color(palette.ink),
+            );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing = vec2(8., 0.);
                 ui.horizontal(|ui| {
@@ -1870,48 +2135,6 @@ fn render_detail_body(
                         state.begin_template(template_research_team());
                     }
                 });
-            });
-        } else {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing = vec2(8., 0.);
-                let team = selected_team.expect("selected team");
-                let busy = state.is_busy();
-                if state.confirm_delete.as_deref() == Some(team.id.as_str()) {
-                    if ui
-                        .add(
-                            Button::new(
-                                RichText::new(t("取消", "Cancel", "キャンセル"))
-                                    .size(12.5)
-                                    .color(palette.muted),
-                            )
-                            .corner_radius(7)
-                            .min_size(vec2(0., 28.)),
-                        )
-                        .clicked()
-                    {
-                        state.confirm_delete = None;
-                    }
-                    if ui
-                        .add_enabled_ui(!busy, |ui| {
-                            settings_danger_button(ui, t("确认删除", "Confirm delete", "削除する"))
-                        })
-                        .inner
-                        .clicked()
-                    {
-                        actions.push(TeamsAction::Delete { id: team.id.clone() });
-                    }
-                } else if ui
-                    .add_enabled_ui(!busy, |ui| {
-                        settings_danger_button(ui, t("删除团队", "Delete", "削除"))
-                    })
-                    .inner
-                    .clicked()
-                {
-                    state.confirm_delete = Some(team.id.clone());
-                }
-                if settings_primary_button(ui, t("立即开启", "Start now", "今すぐ開始")).clicked() {
-                    actions.push(TeamsAction::Launch { id: team.id.clone() });
-                }
             });
         }
     });
@@ -2074,13 +2297,21 @@ fn render_detail_body(
     );
     ui.add_space(18.);
 
-    // 5. Org chart: one centred manager, balanced member rows, click a role to edit.
-    ui.label(
-        RichText::new(t("团队组织架构", "Team structure", "チーム編成"))
-            .size(13.)
-            .strong()
-            .color(palette.ink),
-    );
+    // 5. Org chart
+    let add_member = ui
+        .horizontal(|ui| {
+            ui.label(
+                RichText::new(t("团队组织架构", "Team structure", "チーム編成"))
+                    .size(13.)
+                    .strong()
+                    .color(palette.ink),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                small_button(ui, t("+ 添加成员", "+ Add member", "+ メンバー追加"), true).clicked()
+            })
+            .inner
+        })
+        .inner;
     ui.add_space(3.);
     ui.add(
         Label::new(
@@ -2096,15 +2327,12 @@ fn render_detail_body(
     );
     ui.add_space(7.);
 
-    if let Some(action) = render_org_chart(ui, state, model_catalogs, scope, language) {
-        match action {
-            OrgChartAction::Edit(index) => state.open_member_editor(index),
-            OrgChartAction::Add => {
-                state.form.add_member();
-                let new_index = state.form.members.len() - 1;
-                state.open_member_editor(new_index);
-            }
-        }
+    let edit_member = render_org_chart(ui, state, model_catalogs, scope, language);
+    if add_member {
+        state.form.add_member();
+        state.open_member_editor(state.form.members.len() - 1);
+    } else if let Some(index) = edit_member {
+        state.open_member_editor(index);
     }
     ui.add_space(18.);
 
@@ -2201,6 +2429,43 @@ impl Desktop {
                     let name = team.name.clone();
                     self.collaborations.save_team(ctx, team);
                     self.teams_page.pending_write = Some(PendingWrite::Save { is_new, name });
+                }
+                TeamsAction::Duplicate(team) => {
+                    let name = team.name.clone();
+                    self.collaborations.save_team(ctx, team);
+                    self.teams_page.pending_write = Some(PendingWrite::Duplicate { name });
+                }
+                TeamsAction::Import(team) => {
+                    let name = team.name.clone();
+                    self.collaborations.save_team(ctx, team);
+                    self.teams_page.pending_write = Some(PendingWrite::Import { name });
+                }
+                TeamsAction::Export(team) => {
+                    match team.export_json() {
+                        Ok(json) => {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .set_file_name(export_team_filename(&team.name))
+                                .add_filter("JSON", &["json"])
+                                .save_file()
+                            {
+                                match std::fs::write(&path, json) {
+                                    Ok(()) => {
+                                        self.teams_page.error = None;
+                                        self.teams_page.notice = Some("已导出团队 JSON".into());
+                                    }
+                                    Err(err) => {
+                                        self.teams_page.notice = None;
+                                        self.teams_page.error =
+                                            Some(format!("无法写入团队 JSON 文件：{err}"));
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            self.teams_page.notice = None;
+                            self.teams_page.error = Some(err);
+                        }
+                    }
                 }
                 TeamsAction::Delete { id } => {
                     self.collaborations.delete_team(ctx, id.clone());
@@ -2770,6 +3035,170 @@ fn team_chip(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
 mod tests {
     use super::*;
 
+    fn visible_text_rect(frame: &egui::FullOutput, label: &str) -> Option<Rect> {
+        frame.shapes.iter().find_map(|clipped| {
+            let egui::Shape::Text(text) = &clipped.shape else {
+                return None;
+            };
+            let rect = text.visual_bounding_rect();
+            (text.galley.text() == label && clipped.clip_rect.contains(rect.center()))
+                .then_some(rect)
+        })
+    }
+
+    #[test]
+    fn role_editor_keeps_first_field_near_the_header() {
+        for height in [978., 548.] {
+            let ctx = egui::Context::default();
+            setup(&ctx);
+            Language::English.apply(&ctx);
+            let mut state = TeamsState::default();
+            state.begin_create(Provider::Antigravity);
+            state.open_member_editor(0);
+            let catalogs = ModelCatalogCache::default();
+            let mut draw = |events| {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(980., height))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        render_member_editor_modal(
+                            ctx,
+                            &mut state,
+                            &catalogs,
+                            &ModelCatalogScope::Local,
+                            &Provider::ALL,
+                            Language::English,
+                            &mut Vec::new(),
+                        );
+                    },
+                )
+            };
+            let _ = draw(Vec::new());
+            let frame = draw(Vec::new());
+            let heading = visible_text_rect(&frame, "Edit role").unwrap();
+            let first_field = visible_text_rect(&frame, "Role name").unwrap();
+            let gap = first_field.top() - heading.bottom();
+            assert!((0. ..60.).contains(&gap), "heading-to-form gap: {gap}");
+            assert!(visible_text_rect(&frame, "Done").is_some());
+            if height > 900. {
+                assert!(visible_text_rect(&frame, "Custom prompt").is_some());
+            } else {
+                let _ = draw(vec![
+                    egui::Event::PointerMoved(first_field.center()),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: vec2(0., -4096.),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+                let scrolled = draw(Vec::new());
+                assert!(visible_text_rect(&scrolled, "Custom prompt").is_some());
+                assert!(visible_text_rect(&scrolled, "Done").is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn org_chart_aligns_software_team_peers_and_keeps_them_editable_when_scrolled() {
+        let ctx = egui::Context::default();
+        setup(&ctx);
+        Language::Chinese.apply(&ctx);
+        let mut template = template_software_team();
+        template.members[0].name = "原组长".into();
+        template.members.push(template_member(
+            "美工",
+            "designer",
+            Provider::Antigravity,
+            "负责视觉设计。",
+        ));
+        let teams = [template.to_team("software".into()).unwrap()];
+        let mut state = TeamsState::default();
+        let catalogs = ModelCatalogCache::default();
+        let draw = |state: &mut TeamsState, width, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 978.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    show_teams_page(
+                        ctx,
+                        &WindowHeader::default(),
+                        state,
+                        &teams,
+                        &catalogs,
+                        &ModelCatalogScope::Local,
+                        &Provider::ALL,
+                        Provider::Codex,
+                        None,
+                    );
+                },
+            )
+        };
+        let click = |pos| {
+            let mut events = vec![egui::Event::PointerMoved(pos)];
+            events.extend([true, false].map(|pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            }));
+            events
+        };
+
+        let frame = draw(&mut state, 1875., Vec::new());
+        let manager = visible_text_rect(&frame, "原组长").unwrap();
+        assert!(visible_text_rect(&frame, "Master").is_some());
+        let backend = visible_text_rect(&frame, "后端").unwrap();
+        assert!(backend.top() > manager.bottom());
+        for peer in ["前端", "测试", "美工"] {
+            let rect = visible_text_rect(&frame, peer).unwrap();
+            assert!((rect.top() - backend.top()).abs() < 1., "{peer} is on another row");
+        }
+
+        let narrow_width = 760.;
+        let narrow = draw(&mut state, narrow_width, Vec::new());
+        let manager = visible_text_rect(&narrow, "原组长").unwrap();
+        let frontend = visible_text_rect(&narrow, "前端").unwrap();
+        assert!(visible_text_rect(&narrow, "美工").is_none());
+        let _ = draw(
+            &mut state,
+            narrow_width,
+            vec![
+                egui::Event::PointerMoved(frontend.center()),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(-4096., 0.),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let scrolled = draw(&mut state, narrow_width, Vec::new());
+        let designer = visible_text_rect(&scrolled, "美工").unwrap();
+        assert_eq!(visible_text_rect(&scrolled, "原组长"), Some(manager));
+        assert!((designer.top() - frontend.top()).abs() < 1.);
+        assert!(visible_text_rect(&scrolled, "前端").is_none());
+        assert!(visible_text_rect(&scrolled, "+ 添加成员").is_some());
+
+        let _ = draw(&mut state, narrow_width, click(designer.center()));
+        let index = state.editing_member.unwrap();
+        assert_eq!(state.form.members[index].id, "designer");
+        let editor = draw(&mut state, narrow_width, Vec::new());
+        let done = visible_text_rect(&editor, "完成").unwrap();
+        let _ = draw(&mut state, narrow_width, click(done.center()));
+        assert_eq!(state.editing_member, None);
+
+        let closed = draw(&mut state, narrow_width, Vec::new());
+        let add_member = visible_text_rect(&closed, "+ 添加成员").unwrap();
+        let _ = draw(&mut state, narrow_width, click(add_member.center()));
+        assert_eq!(state.form.members.len(), 6);
+        assert_eq!(state.editing_member, Some(5));
+    }
+
     #[test]
     fn team_provider_order_manager_first_deduplicated_and_sorted() {
         let member = |id: &str, provider: Provider, manager: bool, order: i32| TeamMemberPreset {
@@ -2927,7 +3356,19 @@ mod tests {
                 1
             );
             assert!(!team.name.trim().is_empty());
+            assert_eq!(manager_of(&team).unwrap().name, "Master");
         }
+    }
+
+    #[test]
+    fn blank_team_uses_master_with_the_selected_provider() {
+        let mut state = TeamsState::default();
+        state.begin_create(Provider::Antigravity);
+        state.form.name = "My team".into();
+        let team = state.form.to_team(String::new()).unwrap();
+        let manager = manager_of(&team).unwrap();
+        assert_eq!(manager.name, "Master");
+        assert_eq!(manager.provider, Provider::Antigravity);
     }
 
     #[test]
@@ -2956,6 +3397,7 @@ mod tests {
                 key: "team-save:".into(),
                 ok: false,
                 error: Some("服务端错误".into()),
+                saved_team_id: None,
             }),
         );
         assert!(state.creating);
@@ -2974,6 +3416,7 @@ mod tests {
                 key: "team-save:".into(),
                 ok: true,
                 error: None,
+                saved_team_id: None,
             }),
         );
         assert!(!state.creating);
@@ -2996,9 +3439,167 @@ mod tests {
                 key: "team-bind:Codex:sess-1".into(),
                 ok: true,
                 error: None,
+                saved_team_id: None,
             }),
         );
         assert!(state.pending_write.is_some());
         assert!(state.creating);
+    }
+
+    #[test]
+    fn duplicate_team_appends_copy_suffix_and_respects_length_limit() {
+        let mut original = template_software_team().to_team("team_orig".into()).unwrap();
+        original.created_at = 100;
+        original.updated_at = 200;
+        original.members[0].fast_mode = Some(true);
+
+        let copy = original.duplicate();
+        assert_eq!(copy.id, "");
+        assert_eq!(copy.created_at, 0);
+        assert_eq!(copy.updated_at, 0);
+        assert_eq!(copy.name, "软件研发团队–copy");
+        assert_eq!(copy.description, original.description);
+        assert_eq!(copy.members.len(), original.members.len());
+        assert_eq!(copy.members[0].fast_mode, Some(true));
+
+        let copy2 = copy.duplicate();
+        assert_eq!(copy2.name, "软件研发团队–copy–copy");
+
+        let mut long_team = original.clone();
+        long_team.name = "a".repeat(80);
+        let long_copy = long_team.duplicate();
+        assert!(long_copy.name.chars().count() <= 80);
+        assert!(long_copy.name.ends_with("–copy"));
+    }
+
+    #[test]
+    fn team_json_export_and_import_round_trip_and_validation() {
+        let mut original = template_software_team().to_team("team_orig".into()).unwrap();
+        original.created_at = 12345;
+        original.updated_at = 67890;
+        original.dispatch_mode = DispatchMode::AutoDispatch;
+        original.default_workspace_policy = WorkspacePolicy::Worktree;
+        original.watchdog_timeout_secs = 600;
+        original.members[0].model = Some("gpt-5.4".into());
+        original.members[0].reasoning_effort = Some("high".into());
+        original.members[0].fast_mode = Some(true);
+        original.members[1].system_prompt = "专注前端".into();
+
+        let json = original.export_json().unwrap();
+        let raw_val: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(raw_val["naro"], "team");
+        assert_eq!(raw_val["version"], 1);
+        assert!(raw_val["team"].get("id").is_none());
+        assert!(raw_val["team"].get("created_at").is_none());
+
+        let imported = TeamPreset::import_json(&json).unwrap();
+        assert_eq!(imported.id, "");
+        assert_eq!(imported.created_at, 0);
+        assert_eq!(imported.updated_at, 0);
+        assert_eq!(imported.name, original.name);
+        assert_eq!(imported.description, original.description);
+        assert_eq!(imported.dispatch_mode, DispatchMode::AutoDispatch);
+        assert_eq!(imported.default_workspace_policy, WorkspacePolicy::Worktree);
+        assert_eq!(imported.watchdog_timeout_secs, 600);
+        assert_eq!(imported.members.len(), original.members.len());
+        assert_eq!(imported.members[0].model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(imported.members[0].reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(imported.members[0].fast_mode, Some(true));
+        assert_eq!(imported.members[1].system_prompt, "专注前端");
+
+        // Bare TeamPreset JSON without envelope and without member id is also accepted.
+        let bare = r#"{
+            "id": "should-be-cleared",
+            "name": "极简团队",
+            "members": [
+                { "name": "主管", "is_manager": true, "provider": "codex" }
+            ]
+        }"#;
+        let bare_imported = TeamPreset::import_json(bare).unwrap();
+        assert_eq!(bare_imported.id, "");
+        assert_eq!(bare_imported.name, "极简团队");
+        assert_eq!(bare_imported.members.len(), 1);
+        assert_eq!(bare_imported.members[0].id, "");
+
+        // Invalid inputs are rejected cleanly.
+        assert!(TeamPreset::import_json("not json").is_err());
+        assert!(TeamPreset::import_json(r#"{"naro":"routing_group","version":1,"team":{"name":"x","members":[]}}"#).is_err());
+        assert!(TeamPreset::import_json(r#"{"naro":"team","version":99,"team":{"name":"x","members":[{"name":"m","is_manager":true,"provider":"codex"}]}}"#).is_err());
+        assert!(TeamPreset::import_json(r#"{"name":"无主管","members":[{"name":"a","is_manager":false,"provider":"codex"}]}"#).is_err());
+        assert!(TeamPreset::import_json(r#"{"name":"重复ID","members":[{"id":"dup","name":"a","is_manager":true,"provider":"codex"},{"id":"dup","name":"b","is_manager":false,"provider":"claude"}]}"#).is_err());
+    }
+
+    #[test]
+    fn duplicate_and_import_outcomes_select_new_team_and_preserve_dialog_on_error() {
+        let team_a = template_software_team().to_team("team_a".into()).unwrap();
+        let mut team_copy = team_a.duplicate();
+        team_copy.id = "team_copy_id".into();
+
+        let mut state = TeamsState::default();
+        state.selected_id = Some("team_a".into());
+        state.pending_write = Some(PendingWrite::Duplicate {
+            name: team_copy.name.clone(),
+        });
+        state.apply_mutation_outcome(
+            1,
+            Some(&TeamMutationOutcome {
+                key: "team-save:".into(),
+                ok: true,
+                error: None,
+                saved_team_id: Some("team_copy_id".into()),
+            }),
+        );
+        assert_eq!(state.notice.as_deref(), Some("已复制团队"));
+        state.sync_selection(&[team_a.clone(), team_copy.clone()]);
+        assert_eq!(state.selected_id.as_deref(), Some("team_copy_id"));
+        assert_eq!(state.form.name, "软件研发团队–copy");
+
+        // Failed import keeps the dialog open with error message.
+        state.open_import_dialog();
+        state.import_dialog.as_mut().unwrap().json = "{\"name\":\"x\"}".into();
+        state.pending_write = Some(PendingWrite::Import { name: "x".into() });
+        state.apply_mutation_outcome(
+            2,
+            Some(&TeamMutationOutcome {
+                key: "team-save:".into(),
+                ok: false,
+                error: Some("导入失败".into()),
+                saved_team_id: None,
+            }),
+        );
+        assert!(state.import_dialog.is_some());
+        assert_eq!(
+            state.import_dialog.as_ref().unwrap().error.as_deref(),
+            Some("导入失败")
+        );
+
+        // Successful import closes the dialog and selects the imported team.
+        let mut team_imported = template_research_team()
+            .to_team("team_imported_id".into())
+            .unwrap();
+        team_imported.name = "导入团队".into();
+        state.pending_write = Some(PendingWrite::Import {
+            name: team_imported.name.clone(),
+        });
+        state.apply_mutation_outcome(
+            3,
+            Some(&TeamMutationOutcome {
+                key: "team-save:".into(),
+                ok: true,
+                error: None,
+                saved_team_id: Some("team_imported_id".into()),
+            }),
+        );
+        assert!(state.import_dialog.is_none());
+        assert_eq!(state.notice.as_deref(), Some("已导入团队"));
+        state.sync_selection(&[team_a, team_copy, team_imported]);
+        assert_eq!(state.selected_id.as_deref(), Some("team_imported_id"));
+    }
+
+    #[test]
+    fn export_team_filename_sanitizes_invalid_characters() {
+        assert_eq!(export_team_filename("软件研发团队"), "软件研发团队.json");
+        assert_eq!(export_team_filename("a/b:c*d"), "a-b-c-d.json");
+        assert_eq!(export_team_filename("   ...  "), "naro-team.json");
     }
 }

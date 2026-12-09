@@ -26,6 +26,7 @@ export function createMarkdownPreview({
   const workspaceImageThumbnails = new WeakMap();
   const pendingThumbnails = new WeakMap();
   const thumbnailUrls = new WeakMap();
+  const visualizationLoaders = new WeakMap();
   const thumbnailObserver = new IntersectionObserver(entries => {
     for (const {target, isIntersecting} of entries) {
       if (!isIntersecting) continue;
@@ -94,16 +95,70 @@ export function createMarkdownPreview({
     return addCodeCopyButtons(wrapper);
   }
 
-  function renderedMarkup(text, html) {
+  function renderedMarkup(text, html, references = []) {
     if (typeof html !== "string") return markup(text);
     const body = element("div", "", "message-text rendered-message");
     body.innerHTML = html;
+    const referencesByURL = new Map();
+    for (const reference of references) {
+      if (!localFilePreviewPath(reference.url)) continue;
+      const group = referencesByURL.get(reference.url) || [];
+      group.push(reference);
+      referencesByURL.set(reference.url, group);
+    }
     for (const link of body.querySelectorAll("a")) {
       const href = link.getAttribute("href");
       if (href?.startsWith("/api/")) link.href = scopedAsset(href);
       configurePreviewLink(link, href, link.textContent.trim());
+      const reference = referencesByURL.get(href)?.shift();
+      if (reference?.visualization) link.after(visualizationFrame(localFilePreviewPath(href), reference.label));
     }
     return addCodeCopyButtons(body);
+  }
+
+  function visualizationFrame(path, name) {
+    const surface = element("span", "", "reply-visualization");
+    const status = element("span", "", "reply-visualization-status");
+    status.setAttribute("role", "status");
+    let frame;
+    function showStatus(text) {
+      setText(status, text ? t(text) : "");
+      status.hidden = !text;
+    }
+    function load(allowed) {
+      frame?.remove();
+      frame = null;
+      surface.append(status);
+      if (allowed === false) {
+        showStatus(REMOTE_FILE_ACCESS_NOTICE);
+        return;
+      }
+      showStatus("正在读取文件…");
+      const viewer = element("iframe");
+      viewer.title = name;
+      viewer.loading = "lazy";
+      viewer.setAttribute("sandbox", "allow-scripts");
+      viewer.addEventListener("load", async () => {
+        if (frame !== viewer || !viewer.isConnected) return;
+        try {
+          const data = await api(path + "/visualization", undefined, {quiet: true});
+          if (typeof data?.html !== "string") throw new Error(t("文件预览已失效，请刷新会话。"));
+          if (frame !== viewer || !viewer.isConnected) return;
+          viewer.contentWindow?.postMessage({naroVisualization: data.html}, "*");
+          showStatus("");
+        } catch (error) {
+          if (frame !== viewer) return;
+          viewer.remove();
+          showStatus(error.message);
+        }
+      }, {once: true});
+      viewer.src = "/visualization-frame.html";
+      frame = viewer;
+      surface.prepend(viewer);
+    }
+    visualizationLoaders.set(surface, load);
+    load(remoteFileAccess);
+    return surface;
   }
 
   function localFilePreviewPath(href) {
@@ -168,6 +223,11 @@ export function createMarkdownPreview({
     if (!allowed) {
       clearChatImages(isWorkspaceImage);
       if (isWorkspaceImage(filePreview?.path)) filePreviewDialog.close();
+    }
+    if (!allowed || previous === false) {
+      for (const surface of conversation.querySelectorAll(".reply-visualization")) {
+        visualizationLoaders.get(surface)?.(allowed);
+      }
     }
     if (!allowed || previous === false) {
       for (const link of $("workspace").querySelectorAll("a[data-workspace-image]")) {

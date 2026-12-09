@@ -2285,6 +2285,8 @@ pub(in crate::desktop) fn settings_row<R>(
         .inner_margin(Margin::symmetric(0, 12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            // Size the row to its controls, even inside a tall scroll area.
+            ui.set_max_height(0.);
             ui.spacing_mut().item_spacing = vec2(16., 4.);
             let align = if description.is_some() {
                 Align::Min
@@ -2456,7 +2458,7 @@ pub(super) fn settings_danger_button(ui: &mut Ui, label: &str) -> egui::Response
     })
 }
 
-fn settings_secondary_button(ui: &mut Ui, label: &str) -> egui::Response {
+pub(super) fn settings_secondary_button(ui: &mut Ui, label: &str) -> egui::Response {
     let palette = Palette::of(ui);
     ui.add(
         Button::new(RichText::new(label).size(12.5).color(palette.ink))

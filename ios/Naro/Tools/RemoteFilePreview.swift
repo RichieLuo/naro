@@ -504,6 +504,7 @@ private struct FileMarkupNodeView: View {
                                     .textSelection(.enabled)
                                     .padding(.vertical, 8)
                                     .padding(.horizontal, 7)
+                                    .frame(minWidth: 64, maxWidth: 280, alignment: .leading)
                             }
                         }
                         Divider()

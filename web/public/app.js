@@ -2607,7 +2607,12 @@ function message(role, text, {rendered, work, key, running = false, attachments,
     const nextSection = rendered?.sections?.find(section => section.offset > start);
     const sectionHtml = end === (nextSection?.offset ?? characters.length) ? section?.html : undefined;
     const html = streamingText && tail ? undefined : sectionHtml ?? (start === 0 && tail ? rendered?.html : undefined);
-    parts.push(["body:" + start, [content, html], () => renderedMarkup(content, html)]);
+    const references = (rendered?.references || []).filter(reference => {
+      if (reference.offset < start || reference.offset >= end || typeof reference.source !== "string") return false;
+      const stop = reference.offset + [...reference.source].length;
+      return stop <= end && characters.slice(reference.offset, stop).join("") === reference.source;
+    });
+    parts.push(["body:" + start, [content, html, references], () => renderedMarkup(content, html, references)]);
   };
   for (let index = 0; index < activity.length;) {
     const current = activity[index++];

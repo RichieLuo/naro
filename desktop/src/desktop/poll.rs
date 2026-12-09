@@ -230,6 +230,12 @@ impl Desktop {
                             }
                             self.thumbnails
                                 .set_remote_file_access(activity.remote_file_access);
+                            #[cfg(any(target_os = "macos", windows))]
+                            if let (Some(client), Some(allowed)) =
+                                (self.remote.as_ref(), activity.remote_file_access)
+                            {
+                                self.inline_previews.set_remote_access(ctx, client, allowed);
+                            }
                             if self.remote_error.take().is_some() {
                                 self.refresh_inventory(ctx, false);
                                 self.load_models(ctx, self.view.target_provider, false);

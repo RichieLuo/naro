@@ -381,7 +381,7 @@ struct Desktop {
     restart: Rc<Cell<Option<update::Restart>>>,
     note: Option<String>,
     markdown: egui_commonmark::CommonMarkCache,
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "macos", windows))]
     inline_previews: visualization::inline::Previews,
     chat_menu: chat_menu::ChatMenu,
     files: files::FileViewer,
@@ -625,7 +625,7 @@ impl Desktop {
             restart,
             note: scheduler_error,
             markdown: Default::default(),
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "macos", windows))]
             inline_previews: visualization::inline::Previews::new(),
             chat_menu: Default::default(),
             files: Default::default(),
@@ -695,10 +695,10 @@ impl eframe::App for Desktop {
         }
         self.clipboard.editor.set(None);
         self.language.apply(ctx);
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "macos", windows))]
         self.inline_previews.begin_frame(ctx);
         self.paint(ctx);
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "macos", windows))]
         self.inline_previews.sync(ctx, frame, self.settings_page.is_some());
         if (self.model_catalogs.dirty
             || self.usage_cache.dirty

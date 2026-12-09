@@ -427,6 +427,7 @@ impl FileViewer {
                                                             &mut preview.cache,
                                                             text,
                                                             &content.file_links,
+                                                            None,
                                                         )
                                                         .map(|key| PreviewSource::Remote {
                                                             client: client.clone(),

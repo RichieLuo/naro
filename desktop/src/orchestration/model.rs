@@ -327,6 +327,7 @@ pub enum WorkspacePolicy {
 /// used to address this member when dispatching work.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct TeamMemberPreset {
+    #[serde(default)]
     pub id: String,
     pub name: String,
     #[serde(default)]
@@ -373,6 +374,159 @@ pub struct TeamPreset {
 
 fn default_watchdog_timeout_secs() -> u64 {
     300
+}
+
+pub const TEAM_DOCUMENT_KIND: &str = "team";
+pub const TEAM_DOCUMENT_VERSION: u32 = 1;
+pub const MAX_TEAM_IMPORT_BYTES: usize = 256 * 1024;
+pub const MAX_TEAM_NAME_CHARS: usize = 80;
+pub const DUPLICATE_TEAM_SUFFIX: &str = "–copy";
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct TeamExportPreset {
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    dispatch_mode: DispatchMode,
+    #[serde(default)]
+    default_workspace_policy: WorkspacePolicy,
+    #[serde(default = "default_watchdog_timeout_secs")]
+    watchdog_timeout_secs: u64,
+    #[serde(default)]
+    members: Vec<TeamMemberPreset>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct TeamExportDocument {
+    naro: String,
+    version: u32,
+    team: TeamExportPreset,
+}
+
+impl From<&TeamPreset> for TeamExportPreset {
+    fn from(team: &TeamPreset) -> Self {
+        Self {
+            name: team.name.trim().to_owned(),
+            description: team.description.clone(),
+            dispatch_mode: team.dispatch_mode,
+            default_workspace_policy: team.default_workspace_policy,
+            watchdog_timeout_secs: team.watchdog_timeout_secs,
+            members: team.members.clone(),
+        }
+    }
+}
+
+impl From<TeamExportPreset> for TeamPreset {
+    fn from(export: TeamExportPreset) -> Self {
+        Self {
+            id: String::new(),
+            name: export.name,
+            description: export.description,
+            dispatch_mode: export.dispatch_mode,
+            default_workspace_policy: export.default_workspace_policy,
+            watchdog_timeout_secs: export.watchdog_timeout_secs,
+            members: export.members,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+}
+
+pub fn duplicated_team_name(original: &str) -> String {
+    let trimmed = original.trim();
+    let suffix_len = DUPLICATE_TEAM_SUFFIX.chars().count();
+    let max_base = MAX_TEAM_NAME_CHARS.saturating_sub(suffix_len);
+    let base: String = trimmed.chars().take(max_base).collect();
+    let base = base.trim_end();
+    if base.is_empty() {
+        format!("team{DUPLICATE_TEAM_SUFFIX}")
+    } else {
+        format!("{base}{DUPLICATE_TEAM_SUFFIX}")
+    }
+}
+
+impl TeamPreset {
+    /// Clone this team as a brand-new unsaved preset with `–copy` appended to its name.
+    pub fn duplicate(&self) -> Self {
+        let mut cloned = self.clone();
+        cloned.id = String::new();
+        cloned.name = duplicated_team_name(&self.name);
+        cloned.created_at = 0;
+        cloned.updated_at = 0;
+        cloned
+    }
+
+    /// Serialize this team preset into a clean, shareable Naro team JSON document.
+    pub fn export_json(&self) -> Result<String, String> {
+        let doc = TeamExportDocument {
+            naro: TEAM_DOCUMENT_KIND.into(),
+            version: TEAM_DOCUMENT_VERSION,
+            team: TeamExportPreset::from(self),
+        };
+        serde_json::to_string_pretty(&doc).map_err(|_| "无法导出团队 JSON".into())
+    }
+
+    /// Parse and validate a team preset from either a Naro team JSON document
+    /// (`{ "naro": "team", "version": 1, "team": { ... } }`) or a bare team JSON object.
+    /// Always clears `id`, `created_at`, and `updated_at` so importing creates a new team.
+    pub fn import_json(raw: &str) -> Result<Self, String> {
+        if raw.len() > MAX_TEAM_IMPORT_BYTES {
+            return Err("团队 JSON 不能超过 256 KiB".into());
+        }
+        let value: Value =
+            serde_json::from_str(raw.trim()).map_err(|_| "团队 JSON 格式无效".to_owned())?;
+        let obj = value
+            .as_object()
+            .ok_or_else(|| "团队 JSON 顶层必须是对象".to_owned())?;
+
+        let mut team: TeamPreset = if obj.contains_key("team") || obj.contains_key("naro") {
+            let doc: TeamExportDocument = serde_json::from_value(value)
+                .map_err(|_| "团队 JSON 结构无效，请检查字段格式".to_owned())?;
+            if doc.naro != TEAM_DOCUMENT_KIND {
+                return Err("不是有效的 Naro 智能团队 JSON".into());
+            }
+            if doc.version != TEAM_DOCUMENT_VERSION {
+                return Err(format!("不支持的团队 JSON 版本：{}", doc.version));
+            }
+            doc.team.into()
+        } else {
+            serde_json::from_value(value)
+                .map_err(|_| "团队 JSON 结构无效，请检查字段格式".to_owned())?
+        };
+
+        team.id = String::new();
+        team.created_at = 0;
+        team.updated_at = 0;
+        team.name = team.name.trim().to_owned();
+        let name_len = team.name.chars().count();
+        if name_len < 1 || name_len > MAX_TEAM_NAME_CHARS {
+            return Err("团队名称需为 1–80 个字符".into());
+        }
+        if team.watchdog_timeout_secs > 86_400 {
+            return Err("主管静默巡检超时需为 0 或不超过 86400 秒".into());
+        }
+        if team.members.is_empty() {
+            return Err("团队至少需要 1 名成员".into());
+        }
+        let managers = team.members.iter().filter(|m| m.is_manager).count();
+        if managers != 1 {
+            return Err(format!("团队需恰好 1 名主管（当前 {managers} 名）"));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for (index, member) in team.members.iter_mut().enumerate() {
+            member.name = member.name.trim().to_owned();
+            member.id = member.id.trim().to_owned();
+            if member.name.is_empty() {
+                return Err("成员角色名称不能为空".into());
+            }
+            if !member.id.is_empty() && !seen.insert(member.id.clone()) {
+                return Err(format!("角色 ID「{}」重复", member.id));
+            }
+            member.sort_order = index as i32;
+        }
+        Ok(team)
+    }
 }
 
 /// Binds an ordinary (or new) conversation session to a team, so a session can

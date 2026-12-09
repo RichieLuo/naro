@@ -1,36 +1,41 @@
-use super::{CHAT_TAG, preview_page};
-use crate::file_preview::read_file;
+use super::{CHAT_TAG, Source, preview_page};
+use crate::{desktop::remote::RemoteClient, file_preview::read_file};
 use eframe::{
     Frame,
     egui::{self, Context, Id, LayerId, Rect, Ui},
 };
 use std::{
-    cell::Cell,
     collections::HashMap,
-    path::{Path, PathBuf},
-    ptr,
-};
-use webview2_com::Microsoft::Web::WebView2::Win32::{
-    COREWEBVIEW2_PERMISSION_STATE_DENY, GetAvailableCoreWebView2BrowserVersionString,
-};
-use webview2_com::{
-    CoTaskMemPWSTR, NavigationStartingEventHandler, PermissionRequestedEventHandler, take_pwstr,
-};
-use windows_sys::Win32::{
-    Foundation::HWND,
-    Graphics::Gdi::{CreateRectRgn, DeleteObject, SetWindowRgn},
-};
-use wry::{
-    NewWindowResponse, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows,
-    dpi::{PhysicalPosition, PhysicalSize},
+    sync::mpsc::{self, Receiver, TryRecvError},
 };
 
+#[cfg_attr(target_os = "macos", path = "macos.rs")]
+#[cfg_attr(windows, path = "windows.rs")]
+mod platform;
+use platform::NativePreview;
+
 const PREVIEW_HEIGHT: f32 = 320.;
+
+impl PartialEq for Source {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Local(left), Self::Local(right)) => left == right,
+            (
+                Self::Remote { client, key },
+                Self::Remote {
+                    client: other_client,
+                    key: other_key,
+                },
+            ) => key == other_key && client.same_connection(other_client),
+            _ => false,
+        }
+    }
+}
 
 #[derive(Clone)]
 struct Request {
     id: Id,
-    path: PathBuf,
+    source: Source,
     layer: LayerId,
     rect: Rect,
     clip: Rect,
@@ -39,8 +44,9 @@ struct Request {
 #[derive(Clone, Default)]
 struct FrameState {
     enabled: bool,
+    remote_access: Option<(RemoteClient, bool)>,
     requests: Vec<Request>,
-    failures: HashMap<Id, PathBuf>,
+    failures: HashMap<Id, Source>,
     scroll: HashMap<Id, f32>,
 }
 
@@ -48,14 +54,20 @@ fn frame_state<T>(ctx: &Context, update: impl FnOnce(&mut FrameState) -> T) -> T
     ctx.data_mut(|data| update(data.get_temp_mut_or_default(Id::new("chat visualization frame"))))
 }
 
-pub(super) fn show(ui: &mut Ui, path: &Path) -> bool {
+pub(in crate::desktop) fn show(ui: &mut Ui, source: Source) -> bool {
     let id = ui.id().with("inline visualization");
     if !ui
         .stack()
         .iter()
         .any(|layer| layer.tags().contains(CHAT_TAG))
         || !frame_state(ui.ctx(), |state| {
-            state.enabled && state.failures.get(&id).is_none_or(|failed| failed != path)
+            let allowed = match (&source, &state.remote_access) {
+                (Source::Remote { client, .. }, Some((owner, false))) => {
+                    !client.same_connection(owner)
+                }
+                _ => true,
+            };
+            state.enabled && allowed && state.failures.get(&id) != Some(&source)
         })
     {
         return false;
@@ -68,13 +80,24 @@ pub(super) fn show(ui: &mut Ui, path: &Path) -> bool {
     frame_state(ui.ctx(), |state| {
         state.requests.push(Request {
             id,
-            path: path.to_owned(),
+            source,
             layer: ui.layer_id(),
             rect,
             clip: rect.intersect(ui.clip_rect()),
         });
     });
     true
+}
+
+fn relay_scroll(ctx: &Context, id: Id, message: &str) {
+    if let Ok(delta) = message.parse::<f32>()
+        && delta.is_finite()
+    {
+        frame_state(ctx, |state| {
+            *state.scroll.entry(id).or_default() -= delta.clamp(-500., 500.);
+        });
+        ctx.request_repaint();
+    }
 }
 
 pub(in crate::desktop) fn scroll_chat(ui: &Ui) {
@@ -92,21 +115,16 @@ pub(in crate::desktop) fn scroll_chat(ui: &Ui) {
 
 pub(in crate::desktop) struct Previews {
     enabled: bool,
-    views: HashMap<Id, NativePreview>,
+    views: HashMap<Id, (Source, NativePreview)>,
+    loading: HashMap<Id, (Source, Receiver<Result<String, String>>)>,
 }
 
 impl Previews {
     pub(in crate::desktop) fn new() -> Self {
-        let folder = CoTaskMemPWSTR::default();
-        let mut version = Default::default();
-        let installed = unsafe {
-            GetAvailableCoreWebView2BrowserVersionString(*folder.as_ref().as_pcwstr(), &mut version)
-        }
-        .is_ok();
-        drop(CoTaskMemPWSTR::from(version));
         Self {
-            enabled: installed,
+            enabled: platform::available(),
             views: HashMap::new(),
+            loading: HashMap::new(),
         }
     }
 
@@ -117,6 +135,26 @@ impl Previews {
         });
     }
 
+    pub(in crate::desktop) fn set_remote_access(
+        &self,
+        ctx: &Context,
+        client: &RemoteClient,
+        access: bool,
+    ) {
+        frame_state(ctx, |state| {
+            if let Some((owner, previous)) = &state.remote_access
+                && owner.same_connection(client)
+                && *previous == access
+            {
+                return;
+            }
+            state.remote_access = Some((client.clone(), access));
+            state.failures.retain(|_, source| {
+                !matches!(source, Source::Remote { client: owner, .. } if owner.same_connection(client))
+            });
+        });
+    }
+
     pub(in crate::desktop) fn sync(&mut self, ctx: &Context, frame: &Frame, covered: bool) {
         if !self.enabled || ctx.will_discard() {
             return;
@@ -124,17 +162,20 @@ impl Previews {
         let requests = frame_state(ctx, |state| std::mem::take(&mut state.requests));
         let viewport = ctx.viewport_rect();
         let near_viewport = viewport.expand(viewport.height());
-        self.views.retain(|id, view| {
+        let in_range = |id: &Id, source: &Source| {
             requests.iter().any(|request| {
                 request.id == *id
-                    && request.path == view.path
+                    && request.source == *source
                     && request.rect.intersects(near_viewport)
             })
-        });
+        };
+        self.views.retain(|id, (source, _)| in_range(id, source));
+        self.loading.retain(|id, (source, _)| in_range(id, source));
         let covered = covered
             || egui::Popup::is_any_open(ctx)
             || ctx.memory(|memory| memory.top_modal_layer().is_some());
         let dark = ctx.style().visuals.dark_mode;
+        let scale = ctx.pixels_per_point();
         for request in requests {
             let clip = request.clip.intersect(viewport);
             let sample = clip.shrink(clip.size().min_elem().clamp(0., 2.) / 4.);
@@ -147,198 +188,90 @@ impl Previews {
                             .is_some_and(|layer| layer != request.layer)
                     })
             {
-                if let Some(view) = self.views.get_mut(&request.id) {
+                if let Some((_, view)) = self.views.get_mut(&request.id) {
                     view.hide();
                 }
                 continue;
             }
-            let scale = ctx.pixels_per_point();
             let bounds = screen_rect(request.rect, scale);
             let clip = screen_rect(clip, scale);
             if clip[0] >= clip[2] || clip[1] >= clip[3] {
-                if let Some(view) = self.views.get_mut(&request.id) {
+                if let Some((_, view)) = self.views.get_mut(&request.id) {
                     view.hide();
                 }
                 continue;
             }
             if !self.views.contains_key(&request.id) {
-                let shared = self.views.values().next().map(|view| &view.browser);
-                match NativePreview::new(ctx, frame, &request, shared, dark) {
-                    Some(view) => {
-                        self.views.insert(request.id, view);
-                    }
-                    None => {
-                        frame_state(ctx, |state| state.failures.insert(request.id, request.path));
-                        ctx.request_repaint();
-                        continue;
-                    }
+                let Some(page) = self.page(ctx, &request) else {
+                    continue;
+                };
+                let shared = self.views.values().next().map(|(_, view)| view);
+                let view = (page.len() <= 2 * 1024 * 1024)
+                    .then(|| NativePreview::new(ctx, frame, request.id, &page, shared, dark))
+                    .flatten();
+                if let Some(view) = view {
+                    self.views.insert(request.id, (request.source, view));
+                } else {
+                    mark_failed(ctx, &request);
+                    continue;
                 }
             }
-            if let Some(view) = self.views.get_mut(&request.id) {
+            if let Some((_, view)) = self.views.get_mut(&request.id) {
                 view.place(bounds, clip, dark);
             }
         }
     }
+
+    fn page(&mut self, ctx: &Context, request: &Request) -> Option<String> {
+        match &request.source {
+            Source::Local(path) => match read_file(path) {
+                Ok(file) => {
+                    let title = path.file_name()?.to_string_lossy();
+                    let document = crate::visualization::frame_document(&file.text);
+                    Some(preview_page(&title, &document, true))
+                }
+                Err(_) => {
+                    mark_failed(ctx, request);
+                    None
+                }
+            },
+            Source::Remote { client, key } => {
+                let (_, result) = self.loading.entry(request.id).or_insert_with(|| {
+                    let (send, receive) = mpsc::sync_channel(1);
+                    let (client, key, ctx) = (client.clone(), key.clone(), ctx.clone());
+                    std::thread::spawn(move || {
+                        let _ = send.send(client.visualization(&key));
+                        ctx.request_repaint();
+                    });
+                    (request.source.clone(), receive)
+                });
+                match result.try_recv() {
+                    Ok(Ok(document)) => {
+                        self.loading.remove(&request.id);
+                        Some(preview_page("Naro", &document, true))
+                    }
+                    Err(TryRecvError::Empty) => None,
+                    Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
+                        self.loading.remove(&request.id);
+                        mark_failed(ctx, request);
+                        None
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn mark_failed(ctx: &Context, request: &Request) {
+    frame_state(ctx, |state| {
+        state.failures.insert(request.id, request.source.clone());
+    });
+    ctx.request_repaint();
 }
 
 fn screen_rect(rect: Rect, scale: f32) -> [i32; 4] {
     [rect.left(), rect.top(), rect.right(), rect.bottom()]
         .map(|point| (point * scale).round() as i32)
-}
-
-fn theme(dark: bool) -> wry::Theme {
-    if dark {
-        wry::Theme::Dark
-    } else {
-        wry::Theme::Light
-    }
-}
-
-struct NativePreview {
-    browser: WebView,
-    hwnd: HWND,
-    path: PathBuf,
-    frame: Option<([i32; 4], [i32; 4])>,
-    dark: bool,
-    visible: bool,
-}
-
-impl NativePreview {
-    fn new(
-        ctx: &Context,
-        frame: &Frame,
-        request: &Request,
-        shared: Option<&WebView>,
-        dark: bool,
-    ) -> Option<Self> {
-        let file = read_file(&request.path).ok()?;
-        let name = request.path.file_name()?.to_string_lossy();
-        let page = preview_page(&name, &file.text, true);
-        if page.len() > 2 * 1024 * 1024 {
-            return None;
-        }
-        let context = ctx.clone();
-        let id = request.id;
-        let initial_navigation = Cell::new(true);
-        let mut profile =
-            wry::WebContext::new(Some(crate::settings::state_dir().ok()?.join("webview")));
-        let mut builder = WebViewBuilder::new_with_web_context(&mut profile)
-            .with_visible(false)
-            .with_focused(false)
-            .with_incognito(true)
-            .with_devtools(false)
-            .with_theme(theme(dark))
-            .with_browser_accelerator_keys(false)
-            .with_navigation_handler(move |uri| {
-                // NavigateToString reports a data URI before committing to about:blank.
-                uri == "about:blank"
-                    || uri.starts_with("data:text/html") && initial_navigation.replace(false)
-            })
-            .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
-            .with_download_started_handler(|_, _| false)
-            .with_ipc_handler(move |message| {
-                if message.uri() == "about:blank"
-                    && let Ok(delta) = message.body().parse::<f32>()
-                    && delta.is_finite()
-                {
-                    frame_state(&context, |state| {
-                        *state.scroll.entry(id).or_default() -= delta.clamp(-500., 500.);
-                    });
-                    context.request_repaint();
-                }
-            });
-        if let Some(shared) = shared {
-            builder = builder.with_environment(shared.environment());
-        }
-        let browser = builder.build_as_child(frame).ok()?;
-        let mut hwnd = Default::default();
-        // The controller's parent is Wry's child HWND, which we clip to the chat viewport.
-        unsafe { browser.controller().ParentWindow(&mut hwnd) }.ok()?;
-        Self::isolate(&browser).ok()?;
-        browser.load_html(&page).ok()?;
-        Some(Self {
-            browser,
-            hwnd: hwnd.0,
-            path: request.path.clone(),
-            frame: None,
-            dark,
-            visible: false,
-        })
-    }
-
-    fn isolate(browser: &WebView) -> webview2_com::Result<()> {
-        let webview = browser.webview();
-        let mut token = 0;
-        unsafe {
-            webview.add_FrameNavigationStarting(
-                &NavigationStartingEventHandler::create(Box::new(|_, args| {
-                    if let Some(args) = args {
-                        let mut uri = Default::default();
-                        args.Uri(&mut uri)?;
-                        let uri = take_pwstr(uri);
-                        args.SetCancel(!matches!(uri.as_str(), "about:blank" | "about:srcdoc"))?;
-                    }
-                    Ok(())
-                })),
-                &mut token,
-            )?;
-            webview.add_PermissionRequested(
-                &PermissionRequestedEventHandler::create(Box::new(|_, args| {
-                    if let Some(args) = args {
-                        args.SetState(COREWEBVIEW2_PERMISSION_STATE_DENY)?;
-                    }
-                    Ok(())
-                })),
-                &mut token,
-            )?;
-        }
-        Ok(())
-    }
-
-    fn place(&mut self, bounds: [i32; 4], clip: [i32; 4], dark: bool) {
-        if self.frame != Some((bounds, clip)) {
-            let [left, top, right, bottom] = bounds;
-            if self
-                .browser
-                .set_bounds(wry::Rect {
-                    position: PhysicalPosition::new(left, top).into(),
-                    size: PhysicalSize::new(right - left, bottom - top).into(),
-                })
-                .is_err()
-            {
-                self.hide();
-                return;
-            }
-            // Window regions are relative to the full WebView, so clipped previews keep their layout.
-            unsafe {
-                let region = if bounds == clip {
-                    ptr::null_mut()
-                } else {
-                    CreateRectRgn(clip[0] - left, clip[1] - top, clip[2] - left, clip[3] - top)
-                };
-                if SetWindowRgn(self.hwnd, region, 1) == 0 {
-                    if !region.is_null() {
-                        DeleteObject(region);
-                    }
-                    self.hide();
-                    return;
-                }
-            }
-            self.frame = Some((bounds, clip));
-        }
-        if self.dark != dark && self.browser.set_theme(theme(dark)).is_ok() {
-            self.dark = dark;
-        }
-        if !self.visible {
-            self.visible = self.browser.set_visible(true).is_ok();
-        }
-    }
-
-    fn hide(&mut self) {
-        if self.visible && self.browser.set_visible(false).is_ok() {
-            self.visible = false;
-        }
-    }
 }
 
 #[cfg(test)]
@@ -358,6 +291,7 @@ mod tests {
         let previews = Previews {
             enabled: true,
             views: HashMap::new(),
+            loading: HashMap::new(),
         };
         let mut cache = egui_commonmark::CommonMarkCache::default();
         let mut height = 0.;
@@ -391,7 +325,7 @@ mod tests {
         let [request] = requests.as_slice() else {
             panic!("expected one inline preview")
         };
-        assert_eq!(request.path, path);
+        assert!(matches!(&request.source, Source::Local(file) if file == &path));
         assert_eq!(request.rect.height(), PREVIEW_HEIGHT);
         assert!(request.clip.is_positive() && request.clip.bottom() < request.rect.bottom());
         assert!(

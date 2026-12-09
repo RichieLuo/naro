@@ -280,7 +280,7 @@ func (r *relay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; media-src 'self' blob:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; media-src 'self' blob:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 	if r.secure {
 		w.Header().Set("Strict-Transport-Security", "max-age=86400")
 	}
@@ -1101,6 +1101,8 @@ func (r *relay) static(w http.ResponseWriter, req *http.Request, name string) {
 		name = "index.html"
 	}
 	contentTypes := map[string]string{
+		"visualization-frame.html": "text/html; charset=utf-8",
+
 		"index.html": "text/html; charset=utf-8", "app.js": "text/javascript; charset=utf-8", "style.css": "text/css; charset=utf-8",
 		"app/agents.js":           "text/javascript; charset=utf-8",
 		"app/crypto.js":           "text/javascript; charset=utf-8",
@@ -1113,6 +1115,7 @@ func (r *relay) static(w http.ResponseWriter, req *http.Request, name string) {
 		"app/remote-picker.js":    "text/javascript; charset=utf-8",
 		"app/routing.js":          "text/javascript; charset=utf-8",
 		"app/routing-monitor.js":  "text/javascript; charset=utf-8",
+		"app/run-indicator.js":    "text/javascript; charset=utf-8",
 		"app/scanner.js":          "text/javascript; charset=utf-8",
 		"app/session-surfaces.js": "text/javascript; charset=utf-8",
 		"app/thinking-fidget.js":  "text/javascript; charset=utf-8",
@@ -1143,6 +1146,9 @@ func (r *relay) static(w http.ResponseWriter, req *http.Request, name string) {
 		return
 	}
 	w.Header().Set("Content-Type", contentType)
+	if name == "visualization-frame.html" {
+		w.Header().Set("Content-Security-Policy", web.VisualizationFramePolicy())
+	}
 	w.Header().Set("Cache-Control", "no-cache")
 	http.ServeContent(w, req, name, time.Time{}, bytes.NewReader(content))
 }

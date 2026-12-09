@@ -5,6 +5,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -14,6 +15,7 @@ func TestWorkspaceAssetsAreServedByProductionRelay(t *testing.T) {
 	assets := []assetSpec{
 		{"smart-teams.js", "text/javascript; charset=utf-8"},
 		{"smart-teams.css", "text/css; charset=utf-8"},
+		{"visualization-frame.html", "text/html; charset=utf-8"},
 		{"icons/brand-dark.png", "image/png"},
 		{"providers/claude.png", "image/png"},
 		{"providers/openai.png", "image/png"},
@@ -59,6 +61,12 @@ func TestWorkspaceAssetsAreServedByProductionRelay(t *testing.T) {
 			}
 			if response.Header.Get("Cache-Control") != "no-cache" {
 				t.Fatal("asset must revalidate after deploy")
+			}
+			if asset.name == "visualization-frame.html" {
+				policy := response.Header.Get("Content-Security-Policy")
+				if !strings.Contains(policy, "sandbox allow-scripts") || !strings.Contains(policy, "frame-ancestors 'self'") {
+					t.Fatalf("visualization viewer must be sandboxed, got %q", policy)
+				}
 			}
 		})
 	}

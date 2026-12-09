@@ -77,6 +77,25 @@ pub(super) enum PairingPollResult {
 }
 
 impl RemoteClient {
+    #[cfg(any(target_os = "macos", windows))]
+    pub(super) fn same_connection(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    pub(super) fn visualization(&self, key: &str) -> Result<String, String> {
+        #[derive(Deserialize)]
+        struct Document {
+            html: String,
+        }
+        if !valid_file_key(key) {
+            return Err(RESPONSE_ERROR.into());
+        }
+        let response = send(self.get(&["file-previews", key, "visualization"]))?;
+        let bytes = read_bytes(response, 3 * MAX_FILE_BYTES as usize)?;
+        let document: Document = serde_json::from_slice(&bytes).map_err(|_| RESPONSE_ERROR)?;
+        Ok(document.html)
+    }
     pub fn start_pairing(
         invite_text: &str,
         relay_url: &str,

@@ -1,37 +1,20 @@
 use crate::{file_preview::read_file, syntax::push_escaped_html};
 use eframe::egui::{Context, Id, OpenUrl, Ui};
-use std::{collections::VecDeque, io::Write, path::Path, sync::Arc};
+use std::{
+    collections::VecDeque,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tempfile::TempPath;
 use url::Url;
 
-#[cfg(target_os = "windows")]
+use super::remote::RemoteClient;
+
+#[cfg(any(target_os = "macos", windows))]
 pub(super) mod inline;
 
 pub(super) const CHAT_TAG: &str = "chat visualization previews";
-
-const FRAME_HEAD: &str = r#"<!doctype html>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' https://cdnjs.cloudflare.com https://esm.sh https://cdn.jsdelivr.net https://unpkg.com https://persistent.oaistatic.com/plugins/visualize/; style-src 'unsafe-inline' https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://unpkg.com https://fonts.googleapis.com https://fonts.bunny.net; font-src https://fonts.gstatic.com https://fonts.bunny.net; img-src data:; base-uri 'none'; form-action 'none'">
-<style>
-:root {
-  color-scheme: light dark;
-  --font-size-base: 1rem;
-  --background: Canvas;
-  --foreground: CanvasText;
-  --muted: ButtonFace;
-  --muted-foreground: GrayText;
-  --card: Canvas;
-  --card-foreground: CanvasText;
-  --border: ButtonBorder;
-  --accent: Highlight;
-  --accent-foreground: HighlightText;
-}
-body { margin: 0 auto; max-width: 64rem; padding: 1.25rem; background: Canvas; color: CanvasText; font-family: system-ui, sans-serif; }
-.text-small { font-size: .875rem; }
-button, input, select { font: inherit; }
-</style>
-"#;
 
 const WHEEL_RELAY: &str = r#"
 <script>
@@ -61,7 +44,7 @@ addEventListener('wheel', event => {
 </script>
 "#;
 
-fn preview_page(name: &str, fragment: &str, inline: bool) -> String {
+fn preview_page(name: &str, document: &str, inline: bool) -> String {
     let mut page = String::from(
         r#"<!doctype html>
 <meta charset="utf-8">
@@ -81,23 +64,28 @@ iframe { display: block; width: 100%; height: 100%; border: 0; }
     push_escaped_html(&mut page, name);
     page.push_str("\" srcdoc=\"");
     // Keep fragment scripts in an opaque-origin frame, separate from local files and Naro's web UI.
-    push_escaped_html(&mut page, FRAME_HEAD);
+    push_escaped_html(&mut page, document);
     if inline {
         push_escaped_html(&mut page, FRAME_WHEEL);
     }
-    push_escaped_html(&mut page, fragment);
     page.push_str("\"></iframe>\n");
     page
 }
 
-pub(super) fn show_inline(ui: &mut Ui, path: &Path) -> bool {
-    #[cfg(target_os = "windows")]
+#[derive(Clone)]
+pub(super) enum Source {
+    Local(PathBuf),
+    Remote { client: RemoteClient, key: String },
+}
+
+pub(super) fn show_inline(ui: &mut Ui, source: &Source) -> bool {
+    #[cfg(any(target_os = "macos", windows))]
     {
-        inline::show(ui, path)
+        inline::show(ui, source.clone())
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
-        let _ = (ui, path);
+        let _ = (ui, source);
         false
     }
 }
@@ -105,13 +93,14 @@ pub(super) fn show_inline(ui: &mut Ui, path: &Path) -> bool {
 pub(super) fn open(ctx: &Context, path: &Path) -> Option<()> {
     let file = read_file(path).ok()?;
     let name = path.file_name()?.to_string_lossy();
+    let document = crate::visualization::frame_document(&file.text);
     let mut preview = tempfile::Builder::new()
         .prefix("naro-preview-")
         .suffix(".html")
         .tempfile()
         .ok()?;
     preview
-        .write_all(preview_page(&name, &file.text, false).as_bytes())
+        .write_all(preview_page(&name, &document, false).as_bytes())
         .ok()?;
     let preview = Arc::new(preview.into_temp_path());
     let url = Url::from_file_path(&**preview).ok()?;

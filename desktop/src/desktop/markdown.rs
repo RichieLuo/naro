@@ -1,5 +1,6 @@
 use super::{
     Language,
+    remote::RemoteClient,
     style::{SCROLL_SOURCE, Icon, Palette, copy_feedback_active, copy_with_feedback, surface},
     syntax, visualization,
 };
@@ -44,8 +45,9 @@ pub(super) fn render_remote(
     cache: &mut CommonMarkCache,
     text: &str,
     links: &BTreeMap<String, String>,
+    client: Option<&RemoteClient>,
 ) -> Option<String> {
-    match render_markdown(ui, cache, text, FileLinks::Remote(links))? {
+    match render_markdown(ui, cache, text, FileLinks::Remote(links, client))? {
         FileLink::Local(_) | FileLink::Visualization(_) => None,
         FileLink::Remote(key) => Some(key.to_owned()),
     }
@@ -54,7 +56,7 @@ pub(super) fn render_remote(
 #[derive(Clone, Copy)]
 enum FileLinks<'a> {
     Local(&'a Path),
-    Remote(&'a BTreeMap<String, String>),
+    Remote(&'a BTreeMap<String, String>, Option<&'a RemoteClient>),
 }
 
 enum FileLink<'a> {
@@ -286,7 +288,7 @@ fn render_markdown<'a>(
                     FileLink::Local(path)
                 }
             }),
-            FileLinks::Remote(keys) => keys.get(target).map(|key| FileLink::Remote(key.as_str())),
+            FileLinks::Remote(keys, _) => keys.get(target).map(|key| FileLink::Remote(key.as_str())),
         };
         if let Some(file) = file {
             linked_files.push((target.as_str(), file));
@@ -302,7 +304,7 @@ fn render_markdown<'a>(
         ui.visuals_mut().code_bg_color = palette.soft;
         ui.style_mut().url_in_tooltip = true;
         let viewer = CommonMarkViewer::new().explicit_image_uri_scheme(true);
-        let remote = matches!(links, FileLinks::Remote(_));
+        let remote = matches!(links, FileLinks::Remote(..));
         if prepared.blocks.is_empty() {
             show_markdown(ui, cache, &prepared.markdown, viewer, remote);
         } else {
@@ -310,14 +312,33 @@ fn render_markdown<'a>(
             // still belong to one Markdown document.
             let block_cache = RefCell::new(block_cache);
             let block_link = block_link.clone();
-            let local_cwd = match links {
-                FileLinks::Local(cwd) => Some(cwd.to_owned()),
-                FileLinks::Remote(_) => None,
-            };
             let targets = linked_files
                 .iter()
                 .map(|(target, _)| target.to_string())
                 .collect::<Vec<_>>();
+            let visualization_sources: BTreeMap<_, _> = prepared
+                .blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(index, (_, block))| {
+                    let Block::Visualization { target, .. } = block else {
+                        return None;
+                    };
+                    let source = match links {
+                        FileLinks::Local(cwd) => local_file(target, cwd)
+                            .filter(|path| is_html_file(path))
+                            .map(visualization::Source::Local),
+                        FileLinks::Remote(keys, Some(client)) => {
+                            keys.get(target).map(|key| visualization::Source::Remote {
+                                client: client.clone(),
+                                key: key.clone(),
+                            })
+                        }
+                        FileLinks::Remote(_, None) => None,
+                    };
+                    source.map(|source| (index, source))
+                })
+                .collect();
             let document = Arc::clone(&prepared);
             let show_block = move |ui: &mut Ui, html: &str| {
                 let slot = html
@@ -345,11 +366,10 @@ fn render_markdown<'a>(
                             match block {
                                 Block::Code(code) => render_code_block(ui, code),
                                 Block::Table(table) => table.show(ui, &mut cache, remote),
-                                Block::Visualization { target, source } => {
-                                    if let Some(cwd) = local_cwd.as_deref()
-                                        && let Some(path) = local_file(target, cwd)
-                                        && is_html_file(&path)
-                                        && visualization::show_inline(ui, &path)
+                                Block::Visualization { source, .. } => {
+                                    if visualization_sources
+                                        .get(&index)
+                                        .is_some_and(|source| visualization::show_inline(ui, source))
                                     {
                                         return;
                                     }
@@ -1174,7 +1194,7 @@ mod tests {
         let output = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 assert_eq!(
-                    render_remote(ui, &mut cache, document, &BTreeMap::new()),
+                    render_remote(ui, &mut cache, document, &BTreeMap::new(), None),
                     None
                 );
             });
@@ -1232,7 +1252,7 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        opened = render_remote(ui, &mut cache, document, &links);
+                        opened = render_remote(ui, &mut cache, document, &links, None);
                     });
                 },
             );
@@ -1323,7 +1343,7 @@ mod tests {
         for links in roots
             .iter()
             .map(|root| FileLinks::Local(root))
-            .chain(hosts.iter().map(FileLinks::Remote))
+            .chain(hosts.iter().map(|links| FileLinks::Remote(links, None)))
         {
             let (output, opened) = frame(&mut cache, links, Vec::new());
             assert!(opened.is_none());
@@ -1362,7 +1382,7 @@ mod tests {
                     (FileLinks::Local(root), Some(FileLink::Local(path))) => {
                         assert_eq!(path, root.join(target));
                     }
-                    (FileLinks::Remote(keys), Some(FileLink::Remote(key))) => {
+                    (FileLinks::Remote(keys, _), Some(FileLink::Remote(key))) => {
                         assert_eq!(key, keys[target]);
                     }
                     _ => panic!("cached links must use the current workspace/host"),

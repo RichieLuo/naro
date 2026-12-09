@@ -15,6 +15,7 @@ mod service;
 mod settings;
 mod syntax;
 mod update;
+mod visualization;
 mod web;
 
 fn main() {

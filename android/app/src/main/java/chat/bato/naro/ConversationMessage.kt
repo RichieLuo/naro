@@ -30,6 +30,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.text.HtmlCompat
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -158,7 +159,9 @@ internal fun ChatMessage(
                     color = p.muted,
                 )
             }
-            val links = entry.optJSONObject("rendered")?.optJSONObject("file_links")
+            val rendered = entry.optJSONObject("rendered")
+            val links = rendered?.optJSONObject("file_links")
+            val references = rendered.rows("references")
             val steps = work.rows("steps")
             val agents = work.rows("agents")
             // The host reports offsets in Unicode scalars; preserve command and reasoning placement
@@ -175,7 +178,7 @@ internal fun ChatMessage(
             var cursor = 0
             ordered.forEach { (offset, group) ->
                 if (offset > cursor)
-                    ChatMarkdown(text.substring(cursor, offset), links, term, onFile)
+                    ChatReplyMarkdown(s.api, text, cursor, offset, references, links, term, onFile)
                 cursor = offset
                 var index = 0
                 while (index < group.size) {
@@ -191,7 +194,7 @@ internal fun ChatMessage(
                     }
                 }
             }
-            if (cursor < text.length) ChatMarkdown(text.substring(cursor), links, term, onFile)
+            if (cursor < text.length) ChatReplyMarkdown(s.api, text, cursor, text.length, references, links, term, onFile)
             agents.forEach { a ->
                 ChatDisclosure(
                     a.s("name").ifBlank { tr("智能体") } + " · " + tr(a.s("status")),
@@ -604,8 +607,8 @@ private fun ChatInline(
                             }
                         else -> {
                             val at = token.indexOf("](")
-                            val label = token.substring(1, at)
-                            val href = token.substring(at + 2, token.length - 1)
+                            val label = HtmlCompat.fromHtml(token.substring(1, at), HtmlCompat.FROM_HTML_MODE_COMPACT).toString()
+                            val href = token.substring(at + 2, token.length - 1).removeSurrounding("<", ">")
                             val key = links.s(Uri.decode(href)).ifBlank { links.s(href) }
                             val previewKey = key.removePrefix("/api/previews/")
                             val preview =
@@ -654,6 +657,30 @@ private fun ChatInline(
         fontWeight = weight,
         color = p.ink,
     )
+}
+
+@Composable
+private fun ChatReplyMarkdown(
+    api: NaroApi,
+    text: String,
+    start: Int,
+    end: Int,
+    references: List<JSONObject>,
+    links: JSONObject?,
+    term: String,
+    onFile: (String) -> Unit,
+) {
+    val parts = remember(text, start, end, references) {
+        conversationMarkupParts(text.substring(start, end), text.codePointCount(0, start), references)
+    }
+    parts.forEach { part ->
+        key(part.offset) {
+            when (part) {
+                is ConversationMarkupPart.Markdown -> ChatMarkdown(part.text, links, term, onFile)
+                is ConversationMarkupPart.Visualization -> ConversationVisualization(api, part, onFile)
+            }
+        }
+    }
 }
 
 @Composable

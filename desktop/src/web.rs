@@ -316,6 +316,15 @@ fn routes(web: Web) -> Router {
             }),
         )
         .route(
+            crate::visualization::VIEWER_PATH,
+            get(|| async {
+                asset(
+                    "text/html; charset=utf-8",
+                    include_bytes!("../../web/public/visualization-frame.html"),
+                )
+            }),
+        )
+        .route(
             "/app/agents.js",
             get(|| async {
                 asset(
@@ -393,6 +402,15 @@ fn routes(web: Web) -> Router {
                 asset(
                     "text/javascript; charset=utf-8",
                     include_bytes!("../../web/public/app/remote-picker.js"),
+                )
+            }),
+        )
+        .route(
+            "/app/run-indicator.js",
+            get(|| async {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_bytes!("../../web/public/app/run-indicator.js"),
                 )
             }),
         )
@@ -699,6 +717,10 @@ fn routes(web: Web) -> Router {
         .merge(
             Router::new()
                 .route("/api/file-previews/{key}", get(file_preview))
+                .route(
+                    "/api/file-previews/{key}/visualization",
+                    get(visualization_preview),
+                )
                 .route("/api/fs/list", get(fs_list))
                 .route("/api/fs/search", get(fs_search))
                 .route_layer(middleware::from_fn(require_file_access)),
@@ -1033,10 +1055,19 @@ async fn guard(State(web): State<Web>, mut request: Request, next: Next) -> Resp
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
-    headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(
-        "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; media-src 'self' blob:; connect-src 'self'; \
-         manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
-    ));
+    let csp = if path == crate::visualization::VIEWER_PATH {
+        HeaderValue::from_str(&format!(
+            "{}; sandbox allow-scripts; frame-ancestors 'self'",
+            crate::visualization::CONTENT_POLICY.trim()
+        ))
+        .expect("valid visualization frame policy")
+    } else {
+        HeaderValue::from_static(
+            "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; media-src 'self' blob:; connect-src 'self'; \
+             manifest-src 'self'; worker-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+        )
+    };
+    headers.insert(header::CONTENT_SECURITY_POLICY, csp);
     headers.insert(
         "cross-origin-resource-policy",
         HeaderValue::from_static("same-origin"),
@@ -2141,6 +2172,18 @@ async fn file_preview(
     Path(key): Path<String>,
 ) -> Result<Json<reply::FilePreview>, ApiError> {
     tokio::task::spawn_blocking(move || web.previews.file(&key))
+        .await
+        .map_err(|_| ApiError::Message(StatusCode::INTERNAL_SERVER_ERROR, "本机任务失败".into()))?
+        .ok_or_else(|| ApiError::missing("文件预览已失效，请刷新会话。".into()))?
+        .map(Json)
+        .map_err(|error| ApiError::Message(StatusCode::BAD_REQUEST, error.into()))
+}
+
+async fn visualization_preview(
+    State(web): State<Web>,
+    Path(key): Path<String>,
+) -> Result<Json<reply::VisualizationPreview>, ApiError> {
+    tokio::task::spawn_blocking(move || web.previews.visualization(&key))
         .await
         .map_err(|_| ApiError::Message(StatusCode::INTERNAL_SERVER_ERROR, "本机任务失败".into()))?
         .ok_or_else(|| ApiError::missing("文件预览已失效，请刷新会话。".into()))?

@@ -750,6 +750,10 @@ private struct ConversationTranscriptView: View {
                     )
                 }
             }
+            // Recreate the ScrollView when transitioning from an empty pre-load placeholder
+            // to populated content so `.defaultScrollAnchor(.bottom, for: .initialOffset)`
+            // realizes tail rows directly instead of jumping across unrealized LazyVStack rows.
+            .id(!transcriptIsEmpty)
             .modifier(ConversationScrollAnchor())
             .naroSoftScrollEdges(.all)
             .accessibilityIdentifier("conversation.transcript")

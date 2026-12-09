@@ -991,6 +991,13 @@ img.provider-logo { width: 14px; height: 14px; }
 .rendered-message blockquote { margin: .65rem 0; padding-inline-start: .85rem; border-inline-start: 2px solid var(--line); color: var(--muted); }
 .rendered-message table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; }
 .rendered-message :is(th, td) { padding: .32rem .56rem; border: 1px solid var(--line); }
+.rendered-message td { min-width: 4ch; max-width: min(36ch, 58vw); overflow-wrap: anywhere; }
+.reply-visualization {
+  display: block; width: 100%; margin-block: .45rem; border: 1px solid var(--line);
+  border-radius: 9px; overflow: hidden; background: var(--canvas);
+}
+.reply-visualization iframe { display: block; width: 100%; height: 320px; border: 0; }
+.reply-visualization-status:not([hidden]) { display: block; padding: .5rem .65rem; color: var(--muted); font-size: .85rem; }
 .message-text > :first-child { margin-top: 0; }
 .message-text > :last-child { margin-bottom: 0; }
 .message-text p, .message-text ul, .message-text ol { margin: .65rem 0; }

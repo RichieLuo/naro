@@ -98,6 +98,7 @@ pub struct TeamMutationOutcome {
     pub key: String,
     pub ok: bool,
     pub error: Option<String>,
+    pub saved_team_id: Option<String>,
 }
 
 impl TeamMutationOutcome {
@@ -305,6 +306,12 @@ impl Collaborations {
                     self.last_team_mutation = Some(TeamMutationOutcome {
                         ok: res.is_ok(),
                         error: res.as_ref().err().cloned(),
+                        saved_team_id: res
+                            .as_ref()
+                            .ok()
+                            .and_then(|v| v.get("id"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
                         key: key.clone(),
                     });
                     match res {

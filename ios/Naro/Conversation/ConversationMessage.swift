@@ -273,7 +273,7 @@ struct ConversationMessage: View, Equatable {
                     // active reply on one renderer instead of replacing its entire view tree.
                     let html = isRunning || entry["naro_streaming_text"].bool || (activitySplitsText && value != text) ? nil
                         : section?["html"].optionalString ?? (offset == 0 && value == text ? rendered["html"].optionalString : nil)
-                    markdown(value, html: html)
+                    replyMarkdown(value, html: html, offset: offset)
                 case .steps(let steps):
                     workSteps(steps)
                 case .agentActivity(_, let activity):
@@ -494,6 +494,23 @@ struct ConversationMessage: View, Equatable {
                     statusTint: status == "running" ? palette.accent : tint,
                     palette: palette
                 )
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func replyMarkdown(_ text: String, html: String?, offset: Int) -> some View {
+        let parts = ConversationMarkupPart.split(text, offset: offset, references: rendered["references"].array)
+        if parts.count == 1, let part = parts.first, case .markdown(let content) = part.content {
+            markdown(content, html: html)
+        } else {
+            ForEach(parts) { part in
+                switch part.content {
+                case .markdown(let content):
+                    markdown(content, html: nil)
+                case .visualization(let path, let title):
+                    ConversationVisualization(client: client, path: path, title: title, onFile: onFile)
+                }
             }
         }
     }
