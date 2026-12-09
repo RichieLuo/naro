@@ -324,6 +324,48 @@ final class NaroSmokeTests: XCTestCase {
         XCTAssertFalse(first.isHittable)
     }
 
+    func testCollapsingScrolledProjectKeepsProjectListVisible() async throws {
+        let device: PairingProxy
+        do { device = try await control("sessions/sticky-projects/fixture") }
+        catch { throw XCTSkip("Start the local fixture with ios/tests/run-smoke.mjs") }
+        guard URL(string: device.address)?.path == "/" else {
+            throw XCTSkip("Run the loopback fixture with NARO_IOS_SMOKE_LOCAL=1")
+        }
+        let _: Empty = try await control("sessions/sticky-projects/update", method: "POST")
+        defer { Task { let _: Empty? = try? await self.control("sessions/sticky-projects/reset", method: "POST") } }
+
+        let app = XCUIApplication()
+        app.launchArguments = ["-naro.ios.language", "en", "-naro.ios.selected-device", "unpaired"]
+        app.launchEnvironment["NARO_UI_TEST_LOOPBACK_PAIRING"] = device.address + "#pair=" + device.code
+        app.launch()
+        let open = app.buttons["home.sessions"]
+        XCTAssertTrue(open.waitForExistence(timeout: 10))
+        open.tap()
+
+        let list = app.scrollViews["sessions.list"]
+        let first = app.buttons["sessions.group.project:sticky-first"]
+        let second = app.buttons["sessions.group.project:sticky-second"]
+        XCTAssertTrue(first.waitForExistence(timeout: 10))
+        XCTAssertTrue(first.isHittable)
+
+        // Collapse first, expand second (48 rows), scroll to the very bottom, then collapse second while pinned.
+        first.tap()
+        XCTAssertTrue(second.waitForExistence(timeout: 5))
+        if (second.value as? String)?.contains("Collapsed") == true { second.tap() }
+        let secondRow = app.buttons["sessions.row.conv:sticky-new-1"]
+        XCTAssertTrue(secondRow.waitForExistence(timeout: 5))
+        for _ in 0..<5 {
+            list.swipeUp()
+        }
+        XCTAssertTrue(second.isHittable)
+        second.tap()
+
+        XCTAssertTrue(first.waitForExistence(timeout: 5), "First project header disappeared after collapsing deeply scrolled second project")
+        XCTAssertTrue(first.isHittable, "First project header not hittable after collapsing deeply scrolled second project")
+        XCTAssertTrue(second.waitForExistence(timeout: 5), "Second project header disappeared after collapsing")
+        XCTAssertTrue(second.isHittable, "Second project header not hittable after collapsing")
+    }
+
     func testSessionListHeaderButtonOrderAndActions() async throws {
         let device: PairingProxy
         do { device = try await control("history/fixture") }

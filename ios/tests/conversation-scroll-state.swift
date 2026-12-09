@@ -37,6 +37,34 @@ struct ConversationScrollStateTests {
         state.beginInteraction(offset: 600)
         state.endInteraction(offset: 600, distanceFromBottom: 0)
         precondition(state.followLatest, "A stationary touch at the real bottom may preserve follow")
-        print("Conversation scroll state tests passed: touch, inertia, upward drag, manual resume and programmatic idle")
+
+        let shortThread = ConversationScrollState.metrics(
+            contentHeight: 538,
+            viewportHeight: 610.3,
+            insetTop: 122,
+            offsetY: -122
+        )
+        precondition(!shortThread.isScrollable && shortThread.nearBottom && !shortThread.needsFollowSnap,
+                     "Short threads inside safe-area bars must stay non-scrollable and never trigger bottom snapping")
+
+        let longBottom = ConversationScrollState.metrics(
+            contentHeight: 8965,
+            viewportHeight: 610.3,
+            insetTop: 122,
+            offsetY: 8232.7
+        )
+        precondition(longBottom.isScrollable && longBottom.nearBottom && !longBottom.needsFollowSnap,
+                     "Long thread at real bottom must report nearBottom without continuous follow snapping")
+        precondition(abs(longBottom.distanceFromBottom) < 0.1)
+
+        let longScrolledUp = ConversationScrollState.metrics(
+            contentHeight: 8965,
+            viewportHeight: 610.3,
+            insetTop: 122,
+            offsetY: 8100
+        )
+        precondition(longScrolledUp.isScrollable && !longScrolledUp.nearBottom && longScrolledUp.needsFollowSnap,
+                     "Scrolling up past bottom tolerance must expose jump-to-latest")
+        print("Conversation scroll state tests passed: touch, inertia, upward drag, manual resume, programmatic idle, and geometry metrics")
     }
 }

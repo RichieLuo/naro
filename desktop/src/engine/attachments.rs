@@ -12,10 +12,11 @@ use std::time::SystemTime;
 
 pub const MAX_IMAGE_ATTACHMENTS: usize = 4;
 pub const MAX_IMAGE_SOURCE_BYTES: usize = 12 * 1024 * 1024;
-pub const MAX_IMAGE_BYTES: usize = 6 * 1024 * 1024;
+pub const IMAGE_UPLOAD_LIMIT: usize = 1_000_000;
 pub const MAX_TOTAL_IMAGE_BYTES: usize = 12 * 1024 * 1024;
 pub const MAX_IMAGE_EDGE: u32 = 8192;
 pub const MAX_IMAGE_PIXELS: u64 = 32_000_000;
+const MAX_PREVIEW_PNG_BYTES: usize = 6 * 1024 * 1024;
 const MAX_DECODE_BYTES: u64 = MAX_IMAGE_PIXELS * 8 + 32 * 1024 * 1024;
 pub const MAX_ENCODED_IMAGE_BYTES: usize = MAX_IMAGE_SOURCE_BYTES.div_ceil(3) * 4;
 
@@ -199,7 +200,7 @@ impl InlineImage {
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(self.data.as_bytes())
             .map_err(|_| anyhow!("图片编码无效"))?;
-        ImageAttachment::from_bytes(format!("image.{}", self.media), &bytes)
+        ImageAttachment::preview_bytes(format!("image.{}", self.media), &bytes)
     }
 }
 
@@ -225,76 +226,31 @@ impl std::fmt::Debug for ImageAttachment {
     }
 }
 impl ImageAttachment {
-    /// Read at most the source limit, even if the file grows after metadata is read.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
-        let file = std::fs::File::open(path).map_err(|_| anyhow!("Cannot open image file"))?;
-        let metadata = file
-            .metadata()
-            .map_err(|_| anyhow!("Cannot inspect image file"))?;
-        if !metadata.is_file() {
-            bail!("Image input must be a regular file");
-        }
-        if metadata.len() > MAX_IMAGE_SOURCE_BYTES as u64 {
-            bail!("Image source exceeds the 12 MiB limit");
-        }
-        let mut bytes = Vec::new();
-        file.take(MAX_IMAGE_SOURCE_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| anyhow!("Cannot read image file"))?;
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "image".into());
+        let (name, bytes) = read_image_file(path.as_ref())?;
         Self::from_bytes(name, &bytes)
     }
 
-    /// Accept PNG/JPEG/GIF/WebP bytes, verify any declared filename format, then
-    /// decode under resource limits and re-encode a metadata-free, single-frame PNG.
-    pub fn from_bytes(name: impl Into<String>, bytes: &[u8]) -> Result<Self> {
-        if bytes.is_empty() {
-            bail!("Image source is empty");
-        }
-        if bytes.len() > MAX_IMAGE_SOURCE_BYTES {
-            bail!("Image source exceeds the 12 MiB limit");
-        }
-        let name = name.into();
-        let format = image::guess_format(bytes)
-            .map_err(|_| anyhow!("Image is not a supported PNG, JPEG, GIF or WebP"))?;
-        if !matches!(
-            format,
-            ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::WebP
-        ) {
-            bail!("Image is not a supported PNG, JPEG, GIF or WebP");
-        }
-        validate_declared_format(&name, format)?;
-        let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(MAX_IMAGE_EDGE);
-        limits.max_image_height = Some(MAX_IMAGE_EDGE);
-        limits.max_alloc = Some(MAX_DECODE_BYTES);
-        reader.limits(limits);
-        // Header/dimension checks precede allocation of the decoded pixel buffer.
-        let mut decoder = reader
-            .into_decoder()
-            .map_err(|_| anyhow!("Image header is invalid or exceeds decoding limits"))?;
-        let (width, height) = decoder.dimensions();
-        validate_dimensions(width, height)?;
-        if decoder.total_bytes() > MAX_DECODE_BYTES {
-            bail!("Decoded image exceeds the memory limit");
-        }
-        let orientation = decoder
-            .orientation()
-            .map_err(|_| anyhow!("Image orientation metadata is invalid"))?;
-        let mut decoded = image::DynamicImage::from_decoder(decoder)
-            .map_err(|_| anyhow!("Image data is invalid or exceeds decoding limits"))?;
-        decoded.apply_orientation(orientation);
-        let rgba = decoded.into_rgba8();
-        Self::from_rgba(name, rgba.width(), rgba.height(), rgba.as_raw())
+    pub(crate) fn preview_file(path: impl AsRef<Path>) -> Result<Self> {
+        let (name, bytes) = read_image_file(path.as_ref())?;
+        Self::preview_bytes(name, &bytes)
     }
 
-    /// Clipboard RGBA is already decoded, so its length is checked against its
-    /// dimensions rather than the encoded-source limit. It is never resized.
+    pub fn from_bytes(name: impl Into<String>, bytes: &[u8]) -> Result<Self> {
+        let name = name.into();
+        let pixels = decode_image(&name, bytes)?;
+        Self::from_rgba(name, pixels.width(), pixels.height(), pixels.as_raw())
+    }
+
+    pub(crate) fn preview_bytes(name: impl Into<String>, bytes: &[u8]) -> Result<Self> {
+        let name = name.into();
+        let pixels = decode_image(&name, bytes)?;
+        let (width, height) = pixels.dimensions();
+        let png = encode_png(width, height, pixels.as_raw(), MAX_PREVIEW_PNG_BYTES)
+            .map_err(|_| anyhow!("Normalized PNG exceeds the 6 MiB limit or cannot be encoded"))?;
+        Ok(Self::normalized(name, width, height, png))
+    }
+
     pub fn from_rgba(
         name: impl Into<String>,
         width: u32,
@@ -306,17 +262,40 @@ impl ImageAttachment {
         if expected != rgba.len() as u64 {
             bail!("Image RGBA length does not match its dimensions");
         }
-        let mut output = BoundedPng(Vec::new());
-        image::codecs::png::PngEncoder::new(&mut output)
-            .write_image(rgba, width, height, image::ExtendedColorType::Rgba8)
-            .map_err(|_| anyhow!("Normalized PNG exceeds the 6 MiB limit or cannot be encoded"))?;
-        Ok(Self {
+        let name = name.into();
+        let limit = IMAGE_UPLOAD_LIMIT - 1;
+        if let Ok(png) = encode_png(width, height, rgba, limit) {
+            return Ok(Self::normalized(name, width, height, png));
+        }
+        let source = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(width, height, rgba)
+            .ok_or_else(|| anyhow!("Image RGBA length does not match its dimensions"))?;
+        let source_edge = width.max(height);
+        let mut edge = source_edge;
+        while edge > 1 {
+            edge = (edge * 3 / 4).max(1);
+            let width = (width * edge / source_edge).max(1);
+            let height = (height * edge / source_edge).max(1);
+            let pixels = image::imageops::resize(
+                &source,
+                width,
+                height,
+                image::imageops::FilterType::Triangle,
+            );
+            if let Ok(png) = encode_png(width, height, pixels.as_raw(), limit) {
+                return Ok(Self::normalized(name, width, height, png));
+            }
+        }
+        bail!("图片无法压缩到 1 MB 以下。")
+    }
+
+    fn normalized(name: String, width: u32, height: u32, png: Vec<u8>) -> Self {
+        Self {
             id: uuid::Uuid::new_v4().to_string().into(),
-            name: display_name(&name.into()).into(),
+            name: display_name(&name).into(),
             width,
             height,
-            png: output.0.into(),
-        })
+            png: png.into(),
+        }
     }
 
     pub fn id(&self) -> &str {
@@ -353,19 +332,75 @@ pub fn validate_image_attachments(images: &[ImageAttachment]) -> Result<()> {
     if images.len() > MAX_IMAGE_ATTACHMENTS {
         bail!("A turn supports at most 4 images");
     }
-    let mut total = 0usize;
-    for image in images {
-        if image.byte_len() > MAX_IMAGE_BYTES {
-            bail!("Normalized PNG exceeds the 6 MiB limit");
-        }
-        total = total
-            .checked_add(image.byte_len())
-            .ok_or_else(|| anyhow!("Image attachments exceed the 12 MiB total limit"))?;
-        if total > MAX_TOTAL_IMAGE_BYTES {
-            bail!("Image attachments exceed the 12 MiB total limit");
-        }
+    if images
+        .iter()
+        .any(|image| image.byte_len() >= IMAGE_UPLOAD_LIMIT)
+    {
+        bail!("图片无法压缩到 1 MB 以下。")
     }
     Ok(())
+}
+
+fn read_image_file(path: &Path) -> Result<(String, Vec<u8>)> {
+    let file = std::fs::File::open(path).map_err(|_| anyhow!("Cannot open image file"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|_| anyhow!("Cannot inspect image file"))?;
+    if !metadata.is_file() {
+        bail!("Image input must be a regular file");
+    }
+    if metadata.len() > MAX_IMAGE_SOURCE_BYTES as u64 {
+        bail!("Image source exceeds the 12 MiB limit");
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_IMAGE_SOURCE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| anyhow!("Cannot read image file"))?;
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "image".into());
+    Ok((name, bytes))
+}
+
+fn decode_image(name: &str, bytes: &[u8]) -> Result<image::RgbaImage> {
+    if bytes.is_empty() {
+        bail!("Image source is empty");
+    }
+    if bytes.len() > MAX_IMAGE_SOURCE_BYTES {
+        bail!("Image source exceeds the 12 MiB limit");
+    }
+    let format = image::guess_format(bytes)
+        .map_err(|_| anyhow!("Image is not a supported PNG, JPEG, GIF or WebP"))?;
+    if !matches!(
+        format,
+        ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Gif | ImageFormat::WebP
+    ) {
+        bail!("Image is not a supported PNG, JPEG, GIF or WebP");
+    }
+    validate_declared_format(name, format)?;
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_EDGE);
+    limits.max_image_height = Some(MAX_IMAGE_EDGE);
+    limits.max_alloc = Some(MAX_DECODE_BYTES);
+    reader.limits(limits);
+    // Header/dimension checks precede allocation of the decoded pixel buffer.
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|_| anyhow!("Image header is invalid or exceeds decoding limits"))?;
+    let (width, height) = decoder.dimensions();
+    validate_dimensions(width, height)?;
+    if decoder.total_bytes() > MAX_DECODE_BYTES {
+        bail!("Decoded image exceeds the memory limit");
+    }
+    let orientation = decoder
+        .orientation()
+        .map_err(|_| anyhow!("Image orientation metadata is invalid"))?;
+    let mut decoded = image::DynamicImage::from_decoder(decoder)
+        .map_err(|_| anyhow!("Image data is invalid or exceeds decoding limits"))?;
+    decoded.apply_orientation(orientation);
+    Ok(decoded.into_rgba8())
 }
 fn validate_dimensions(width: u32, height: u32) -> Result<()> {
     if width == 0 || height == 0 {
@@ -399,16 +434,32 @@ pub(super) fn display_name(name: &str) -> String {
     }
 }
 
-/// Stop the encoder before allocating an unbounded compressed output buffer.
-struct BoundedPng(Vec<u8>);
+fn encode_png(width: u32, height: u32, rgba: &[u8], limit: usize) -> image::ImageResult<Vec<u8>> {
+    let mut output = BoundedPng {
+        bytes: Vec::new(),
+        limit,
+    };
+    image::codecs::png::PngEncoder::new(&mut output).write_image(
+        rgba,
+        width,
+        height,
+        image::ExtendedColorType::Rgba8,
+    )?;
+    Ok(output.bytes)
+}
+
+struct BoundedPng {
+    bytes: Vec<u8>,
+    limit: usize,
+}
 impl Write for BoundedPng {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if bytes.len() > MAX_IMAGE_BYTES.saturating_sub(self.0.len()) {
+        if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
             return Err(std::io::Error::other(
                 "Normalized PNG exceeds the size limit",
             ));
         }
-        self.0.extend_from_slice(bytes);
+        self.bytes.extend_from_slice(bytes);
         Ok(bytes.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -448,4 +499,57 @@ pub fn decode_uploads(uploads: Vec<ImageUpload>) -> Result<Vec<ImageAttachment>>
     }
     validate_image_attachments(&images)?;
     Ok(images)
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+
+    #[test]
+    fn file_clipboard_and_legacy_uploads_are_bounded_without_shrinking_previews() {
+        let (width, height) = (1400, 900);
+        let mut seed = 132_u32;
+        let rgba: Vec<_> = (0..width * height * 4)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as u8
+            })
+            .collect();
+        let original = encode_png(width, height, &rgba, MAX_PREVIEW_PNG_BYTES).unwrap();
+        assert!(original.len() > IMAGE_UPLOAD_LIMIT);
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("shot.png");
+        std::fs::write(&path, &original).unwrap();
+        let preview = ImageAttachment::preview_file(&path).unwrap();
+        assert_eq!((preview.width(), preview.height()), (width, height));
+        assert!(validate_image_attachments(&[preview]).is_err());
+
+        let uploaded = decode_uploads(vec![ImageUpload {
+            name: "shot.png".into(),
+            data: base64::engine::general_purpose::STANDARD.encode(&original),
+            display_name: Some("original.png".into()),
+        }])
+        .unwrap();
+        assert_eq!(uploaded[0].name(), "original.png");
+        for image in [
+            ImageAttachment::from_file(path).unwrap(),
+            ImageAttachment::from_rgba("paste.png", width, height, &rgba).unwrap(),
+            uploaded[0].clone(),
+        ] {
+            assert!(image.byte_len() < IMAGE_UPLOAD_LIMIT);
+            let decoded = decode_image("image.png", image.png_bytes()).unwrap();
+            assert_eq!(decoded.dimensions(), (image.width(), image.height()));
+            assert!(decoded.width() < width && decoded.height() < height);
+            assert!(decoded.pixels().any(|pixel| pixel[3] < 255));
+        }
+    }
+
+    #[test]
+    fn small_image_keeps_its_pixels_and_dimensions() {
+        let rgba = [9, 25, 23, 35, 88, 30, 47, 255];
+        let image = ImageAttachment::from_rgba("small.png", 2, 1, &rgba).unwrap();
+        let decoded = decode_image("small.png", image.png_bytes()).unwrap();
+        assert_eq!(decoded.dimensions(), (2, 1));
+        assert_eq!(decoded.as_raw(), &rgba);
+    }
 }

@@ -713,6 +713,65 @@ fn settings_panel_centers_content_with_wider_sidebar() {
 
 #[cfg(test)]
 #[test]
+fn settings_modal_layout_scales_and_keeps_backdrop_margins() {
+    let wide = Rect::from_min_size(egui::Pos2::ZERO, vec2(1440., 900.));
+    let (w, h, nav) = settings_modal_layout(wide);
+    assert!((w - 940.).abs() <= 1., "wide modal width got {w}");
+    assert!((h - 700.).abs() <= 1., "wide modal height got {h}");
+    assert!((nav - 204.).abs() <= 1., "wide nav width got {nav}");
+    assert!(w < wide.width() - 40. && h < wide.height() - 40.);
+
+    let medium = Rect::from_min_size(egui::Pos2::ZERO, vec2(1024., 700.));
+    let (mw, mh, mnav) = settings_modal_layout(medium);
+    assert!(mw >= 680. && mw <= 940., "medium modal width got {mw}");
+    assert!(mh >= 480. && mh <= 700., "medium modal height got {mh}");
+    assert!((mnav - 204.).abs() <= 1., "medium nav width got {mnav}");
+
+    let compact = Rect::from_min_size(egui::Pos2::ZERO, vec2(520., 460.));
+    let (cw, ch, cnav) = settings_modal_layout(compact);
+    assert!(cw <= compact.width() - 24. + 0.5, "compact width {cw}");
+    assert!(ch <= compact.height() - 32. + 0.5, "compact height {ch}");
+    assert!((cnav - 164.).abs() <= 1., "compact nav width got {cnav}");
+}
+
+#[cfg(test)]
+#[test]
+fn settings_search_matches_multilingual_queries_and_respects_remote_import_visibility() {
+    let proxy_hits = settings_search_matches("proxy", Language::English, true);
+    assert!(
+        proxy_hits
+            .iter()
+            .any(|entry| entry.tab == SettingsTab::Cli && entry.title == "CLI 网络代理"),
+        "English keyword 'proxy' should match CLI proxy setting"
+    );
+
+    let routing_hits = settings_search_matches("路由", Language::Chinese, true);
+    assert!(
+        routing_hits
+            .iter()
+            .any(|entry| entry.tab == SettingsTab::Session && entry.title == "任务模型路由组"),
+        "Chinese query '路由' should match routing group setting"
+    );
+
+    let import_local = settings_search_matches("导入", Language::Chinese, true);
+    assert!(
+        import_local
+            .iter()
+            .any(|entry| entry.title == "从本机 CLI 导入会话")
+    );
+    let import_remote = settings_search_matches("导入", Language::Chinese, false);
+    assert!(
+        !import_remote
+            .iter()
+            .any(|entry| entry.title == "从本机 CLI 导入会话"),
+        "remote sessions should hide local CLI import search hit"
+    );
+
+    assert!(settings_search_matches("   ", Language::Chinese, true).is_empty());
+}
+
+#[cfg(test)]
+#[test]
 fn loading_spinners_are_centered_in_their_panel_bodies() {
     let ctx = egui::Context::default();
     setup(&ctx);

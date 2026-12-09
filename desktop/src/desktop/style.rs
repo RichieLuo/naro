@@ -405,6 +405,7 @@ pub(super) enum Icon {
     Code,
     Terminal,
     Blocked,
+    Eye,
     GitBranch,
     Clock,
     Play,
@@ -430,7 +431,8 @@ impl Icon {
             "full-access" | "bypassPermissions" | "turbo" | "danger-full-access" => Self::Unlock,
             "approve-for-me" | "auto" => Self::ShieldCheck,
             "acceptEdits" | "accept-edits" => Self::Pencil,
-            "plan" | "read-only" => Self::Document,
+            "plan" => Self::Document,
+            "read-only" => Self::Eye,
             "dontAsk" => Self::Blocked,
             _ => Self::Sliders,
         }
@@ -872,6 +874,19 @@ impl Icon {
             Self::Blocked => {
                 painter.circle_stroke(c, 5.4, stroke);
                 line((-3.8, 3.8), (3.8, -3.8));
+            }
+            Self::Eye => {
+                let top = (-6..=6).map(|i| {
+                    let t = i as f32 / 6.;
+                    point(t * 6.4, -3.7 * (1. - t * t))
+                });
+                let bottom = (-6..=6).rev().map(|i| {
+                    let t = i as f32 / 6.;
+                    point(t * 6.4, 3.7 * (1. - t * t))
+                });
+                let outline: Vec<Pos2> = top.chain(bottom).collect();
+                painter.add(egui::Shape::closed_line(outline, stroke));
+                painter.circle_stroke(c, 1.85 * scale, stroke);
             }
             Self::GitBranch => {
                 painter.circle_stroke(point(-3.5, -4.), 1.8, stroke);

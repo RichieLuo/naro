@@ -171,17 +171,24 @@ internal fun ChatPermissions(s: ChatState) {
     }
 }
 
-private fun permissionModeIcon(mode: String): String =
+internal fun permissionModeIcon(mode: String): String =
     when (mode) {
         "",
         "request-approval",
+        "workspace-write",
         "manual",
         "default" -> "lock"
         "full-access",
+        "danger-full-access",
         "bypassPermissions",
         "turbo" -> "unlock"
         "approve-for-me",
         "auto" -> "shield"
+        "acceptEdits",
+        "accept-edits" -> "edit"
+        "plan" -> "plan"
+        "read-only" -> "readonly"
+        "dontAsk" -> "blocked"
         else -> "permissions"
     }
 

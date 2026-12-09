@@ -350,6 +350,7 @@
   "图片总大小不能超过 12 MiB": ["Images must total 12 MiB or less.", "画像の合計サイズは 12 MiB 以下にしてください。"],
   "图片尺寸超出限制。": ["Image dimensions exceed the limit.", "画像の寸法が上限を超えています。"],
   "图片超过大小限制": ["The image exceeds the size limit.", "画像サイズが上限を超えています。"],
+  "图片无法压缩到 1 MB 以下。": ["Could not compress the image to under 1 MB.", "画像を 1 MB 未満に圧縮できませんでした。"],
   "图片编码无效": ["Invalid image encoding.", "画像のエンコードが無効です。"],
   "无法读取图片 {name}": ["Could not read image {name}", "画像 {name} を読み込めませんでした"],
   "{name} · 暂不可预览": ["{name} · Preview unavailable", "{name} · プレビューできません"],
@@ -1190,5 +1191,19 @@
   "Naro 应用内通知测试": ["Naro In-App Notification Test", "Naro アプリ内通知テスト"],
   "当你在 Naro 内查看其他页面或会话时，会以右上角气泡提醒你。": ["When you're viewing another page or session inside Naro, alerts appear in the top-right corner.", "Naro 内で別の画面やセッションを見ているときは、右上のバナーでお知らせします。"],
   "Naro 通知测试": ["Naro Notification Test", "Naro 通知テスト"],
-  "这是一条测试通知。需要权限审批或回答问题时，系统会以同样方式提醒你。": ["This is a test notification. Naro will alert you like this when a session needs approval or an answer.", "これはテスト通知です。権限承認や回答が必要なとき、同じように通知されます。"]
+  "这是一条测试通知。需要权限审批或回答问题时，系统会以同样方式提醒你。": ["This is a test notification. Naro will alert you like this when a session needs approval or an answer.", "これはテスト通知です。権限承認や回答が必要なとき、同じように通知されます。"],
+  "管理界面语言与外观主题。": ["Manage interface language and appearance theme.", "表示言語と外観テーマを管理します。"],
+  "配置默认引擎、模型、发送行为与任务路由。": ["Configure default engine, models, sending behavior, and task routing.", "デフォルトエンジン、モデル、送信動作、タスクルーティングを設定します。"],
+  "管理权限审批、提问提醒与应用内气泡通知。": ["Manage permission approvals, question alerts, and in-app notifications.", "権限承認や質問アラート、アプリ内通知を管理します。"],
+  "管理云端账号、数据说明与远程访问权限。": ["Manage cloud account, privacy details, and remote access permissions.", "クラウドアカウント、プライバシー情報、リモートアクセス権限を管理します。"],
+  "配置本机 CLI 路径、网络代理与历史会话导入。": ["Configure local CLI paths, proxy settings, and session history import.", "ローカル CLI パス、プロキシ設定、履歴セッションのインポートを設定します。"],
+  "查看当前版本并检查或安装 Naro 更新。": ["View the current version and check for or install Naro updates.", "現在のバージョンを確認し、Naro のアップデートをチェックまたはインストールします。"],
+  "搜索设置": ["Search settings", "設定を検索"],
+  "找到 {count} 项相关设置": ["{count} matching settings", "{count} 件の一致する設定"],
+  "未找到匹配的设置项。": ["No matching settings found.", "一致する設定項目が見つかりません。"],
+  "切换 Naro 桌面端显示语言。": ["Change the display language of the Naro desktop app.", "Naro デスクトップアプリの表示言語を切り替えます。"],
+  "配置新建会话时默认使用的 AI 引擎。": ["Choose the default AI engine for new sessions.", "新しいセッションでデフォルト使用する AI エンジンを設定します。"],
+  "按引擎配置新建会话的默认模型与思考强度。": ["Configure default models and reasoning effort per engine for new sessions.", "エンジンごとに新しいセッションのデフォルトモデルと思考強度を設定します。"],
+  "切换思考强度的颜色或文字显示方式。": ["Choose between color or text indicators for reasoning effort.", "思考強度の表示を色またはテキストで切り替えます。"],
+  "查看当前登录方式、数据与隐私说明，或退出登录与删除账号。": ["View sign-in status and privacy details, or sign out and delete your account.", "ログイン方法やデータ・プライバシー説明を確認し、ログアウトやアカウント削除を行います。"]
 }

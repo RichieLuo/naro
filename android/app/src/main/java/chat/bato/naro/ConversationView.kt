@@ -369,7 +369,7 @@ fun ConversationScreen(
             }
         }
         val closed = panel.isBlank() && sheet.isBlank() && gallery == null
-        SessionReadReceipt(api, state, visible && closed && atBottom && !list.isScrollInProgress)
+        SessionReadReceipt(api, state, visible && closed)
         fun show(value: String) {
             focus.clearFocus()
             panel = ""
@@ -718,19 +718,7 @@ fun ConversationScreen(
                     if (state.catalog.rows("permission_modes").isNotEmpty()) {
                         val mode =
                             state.permission.ifBlank { state.catalog.s("default_permission_mode") }
-                        val icon =
-                            when (mode) {
-                                "",
-                                "request-approval",
-                                "manual",
-                                "default" -> "lock"
-                                "full-access",
-                                "bypassPermissions",
-                                "turbo" -> "unlock"
-                                "approve-for-me",
-                                "auto" -> "shield"
-                                else -> "permissions"
-                            }
+                        val icon = permissionModeIcon(mode)
                         ChatGlyph(
                             icon,
                             tr("权限"),

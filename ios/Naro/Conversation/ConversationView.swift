@@ -501,9 +501,8 @@ struct ConversationView: View {
     }
 
     private func addImage(_ source: Data, name: String?) async {
-        let ext = UIImage.naroImageExtension(source)
         let prepared = await Task.detached(priority: .userInitiated) {
-            ConversationAttachmentImage.prepare(source, originalExtension: ext)
+            ConversationAttachmentImage.prepare(source)
         }.value
         guard !Task.isCancelled else { return }
         guard model.draft.images.count < 4 else {
@@ -511,16 +510,11 @@ struct ConversationView: View {
             return
         }
         guard let (data, format) = prepared, UIImage(data: data) != nil else {
-            model.notice = "请选择 PNG、JPEG、GIF 或 WebP 图片。"
+            model.notice = source.count >= ConversationAttachmentImage.uploadLimit
+                ? ConversationAttachmentImage.compressionFailed : "请选择 PNG、JPEG、GIF 或 WebP 图片。"
             return
         }
-        guard model.draft.images.reduce(data.count, { $0 + $1.data.count }) <= 12 * 1024 * 1024 else {
-            model.notice = "图片总大小不能超过 12 MiB。"
-            return
-        }
-        let stem = name.map { ($0 as NSString).deletingPathExtension } ?? "image"
-        let acceptedName = format == ext ? name ?? "image.\(format)" : "\(stem).\(format)"
-        model.draft.images.append(ConversationImage(name: acceptedName, data: data))
+        model.draft.images.append(ConversationImage(name: name ?? "image.\(format)", data: data))
         model.notice = ""
     }
 }
@@ -693,63 +687,61 @@ private struct ConversationTranscriptView: View {
 
         ScrollViewReader { reader in
             ScrollView {
-                VStack(spacing: 0) {
-                    LazyVStack(alignment: .leading, spacing: 17) {
-                        if transcriptIsEmpty && !loadingTranscript {
-                            emptyTranscript(viewportHeight: emptyViewportHeight)
-                        }
-                        ForEach(rows) { row in
-                            ConversationHistoryRowView(
-                                client: client,
-                                row: row,
-                                searchTerm: highlight(for: row.entry),
-                                unavailableReferences: row.entry["conversation_references"].array.isEmpty ? [] : unavailableReferences,
-                                onReference: onReference,
-                                findAgent: { ConversationAgent.find($0, in: model) },
-                                onAgentActivity: onAgentActivity,
-                                onImage: onImage,
-                                onFile: onFile
-                            )
-                            .equatable()
-                            .id(row.id)
-                        }
-                        if !model.historyWarning.isEmpty {
-                            Text(language(model.historyWarning))
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                                .textSelection(.enabled)
-                        }
-                        ConversationLiveSection(
+                LazyVStack(alignment: .leading, spacing: 17) {
+                    if transcriptIsEmpty && !loadingTranscript {
+                        emptyTranscript(viewportHeight: emptyViewportHeight)
+                    }
+                    ForEach(rows) { row in
+                        ConversationHistoryRowView(
                             client: client,
-                            model: model,
-                            pendingBehavior: pendingBehavior,
-                            unavailableReferences: unavailableReferences,
-                            reviewedFailure: reviewedFailure,
-                            completionWithoutHistory: completionWithoutHistory,
-                            shownFailureRunID: $shownFailureRunID,
-                            shownCompletionRunID: $shownCompletionRunID,
-                            onEditOutgoing: onEditOutgoing,
+                            row: row,
+                            searchTerm: highlight(for: row.entry),
+                            unavailableReferences: row.entry["conversation_references"].array.isEmpty ? [] : unavailableReferences,
                             onReference: onReference,
+                            findAgent: { ConversationAgent.find($0, in: model) },
                             onAgentActivity: onAgentActivity,
                             onImage: onImage,
-                            onFile: onFile,
-                            onOpenQuestion: onOpenQuestion,
-                            onOpenApproval: onOpenApproval,
-                            onWithdrawFocused: onWithdrawFocused
+                            onFile: onFile
                         )
+                        .equatable()
+                        .id(row.id)
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 12)
-                    .padding(.bottom, 17)
-                    .frame(maxWidth: 760)
-                    .frame(maxWidth: .infinity)
-
+                    if !model.historyWarning.isEmpty {
+                        Text(language(model.historyWarning))
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
+                    ConversationLiveSection(
+                        client: client,
+                        model: model,
+                        pendingBehavior: pendingBehavior,
+                        unavailableReferences: unavailableReferences,
+                        reviewedFailure: reviewedFailure,
+                        completionWithoutHistory: completionWithoutHistory,
+                        shownFailureRunID: $shownFailureRunID,
+                        shownCompletionRunID: $shownCompletionRunID,
+                        onEditOutgoing: onEditOutgoing,
+                        onReference: onReference,
+                        onAgentActivity: onAgentActivity,
+                        onImage: onImage,
+                        onFile: onFile,
+                        onOpenQuestion: onOpenQuestion,
+                        onOpenApproval: onOpenApproval,
+                        onWithdrawFocused: onWithdrawFocused
+                    )
+                    // Keep the bottom sentinel inside the LazyVStack so scrollTo realizes
+                    // tail rows instead of jumping past the lazy container to an empty viewport.
                     Color.clear
                         .frame(maxWidth: .infinity)
                         .frame(height: 14)
                         .id("conversation-bottom")
                         .modifier(LegacyBottomAnchorReporter())
                 }
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .frame(maxWidth: 760)
+                .frame(maxWidth: .infinity)
                 .modifier(LegacyContentHeightReporter(scrollController: scrollController))
                 .background {
                     ConversationSidebarSwipe(
@@ -1625,6 +1617,7 @@ private struct ConversationComposerBar: View {
                 .frame(width: 36, height: 44)
                 .contentShape(Rectangle())
         }
+        .menuOrder(.fixed)
         .accessibilityLabel(language("附件与会话配置", "Attachments and setup", "添付ファイルと設定"))
         .accessibilityIdentifier("conversation.attach")
     }
@@ -1870,7 +1863,7 @@ private struct ConversationSideEffectsObserver: View {
     let onSession: (JSON) -> Void
 
     private var attentionToRead: SessionAttention.Receipt? {
-        guard canReadAttention, scenePhase == .active, client.online, scrollUI.canReadAttention,
+        guard canReadAttention, scenePhase == .active, client.online,
               activeSheet == nil, !imagePreviewActive, !choosePhotos, !chooseFiles else { return nil }
         var current = target
         current.provider = model.destination.provider
@@ -1938,7 +1931,7 @@ private struct ConversationSideEffectsObserver: View {
                 read.reply = nil
             } else if let reply = receipt.reply, shownCompletionRunID != reply {
                 switch await model.displayCompletedReply(reply) {
-                case .displayed: break
+                case .displayed: shownCompletionRunID = reply
                 case .expiredUnbound:
                     completionWithoutHistory = reply
                     return
@@ -1946,14 +1939,11 @@ private struct ConversationSideEffectsObserver: View {
                 }
             }
             guard !Task.isCancelled, visibleAttention == receipt else { return }
-            if !read.payload.isEmpty, scrollUI.isLatestVisible {
+            if !read.payload.isEmpty {
                 // The reader may reopen the sidebar after the content has appeared.
                 let acknowledged = read
                 let acknowledgement = Task { await inventory.acknowledge(acknowledged) }
                 if await acknowledgement.value { return }
-            } else if !scrollUI.isLatestVisible {
-                try? await Task.sleep(for: .milliseconds(100))
-                continue
             }
             try? await Task.sleep(for: .seconds(2))
         }
@@ -2155,9 +2145,11 @@ private struct ConversationScrollAnchor: ViewModifier {
     func body(content: Content) -> some View {
         if #available(iOS 18, *) {
             content
-                // ScrollViewReader is the sole owner of following. Changing a
-                // system size-change anchor while dragging fights its corrections.
-                .defaultScrollAnchor(nil, for: .sizeChanges)
+                // Start long transcripts from the bottom so LazyVStack realizes tail rows
+                // first, while keeping short threads at the top, preserving the reader's
+                // viewport offset on size changes, and letting ScrollViewReader own following.
+                .defaultScrollAnchor(.bottom, for: .initialOffset)
+                .defaultScrollAnchor(.top, for: .sizeChanges)
                 .defaultScrollAnchor(.top, for: .alignment)
         } else {
             content
@@ -2224,13 +2216,16 @@ private struct ConversationUserScrollTracker: ViewModifier {
         if #available(iOS 18, *) {
             content
                 .onScrollGeometryChange(for: CoarseGeometry.self) { geometry in
-                    let visibleHeight = max(0, geometry.containerSize.height - geometry.contentInsets.top - geometry.contentInsets.bottom)
-                    let maxOffset = geometry.contentSize.height + geometry.contentInsets.bottom - geometry.containerSize.height
-                    let distance = maxOffset - geometry.contentOffset.y
+                    let metrics = ConversationScrollState.metrics(
+                        contentHeight: geometry.contentSize.height,
+                        viewportHeight: geometry.containerSize.height,
+                        insetTop: geometry.contentInsets.top,
+                        offsetY: geometry.contentOffset.y
+                    )
                     return CoarseGeometry(
-                        nearBottom: distance <= ConversationScrollState.bottomTolerance,
-                        needsFollowSnap: distance > 1,
-                        isScrollable: geometry.contentSize.height > visibleHeight,
+                        nearBottom: metrics.nearBottom,
+                        needsFollowSnap: metrics.needsFollowSnap,
+                        isScrollable: metrics.isScrollable,
                         contentHeight: Int(geometry.contentSize.height.rounded())
                     )
                 } action: { _, next in
@@ -2249,9 +2244,16 @@ private struct ConversationUserScrollTracker: ViewModifier {
                         // an arbitrary threshold. Keep it paused during inertia.
                         scrollController.beginInteraction(offset: geometry.contentOffset.y)
                     case .idle:
-                        let maxOffset = geometry.contentSize.height + geometry.contentInsets.bottom - geometry.containerSize.height
-                        let distance = maxOffset - geometry.contentOffset.y
-                        scrollController.endInteraction(offset: geometry.contentOffset.y, distanceFromBottom: Double(distance))
+                        let metrics = ConversationScrollState.metrics(
+                            contentHeight: geometry.contentSize.height,
+                            viewportHeight: geometry.containerSize.height,
+                            insetTop: geometry.contentInsets.top,
+                            offsetY: geometry.contentOffset.y
+                        )
+                        scrollController.endInteraction(
+                            offset: geometry.contentOffset.y,
+                            distanceFromBottom: metrics.distanceFromBottom
+                        )
                     default:
                         break
                     }
@@ -2307,18 +2309,6 @@ private struct FallbackBottomReturnObserver: View {
 
 extension JSON {
     fileprivate var chatID: String { self["id"].string }
-}
-
-private extension UIImage {
-    static func naroImageExtension(_ data: Data) -> String? {
-        let header = [UInt8](data.prefix(12))
-        if header.starts(with: [137, 80, 78, 71, 13, 10, 26, 10]) { return "png" }
-        if header.starts(with: [255, 216, 255]) { return "jpg" }
-        if header.starts(with: [71, 73, 70, 56]) { return "gif" }
-        if header.count == 12, header.starts(with: [82, 73, 70, 70]),
-           Array(header.suffix(4)) == [87, 69, 66, 80] { return "webp" }
-        return nil
-    }
 }
 
 private struct ComposerEffortWave: View {

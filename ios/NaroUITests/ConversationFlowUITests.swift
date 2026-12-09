@@ -890,6 +890,47 @@ final class ConversationFlowUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Review complete."].firstMatch.isHittable)
     }
 
+    func testTallFirstTurnOpensVisibleWithoutScrolling() async throws {
+        let device: Device
+        do { device = try await control("history/fixture") }
+        catch { throw XCTSkip("Start the local fixture with ios/tests/run-smoke.mjs") }
+        let _: Empty = try await control("history/tall-turn/enable", method: "POST")
+        addTeardownBlock {
+            let _: Empty = try await self.control("history/tall-turn/disable", method: "POST")
+        }
+        let app = XCUIApplication()
+        app.launchArguments = ["-naro.ios.language", "zh-CN", "-naro.ios.selected-device", "unpaired"]
+        app.launchEnvironment["NARO_UI_TEST_LOOPBACK_PAIRING"] = device.address + "#pair=" + device.code
+        app.launch()
+        XCTAssertTrue(app.buttons["home.sessions"].waitForExistence(timeout: 10))
+
+        app.buttons["home.sessions"].tap()
+        let tall = app.buttons["sessions.row.conv:tall-turn"]
+        XCTAssertTrue(tall.waitForExistence(timeout: 8))
+        tall.tap()
+
+        let tail = app.staticTexts["Tail reply visible immediately"].firstMatch
+        await fulfillment(of: [XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "hittable == true"), object: tail
+        )], timeout: 10)
+        XCTAssertFalse(app.buttons["滚动到底部"].exists)
+
+        // Switch away and reopen to ensure cached/reused transcripts also land on visible tail content.
+        app.buttons["home.sessions"].tap()
+        let other = app.buttons["sessions.row.conv:tall-turn-alt"]
+        XCTAssertTrue(other.waitForExistence(timeout: 8))
+        other.tap()
+        XCTAssertTrue(app.staticTexts["Short reply"].firstMatch.waitForExistence(timeout: 8))
+
+        app.buttons["home.sessions"].tap()
+        XCTAssertTrue(tall.waitForExistence(timeout: 8))
+        tall.tap()
+        await fulfillment(of: [XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "hittable == true"), object: tail
+        )], timeout: 10)
+        XCTAssertFalse(app.buttons["滚动到底部"].exists)
+    }
+
     func testRunningThinkingFollowsNewContentOnlyAtTheBottom() async throws {
         let device: Device
         do { device = try await control("history/fixture") }
@@ -944,6 +985,100 @@ final class ConversationFlowUITests: XCTestCase {
         XCTAssertTrue(panel.waitForNonExistence(timeout: 3))
         header.tap()
         await expectBottom(60)
+    }
+
+    func testExpandingTailCommandWorkPanelKeepsScrollPosition() async throws {
+        let device: Device
+        do { device = try await control("history/fixture") }
+        catch { throw XCTSkip("Start the local fixture with ios/tests/run-smoke.mjs") }
+        let _: Empty = try await control("history/tail-commands/enable", method: "POST")
+        addTeardownBlock {
+            let _: Empty = try await self.control("history/tail-commands/disable", method: "POST")
+        }
+        let app = XCUIApplication()
+        app.launchArguments = ["-naro.ios.language", "zh-CN", "-naro.ios.selected-device", "unpaired"]
+        app.launchEnvironment["NARO_UI_TEST_LOOPBACK_PAIRING"] = device.address + "#pair=" + device.code
+        app.launch()
+        XCTAssertTrue(app.buttons["home.sessions"].waitForExistence(timeout: 10))
+        app.buttons["home.sessions"].tap()
+        let session = app.buttons["sessions.row.conv:tail-commands"]
+        XCTAssertTrue(session.waitForExistence(timeout: 8))
+        session.tap()
+
+        let transcript = app.scrollViews["conversation.transcript"]
+        let tailText = transcript.staticTexts["下载 Naro 构建 57"].firstMatch
+        await fulfillment(of: [XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == true"), object: tailText)], timeout: 10)
+
+        let buttons = transcript.buttons.matching(NSPredicate(format: "label CONTAINS %@", "运行了命令"))
+        let count = buttons.count
+        XCTAssertGreaterThanOrEqual(count, 2)
+        let lastButton = buttons.element(boundBy: count - 1)
+        XCTAssertTrue(lastButton.isHittable)
+        let beforeY = lastButton.frame.minY
+        capture("tail-command-before-expand", in: app)
+        lastButton.tap()
+        let tailCommand = transcript.staticTexts["xcodebuild -scheme Naro build 57"].firstMatch
+        XCTAssertTrue(tailCommand.waitForExistence(timeout: 4))
+        try await Task.sleep(for: .milliseconds(500))
+        capture("tail-command-after-expand", in: app)
+        XCTAssertTrue(tailCommand.isHittable, "Expanded tail command must be visible")
+        XCTAssertTrue(tailText.isHittable, "Tail reply must stay visible")
+        XCTAssertFalse(transcript.staticTexts["下载 Naro 构建 55"].isHittable,
+            "Expanding tail command panel must not jump up to earlier turns")
+        let expandedTailButton = transcript.buttons.matching(NSPredicate(format: "label CONTAINS %@", "运行了命令")).allElementsBoundByIndex.last
+        let afterY = try XCTUnwrap(expandedTailButton).frame.minY
+        XCTAssertLessThanOrEqual(afterY, beforeY + 4, "Tail command header must not jump downward: beforeY=\(beforeY), afterY=\(afterY)")
+        XCTAssertLessThanOrEqual(beforeY - afterY, 80, "Tail command header jumped too far up: beforeY=\(beforeY), afterY=\(afterY)")
+
+        // Scroll up slightly so followLatest is paused, then expand an earlier panel in place.
+        transcript.swipeDown(velocity: .slow)
+        XCTAssertTrue(app.buttons["滚动到底部"].waitForExistence(timeout: 5))
+        let midButton = transcript.buttons.matching(NSPredicate(format: "label CONTAINS %@", "运行了命令")).allElementsBoundByIndex.first {
+            $0.isHittable && $0.frame.minY > 150 && $0.frame.maxY < 450
+        }
+        let targetButton = try XCTUnwrap(midButton, "Expected a collapsed command panel in upper viewport")
+        let midBeforeY = targetButton.frame.minY
+        targetButton.tap()
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertLessThanOrEqual(abs(targetButton.frame.minY - midBeforeY), 4,
+            "Expanding while scrolled up must keep header pinned: beforeY=\(midBeforeY), afterY=\(targetButton.frame.minY)")
+    }
+
+    func testShortRunningExpandedWorkDoesNotOscillate() async throws {
+        let device: Device
+        do { device = try await control("history/fixture") }
+        catch { throw XCTSkip("Start the local fixture with ios/tests/run-smoke.mjs") }
+        let run: Run = try await control("run/short-oscillation", method: "POST")
+        addTeardownBlock {
+            let _: Empty = try await self.control("run/short-oscillation/clear", method: "POST")
+        }
+        let app = XCUIApplication()
+        app.launchArguments = ["-naro.ios.language", "zh-CN", "-naro.ios.selected-device", "unpaired"]
+        app.launchEnvironment["NARO_UI_TEST_LOOPBACK_PAIRING"] = device.address + "#pair=" + device.code
+        app.launch()
+        XCTAssertTrue(app.buttons["home.sessions"].waitForExistence(timeout: 10))
+        app.buttons["home.sessions"].tap()
+        let session = showSessionRow(run, in: app)
+        XCTAssertTrue(session.waitForExistence(timeout: 8))
+        session.tap()
+
+        let header = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "正在思考")).firstMatch
+        XCTAssertTrue(header.waitForExistence(timeout: 8))
+        header.tap()
+        let panel = app.scrollViews["conversation.workSteps"]
+        XCTAssertTrue(panel.waitForExistence(timeout: 5))
+        panel.swipeDown(velocity: .slow)
+        try await Task.sleep(for: .milliseconds(400))
+
+        var samples: [CGFloat] = []
+        for _ in 0..<14 {
+            samples.append(header.frame.minY)
+            try await Task.sleep(for: .milliseconds(400))
+        }
+        let spread = (samples.max() ?? 0) - (samples.min() ?? 0)
+        capture("short-running-expanded-after", in: app)
+        XCTAssertLessThanOrEqual(spread, 2, "Short running conversation header oscillated vertically: \(samples)")
+        XCTAssertFalse(app.buttons["滚动到底部"].exists, "Short running conversation must not show jump-to-latest")
     }
 
     func testLongHistoryOpensAtLatestAndRespectsManualScroll() async throws {

@@ -732,7 +732,7 @@ private struct WorkCommandRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Button {
-                withAnimation(.easeOut(duration: 0.15)) { open.toggle() }
+                open.toggle()
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: edit ? "pencil" : "terminal").font(.caption).foregroundStyle(tint)
@@ -746,6 +746,7 @@ private struct WorkCommandRow: View {
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(palette.muted)
                         .rotationEffect(.degrees(open ? 180 : 0))
+                        .animation(.easeOut(duration: 0.15), value: open)
                 }
                 .contentShape(Rectangle())
             }
@@ -789,12 +790,13 @@ private struct WorkStepsPanel<Content: View>: View {
         let palette = NaroWorkspacePalette(colorScheme)
         VStack(alignment: .leading, spacing: 4) {
             Button {
-                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) { expanded.toggle() }
+                expanded.toggle()
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "arrowtriangle.right.fill")
                         .font(.system(size: 8, weight: .semibold))
                         .rotationEffect(.degrees(expanded ? 90 : 0))
+                        .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: expanded)
                         .accessibilityHidden(true)
                     if running {
                         ProgressView().controlSize(.mini).accessibilityHidden(true)

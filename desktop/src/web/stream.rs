@@ -11,7 +11,10 @@ use axum::{
 };
 use futures_util::stream::unfold;
 use serde::Serialize;
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::sync::watch;
 
 struct RunStream {
@@ -23,6 +26,18 @@ struct RunStream {
     previous: Option<RunRevision>,
     text: String,
     finished: bool,
+    last_snapshot: Option<Instant>,
+    last_snapshot_bytes: usize,
+}
+
+fn streaming_snapshot_interval(bytes: usize) -> Duration {
+    if bytes >= 128 * 1024 {
+        Duration::from_millis(500)
+    } else if bytes >= 32 * 1024 {
+        Duration::from_millis(350)
+    } else {
+        Duration::from_millis(250)
+    }
 }
 
 #[derive(Serialize)]
@@ -66,6 +81,8 @@ pub(super) async fn events(
             previous: None,
             text: String::new(),
             finished: false,
+            last_snapshot: None,
+            last_snapshot_bytes: 0,
         },
         |mut stream| async move {
             let event = stream.next().await?;
@@ -107,12 +124,41 @@ impl RunStream {
             if self.is_revoked() {
                 return None;
             }
-            // Group fragments that arrive within the same short burst.
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(25)) => {}
-                rev = self.revocation.changed() => {
-                    if rev.is_err() || self.is_revoked() {
-                        return None;
+            // Group fragments that arrive within the same short burst. In-place
+            // thinking-step appends trigger full snapshots, so coalesce them more
+            // aggressively while still waking immediately on any urgent change.
+            let current = *self.changes.borrow_and_update();
+            if current.structure != previous.structure && current.urgent == previous.urgent {
+                let interval = streaming_snapshot_interval(self.last_snapshot_bytes);
+                let wait = self
+                    .last_snapshot
+                    .map_or(Duration::from_millis(25), |sent| {
+                        interval.saturating_sub(sent.elapsed())
+                    })
+                    .max(Duration::from_millis(25));
+                let deadline = tokio::time::Instant::now() + wait;
+                loop {
+                    tokio::select! {
+                        _ = tokio::time::sleep_until(deadline) => break,
+                        changed = self.changes.changed() => {
+                            if changed.is_err() || self.changes.borrow_and_update().urgent != previous.urgent {
+                                break;
+                            }
+                        }
+                        rev = self.revocation.changed() => {
+                            if rev.is_err() || self.is_revoked() {
+                                return None;
+                            }
+                        }
+                    }
+                }
+            } else {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                    rev = self.revocation.changed() => {
+                        if rev.is_err() || self.is_revoked() {
+                            return None;
+                        }
                     }
                 }
             }
@@ -144,12 +190,40 @@ impl RunStream {
         }
         let web = self.web.clone();
         let run = self.run.clone();
-        tokio::task::spawn_blocking(move || {
-            Event::default()
-                .event("snapshot")
-                .json_data(live_snapshot(&web, run.cwd(), snapshot))
+        let encoded = tokio::task::spawn_blocking(move || {
+            serde_json::to_string(&live_snapshot(&web, run.cwd(), snapshot))
         })
         .await
-        .ok()
+        .ok()?;
+        match encoded {
+            Ok(json) => {
+                self.last_snapshot = Some(Instant::now());
+                self.last_snapshot_bytes = json.len();
+                Some(Ok(Event::default().event("snapshot").data(json)))
+            }
+            Err(error) => Some(Err(axum::Error::new(error))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_snapshot_interval_scales_with_payload_size() {
+        assert_eq!(streaming_snapshot_interval(0), Duration::from_millis(250));
+        assert_eq!(
+            streaming_snapshot_interval(32 * 1024 - 1),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            streaming_snapshot_interval(32 * 1024),
+            Duration::from_millis(350)
+        );
+        assert_eq!(
+            streaming_snapshot_interval(128 * 1024),
+            Duration::from_millis(500)
+        );
     }
 }

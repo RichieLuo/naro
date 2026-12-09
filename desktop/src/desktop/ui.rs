@@ -422,18 +422,35 @@ impl Desktop {
             #[cfg(target_os = "windows")]
             title_bar: self.windows_title_bar.clone(),
         };
+        if ctx.input_mut(|input| {
+            input.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)
+        }) {
+            if self.settings_page.is_some() {
+                let has_child_modal = self.privacy_dialog
+                    || self.cli_import.is_some()
+                    || self
+                        .settings_page
+                        .as_ref()
+                        .is_some_and(|page| page.routing_import.is_some());
+                if !has_child_modal {
+                    self.settings_page = None;
+                }
+            } else {
+                self.open_settings();
+                ctx.memory_mut(|memory| memory.stop_text_input());
+            }
+        }
         if self.settings_page.is_some() {
             self.chat_menu.hide(ctx);
             self.files.hide_menu(ctx);
-            self.settings(ctx, &header);
-            self.paint_cli_import_dialog(ctx);
-            self.paint_in_app_notifications(ctx);
-            return;
         }
         if self.scheduled_tasks.open {
             self.chat_menu.hide(ctx);
             self.files.hide_menu(ctx);
             self.paint_scheduler_page(ctx, &header);
+            self.settings(ctx);
+            self.privacy_modal(ctx);
+            self.paint_cli_import_dialog(ctx);
             self.paint_in_app_notifications(ctx);
             return;
         }
@@ -524,6 +541,7 @@ impl Desktop {
         );
         self.paint_agent_inspection(ctx);
         self.devices(ctx);
+        self.settings(ctx);
         self.privacy_modal(ctx);
         self.pending_pairing_modal(ctx);
         if self.quota_dialog {
@@ -554,7 +572,7 @@ impl Desktop {
                 self.attachment_picker = None;
             }
         }
-        if conversation_visible {
+        if conversation_visible && self.settings_page.is_none() {
             self.acknowledge_visible_attention(ctx);
         }
         self.paint_in_app_notifications(ctx);
@@ -725,7 +743,7 @@ impl Desktop {
         let welcome_offset = (ui.available_height() * 0.375 - 51.).max(0.);
         self.chat_menu.begin(ui);
         let reset_scroll = std::mem::take(&mut self.view.reset_chat_scroll);
-        let chat = show_chat_scroll(
+        let _chat = show_chat_scroll(
             ui,
             self.epoch,
             reset_scroll,
@@ -758,8 +776,10 @@ impl Desktop {
                 .map_or_else(|| self.folder.clone(), |session| session.cwd.clone());
             self.files.open(ctx, path, &cwd);
         }
+        // The conversation is "visible" once its transcript is rendered; acknowledging
+        // unread replies must not require the scroll view to sit exactly at the bottom,
+        // otherwise opening a session and scrolling up leaves the unread dot in place.
         !empty
-            && chat.content_size.y - chat.state.offset.y - chat.inner_rect.height() <= 24.
     }
 
     fn routing_pane(&self, ui: &mut Ui) {

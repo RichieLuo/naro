@@ -2,10 +2,15 @@ package chat.bato.naro
 
 import android.content.Context
 import android.content.ContextWrapper
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.util.Base64
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -13,6 +18,7 @@ import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
+import kotlin.random.Random
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -659,6 +665,52 @@ class ConversationContractTest {
                     assertEquals("photo.png", attempts[1].rows("images").single().s("name"))
                 }
             }
+    }
+
+    @Test
+    fun largeImageUploadIsBoundedOnSendAndRetry(): Unit = runBlocking {
+        val random = Random(132)
+        val pixels = IntArray(1400 * 900) { 0xb0000000.toInt() or random.nextInt(0x1000000) }
+        val bitmap = Bitmap.createBitmap(pixels, 1400, 900, Bitmap.Config.ARGB_8888)
+        val source = ByteArrayOutputStream()
+        assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, source))
+        bitmap.recycle()
+        val bytes = source.toByteArray()
+        assertTrue(bytes.size > 1_000_000)
+        val attempts = mutableListOf<JSONObject>()
+        ChatFixture { path, body ->
+            when (path) {
+                "/api/permissions/codex" -> Reply(data = JSONObject.NULL)
+                "/api/runs" -> {
+                    attempts += body
+                    if (attempts.size == 1) Reply(400, chatJson("error" to "fixture rejection"))
+                    else Reply(data = chatJson("id" to "retry", "session_id" to "saved"))
+                }
+                else -> Reply(404)
+            }
+        }.use { host ->
+            withContext(Dispatchers.Main) {
+                val chat = host.chat(context, ConversationTarget("codex", "", "/work"))
+                chat.images += ChatImage("photo.webp", data = bytes, fileExtension = "png")
+                chat.send("queue")
+                val failed = chat.outgoing.single()
+                assertEquals("fixture rejection", failed.error)
+                assertArrayEquals(bytes, failed.draft.images.single().data)
+                chat.send("queue", failed)
+                assertEquals("saved", chat.id)
+            }
+        }
+        assertEquals(2, attempts.size)
+        for (attempt in attempts) {
+            val upload = attempt.rows("images").single()
+            assertEquals("image.png", upload.s("name"))
+            assertEquals("photo.webp", upload.s("display_name"))
+            val packed = Base64.decode(upload.s("data"), Base64.DEFAULT)
+            assertTrue(packed.size in 1 until 1_000_000)
+            val decoded = BitmapFactory.decodeByteArray(packed, 0, packed.size)
+            assertTrue(Color.alpha(decoded.getPixel(0, 0)) < 255)
+            decoded.recycle()
+        }
     }
 
     @Test

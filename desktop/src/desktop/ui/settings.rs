@@ -33,6 +33,17 @@ impl SettingsTab {
         }
     }
 
+    pub(super) fn subtitle(self) -> &'static str {
+        match self {
+            Self::General => "管理界面语言与外观主题。",
+            Self::Session => "配置默认引擎、模型、发送行为与任务路由。",
+            Self::Notifications => "管理权限审批、提问提醒与应用内气泡通知。",
+            Self::Privacy => "管理云端账号、数据说明与远程访问权限。",
+            Self::Cli => "配置本机 CLI 路径、网络代理与历史会话导入。",
+            Self::Updates => "查看当前版本并检查或安装 Naro 更新。",
+        }
+    }
+
     pub(super) fn icon(self) -> Icon {
         match self {
             Self::General => Icon::Sliders,
@@ -45,6 +56,167 @@ impl SettingsTab {
     }
 }
 
+pub(super) struct SettingsSearchEntry {
+    pub(super) tab: SettingsTab,
+    pub(super) title: &'static str,
+    pub(super) description: &'static str,
+    pub(super) keywords: &'static str,
+}
+
+const SETTINGS_SEARCH_ENTRIES: &[SettingsSearchEntry] = &[
+    SettingsSearchEntry {
+        tab: SettingsTab::General,
+        title: "界面语言",
+        description: "切换 Naro 桌面端显示语言。",
+        keywords: "language locale english chinese japanese i18n",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::General,
+        title: "外观",
+        description: "跟随当前设备的系统外观，切换后立即生效。",
+        keywords: "appearance theme dark light system color",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Session,
+        title: "默认引擎",
+        description: "配置新建会话时默认使用的 AI 引擎。",
+        keywords: "engine provider codex claude antigravity grok deepseek",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Session,
+        title: "默认模型",
+        description: "按引擎配置新建会话的默认模型与思考强度。",
+        keywords: "model reasoning effort default session",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Session,
+        title: "思考强度显示",
+        description: "切换思考强度的颜色或文字显示方式。",
+        keywords: "thinking effort display color text",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Session,
+        title: "回复期间的发送方式",
+        description: "加入队列会在当前回复结束后发送。引导会话会把消息送入正在回复的当前轮。",
+        keywords: "queue steer send mode message composer",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Session,
+        title: "任务模型路由组",
+        description: "可配置多个不同路由组，全局启用或按会话单独指定。规则修改从下一轮生效。",
+        keywords: "routing group classifier rule intent json split",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Notifications,
+        title: "启用通知",
+        description: "焦点不在触发的会话内时提醒：在 Naro 内显示右上角气泡，切出应用后发送系统通知。",
+        keywords: "notification toast alert system",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Notifications,
+        title: "需要权限审批时通知",
+        description: "会话请求执行命令、修改文件等权限审批时弹出提醒。",
+        keywords: "approval permission notify",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Notifications,
+        title: "需要回答问题时通知",
+        description: "会话提出问题并等待你回答时弹出提醒。",
+        keywords: "question prompt notify",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Notifications,
+        title: "测试通知",
+        description: "分别测试右上角应用内气泡与系统通知气泡。",
+        keywords: "test notification preview",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Privacy,
+        title: "登录与云端数据",
+        description: "查看当前登录方式、数据与隐私说明，或退出登录与删除账号。",
+        keywords: "account login cloud privacy logout delete relay",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Privacy,
+        title: "允许远程访问文件",
+        description: "允许其他设备浏览目录、搜索和预览这台电脑上的文件。",
+        keywords: "remote file access permission browse",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Privacy,
+        title: "允许远程访问 Git",
+        description: "允许其他设备查看 Git 状态和差异，并执行 Git 操作。",
+        keywords: "remote git access diff permission",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Cli,
+        title: "CLI 路径",
+        description: "打开设置时自动补全空白路径；多个结果只选第一个，可手动修改。",
+        keywords: "cli path executable binary codex claude antigravity",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Cli,
+        title: "CLI 网络代理",
+        description: "用于本机 AI CLI。留空时沿用启动环境。",
+        keywords: "proxy http https socks network",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Cli,
+        title: "从本机 CLI 导入会话",
+        description: "按需扫描 Codex、Claude Code 或 Antigravity 的本机历史并单向导入到 Naro，不会修改原生 CLI 数据。",
+        keywords: "import session history cli migrate",
+    },
+    SettingsSearchEntry {
+        tab: SettingsTab::Updates,
+        title: "软件更新",
+        description: "查看当前版本并检查或安装 Naro 更新。",
+        keywords: "update version upgrade release restart",
+    },
+];
+
+pub(super) fn settings_search_matches(
+    query: &str,
+    language: Language,
+    allow_cli_import: bool,
+) -> Vec<&'static SettingsSearchEntry> {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|part| part.to_lowercase())
+        .filter(|part| !part.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    SETTINGS_SEARCH_ENTRIES
+        .iter()
+        .filter(|entry| allow_cli_import || entry.title != "从本机 CLI 导入会话")
+        .filter(|entry| {
+            let haystack = format!(
+                "{} {} {} {} {} {} {}",
+                entry.title,
+                language.text(entry.title),
+                entry.description,
+                language.text(entry.description),
+                entry.tab.label(),
+                language.text(entry.tab.label()),
+                entry.keywords,
+            )
+            .to_lowercase();
+            tokens.iter().all(|token| haystack.contains(token))
+        })
+        .collect()
+}
+
+pub(super) fn settings_modal_layout(screen: Rect) -> (f32, f32, f32) {
+    let margin_x = if screen.width() < 560. { 24. } else { 48. };
+    let margin_y = if screen.height() < 520. { 32. } else { 56. };
+    let max_width = (screen.width() - margin_x).max(320.);
+    let max_height = (screen.height() - margin_y).max(320.);
+    let width = (screen.width() * 0.72).clamp(680., 940.).min(max_width);
+    let height = (screen.height() * 0.80).clamp(480., 700.).min(max_height);
+    let nav_width = if width < 640. { 164. } else { 204. };
+    (width, height, nav_width)
+}
 
 pub(super) fn settings_sidebar_width(ctx: &egui::Context) -> f32 {
     let max_width = sidebar_max_width(ctx);
@@ -55,42 +227,40 @@ pub(super) fn settings_sidebar_width(ctx: &egui::Context) -> f32 {
 }
 
 impl Desktop {
-    pub(super) fn settings(&mut self, ctx: &egui::Context, header: &WindowHeader) {
+    pub(super) fn settings(&mut self, ctx: &egui::Context) {
+        if self.settings_page.is_none() {
+            return;
+        }
         let palette = Palette::from_context(ctx);
         let language = self.language;
         let appearance = self.appearance;
-        let mut back = false;
-        window_header(
-            ctx,
-            "settings-header",
-            WINDOW_BUTTONS_INSET,
-            header,
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                ui.spacing_mut().item_spacing = vec2(8., 0.);
-                ui.label(
-                    RichText::new(language.text("设置"))
-                        .size(13.5)
-                        .strong()
-                        .color(palette.ink),
-                );
-                self.header_drag_area(ui);
-            },
-        );
         let scope = self.model_catalog_scope();
         let available_engines = self.available_engines();
         let model_key = self.new_session_model_key().to_owned();
-        let defaults = self.new_session_defaults.get(&model_key);
-        let mut default_engine = defaults.and_then(|defaults| defaults.engine);
-        let original_engine = default_engine;
-        let Some(page) = &mut self.settings_page else {
-            return;
-        };
-        let picker_provider = page.default_model_provider
+        let original_engine = self
+            .new_session_defaults
+            .get(&model_key)
+            .and_then(|defaults| defaults.engine);
+        let mut default_engine = original_engine;
+        let picker_provider = self
+            .settings_page
+            .as_ref()
+            .and_then(|page| page.default_model_provider)
             .or(default_engine)
             .filter(|provider| available_engines.contains(provider))
             .or_else(|| available_engines.first().copied())
             .unwrap_or(self.view.target_provider);
+        let has_update = self.updates.has_update();
+        let acct = self.gateway.remote_account();
+        let allow_cli_import = self.remote.is_none();
+        let has_child_modal = self.privacy_dialog
+            || self.cli_import.is_some()
+            || self
+                .settings_page
+                .as_ref()
+                .is_some_and(|page| page.routing_import.is_some());
+
+        let mut close_clicked = false;
         let mut model_picker = None;
         let mut save = false;
         let mut save_paths = false;
@@ -106,127 +276,329 @@ impl Desktop {
         let mut open_cli_import = false;
         let mut do_logout = false;
         let mut do_delete_account = false;
-        let has_update = self.updates.has_update();
-        egui::SidePanel::left("settings-tabs")
-            .exact_width(settings_sidebar_width(ctx))
-            .resizable(false)
-            .show_separator_line(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(palette.sidebar)
-                    .inner_margin(Margin::symmetric(12, 14)),
-            )
+
+        let (modal_width, modal_height, nav_width) = settings_modal_layout(ctx.content_rect());
+        let content_width = (modal_width - nav_width).max(1.);
+        let modal_radius: u8 = 16;
+
+        let modal = egui::Modal::new(egui::Id::new("settings modal"))
+            .frame(popup(palette, Margin::ZERO).corner_radius(modal_radius))
+            .backdrop_color(palette.backdrop)
             .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing = vec2(8., 4.);
-                let width = ui.available_width();
-                let back_btn = Button::new((
-                    Icon::Left.atom(),
-                    RichText::new(language.text("返回会话"))
-                        .size(13.)
-                        .color(palette.ink),
-                    egui::Atom::grow(),
-                ))
-                .corner_radius(8)
-                .min_size(vec2(width, 34.))
-                .frame_when_inactive(false)
-                .atom_ui(ui);
-                Icon::Left.paint_in(
-                    ui,
-                    &back_btn,
-                    if back_btn.response.hovered() {
-                        palette.accent
-                    } else {
-                        palette.muted
-                    },
-                );
-                back = back_btn.response.clicked();
-                ui.add_space(4.);
-                let (sep_rect, _) = ui.allocate_exact_size(vec2(width, 1.), egui::Sense::hover());
-                ui.painter().hline(
-                    sep_rect.x_range(),
-                    sep_rect.center().y,
-                    Stroke::new(1., palette.line),
-                );
-                ui.add_space(6.);
-                for choice in SettingsTab::ALL {
-                    let selected = page.tab == choice;
-                    let icon = choice.icon();
-                    let label = RichText::new(language.text(choice.label()))
-                        .size(13.)
-                        .color(if selected {
-                            palette.accent
-                        } else {
-                            palette.ink
-                        });
-                    let label = if selected { label.strong() } else { label };
-                    let button = ui
-                        .scope(|ui| {
-                            if selected {
-                                let inactive = &mut ui.visuals_mut().widgets.inactive;
-                                inactive.weak_bg_fill = palette.tint;
-                                inactive.bg_fill = palette.tint;
-                                inactive.bg_stroke = Stroke::new(1., palette.tint_line);
-                            }
-                            Button::new((icon.atom(), label, egui::Atom::grow()))
-                                .corner_radius(8)
-                                .min_size(vec2(width, 34.))
-                                .selected(selected)
-                                .frame_when_inactive(selected)
-                                .atom_ui(ui)
-                        })
-                        .inner;
-                    let icon_color = if selected {
-                        palette.accent
-                    } else if button.response.hovered() {
-                        palette.ink
-                    } else {
-                        palette.muted
-                    };
-                    icon.paint_in(ui, &button, icon_color);
-                    if choice == SettingsTab::Updates && has_update {
-                        ui.painter().circle_filled(
-                            button.response.rect.right_center() - vec2(12., 0.),
-                            3.,
-                            palette.accent,
+                let Some(page) = &mut self.settings_page else {
+                    return;
+                };
+                let defaults = self.new_session_defaults.get(&model_key);
+                let shell = ui.allocate_ui_with_layout(
+                    vec2(modal_width, modal_height),
+                    Layout::left_to_right(Align::Min),
+                    |ui| {
+                        ui.spacing_mut().item_spacing = vec2(0., 0.);
+
+                        // Left navigation rail (Antigravity-style settings sidebar).
+                        let nav_response = ui.allocate_ui_with_layout(
+                            vec2(nav_width, modal_height),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                egui::Frame::new()
+                                    .fill(palette.sidebar)
+                                    .corner_radius(egui::CornerRadius {
+                                        nw: modal_radius,
+                                        sw: modal_radius,
+                                        ne: 0,
+                                        se: 0,
+                                    })
+                                    .inner_margin(Margin {
+                                        left: 12,
+                                        right: 12,
+                                        top: 14,
+                                        bottom: 12,
+                                    })
+                                    .show(ui, |ui| {
+                                        let inner_width = (nav_width - 24.).max(1.);
+                                        let inner_height = (modal_height - 26.).max(1.);
+                                        ui.set_min_size(vec2(inner_width, inner_height));
+                                        ui.set_max_size(vec2(inner_width, inner_height));
+                                        ui.spacing_mut().item_spacing = vec2(6., 3.);
+
+                                        // Search settings input.
+                                        settings_search_box(
+                                            ui,
+                                            &mut page.search_query,
+                                            language,
+                                            palette,
+                                        );
+                                        ui.add_space(10.);
+
+                                        egui::Frame::new()
+                                            .inner_margin(Margin::symmetric(8, 2))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new(language.text("设置"))
+                                                        .size(11.5)
+                                                        .color(palette.muted),
+                                                );
+                                            });
+                                        ui.add_space(2.);
+
+                                        let searching = !page.search_query.trim().is_empty();
+                                        for choice in SettingsTab::ALL {
+                                            let selected = !searching && page.tab == choice;
+                                            let icon = choice.icon();
+                                            let label = RichText::new(language.text(choice.label()))
+                                                .size(13.)
+                                                .color(if selected {
+                                                    palette.accent
+                                                } else {
+                                                    palette.ink
+                                                });
+                                            let label = if selected { label.strong() } else { label };
+                                            let button = ui
+                                                .scope(|ui| {
+                                                    if selected {
+                                                        let inactive =
+                                                            &mut ui.visuals_mut().widgets.inactive;
+                                                        inactive.weak_bg_fill = palette.tint;
+                                                        inactive.bg_fill = palette.tint;
+                                                        inactive.bg_stroke =
+                                                            Stroke::new(1., palette.tint_line);
+                                                    }
+                                                    Button::new((
+                                                        icon.atom(),
+                                                        label,
+                                                        egui::Atom::grow(),
+                                                    ))
+                                                    .corner_radius(8)
+                                                    .min_size(vec2(inner_width, 32.))
+                                                    .selected(selected)
+                                                    .frame_when_inactive(selected)
+                                                    .atom_ui(ui)
+                                                })
+                                                .inner;
+                                            let icon_color = if selected {
+                                                palette.accent
+                                            } else if button.response.hovered() {
+                                                palette.ink
+                                            } else {
+                                                palette.muted
+                                            };
+                                            icon.paint_in(ui, &button, icon_color);
+                                            if choice == SettingsTab::Updates && has_update {
+                                                ui.painter().circle_filled(
+                                                    button.response.rect.right_center()
+                                                        - vec2(12., 0.),
+                                                    3.,
+                                                    palette.accent,
+                                                );
+                                            }
+                                            if button.response.clicked() {
+                                                page.tab = choice;
+                                                page.search_query.clear();
+                                            }
+                                        }
+
+                                        // Bottom-aligned version & account footer.
+                                        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                                            ui.spacing_mut().item_spacing = vec2(6., 4.);
+                                            egui::Frame::new()
+                                                .inner_margin(Margin::symmetric(8, 2))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "Naro v{}",
+                                                            crate::update::CURRENT_VERSION
+                                                        ))
+                                                        .size(11.5)
+                                                        .color(palette.muted),
+                                                    );
+                                                });
+                                            if let Some(acct) = &acct {
+                                                let provider_name =
+                                                    super::account::provider_display_name(
+                                                        &acct.provider,
+                                                    );
+                                                let footer_btn = ui.add(
+                                                    Button::new((
+                                                        egui::Atom::custom(
+                                                            egui::Id::new("settings-acct-dot"),
+                                                            vec2(10., 10.),
+                                                        ),
+                                                        RichText::new(provider_name)
+                                                            .size(12.)
+                                                            .color(palette.ink),
+                                                        egui::Atom::grow(),
+                                                    ))
+                                                    .corner_radius(8)
+                                                    .min_size(vec2(inner_width, 30.))
+                                                    .frame_when_inactive(false),
+                                                );
+                                                let dot_center = egui::pos2(
+                                                    footer_btn.rect.left() + 14.,
+                                                    footer_btn.rect.center().y,
+                                                );
+                                                ui.painter().circle_filled(
+                                                    dot_center,
+                                                    3.5,
+                                                    palette.online,
+                                                );
+                                                if footer_btn.clicked() {
+                                                    page.tab = SettingsTab::Privacy;
+                                                    page.search_query.clear();
+                                                }
+                                                let (sep_rect, _) = ui.allocate_exact_size(
+                                                    vec2(inner_width, 1.),
+                                                    egui::Sense::hover(),
+                                                );
+                                                ui.painter().hline(
+                                                    sep_rect.x_range(),
+                                                    sep_rect.center().y,
+                                                    Stroke::new(1., palette.line),
+                                                );
+                                            }
+                                        });
+                                    });
+                            },
                         );
-                    }
-                    if button.response.clicked() {
-                        page.tab = choice;
-                    }
-                }
-                ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                    egui::Frame::new()
-                        .inner_margin(Margin::symmetric(8, 4))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(format!("Naro v{}", crate::update::CURRENT_VERSION))
-                                    .size(11.5)
-                                    .color(palette.muted),
-                            );
-                        });
-                });
-                let rect = ui.max_rect();
-                ui.painter().vline(
-                    rect.right() + 12. - 0.5,
-                    ui.ctx().content_rect().y_range(),
-                    Stroke::new(1., palette.line),
-                );
-            });
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(palette.canvas))
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .scroll_source(SCROLL_SOURCE)
-                    .id_salt(("settings page", page.tab))
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        egui::Frame::new()
-                            .inner_margin(Margin::symmetric(36, 26))
-                            .show(ui, |ui| {
-                                centered(ui, COLUMN, |ui| {
-                                    ui.spacing_mut().item_spacing = vec2(8., 0.);
-                                    settings_page_header(ui, language.text(page.tab.label()));
-                                        match page.tab {
+
+                        // Right content pane.
+                        let content_bg = palette.paper;
+                        ui.allocate_ui_with_layout(
+                            vec2(content_width, modal_height),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                egui::Frame::new()
+                                    .fill(content_bg)
+                                    .corner_radius(egui::CornerRadius {
+                                        nw: 0,
+                                        sw: 0,
+                                        ne: modal_radius,
+                                        se: modal_radius,
+                                    })
+                                    .show(ui, |ui| {
+                                        ui.set_min_size(vec2(content_width, modal_height));
+                                        ui.set_max_size(vec2(content_width, modal_height));
+                                        ui.spacing_mut().item_spacing = vec2(0., 0.);
+
+                                        let query = page.search_query.trim().to_owned();
+                                        let matches = if query.is_empty() {
+                                            Vec::new()
+                                        } else {
+                                            settings_search_matches(
+                                                &query,
+                                                language,
+                                                allow_cli_import,
+                                            )
+                                        };
+
+                                        // Fixed modal content header with title, subtitle, and close button.
+                                        egui::Frame::new()
+                                            .inner_margin(Margin {
+                                                left: 28,
+                                                right: 18,
+                                                top: 18,
+                                                bottom: 12,
+                                            })
+                                            .show(ui, |ui| {
+                                                ui.set_width((content_width - 46.).max(1.));
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Min),
+                                                    |ui| {
+                                                        if Icon::Close
+                                                            .button(
+                                                                ui,
+                                                                language.text("关闭"),
+                                                                palette.muted,
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            close_clicked = true;
+                                                        }
+                                                        let title_width =
+                                                            ui.available_width().max(1.);
+                                                        ui.allocate_ui_with_layout(
+                                                            vec2(title_width, 0.),
+                                                            Layout::top_down(Align::Min),
+                                                            |ui| {
+                                                                ui.set_width(title_width);
+                                                                ui.spacing_mut().item_spacing =
+                                                                    vec2(0., 4.);
+                                                                let title = if query.is_empty() {
+                                                                    language.text(page.tab.label())
+                                                                } else {
+                                                                    language.text("搜索设置")
+                                                                };
+                                                                ui.label(
+                                                                    RichText::new(title)
+                                                                        .size(19.)
+                                                                        .strong()
+                                                                        .color(palette.ink),
+                                                                );
+                                                                let subtitle = if query.is_empty() {
+                                                                    language
+                                                                        .text(page.tab.subtitle())
+                                                                        .to_owned()
+                                                                } else {
+                                                                    language.format(
+                                                                        "找到 {count} 项相关设置",
+                                                                        &[(
+                                                                            "count",
+                                                                            &matches
+                                                                                .len()
+                                                                                .to_string(),
+                                                                        )],
+                                                                    )
+                                                                };
+                                                                ui.add(
+                                                                    Label::new(
+                                                                        RichText::new(subtitle)
+                                                                            .size(12.5)
+                                                                            .color(palette.muted),
+                                                                    )
+                                                                    .wrap(),
+                                                                );
+                                                            },
+                                                        );
+                                                    },
+                                                );
+                                            });
+
+                                        // Scrollable content body constrained to remaining modal height.
+                                        let scroll_height = ui.available_height().max(1.);
+                                        egui::ScrollArea::vertical()
+                                            .scroll_source(SCROLL_SOURCE)
+                                            .id_salt((
+                                                "settings page",
+                                                page.tab,
+                                                !query.is_empty(),
+                                            ))
+                                            .max_height(scroll_height)
+                                            .auto_shrink([false, false])
+                                            .show(ui, |ui| {
+                                                egui::Frame::new()
+                                                    .inner_margin(Margin {
+                                                        left: 28,
+                                                        right: 28,
+                                                        top: 4,
+                                                        bottom: 24,
+                                                    })
+                                                    .show(ui, |ui| {
+                                                        let inner_w =
+                                                            ui.available_width().max(1.);
+                                                        ui.set_width(inner_w);
+                                                        ui.spacing_mut().item_spacing =
+                                                            vec2(8., 0.);
+                                                        if !query.is_empty() {
+                                                            if let Some(target_tab) =
+                                                                render_settings_search_results(
+                                                                    ui, &matches, language, palette,
+                                                                )
+                                                            {
+                                                                page.tab = target_tab;
+                                                                page.search_query.clear();
+                                                            }
+                                                            return;
+                                                        }
+                                                        match page.tab {
                                             SettingsTab::General => {
                                                 settings_card(ui, |ui| {
                                                     settings_row(
@@ -976,7 +1348,6 @@ impl Desktop {
                                                 }
                                             }
                                             SettingsTab::Privacy => {
-                                                let acct = self.gateway.remote_account();
                                                 settings_section(
                                                     ui,
                                                     language.text("登录与云端数据"),
@@ -1391,11 +1762,33 @@ impl Desktop {
                                                 });
                                             }
                                         }
-                                    },
-                                );
-                            });
-                    });
+                                                    });
+                                            });
+                                    });
+                            },
+                        );
+
+                        // Vertical divider between left rail and content pane.
+                        let divider_x = nav_response.response.rect.right() - 0.5;
+                        ui.painter().vline(
+                            divider_x,
+                            nav_response.response.rect.y_range(),
+                            Stroke::new(1., palette.line),
+                        );
+                    },
+                );
+
+                // Crisp outer border over both panes.
+                ui.painter().rect_stroke(
+                    shell.response.rect,
+                    modal_radius,
+                    Stroke::new(1., palette.line),
+                    StrokeKind::Inside,
+                );
             });
+
+        let close_settings = close_clicked || (!has_child_modal && modal.should_close());
+
         if default_engine != original_engine {
             self.new_session_defaults.entry(model_key.clone()).or_default().engine = default_engine;
         }
@@ -1466,8 +1859,9 @@ impl Desktop {
         if self.appearance != appearance {
             self.appearance.apply(ctx);
         }
-        if back {
+        if close_settings {
             self.settings_page = None;
+            ctx.request_repaint();
         } else if restart {
             self.restart_for_update(ctx);
         } else if import_routing_group {
@@ -1507,6 +1901,169 @@ impl Desktop {
         }
     }
 
+}
+
+fn settings_search_box(
+    ui: &mut Ui,
+    query: &mut String,
+    language: Language,
+    palette: Palette,
+) {
+    let id = ui.make_persistent_id("settings search input");
+    let focused = ui.ctx().memory(|memory| memory.has_focus(id));
+    if focused
+        && !query.is_empty()
+        && ui
+            .ctx()
+            .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        query.clear();
+    }
+    let fill = if ui.visuals().dark_mode {
+        palette.soft
+    } else {
+        Color32::from_rgb(233, 238, 246)
+    };
+    let stroke = if focused {
+        Stroke::new(1.2, palette.accent)
+    } else {
+        Stroke::new(1., palette.line)
+    };
+    let width = ui.available_width().max(1.);
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(9)
+        .inner_margin(Margin::symmetric(9, 4))
+        .show(ui, |ui| {
+            ui.set_width((width - 18.).max(1.));
+            ui.set_min_height(22.);
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.;
+                let (icon_rect, _) =
+                    ui.allocate_exact_size(vec2(14., 14.), egui::Sense::hover());
+                Icon::Search.paint(ui.painter(), icon_rect.center(), palette.muted);
+                let has_text = !query.is_empty();
+                let clear_space = if has_text { 20. } else { 0. };
+                let edit_width = (ui.available_width() - clear_space).max(1.);
+                input::text_edit(
+                    ui,
+                    TextEdit::singleline(query)
+                        .id(id)
+                        .font(FontId::proportional(12.5))
+                        .desired_width(edit_width)
+                        .frame(false)
+                        .hint_text(input::hint_text(language.text("搜索设置"))),
+                    false,
+                );
+                if has_text {
+                    let clear = ui
+                        .add(
+                            Button::new(RichText::new("×").size(13.).color(palette.muted))
+                                .frame_when_inactive(false)
+                                .min_size(vec2(16., 16.)),
+                        )
+                        .on_hover_text(language.text("清空搜索"));
+                    if clear.clicked() {
+                        query.clear();
+                    }
+                }
+            });
+        });
+}
+
+fn render_settings_search_results(
+    ui: &mut Ui,
+    matches: &[&SettingsSearchEntry],
+    language: Language,
+    palette: Palette,
+) -> Option<SettingsTab> {
+    if matches.is_empty() {
+        settings_card(ui, |ui| {
+            egui::Frame::new()
+                .inner_margin(Margin::symmetric(0, 20))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(language.text("未找到匹配的设置项。"))
+                            .size(13.)
+                            .color(palette.muted),
+                    );
+                });
+        });
+        return None;
+    }
+    let mut selected = None;
+    settings_card(ui, |ui| {
+        for (index, entry) in matches.iter().enumerate() {
+            if index > 0 {
+                settings_divider(ui);
+            }
+            let width = ui.available_width().max(1.);
+            let row = egui::Frame::new()
+                .inner_margin(Margin::symmetric(0, 11))
+                .show(ui, |ui| {
+                    ui.set_width(width);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        egui::Frame::new()
+                            .fill(palette.soft)
+                            .corner_radius(7)
+                            .inner_margin(Margin::symmetric(8, 3))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(language.text(entry.tab.label()))
+                                        .size(11.5)
+                                        .color(palette.muted),
+                                );
+                            });
+                        let left_w = ui.available_width().max(1.);
+                        ui.allocate_ui_with_layout(
+                            vec2(left_w, 0.),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_width(left_w);
+                                ui.spacing_mut().item_spacing = vec2(0., 3.);
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(language.text(entry.title))
+                                            .size(13.5)
+                                            .strong()
+                                            .color(palette.ink),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(language.text(entry.description))
+                                            .size(12.)
+                                            .color(palette.muted),
+                                    )
+                                    .wrap(),
+                                );
+                            },
+                        );
+                    });
+                });
+            let click = ui
+                .interact(
+                    row.response.rect,
+                    ui.id().with(("settings-search-hit", index, entry.title)),
+                    egui::Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if click.hovered() {
+                ui.painter().rect_filled(
+                    row.response.rect.expand2(vec2(8., 0.)),
+                    8.,
+                    palette.accent.gamma_multiply(0.06),
+                );
+            }
+            if click.clicked() {
+                selected = Some(entry.tab);
+            }
+        }
+    });
+    selected
 }
 
 fn routing_import_dialog(
@@ -1634,6 +2191,7 @@ fn format_target_label(
     format!("{} · {model} (当前不可用)", provider.label())
 }
 
+#[cfg(test)]
 pub(super) fn settings_page_header(ui: &mut Ui, title: &str) {
     let palette = Palette::of(ui);
     ui.label(RichText::new(title).size(20.).strong().color(palette.ink));

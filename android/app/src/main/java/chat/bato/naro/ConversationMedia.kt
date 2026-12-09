@@ -2,7 +2,9 @@ package chat.bato.naro
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.net.Uri
+import android.os.Build
 import android.provider.OpenableColumns
 import androidx.compose.foundation.*
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -29,11 +31,14 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.nio.ByteBuffer
 import java.security.MessageDigest
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 private const val chatImageMax = 12 * 1024 * 1024
+internal const val chatImageUploadLimit = 1_000_000
+private const val chatImageCompressionFailed = "图片无法压缩到 1 MB 以下。"
 
 private fun decodeChatBitmap(bytes: ByteArray, limit: Int): Bitmap? {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -46,6 +51,65 @@ private fun decodeChatBitmap(bytes: ByteArray, limit: Int): Bitmap? {
         bytes.size,
         BitmapFactory.Options().apply { inSampleSize = scale },
     )
+}
+
+internal fun prepareChatImage(bytes: ByteArray): Pair<ByteArray, String> {
+    val spec = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, spec)
+    require(spec.outWidth > 0 && spec.outHeight > 0) { "请选择 PNG、JPEG、GIF 或 WebP 图片。" }
+    val extension = when (spec.outMimeType) {
+        "image/gif" -> "gif"
+        "image/webp" -> "webp"
+        "image/png" -> "png"
+        "image/jpeg" -> "jpg"
+        else -> null
+    }
+    if (extension != null && bytes.size < chatImageUploadLimit) return bytes to extension
+    var bitmap = if (Build.VERSION.SDK_INT >= 28) {
+        ImageDecoder.decodeBitmap(ImageDecoder.createSource(ByteBuffer.wrap(bytes))) { decoder, info, _ ->
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            val edge = maxOf(info.size.width, info.size.height)
+            if (edge > 2304) {
+                val scale = 2304.0 / edge
+                decoder.setTargetSize(
+                    (info.size.width * scale).toInt().coerceAtLeast(1),
+                    (info.size.height * scale).toInt().coerceAtLeast(1),
+                )
+            }
+        }
+    } else decodeChatBitmap(bytes, 2304) ?: error("无法读取图片")
+    try {
+        val transparent = chatHasTransparency(bitmap)
+        val format = if (transparent) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
+        val qualities = if (transparent) intArrayOf(100) else intArrayOf(87, 76, 65)
+        val result = ByteArrayOutputStream()
+        while (true) {
+            for (quality in qualities) {
+                result.reset()
+                if (bitmap.compress(format, quality, result) && result.size() in 1 until chatImageUploadLimit) {
+                    return result.toByteArray() to if (transparent) "png" else "jpg"
+                }
+            }
+            check(bitmap.width > 1 || bitmap.height > 1) { chatImageCompressionFailed }
+            val smaller = Bitmap.createScaledBitmap(
+                bitmap, maxOf(1, bitmap.width * 3 / 4), maxOf(1, bitmap.height * 3 / 4), true,
+            )
+            bitmap.recycle()
+            bitmap = smaller
+        }
+    } finally {
+        bitmap.recycle()
+    }
+}
+
+private fun chatHasTransparency(bitmap: Bitmap): Boolean {
+    if (!bitmap.hasAlpha()) return false
+    val pixels = IntArray(bitmap.width)
+    for (row in 0 until bitmap.height) {
+        bitmap.getPixels(pixels, 0, bitmap.width, 0, row, bitmap.width, 1)
+        if (pixels.any { it ushr 24 != 255 }) return true
+    }
+    return false
 }
 
 internal suspend fun addChatImage(s: ChatState, uri: Uri) {
@@ -64,52 +128,15 @@ internal suspend fun addChatImage(s: ChatState, uri: Uri) {
                         while (true) {
                             val n = stream.read(chunk)
                             if (n < 0) break
-                            require(result.size() + n <= 32 * 1024 * 1024) { "图片总大小不能超过 12 MiB。" }
+                            require(result.size() + n <= 32 * 1024 * 1024) { "图片超过大小限制" }
                             result.write(chunk, 0, n)
                         }
                         result.toByteArray()
                     } ?: error("无法读取图片")
-                val spec = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, spec)
-                require(spec.outWidth > 0 && spec.outHeight > 0) { "请选择 PNG、JPEG、GIF 或 WebP 图片。" }
-                val ext =
-                    when (spec.outMimeType) {
-                        "image/gif" -> "gif"
-                        "image/webp" -> "webp"
-                        "image/png" -> "png"
-                        "image/jpeg" -> "jpg"
-                        else -> null
-                    }
-                var data = bytes
-                var output = ext
-                if (ext == null || (bytes.size > 256 * 1024 && ext != "gif" && ext != "webp")) {
-                    val bmp = decodeChatBitmap(bytes, 2304) ?: error("无法读取图片")
-                    try {
-                        val transparent = bmp.hasAlpha()
-                        val compressed = ByteArrayOutputStream()
-                        bmp.compress(
-                            if (transparent) Bitmap.CompressFormat.PNG
-                            else Bitmap.CompressFormat.JPEG,
-                            87,
-                            compressed,
-                        )
-                        if (ext == null || compressed.size() < data.size) {
-                            data = compressed.toByteArray()
-                            output = if (transparent) "png" else "jpg"
-                        }
-                    } finally {
-                        bmp.recycle()
-                    }
-                }
-                ChatImage(
-                    name.substringBeforeLast('.').ifBlank { "image" } + "." + output,
-                    data = data,
-                )
+                val (data, extension) = prepareChatImage(bytes)
+                ChatImage(name, data = data, fileExtension = extension)
             }
         require(s.images.size < 4) { "最多可以附加四张图片。" }
-        require(s.images.sumOf { it.data?.size ?: 0 } + (asset.data?.size ?: 0) <= chatImageMax) {
-            "图片总大小不能超过 12 MiB。"
-        }
         s.images += asset
         s.notice = ""
     } catch (e: Exception) {

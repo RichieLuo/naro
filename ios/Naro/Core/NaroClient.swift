@@ -234,24 +234,27 @@ final class NaroClient {
 
     func events(_ path: String, query: [String: String] = [:]) -> AsyncThrowingStream<NaroEvent, Error> {
         AsyncThrowingStream { continuation in
-            let task = Task {
-                do {
-                    var request = try makeRequest(path, body: nil, query: query)
-                    request.timeoutInterval = 12
-                    request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-                    let revision = authenticationRevision
-                    let (bytes, response) = try await session.bytes(for: request)
-                    _ = try checked(response, data: Data(), path: path, revision: revision)
+            do {
+                var request = try makeRequest(path, body: nil, query: query)
+                request.timeoutInterval = 12
+                request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+                let revision = authenticationRevision
+                let delegate = EventStreamDelegate(continuation: continuation) { [weak self] response, data in
+                    guard let self else { throw CancellationError() }
+                    _ = try self.checked(response, data: data, path: path, revision: revision)
                     guard response.mimeType == "text/event-stream" else {
                         throw NaroProblem("无法读取实时回复")
                     }
-                    try await EventPacket.read(bytes, into: continuation)
-                    continuation.finish()
-                } catch {
-                    continuation.finish(throwing: error)
                 }
+                let dataTask = session.dataTask(with: request)
+                dataTask.delegate = delegate
+                continuation.onTermination = { _ in
+                    dataTask.cancel()
+                }
+                dataTask.resume()
+            } catch {
+                continuation.finish(throwing: error)
             }
-            continuation.onTermination = { _ in task.cancel() }
         }
     }
 
@@ -500,28 +503,35 @@ private struct EventPacket {
     private var name = "message"
     private var id: String?
     private var data: [String] = []
+    private var line = Data()
 
-    // Decode on the generic executor. A main-actor hop per byte can exhaust the
-    // first-event timeout while consuming an already downloaded snapshot.
-    static func read(
-        _ bytes: URLSession.AsyncBytes,
+    // Parse SSE chunks directly off the URLSession delegate queue instead of
+    // iterating AsyncBytes one byte at a time, so large snapshots decode in <1 ms.
+    mutating func consume(
+        _ chunk: Data,
         into continuation: AsyncThrowingStream<NaroEvent, Error>.Continuation
-    ) async throws {
-        var line = Data()
-        var packet = EventPacket()
-        for try await byte in bytes {
-            try Task.checkCancellation()
-            if byte == 10 {
-                if line.last == 13 { line.removeLast() }
-                if line.isEmpty {
-                    if let event = try packet.take() { continuation.yield(event) }
-                } else {
-                    packet.append(String(decoding: line, as: UTF8.self))
-                }
-                line.removeAll(keepingCapacity: true)
-            } else {
-                line.append(byte)
+    ) throws {
+        var cursor = chunk.startIndex
+        while cursor < chunk.endIndex {
+            guard let newline = chunk[cursor...].firstIndex(of: 10) else {
+                line.append(contentsOf: chunk[cursor...])
+                break
             }
+            let slice: Data.SubSequence
+            if line.isEmpty {
+                slice = chunk[cursor..<newline]
+            } else {
+                line.append(contentsOf: chunk[cursor..<newline])
+                slice = line[...]
+            }
+            let trimmed = slice.last == 13 ? slice.dropLast() : slice
+            if trimmed.isEmpty {
+                if let event = try take() { continuation.yield(event) }
+            } else {
+                append(String(decoding: trimmed, as: UTF8.self))
+            }
+            if !line.isEmpty { line.removeAll(keepingCapacity: true) }
+            cursor = chunk.index(after: newline)
         }
     }
 
@@ -542,6 +552,92 @@ private struct EventPacket {
         guard !data.isEmpty else { return nil }
         let payload = try JSONDecoder().decode(JSON.self, from: Data(data.joined(separator: "\n").utf8))
         return NaroEvent(name: name, data: payload, id: id)
+    }
+}
+
+private final class EventStreamDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let continuation: AsyncThrowingStream<NaroEvent, Error>.Continuation
+    private let validate: @MainActor @Sendable (URLResponse, Data) throws -> Void
+    private var parser = EventPacket()
+    private var accepted = false
+    private var finished = false
+    private var receivedResponse: URLResponse?
+    private var errorBody = Data()
+
+    init(
+        continuation: AsyncThrowingStream<NaroEvent, Error>.Continuation,
+        validate: @escaping @MainActor @Sendable (URLResponse, Data) throws -> Void
+    ) {
+        self.continuation = continuation
+        self.validate = validate
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        receivedResponse = response
+        if let http = response as? HTTPURLResponse,
+           (200..<300).contains(http.statusCode),
+           http.mimeType == "text/event-stream" {
+            accepted = true
+            let validate = self.validate
+            Task { @MainActor in _ = try? validate(response, Data()) }
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard !finished else { return }
+        if !accepted {
+            let remaining = 65_536 - errorBody.count
+            if remaining > 0 { errorBody.append(data.prefix(remaining)) }
+            return
+        }
+        do {
+            try parser.consume(data, into: continuation)
+        } catch {
+            finished = true
+            dataTask.cancel()
+            continuation.finish(throwing: error)
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard !finished else { return }
+        finished = true
+        if let error {
+            continuation.finish(throwing: error)
+            return
+        }
+        if !accepted {
+            let response = receivedResponse
+            let body = errorBody
+            let validate = self.validate
+            let continuation = self.continuation
+            Task { @MainActor in
+                do {
+                    if let response { try validate(response, body) }
+                    continuation.finish(throwing: NaroProblem("无法读取实时回复"))
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            return
+        }
+        continuation.finish()
     }
 }
 

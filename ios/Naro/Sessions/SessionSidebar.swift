@@ -24,6 +24,7 @@ struct SessionSidebar: View {
     @State private var pullRefresh: (archived: Bool, id: UUID)?
     @State private var searchExpanded = false
     @State private var expanded: [String: Bool] = [:]
+    @State private var pendingCollapse: (expansionID: String, anchorID: String, revision: Int)?
     @State private var revealCurrentOnOpen = false
     @State private var searchStarted = false
     @State private var searchLoading = false
@@ -76,7 +77,6 @@ struct SessionSidebar: View {
             .accessibilityIdentifier("sessions.scope")
             sessionList(groups, runningBySession: runningBySession, unlisted: unlisted, loading: loadingEmptyList)
                 .id(inventory.showingArchive)
-                .animation(.easeInOut(duration: 0.18), value: expanded)
                 .naroSoftScrollEdges(.all)
                 .refreshable {
                     let id = UUID()
@@ -176,6 +176,13 @@ struct SessionSidebar: View {
                 revealCurrentOnOpen = false
                 guard searchTerm.isEmpty, expanded[expansionID(group)] != false else { return }
                 proxy.scrollTo(rowID, anchor: .center)
+            }
+            .task(id: pendingCollapse?.revision) {
+                guard let pending = pendingCollapse else { return }
+                proxy.scrollTo(pending.anchorID)
+                await Task.yield()
+                guard !Task.isCancelled else { return }
+                expanded[pending.expansionID] = false
             }
         }
     }
@@ -443,6 +450,7 @@ struct SessionSidebar: View {
                 let kind = namesakes.filter { $0.path == group.path }.count > 1
                     ? language(group.project == nil ? "目录会话" : "项目") : ""
                 Section {
+                    Color.clear.frame(height: 0).id(groupAnchorID(group))
                     if open {
                         let pinned = group.rows.filter(\.pinned)
                         let rows = pinned + group.rows.filter { !$0.pinned }
@@ -544,6 +552,10 @@ struct SessionSidebar: View {
         inventory.showingArchive ? "archive:" + group.id : group.id
     }
 
+    private func groupAnchorID(_ group: NaroSessionGroup) -> String {
+        "group:" + expansionID(group)
+    }
+
     private func isCurrent(_ target: ConversationTarget) -> Bool {
         if let sid = current.sessionID, !sid.isEmpty, sid == target.sessionID { return true }
         return current.id == target.id
@@ -583,7 +595,11 @@ struct SessionSidebar: View {
         let state = open ? language("已展开", "Expanded", "展開中") : language("已折叠", "Collapsed", "折りたたみ")
         return HStack(spacing: 2) {
             Button {
-                expanded[expansionID(group)] = !open
+                if open {
+                    pendingCollapse = (expansionID(group), groupAnchorID(group), (pendingCollapse?.revision ?? 0) + 1)
+                } else {
+                    expanded[expansionID(group)] = true
+                }
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: open ? "chevron.down" : "chevron.right")

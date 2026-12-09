@@ -208,6 +208,9 @@ async function start() {
   let rejectNextClaudeList = false;
 
   let longWorkFixture = false;
+  let tallTurnFixture = false;
+  let tailCommandsFixture = false;
+  let shortOscillationRun = null;
   let thinkingStage = null;
   const thinkingStreams = new Set();
   const thinkingRun = {id: "thinking-scroll-run", conversation_id: "thinking-scroll", provider: "codex",
@@ -405,6 +408,143 @@ async function start() {
           response.writeHead(200, {"Content-Type": "application/json"}).end(JSON.stringify(payload));
           return;
         }
+        if (tallTurnFixture && request.method === "GET") {
+          const primary = {id: "tall-turn", title: "Tall first turn", last_provider: "deepseek", cwd: historyDevice.cwd};
+          const other = {id: "tall-turn-alt", title: "Other short turn", last_provider: "deepseek", cwd: historyDevice.cwd};
+          let payload;
+          if (endpoint === "workspace") {
+            payload = {projects: [], conversations: [primary, other]};
+          } else if (endpoint === "activity") {
+            payload = {running: [], finished: []};
+          } else if (endpoint === "conversations/tall-turn") {
+            const firstReply = Array.from({length: 48}, (_, i) =>
+              `Section ${i + 1}: Detailed multi-screen analysis paragraph covering implementation constraints, verification paths, and edge cases.`
+            ).join("\n\n");
+            const steps = [80, 480, 960, 1440].flatMap((offset, group) =>
+              Array.from({length: 6}, (_, item) => ({
+                id: `tall-step-${group}-${item}`,
+                kind: item % 2 === 0 ? "thinking" : "tool",
+                status: "complete",
+                text_offset: offset,
+                text: `Step ${group + 1}.${item + 1}`,
+              }))
+            );
+            const messages = [
+              {role: "user", text: "Please implement both prediction features using the configured model."},
+              {role: "assistant", text: firstReply, work: {steps}},
+              {role: "user", text: "Did all tests pass?"},
+              {
+                role: "assistant",
+                text: "Tail reply visible immediately",
+                work: {steps: [{id: "tail-step", kind: "tool", status: "complete", text_offset: 0, text: "Checked tests"}]},
+              },
+            ];
+            payload = {
+              conversation: primary,
+              active: null,
+              transcript: url.searchParams.get("since") === "tall-turn" ? null : {revision: "tall-turn", messages},
+            };
+          } else if (endpoint === "conversations/tall-turn-alt") {
+            payload = {
+              conversation: other,
+              active: null,
+              transcript: url.searchParams.get("since") === "tall-turn-alt" ? null : {
+                revision: "tall-turn-alt",
+                messages: [
+                  {role: "user", text: "Short check"},
+                  {role: "assistant", text: "Short reply"},
+                ],
+              },
+            };
+          }
+          if (payload) {
+            response.writeHead(200, {"Content-Type": "application/json"}).end(JSON.stringify(payload));
+            return;
+          }
+        }
+        if (tailCommandsFixture && request.method === "GET") {
+          const conversation = {id: "tail-commands", title: "打包上传 ipa", last_provider: "codex", cwd: historyDevice.cwd};
+          let payload;
+          if (endpoint === "workspace") {
+            payload = {projects: [], conversations: [conversation]};
+          } else if (endpoint === "activity") {
+            payload = {running: [], finished: []};
+          } else if (endpoint === "conversations/tail-commands") {
+            const lead = "我会重新打包当前 Naro 代码并上传，随后核对下载文件。\n\n";
+            const messages = Array.from({length: 30}, (_, index) => {
+              const build = index + 28;
+              return [
+                {role: "user", text: "传"},
+                {
+                  role: "assistant",
+                  text: lead + `Naro 无签名 IPA 已打包上传，下载站已显示，文件校验一致。\n\n下载 Naro 构建 ${build}`,
+                  work: {
+                    steps: [
+                      {id: `cmd-${build}-1`, kind: "command", status: "complete", text_offset: lead.length, text: `xcodebuild -scheme Naro build ${build}`},
+                      {id: `cmd-${build}-2`, kind: "command", status: "complete", text_offset: lead.length, text: `curl -F file=@Naro-${build}.ipa https://example.invalid/upload`},
+                    ],
+                  },
+                },
+              ];
+            }).flat();
+            payload = {
+              conversation,
+              active: null,
+              transcript: url.searchParams.get("since") === "tail-commands" ? null : {revision: "tail-commands", messages},
+            };
+          }
+          if (payload) {
+            response.writeHead(200, {"Content-Type": "application/json"}).end(JSON.stringify(payload));
+            return;
+          }
+        }
+        if (shortOscillationRun && request.method === "GET") {
+          const conversation = {id: shortOscillationRun.conversation_id, title: shortOscillationRun.title, last_provider: "antigravity", cwd: historyDevice.cwd};
+          const buildSnapshot = () => {
+            const steps = Array.from({length: 18}, (_, i) => ({
+              id: `osc-cmd-${i}`,
+              kind: i % 3 === 1 ? "tool" : "command",
+              status: "complete",
+              text_offset: 0,
+              text: i % 3 === 1 ? `File ios/Naro/Conversation/File${i}.swift` : `git grep -n "item_${i}"`,
+            }));
+            steps.push({id: "osc-think", kind: "reasoning", status: "running", text_offset: 0, text: `Checking step ${shortOscillationRun.tick}`});
+            return {
+              ...shortOscillationRun,
+              activity: "正在思考",
+              replies: [{after: null, text: "", work: {steps}}],
+              follow_ups: [],
+            };
+          };
+          let payload;
+          if (endpoint === "workspace") {
+            payload = {projects: [], conversations: [conversation]};
+          } else if (endpoint === "activity") {
+            payload = {running: [shortOscillationRun], finished: []};
+          } else if (endpoint.startsWith("runs/" + shortOscillationRun.id + "/images/")) {
+            response.writeHead(200, {"Content-Type": "image/png"}).end(icon);
+            return;
+          } else if (endpoint === "runs/" + shortOscillationRun.id + "/events") {
+            response.writeHead(200, {"Content-Type": "text/event-stream"});
+            response.write(`event: snapshot\ndata: ${JSON.stringify(buildSnapshot())}\n\n`);
+            const timer = setInterval(() => {
+              if (!shortOscillationRun) { clearInterval(timer); return; }
+              shortOscillationRun.tick += 1;
+              shortOscillationRun.turn_elapsed_ms += 1000;
+              response.write(`event: snapshot\ndata: ${JSON.stringify(buildSnapshot())}\n\n`);
+            }, 1000);
+            response.on("close", () => clearInterval(timer));
+            return;
+          } else if (endpoint === "runs/" + shortOscillationRun.id) {
+            payload = buildSnapshot();
+          } else if (endpoint === "conversations/" + conversation.id) {
+            payload = {conversation, active: shortOscillationRun, transcript: {revision: "short-osc", messages: []}};
+          }
+          if (payload) {
+            response.writeHead(200, {"Content-Type": "application/json"}).end(JSON.stringify(payload));
+            return;
+          }
+        }
         if ((longWorkFixture || thinkingStage !== null) && request.method === "GET") {
           const conversation = thinkingStage === null
             ? {id: "long-work", title: "Review work", last_provider: "codex", cwd: historyDevice.cwd}
@@ -541,6 +681,28 @@ async function start() {
         data = Boolean(process.env.NARO_IOS_REPLAY_TRANSCRIPT);
       } else if (request.method === "POST" && ["/history/work/enable", "/history/work/disable"].includes(request.url)) {
         longWorkFixture = request.url.endsWith("/enable");
+        data = {};
+      } else if (request.method === "POST" && ["/history/tall-turn/enable", "/history/tall-turn/disable"].includes(request.url)) {
+        tallTurnFixture = request.url.endsWith("/enable");
+        data = {};
+      } else if (request.method === "POST" && ["/history/tail-commands/enable", "/history/tail-commands/disable"].includes(request.url)) {
+        tailCommandsFixture = request.url.endsWith("/enable");
+        data = {};
+      } else if (request.method === "POST" && request.url === "/run/short-oscillation") {
+        shortOscillationRun = {
+          id: "short-osc-run",
+          conversation_id: "short-oscillation",
+          provider: "antigravity",
+          title: "界面滚动异常反馈",
+          prompt: "我点击最后面的一条运行了命令，想看看，却自己往上跳了",
+          images: ["shot1.png", "shot2.png"],
+          turn_elapsed_ms: 54000,
+          status: "running",
+          tick: 1,
+        };
+        data = shortOscillationRun;
+      } else if (request.method === "POST" && request.url === "/run/short-oscillation/clear") {
+        shortOscillationRun = null;
         data = {};
       } else if (request.method === "POST" && ["/history/image-strip/enable", "/history/image-strip/disable"].includes(request.url)) {
         imageStripFixture = request.url.endsWith("/enable");

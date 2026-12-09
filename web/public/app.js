@@ -84,6 +84,8 @@ const localConversations = new Map();
 const parkedComposerDrafts = new Map();
 const missingReferences = new Set();
 const maxConversationReferences = 5;
+const imageUploadLimit = 1_000_000;
+const maxImageSourceBytes = 32 * 1024 * 1024;
 let running = [];
 const finishedRuns = new Set();
 let attention = new Map();
@@ -760,8 +762,8 @@ async function switchDevice(path, hash, referenceId = null) {
       cwd: view.data?.cwd || view.cwd, project_id: view.data?.project_id} : null;
     const run = view.run ? {id: view.run, conversation_id: view.sessionId, provider: view.provider,
       title: view.title || session?.title, active_provider: view.runProvider, model: view.runModel} : null;
-    const storeFiles = files => Promise.all(files.map(async ({file}) => ({
-      name: file.name, type: file.type, modified: file.lastModified, bytes: await file.arrayBuffer(),
+    const storeFiles = files => Promise.all(files.map(async ({file, normalized}) => ({
+      name: file.name, type: file.type, modified: file.lastModified, normalized, bytes: await file.arrayBuffer(),
     })));
     const storeDraft = async draft => ({...draft, files: await storeFiles(draft.files)});
     const state = {session, run, provider: view.provider, target: activeTargetProvider(view),
@@ -817,7 +819,7 @@ async function restoreDeviceView() {
     $("prompt").value = state.prompt || "";
     const restoreFiles = files => files.map(saved => {
       const file = new File([saved.bytes], saved.name, {type: saved.type, lastModified: saved.modified});
-      return {file, preview: URL.createObjectURL(file)};
+      return {file, preview: URL.createObjectURL(file), normalized: saved.normalized};
     });
     for (const entry of state.outgoing || []) {
       entry.draftId = view.draftId;
@@ -1249,18 +1251,14 @@ async function loadAttentionReply(target, token) {
 }
 
 async function readVisibleAttention() {
-  if (!chatHistoryVisible() || document.hidden || !document.hasFocus() || sidebarOpen() ||
+  if (!chatHistoryVisible() || document.hidden || sidebarOpen() ||
       document.querySelector("dialog[open]")) return;
   const target = view;
   const runId = target.run || target.lastFinished || target.attentionRun;
   let key = attentionKey(target.provider, target.sessionId, runId);
   let item = attention.get(key);
   if (!item && target.sessionId) {
-    const {owners} = sessionListing();
-    const matching = [...attention].find(([entry]) => {
-      const owner = owners.get(entry);
-      return owner && bySession(owner, target);
-    });
+    const matching = [...attention].find(([, entry]) => convIdOf(entry) === target.sessionId);
     if (matching) [key, item] = matching;
   }
   if (!item) return;
@@ -1271,7 +1269,8 @@ async function readVisibleAttention() {
     scheduleAttentionRead();
     return;
   }
-  if (!target.followLatest || !chatIsAtBottom()) return;
+  // Opening the conversation counts as reading it: acknowledge once the reply is
+  // loaded/rendered rather than only when the transcript sits at the very bottom.
   const read = {};
   if (reply && target.readableReply === reply) read.unread_reply = reply;
   else if (reply) void loadAttentionReply(target, reply);
@@ -3604,7 +3603,7 @@ async function retryOutgoing(id) {
       const defaultPermission = targetProvider === "codex" ? catalog?.default_permission_mode : null;
       options.permission_mode = selectedPermission(target, catalog) ?? defaultPermission ?? null;
     }
-    const images = await Promise.all(entry.draft.files.map(upload));
+    const images = await uploadImages(entry.draft.files);
     if (!paired || !outgoingMessages.has(entry.id)) return;
     requested = true;
     const run = activeRun
@@ -3791,8 +3790,8 @@ function addImages(files) {
       notice(composerNotice, "最多可以附加四张图片。");
       break;
     }
-    if (view.files.reduce((size, entry) => size + entry.file.size, 0) + file.size > 12 * 1024 * 1024) {
-      notice(composerNotice, "图片总大小不能超过 12 MiB。");
+    if (file.size > maxImageSourceBytes) {
+      notice(composerNotice, "图片超过大小限制");
       continue;
     }
     view.files.push({file, preview: URL.createObjectURL(file)});
@@ -3840,17 +3839,61 @@ function renderDraftFiles() {
   renderList(area, rows);
 }
 
-function upload(entry) {
-  return new Promise((resolve,reject) => {
+async function compressImage(file) {
+  if (file.size < imageUploadLimit) return file;
+  const bitmap = await createImageBitmap(file);
+  try {
+    const canvas = document.createElement("canvas");
+    const context = canvas.getContext("2d", {willReadFrequently: true});
+    const sourceEdge = Math.max(bitmap.width, bitmap.height);
+    let edge = Math.min(2304, sourceEdge);
+    let transparent;
+    while (true) {
+      canvas.width = Math.max(1, Math.floor(bitmap.width * edge / sourceEdge));
+      canvas.height = Math.max(1, Math.floor(bitmap.height * edge / sourceEdge));
+      context.imageSmoothingQuality = "high";
+      context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      if (transparent === undefined) {
+        const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
+        transparent = false;
+        for (let offset = 3; offset < pixels.length; offset += 4) {
+          if (pixels[offset] === 255) continue;
+          transparent = true;
+          break;
+        }
+      }
+      const type = transparent ? "image/png" : "image/jpeg";
+      for (const quality of transparent ? [undefined] : [0.87, 0.76, 0.65]) {
+        const packed = await new Promise(resolve => canvas.toBlob(resolve, type, quality));
+        if (packed?.size > 0 && packed.size < imageUploadLimit) return packed;
+      }
+      if (edge <= 1) break;
+      edge = Math.max(1, Math.floor(edge * 3 / 4));
+    }
+  } finally {
+    bitmap.close();
+  }
+  throw new Error("图片无法压缩到 1 MB 以下。");
+}
+
+async function uploadImages(entries) {
+  const images = [];
+  for (const entry of entries) images.push(await upload(entry));
+  return images;
+}
+
+async function upload(entry) {
+  const file = entry.file;
+  const packed = await compressImage(file).catch(() => { throw new Error("图片无法压缩到 1 MB 以下。"); });
+  const extension = packed !== file ? (packed.type === "image/jpeg" ? "jpg" : "png") : entry.normalized ? "png" : null;
+  return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.addEventListener("load", () => {
       const data = String(reader.result).split(",")[1];
-      resolve(entry.normalized
-        ? {name: "image.png", display_name: entry.file.name, data}
-        : {name: entry.file.name, data});
+      resolve(extension ? {name: `image.${extension}`, display_name: file.name, data} : {name: file.name, data});
     }, {once: true});
-    reader.addEventListener("error", () => reject(new Error(t("无法读取图片 {name}", {name: entry.file.name}))), {once: true});
-    reader.readAsDataURL(entry.file);
+    reader.addEventListener("error", () => reject(new Error(t("无法读取图片 {name}", {name: file.name}))), {once: true});
+    reader.readAsDataURL(packed);
   });
 }
 function renderControls() {
@@ -3992,7 +4035,7 @@ async function send() {
   try {
     if (target.permissionMode === undefined) await restorePermissionMode(target, true);
     options.permission_mode = selectedPermission(target, catalog) ?? defaultPermission ?? null;
-    const images = await Promise.all(entry.draft.files.map(upload));
+    const images = await uploadImages(entry.draft.files);
     if (!paired || !outgoingMessages.has(entry.id)) return;
     requested = true;
     const run = activeRun

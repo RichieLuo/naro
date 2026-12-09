@@ -347,9 +347,9 @@ internal class SidebarInventory(
     }
 }
 
-/** Read a particular run only after its result is visible on the active conversation. */
+/** Acknowledge unread attention once the conversation is open (not gated on scroll position). */
 @Composable
-internal fun SessionReadReceipt(api: NaroApi, state: ChatState, atLatest: Boolean) {
+internal fun SessionReadReceipt(api: NaroApi, state: ChatState, active: Boolean) {
     val owner = LocalLifecycleOwner.current
     var resumed by
         remember(owner) { mutableStateOf(owner.lifecycle.currentState == Lifecycle.State.RESUMED) }
@@ -360,8 +360,8 @@ internal fun SessionReadReceipt(api: NaroApi, state: ChatState, atLatest: Boolea
         owner.lifecycle.addObserver(observer)
         onDispose { owner.lifecycle.removeObserver(observer) }
     }
-    LaunchedEffect(api.cacheScope, state, state.id, state.run, atLatest, resumed) {
-        if (!resumed || !atLatest || state.id.isEmpty() && state.run.isEmpty())
+    LaunchedEffect(api.cacheScope, state, state.id, state.run, active, resumed) {
+        if (!resumed || !active || state.id.isEmpty() && state.run.isEmpty())
             return@LaunchedEffect
         val target = state.toTarget()
         val endpoint =

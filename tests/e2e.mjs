@@ -477,6 +477,45 @@ function noisePNG(width, height) {
   ]);
 }
 
+async function verifyRelayImageUpload(phone, other, focused = false) {
+  const largeImage = noisePNG(768, 512);
+  assert.ok(largeImage.length > 1024 * 1024, "image must span multiple 64 KiB relay frames");
+  await mkdir(path.join(otherRoot,"claude","projects","workspace"),{recursive:true});
+  const fileRunRequest = focused
+    ? {provider:"claude",cwd:workspace,model:"model-two",prompt:"Large image run"}
+    : {provider:"codex",session_id:id,cwd:workspace,model:"model-two",reasoning_effort:"high",
+        fast_mode:true,prompt:"open the readme"};
+  fileRunRequest.images = [{name:"large.png",data:largeImage.toString("base64")}];
+  const smallRunRequest = {provider:"claude",cwd:otherWorkspace,model:"model-two",prompt:"Small concurrent run"};
+  const [fileRun, smallRun] = await Promise.all([
+    json(phone.post("/api/runs",fileRunRequest)), json(other.post("/api/runs",smallRunRequest)),
+  ]);
+  const fileRunRoute = "/api/runs/"+fileRun.id;
+  const smallRunRoute = "/api/runs/"+smallRun.id;
+  const finished = snap => ["complete", "failed", "stopped"].includes(snap.status);
+  const fileResult = focused
+    ? waitFor(() => json(phone.get(fileRunRoute)), finished, "legacy image run")
+    : (await replyEvents(phone,fileRunRoute,AbortSignal.timeout(10000)))("snapshot", finished);
+  const [fileTurn, smallTurn] = await Promise.all([
+    fileResult,
+    waitFor(() => json(other.get(smallRunRoute)), snap => snap.status !== "running", "second computer's small run"),
+  ]);
+  assert.equal(fileTurn.status,"complete",fileTurn.error);
+  assert.equal(smallTurn.status,"complete",smallTurn.error);
+  assert.equal(smallTurn.output,"Claude reply");
+  assert.equal((await phone.get(smallRunRoute)).status,404);
+  assert.equal((await other.get(fileRunRoute)).status,404);
+  assert.deepEqual(fileTurn.images,["large.png"]);
+  const downloadedImage = Buffer.from(await (await ok(await phone.get(fileRunRoute+"/images/0"))).arrayBuffer());
+  assert.deepEqual(downloadedImage.subarray(0, 16),largeImage.subarray(0, 16));
+  assert.ok(downloadedImage.length < 1_000_000, "legacy large upload must be normalized to under 1 MB");
+  const packedWidth = downloadedImage.readUInt32BE(16), packedHeight = downloadedImage.readUInt32BE(20);
+  assert.ok(packedWidth > 0 && packedWidth <= 768 && packedHeight > 0 && packedHeight <= 512);
+  assert.ok(Math.abs(packedWidth / packedHeight - 1.5) < 0.01);
+  console.log(`relay: concurrent multi-frame image and small requests verified; legacy upload compressed from ${largeImage.length} to ${downloadedImage.length} bytes`);
+  return {fileRunRoute, smallRunRoute, fileTurn, smallTurn};
+}
+
 await (async function verify() {
   // Sign in via mock GitHub OAuth on the relay
   await waitFor(() => fetch(phoneOrigin + "/api/privacy"), r => r.ok, "Go relay ready");
@@ -552,6 +591,10 @@ await (async function verify() {
   assert.equal((await phone.post("/api/pair",{code:"00000000"},"https://foreign.invalid")).status,403);
   assert.equal((await phone.pairRemote(desktop)).name,"第一台电脑");
   assert.equal((await other.pairRemote(otherDesktop)).name,"第二台电脑");
+  if (process.env.NARO_E2E_IMAGE_UPLOAD_ONLY === "1") {
+    await verifyRelayImageUpload(phone, other, true);
+    return;
+  }
   if (process.env.NARO_E2E_REFERENCES_ONLY === "1") {
     await verifyCrossDeviceReferences({first, second, desktop, otherDesktop, phone, other, bindings, sessionCookie});
     return;
@@ -1075,32 +1118,7 @@ await (async function verify() {
   assert.equal(findCodexAttention(await json(desktop.get("/api/activity"))),undefined);
   console.log("conversation attention: cross-device unread replies, failures and approval lifecycle verified");
 
-  const largeImage = noisePNG(768, 512);
-  assert.ok(largeImage.length > 1024 * 1024, "image must span multiple 64 KiB relay frames");
-  await mkdir(path.join(otherRoot,"claude","projects","workspace"),{recursive:true});
-  const fileRunRequest = {
-    provider:"codex",session_id:id,cwd:workspace,model:"model-two",reasoning_effort:"high",
-    fast_mode:true,prompt:"open the readme",images:[{name:"large.png",data:largeImage.toString("base64")}],
-  };
-  const smallRunRequest = {provider:"claude",cwd:otherWorkspace,model:"model-two",prompt:"Small concurrent run"};
-  const [fileRun, smallRun] = await Promise.all([
-    json(phone.post("/api/runs",fileRunRequest)), json(other.post("/api/runs",smallRunRequest)),
-  ]);
-  const fileRunRoute = "/api/runs/"+fileRun.id;
-  const smallRunRoute = "/api/runs/"+smallRun.id;
-  const liveFileEvents = await replyEvents(phone,fileRunRoute,AbortSignal.timeout(10000));
-  const [fileTurn, smallTurn] = await Promise.all([
-    liveFileEvents("snapshot", snap => snap.status === "complete"),
-    waitFor(() => json(other.get(smallRunRoute)), snap => snap.status !== "running", "second computer's small run"),
-  ]);
-  assert.equal(smallTurn.status,"complete",smallTurn.error);
-  assert.equal(smallTurn.output,"Claude reply");
-  assert.equal((await phone.get(smallRunRoute)).status,404);
-  assert.equal((await other.get(fileRunRoute)).status,404);
-  assert.deepEqual(fileTurn.images,["large.png"]);
-  const downloadedImage = Buffer.from(await (await ok(await phone.get(fileRunRoute+"/images/0"))).arrayBuffer());
-  assert.deepEqual(downloadedImage.subarray(0, 24),largeImage.subarray(0, 24));
-  console.log("relay: concurrent multi-frame image and small requests on independent hosts verified");
+  const {fileRunRoute, smallRunRoute, fileTurn, smallTurn} = await verifyRelayImageUpload(phone, other);
   const liveReply = fileTurn.replies[0].rendered;
   const liveReadmeLink = fileLink(liveReply.html,"README");
   assert.deepEqual(liveReply.file_links,{"README.md":liveReadmeLink.split("/").at(-1)});

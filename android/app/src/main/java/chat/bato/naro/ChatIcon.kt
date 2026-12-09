@@ -146,6 +146,34 @@ internal fun ChatIcon(
                 line(2, 14, 18, 14)
                 line(13, 11, 13, 17)
             }
+            "edit" -> {
+                path(listOf(3 to 17, 4 to 13, 13 to 4, 16 to 7, 7 to 16, 3 to 17))
+            }
+            "plan" -> {
+                drawRoundRect(
+                    color,
+                    Offset(4.5f * u, 2.5f * u),
+                    Size(11 * u, 15 * u),
+                    androidx.compose.ui.geometry.CornerRadius(1.5f * u),
+                    style = Stroke(stroke),
+                )
+                line(7.5, 7.5, 12.5, 7.5)
+                line(7.5, 12.5, 12.5, 12.5)
+            }
+            "readonly" -> {
+                val eye = Path().apply {
+                    moveTo(2.5f * u, 10f * u)
+                    quadraticTo(10f * u, 3.5f * u, 17.5f * u, 10f * u)
+                    quadraticTo(10f * u, 16.5f * u, 2.5f * u, 10f * u)
+                    close()
+                }
+                drawPath(eye, color, style = Stroke(stroke))
+                circle(10f, 10f, 2.3f)
+            }
+            "blocked" -> {
+                circle(10f, 10f, 6.8f)
+                line(5.2, 14.8, 14.8, 5.2)
+            }
             "team" -> {
                 circle(4f, 6f, 2.1f)
                 circle(16f, 6f, 2.1f)

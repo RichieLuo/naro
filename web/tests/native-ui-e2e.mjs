@@ -64,6 +64,7 @@ const origin="http://127.0.0.1:"+server.address().port;
 const browsers=[["chromium",chromium,{channel:"chrome"}]];
 if(process.env.WEBKIT_EXECUTABLE)browsers.push(["webkit",webkit,{executablePath:process.env.WEBKIT_EXECUTABLE}]);
 const devicesOnly = process.argv.includes("--devices-only");
+const deviceWorkspacesOnly = process.argv.includes("--device-workspaces-only");
 const swipeOnly = process.argv.includes("--swipe-only");
 async function checkDeviceList(browser) {
   const accountId = "a".repeat(32), offlineId = "b".repeat(32), savedId = "c".repeat(32);
@@ -234,9 +235,44 @@ async function checkDeviceWorkspaces(browser) {
     }
     await rows.filter({hasText: sessions[0].title}).click();
     await page.locator("#prompt").fill("Run on A");
+    const smallPNG = await readFile(path.join(root, "icons/180.png"));
+    await page.locator("#image-files").setInputFiles({name: "small.png", mimeType: "image/png", buffer: smallPNG});
+    await page.evaluate(async () => {
+      const canvas = document.createElement("canvas");
+      canvas.width = 1400;
+      canvas.height = 900;
+      const context = canvas.getContext("2d");
+      const image = context.createImageData(canvas.width, canvas.height);
+      let seed = 132;
+      for (let offset = 0; offset < image.data.length; offset++) {
+        seed = Math.imul(seed, 1664525) + 1013904223 | 0;
+        image.data[offset] = offset % 4 === 3 ? 255 : seed >>> 24;
+      }
+      const clipboard = new DataTransfer();
+      for (const [name, alpha] of [["photo.png", 255], ["transparent.png", 165]]) {
+        for (let offset = 3; offset < image.data.length; offset += 4) image.data[offset] = alpha;
+        context.putImageData(image, 0, 0);
+        const blob = await new Promise(resolve => canvas.toBlob(resolve, "image/png"));
+        if (!blob || blob.size <= 1_000_000) throw new Error("Test image must exceed the upload limit");
+        clipboard.items.add(new File([blob], name, {type: "image/png"}));
+      }
+      document.getElementById("prompt").dispatchEvent(new ClipboardEvent("paste", {clipboardData: clipboard, bubbles: true}));
+    });
+    await page.locator("#draft-files").getByText("transparent.png", {exact: true}).waitFor();
     const firstRequest = page.waitForRequest(req => req.method() === "POST" && req.url() === origin + first + "api/runs");
     await page.locator("#compose-action").click();
-    await firstRequest;
+    const images = (await firstRequest).postDataJSON().images;
+    assert.equal(images.length, 3);
+    assert.equal(images[0].name, "small.png");
+    assert.deepEqual(Buffer.from(images[0].data, "base64"), smallPNG);
+    assert.equal(images[1].display_name, "photo.png");
+    assert.equal(images[1].name, "image.jpg");
+    assert.equal(images[2].display_name, "transparent.png");
+    assert.equal(images[2].name, "image.png");
+    const packedUploads = images.slice(1).map(image => Buffer.from(image.data, "base64"));
+    assert.ok(packedUploads.every(buffer => buffer.length > 0 && buffer.length < 1_000_000));
+    assert.deepEqual([...packedUploads[0].subarray(0, 3)], [255, 216, 255]);
+    assert.deepEqual(packedUploads[1].subarray(0, 8), smallPNG.subarray(0, 8));
     await open.click();
     await tab(second).click();
     assert.equal(new URL(page.url()).pathname, first);
@@ -351,6 +387,11 @@ try {
   for(const [engineName,engine,options] of browsers) {
     const browser=await engine.launch({headless:true,...options});
     try {
+      if (deviceWorkspacesOnly) {
+        await checkDeviceWorkspaces(browser);
+        console.log(`${engineName}: device workspace navigation and bounded image uploads passed`);
+        continue;
+      }
       if (swipeOnly) {
         const page = await browser.newPage({viewport: {width: 402, height: 874}, serviceWorkers: "block"});
         await page.goto(origin);
@@ -481,7 +522,7 @@ try {
       }
     }finally{await browser.close();}
   }
-  if (!devicesOnly && !swipeOnly) {
+  if (!devicesOnly && !deviceWorkspacesOnly && !swipeOnly) {
     assert.ok(calls.some(c=>c.action==="rename"));assert.ok(calls.some(c=>c.action==="checkpoint_preview"));
   }
 }finally{await new Promise(resolve=>server.close(resolve));}

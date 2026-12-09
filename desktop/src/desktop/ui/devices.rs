@@ -1212,6 +1212,7 @@ impl Desktop {
         let language = self.language;
         let modal = egui::Modal::new(egui::Id::new("naro privacy modal"))
             .frame(popup(palette, Margin::same(20)).corner_radius(18))
+            .backdrop_color(palette.backdrop)
             .show(ctx, |ui| {
                 ui.set_width((ctx.content_rect().width() - 64.).clamp(300., 520.));
                 ui.horizontal(|ui| {

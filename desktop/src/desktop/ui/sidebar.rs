@@ -972,6 +972,7 @@ impl Desktop {
                             }
                             if settings.response.clicked() {
                                 self.open_settings();
+                                ctx.memory_mut(|memory| memory.stop_text_input());
                             }
                         });
                     });

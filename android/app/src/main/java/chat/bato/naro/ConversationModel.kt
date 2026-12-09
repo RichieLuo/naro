@@ -65,7 +65,9 @@ internal fun chatFailure(error: Exception): String {
     return error.localizedMessage ?: "无法连接电脑"
 }
 
-internal data class ChatImage(val name: String, val url: String = "", val data: ByteArray? = null)
+internal data class ChatImage(
+    val name: String, val url: String = "", val data: ByteArray? = null, val fileExtension: String? = null,
+)
 
 internal const val maxConversationReferences = 5
 internal const val unavailableConversationReference = "引用的会话已删除或不可用。"
@@ -989,12 +991,16 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
         val uploads =
             withContext(Dispatchers.Default) {
                 JSONArray(
-                    msg.draft.images.map {
+                    msg.draft.images.map { image ->
+                        val bytes = requireNotNull(image.data) { "无法读取图片" }
+                        val (data, extension) = if (bytes.size >= chatImageUploadLimit) prepareChatImage(bytes)
+                            else bytes to image.fileExtension
                         chatJson(
-                            "name" to it.name,
+                            "name" to (extension?.let { "image.$it" } ?: image.name),
+                            "display_name" to image.name.takeIf { extension != null },
                             "data" to
                                 android.util.Base64.encodeToString(
-                                    it.data,
+                                    data,
                                     android.util.Base64.NO_WRAP,
                                 ),
                         )
@@ -1129,6 +1135,7 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
             return
         }
         var msg = retry ?: createOutgoing()
+        var requested = false
         sending = true
         try {
             if (retry != null && (retry.unconfirmed || retry.runId.isNotBlank()) && recover(retry))
@@ -1160,9 +1167,11 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
                 msg.options.put("permission_mode", effectiveSendPermission() ?: JSONObject.NULL)
             }
             val body = payload(msg, behavior)
+            if (api.cacheScope != scope) return
             val endpoint =
                 if (msg.runId.isEmpty()) "/api/runs"
                 else "/api/runs/${segmentChat(msg.runId)}/messages"
+            requested = true
             val result = api.post(endpoint, body)
             if (msg.runId.isEmpty()) {
                 if (outgoing.any { it.id == msg.id }) adoptSent(msg, result)
@@ -1178,10 +1187,11 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
                 restoreDraft(parked.removeAt(0), false)
         } catch (e: Exception) {
             val error = chatFailure(e)
-            val uncertain =
+            val uncertain = requested && (
                 e !is NaroHttpError ||
                     e.status in listOf(408, 502, 504) ||
                     (e.status == 503 && !e.offline)
+                )
             msg = msg.copy(error = error, unconfirmed = uncertain)
             val i = outgoing.indexOfFirst { it.id == msg.id }
             if (i >= 0) {
@@ -1196,7 +1206,7 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
     suspend fun editUnsent(turn: ChatTurn) = action {
         val images =
             turn.images.map { image ->
-                if (image.data != null) image else image.copy(url = "", data = api.bytes(image.url))
+                if (image.data != null) image else image.copy(url = "", data = api.bytes(image.url), fileExtension = "png")
             }
         turn.entry
             .s("provider")
@@ -1215,6 +1225,7 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
                 ChatImage(
                     it.s("display_name").ifBlank { it.s("name") },
                     data = android.util.Base64.decode(it.s("data"), android.util.Base64.DEFAULT),
+                    fileExtension = "png",
                 )
             }
         res.s("provider").takeIf { it in chatEngines && it != provider }?.let(::chooseProvider)

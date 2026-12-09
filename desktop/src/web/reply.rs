@@ -338,7 +338,7 @@ impl Previews {
                         && supported_image(resolved)
                         && ImageFileVersion::read(resolved).is_some()
                 })
-                .and_then(|resolved| ImageAttachment::from_file(resolved).ok()),
+                .and_then(|resolved| ImageAttachment::preview_file(resolved).ok()),
             PreviewSource::Inline(image) => image.decode().ok(),
             PreviewSource::Text { .. } => None,
         };

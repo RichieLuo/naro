@@ -210,12 +210,14 @@ pub struct Run {
 pub struct RunRevision {
     sequence: u64,
     pub structure: u64,
+    pub urgent: u64,
 }
 
 struct RunEdit<'a> {
     state: MutexGuard<'a, State>,
     revision: &'a watch::Sender<RunRevision>,
     text_only: bool,
+    urgent: bool,
     changed: bool,
 }
 
@@ -240,6 +242,7 @@ impl Drop for RunEdit<'_> {
             self.revision.send_modify(|revision| {
                 revision.sequence += 1;
                 revision.structure += u64::from(!self.text_only);
+                revision.urgent += u64::from(self.urgent);
             });
         }
     }
@@ -2263,6 +2266,13 @@ impl Service {
                         .map(|entry| entry.id.clone());
                     step.text_offset = Some(state.output().chars().count());
                     let work = state.work_for_step(&step.id);
+                    let streaming_thought_append = step.kind.is_thinking()
+                        && step.status == StepStatus::Running
+                        && work.steps.iter().any(|existing| {
+                            existing.id == step.id
+                                && existing.kind.is_thinking()
+                                && existing.status == StepStatus::Running
+                        });
                     work.record(step);
                     state.info.activity = work
                         .steps
@@ -2271,6 +2281,9 @@ impl Service {
                         .find(|step| step.status == StepStatus::Running)
                         .map_or("正在回复", |step| step.kind.activity())
                         .into();
+                    if streaming_thought_append {
+                        state.urgent = false;
+                    }
                 }
                 Event::Agent(agent) => {
                     let mut state = run.edit(false);
@@ -2943,6 +2956,7 @@ impl Run {
             state: self.view.lock().unwrap(),
             revision: &self.revision,
             text_only,
+            urgent: !text_only,
             changed: false,
         }
     }

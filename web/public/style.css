@@ -1468,6 +1468,14 @@ code.step-text { font-size: .78rem; }
 .model-status-icon[data-icon="blocked"]::after {
   inset: 7px 3px auto; height: 1.5px; background: currentColor; transform: rotate(-45deg);
 }
+.model-status-icon[data-icon="readonly"]::before {
+  width: 11px; height: 11px; left: 2.5px; top: 2.5px;
+  border: 1.5px solid currentColor; border-radius: 75% 15%; transform: rotate(45deg);
+}
+.model-status-icon[data-icon="readonly"]::after {
+  left: 6px; top: 6px; width: 4px; height: 4px; border-radius: 50%;
+  border: 1.5px solid currentColor;
+}
 .model-panel {
   position: absolute; z-index: 4; bottom: calc(100% + .5rem); right: .15rem; width: min(22rem, 100%);
   max-height: min(31rem, 62vh); max-height: min(31rem, max(6rem, calc(var(--viewport-height, 100dvh) - 10rem)));

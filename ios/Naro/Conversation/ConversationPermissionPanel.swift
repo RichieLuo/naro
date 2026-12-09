@@ -39,11 +39,12 @@ struct ConversationPermissionPresentation {
 
     static func symbolName(for id: String?) -> String {
         switch id {
-        case nil, "request-approval", "manual", "default": "lock"
-        case "full-access", "bypassPermissions", "turbo": "lock.open"
+        case nil, "request-approval", "workspace-write", "manual", "default": "lock"
+        case "full-access", "danger-full-access", "bypassPermissions", "turbo": "lock.open"
         case "approve-for-me", "auto": "checkmark.shield"
         case "acceptEdits", "accept-edits": "pencil.line"
         case "plan": "list.bullet.clipboard"
+        case "read-only": "eye"
         case "dontAsk": "hand.raised.slash"
         default: "slider.horizontal.3"
         }
@@ -56,7 +57,7 @@ struct ConversationPermissionPresentation {
 
 private func matchesHighRisk(_ id: String?) -> Bool {
     switch id {
-    case "full-access", "bypassPermissions", "turbo": true
+    case "full-access", "danger-full-access", "bypassPermissions", "turbo": true
     default: false
     }
 }

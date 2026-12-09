@@ -18,6 +18,7 @@ struct ConversationReferencePicker: View {
     @State private var picking: ConversationReference?
     @State private var expanded: [String: Bool] = [:]
     @State private var searchExpanded: [String: Bool] = [:]
+    @State private var pendingCollapse: (groupID: String, anchorID: String, inSearch: Bool, revision: Int)?
 
     private var address: URL { source ?? client.address }
     private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -79,7 +80,10 @@ struct ConversationReferencePicker: View {
         .background { palette.paper.ignoresSafeArea(.container) }
         .presentationBackground(palette.paper)
         .presentationDragIndicator(.visible)
-        .onChange(of: query) { _, _ in searchExpanded = [:] }
+        .onChange(of: query) { _, _ in
+            searchExpanded = [:]
+            pendingCollapse = nil
+        }
         .task(id: address) { await loadCandidates(from: address) }
         .task(id: picking?.id) {
             guard let reference = picking else { return }
@@ -216,14 +220,21 @@ struct ConversationReferencePicker: View {
                     ForEach(groups) { group in
                         let open = term.isEmpty ? expanded[group.id] ?? (group.id == groups.first?.id)
                             : searchExpanded[group.id] ?? true
+                        let anchorID = "reference-group:" + group.id
                         Section {
+                            Color.clear.frame(height: 0).id(anchorID)
                             if open {
                                 ForEach(group.rows, content: sessionRow)
                             }
                         } header: {
                             projectHeader(group, open: open) {
-                                if term.isEmpty { expanded[group.id] = !open }
-                                else { searchExpanded[group.id] = !open }
+                                if open {
+                                    pendingCollapse = (group.id, anchorID, !term.isEmpty, (pendingCollapse?.revision ?? 0) + 1)
+                                } else if term.isEmpty {
+                                    expanded[group.id] = true
+                                } else {
+                                    searchExpanded[group.id] = true
+                                }
                             }
                         }
                     }
@@ -235,6 +246,14 @@ struct ConversationReferencePicker: View {
             .accessibilityIdentifier("conversation.referenceList")
             .onChange(of: term) { _, _ in scroll.scrollTo("reference-list-top", anchor: .top) }
             .onChange(of: address) { _, _ in scroll.scrollTo("reference-list-top", anchor: .top) }
+            .task(id: pendingCollapse?.revision) {
+                guard let pending = pendingCollapse else { return }
+                scroll.scrollTo(pending.anchorID)
+                await Task.yield()
+                guard !Task.isCancelled else { return }
+                if pending.inSearch { searchExpanded[pending.groupID] = false }
+                else { expanded[pending.groupID] = false }
+            }
         }
     }
 
@@ -358,6 +377,7 @@ struct ConversationReferencePicker: View {
         warning = nil
         expanded = [:]
         searchExpanded = [:]
+        pendingCollapse = nil
         do {
             let (_, data) = try await directory.requestReference(from: address, "/conversation-references")
             try Task.checkCancellation()

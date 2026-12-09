@@ -67,17 +67,15 @@ struct ConversationContext: Equatable {
     var busy: Bool { runID != nil || starting }
 }
 
-struct ConversationImage: Identifiable, Equatable {
+struct ConversationImage: Identifiable, Equatable, Sendable {
     let id = UUID()
     let name: String
     let data: Data
-    var normalized = false
-
-    var upload: JSON {
-        if normalized {
-            return ["name": "image.png", "display_name": .text(name), "data": .text(data.base64EncodedString())]
+    func upload() throws -> JSON {
+        guard let (bytes, ext) = ConversationAttachmentImage.prepare(data) else {
+            throw NaroProblem(ConversationAttachmentImage.compressionFailed)
         }
-        return ["name": .text(name), "data": .text(data.base64EncodedString())]
+        return ["name": .text("image.\(ext)"), "display_name": .text(name), "data": .text(bytes.base64EncodedString())]
     }
 }
 
@@ -256,7 +254,7 @@ final class ConversationModel {
     @ObservationIgnored private var historyRequestInFlight = false
     var showHistoryLoading: Bool {
         (restoredHistory || sessionID == nil || client.historyCacheScope == nil)
-            && cachedHistoryReport == nil && (historyLoading || runID != nil)
+            && !cachedHistoryHasMessages && (historyLoading || (runID != nil && !hasSnapshot))
     }
     var catalog: JSON? { client.modelCatalogs.catalogs[targetProvider] }
     var targetProvider: String
@@ -315,6 +313,7 @@ final class ConversationModel {
     private var transcriptWarning = ""
     private var historyRequestWarning = ""
     @ObservationIgnored private var cachedHistoryReport: JSON?
+    private var cachedHistoryHasMessages = false
     private var permissionLoaded = false
     @ObservationIgnored private var permissionPersistent = true
     @ObservationIgnored private var permissionRevision = 0
@@ -665,7 +664,7 @@ final class ConversationModel {
         let key = scope.map { ConversationHistoryCache.Key(scope: $0, provider: provider, sessionID: id) }
         let cache = ConversationHistoryCache.shared
         historyRequestInFlight = true
-        if history.isEmpty && cachedHistoryReport == nil && !historyLoading {
+        if history.isEmpty && !cachedHistoryHasMessages && !historyLoading {
             historyLoading = true
         }
         defer {
@@ -679,7 +678,9 @@ final class ConversationModel {
             guard !Task.isCancelled, epoch == historyEpoch, id == sessionID, client.historyCacheScope == scope else { return false }
             restoredHistory = true
             if let cached {
+                let cachedMessages = cached["messages"].array
                 cachedHistoryReport = cached
+                cachedHistoryHasMessages = !cachedMessages.isEmpty
                 let nextModel = cached["model"].optionalString
                 if historyModel != nextModel { historyModel = nextModel }
                 let nextEffort = cached["reasoning_effort"].optionalString
@@ -688,7 +689,7 @@ final class ConversationModel {
                 if transcriptWarning != nextWarning { transcriptWarning = nextWarning }
                 let nextAgents = cached["agents"].isNull ? nil : cached["agents"].array
                 if recordedAgents != nextAgents { recordedAgents = nextAgents }
-                reconcile(cached["messages"].array, revision: cached["revision"].optionalString)
+                reconcile(cachedMessages, revision: cached["revision"].optionalString)
             }
         }
         let cacheRequest: UUID?
@@ -746,8 +747,11 @@ final class ConversationModel {
                     if recordedAgents != nextAgents { recordedAgents = nextAgents }
                     reconcile(messages, revision: revision, authoritative: warning.isEmpty && active.isNull)
                     loadedReply = warning.isEmpty && active.isNull && history.contains { $0["role"].string == "assistant" }
-                    if report != cachedHistoryReport {
+                    // Avoid caching an empty transcript while the first turn is still running,
+                    // which would suppress the loading indicator on reopen.
+                    if (!messages.isEmpty || active.isNull), report != cachedHistoryReport {
                         cachedHistoryReport = report
+                        cachedHistoryHasMessages = !messages.isEmpty
                         update = .replace(report)
                     }
                 } else {
@@ -861,6 +865,7 @@ final class ConversationModel {
 
     private func clearHistory() {
         cachedHistoryReport = nil
+        cachedHistoryHasMessages = false
         updateHistory([])
         if finishedTurnElapsed != nil { finishedTurnElapsed = nil }
         if recordedAgents != nil { recordedAgents = nil }
@@ -1303,13 +1308,20 @@ final class ConversationModel {
     ) async {
         let outgoing = attempt.draft
         let targetEngine = attempt.targetProvider
-        let message: [String: JSON] = [
-            "client_message_id": .text(attempt.id),
-            "prompt": .text(outgoing.prompt),
-            "images": .list(outgoing.images.map(\.upload)),
-            "conversation_reference_ids": .list(outgoing.references.map { .text($0.id) })
-        ]
+        let images = outgoing.images
+        var requested = false
         do {
+            let uploads = images.isEmpty ? [] : try await Task.detached(priority: .userInitiated) {
+                try images.map { try $0.upload() }
+            }.value
+            guard client.historyCacheScope == scope else { return }
+            let message: [String: JSON] = [
+                "client_message_id": .text(attempt.id),
+                "prompt": .text(outgoing.prompt),
+                "images": .list(uploads),
+                "conversation_reference_ids": .list(outgoing.references.map { .text($0.id) })
+            ]
+            requested = true
             if let activeRun {
                 let mode = (SessionInventory.supportsSteering(targetEngine) && targetEngine == activeRunProvider
                             && behavior == "steer" && !outgoing.withdrawn && outgoing.references.isEmpty) ? "steer" : "queue"
@@ -1350,8 +1362,8 @@ final class ConversationModel {
                 return
             }
             let status = Self.status(error)
-            let unconfirmed = status == nil || status == 408 || status == 502 || status == 504
-                || (status == 503 && (error as? NaroProblem)?.offline != true)
+            let unconfirmed = requested && (status == nil || status == 408 || status == 502 || status == 504
+                || (status == 503 && (error as? NaroProblem)?.offline != true))
             updateOutgoing(attempt.id, scope: scope) {
                 $0.delivery = unconfirmed ? .unconfirmed(error.localizedDescription) : .failed(error.localizedDescription)
             }
@@ -1777,7 +1789,7 @@ final class ConversationModel {
             replacement.collaboration = response["options"]["collaboration_mode"].optionalString
             replacement.images = response["images"].array.compactMap {
                 guard let data = Data(base64Encoded: $0["data"].string) else { return nil }
-                return ConversationImage(name: $0["name"].string, data: data, normalized: true)
+                return ConversationImage(name: $0["name"].string, data: data)
             }
             insertDraft(replacement)
             if var value = snapshot?.object {

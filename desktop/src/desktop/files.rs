@@ -523,14 +523,14 @@ impl PreviewSource {
         let image = match self {
             Self::Local { path, .. } if supported_image(&path) => {
                 regular_file_metadata(&path)?;
-                ImageAttachment::from_file(path)
+                ImageAttachment::preview_file(path)
             }
             Self::Local { path, .. } => {
                 return Ok(PreviewContent::Text(TextPreview::local(read_file(&path)?)));
             }
             Self::Remote { client, key } => {
                 if let Some(key) = image_link_key(&key) {
-                    ImageAttachment::from_bytes("image", &client.preview(key)?)
+                    ImageAttachment::preview_bytes("image", &client.preview(key)?)
                 } else {
                     let preview = client.file_preview(&key)?;
                     return Ok(PreviewContent::Text(TextPreview {

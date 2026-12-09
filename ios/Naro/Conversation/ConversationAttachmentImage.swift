@@ -4,36 +4,49 @@ import ImageIO
 import UniformTypeIdentifiers
 
 enum ConversationAttachmentImage {
-    static func prepare(_ data: Data, originalExtension: String?) -> (Data, String)? {
-        let original = originalExtension.map { (data, $0) }
-        guard data.count > 256 * 1024 || original == nil else { return original }
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return original }
-        // Preserve animated images and their encoding.
-        guard CGImageSourceGetCount(source) == 1 else { return original }
-        var best = original
-        for maxDimension in [2304, 1800, 1440] {
+    static let uploadLimit = 1_000_000
+    static let compressionFailed = "图片无法压缩到 1 MB 以下。"
+
+    static func prepare(_ data: Data) -> (Data, String)? {
+        if data.count < uploadLimit, let ext = fileExtension(data) { return (data, ext) }
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetCount(source) > 0 else { return nil }
+        var maxDimension = 2304
+        while true {
             let options: [CFString: Any] = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceThumbnailMaxPixelSize: maxDimension,
             ]
-            guard let pixels = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { continue }
+            guard let pixels = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
             let transparent = hasTransparency(pixels)
             let format = transparent ? UTType.png : UTType.jpeg
-            let encoded = NSMutableData()
-            guard let destination = CGImageDestinationCreateWithData(
-                encoded, format.identifier as CFString, 1, nil
-            ) else { continue }
-            let settings: [CFString: Any] = transparent ? [:] : [kCGImageDestinationLossyCompressionQuality: 0.87]
-            CGImageDestinationAddImage(destination, pixels, settings as CFDictionary)
-            guard CGImageDestinationFinalize(destination) else { continue }
-            let candidate = encoded as Data
-            if best.map({ candidate.count < $0.0.count }) ?? true {
-                best = (candidate, transparent ? "png" : "jpg")
+            let qualities: [Double?] = transparent ? [nil] : [0.87, 0.76, 0.65]
+            for quality in qualities {
+                let encoded = NSMutableData()
+                guard let destination = CGImageDestinationCreateWithData(
+                    encoded, format.identifier as CFString, 1, nil
+                ) else { continue }
+                let settings: [CFString: Any] = quality.map { [kCGImageDestinationLossyCompressionQuality: $0] } ?? [:]
+                CGImageDestinationAddImage(destination, pixels, settings as CFDictionary)
+                if CGImageDestinationFinalize(destination), encoded.length > 0, encoded.length < uploadLimit {
+                    return (encoded as Data, transparent ? "png" : "jpg")
+                }
             }
-            if let best, best.0.count <= 384 * 1024 { break }
+            let edge = max(pixels.width, pixels.height)
+            guard edge > 1 else { return nil }
+            maxDimension = max(1, edge * 3 / 4)
         }
-        return best
+    }
+
+    private static func fileExtension(_ data: Data) -> String? {
+        let header = [UInt8](data.prefix(12))
+        if header.starts(with: [137, 80, 78, 71, 13, 10, 26, 10]) { return "png" }
+        if header.starts(with: [255, 216, 255]) { return "jpg" }
+        if header.starts(with: [71, 73, 70, 56]) { return "gif" }
+        if header.count == 12, header.starts(with: [82, 73, 70, 70]),
+           Array(header.suffix(4)) == [87, 69, 66, 80] { return "webp" }
+        return nil
     }
 
     private static func hasTransparency(_ image: CGImage) -> Bool {

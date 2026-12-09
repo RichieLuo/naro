@@ -387,10 +387,11 @@ impl Desktop {
         {
             self.view.finished_turn_elapsed_ms = None;
         }
+        // Opening the conversation (and loading its transcript) counts as reading it:
+        // the unread reply is acknowledged regardless of whether the transcript happens to
+        // contain an assistant message, so runs whose reply produced no text still clear.
         if unread_reply.is_some() {
-            self.view.history_attention_reply = unread_reply.filter(|_| {
-                history.messages.iter().any(|entry| entry.role == engine::Role::Assistant)
-            });
+            self.view.history_attention_reply = unread_reply;
         }
         View::reconcile_saved_messages(&mut self.view.outgoing, &history);
         self.view.transcript = history;

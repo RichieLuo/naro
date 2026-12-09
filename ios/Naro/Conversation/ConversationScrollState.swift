@@ -3,7 +3,32 @@ import Foundation
 /// User intent, not layout estimates, owns automatic following. In particular,
 /// shrinking lazy content or a bottom-sentinel update must never resume following.
 struct ConversationScrollState {
+    struct Metrics: Equatable {
+        let nearBottom: Bool
+        let needsFollowSnap: Bool
+        let isScrollable: Bool
+        let distanceFromBottom: Double
+    }
+
     static let bottomTolerance: CGFloat = 26
+
+    /// Evaluates scroll progress from SwiftUI `ScrollGeometry` fields, where
+    /// `viewportHeight` (`containerSize.height`) already excludes `contentInsets`.
+    static func metrics(
+        contentHeight: CGFloat,
+        viewportHeight: CGFloat,
+        insetTop: CGFloat,
+        offsetY: CGFloat
+    ) -> Metrics {
+        let maxOffset = contentHeight - viewportHeight - insetTop
+        let distance = Double(maxOffset - offsetY)
+        return Metrics(
+            nearBottom: distance <= Double(bottomTolerance),
+            needsFollowSnap: distance > 1,
+            isScrollable: contentHeight > viewportHeight + 1,
+            distanceFromBottom: distance
+        )
+    }
     private(set) var followLatest = true
     private(set) var userScrolling = false
     private var startOffset: Double?

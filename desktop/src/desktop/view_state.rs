@@ -118,6 +118,7 @@ impl ReferencePicker {
 #[derive(Default)]
 pub(super) struct SettingsPage {
     pub(super) tab: ui::SettingsTab,
+    pub(super) search_query: String,
     pub(super) default_model_provider: Option<Provider>,
     pub(super) remote_file_access: bool,
     pub(super) remote_file_access_error: Option<String>,

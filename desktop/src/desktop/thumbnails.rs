@@ -100,7 +100,7 @@ impl<'a> ThumbnailSource<'a> {
                     if !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
                         return Err(ImageLoadError::Unavailable);
                     }
-                    ImageAttachment::from_file(path).map_err(|_| ImageLoadError::Unavailable)
+                    ImageAttachment::preview_file(path).map_err(|_| ImageLoadError::Unavailable)
                 })
             }
             Self::Inline(image) => {
@@ -128,7 +128,7 @@ fn decode_remote_image(bytes: Result<Vec<u8>, String>) -> ImageLoad<ImageAttachm
         REMOTE_FILE_ACCESS_DENIED => ImageLoadError::RemoteFileAccessDenied,
         _ => ImageLoadError::Unavailable,
     })?;
-    ImageAttachment::from_bytes("image", &bytes).map_err(|_| ImageLoadError::Unavailable)
+    ImageAttachment::preview_bytes("image", &bytes).map_err(|_| ImageLoadError::Unavailable)
 }
 
 #[derive(Default)]
