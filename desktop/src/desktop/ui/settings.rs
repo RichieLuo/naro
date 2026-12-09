@@ -499,10 +499,12 @@ impl Desktop {
                                                 bottom: 12,
                                             })
                                             .show(ui, |ui| {
-                                                ui.set_width((content_width - 46.).max(1.));
-                                                ui.with_layout(
+                                                let header_w = (content_width - 46.).max(1.);
+                                                ui.allocate_ui_with_layout(
+                                                    vec2(header_w, 0.),
                                                     Layout::right_to_left(Align::Min),
                                                     |ui| {
+                                                        ui.set_width(header_w);
                                                         if Icon::Close
                                                             .button(
                                                                 ui,
@@ -584,21 +586,26 @@ impl Desktop {
                                                     .show(ui, |ui| {
                                                         let inner_w =
                                                             ui.available_width().max(1.);
-                                                        ui.set_width(inner_w);
-                                                        ui.spacing_mut().item_spacing =
-                                                            vec2(8., 0.);
-                                                        if !query.is_empty() {
-                                                            if let Some(target_tab) =
-                                                                render_settings_search_results(
-                                                                    ui, &matches, language, palette,
-                                                                )
-                                                            {
-                                                                page.tab = target_tab;
-                                                                page.search_query.clear();
-                                                            }
-                                                            return;
-                                                        }
-                                                        match page.tab {
+                                                        ui.allocate_ui_with_layout(
+                                                            vec2(inner_w, 0.),
+                                                            Layout::top_down(Align::Min),
+                                                            |ui| {
+                                                                ui.set_width(inner_w);
+                                                                ui.spacing_mut().item_spacing =
+                                                                    vec2(8., 0.);
+                                                                if !query.is_empty() {
+                                                                    if let Some(target_tab) =
+                                                                        render_settings_search_results(
+                                                                            ui, &matches, language,
+                                                                            palette,
+                                                                        )
+                                                                    {
+                                                                        page.tab = target_tab;
+                                                                        page.search_query.clear();
+                                                                    }
+                                                                    return;
+                                                                }
+                                                                match page.tab {
                                             SettingsTab::General => {
                                                 settings_card(ui, |ui| {
                                                     settings_row(
@@ -1762,6 +1769,8 @@ impl Desktop {
                                                 });
                                             }
                                         }
+                                                            },
+                                                        );
                                                     });
                                             });
                                     });
@@ -1903,12 +1912,12 @@ impl Desktop {
 
 }
 
-fn settings_search_box(
+pub(super) fn settings_search_box(
     ui: &mut Ui,
     query: &mut String,
     language: Language,
     palette: Palette,
-) {
+) -> egui::Response {
     let id = ui.make_persistent_id("settings search input");
     let focused = ui.ctx().memory(|memory| memory.has_focus(id));
     if focused
@@ -1936,40 +1945,44 @@ fn settings_search_box(
         .corner_radius(9)
         .inner_margin(Margin::symmetric(9, 4))
         .show(ui, |ui| {
-            ui.set_width((width - 18.).max(1.));
-            ui.set_min_height(22.);
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 6.;
-                let (icon_rect, _) =
-                    ui.allocate_exact_size(vec2(14., 14.), egui::Sense::hover());
-                Icon::Search.paint(ui.painter(), icon_rect.center(), palette.muted);
-                let has_text = !query.is_empty();
-                let clear_space = if has_text { 20. } else { 0. };
-                let edit_width = (ui.available_width() - clear_space).max(1.);
-                input::text_edit(
-                    ui,
-                    TextEdit::singleline(query)
-                        .id(id)
-                        .font(FontId::proportional(12.5))
-                        .desired_width(edit_width)
-                        .frame(false)
-                        .hint_text(input::hint_text(language.text("搜索设置"))),
-                    false,
-                );
-                if has_text {
-                    let clear = ui
-                        .add(
-                            Button::new(RichText::new("×").size(13.).color(palette.muted))
-                                .frame_when_inactive(false)
-                                .min_size(vec2(16., 16.)),
-                        )
-                        .on_hover_text(language.text("清空搜索"));
-                    if clear.clicked() {
-                        query.clear();
+            let inner_width = (width - 18.).max(1.);
+            ui.allocate_ui_with_layout(
+                vec2(inner_width, 22.),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.;
+                    let (icon_rect, _) =
+                        ui.allocate_exact_size(vec2(14., 14.), egui::Sense::hover());
+                    Icon::Search.paint(ui.painter(), icon_rect.center(), palette.muted);
+                    let has_text = !query.is_empty();
+                    let clear_space = if has_text { 20. } else { 0. };
+                    let edit_width = (ui.available_width() - clear_space).max(1.);
+                    input::text_edit(
+                        ui,
+                        TextEdit::singleline(query)
+                            .id(id)
+                            .font(FontId::proportional(12.5))
+                            .desired_width(edit_width)
+                            .frame(false)
+                            .hint_text(input::hint_text(language.text("搜索设置"))),
+                        false,
+                    );
+                    if has_text {
+                        let clear = ui
+                            .add(
+                                Button::new(RichText::new("×").size(13.).color(palette.muted))
+                                    .frame_when_inactive(false)
+                                    .min_size(vec2(16., 16.)),
+                            )
+                            .on_hover_text(language.text("清空搜索"));
+                        if clear.clicked() {
+                            query.clear();
+                        }
                     }
-                }
-            });
-        });
+                },
+            );
+        })
+        .response
 }
 
 fn render_settings_search_results(
