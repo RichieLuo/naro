@@ -428,7 +428,17 @@ fn windows_file_id(path: &Path) -> Option<(u32, u32, u32)> {
     ))
 }
 
-fn spawn_raw(command: &mut Command, cwd: &Path) -> Result<Child, String> {
+#[derive(Clone, Copy)]
+enum WindowsConsole {
+    Hidden,
+    Detached,
+}
+
+fn spawn_raw(
+    command: &mut Command,
+    cwd: &Path,
+    windows_console: WindowsConsole,
+) -> Result<Child, String> {
     if let Some(proxy) = crate::settings::cli_proxy()? {
         for key in [
             "HTTP_PROXY",
@@ -460,8 +470,16 @@ fn spawn_raw(command: &mut Command, cwd: &Path) -> Result<Child, String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
+        use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, DETACHED_PROCESS};
+        // CREATE_NO_WINDOW still allocates a console. For pipe-only calls,
+        // DETACHED_PROCESS avoids starting a console host in the first place.
+        command.creation_flags(match windows_console {
+            WindowsConsole::Hidden => CREATE_NO_WINDOW,
+            WindowsConsole::Detached => DETACHED_PROCESS,
+        });
     }
+    #[cfg(not(windows))]
+    let _ = windows_console;
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -483,7 +501,11 @@ pub(super) struct Process {
 }
 impl Process {
     pub fn spawn(command: &mut Command, cwd: &Path) -> Result<Self, String> {
-        Self::with_reader(command, cwd, read_cli_frame)
+        Self::with_reader(command, cwd, WindowsConsole::Hidden, read_cli_frame)
+    }
+
+    pub fn spawn_detached(command: &mut Command, cwd: &Path) -> Result<Self, String> {
+        Self::with_reader(command, cwd, WindowsConsole::Detached, read_cli_frame)
     }
 
     pub fn spawn_materials(
@@ -502,7 +524,7 @@ impl Process {
         cwd: &Path,
         timeout: Duration,
     ) -> Result<Value, String> {
-        let process = Self::with_reader(command, cwd, |reader| {
+        let process = Self::with_reader(command, cwd, WindowsConsole::Hidden, |reader| {
             let mut bytes = Vec::new();
             reader
                 .take(4 * 1024 * 1024)
@@ -519,12 +541,12 @@ impl Process {
         )
     }
 
-    pub fn first_line(
+    pub fn first_line_detached(
         command: &mut Command,
         cwd: &Path,
         timeout: Duration,
     ) -> Result<String, String> {
-        let process = Self::with_reader(command, cwd, |reader| {
+        let process = Self::with_reader(command, cwd, WindowsConsole::Detached, |reader| {
             Ok(read_frame_with_limit(reader, 4096)?
                 .map(|line| Value::String(String::from_utf8_lossy(&line).trim().to_owned())))
         })?;
@@ -541,11 +563,12 @@ impl Process {
     fn with_reader(
         command: &mut Command,
         cwd: &Path,
+        windows_console: WindowsConsole,
         mut read: impl FnMut(&mut BufReader<std::process::ChildStdout>) -> Result<Option<Value>, String>
         + Send
         + 'static,
     ) -> Result<Self, String> {
-        let mut child = spawn_raw(command, cwd)?;
+        let mut child = spawn_raw(command, cwd, windows_console)?;
         #[cfg(windows)]
         let job = match WindowsJob::attach(&child) {
             Ok(job) => job,
@@ -710,12 +733,13 @@ fn kill_tree(pid: u32) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::DETACHED_PROCESS;
         let _ = Command::new("taskkill.exe")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .creation_flags(0x08000000)
+            .creation_flags(DETACHED_PROCESS)
             .status();
     }
     #[cfg(unix)]

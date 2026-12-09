@@ -763,6 +763,8 @@ impl Desktop {
                     ui.add_space(24.);
                     centered(ui, COLUMN, |ui| self.conversation(ui));
                 }
+                #[cfg(target_os = "windows")]
+                visualization::inline::scroll_chat(ui);
                 ui.add_space(20.);
                 if std::mem::take(&mut self.view.reveal_outgoing) {
                     ui.scroll_to_cursor(Some(Align::Max));

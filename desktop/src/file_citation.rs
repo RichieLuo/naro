@@ -1,8 +1,11 @@
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
-use std::{borrow::Cow, fmt::Write};
+use std::{borrow::Cow, fmt::Write, path::Path};
 
 const DIRECTIVE: &str = ":codex-file-citation{";
+const VISUALIZATION: &str = "\u{e200}visualize\u{e202}";
+const VISUALIZATION_END: char = '\u{e201}';
+pub(crate) const VISUALIZATION_FRAGMENT: &str = "#naro-visualization";
 const PATH_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'/')
     .remove(b'-')
@@ -10,40 +13,48 @@ const PATH_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'.')
     .remove(b'~');
 
-/// Translate Codex's file references into ordinary Markdown links for display.
+/// Translate Codex's file and visualization references into Markdown links for display.
 pub(crate) fn markdown_links(source: &str, options: Options) -> Cow<'_, str> {
-    if !source.contains(DIRECTIVE) {
+    if !source.contains(DIRECTIVE) && !source.contains(VISUALIZATION) {
         return Cow::Borrowed(source);
     }
 
     let mut markdown = String::new();
     let mut cursor = 0;
     let mut literal_depth = 0;
-    for (event, range) in Parser::new_ext(source, options).into_offset_iter() {
+    for (event, mut range) in Parser::new_ext(source, options).into_offset_iter() {
         match event {
             Event::Start(Tag::CodeBlock(_) | Tag::Link { .. } | Tag::Image { .. }) => {
                 literal_depth += 1;
+                continue;
             }
-            Event::End(TagEnd::CodeBlock | TagEnd::Link | TagEnd::Image) => literal_depth -= 1,
-            Event::Text(_) if literal_depth == 0 => {
-                for (index, _) in source[range.clone()].match_indices(DIRECTIVE) {
-                    let start = range.start + index;
-                    if start < cursor || escaped(&source[..start]) {
-                        continue;
-                    }
-                    let body = start + DIRECTIVE.len();
-                    let Some((length, path)) = citation_path(&source[body..]) else {
-                        continue;
-                    };
-                    let Some(link) = file_link(&path) else {
-                        continue;
-                    };
-                    markdown.push_str(&source[cursor..start]);
-                    markdown.push_str(&link);
-                    cursor = body + length;
+            Event::End(TagEnd::CodeBlock | TagEnd::Link | TagEnd::Image) => {
+                literal_depth -= 1;
+                continue;
+            }
+            Event::Start(Tag::DefinitionListDefinition) => {
+                // The source range still includes the leading colon that the definition's text omits.
+                let content = source[range.clone()].trim_start_matches([' ', '\t']);
+                if !content.starts_with(DIRECTIVE) {
+                    continue;
                 }
+                range.start = range.end - content.len();
+                range.end = range.start + DIRECTIVE.len();
             }
-            _ => {}
+            Event::Text(_) if literal_depth == 0 => {}
+            _ => continue,
+        }
+        for (index, _) in source[range.clone()].match_indices([':', '\u{e200}']) {
+            let start = range.start + index;
+            if start < cursor || escaped(&source[..start]) {
+                continue;
+            }
+            let Some((length, link)) = reference_link(&source[start..]) else {
+                continue;
+            };
+            markdown.push_str(&source[cursor..start]);
+            markdown.push_str(&link);
+            cursor = start + length;
         }
     }
     if cursor == 0 {
@@ -52,6 +63,42 @@ pub(crate) fn markdown_links(source: &str, options: Options) -> Cow<'_, str> {
         markdown.push_str(&source[cursor..]);
         Cow::Owned(markdown)
     }
+}
+
+#[derive(serde::Deserialize)]
+struct Visualization {
+    path: String,
+    title: Option<String>,
+}
+
+fn reference_link(source: &str) -> Option<(usize, String)> {
+    if let Some(body) = source.strip_prefix(DIRECTIVE) {
+        let (length, path) = citation_path(body)?;
+        return Some((DIRECTIVE.len() + length, file_link(&path, None, "")?));
+    }
+
+    let body = source.strip_prefix(VISUALIZATION)?;
+    let (json, _) = body.lines().next()?.split_once(VISUALIZATION_END)?;
+    let visualization: Visualization = serde_json::from_str(json).ok()?;
+    if !is_html_file(Path::new(&visualization.path)) {
+        return None;
+    }
+    let title = visualization
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty() && !title.chars().any(char::is_control));
+    let link = file_link(&visualization.path, title, VISUALIZATION_FRAGMENT)?;
+    Some((
+        VISUALIZATION.len() + json.len() + VISUALIZATION_END.len_utf8(),
+        link,
+    ))
+}
+
+pub(crate) fn is_html_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"))
 }
 
 fn escaped(prefix: &str) -> bool {
@@ -99,7 +146,7 @@ fn citation_path(body: &str) -> Option<(usize, Cow<'_, str>)> {
     }
 }
 
-fn file_link(path: &str) -> Option<String> {
+fn file_link(path: &str, title: Option<&str>, fragment: &str) -> Option<String> {
     if path.starts_with("//") || path.starts_with('\\') || path.chars().any(char::is_control) {
         return None;
     }
@@ -129,12 +176,12 @@ fn file_link(path: &str) -> Option<String> {
         let target = utf8_percent_encode(path, PATH_ENCODE_SET);
         (path.rsplit('/').next()?, format!("{prefix}{target}"))
     };
-    if name.is_empty() || matches!(name, "." | "..") || target.len() > 4096 {
+    if name.is_empty() || matches!(name, "." | "..") || target.len() + fragment.len() > 4096 {
         return None;
     }
 
     let mut link = String::from("[");
-    for ch in name.chars() {
+    for ch in title.unwrap_or(name).chars() {
         if matches!(
             ch,
             '&' | '<' | '>' | '[' | ']' | '*' | '_' | '`' | '~' | '|' | '\\'
@@ -144,7 +191,7 @@ fn file_link(path: &str) -> Option<String> {
             link.push(ch);
         }
     }
-    let _ = write!(link, "](<{target}>)");
+    let _ = write!(link, "](<{target}{fragment}>)");
     Some(link)
 }
 
@@ -176,18 +223,82 @@ mod tests {
     }
 
     #[test]
-    fn codex_citation_preserves_literals_and_incomplete_markup() {
+    fn consecutive_codex_citations_render_with_definition_lists_enabled() {
+        let source = r#":codex-file-citation{path="H:/Download/原始订单.csv" artifact_kind="workbook" purpose="source"}
+:codex-file-citation{path="H:/Download/财务对账.csv" artifact_kind="workbook" purpose="source"}
+:codex-file-citation{path="H:/Download/调整记录.csv" artifact_kind="workbook" purpose="source"}
+
+退款见 :codex-file-citation{path="H:/Download/售后退款.csv" artifact_kind="workbook" purpose="source"}。
+
+应收余额
+: 尚未收款的金额。
+"#;
+        let options = Options::ENABLE_DEFINITION_LIST;
+        let markdown = markdown_links(source, options);
+        let mut html = String::new();
+        pulldown_cmark::html::push_html(&mut html, Parser::new_ext(&markdown, options));
+        for file in [
+            "原始订单.csv",
+            "财务对账.csv",
+            "调整记录.csv",
+            "售后退款.csv",
+        ] {
+            assert!(
+                html.contains(&format!(">{file}</a>")),
+                "missing {file}: {html}"
+            );
+        }
+        assert_eq!(html.matches("<dl>").count(), 1);
+        assert!(html.contains("<dt>应收余额</dt>"));
+        assert!(html.contains("<dd>尚未收款的金额。</dd>"));
+    }
+
+    #[test]
+    fn visualization_reference_links_to_the_html_file_with_its_title() {
+        let reference = serde_json::json!({
+            "path": r"D:\Naro previews\动效 [1].html",
+            "mode": "wide",
+            "title": "Naro [回复] 动效",
+        });
+        let source = format!("{VISUALIZATION}{reference}{VISUALIZATION_END}");
+        let markdown = markdown_links(&source, Options::empty());
+        let mut html = String::new();
+        pulldown_cmark::html::push_html(&mut html, Parser::new(&markdown));
+        assert_eq!(
+            html,
+            concat!(
+                "<p><a href=\"file:///D:/Naro%20previews/%E5%8A%A8%E6%95%88%20%5B1%5D.html#naro-visualization\">",
+                "Naro [回复] 动效</a></p>\n",
+            )
+        );
+    }
+
+    #[test]
+    fn file_references_preserve_literals_and_incomplete_markup() {
         let directive = r#":codex-file-citation{path="/tmp/report.csv"}"#;
+        let visualization = format!(
+            "{VISUALIZATION}{}{VISUALIZATION_END}",
+            r#"{"path":"/tmp/preview.html"}"#
+        );
         for source in [
             format!("`{directive}`"),
             format!("```text\n{directive}\n```"),
             format!("    {directive}"),
+            format!("Term\n: ```text\n  {directive}\n  ```"),
             format!("\\{directive}"),
             format!("[{directive}](https://example.test)"),
             directive.trim_end_matches('}').into(),
+            format!("`{visualization}`"),
+            format!("```text\n{visualization}\n```"),
+            visualization.trim_end_matches(VISUALIZATION_END).into(),
+            visualization.replace("preview.html", "preview.exe"),
+            visualization.replace("/tmp/preview.html", "https://example.test/preview.html"),
         ] {
             assert!(
-                matches!(markdown_links(&source, Options::empty()), Cow::Borrowed(_)),
+                matches!(
+                    markdown_links(&source, Options::ENABLE_DEFINITION_LIST),
+                    Cow::Borrowed(_)
+                ),
                 "{source}"
             );
         }

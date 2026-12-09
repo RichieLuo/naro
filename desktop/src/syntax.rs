@@ -202,7 +202,7 @@ pub(crate) fn highlight_html(source: &str, lang: &str) -> Option<String> {
     Some(html)
 }
 
-fn push_escaped_html(out: &mut String, text: &str) {
+pub(crate) fn push_escaped_html(out: &mut String, text: &str) {
     for ch in text.chars() {
         match ch {
             '&' => out.push_str("&amp;"),

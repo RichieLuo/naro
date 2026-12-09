@@ -581,6 +581,31 @@ mod tests {
     }
 
     #[test]
+    fn visualization_references_use_scoped_file_preview_links() {
+        let workspace = tempfile::tempdir().unwrap();
+        let path = workspace.path().join("animation.html");
+        let fragment = "<canvas></canvas><script>console.log('animation');</script>";
+        std::fs::write(&path, fragment).unwrap();
+        let marker = format!(
+            "\u{e200}visualize\u{e202}{}\u{e201}",
+            serde_json::json!({ "path": path }),
+        );
+        let previews = Previews::new();
+        let rendered = previews
+            .for_workspace(workspace.path())
+            .render(&marker, &[]);
+        let key = rendered.file_links.values().next().unwrap();
+        assert!(rendered.html.contains(&format!(
+            r#"href="/api/file-previews/{key}">animation.html</a>"#
+        )));
+        assert_eq!(previews.file(key).unwrap().unwrap().text, fragment);
+        let outside = tempfile::tempdir().unwrap();
+        let rendered = previews.for_workspace(outside.path()).render(&marker, &[]);
+        assert!(rendered.file_links.is_empty());
+        assert_eq!(rendered.html, "<p>animation.html</p>\n");
+    }
+
+    #[test]
     fn task_share_markdown_keeps_formatting_without_actions_or_resource_urls() {
         let html = render_read_only_markdown(concat!(
             "## Result\n\n**Bold** [report](file:///private/report.txt) ",

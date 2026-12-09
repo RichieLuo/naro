@@ -626,22 +626,10 @@ pub(super) fn quota() -> Result<Quota, String> {
     let cwd = std::env::temp_dir();
     let mut version = process::cli_command(Provider::Antigravity)?;
     version.arg("--version");
-    let version = Process::first_line(&mut version, &cwd, Duration::from_secs(4))?;
-    let mut components = version.trim_start_matches('v').split(['.', '-', '+']);
-    let number = |component: Option<&str>| component.and_then(|part| part.parse::<u32>().ok());
-    let installed = (
-        number(components.next()),
-        number(components.next()),
-        number(components.next()),
-    );
-    // Older versions can pass a slash command through as a model prompt.
-    if !matches!(installed, (Some(major), Some(minor), Some(patch)) if (major, minor, patch) >= (1, 1, 11))
-    {
-        return Err("查看额度需要 Antigravity CLI 1.1.11 或更新版本。".into());
-    }
+    let version = Process::first_line_detached(&mut version, &cwd, Duration::from_secs(4))?;
     let mut command = process::cli_command(Provider::Antigravity)?;
-    command.args(["--print", "/usage", "--output-format", "stream-json"]);
-    let process = Process::spawn(&mut command, &cwd)?;
+    command.args(quota_args(&version)?);
+    let process = Process::spawn_detached(&mut command, &cwd)?;
     let cancel = AtomicBool::new(false);
     let deadline = Instant::now() + Duration::from_secs(19);
     loop {
@@ -657,6 +645,25 @@ pub(super) fn quota() -> Result<Quota, String> {
         if frame["event"] == "result" {
             return Err("Antigravity 未返回额度，请检查目标电脑的登录和 CLI 网络设置。".into());
         }
+    }
+}
+
+fn quota_args(version: &str) -> Result<&'static [&'static str], String> {
+    let mut components = version.trim_start_matches('v').split(['.', '-', '+']);
+    let number = |component: Option<&str>| component.and_then(|part| part.parse::<u32>().ok());
+    match (
+        number(components.next()),
+        number(components.next()),
+        number(components.next()),
+    ) {
+        (Some(major), Some(minor), Some(patch)) if (major, minor, patch) >= (1, 5, 22) => {
+            Ok(&["usage", "--output-format", "stream-json"])
+        }
+        (Some(major), Some(minor), Some(patch)) if (major, minor, patch) >= (1, 1, 11) => {
+            Ok(&["--print", "/usage", "--output-format", "stream-json"])
+        }
+        // Older versions can pass a slash command through as a model prompt.
+        _ => Err("查看额度需要 Antigravity CLI 1.1.11 或更新版本。".into()),
     }
 }
 
@@ -1574,6 +1581,29 @@ fn ask(rpc: &Rpc, turn: &Turn<'_>, id: &Value, schema: &Value) -> Result<(), Str
         }
         json!({"action":"accept","content":content})
     })
+}
+
+#[cfg(test)]
+mod quota_tests {
+    use super::*;
+
+    #[test]
+    fn selects_the_supported_quota_command_without_sending_a_prompt_to_older_clis() {
+        for version in ["1.1.11", "1.5.21"] {
+            assert_eq!(
+                quota_args(version).unwrap(),
+                ["--print", "/usage", "--output-format", "stream-json"]
+            );
+        }
+        for version in ["1.5.22", "v1.5.27+build"] {
+            assert_eq!(
+                quota_args(version).unwrap(),
+                ["usage", "--output-format", "stream-json"]
+            );
+        }
+        assert!(quota_args("1.1.10").is_err());
+        assert!(quota_args("unknown").is_err());
+    }
 }
 
 #[cfg(test)]

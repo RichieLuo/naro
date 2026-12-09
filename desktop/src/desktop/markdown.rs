@@ -1,8 +1,9 @@
 use super::{
     Language,
     style::{SCROLL_SOURCE, Icon, Palette, copy_feedback_active, copy_with_feedback, surface},
-    syntax,
+    syntax, visualization,
 };
+use crate::file_citation::{VISUALIZATION_FRAGMENT, is_html_file};
 use crate::file_preview::{
     MAX_REPLY_IMAGE_PREVIEWS, local_file, reply_image_file, reply_image_link,
 };
@@ -31,6 +32,9 @@ pub(super) fn render(
 ) -> Option<PathBuf> {
     match render_markdown(ui, cache, text, FileLinks::Local(cwd))? {
         FileLink::Local(path) => Some(path),
+        FileLink::Visualization(path) => visualization::open(ui.ctx(), &path)
+            .is_none()
+            .then_some(path),
         FileLink::Remote(_) => None,
     }
 }
@@ -42,7 +46,7 @@ pub(super) fn render_remote(
     links: &BTreeMap<String, String>,
 ) -> Option<String> {
     match render_markdown(ui, cache, text, FileLinks::Remote(links))? {
-        FileLink::Local(_) => None,
+        FileLink::Local(_) | FileLink::Visualization(_) => None,
         FileLink::Remote(key) => Some(key.to_owned()),
     }
 }
@@ -55,6 +59,7 @@ enum FileLinks<'a> {
 
 enum FileLink<'a> {
     Local(PathBuf),
+    Visualization(PathBuf),
     Remote(&'a str),
 }
 
@@ -84,7 +89,7 @@ struct PreparedMarkdown {
     marker: String,
     blocks: Vec<(Range<usize>, Block)>,
     link_targets: Vec<String>,
-    table_link_targets: Vec<String>,
+    block_link_targets: Vec<String>,
     preview_targets: Vec<String>,
 }
 
@@ -115,7 +120,7 @@ fn prepare_markdown(text: &str) -> PreparedMarkdown {
     let text = crate::file_citation::markdown_links(text, parser_options());
     let text = text.as_ref();
     let mut link_targets = Vec::new();
-    let mut table_link_targets = Vec::new();
+    let mut block_link_targets = Vec::new();
     let mut preview_targets = Vec::new();
     let mut blocks = Vec::new();
     let mut code: Option<(Range<usize>, CodeBlock)> = None;
@@ -130,7 +135,30 @@ fn prepare_markdown(text: &str) -> PreparedMarkdown {
                     continue;
                 }
                 if table.is_some() {
-                    table_link_targets.push(dest_url.to_string());
+                    block_link_targets.push(dest_url.to_string());
+                } else if dest_url.ends_with(VISUALIZATION_FRAGMENT)
+                    && text[..range.start]
+                        .rsplit('\n')
+                        .next()
+                        .unwrap_or_default()
+                        .trim()
+                        .is_empty()
+                    && text[range.end..]
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .trim()
+                        .is_empty()
+                {
+                    block_link_targets.push(dest_url.to_string());
+                    let source = text[range.clone()].to_owned();
+                    blocks.push((
+                        range,
+                        Block::Visualization {
+                            target: dest_url.to_string(),
+                            source,
+                        },
+                    ));
                 }
                 preview_targets.push(dest_url.to_string());
                 link_targets.push(dest_url.into_string());
@@ -197,7 +225,7 @@ fn prepare_markdown(text: &str) -> PreparedMarkdown {
         marker,
         blocks,
         link_targets,
-        table_link_targets,
+        block_link_targets,
         preview_targets,
     }
 }
@@ -242,16 +270,22 @@ fn render_markdown<'a>(
     let prepared = prepared_markdown(ui.ctx(), text);
     cache.link_hooks_clear();
     let mut linked_files = Vec::new();
-    let mut table_cache = CommonMarkCache::default();
-    for target in &prepared.table_link_targets {
-        table_cache.add_link_hook(target);
+    let mut block_cache = CommonMarkCache::default();
+    for target in &prepared.block_link_targets {
+        block_cache.add_link_hook(target);
     }
     for target in &prepared.link_targets {
         cache.add_link_hook(target);
         // Resolve against the current workspace/host, never the cached document's
         // original cwd or remote file keys.
         let file = match links {
-            FileLinks::Local(cwd) => local_file(target, cwd).map(FileLink::Local),
+            FileLinks::Local(cwd) => local_file(target, cwd).map(|path| {
+                if target.ends_with(VISUALIZATION_FRAGMENT) && is_html_file(&path) {
+                    FileLink::Visualization(path)
+                } else {
+                    FileLink::Local(path)
+                }
+            }),
             FileLinks::Remote(keys) => keys.get(target).map(|key| FileLink::Remote(key.as_str())),
         };
         if let Some(file) = file {
@@ -259,7 +293,7 @@ fn render_markdown<'a>(
         }
     }
 
-    let table_link = Rc::new(Cell::new(None));
+    let block_link = Rc::new(Cell::new(None));
     ui.scope(|ui| {
         // CommonMark builds a LayoutJob for links. An explicit text color on its
         // sections would override the hyperlink color chosen by egui.
@@ -274,8 +308,12 @@ fn render_markdown<'a>(
         } else {
             // Use the viewer's block callback so lists, quotes and reference links
             // still belong to one Markdown document.
-            let table_cache = RefCell::new(table_cache);
-            let table_link = table_link.clone();
+            let block_cache = RefCell::new(block_cache);
+            let block_link = block_link.clone();
+            let local_cwd = match links {
+                FileLinks::Local(cwd) => Some(cwd.to_owned()),
+                FileLinks::Remote(_) => None,
+            };
             let targets = linked_files
                 .iter()
                 .map(|(target, _)| target.to_string())
@@ -302,17 +340,29 @@ fn render_markdown<'a>(
                                 egui::UiStackInfo::default()
                                     .with_tag_value(CHAT_LINE_HEIGHT_TAG, None::<f32>),
                             ),
-                        |ui| match block {
-                            Block::Code(code) => render_code_block(ui, code),
-                            Block::Table(table) => {
-                                let mut cache = table_cache.borrow_mut();
-                                table.show(ui, &mut cache, remote);
-                                if let Some(index) = targets
-                                    .iter()
-                                    .position(|target| cache.get_link_hook(target) == Some(true))
-                                {
-                                    table_link.set(Some(index));
+                        |ui| {
+                            let mut cache = block_cache.borrow_mut();
+                            match block {
+                                Block::Code(code) => render_code_block(ui, code),
+                                Block::Table(table) => table.show(ui, &mut cache, remote),
+                                Block::Visualization { target, source } => {
+                                    if let Some(cwd) = local_cwd.as_deref()
+                                        && let Some(path) = local_file(target, cwd)
+                                        && is_html_file(&path)
+                                        && visualization::show_inline(ui, &path)
+                                    {
+                                        return;
+                                    }
+                                    let viewer =
+                                        CommonMarkViewer::new().explicit_image_uri_scheme(true);
+                                    show_markdown(ui, &mut cache, source, viewer, remote);
                                 }
+                            }
+                            if let Some(index) = targets
+                                .iter()
+                                .position(|target| cache.get_link_hook(target) == Some(true))
+                            {
+                                block_link.set(Some(index));
                             }
                         },
                     );
@@ -330,7 +380,9 @@ fn render_markdown<'a>(
     super::chat_menu::publish_hovered_file(
         ui.ctx(),
         linked_files.iter().filter_map(|(target, file)| match file {
-            FileLink::Local(path) => Some((target.as_ref(), path.as_path())),
+            FileLink::Local(path) | FileLink::Visualization(path) => {
+                Some((target.as_ref(), path.as_path()))
+            }
             FileLink::Remote(_) => None,
         }),
     );
@@ -338,7 +390,7 @@ fn render_markdown<'a>(
         .into_iter()
         .enumerate()
         .find(|(index, (target, _))| {
-            table_link.get() == Some(*index) || cache.get_link_hook(target) == Some(true)
+            block_link.get() == Some(*index) || cache.get_link_hook(target) == Some(true)
         })
         .map(|(_, (_, file))| file)
 }
@@ -551,6 +603,7 @@ fn image_alt_text<'a>(source: &'a str, cache: &mut CommonMarkCache) -> Cow<'a, s
 enum Block {
     Code(CodeBlock),
     Table(MarkdownTable),
+    Visualization { target: String, source: String },
 }
 
 type TableCell = Vec<(String, bool)>;
@@ -1223,7 +1276,12 @@ mod tests {
     fn cached_markdown_resolves_file_links_against_the_current_workspace_and_host_keys() {
         let ctx = egui::Context::default();
         let mut cache = CommonMarkCache::default();
-        let document = "[Source](src/main.rs)\n\n| File |\n| --- |\n| [Table source](src/lib.rs) |\n\n```text\ncode\n```";
+        let document = concat!(
+            "[Source](src/main.rs)\n\n| File |\n| --- |\n| [Table source](src/lib.rs) |\n\n```text\ncode\n```\n\n",
+            r#":codex-file-citation{path="summary.csv"}"#,
+            "\n",
+            r#":codex-file-citation{path="details.csv"}"#,
+        );
         let frame = |cache: &mut CommonMarkCache, links, events| {
             let mut opened = None;
             let output = ctx.run(
@@ -1251,10 +1309,14 @@ mod tests {
             BTreeMap::from([
                 ("src/main.rs".to_owned(), "first-source-key".to_owned()),
                 ("src/lib.rs".to_owned(), "first-table-key".to_owned()),
+                ("summary.csv".to_owned(), "first-summary-key".to_owned()),
+                ("details.csv".to_owned(), "first-details-key".to_owned()),
             ]),
             BTreeMap::from([
                 ("src/main.rs".to_owned(), "second-source-key".to_owned()),
                 ("src/lib.rs".to_owned(), "second-table-key".to_owned()),
+                ("summary.csv".to_owned(), "second-summary-key".to_owned()),
+                ("details.csv".to_owned(), "second-details-key".to_owned()),
             ]),
         ];
         let mut previous = None;
@@ -1269,7 +1331,12 @@ mod tests {
             if let Some(previous) = previous.replace(prepared.clone()) {
                 assert!(Arc::ptr_eq(&prepared, &previous));
             }
-            for (label, target) in [("Source", "src/main.rs"), ("Table source", "src/lib.rs")] {
+            for (label, target) in [
+                ("Source", "src/main.rs"),
+                ("Table source", "src/lib.rs"),
+                ("summary.csv", "summary.csv"),
+                ("details.csv", "details.csv"),
+            ] {
                 let pos = output
                     .shapes
                     .iter()
@@ -1302,6 +1369,72 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn clicking_a_visualization_opens_an_isolated_html_preview() {
+        let workspace = tempfile::tempdir().unwrap();
+        let path = workspace.path().join("Naro preview #1.html");
+        std::fs::write(
+            &path,
+            r#"<canvas></canvas><script>const label = "动效";</script>"#,
+        )
+        .unwrap();
+        let document = format!(
+            "\u{e200}visualize\u{e202}{}\u{e201}",
+            serde_json::json!({ "path": path })
+        );
+        let ctx = egui::Context::default();
+        let mut cache = CommonMarkCache::default();
+        let mut frame = |events| {
+            ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        assert_eq!(render(ui, &mut cache, &document, workspace.path()), None);
+                    });
+                },
+            )
+        };
+        frame(Vec::new());
+        let idle = frame(Vec::new());
+        assert!(idle.platform_output.commands.is_empty());
+        let pos = idle
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Naro preview #1.html" => {
+                    Some(text.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("visualization link should be painted");
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let clicked = frame(vec![
+            egui::Event::PointerMoved(pos),
+            button(true),
+            button(false),
+        ]);
+        let [egui::OutputCommand::OpenUrl(command)] = clicked.platform_output.commands.as_slice()
+        else {
+            panic!(
+                "click should open a browser preview: {:?}",
+                clicked.platform_output.commands
+            );
+        };
+        let preview = Url::parse(&command.url).unwrap().to_file_path().unwrap();
+        assert_ne!(preview, path);
+        let html = std::fs::read_to_string(preview).unwrap();
+        assert!(html.contains("<iframe sandbox=\"allow-scripts\""));
+        assert!(html.contains("&lt;script&gt;const label = &quot;动效&quot;;&lt;/script&gt;"));
     }
 
     #[test]
