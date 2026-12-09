@@ -1081,6 +1081,41 @@ final class ConversationFlowUITests: XCTestCase {
         XCTAssertFalse(app.buttons["滚动到底部"].exists, "Short running conversation must not show jump-to-latest")
     }
 
+    func testLongRunningExpandedThinkingDoesNotOscillate() async throws {
+        let device: Device
+        do { device = try await control("history/fixture") }
+        catch { throw XCTSkip("Start the local fixture with ios/tests/run-smoke.mjs") }
+        let run: Run = try await control("run/long-running-thinking", method: "POST")
+        addTeardownBlock {
+            let _: Empty = try await self.control("run/long-running-thinking/clear", method: "POST")
+        }
+        let app = XCUIApplication()
+        app.launchArguments = ["-naro.ios.language", "zh-CN", "-naro.ios.selected-device", "unpaired"]
+        app.launchEnvironment["NARO_UI_TEST_LOOPBACK_PAIRING"] = device.address + "#pair=" + device.code
+        app.launch()
+        XCTAssertTrue(app.buttons["home.sessions"].waitForExistence(timeout: 10))
+        app.buttons["home.sessions"].tap()
+        let session = showSessionRow(run, in: app)
+        XCTAssertTrue(session.waitForExistence(timeout: 8))
+        session.tap()
+
+        let header = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "正在思考")).firstMatch
+        XCTAssertTrue(header.waitForExistence(timeout: 8))
+        header.tap()
+        let panel = app.scrollViews["conversation.workSteps"]
+        XCTAssertTrue(panel.waitForExistence(timeout: 5))
+        try await Task.sleep(for: .milliseconds(500))
+
+        var samples: [CGFloat] = []
+        for _ in 0..<14 {
+            samples.append(header.frame.minY)
+            try await Task.sleep(for: .milliseconds(250))
+        }
+        let spread = (samples.max() ?? 0) - (samples.min() ?? 0)
+        capture("long-running-expanded-after", in: app)
+        XCTAssertLessThanOrEqual(spread, 2, "Long running conversation header oscillated vertically: \(samples)")
+    }
+
     func testLongHistoryOpensAtLatestAndRespectsManualScroll() async throws {
         let device: Device
         do {

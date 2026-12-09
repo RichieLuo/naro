@@ -1,4 +1,4 @@
-const cacheName = "narolink-shell-v195";
+const cacheName = "narolink-shell-v196";
 const shell = [
   "/",
   "/theme.js",
@@ -14,6 +14,7 @@ const shell = [
   "/app/remote-picker.js",
   "/app/routing.js",
   "/app/routing-monitor.js",
+  "/app/run-indicator.js",
   "/app/scanner.js",
   "/app/session-surfaces.js",
   "/app/thinking-fidget.js",

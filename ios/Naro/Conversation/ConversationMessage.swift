@@ -103,8 +103,6 @@ struct ConversationMessage: View, Equatable {
     @Environment(\.naroLanguage) private var language
     @Environment(\.colorScheme) private var colorScheme
     @ScaledMetric(relativeTo: .body) private var proseSpacing = 7.0
-    @State private var showFileChanges = true
-    @State private var showMoreFiles = false
     let client: NaroClient
     let entry: JSON
     var rowToken: Int? = nil
@@ -283,7 +281,8 @@ struct ConversationMessage: View, Equatable {
                 }
             }
             if !work["changes"].array.isEmpty {
-                fileChanges(work["changes"].array)
+                ConversationFileChangesView(entries: work["changes"].array)
+                    .equatable()
             }
             let previews = ConversationImageReference.inMessage(entry)
             if !previews.isEmpty {
@@ -533,12 +532,26 @@ struct ConversationMessage: View, Equatable {
         ["running": "进行中", "started": "已启动", "complete": "已完成",
          "failed": "未成功", "interrupted": "已中断"][value] ?? "状态待确认"
     }
+}
 
-    private func fileChanges(_ entries: [JSON]) -> some View {
+private struct ConversationFileChangesView: View, Equatable {
+    @Environment(\.naroLanguage) private var language
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var showFileChanges = true
+    @State private var showMoreFiles = false
+    let entries: [JSON]
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.entries == rhs.entries
+    }
+
+    private var palette: NaroWorkspacePalette { NaroWorkspacePalette(colorScheme) }
+
+    var body: some View {
         let added = entries.reduce(0) { $0 + $1["added"].int }
         let removed = entries.reduce(0) { $0 + $1["removed"].int }
         let remaining = entries.dropFirst(3)
-        return DisclosureGroup(isExpanded: $showFileChanges) {
+        DisclosureGroup(isExpanded: $showFileChanges) {
             VStack(spacing: 0) {
                 changedFileRows(entries.prefix(3))
                 if !remaining.isEmpty {
@@ -650,6 +663,7 @@ struct ConversationReferenceLink: View {
 
 private struct ChangedFilePath: UIViewRepresentable {
     @Environment(\.fileDisclosureExpansion) private var disclosureExpansion
+    @Environment(\.colorScheme) private var colorScheme
     @ScaledMetric(relativeTo: .footnote) private var fontSize = 13.0
     let path: String
     let color: Color
@@ -674,14 +688,17 @@ private struct ChangedFilePath: UIViewRepresentable {
     }
 
     func updateUIView(_ view: UITextView, context: Context) {
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.lineBreakMode = .byCharWrapping
-        let text = NSAttributedString(string: path, attributes: [
-            .font: UIFont.systemFont(ofSize: fontSize),
-            .foregroundColor: UIColor(color),
-            .paragraphStyle: paragraph,
-        ])
-        if view.attributedText != text { view.attributedText = text }
+        let signature = Coordinator.Signature(path: path, fontSize: fontSize, colorScheme: colorScheme)
+        if context.coordinator.lastSignature != signature {
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.lineBreakMode = .byCharWrapping
+            view.attributedText = NSAttributedString(string: path, attributes: [
+                .font: UIFont.systemFont(ofSize: fontSize),
+                .foregroundColor: UIColor(color),
+                .paragraphStyle: paragraph,
+            ])
+            context.coordinator.lastSignature = signature
+        }
         context.coordinator.disclosureExpansion = disclosureExpansion
     }
 
@@ -693,7 +710,14 @@ private struct ChangedFilePath: UIViewRepresentable {
     }
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        struct Signature: Equatable {
+            let path: String
+            let fontSize: CGFloat
+            let colorScheme: ColorScheme
+        }
+
         var disclosureExpansion: Binding<Bool>?
+        var lastSignature: Signature?
         private var touchStart: TimeInterval = 0
 
         @objc func tapPath() {
@@ -832,6 +856,118 @@ private struct WorkStepsPanel<Content: View>: View {
 }
 
 private struct WorkStepsScroll<Content: View>: View {
+    let followsThinking: Bool
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        if #available(iOS 18, *) {
+            ModernWorkStepsScroll(followsThinking: followsThinking) { content }
+        } else {
+            LegacyWorkStepsScroll(followsThinking: followsThinking) { content }
+        }
+    }
+}
+
+@available(iOS 18, *)
+private struct ModernWorkStepsScroll<Content: View>: View {
+    private struct ScrollSnapshot: Equatable {
+        let contentHeight: Int
+        let isAtBottom: Bool
+    }
+
+    @Environment(\.naroLanguage) private var language
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var scrollPosition: ScrollPosition
+    @State private var measuredHeight: CGFloat?
+    @State private var snapshot = ScrollSnapshot(contentHeight: 0, isAtBottom: true)
+    @State private var followBottom: Bool
+    @State private var userScrolling = false
+    let followsThinking: Bool
+    @ViewBuilder let content: Content
+
+    init(followsThinking: Bool, @ViewBuilder content: () -> Content) {
+        self.followsThinking = followsThinking
+        self.content = content()
+        _scrollPosition = State(initialValue: ScrollPosition(edge: followsThinking ? .bottom : .top))
+        _followBottom = State(initialValue: followsThinking)
+    }
+
+    var body: some View {
+        let palette = NaroWorkspacePalette(colorScheme)
+        ScrollView(.vertical) {
+            content
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    ceil(proxy.size.height)
+                } action: { height in
+                    if measuredHeight != height {
+                        measuredHeight = height
+                    }
+                }
+        }
+        .scrollPosition($scrollPosition)
+        .defaultScrollAnchor(followsThinking ? .bottom : .top, for: .initialOffset)
+        .defaultScrollAnchor(.top, for: .sizeChanges)
+        .scrollBounceBehavior(.basedOnSize, axes: .vertical)
+        .frame(height: measuredHeight.map { min(200, $0) })
+        .accessibilityIdentifier("conversation.workSteps")
+        .onScrollGeometryChange(for: ScrollSnapshot.self) { geometry in
+            let height = Int(ceil(geometry.contentSize.height))
+            let distance = geometry.contentSize.height - geometry.visibleRect.maxY
+            return ScrollSnapshot(contentHeight: height, isAtBottom: distance <= 2)
+        } action: { _, next in
+            snapshot = next
+        }
+        .onScrollPhaseChange { _, phase, context in
+            switch phase {
+            case .tracking, .interacting:
+                userScrolling = true
+                followBottom = false
+            case .idle:
+                userScrolling = false
+                let distance = context.geometry.contentSize.height - context.geometry.visibleRect.maxY
+                followBottom = followsThinking && distance <= 2
+            default:
+                break
+            }
+        }
+        .overlay(alignment: .bottomTrailing) {
+            if followsThinking && !followBottom && !snapshot.isAtBottom {
+                Button {
+                    followBottom = true
+                    scrollToBottom()
+                } label: {
+                    Image(systemName: "arrow.down")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(palette.ink)
+                        .frame(width: 44, height: 44)
+                        .background(palette.paper, in: Circle())
+                        .overlay(Circle().strokeBorder(palette.line))
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .padding(.trailing, 8)
+                .padding(.bottom, 6)
+                .accessibilityLabel(language("回到底部"))
+                .accessibilityIdentifier("conversation.workSteps.scrollToBottom")
+            }
+        }
+        .task(id: snapshot.contentHeight) {
+            await Task.yield()
+            guard !Task.isCancelled, followsThinking, followBottom, !userScrolling, !snapshot.isAtBottom else { return }
+            scrollToBottom()
+        }
+    }
+
+    private func scrollToBottom() {
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            scrollPosition.scrollTo(edge: .bottom)
+        }
+    }
+}
+
+private struct LegacyWorkStepsScroll<Content: View>: View {
     private struct Measurement: Equatable {
         let height: CGFloat
         let offset: CGFloat
@@ -864,7 +1000,7 @@ private struct WorkStepsScroll<Content: View>: View {
                     }
             }
             .scrollBounceBehavior(.basedOnSize, axes: .vertical)
-            .frame(height: measurement?.visibleHeight ?? 200)
+            .frame(height: measurement?.visibleHeight)
             .accessibilityIdentifier("conversation.workSteps")
             .overlay(alignment: .bottomTrailing) {
                 if followsThinking && !followPending && measurement?.isAtBottom == false {

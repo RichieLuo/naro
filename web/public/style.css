@@ -504,15 +504,22 @@ button.primary, button.secondary, .account-link-providers a {
   color: var(--danger); font-size: .65rem; line-height: 1; font-weight: 750;
 }
 .attention-mark[data-attention="pending_approval"] { color: var(--attention-approval); }
-.running-spinner, .loading-spinner {
-  width: 1rem; height: 1rem; border: 2px solid var(--tint-line); border-radius: 50%;
-  border-top-color: var(--accent); border-right-color: var(--accent);
+.running-spinner, .activity-indicator {
+  position: relative; display: inline-block; flex: none; overflow: visible;
 }
-.running-spinner {
-  transform: rotate(var(--running-angle, 0turn));
+.running-spinner { width: 1rem; height: 1rem; }
+.activity-indicator { width: 14px; height: 14px; }
+.activity-indicator[hidden] { display: none; }
+.run-indicator-canvas {
+  position: absolute; left: 50%; top: 50%; width: 185%; height: 185%;
+  transform: translate(-50%, -50%); pointer-events: none;
+}
+.loading-spinner {
+  width: 1.25rem; height: 1.25rem; border: 2px solid var(--tint-line); border-radius: 50%;
+  border-top-color: var(--accent); border-right-color: var(--accent);
+  animation: running-spin .85s linear infinite;
 }
 .area-loading { position: absolute; inset: 0; display: grid; place-items: center; pointer-events: none; }
-.loading-spinner { width: 1.25rem; height: 1.25rem; animation: running-spin .85s linear infinite; }
 @keyframes running-spin { to { transform: rotate(1turn); } }
 .session[aria-current="true"] { background: var(--tint); box-shadow: inset 2px 0 var(--accent); }
 .session-copy strong { font-size: .9rem; font-weight: 590; }
@@ -1196,7 +1203,7 @@ code.step-text { font-size: .78rem; }
 .reply-preview img { display: block; width: 100%; height: 100%; min-height: 0; object-fit: contain; }
 .reply-previews > .remote-image-access-notice { grid-column: 1/-1; }
 .activity {
-  display: flex; align-items: baseline; gap: .65rem;
+  display: flex; align-items: center; gap: .5rem;
   color: var(--muted); font-size: .86rem; line-height: 1.4; min-width: 0;
 }
 .activity-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1995,7 +2002,6 @@ code.step-text { font-size: .78rem; }
     transition-duration: .01ms !important;
   }
   .rail, .main { transition: none; }
-  .running-spinner { transform: none; }
   .loading-spinner, .icon.is-spinning > .refresh-mark, .connection::before { animation: none; }
   .composer-effort-wave::before, .composer-effort-wave::after { display: none; }
   .composer-effort-wave > span { animation: none; opacity: var(--crest-opacity, 1); }

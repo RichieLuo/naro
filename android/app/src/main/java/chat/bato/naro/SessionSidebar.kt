@@ -814,10 +814,9 @@ internal fun SidebarPinIcon(color: Color) {
 @Composable
 private fun SidebarRunningIndicator() {
     val desc = tr("正在运行", "Running", "実行中")
-    CircularProgressIndicator(
-        Modifier.size(15.dp).semantics { contentDescription = desc },
-        strokeWidth = 1.8.dp,
-        color = NaroTheme.colors.green,
+    NaroRunIndicator(
+        modifier = Modifier.semantics { contentDescription = desc },
+        size = 16.dp,
     )
 }
 

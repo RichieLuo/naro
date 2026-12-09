@@ -13,6 +13,7 @@ import {createScanner} from "/app/scanner.js";
 import {createThinkingFidget} from "/app/thinking-fidget.js";
 import {createEffortWave} from "/app/effort-wave.js";
 import {createHomePlayground} from "/app/home-playground.js";
+import {createRunIndicatorController, createRunIndicatorElement} from "/app/run-indicator.js";
 
 const engines = {
   codex: {label: "Codex", short: "Codex", steering: true},
@@ -501,8 +502,23 @@ const splitShares = Object.fromEntries(Object.entries(splitShareKeys).map(([axis
 let lastConversationLayout = null;
 let draggedPane = null;
 const attentionList = $("attention-list");
-const runningSpinnerPeriod = 900;
-let runningSpinnerFrame = null;
+const runIndicators = createRunIndicatorController({
+  reducedMotion,
+  getTargets() {
+    if (!chatPageVisible() || document.hidden) return [];
+    const targets = [];
+    if (!narrowLayout.matches || $("rail").classList.contains("open")) {
+      targets.push(...$("rail").querySelectorAll(
+        ".project-heading[aria-expanded=false] .running-spinner > .run-indicator-canvas, " +
+        ".project-sessions:not([hidden]) .running-spinner > .run-indicator-canvas"));
+    }
+    const live = $("live");
+    if (live && !live.hidden) {
+      targets.push(...live.querySelectorAll(".activity-indicator:not([hidden]) > .run-indicator-canvas"));
+    }
+    return targets;
+  },
+});
 const destinationOptions = new Map();
 const renderedLists = new WeakMap();
 let pickerTrigger = null;
@@ -1176,9 +1192,7 @@ function sidebarPin(className) {
 }
 
 function runningSpinner() {
-  const spinner = element("span", "", "running-spinner");
-  spinner.setAttribute("aria-hidden", "true");
-  return spinner;
+  return createRunIndicatorElement("running-spinner");
 }
 
 const attentionKey = (_provider, sessionId, runId) => sessionId ? `conv:${sessionId}` : `run:${runId}`;
@@ -1304,24 +1318,8 @@ function updateReadAttention(key, mutate) {
   renderSidebar();
 }
 
-function rotateRunningSpinners(now) {
-  // Use the page clock so a newly attached row starts at the current angle.
-  const angle = (now % runningSpinnerPeriod) / runningSpinnerPeriod;
-  $("rail").style.setProperty("--running-angle", `${angle}turn`);
-  runningSpinnerFrame = requestAnimationFrame(rotateRunningSpinners);
-}
-
 function syncRunningSpinners() {
-  const spinner = $("rail").querySelector(
-    ".project-heading[aria-expanded=false] .running-spinner, .project-sessions:not([hidden]) .running-spinner");
-  const visible = spinner && chatPageVisible() && !document.hidden &&
-    (!narrowLayout.matches || $("rail").classList.contains("open"));
-  if (visible && !reducedMotion.matches) {
-    if (runningSpinnerFrame === null) rotateRunningSpinners(performance.now());
-  } else if (runningSpinnerFrame !== null) {
-    cancelAnimationFrame(runningSpinnerFrame);
-    runningSpinnerFrame = null;
-  }
+  runIndicators.sync();
 }
 
 function sidebarOpen() {
@@ -3017,6 +3015,7 @@ function renderRun() {
   if (previewLabel) rows.push(modelChangeRow("selection", previewLabel));
   area.hidden = rows.length === 0;
   renderList(area, rows);
+  syncRunningSpinners();
   refreshRunClock();
   scrollToLatest();
 }
@@ -3026,11 +3025,13 @@ function runActivityRow(key, activity, elapsed, running) {
   return [key, [activity, timing, running], row => {
     const status = row ?? element("div", "", "activity");
     if (!row) {
+      const indicator = createRunIndicatorElement("activity-indicator");
       const label = element("span", "", "activity-label");
       label.setAttribute("role", "status");
-      status.append(label, element("span", "", "activity-elapsed"));
+      status.append(indicator, label, element("span", "", "activity-elapsed"));
     }
-    const [label, timer] = status.children;
+    const [indicator, label, timer] = status.children;
+    indicator.hidden = !running;
     const translated = t(activity);
     label.hidden = !activity;
     label.title = translated;

@@ -592,7 +592,7 @@ internal fun ChatRunStatus(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(7.dp),
             ) {
-                if (active) CircularProgressIndicator(Modifier.size(13.dp), strokeWidth = 1.5.dp)
+                if (active) NaroRunIndicator(size = 14.dp)
                 ChatLabel(
                     if (active) tr(snapshot.s("activity").ifBlank { "正在回复" })
                     else if (snapshot.s("status") == "stopped") tr("已停止") else tr("已完成"),

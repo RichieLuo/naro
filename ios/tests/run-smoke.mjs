@@ -211,6 +211,7 @@ async function start() {
   let tallTurnFixture = false;
   let tailCommandsFixture = false;
   let shortOscillationRun = null;
+  let longRunningThinkingRun = null;
   let thinkingStage = null;
   const thinkingStreams = new Set();
   const thinkingRun = {id: "thinking-scroll-run", conversation_id: "thinking-scroll", provider: "codex",
@@ -498,6 +499,57 @@ async function start() {
             return;
           }
         }
+        if (longRunningThinkingRun && request.method === "GET") {
+          const conversation = {id: longRunningThinkingRun.conversation_id, title: longRunningThinkingRun.title, last_provider: "codex", cwd: historyDevice.cwd};
+          const historyMessages = Array.from({length: 14}, (_, i) => [
+            {role: "user", text: `历史问题 ${i + 1}：请检查会话滚动稳定性`},
+            {role: "assistant", text: `历史回复 ${i + 1}：已完成检查，内容足够长以让会话列表超过一个屏幕高度。`},
+          ]).flat();
+          const buildSnapshot = () => {
+            const lines = Array.from({length: 14 + longRunningThinkingRun.tick * 2}, (_, i) =>
+              `正在分析步骤 ${i + 1}：检查 SwiftUI 嵌套 ScrollView 的滚动位置和布局高度变化。`
+            ).join("\n\n");
+            const steps = [
+              {id: "lrt-cmd-1", kind: "command", status: "complete", text_offset: 0, text: "git status -s"},
+              {id: "lrt-think", kind: "reasoning", status: "running", text_offset: 0, text: lines},
+            ];
+            return {
+              ...longRunningThinkingRun,
+              activity: "正在思考",
+              replies: [{after: null, text: "", work: {steps}}],
+              follow_ups: [],
+            };
+          };
+          let payload;
+          if (endpoint === "workspace") {
+            payload = {projects: [], conversations: [conversation]};
+          } else if (endpoint === "activity") {
+            payload = {running: [longRunningThinkingRun], finished: []};
+          } else if (endpoint === "runs/" + longRunningThinkingRun.id + "/events") {
+            response.writeHead(200, {"Content-Type": "text/event-stream"});
+            response.write(`event: snapshot\ndata: ${JSON.stringify(buildSnapshot())}\n\n`);
+            const timer = setInterval(() => {
+              if (!longRunningThinkingRun) { clearInterval(timer); return; }
+              longRunningThinkingRun.tick += 1;
+              longRunningThinkingRun.turn_elapsed_ms += 300;
+              response.write(`event: snapshot\ndata: ${JSON.stringify(buildSnapshot())}\n\n`);
+            }, 300);
+            response.on("close", () => clearInterval(timer));
+            return;
+          } else if (endpoint === "runs/" + longRunningThinkingRun.id) {
+            payload = buildSnapshot();
+          } else if (endpoint === "conversations/" + conversation.id) {
+            payload = {
+              conversation,
+              active: longRunningThinkingRun,
+              transcript: url.searchParams.get("since") === "long-running-thinking" ? null : {revision: "long-running-thinking", messages: historyMessages},
+            };
+          }
+          if (payload) {
+            response.writeHead(200, {"Content-Type": "application/json"}).end(JSON.stringify(payload));
+            return;
+          }
+        }
         if (shortOscillationRun && request.method === "GET") {
           const conversation = {id: shortOscillationRun.conversation_id, title: shortOscillationRun.title, last_provider: "antigravity", cwd: historyDevice.cwd};
           const buildSnapshot = () => {
@@ -703,6 +755,21 @@ async function start() {
         data = shortOscillationRun;
       } else if (request.method === "POST" && request.url === "/run/short-oscillation/clear") {
         shortOscillationRun = null;
+        data = {};
+      } else if (request.method === "POST" && request.url === "/run/long-running-thinking") {
+        longRunningThinkingRun = {
+          id: "long-running-thinking-run",
+          conversation_id: "long-running-thinking",
+          provider: "codex",
+          title: "长会话运行中展开测试",
+          prompt: "展开正在思考标签后继续流式更新",
+          turn_elapsed_ms: 5000,
+          status: "running",
+          tick: 1,
+        };
+        data = longRunningThinkingRun;
+      } else if (request.method === "POST" && request.url === "/run/long-running-thinking/clear") {
+        longRunningThinkingRun = null;
         data = {};
       } else if (request.method === "POST" && ["/history/image-strip/enable", "/history/image-strip/disable"].includes(request.url)) {
         imageStripFixture = request.url.endsWith("/enable");

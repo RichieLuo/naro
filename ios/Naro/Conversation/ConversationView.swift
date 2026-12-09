@@ -1125,10 +1125,8 @@ private struct ConversationLiveSection: View {
             }
             if running {
                 HStack(alignment: .top, spacing: 8) {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .padding(.top, 2)
-                        .accessibilityHidden(true)
+                    NaroRunIndicator(size: 14)
+                        .padding(.top, 1)
                     VStack(alignment: .leading, spacing: 3) {
                         let activity = snapshot["activity"].string
                         Text(language(activity.isEmpty ? "正在回复" : activity))

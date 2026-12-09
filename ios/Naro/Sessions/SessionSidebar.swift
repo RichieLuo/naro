@@ -666,8 +666,7 @@ struct SessionSidebar: View {
     private var runningStatus: String { language("正在运行", "Running", "実行中") }
 
     private var runningIndicator: some View {
-        ProgressView().controlSize(.small).tint(palette.accent)
-            .accessibilityHidden(true)
+        NaroRunIndicator(size: 16)
     }
 
     private func statusLabels(_ statuses: Set<SessionAttentionStatus>) -> [String] {

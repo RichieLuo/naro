@@ -22,10 +22,11 @@ struct ConversationScrollState {
     ) -> Metrics {
         let maxOffset = contentHeight - viewportHeight - insetTop
         let distance = Double(maxOffset - offsetY)
+        let isScrollable = contentHeight > viewportHeight + 1
         return Metrics(
             nearBottom: distance <= Double(bottomTolerance),
-            needsFollowSnap: distance > 1,
-            isScrollable: contentHeight > viewportHeight + 1,
+            needsFollowSnap: isScrollable && distance > 1,
+            isScrollable: isScrollable,
             distanceFromBottom: distance
         )
     }
