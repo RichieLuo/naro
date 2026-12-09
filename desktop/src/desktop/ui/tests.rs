@@ -772,6 +772,222 @@ fn settings_search_matches_multilingual_queries_and_respects_remote_import_visib
 
 #[cfg(test)]
 #[test]
+fn settings_modal_renders_compact_search_nav_and_cards_without_vertical_stretching() {
+    let ctx = egui::Context::default();
+    setup(&ctx);
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1440., 900.));
+    let (modal_width, modal_height, nav_width) = settings_modal_layout(screen);
+    let content_width = modal_width - nav_width;
+    let mut query = String::new();
+    let mut appearance = Appearance::System;
+
+    let mut search_rect = Rect::NOTHING;
+    let mut tab_rects = Vec::new();
+    let mut footer_rect = Rect::NOTHING;
+    let mut header_rect = Rect::NOTHING;
+    let mut card_rect = Rect::NOTHING;
+
+    for _ in 0..2 {
+        tab_rects.clear();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                let palette = Palette::from_context(ctx);
+                egui::Modal::new(egui::Id::new("settings modal layout test"))
+                    .frame(popup(palette, Margin::ZERO).corner_radius(16))
+                    .backdrop_color(palette.backdrop)
+                    .show(ctx, |ui| {
+                        ui.allocate_ui_with_layout(
+                            vec2(modal_width, modal_height),
+                            Layout::left_to_right(Align::Min),
+                            |ui| {
+                                ui.spacing_mut().item_spacing = vec2(0., 0.);
+                                ui.allocate_ui_with_layout(
+                                    vec2(nav_width, modal_height),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        egui::Frame::new()
+                                            .fill(palette.sidebar)
+                                            .inner_margin(Margin {
+                                                left: 12,
+                                                right: 12,
+                                                top: 14,
+                                                bottom: 12,
+                                            })
+                                            .show(ui, |ui| {
+                                                let inner_w = nav_width - 24.;
+                                                let inner_h = modal_height - 26.;
+                                                ui.set_min_size(vec2(inner_w, inner_h));
+                                                ui.set_max_size(vec2(inner_w, inner_h));
+                                                ui.spacing_mut().item_spacing = vec2(6., 3.);
+                                                search_rect = settings_search_box(
+                                                    ui,
+                                                    &mut query,
+                                                    Language::Chinese,
+                                                    palette,
+                                                )
+                                                .rect;
+                                                ui.add_space(10.);
+                                                ui.label("设置");
+                                                for label in ["通用", "会话", "通知", "登录与隐私", "CLI", "软件更新"] {
+                                                    let btn = ui.add(
+                                                        Button::new(label)
+                                                            .min_size(vec2(inner_w, 32.)),
+                                                    );
+                                                    tab_rects.push(btn.rect);
+                                                }
+                                                ui.with_layout(
+                                                    Layout::bottom_up(Align::Min),
+                                                    |ui| {
+                                                        footer_rect = ui.label("Naro v0.0.2").rect;
+                                                    },
+                                                );
+                                            });
+                                    },
+                                );
+                                ui.allocate_ui_with_layout(
+                                    vec2(content_width, modal_height),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        egui::Frame::new().fill(palette.paper).show(ui, |ui| {
+                                            ui.set_min_size(vec2(content_width, modal_height));
+                                            ui.set_max_size(vec2(content_width, modal_height));
+                                            ui.spacing_mut().item_spacing = vec2(0., 0.);
+                                            header_rect = egui::Frame::new()
+                                                .inner_margin(Margin {
+                                                    left: 28,
+                                                    right: 18,
+                                                    top: 18,
+                                                    bottom: 12,
+                                                })
+                                                .show(ui, |ui| {
+                                                    let header_w = content_width - 46.;
+                                                    ui.allocate_ui_with_layout(
+                                                        vec2(header_w, 0.),
+                                                        Layout::right_to_left(Align::Min),
+                                                        |ui| {
+                                                            ui.set_width(header_w);
+                                                            let _ = Icon::Close.button(
+                                                                ui,
+                                                                "关闭",
+                                                                palette.muted,
+                                                            );
+                                                            let title_w =
+                                                                ui.available_width().max(1.);
+                                                            ui.allocate_ui_with_layout(
+                                                                vec2(title_w, 0.),
+                                                                Layout::top_down(Align::Min),
+                                                                |ui| {
+                                                                    ui.label("通用");
+                                                                    ui.label("管理界面语言与外观主题。");
+                                                                },
+                                                            );
+                                                        },
+                                                    );
+                                                })
+                                                .response
+                                                .rect;
+                                            let scroll_h = ui.available_height().max(1.);
+                                            egui::ScrollArea::vertical()
+                                                .max_height(scroll_h)
+                                                .auto_shrink([false, false])
+                                                .show(ui, |ui| {
+                                                    egui::Frame::new()
+                                                        .inner_margin(Margin {
+                                                            left: 28,
+                                                            right: 28,
+                                                            top: 4,
+                                                            bottom: 24,
+                                                        })
+                                                        .show(ui, |ui| {
+                                                            let inner_w =
+                                                                ui.available_width().max(1.);
+                                                            ui.allocate_ui_with_layout(
+                                                                vec2(inner_w, 0.),
+                                                                Layout::top_down(Align::Min),
+                                                                |ui| {
+                                                                    ui.set_width(inner_w);
+                                                                    card_rect = ui
+                                                                        .scope(|ui| {
+                                                                            settings_card(ui, |ui| {
+                                                                                settings_row(
+                                                                                    ui,
+                                                                                    "界面语言",
+                                                                                    None,
+                                                                                    |ui| {
+                                                                                        ui.label("简体中文");
+                                                                                    },
+                                                                                );
+                                                                                settings_divider(ui);
+                                                                                settings_row(
+                                                                                    ui,
+                                                                                    "外观",
+                                                                                    Some("跟随当前设备的系统外观，切换后立即生效。"),
+                                                                                    |ui| {
+                                                                                        let options = Appearance::ALL.map(|c| (c, c.label()));
+                                                                                        settings_segmented(ui, "appearance-test", &mut appearance, &options);
+                                                                                    },
+                                                                                );
+                                                                            });
+                                                                        })
+                                                                        .response
+                                                                        .rect;
+                                                                },
+                                                            );
+                                                        });
+                                                });
+                                        });
+                                    },
+                                );
+                            },
+                        );
+                    });
+            },
+        );
+    }
+
+    assert!(
+        (24.0..=40.0).contains(&search_rect.height()),
+        "settings search box must remain single-line, got rect={search_rect:?}"
+    );
+    assert_eq!(tab_rects.len(), 6);
+    assert!(
+        tab_rects[0].top() > search_rect.bottom(),
+        "first tab must sit below search box: search={search_rect:?} tab0={:?}",
+        tab_rects[0]
+    );
+    for pair in tab_rects.windows(2) {
+        assert!(
+            pair[1].top() >= pair[0].bottom(),
+            "tabs must not overlap: prev={:?} next={:?}",
+            pair[0],
+            pair[1]
+        );
+    }
+    assert!(
+        footer_rect.top() > tab_rects.last().unwrap().bottom() + 40.,
+        "footer must sit cleanly below tabs: last_tab={:?} footer={footer_rect:?}",
+        tab_rects.last().unwrap()
+    );
+    assert!(
+        header_rect.height() <= 96.,
+        "settings modal header should stay compact, got {header_rect:?}"
+    );
+    assert!(
+        card_rect.height() <= 180.,
+        "General settings card must stay compact without vertical stretching, got {card_rect:?}"
+    );
+    assert!(
+        (card_rect.top() - header_rect.bottom()).abs() <= 16.,
+        "card should sit right below header: header={header_rect:?} card={card_rect:?}"
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn loading_spinners_are_centered_in_their_panel_bodies() {
     let ctx = egui::Context::default();
     setup(&ctx);
