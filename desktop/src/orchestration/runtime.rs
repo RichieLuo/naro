@@ -1669,6 +1669,27 @@ impl Orchestrator {
             (d, r)
         };
 
+        // Fast mode is a persisted per-member preference: load it from the team
+        // preset so worker turns honor the roster configuration. Keep the store
+        // lock scoped to this lookup and release it before the engine call.
+        let member_fast_mode = {
+            let store = self.0.store.lock().unwrap();
+            if let (Some(team_id), Some(member_id)) =
+                (run.team_id.as_deref(), dispatch.member_id.as_deref())
+            {
+                store
+                    .get_team(team_id)?
+                    .and_then(|team| {
+                        team.members
+                            .into_iter()
+                            .find(|member| member.id.as_str() == member_id)
+                    })
+                    .and_then(|member| member.fast_mode)
+            } else {
+                None
+            }
+        };
+
         let cwd = dispatch
             .worktree_path
             .as_deref()
@@ -1725,7 +1746,7 @@ impl Orchestrator {
             options: ModelOptions {
                 model: dispatch.model.clone(),
                 reasoning_effort: dispatch.reasoning_effort.clone(),
-                fast_mode: None,
+                fast_mode: member_fast_mode,
                 permission_mode: dispatch.permission_mode.clone(),
                 approval_policy: None,
                 collaboration_mode: None,

@@ -105,6 +105,7 @@ impl Store {
                permission_mode TEXT,
                system_prompt TEXT NOT NULL DEFAULT '',
                sort_order INTEGER NOT NULL DEFAULT 0,
+               fast_mode INTEGER,
                PRIMARY KEY (team_id, id)
              );
              CREATE INDEX IF NOT EXISTS idx_team_members_team ON team_members(team_id);
@@ -261,6 +262,14 @@ impl Store {
                 self.conn
                     .execute_batch(&format!("ALTER TABLE tasks ADD COLUMN {column} {ty};"))
                     .map_err(|e| format!("无法为 tasks 表补充 {column} 列：{e}"))?;
+            }
+        }
+        let member_cols: &[(&str, &str)] = &[("fast_mode", "INTEGER")];
+        for (column, ty) in member_cols {
+            if !column_exists(&self.conn, "team_members", column)? {
+                self.conn
+                    .execute_batch(&format!("ALTER TABLE team_members ADD COLUMN {column} {ty};"))
+                    .map_err(|e| format!("无法为 team_members 表补充 {column} 列：{e}"))?;
             }
         }
         Ok(())
@@ -1022,7 +1031,7 @@ impl Store {
             .conn
             .prepare(
                 "SELECT id, name, role_description, is_manager, provider, model,
-                        reasoning_effort, permission_mode, system_prompt, sort_order
+                        reasoning_effort, permission_mode, system_prompt, sort_order, fast_mode
                  FROM team_members WHERE team_id = ?1 ORDER BY sort_order ASC, id ASC",
             )
             .map_err(|e| e.to_string())?;
@@ -1067,8 +1076,8 @@ impl Store {
             tx.execute(
                 "INSERT INTO team_members(id, team_id, name, role_description, is_manager,
                                           provider, model, reasoning_effort, permission_mode,
-                                          system_prompt, sort_order)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                                          system_prompt, sort_order, fast_mode)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
                 params![
                     m.id,
                     team.id,
@@ -1081,6 +1090,7 @@ impl Store {
                     m.permission_mode,
                     m.system_prompt,
                     m.sort_order as i64,
+                    m.fast_mode.map(i64::from),
                 ],
             )
             .map_err(|e| e.to_string())?;
@@ -1441,6 +1451,9 @@ fn row_to_member(r: &rusqlite::Row<'_>) -> rusqlite::Result<TeamMemberPreset> {
         permission_mode: r.get(7)?,
         system_prompt: r.get(8)?,
         sort_order: r.get::<_, i64>(9)? as i32,
+        fast_mode: r
+            .get::<_, Option<i64>>(10)?
+            .map(|value| value != 0),
     })
 }
 

@@ -3,8 +3,8 @@
 
 use super::model_picker::{ModelPicker, ModelPickerChange, ModelPickerMode};
 use super::settings::{
-    settings_card, settings_danger_button, settings_divider, settings_input,
-    settings_primary_button, settings_row, settings_section, settings_segmented,
+    settings_danger_button, settings_divider, settings_input, settings_primary_button,
+    settings_row, settings_section, settings_segmented,
     settings_sidebar_width,
 };
 use super::*;
@@ -31,6 +31,9 @@ pub(in crate::desktop) struct TeamsState {
     pub error: Option<String>,
     pub notice: Option<String>,
     confirm_delete: Option<String>,
+    /// Index into `form.members` of the role currently open in the editor modal.
+    /// Always reset/clamped whenever the draft or the selected team changes.
+    editing_member: Option<usize>,
 }
 
 enum PendingWrite {
@@ -52,6 +55,7 @@ impl Default for TeamsState {
             error: None,
             notice: None,
             confirm_delete: None,
+            editing_member: None,
         }
     }
 }
@@ -75,6 +79,7 @@ impl TeamsState {
             }],
             ..TeamForm::default()
         };
+        self.editing_member = None;
     }
 
     fn begin_template(&mut self, template: TeamForm) {
@@ -87,6 +92,7 @@ impl TeamsState {
         self.error = None;
         self.notice = None;
         self.form = template;
+        self.editing_member = None;
     }
 
     fn on_created(&mut self, name: String) {
@@ -97,12 +103,14 @@ impl TeamsState {
         self.confirm_delete = None;
         self.error = None;
         self.notice = Some("已保存团队".into());
+        self.editing_member = None;
     }
 
     fn on_updated(&mut self) {
         self.loaded_team_id = None;
         self.error = None;
         self.notice = Some("已保存修改".into());
+        self.editing_member = None;
     }
 
     fn on_deleted(&mut self, deleted_id: &str) {
@@ -113,10 +121,63 @@ impl TeamsState {
         self.confirm_delete = None;
         self.error = None;
         self.notice = Some("已删除团队".into());
+        self.editing_member = None;
     }
 
     fn is_busy(&self) -> bool {
         self.pending_write.is_some()
+    }
+
+    fn open_member_editor(&mut self, index: usize) {
+        if index < self.form.members.len() {
+            self.editing_member = Some(index);
+        }
+    }
+
+    fn close_member_editor(&mut self) {
+        self.editing_member = None;
+    }
+
+    /// Remove a member from the draft and invalidate the editor so its index can
+    /// never point past the end of the shortened list.
+    fn delete_member(&mut self, index: usize) {
+        if index >= self.form.members.len() {
+            self.clamp_editor_index();
+            return;
+        }
+        self.form.remove_member(index);
+        self.editing_member = None;
+    }
+
+    /// Reorder the edited member while keeping the editor attached to that same
+    /// role (the index follows the swap) instead of silently editing another role.
+    fn move_edited_member(&mut self, up: bool) {
+        let Some(index) = self.editing_member else {
+            return;
+        };
+        let target = if up {
+            if index == 0 {
+                return;
+            }
+            index - 1
+        } else {
+            if index + 1 >= self.form.members.len() {
+                return;
+            }
+            index + 1
+        };
+        self.form.move_member(index, up);
+        self.editing_member = Some(target);
+    }
+
+    /// Defensive clamp used whenever the member list may have changed underneath
+    /// the editor. A dangling index closes the modal rather than panicking.
+    fn clamp_editor_index(&mut self) {
+        if let Some(index) = self.editing_member
+            && index >= self.form.members.len()
+        {
+            self.editing_member = None;
+        }
     }
 
     /// Consume the most recent team mutation outcome and only advance the draft on
@@ -175,6 +236,7 @@ impl TeamsState {
         {
             self.selected_id = None;
             self.loaded_team_id = None;
+            self.editing_member = None;
         }
         if self.selected_id.is_none() {
             if let Some(name) = self.pending_new_name.clone() {
@@ -194,7 +256,9 @@ impl TeamsState {
             self.form = TeamForm::from_team(team);
             self.loaded_team_id = Some(team.id.clone());
             self.confirm_delete = None;
+            self.editing_member = None;
         }
+        self.clamp_editor_index();
     }
 }
 
@@ -235,7 +299,7 @@ impl MemberForm {
             selection: ModelSelection {
                 model: member.model.clone(),
                 reasoning_effort: member.reasoning_effort.clone(),
-                fast_mode: None,
+                fast_mode: member.fast_mode,
             },
             permission_mode: member.permission_mode.clone(),
             system_prompt: member.system_prompt.clone(),
@@ -357,6 +421,7 @@ impl TeamForm {
                 provider: m.provider,
                 model: m.selection.model.clone(),
                 reasoning_effort: m.selection.reasoning_effort.clone(),
+                fast_mode: m.selection.fast_mode,
                 permission_mode: m.permission_mode.clone(),
                 system_prompt: m.system_prompt.clone(),
                 sort_order: index as i32,
@@ -538,13 +603,6 @@ pub(in crate::desktop) enum TeamsAction {
     RefreshModels { provider: Provider },
 }
 
-enum MemberAction {
-    SetManager(usize),
-    MoveUp(usize),
-    MoveDown(usize),
-    Delete(usize),
-}
-
 fn status_pill(ui: &mut Ui, text: &str, fill: Color32, fg: Color32) {
     egui::Frame::new()
         .fill(fill)
@@ -705,7 +763,9 @@ pub(in crate::desktop) fn show_teams_page(
                 .scroll_source(SCROLL_SOURCE)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    ui.set_width(width);
+                    // Reserve a few pixels for the vertical scrollbar so cards
+                    // keep the same outer width whether the bar is visible or not.
+                    ui.set_width((width - 8.).max(1.));
                     ui.spacing_mut().item_spacing = vec2(6., 4.);
                     if teams.is_empty() {
                         ui.add_space(16.);
@@ -734,6 +794,7 @@ pub(in crate::desktop) fn show_teams_page(
                             state.notice = None;
                             state.pending_new_name = None;
                             state.pending_write = None;
+                            state.editing_member = None;
                         }
                     }
                 });
@@ -873,6 +934,7 @@ pub(in crate::desktop) fn show_teams_page(
                             });
                         });
                 });
+                state.close_member_editor();
                 return;
             }
 
@@ -902,7 +964,34 @@ pub(in crate::desktop) fn show_teams_page(
                 });
         });
 
+    render_member_editor_modal(
+        ctx,
+        state,
+        model_catalogs,
+        scope,
+        available_providers,
+        language,
+        &mut actions,
+    );
+
     actions
+}
+
+/// Every distinct engine used by a team, in a stable order: the manager comes
+/// first, remaining members follow their `sort_order`, duplicates are dropped.
+fn team_provider_order(team: &TeamPreset) -> Vec<Provider> {
+    let mut providers = Vec::new();
+    if let Some(manager) = team.members.iter().find(|m| m.is_manager) {
+        providers.push(manager.provider);
+    }
+    let mut rest: Vec<&TeamMemberPreset> = team.members.iter().filter(|m| !m.is_manager).collect();
+    rest.sort_by_key(|member| member.sort_order);
+    for member in rest {
+        if !providers.contains(&member.provider) {
+            providers.push(member.provider);
+        }
+    }
+    providers
 }
 
 fn team_sidebar_item(
@@ -913,7 +1002,7 @@ fn team_sidebar_item(
 ) -> egui::Response {
     let palette = Palette::of(ui);
     let width = ui.available_width();
-    let height = 56.;
+    let height = 60.;
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), egui::Sense::click());
     let hovered = response.hovered();
     let (fill, stroke) = if selected {
@@ -930,38 +1019,790 @@ fn team_sidebar_item(
 
     let inner = rect.shrink2(vec2(10., 8.));
     ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
-        ui.set_width(inner.width());
+        // Hard clipping is the last line of defence: neither a long team name nor
+        // a full row of engine logos may ever cross the card's right border.
+        ui.set_clip_rect(rect.shrink(1.));
+        ui.set_max_width(inner.width());
         ui.spacing_mut().item_spacing = vec2(6., 4.);
-        ui.horizontal(|ui| {
-            ui.add(
-                Label::new(
-                    RichText::new(&team.name)
-                        .size(13.)
-                        .strong()
-                        .color(if selected { palette.accent } else { palette.ink }),
-                )
-                .truncate(),
-            );
-        });
-        let manager = team.members.iter().find(|m| m.is_manager);
-        let manager_provider = manager.map(|m| m.provider).unwrap_or(Provider::Codex);
-        let subtitle = format!(
-            "{} {} · {}",
-            team.members.len(),
-            tr(language, "名成员", "members", "メンバー"),
-            manager_provider.label()
+
+        let name = ui.add(
+            Label::new(
+                RichText::new(&team.name)
+                    .size(13.)
+                    .strong()
+                    .color(if selected { palette.accent } else { palette.ink }),
+            )
+            .truncate(),
         );
+        name.on_hover_text(team.name.clone());
+
+        let providers = team_provider_order(team);
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing = vec2(6., 0.);
-            let (r, _) = ui.allocate_exact_size(vec2(14., 14.), egui::Sense::hover());
-            super::paint_provider_logo(ui, manager_provider, r);
-            ui.add(
-                Label::new(RichText::new(subtitle).size(11.5).color(palette.muted)).truncate(),
+            ui.spacing_mut().item_spacing = vec2(4., 0.);
+            ui.set_max_width(inner.width());
+            let count_text = format!(
+                "{} {}",
+                team.members.len(),
+                tr(language, "名成员", "members", "メンバー")
             );
+            let count_width = ui
+                .painter()
+                .layout_no_wrap(count_text.clone(), FontId::proportional(11.5), palette.muted)
+                .size()
+                .x;
+            ui.add(Label::new(
+                RichText::new(count_text).size(11.5).color(palette.muted),
+            ));
+
+            const LOGO: f32 = 14.;
+            const LOGO_GAP: f32 = 4.;
+            let remaining = (inner.width() - count_width - 6.).max(0.);
+            let mut used = 0.;
+            let mut shown = 0usize;
+            for provider in &providers {
+                let needed = if shown == 0 { LOGO } else { LOGO_GAP + LOGO };
+                if used + needed > remaining {
+                    break;
+                }
+                used += needed;
+                shown += 1;
+                let (logo_rect, logo_response) =
+                    ui.allocate_exact_size(vec2(LOGO, LOGO), egui::Sense::hover());
+                super::paint_provider_logo(ui, *provider, logo_rect);
+                logo_response.on_hover_text(provider.label());
+            }
+            if shown < providers.len() {
+                let overflow = format!("+{}", providers.len() - shown);
+                let overflow_width = ui
+                    .painter()
+                    .layout_no_wrap(overflow.clone(), FontId::proportional(10.5), palette.muted)
+                    .size()
+                    .x;
+                if used + LOGO_GAP + overflow_width <= remaining {
+                    ui.add_space(LOGO_GAP);
+                    ui.add(
+                        Label::new(RichText::new(overflow).size(10.5).color(palette.muted))
+                            .truncate(),
+                    );
+                }
+            }
         });
     });
 
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+const ORG_MANAGER_W: f32 = 232.;
+const ORG_MANAGER_H: f32 = 100.;
+const ORG_NODE_W: f32 = 176.;
+const ORG_NODE_H: f32 = 92.;
+const ORG_GAP_X: f32 = 12.;
+const ORG_ROW_GAP: f32 = 32.;
+const ORG_TRUNK: f32 = 28.;
+
+enum OrgChartAction {
+    Edit(usize),
+    Add,
+}
+
+/// A short, single-line summary of a role's model/effort/permission for the
+/// compact org-chart cards. Values are always derived from the current draft.
+fn org_role_briefs(
+    member: &MemberForm,
+    catalog: Option<&ModelCatalog>,
+    language: Language,
+) -> (String, String, String) {
+    let chosen = member
+        .selection
+        .model
+        .as_deref()
+        .and_then(|id| catalog.and_then(|c| c.models.iter().find(|m| m.id == id)));
+    let model = chosen
+        .map(|model| language.text(&model.label).to_owned())
+        .or_else(|| member.selection.model.clone())
+        .unwrap_or_else(|| language.text("默认模型").to_owned());
+    let effort = chosen
+        .and_then(|model| model.reasoning_choice(member.selection.reasoning_effort.as_deref()))
+        .map(|choice| language.text(&choice.label).to_owned())
+        .unwrap_or_else(|| "—".to_owned());
+    let permission = permission_label(language, catalog, member.permission_mode.as_deref())
+        .map(str::to_owned)
+        .unwrap_or_else(|| language.text("默认").to_owned());
+    (
+        format!("{} · {}", member.provider.label(), model),
+        effort,
+        permission,
+    )
+}
+
+fn org_node_frame(ui: &mut Ui, rect: Rect, manager: bool, hovered: bool, content: impl FnOnce(&mut Ui)) {
+    let palette = Palette::of(ui);
+    let fill = if hovered { palette.tint } else { palette.paper };
+    let border = if hovered {
+        palette.accent
+    } else if manager {
+        palette.tint_line
+    } else {
+        palette.line
+    };
+    ui.painter()
+        .rect(rect, 10., fill, Stroke::new(1., border), StrokeKind::Inside);
+    let inner = rect.shrink2(vec2(10., 8.));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+        ui.set_clip_rect(rect.shrink(1.));
+        ui.set_max_width(inner.width());
+        ui.spacing_mut().item_spacing = vec2(6., 2.);
+        content(ui);
+    });
+}
+
+fn paint_dashed_outline(ui: &Ui, rect: Rect, color: Color32) {
+    const DASH: f32 = 6.;
+    const GAP: f32 = 4.;
+    let painter = ui.painter();
+    let stroke = Stroke::new(1., color);
+    let mut x = rect.left();
+    while x < rect.right() {
+        let end = (x + DASH).min(rect.right());
+        painter.line_segment([egui::pos2(x, rect.top()), egui::pos2(end, rect.top())], stroke);
+        painter.line_segment(
+            [egui::pos2(x, rect.bottom()), egui::pos2(end, rect.bottom())],
+            stroke,
+        );
+        x = end + GAP;
+    }
+    let mut y = rect.top();
+    while y < rect.bottom() {
+        let end = (y + DASH).min(rect.bottom());
+        painter.line_segment([egui::pos2(rect.left(), y), egui::pos2(rect.left(), end)], stroke);
+        painter.line_segment(
+            [egui::pos2(rect.right(), y), egui::pos2(rect.right(), end)],
+            stroke,
+        );
+        y = end + GAP;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_org_chart(
+    ui: &mut Ui,
+    state: &TeamsState,
+    model_catalogs: &ModelCatalogCache,
+    scope: &ModelCatalogScope,
+    language: Language,
+) -> Option<OrgChartAction> {
+    let palette = Palette::of(ui);
+    let t = |zh, en, ja| tr(language, zh, en, ja);
+    let member_count = state.form.members.len();
+    let manager_index = state
+        .form
+        .members
+        .iter()
+        .position(|member| member.is_manager)
+        .unwrap_or(0);
+    let member_indices: Vec<usize> = (0..member_count).filter(|index| *index != manager_index).collect();
+    // `None` denotes the trailing "add member" node.
+    let nodes: Vec<Option<usize>> = member_indices
+        .iter()
+        .copied()
+        .map(Some)
+        .chain(std::iter::once(None))
+        .collect();
+
+    let width = ui.available_width().max(1.);
+    let per_row = ((width + ORG_GAP_X) / (ORG_NODE_W + ORG_GAP_X))
+        .floor()
+        .max(1.) as usize;
+    let node_w = ORG_NODE_W
+        .min(((width - ORG_GAP_X * (per_row - 1) as f32) / per_row as f32).max(96.));
+    let manager_w = ORG_MANAGER_W.min(width);
+    let rows = nodes.len().div_ceil(per_row);
+    let base = nodes.len() / rows;
+    let extra = nodes.len() % rows;
+    let row_sizes: Vec<usize> = (0..rows).map(|row| base + usize::from(row < extra)).collect();
+
+    let origin = ui.available_rect_before_wrap().min;
+    let manager_rect = Rect::from_min_size(
+        egui::pos2(origin.x + (width - manager_w) * 0.5, origin.y),
+        vec2(manager_w, ORG_MANAGER_H),
+    );
+    let mut row_groups: Vec<Vec<Rect>> = Vec::new();
+    let mut y = origin.y + ORG_MANAGER_H + ORG_TRUNK;
+    for size in &row_sizes {
+        let row_width = *size as f32 * node_w + size.saturating_sub(1) as f32 * ORG_GAP_X;
+        let start_x = origin.x + (width - row_width) * 0.5;
+        let group: Vec<Rect> = (0..*size)
+            .map(|index| {
+                Rect::from_min_size(
+                    egui::pos2(start_x + index as f32 * (node_w + ORG_GAP_X), y),
+                    vec2(node_w, ORG_NODE_H),
+                )
+            })
+            .collect();
+        row_groups.push(group);
+        y += ORG_NODE_H + ORG_ROW_GAP;
+    }
+    let total_height = (y - ORG_ROW_GAP - origin.y).max(ORG_MANAGER_H);
+    ui.allocate_exact_size(vec2(width, total_height), egui::Sense::hover());
+
+    // Orthogonal connectors: trunk from the manager, one horizontal rail per
+    // row, then a short vertical drop to every child's top edge.
+    let painter = ui.painter();
+    let stroke = Stroke::new(1.5, palette.line);
+    let spine_x = manager_rect.center().x;
+    let mut from = egui::pos2(spine_x, manager_rect.bottom());
+    for group in &row_groups {
+        let branch_y = group[0].top() - 16.;
+        painter.line_segment([from, egui::pos2(from.x, branch_y)], stroke);
+        let centers: Vec<f32> = group.iter().map(|rect| rect.center().x).collect();
+        painter.line_segment(
+            [
+                egui::pos2(centers[0], branch_y),
+                egui::pos2(centers[centers.len() - 1], branch_y),
+            ],
+            stroke,
+        );
+        let mut anchor = group[0];
+        for (rect, center_x) in group.iter().zip(centers) {
+            painter.line_segment(
+                [egui::pos2(center_x, branch_y), egui::pos2(center_x, rect.top())],
+                stroke,
+            );
+            if (center_x - spine_x).abs() < (anchor.center().x - spine_x).abs() {
+                anchor = *rect;
+            }
+        }
+        from = egui::pos2(anchor.center().x, anchor.bottom());
+    }
+
+    let mut action = None;
+
+    // Manager node (always the centred top card).
+    {
+        let member = &state.form.members[manager_index];
+        let catalog = model_catalogs
+            .entry(scope, member.provider)
+            .and_then(|entry| entry.catalog.as_ref());
+        let (model_brief, effort_brief, permission_brief) =
+            org_role_briefs(member, catalog, language);
+        let name = if member.name.trim().is_empty() {
+            t("主管", "Manager", "マネージャー").to_owned()
+        } else {
+            member.name.trim().to_owned()
+        };
+        let description = member.role_description.trim().to_owned();
+        let response = ui.interact(
+            manager_rect,
+            ui.make_persistent_id("org-chart-manager"),
+            egui::Sense::click(),
+        );
+        org_node_frame(ui, manager_rect, true, response.hovered(), |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6., 0.);
+                let (logo_rect, _) =
+                    ui.allocate_exact_size(vec2(16., 16.), egui::Sense::hover());
+                super::paint_provider_logo(ui, member.provider, logo_rect);
+                let label = ui.add(
+                    Label::new(
+                        RichText::new(&name)
+                            .size(13.5)
+                            .strong()
+                            .color(palette.ink),
+                    )
+                    .truncate(),
+                );
+                label.on_hover_text(name.clone());
+            });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6., 0.);
+                status_pill(
+                    ui,
+                    t("主管", "Manager", "マネージャー"),
+                    palette.tint,
+                    palette.accent,
+                );
+                ui.add(
+                    Label::new(
+                        RichText::new(format!("{model_brief} · {effort_brief}"))
+                            .size(11.)
+                            .color(palette.muted),
+                    )
+                    .truncate(),
+                );
+            });
+            ui.add(
+                Label::new(
+                    RichText::new(if description.is_empty() {
+                        permission_brief.clone()
+                    } else {
+                        format!("{permission_brief} · {description}")
+                    })
+                    .size(10.5)
+                    .color(palette.muted),
+                )
+                .truncate(),
+            );
+        });
+        if response.clicked() {
+            action = Some(OrgChartAction::Edit(manager_index));
+        }
+        response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(format!(
+                "{} · {}",
+                name,
+                t("点击编辑角色", "Click to edit role", "クリックして役割を編集")
+            ));
+    }
+
+    // Member row(s) + the trailing dashed "add member" node.
+    let mut node_index = 0usize;
+    for group in &row_groups {
+        for rect in group {
+            let Some(index) = nodes[node_index] else {
+                node_index += 1;
+                paint_dashed_outline(ui, *rect, palette.tint_line);
+                let response = ui.interact(
+                    *rect,
+                    ui.make_persistent_id("org-chart-add"),
+                    egui::Sense::click(),
+                );
+                ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink2(vec2(8., 6.))), |ui| {
+                    ui.set_clip_rect(rect.shrink(1.));
+                    ui.centered_and_justified(|ui| {
+                        ui.add(
+                            Label::new(
+                                RichText::new(t(
+                                    "+ 添加成员",
+                                    "+ Add member",
+                                    "+ メンバー追加",
+                                ))
+                                .size(12.)
+                                .color(palette.accent),
+                            ),
+                        );
+                    });
+                });
+                if response.clicked() {
+                    action = Some(OrgChartAction::Add);
+                }
+                response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                continue;
+            };
+
+            let member = &state.form.members[index];
+            let catalog = model_catalogs
+                .entry(scope, member.provider)
+                .and_then(|entry| entry.catalog.as_ref());
+            let (model_brief, effort_brief, permission_brief) =
+                org_role_briefs(member, catalog, language);
+            let name = if member.name.trim().is_empty() {
+                format!("{} {}", index + 1, t("成员", "Member", "メンバー"))
+            } else {
+                member.name.trim().to_owned()
+            };
+            let description = member.role_description.trim().to_owned();
+            let response = ui.interact(
+                *rect,
+                ui.make_persistent_id(("org-chart-member", index)),
+                egui::Sense::click(),
+            );
+            org_node_frame(ui, *rect, false, response.hovered(), |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(5., 0.);
+                    let (logo_rect, _) =
+                        ui.allocate_exact_size(vec2(14., 14.), egui::Sense::hover());
+                    super::paint_provider_logo(ui, member.provider, logo_rect);
+                    let label = ui.add(
+                        Label::new(RichText::new(&name).size(12.5).strong().color(palette.ink))
+                            .truncate(),
+                    );
+                    label.on_hover_text(name.clone());
+                });
+                ui.add(
+                    Label::new(
+                        RichText::new(format!("{model_brief} · {effort_brief}"))
+                            .size(10.5)
+                            .color(palette.muted),
+                    )
+                    .truncate(),
+                );
+                ui.add(
+                    Label::new(RichText::new(&permission_brief).size(10.).color(palette.muted))
+                        .truncate(),
+                );
+                ui.add(
+                    Label::new(RichText::new(description).size(10.).color(palette.muted))
+                        .truncate(),
+                );
+            });
+            if response.clicked() {
+                action = Some(OrgChartAction::Edit(index));
+            }
+            response
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(format!(
+                    "{} · {}",
+                    name,
+                    t("点击编辑角色", "Click to edit role", "クリックして役割を編集")
+                ));
+            node_index += 1;
+        }
+    }
+
+    action
+}
+
+/// Centred "edit role" modal. All edits mutate the current `TeamForm` draft in
+/// real time; the caller still owns the single "save/create team" commit.
+#[allow(clippy::too_many_arguments)]
+fn render_member_editor_modal(
+    ctx: &egui::Context,
+    state: &mut TeamsState,
+    model_catalogs: &ModelCatalogCache,
+    scope: &ModelCatalogScope,
+    available_providers: &[Provider],
+    language: Language,
+    actions: &mut Vec<TeamsAction>,
+) {
+    let Some(index) = state.editing_member else {
+        return;
+    };
+    if index >= state.form.members.len() {
+        state.editing_member = None;
+        return;
+    }
+
+    let palette = Palette::from_context(ctx);
+    let t = |zh, en, ja| tr(language, zh, en, ja);
+    let screen = ctx.content_rect();
+    let width = 580.0_f32.min((screen.width() - 32.).max(320.));
+    let max_height = (screen.height() - 64.).max(280.);
+    let member_count = state.form.members.len();
+    let is_manager = state.form.members[index].is_manager;
+    let provider = state.form.members[index].provider;
+    let catalog_entry = model_catalogs.entry(scope, provider);
+    let catalog = catalog_entry.and_then(|entry| entry.catalog.as_ref());
+
+    let mut close = false;
+    let mut set_manager = false;
+    let mut move_left = false;
+    let mut move_right = false;
+    let mut delete = false;
+    let mut pending_change = None;
+    let mut refresh = false;
+
+    let modal = egui::Modal::new(egui::Id::new("naro team role editor"))
+        .frame(popup(palette, Margin::same(0)).corner_radius(16))
+        .backdrop_color(palette.backdrop)
+        .show(ctx, |ui| {
+            ui.set_width(width);
+            ui.set_max_height(max_height);
+            ui.spacing_mut().item_spacing = vec2(8., 0.);
+
+            egui::Frame::new()
+                .fill(palette.paper)
+                .inner_margin(Margin {
+                    left: 20,
+                    right: 16,
+                    top: 16,
+                    bottom: 12,
+                })
+                .show(ui, |ui| {
+                    ui.set_width((width - 36.).max(1.));
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(t("编辑角色", "Edit role", "役割を編集"))
+                                    .size(17.)
+                                    .strong()
+                                    .color(palette.ink),
+                            );
+                            ui.add_space(2.);
+                            ui.add(
+                                Label::new(
+                                    RichText::new(t(
+                                        "修改实时作用于当前团队草稿，完成后仍需保存团队。",
+                                        "Changes update the draft immediately; save the team when you are done.",
+                                        "変更は下書きに即時反映されます。完了後にチームを保存してください。",
+                                    ))
+                                    .size(11.5)
+                                    .color(palette.muted),
+                                )
+                                .wrap(),
+                            );
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+                            if ui
+                                .add(
+                                    Button::new(RichText::new("×").size(18.).color(palette.muted))
+                                        .frame(false)
+                                        .min_size(vec2(28., 28.)),
+                                )
+                                .clicked()
+                            {
+                                close = true;
+                            }
+                        });
+                    });
+
+                    ui.add_space(8.);
+                    egui::ScrollArea::vertical()
+                        .id_salt("team role editor body")
+                        .max_height((max_height - 156.).max(160.))
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing = vec2(8., 0.);
+
+                            settings_row(
+                                ui,
+                                t("角色名称", "Role name", "ロール名"),
+                                None,
+                                |ui| {
+                                    let w = (ui.available_width() * 0.52).clamp(140., 240.);
+                                    ui.allocate_ui_with_layout(
+                                        vec2(w, 30.),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            settings_input(
+                                                ui,
+                                                ui.make_persistent_id(("editor member name", index)),
+                                                &mut state.form.members[index].name,
+                                                t("例如：前端", "e.g. Frontend", "例：フロントエンド"),
+                                            );
+                                        },
+                                    );
+                                },
+                            );
+                            settings_divider(ui);
+                            settings_row(
+                                ui,
+                                t("角色 ID", "Role ID", "ロールID"),
+                                Some(t(
+                                    "留空由 Naro 自动生成。",
+                                    "Leave blank to let Naro generate one.",
+                                    "空欄なら Naro が自動生成します。",
+                                )),
+                                |ui| {
+                                    let w = (ui.available_width() * 0.52).clamp(140., 240.);
+                                    ui.allocate_ui_with_layout(
+                                        vec2(w, 30.),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            settings_input(
+                                                ui,
+                                                ui.make_persistent_id(("editor member id", index)),
+                                                &mut state.form.members[index].id,
+                                                "frontend",
+                                            );
+                                        },
+                                    );
+                                },
+                            );
+                            settings_divider(ui);
+                            settings_row(
+                                ui,
+                                t("职责边界", "Role description", "役割の説明"),
+                                Some(t(
+                                    "说明该成员负责什么、不负责什么。",
+                                    "Describe what this role owns and does not own.",
+                                    "この役割の担当範囲を説明します。",
+                                )),
+                                |ui| {
+                                    let w = (ui.available_width() * 0.62).clamp(180., 320.);
+                                    ui.allocate_ui_with_layout(
+                                        vec2(w, 30.),
+                                        Layout::left_to_right(Align::Center),
+                                        |ui| {
+                                            settings_input(
+                                                ui,
+                                                ui.make_persistent_id(("editor member role", index)),
+                                                &mut state.form.members[index].role_description,
+                                                t("例如：负责界面与交互", "e.g. Owns UI", "例：UI を担当"),
+                                            );
+                                        },
+                                    );
+                                },
+                            );
+                            settings_divider(ui);
+
+                            ui.add_space(4.);
+                            ui.label(
+                                RichText::new(t("模型配置", "Model configuration", "モデル設定"))
+                                    .size(12.5)
+                                    .strong()
+                                    .color(palette.ink),
+                            );
+                            ui.add_space(2.);
+                            let picked = ModelPicker {
+                                provider,
+                                available_providers,
+                                catalog,
+                                catalog_entry,
+                                model: state.form.members[index].selection.model.as_deref(),
+                                reasoning_effort: state
+                                    .form
+                                    .members[index]
+                                    .selection
+                                    .reasoning_effort
+                                    .as_deref(),
+                                fast_mode: state.form.members[index].selection.fast_mode,
+                                needs_reselect: None,
+                                mode: ModelPickerMode::TeamMemberInline,
+                            }
+                            .show(ui);
+                            pending_change = picked.change;
+                            refresh = picked.refresh;
+                            settings_divider(ui);
+
+                            let default_label = language.text("默认");
+                            let perm_label = permission_label(
+                                language,
+                                catalog,
+                                state.form.members[index].permission_mode.as_deref(),
+                            )
+                            .unwrap_or(default_label)
+                            .to_owned();
+                            settings_row(
+                                ui,
+                                permission_category(language, provider),
+                                Some(t(
+                                    "权限可能允许成员自动修改文件或执行命令，请按需选择。",
+                                    "Permissions may allow automatic edits or commands.",
+                                    "権限によっては自動編集やコマンド実行が許可されます。",
+                                )),
+                                |ui| {
+                                    egui::ComboBox::from_id_salt(("editor member permission", index))
+                                        .width(180.)
+                                        .selected_text(perm_label)
+                                        .show_ui(ui, |ui| {
+                                            ui.selectable_value(
+                                                &mut state.form.members[index].permission_mode,
+                                                None,
+                                                default_label,
+                                            );
+                                            if let Some(catalog) = catalog {
+                                                for permission in &catalog.permission_modes {
+                                                    ui.selectable_value(
+                                                        &mut state.form.members[index].permission_mode,
+                                                        Some(permission.id.clone()),
+                                                        language.text(&permission.label),
+                                                    )
+                                                    .on_hover_text(language.text(&permission.description));
+                                                }
+                                            }
+                                        });
+                                },
+                            );
+                            settings_divider(ui);
+
+                            settings_row(
+                                ui,
+                                t("角色自定义提示词", "Custom prompt", "カスタムプロンプト"),
+                                Some(t(
+                                    "附加到这个角色每轮的系统提示词，可留空。",
+                                    "Extra system prompt appended to every turn of this role.",
+                                    "この役割の毎ターンに追加されるシステムプロンプトです。",
+                                )),
+                                |ui| {
+                                    let w = (ui.available_width() * 0.82).clamp(220., 460.);
+                                    egui::Frame::new()
+                                        .fill(palette.canvas)
+                                        .stroke(Stroke::new(1., palette.line))
+                                        .corner_radius(7)
+                                        .inner_margin(Margin::symmetric(10, 6))
+                                        .show(ui, |ui| {
+                                            ui.set_width((w - 20.).max(1.));
+                                            input::text_edit(
+                                                ui,
+                                                TextEdit::multiline(
+                                                    &mut state.form.members[index].system_prompt,
+                                                )
+                                                .desired_rows(3)
+                                                .desired_width(f32::INFINITY)
+                                                .font(FontId::proportional(12.5))
+                                                .hint_text(input::hint_text(t(
+                                                    "例如：只负责前端，不要改动后端代码",
+                                                    "e.g. Frontend only",
+                                                    "例：フロントエンドのみ担当",
+                                                ))),
+                                            false,
+                                        );
+                                    });
+                                },
+                            );
+                        });
+
+                    ui.add_space(10.);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(8., 0.);
+                        if !is_manager
+                            && small_button(
+                                ui,
+                                t("设为主管", "Make manager", "マネージャーにする"),
+                                true,
+                            )
+                            .clicked()
+                        {
+                            set_manager = true;
+                        }
+                        if small_button(ui, t("左移", "Move left", "左へ"), index > 0).clicked() {
+                            move_left = true;
+                        }
+                        if small_button(
+                            ui,
+                            t("右移", "Move right", "右へ"),
+                            index + 1 < member_count,
+                        )
+                        .clicked()
+                        {
+                            move_right = true;
+                        }
+                        if small_danger_button(
+                            ui,
+                            t("删除成员", "Delete member", "メンバー削除"),
+                            member_count > 1,
+                        )
+                        .clicked()
+                        {
+                            delete = true;
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if settings_primary_button(ui, t("完成", "Done", "完了")).clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                });
+        });
+
+    if modal.should_close() {
+        close = true;
+    }
+    if close {
+        state.close_member_editor();
+    }
+    if set_manager && index < state.form.members.len() {
+        state.form.set_manager(index);
+    }
+    if move_left {
+        state.move_edited_member(true);
+    }
+    if move_right {
+        state.move_edited_member(false);
+    }
+    if delete {
+        state.delete_member(index);
+    }
+    if let Some(change) = pending_change
+        && index < state.form.members.len()
+    {
+        state.form.members[index].apply_model_change(change);
+    }
+    if refresh {
+        actions.push(TeamsAction::RefreshModels { provider });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -971,7 +1812,7 @@ fn render_detail_body(
     selected_team: Option<&TeamPreset>,
     model_catalogs: &ModelCatalogCache,
     scope: &ModelCatalogScope,
-    available_providers: &[Provider],
+    _available_providers: &[Provider],
     language: Language,
     server_error: Option<&str>,
     actions: &mut Vec<TeamsAction>,
@@ -1233,49 +2074,37 @@ fn render_detail_body(
     );
     ui.add_space(18.);
 
-    // 5. Members
+    // 5. Org chart: one centred manager, balanced member rows, click a role to edit.
     ui.label(
-        RichText::new(t("团队成员", "Team members", "チームメンバー"))
+        RichText::new(t("团队组织架构", "Team structure", "チーム編成"))
             .size(13.)
             .strong()
             .color(palette.ink),
     );
+    ui.add_space(3.);
+    ui.add(
+        Label::new(
+            RichText::new(t(
+                "点击任意角色卡片即可编辑其职责、模型与权限。",
+                "Click any role card to edit its duties, model and permissions.",
+                "役割カードをクリックすると担当・モデル・権限を編集できます。",
+            ))
+            .size(11.5)
+            .color(palette.muted),
+        )
+        .wrap(),
+    );
     ui.add_space(7.);
 
-    let mut member_actions: Vec<MemberAction> = Vec::new();
-    for index in 0..state.form.members.len() {
-        render_member_card(
-            ui,
-            state,
-            index,
-            model_catalogs,
-            scope,
-            available_providers,
-            language,
-            &mut member_actions,
-            actions,
-        );
-        ui.add_space(10.);
-    }
-
-    for action in member_actions {
+    if let Some(action) = render_org_chart(ui, state, model_catalogs, scope, language) {
         match action {
-            MemberAction::SetManager(index) => state.form.set_manager(index),
-            MemberAction::MoveUp(index) => state.form.move_member(index, true),
-            MemberAction::MoveDown(index) => state.form.move_member(index, false),
-            MemberAction::Delete(index) => state.form.remove_member(index),
+            OrgChartAction::Edit(index) => state.open_member_editor(index),
+            OrgChartAction::Add => {
+                state.form.add_member();
+                let new_index = state.form.members.len() - 1;
+                state.open_member_editor(new_index);
+            }
         }
-    }
-
-    if ui
-        .add(
-            Button::new(RichText::new(t("+ 添加成员", "+ Add member", "+ メンバー追加")).size(12.5).color(palette.accent))
-                .corner_radius(7)
-                .min_size(vec2(0., 30.)),
-        )
-        .clicked()
-    {
-        state.form.add_member();
     }
     ui.add_space(18.);
 
@@ -1304,249 +2133,6 @@ fn render_detail_body(
                 Err(error) => state.error = Some(error),
             }
         }
-    });
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_member_card(
-    ui: &mut Ui,
-    state: &mut TeamsState,
-    index: usize,
-    model_catalogs: &ModelCatalogCache,
-    scope: &ModelCatalogScope,
-    available_providers: &[Provider],
-    language: Language,
-    member_actions: &mut Vec<MemberAction>,
-    actions: &mut Vec<TeamsAction>,
-) {
-    let palette = Palette::of(ui);
-    let t = |zh, en, ja| tr(language, zh, en, ja);
-    let member = &state.form.members[index];
-
-    // Header
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing = vec2(8., 0.);
-        let title = if member.name.trim().is_empty() {
-            format!("{} {}", index + 1, t("成员", "Member", "メンバー"))
-        } else {
-            format!("{} {}", index + 1, member.name.trim())
-        };
-        ui.label(RichText::new(title).size(14.).strong().color(palette.ink));
-        if member.is_manager {
-            status_pill(
-                ui,
-                t("主管", "Manager", "マネージャー"),
-                palette.tint,
-                palette.accent,
-            );
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing = vec2(6., 0.);
-            if small_danger_button(
-                ui,
-                t("删除", "Delete", "削除"),
-                state.form.members.len() > 1,
-            )
-            .clicked()
-            {
-                member_actions.push(MemberAction::Delete(index));
-            }
-            if small_button(
-                ui,
-                t("下移", "Down", "下へ"),
-                index + 1 < state.form.members.len(),
-            )
-            .clicked()
-            {
-                member_actions.push(MemberAction::MoveDown(index));
-            }
-            if small_button(ui, t("上移", "Up", "上へ"), index > 0).clicked() {
-                member_actions.push(MemberAction::MoveUp(index));
-            }
-            if !member.is_manager
-                && small_button(ui, t("设为主管", "Make manager", "マネージャーにする"), true).clicked()
-            {
-                member_actions.push(MemberAction::SetManager(index));
-            }
-        });
-    });
-    ui.add_space(6.);
-
-    settings_card(ui, |ui| {
-        // Role name + id
-        settings_row(
-            ui,
-            t("角色名称", "Role name", "ロール名"),
-            None,
-            |ui| {
-                let w = (ui.available_width() * 0.5).clamp(140., 240.);
-                ui.allocate_ui_with_layout(
-                    vec2(w, 30.),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        settings_input(
-                            ui,
-                            ui.make_persistent_id(("member name", index)),
-                            &mut state.form.members[index].name,
-                            t("例如：前端", "e.g. Frontend", "例：フロントエンド"),
-                        );
-                    },
-                );
-            },
-        );
-        settings_divider(ui);
-        settings_row(
-            ui,
-            t("角色 ID", "Role ID", "ロールID"),
-            Some(t(
-                "留空由 Naro 自动生成；也可自定义短 ID（如 frontend）。",
-                "Leave blank to auto-generate, or set a short ID like `frontend`.",
-                "空欄なら自動生成、frontend のような短い ID も指定できます。",
-            )),
-            |ui| {
-                let w = (ui.available_width() * 0.5).clamp(140., 240.);
-                ui.allocate_ui_with_layout(
-                    vec2(w, 30.),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        settings_input(
-                            ui,
-                            ui.make_persistent_id(("member id", index)),
-                            &mut state.form.members[index].id,
-                            "frontend",
-                        );
-                    },
-                );
-            },
-        );
-        settings_divider(ui);
-        settings_row(
-            ui,
-            t("职责边界", "Role description", "役割の説明"),
-            Some(t(
-                "说明该成员负责什么、不负责什么。",
-                "Describe what this member owns (and does not own).",
-                "このメンバーの担当範囲を説明します。",
-            )),
-            |ui| {
-                let w = (ui.available_width() * 0.6).clamp(200., 380.);
-                ui.allocate_ui_with_layout(
-                    vec2(w, 30.),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        settings_input(
-                            ui,
-                            ui.make_persistent_id(("member role", index)),
-                            &mut state.form.members[index].role_description,
-                            t("例如：负责界面与交互", "e.g. Owns UI and interactions", "例：UI と操作を担当"),
-                        );
-                    },
-                );
-            },
-        );
-        settings_divider(ui);
-
-        // Model picker (engine + model + reasoning effort)
-        let member = &state.form.members[index];
-        let catalog = model_catalogs
-            .entry(scope, member.provider)
-            .and_then(|entry| entry.catalog.as_ref());
-        let picked = ModelPicker {
-            provider: member.provider,
-            available_providers,
-            catalog,
-            catalog_entry: model_catalogs.entry(scope, member.provider),
-            model: member.selection.model.as_deref(),
-            reasoning_effort: member.selection.reasoning_effort.as_deref(),
-            fast_mode: member.selection.fast_mode,
-            needs_reselect: None,
-            mode: ModelPickerMode::ScheduledTask,
-        }
-        .show(ui);
-        if let Some(change) = picked.change {
-            state.form.members[index].apply_model_change(change);
-        }
-        if picked.refresh {
-            actions.push(TeamsAction::RefreshModels {
-                provider: state.form.members[index].provider,
-            });
-        }
-        settings_divider(ui);
-
-        // Permission mode
-        let member = &state.form.members[index];
-        let catalog = model_catalogs
-            .entry(scope, member.provider)
-            .and_then(|entry| entry.catalog.as_ref());
-        let default_label = language.text("默认");
-        let perm_label = permission_label(language, catalog, member.permission_mode.as_deref())
-            .unwrap_or(default_label)
-            .to_owned();
-        settings_row(
-            ui,
-            permission_category(language, member.provider),
-            Some(t(
-                "权限可能允许成员自动修改文件或执行命令，请按需选择。",
-                "Permissions may allow automatic edits or commands; choose carefully.",
-                "権限によっては自動編集やコマンド実行が許可されます。",
-            )),
-            |ui| {
-                egui::ComboBox::from_id_salt(("member permission", index))
-                    .width(180.)
-                    .selected_text(perm_label)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut state.form.members[index].permission_mode,
-                            None,
-                            default_label,
-                        );
-                        if let Some(catalog) = catalog {
-                            for permission in &catalog.permission_modes {
-                                ui.selectable_value(
-                                    &mut state.form.members[index].permission_mode,
-                                    Some(permission.id.clone()),
-                                    language.text(&permission.label),
-                                )
-                                .on_hover_text(language.text(&permission.description));
-                            }
-                        }
-                    });
-            },
-        );
-        settings_divider(ui);
-
-        // Custom system prompt
-        settings_row(
-            ui,
-            t("角色自定义提示词", "Custom prompt", "カスタムプロンプト"),
-            Some(t(
-                "附加到这个成员每轮的系统提示词，可留空。",
-                "Extra system prompt appended to this member's turns.",
-                "このメンバーの毎ターンのシステムプロンプトに追加されます。",
-            )),
-            |ui| {
-                let w = (ui.available_width() * 0.8).clamp(240., 520.);
-                egui::Frame::new()
-                    .fill(palette.canvas)
-                    .stroke(Stroke::new(1., palette.line))
-                    .corner_radius(7)
-                    .inner_margin(Margin::symmetric(10, 6))
-                    .show(ui, |ui| {
-                        ui.set_width((w - 20.).max(1.));
-                        input::text_edit(
-                            ui,
-                            TextEdit::multiline(&mut state.form.members[index].system_prompt)
-                                .desired_rows(3)
-                                .desired_width(f32::INFINITY)
-                                .font(FontId::proportional(12.5))
-                                .hint_text(input::hint_text(
-                                    t("例如：只负责前端，不要改动后端代码", "e.g. Frontend only", "例：フロントエンドのみ担当"),
-                                )),
-                            false,
-                        );
-                    });
-            },
-        );
     });
 }
 
@@ -1677,7 +2263,7 @@ impl Desktop {
             self.view.selection = ModelSelection {
                 model: manager.model.clone(),
                 reasoning_effort: manager.reasoning_effort.clone(),
-                fast_mode: None,
+                fast_mode: manager.fast_mode,
             };
             self.view.permission_mode = manager.permission_mode.clone();
             self.view.needs_model_reselect = None;
@@ -2183,6 +2769,80 @@ fn team_chip(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn team_provider_order_manager_first_deduplicated_and_sorted() {
+        let member = |id: &str, provider: Provider, manager: bool, order: i32| TeamMemberPreset {
+            id: id.into(),
+            name: id.into(),
+            role_description: String::new(),
+            is_manager: manager,
+            provider,
+            model: None,
+            reasoning_effort: None,
+            fast_mode: None,
+            permission_mode: None,
+            system_prompt: String::new(),
+            sort_order: order,
+        };
+        let team = TeamPreset {
+            id: "team-1".into(),
+            name: "研发团队".into(),
+            description: String::new(),
+            dispatch_mode: DispatchMode::ConfirmBeforeDispatch,
+            default_workspace_policy: WorkspacePolicy::Shared,
+            watchdog_timeout_secs: 300,
+            members: vec![
+                member("frontend", Provider::Claude, false, 2),
+                member("lead", Provider::Codex, true, 0),
+                member("backend", Provider::Claude, false, 1),
+                member("qa", Provider::Antigravity, false, 3),
+                member("ops", Provider::Codex, false, 4),
+            ],
+            created_at: 0,
+            updated_at: 0,
+        };
+        // Manager engine leads; the remaining engines follow sort_order, with
+        // duplicates removed while preserving first-seen order.
+        assert_eq!(
+            team_provider_order(&team),
+            vec![Provider::Codex, Provider::Claude, Provider::Antigravity]
+        );
+    }
+
+    #[test]
+    fn role_editor_open_close_and_delete_reset_index_safely() {
+        let mut state = TeamsState::default();
+        state.begin_create(Provider::Codex);
+        state.form.add_member();
+        state.form.add_member();
+        assert_eq!(state.editing_member, None);
+
+        state.open_member_editor(2);
+        assert_eq!(state.editing_member, Some(2));
+
+        // Reordering keeps the modal attached to the very same role.
+        state.move_edited_member(true);
+        assert_eq!(state.editing_member, Some(1));
+
+        state.open_member_editor(1);
+        state.delete_member(1);
+        assert_eq!(state.form.members.len(), 2);
+        assert_eq!(state.editing_member, None);
+
+        // A stale index is dropped instead of pointing past the end.
+        state.editing_member = Some(9);
+        state.clamp_editor_index();
+        assert_eq!(state.editing_member, None);
+
+        state.open_member_editor(0);
+        state.begin_template(template_software_team());
+        assert_eq!(state.editing_member, None);
+
+        state.open_member_editor(1);
+        state.close_member_editor();
+        assert_eq!(state.editing_member, None);
+    }
 
     #[test]
     fn build_plan_overrides_serializes_to_backend_contract() {

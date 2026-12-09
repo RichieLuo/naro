@@ -814,7 +814,7 @@ impl View {
         self.selection = ModelSelection {
             model: manager.model.clone(),
             reasoning_effort: manager.reasoning_effort.clone(),
-            fast_mode: None,
+            fast_mode: manager.fast_mode,
         };
         self.permission_mode = manager.permission_mode.clone();
         self.needs_model_reselect = None;
@@ -1235,6 +1235,7 @@ mod tests {
             provider: Provider::Claude,
             model: Some("opus".into()),
             reasoning_effort: Some("high".into()),
+            fast_mode: Some(true),
             permission_mode: Some("acceptEdits".into()),
             system_prompt: String::new(),
             sort_order: 0,
@@ -1246,6 +1247,7 @@ mod tests {
         assert_eq!(view.provider, Provider::Claude);
         assert_eq!(view.selection.model.as_deref(), Some("opus"));
         assert_eq!(view.selection.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(view.selection.fast_mode, Some(true));
         assert_eq!(view.permission_mode.as_deref(), Some("acceptEdits"));
 
         // Clearing returns the view to a plain single conversation.

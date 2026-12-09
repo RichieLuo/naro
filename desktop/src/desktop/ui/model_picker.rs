@@ -23,6 +23,9 @@ pub(super) enum ModelPickerMode {
     Conversation { show_effort_text: bool },
     ScheduledTask,
     DefaultSession,
+    /// Renders the configuration panel directly inline (e.g. a team role-edit modal),
+    /// with no floating trigger/popup and at the full available width.
+    TeamMemberInline,
 }
 
 pub(super) enum ModelPickerChange {
@@ -70,6 +73,7 @@ impl ModelPicker<'_> {
         let model_error = self.catalog_entry.and_then(|entry| entry.error.as_deref());
         let scheduled = matches!(self.mode, ModelPickerMode::ScheduledTask);
         let session_defaults = matches!(self.mode, ModelPickerMode::DefaultSession);
+        let inline = matches!(self.mode, ModelPickerMode::TeamMemberInline);
         let conversation = matches!(self.mode, ModelPickerMode::Conversation { .. });
         let follows_default = scheduled && self.model.is_none();
         let model_id = if follows_default {
@@ -111,10 +115,39 @@ impl ModelPicker<'_> {
             "模型设置"
         });
         let mut result = ModelPickerResponse::default();
-        let trigger = (!session_defaults).then(|| {
-            let caption = if pending && self.catalog.is_none() && model_id.is_none() {
+
+        // Use a stable id for the panel state so it can be read *before* the trigger is
+        // built. This lets the trigger caption be frozen while the panel is open, which
+        // keeps the popup anchor from moving when the effort track is dragged.
+        // `open_bool` (plus the close behaviour below) is the source of truth for the
+        // open state; a transiently missing popup response must not reset it.
+        let mode_key = match self.mode {
+            ModelPickerMode::Conversation { show_effort_text } => {
+                ("conversation", show_effort_text)
+            }
+            ModelPickerMode::ScheduledTask => ("scheduled", false),
+            ModelPickerMode::DefaultSession => ("session", false),
+            ModelPickerMode::TeamMemberInline => ("team-member-inline", false),
+        };
+        let picker_id = if session_defaults {
+            ui.make_persistent_id("engine-defaults")
+        } else {
+            ui.make_persistent_id(("model-picker", mode_key))
+        };
+        let panel_id = picker_id.with("popup");
+        let dragging_id = panel_id.with("dragging");
+        let dropdown_id = picker_id.with("model-dropdown");
+        let model_popup_id = dropdown_id.with("popup");
+        let (mut panel_open, mut dropdown_open) = ui
+            .data(|data| data.get_temp::<(bool, bool)>(panel_id))
+            .unwrap_or_default();
+
+        let trigger = (!session_defaults && !inline).then(|| {
+            let loading = pending && self.catalog.is_none() && model_id.is_none();
+            let reselect = self.needs_reselect.is_some() && model_id.is_none();
+            let caption = if loading {
                 language.text("正在读取模型…").to_owned()
-            } else if self.needs_reselect.is_some() && model_id.is_none() {
+            } else if reselect {
                 language.text("请重新选择模型").to_owned()
             } else if let Some(effort) = selected_effort {
                 format!("{selected_label} · {}", language.text(&effort.label))
@@ -127,47 +160,45 @@ impl ModelPicker<'_> {
                     show_effort_text: false
                 }
             );
-            let visible_caption = if hide_effort && selected_effort.is_some() {
+            let has_effort_caption = !loading && !reselect && selected_effort.is_some();
+            // Freeze the caption width while the panel is open: the effort label changes
+            // during a drag and would otherwise move the popup anchored to the trigger.
+            let visible_caption = if has_effort_caption && (panel_open || hide_effort) {
                 &selected_label
             } else {
                 &caption
             };
             let fast_model = selected.filter(|model| model.fast_mode);
-            let trigger = model_picker_button(
-                ui,
-                visible_caption,
-                &format!("{heading} · {caption}"),
-                fast_model.is_some(),
-            )
-            .on_hover_text(format!("{heading} · {visible_caption}"));
-            if let Some(model) = fast_model {
+            let (trigger, speed_clicked) = ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.;
+                let trigger = model_picker_button(
+                    ui,
+                    visible_caption,
+                    &format!("{heading} · {caption}"),
+                    fast_model.is_some(),
+                );
+                let clicked = if let Some(model) = fast_model {
+                    let fast = model.speed_choice(self.fast_mode).unwrap_or(false);
+                    speed_button(ui, fast)
+                } else {
+                    false
+                };
+                (trigger, clicked)
+            })
+            .inner;
+            let trigger = trigger.on_hover_text(format!("{heading} · {visible_caption}"));
+            if speed_clicked
+                && let Some(model) = fast_model
+            {
                 let fast = model.speed_choice(self.fast_mode).unwrap_or(false);
-                if speed_button(ui, fast) {
-                    result.change = Some(ModelPickerChange::Speed {
-                        model: model.id.clone(),
-                        fast: !fast,
-                    });
-                }
+                result.change = Some(ModelPickerChange::Speed {
+                    model: model.id.clone(),
+                    fast: !fast,
+                });
             }
             trigger
         });
 
-        let picker_id = trigger.as_ref().map_or_else(
-            || ui.make_persistent_id("engine-defaults"),
-            |trigger| trigger.id,
-        );
-        let panel_id = picker_id.with("popup");
-        let dropdown_id = picker_id.with("model-dropdown");
-        let model_popup_id = dropdown_id.with("popup");
-        let popup_response_id = if session_defaults {
-            model_popup_id
-        } else {
-            panel_id
-        };
-        let (mut panel_open, mut dropdown_open) = ui
-            .data(|data| data.get_temp::<(bool, bool)>(panel_id))
-            .filter(|_| ui.ctx().read_response(popup_response_id).is_some())
-            .unwrap_or_default();
         if trigger.as_ref().is_some_and(|trigger| trigger.clicked()) {
             panel_open = !panel_open;
             result.opened = panel_open;
@@ -175,17 +206,27 @@ impl ModelPicker<'_> {
                 egui::Popup::close_all(ui.ctx());
             }
         }
-        if !session_defaults && (!panel_open || result.opened) {
+        if !session_defaults && !inline && (!panel_open || result.opened) {
             dropdown_open = false;
             *footer_dropdown_open = false;
         }
-        let close_behavior = if dropdown_open || *footer_dropdown_open {
+        let sticky_drag = ui
+            .data(|data| data.get_temp::<bool>(dragging_id))
+            .unwrap_or(false);
+        if !panel_open && sticky_drag {
+            ui.data_mut(|data| data.insert_temp(dragging_id, false));
+        }
+        let close_behavior = if dropdown_open
+            || *footer_dropdown_open
+            || sticky_drag
+            || ui.ctx().dragged_id().is_some()
+        {
             egui::PopupCloseBehavior::IgnoreClicks
         } else {
             egui::PopupCloseBehavior::CloseOnClickOutside
         };
         let show_panel = |ui: &mut Ui| {
-            let panel_width = if session_defaults {
+            let panel_width = if session_defaults || inline {
                 ui.available_width()
             } else if self.available_providers.is_empty() {
                 300.
@@ -322,23 +363,55 @@ impl ModelPicker<'_> {
                             let empty_choice = match self.mode {
                                 ModelPickerMode::DefaultSession => Some(language.text("自动选择")),
                                 ModelPickerMode::ScheduledTask => Some(default_label),
-                                ModelPickerMode::Conversation { .. } => None,
+                                ModelPickerMode::Conversation { .. }
+                                | ModelPickerMode::TeamMemberInline => None,
                             };
-                            let model_trigger = {
+                            // Fast mode belongs next to the model dropdown in every mode.
+                            // Keep both on one row and only reserve room for the lightning
+                            // button when the selected model actually supports fast mode.
+                            let fast_model = selected.filter(|model| model.fast_mode);
+                            let fast = fast_model
+                                .map(|model| model.speed_choice(self.fast_mode).unwrap_or(false))
+                                .unwrap_or(false);
+                            let dropdown_selected = dropdown_open;
+                            let (model_trigger, speed_clicked) = ui.horizontal(|ui| {
+                                let gap = 2.;
+                                ui.spacing_mut().item_spacing.x = gap;
+                                let trigger_width = if fast_model.is_some() {
+                                    (ui.available_width() - (SPEED_BUTTON_WIDTH + gap)).max(0.)
+                                } else {
+                                    ui.available_width()
+                                };
                                 let mut atoms = egui::Atoms::new((
                                     RichText::new(selected_label.as_str()).color(palette.ink),
                                     Atom::grow(),
                                 ));
                                 atoms.push_right(Icon::Down.atom());
                                 let button = Button::new(atoms)
-                                    .min_size(vec2(ui.available_width(), MODEL_BUTTON_HEIGHT))
+                                    .min_size(vec2(trigger_width, MODEL_BUTTON_HEIGHT))
                                     .corner_radius(8)
                                     .truncate()
-                                    .selected(dropdown_open)
+                                    .selected(dropdown_selected)
                                     .atom_ui(ui);
                                 Icon::Down.paint_in(ui, &button, palette.muted);
-                                button.response
-                            };
+                                let trigger = button.response;
+                                let clicked = if fast_model.is_some() {
+                                    speed_button(ui, fast)
+                                } else {
+                                    false
+                                };
+                                (trigger, clicked)
+                            })
+                            .inner;
+                            if speed_clicked
+                                && result.change.is_none()
+                                && let Some(model) = fast_model
+                            {
+                                result.change = Some(ModelPickerChange::Speed {
+                                    model: model.id.clone(),
+                                    fast: !fast,
+                                });
+                            }
                             if model_trigger.clicked() {
                                 dropdown_open = !dropdown_open;
                             }
@@ -445,6 +518,11 @@ impl ModelPicker<'_> {
                                     });
                                 }
                             }
+                            // The close behaviour is decided before the panel is rendered, so
+                            // remember an active effort drag for the following frame as well.
+                            // This prevents the drag-stop click from closing the popup.
+                            let effort_drag = selected.is_some() && ui.ctx().dragged_id().is_some();
+                            ui.data_mut(|data| data.insert_temp(dragging_id, effort_drag));
                         })
                         .response
                         .rect;

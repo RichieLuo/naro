@@ -338,6 +338,9 @@ pub struct TeamMemberPreset {
     pub model: Option<String>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    /// Per-member fast mode preference, propagated to worker model options.
+    #[serde(default)]
+    pub fast_mode: Option<bool>,
     #[serde(default)]
     pub permission_mode: Option<String>,
     #[serde(default)]

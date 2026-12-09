@@ -330,6 +330,7 @@ fn team_member(id: &str, name: &str, is_manager: bool) -> TeamMemberPreset {
         provider: Provider::Codex,
         model: None,
         reasoning_effort: None,
+        fast_mode: None,
         permission_mode: None,
         system_prompt: String::new(),
         sort_order: 0,
@@ -508,6 +509,122 @@ fn old_database_migrates_runs_team_id_column() {
 }
 
 #[test]
+fn team_member_fast_mode_migrates_and_roundtrips() {
+    let dir = TempDir::new("fast-mode-migrate");
+    let db_path = dir.0.join("orchestration.db");
+
+    // Simulate an older database whose `team_members` table predates `fast_mode`.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE teams (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                dispatch_mode TEXT NOT NULL DEFAULT 'confirm_before_dispatch',
+                default_workspace_policy TEXT NOT NULL DEFAULT 'shared',
+                watchdog_timeout_secs INTEGER NOT NULL DEFAULT 300,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE team_members (
+                id TEXT NOT NULL,
+                team_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                role_description TEXT NOT NULL DEFAULT '',
+                is_manager INTEGER NOT NULL DEFAULT 0,
+                provider TEXT NOT NULL,
+                model TEXT,
+                reasoning_effort TEXT,
+                permission_mode TEXT,
+                system_prompt TEXT NOT NULL DEFAULT '',
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (team_id, id)
+             );
+             INSERT INTO teams(id, name, description, dispatch_mode,
+                               default_workspace_policy, watchdog_timeout_secs,
+                               created_at, updated_at)
+             VALUES('team-old', '旧团队', '', 'confirm_before_dispatch', 'shared', 300, 1, 1);
+             INSERT INTO team_members(id, team_id, name, role_description, is_manager,
+                                      provider, model, reasoning_effort, permission_mode,
+                                      system_prompt, sort_order)
+             VALUES('lead', 'team-old', '架构主管', '', 1, 'codex', NULL, NULL, NULL, '', 0);",
+        )
+        .unwrap();
+    }
+
+    // Opening the Store applies the idempotent migration.
+    let store = store::Store::open(&dir.0).unwrap();
+
+    // The new column is present and the legacy row survives with `None`.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let mut stmt = conn.prepare("PRAGMA table_info(team_members)").unwrap();
+        let cols = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(cols.iter().any(|col| col == "fast_mode"));
+    }
+    let legacy = store.get_team("team-old").unwrap().unwrap();
+    assert_eq!(legacy.members.len(), 1);
+    assert_eq!(legacy.members[0].fast_mode, None);
+
+    // None / Some(false) / Some(true) all roundtrip exactly.
+    let mut none_member = team_member("none", "未设置", false);
+    none_member.fast_mode = None;
+    none_member.sort_order = 0;
+    let mut off_member = team_member("lead", "关闭快模式", true);
+    off_member.fast_mode = Some(false);
+    off_member.sort_order = 1;
+    let mut on_member = team_member("fast", "开启快模式", false);
+    on_member.fast_mode = Some(true);
+    on_member.sort_order = 2;
+    let mut team = team_fixture("team-old", "旧团队");
+    team.members = vec![none_member, off_member, on_member];
+    store.save_team(&team).unwrap();
+
+    let expected: Vec<Option<bool>> = vec![None, Some(false), Some(true)];
+    let got = store.get_team("team-old").unwrap().unwrap();
+    let actual: Vec<Option<bool>> = got.members.iter().map(|m| m.fast_mode).collect();
+    assert_eq!(actual, expected);
+
+    let listed = store.list_teams().unwrap();
+    let listed_team = listed.iter().find(|t| t.id == "team-old").unwrap();
+    let listed_modes: Vec<Option<bool>> = listed_team.members.iter().map(|m| m.fast_mode).collect();
+    assert_eq!(listed_modes, expected);
+
+    // Re-opening is a no-op (idempotent migration, values unchanged).
+    drop(store);
+    let store2 = store::Store::open(&dir.0).unwrap();
+    let back = store2.get_team("team-old").unwrap().unwrap();
+    let back_modes: Vec<Option<bool>> = back.members.iter().map(|m| m.fast_mode).collect();
+    assert_eq!(back_modes, expected);
+}
+
+#[test]
+fn team_member_fast_mode_serde_defaults_and_roundtrips() {
+    let raw = json!({
+        "id": "m1",
+        "name": "成员",
+        "is_manager": false,
+        "provider": "codex"
+    });
+    let member: TeamMemberPreset = serde_json::from_value(raw).unwrap();
+    assert_eq!(member.fast_mode, None);
+
+    let fast = TeamMemberPreset {
+        fast_mode: Some(true),
+        ..member
+    };
+    let encoded = serde_json::to_value(&fast).unwrap();
+    assert_eq!(encoded["fast_mode"], json!(true));
+    let decoded: TeamMemberPreset = serde_json::from_value(encoded).unwrap();
+    assert_eq!(decoded.fast_mode, Some(true));
+}
+
+#[test]
 fn session_team_binding_override_and_unbind() {
     let dir = TempDir::new("team-bindings");
     let orch = test_orchestrator(&dir);
@@ -651,6 +768,7 @@ fn team_roster_prompt_includes_manager_prompt_and_mode_rules() {
                 provider: Provider::Claude,
                 model: Some("claude-4".into()),
                 reasoning_effort: None,
+                fast_mode: None,
                 permission_mode: None,
                 system_prompt: "你是严苛的架构主管。".into(),
                 sort_order: 0,
@@ -663,6 +781,7 @@ fn team_roster_prompt_includes_manager_prompt_and_mode_rules() {
                 provider: Provider::Codex,
                 model: Some("codex-1".into()),
                 reasoning_effort: None,
+                fast_mode: None,
                 permission_mode: None,
                 system_prompt: String::new(),
                 sort_order: 1,
@@ -773,6 +892,7 @@ fn approve_plan_creates_dag_with_overrides_and_reject_plan_writes_mailbox() {
     let mut team = team_fixture_offline();
     team.members.push(TeamMemberPreset {
         provider: Provider::DeepSeek,
+        fast_mode: None,
         ..team_member("backend", "后端开发", false)
     });
     let team = orch.save_team(team).unwrap();
@@ -1576,6 +1696,7 @@ fn desktop_approval_overrides_serialize_into_backend_contract() {
     let mut team = team_fixture_offline();
     team.members.push(TeamMemberPreset {
         provider: Provider::DeepSeek,
+        fast_mode: None,
         ..team_member("backend", "后端开发", false)
     });
     let team = orch.save_team(team).unwrap();
@@ -1660,6 +1781,7 @@ fn end_to_end_team_collaboration_full_flow() {
                     provider: Provider::Claude,
                     model: Some("claude-4".into()),
                     reasoning_effort: None,
+                    fast_mode: None,
                     permission_mode: None,
                     system_prompt: "你是严苛的架构主管，先审后派。".into(),
                     sort_order: 0,
