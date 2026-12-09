@@ -225,12 +225,10 @@ pub(super) fn sidebar_row_response(
             right -= 18.;
         }
         if running {
-            let spinner =
+            let slot =
                 Rect::from_center_size(egui::pos2(right - 9., rect.center().y), vec2(18., 18.));
-            egui::Spinner::new()
-                .color(palette.accent)
-                .paint_at(ui, spinner);
-            right = spinner.left() - 7.;
+            run_indicator::paint_at(ui, slot.shrink(1.));
+            right = slot.left() - 7.;
         }
         let title_x = x + if pinned { 19. } else { 0. };
         let title_bounds = paint_line(
@@ -1562,7 +1560,7 @@ impl Desktop {
                                     )
                                 });
                                 let mut atoms = sidebar_project_atoms(&project_label, pinned);
-                                let running_id = egui::Id::new("project task spinner");
+                                let running_id = egui::Id::new("project run indicator");
                                 if project_running {
                                     atoms.push_right(Atom::custom(running_id, vec2(16., 16.)));
                                 }
@@ -1584,9 +1582,7 @@ impl Desktop {
                                     && let Some((_, rect)) =
                                         header.custom_rects().find(|(id, _)| *id == running_id)
                                 {
-                                    egui::Spinner::new()
-                                        .color(palette.accent)
-                                        .paint_at(ui, rect);
+                                    run_indicator::paint_at(ui, rect);
                                 }
                                 for mark in project_attention.marks() {
                                     if let Some((_, rect)) = header

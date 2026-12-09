@@ -25,15 +25,16 @@ use std::{
 use url::Url;
 
 // Help both conversation surfaces render identical Markdown without sharing preview permissions.
-fn render_markdown_events<'a>(
-    text: &'a str,
-    mut map: impl FnMut(Event<'a>) -> Option<Event<'a>>,
+fn render_markdown_events(
+    text: &str,
+    mut map: impl for<'a> FnMut(Event<'a>) -> Option<Event<'a>>,
 ) -> String {
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let text = crate::file_citation::markdown_links(text, options);
     let mut events = Vec::new();
     let mut code_block: Option<(String, String)> = None;
-    for event in Parser::new_ext(text, options) {
+    for event in Parser::new_ext(&text, options) {
         if let Some((_, buf)) = &mut code_block {
             match event {
                 Event::Text(chunk) => buf.push_str(&chunk),
@@ -547,6 +548,37 @@ fn add_preview(previews: &mut Vec<Preview>, preview: Preview) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_file_citations_use_the_existing_workspace_preview() {
+        let workspace = tempfile::tempdir().unwrap();
+        let report = workspace.path().join("11 月对账 #1.csv");
+        std::fs::write(&report, "name,amount\norder,25").unwrap();
+        let path = report.to_str().unwrap().replace('\\', "/");
+        let citation = format!(
+            r#":codex-file-citation{{path="{path}" artifact_kind="workbook" purpose="source"}}"#
+        );
+        let previews = Previews::new();
+        let rendered = previews
+            .for_workspace(workspace.path())
+            .render(&citation, &[]);
+        let key = rendered
+            .file_links
+            .values()
+            .next()
+            .expect("a registered file preview");
+        assert!(rendered.html.contains(&format!(
+            r#"href="/api/file-previews/{key}">11 月对账 #1.csv</a>"#
+        )));
+        assert_eq!(
+            previews.file(key).unwrap().unwrap().text,
+            "name,amount\norder,25"
+        );
+        assert_eq!(
+            render_read_only_markdown(&citation),
+            "<p>11 月对账 #1.csv</p>\n"
+        );
+    }
 
     #[test]
     fn task_share_markdown_keeps_formatting_without_actions_or_resource_urls() {

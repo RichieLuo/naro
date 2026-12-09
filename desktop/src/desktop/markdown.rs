@@ -99,6 +99,7 @@ impl egui::cache::ComputerMut<&str, Arc<PreparedMarkdown>> for MarkdownComputer 
 
 type MarkdownCache = egui::cache::FrameCache<Arc<PreparedMarkdown>, MarkdownComputer>;
 const MAX_CACHED_MARKDOWN_BYTES: usize = 256 * 1024;
+const TABLE_COLUMN_GAP: f32 = 12.;
 
 fn prepared_markdown(ctx: &egui::Context, text: &str) -> Arc<PreparedMarkdown> {
     // Spinner/scroll/hover repaints must not reparse and copy a long code fence.
@@ -111,6 +112,8 @@ fn prepared_markdown(ctx: &egui::Context, text: &str) -> Arc<PreparedMarkdown> {
 }
 
 fn prepare_markdown(text: &str) -> PreparedMarkdown {
+    let text = crate::file_citation::markdown_links(text, parser_options());
+    let text = text.as_ref();
     let mut link_targets = Vec::new();
     let mut table_link_targets = Vec::new();
     let mut preview_targets = Vec::new();
@@ -139,9 +142,14 @@ fn prepare_markdown(text: &str) -> PreparedMarkdown {
                 preview_targets.push(dest_url.into_string());
             }
             Event::Start(Tag::CodeBlock(kind)) => code = CodeBlock::start(text, range, kind),
-            Event::Text(content) => {
+            Event::Text(ref content)
+            | Event::Code(ref content)
+            | Event::InlineHtml(ref content) => {
                 if let Some((_, block)) = &mut code {
-                    block.content.push_str(&content);
+                    block.content.push_str(content);
+                }
+                if let Some(cell) = table.as_mut().and_then(|table| table.cells.last_mut()) {
+                    cell.push((content.to_string(), matches!(event, Event::Code(_))));
                 }
             }
             Event::End(TagEnd::CodeBlock) => blocks.extend(
@@ -153,6 +161,7 @@ fn prepare_markdown(text: &str) -> PreparedMarkdown {
                     alignments,
                     source: String::new(),
                     references: BTreeMap::new(),
+                    cells: Vec::new(),
                 });
             }
             Event::Start(Tag::TableHead) => {
@@ -163,6 +172,11 @@ fn prepare_markdown(text: &str) -> PreparedMarkdown {
             Event::Start(Tag::TableRow) => {
                 if let Some(table) = &mut table {
                     table.source.push_str(&text[range]);
+                }
+            }
+            Event::Start(Tag::TableCell) => {
+                if let Some(table) = &mut table {
+                    table.cells.push(Vec::new());
                 }
             }
             Event::End(TagEnd::Table) => blocks.extend(
@@ -290,18 +304,9 @@ fn render_markdown<'a>(
                             ),
                         |ui| match block {
                             Block::Code(code) => render_code_block(ui, code),
-                            Block::Table(source) => {
+                            Block::Table(table) => {
                                 let mut cache = table_cache.borrow_mut();
-                                // A wide grid can expand egui's parent layout. Contain that
-                                // width so prose and the chat scrollbar stay in the viewport.
-                                egui::ScrollArea::horizontal()
-                                    .scroll_source(SCROLL_SOURCE)
-                                    .min_scrolled_width(0.)
-                                    .show(ui, |ui| {
-                                        let viewer =
-                                            CommonMarkViewer::new().explicit_image_uri_scheme(true);
-                                        show_markdown(ui, &mut cache, source, viewer, remote);
-                                    });
+                                table.show(ui, &mut cache, remote);
                                 if let Some(index) = targets
                                     .iter()
                                     .position(|target| cache.get_link_hook(target) == Some(true))
@@ -545,13 +550,16 @@ fn image_alt_text<'a>(source: &'a str, cache: &mut CommonMarkCache) -> Cow<'a, s
 
 enum Block {
     Code(CodeBlock),
-    Table(String),
+    Table(MarkdownTable),
 }
+
+type TableCell = Vec<(String, bool)>;
 
 struct TableBlock<'a> {
     alignments: Vec<Alignment>,
     source: String,
     references: BTreeMap<String, CowStr<'a>>,
+    cells: Vec<TableCell>,
 }
 
 impl<'a> TableBlock<'a> {
@@ -579,7 +587,7 @@ impl<'a> TableBlock<'a> {
         }
     }
 
-    fn finish(mut self) -> String {
+    fn finish(mut self) -> MarkdownTable {
         self.source.push('\n');
         for (label, dest) in self.references {
             let dest = dest
@@ -591,7 +599,73 @@ impl<'a> TableBlock<'a> {
                 .replace('\n', "&#10;");
             let _ = write!(self.source, "\n[{label}]: <{dest}>");
         }
-        self.source
+        MarkdownTable {
+            columns: self.alignments.len(),
+            source: self.source,
+            cells: self.cells,
+        }
+    }
+}
+
+struct MarkdownTable {
+    columns: usize,
+    source: String,
+    cells: Vec<TableCell>,
+}
+
+impl MarkdownTable {
+    fn show(&self, ui: &mut Ui, cache: &mut CommonMarkCache, remote: bool) {
+        let layout = (Arc::<[f32]>::from(self.column_widths(ui)), TABLE_COLUMN_GAP);
+        let info =
+            egui::UiStackInfo::default().with_tag_value(egui::Grid::COLUMN_LAYOUT_TAG, layout);
+        ui.scope_builder(egui::UiBuilder::new().ui_stack_info(info), |ui| {
+            egui::ScrollArea::horizontal()
+                .scroll_source(SCROLL_SOURCE)
+                .min_scrolled_width(0.)
+                .show(ui, |ui| {
+                    let viewer = CommonMarkViewer::new().explicit_image_uri_scheme(true);
+                    show_markdown(ui, cache, &self.source, viewer, remote);
+                });
+        });
+    }
+
+    fn column_widths(&self, ui: &Ui) -> Vec<f32> {
+        let body = egui::FontSelection::Default.resolve(ui.style());
+        let mono = egui::TextStyle::Monospace.resolve(ui.style());
+        let mut widths = vec![ui.spacing().interact_size.x; self.columns];
+        ui.fonts_mut(|fonts| {
+            for (index, cell) in self.cells.iter().enumerate() {
+                let width: f32 = cell
+                    .iter()
+                    .map(|(text, code)| {
+                        let font = if *code { &mono } else { &body };
+                        fonts
+                            .layout_no_wrap(text.clone(), font.clone(), egui::Color32::WHITE)
+                            .size()
+                            .x
+                    })
+                    .sum();
+                let column = &mut widths[index % self.columns];
+                *column = column.max(width.ceil());
+            }
+        });
+
+        let gap = TABLE_COLUMN_GAP * self.columns.saturating_sub(1) as f32;
+        let available =
+            ui.available_width() - egui::Frame::group(ui.style()).total_margin().sum().x - gap - 1.;
+        let natural: f32 = widths.iter().sum();
+        if natural > available {
+            // Give short columns their natural width. Long columns share the remaining
+            // space and wrap. Keep enough width to read each column in a scrolling table.
+            let readable_width = 9. * body.size;
+            let minimum: f32 = widths.iter().map(|width| width.min(readable_width)).sum();
+            let fraction = (available - minimum).max(0.) / (natural - minimum).max(1.);
+            for width in &mut widths {
+                let base = width.min(readable_width);
+                *width = base + (*width - base) * fraction;
+            }
+        }
+        widths
     }
 }
 

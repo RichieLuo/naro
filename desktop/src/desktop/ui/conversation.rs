@@ -186,7 +186,7 @@ impl Desktop {
         self.render_outgoing(ui, &models);
         if self.view.run.is_some() && self.view.snapshot.is_none() {
             ui.horizontal(|ui| {
-                ui.add(egui::Spinner::new().size(14.).color(palette.accent));
+                run_indicator::show(ui, 14.);
                 ui.label(
                     RichText::new(language.text("正在回复"))
                         .color(palette.muted)
@@ -458,7 +458,7 @@ impl Desktop {
         if activity.is_some() || snapshot.turn_elapsed_ms.is_some() {
             ui.horizontal_wrapped(|ui| {
                 if running {
-                    ui.add(egui::Spinner::new().size(14.).color(palette.accent));
+                    run_indicator::show(ui, 14.);
                 }
                 if let Some(activity) = activity {
                     ui.label(

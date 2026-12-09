@@ -3,6 +3,7 @@
 mod browser_bridge;
 mod desktop;
 mod engine;
+mod file_citation;
 mod file_preview;
 mod fs_browse;
 mod git;

@@ -30,6 +30,7 @@ mod effort_wave;
 mod home_playground;
 mod model_picker;
 mod quota;
+mod run_indicator;
 mod scheduler;
 mod scheduler_integration;
 mod settings;
