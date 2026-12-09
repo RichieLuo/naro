@@ -1,4 +1,5 @@
 use emath::GuiRounding as _;
+use std::sync::Arc;
 
 use crate::{
     Align2, Color32, Context, Id, InnerResponse, NumExt as _, Painter, Rect, Region, Style, Ui,
@@ -79,6 +80,7 @@ pub(crate) struct GridLayout {
     min_cell_size: Vec2,
     max_cell_size: Vec2,
     color_picker: Option<ColorPickerFn>,
+    column_widths: Option<Arc<[f32]>>,
 
     // Cursor:
     col: usize,
@@ -114,6 +116,7 @@ impl GridLayout {
             min_cell_size: ui.spacing().interact_size,
             max_cell_size: Vec2::INFINITY,
             color_picker: None,
+            column_widths: None,
 
             col: 0,
             row: 0,
@@ -122,9 +125,17 @@ impl GridLayout {
 }
 
 impl GridLayout {
+    fn fixed_col_width(&self, col: usize) -> Option<f32> {
+        self.column_widths.as_ref()?.get(col).copied()
+    }
+
+    pub(crate) fn wrap_cell(&self) -> bool {
+        self.fixed_col_width(self.col).is_some()
+    }
+
     fn prev_col_width(&self, col: usize) -> f32 {
-        self.prev_state
-            .col_width(col)
+        self.fixed_col_width(col)
+            .or_else(|| self.prev_state.col_width(col))
             .unwrap_or(self.min_cell_size.x)
     }
 
@@ -141,7 +152,9 @@ impl GridLayout {
     pub(crate) fn available_rect(&self, region: &Region) -> Rect {
         let is_last_column = Some(self.col + 1) == self.num_columns;
 
-        let width = if is_last_column {
+        let width = if let Some(width) = self.fixed_col_width(self.col) {
+            width
+        } else if is_last_column {
             // The first frame we don't really know the widths of the previous columns,
             // so returning a big available width here can cause trouble.
             if self.is_first_frame {
@@ -178,18 +191,22 @@ impl GridLayout {
     }
 
     pub(crate) fn next_cell(&self, cursor: Rect, child_size: Vec2) -> Rect {
-        let width = self.prev_state.col_width(self.col).unwrap_or(0.0);
+        let width = self
+            .fixed_col_width(self.col)
+            .or_else(|| self.prev_state.col_width(self.col))
+            .unwrap_or(0.0);
         let height = self.prev_row_height(self.row);
         let size = child_size.max(vec2(width, height));
         Rect::from_min_size(cursor.min, size).round_ui()
     }
 
-    #[expect(clippy::unused_self)]
     pub(crate) fn align_size_within_rect(&self, size: Vec2, frame: Rect) -> Rect {
-        // TODO(emilk): allow this alignment to be customized
-        Align2::LEFT_CENTER
-            .align_size_within_rect(size, frame)
-            .round_ui()
+        let align = if self.wrap_cell() {
+            Align2::LEFT_TOP
+        } else {
+            Align2::LEFT_CENTER
+        };
+        align.align_size_within_rect(size, frame).round_ui()
     }
 
     pub(crate) fn justify_and_align(&self, frame: Rect, size: Vec2) -> Rect {
@@ -321,6 +338,10 @@ pub struct Grid {
 }
 
 impl Grid {
+    /// Optional UI stack tag `(Arc<[f32]>, f32)` for fixed, wrapping column widths and spacing.
+    #[doc(hidden)]
+    pub const COLUMN_LAYOUT_TAG: &str = "egui grid column layout";
+
     /// Create a new [`Grid`] with a locally unique identifier.
     pub fn new(id_salt: impl std::hash::Hash) -> Self {
         Self {
@@ -429,7 +450,16 @@ impl Grid {
         } = self;
         let min_col_width = min_col_width.unwrap_or_else(|| ui.spacing().interact_size.x);
         let min_row_height = min_row_height.unwrap_or_else(|| ui.spacing().interact_size.y);
-        let spacing = spacing.unwrap_or_else(|| ui.spacing().item_spacing);
+        let mut spacing = spacing.unwrap_or_else(|| ui.spacing().item_spacing);
+        let columns = ui.stack().iter().find_map(|frame| {
+            frame
+                .tags()
+                .get_downcast::<(Arc<[f32]>, f32)>(Self::COLUMN_LAYOUT_TAG)
+        });
+        let column_widths = columns.map(|(widths, gap)| {
+            spacing.x = *gap;
+            Arc::clone(widths)
+        });
         if color_picker.is_none() && ui.visuals().striped {
             color_picker = Some(Box::new(striped_row_color));
         }
@@ -465,6 +495,7 @@ impl Grid {
                     min_cell_size: vec2(min_col_width, min_row_height),
                     max_cell_size,
                     spacing,
+                    column_widths,
                     row: start_row,
                     ..GridLayout::new(ui, id, prev_state)
                 };

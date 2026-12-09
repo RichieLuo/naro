@@ -2695,6 +2695,7 @@ impl Ui {
         main_wrap: bool,
         add_contents: Box<dyn FnOnce(&mut Ui) -> R + 'c>,
     ) -> InnerResponse<R> {
+        let main_wrap = main_wrap || self.placer.grid().is_some_and(grid::GridLayout::wrap_cell);
         let initial_size = vec2(
             self.available_size_before_wrap().x,
             self.spacing().interact_size.y, // Assume there will be something interactive on the horizontal layout

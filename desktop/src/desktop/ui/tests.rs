@@ -2260,11 +2260,32 @@ mod sidebar_tests {
                         .expect("sidebar text should be painted")
                 };
                 let title_shape = text_shape(title);
-                let logos = output.shapes.iter().filter_map(|shape| match &shape.shape {
-                    egui::Shape::Mesh(mesh) => Some(mesh),
-                    _ => None,
-                }).collect::<Vec<_>>();
+                let (logos, reply_marks): (Vec<_>, Vec<_>) = output
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::Shape::Mesh(mesh) => Some(mesh),
+                        _ => None,
+                    })
+                    .partition(|mesh| mesh.calc_bounds().size() == vec2(14., 14.));
                 assert_eq!(logos.len(), 3, "linked provider logos must be deduplicated");
+                assert_eq!(reply_marks.len(), usize::from(running));
+                for mark in &reply_marks {
+                    let delta = output.textures_delta.set.iter()
+                        .find_map(|(id, delta)| (*id == mark.texture_id).then_some(delta))
+                        .expect("Naro mark should be uploaded");
+                    let egui::ImageData::Color(image) = &delta.image;
+                    assert_eq!(image.pixels[0], Color32::TRANSPARENT);
+                    assert!(image.pixels.contains(&Color32::WHITE));
+                    assert!(image.pixels.iter().all(|pixel| pixel.to_array() == [pixel.a(); 4]));
+                    let accent = Palette::from_context(&ctx).accent;
+                    assert!(mark.vertices.iter().all(|vertex| {
+                        let opacity = f32::from(vertex.color.a()) / 255.;
+                        let tint = accent.gamma_multiply(opacity);
+                        vertex.color.to_array().into_iter().zip(tint.to_array())
+                            .all(|(actual, expected)| actual.abs_diff(expected) <= 1)
+                    }));
+                }
                 for logo in &logos {
                     let delta = output.textures_delta.set.iter()
                         .find_map(|(id, delta)| (*id == logo.texture_id).then_some(delta))
@@ -2333,16 +2354,10 @@ mod sidebar_tests {
                         "pin must align with visible title glyphs: scale={scale}, pin={pin:?}, title={title_bounds:?}"
                     );
                 }
-                let spinner = output.shapes.iter().find_map(|shape| match &shape.shape {
-                    egui::Shape::Path(path) if path.stroke.width == 3. => {
-                        Some(path.visual_bounding_rect())
-                    }
-                    _ => None,
-                });
-                assert_eq!(spinner.is_some(), running);
-                if let Some(spinner) = spinner {
-                    assert!(row.contains_rect(spinner));
-                    assert!(spinner.left() > title_bounds.right().max(detail_bounds.right()));
+                if let Some(mark) = reply_marks.first() {
+                    let bounds = mark.calc_bounds();
+                    assert!(row.contains_rect(bounds));
+                    assert!(bounds.left() > title_bounds.right().max(detail_bounds.right()));
                 }
                 let palette = Palette::from_context(&ctx);
                 let markers = output
@@ -2840,14 +2855,47 @@ fn chat_markdown_long_replies_have_room_between_wrapped_rows_and_list_items() {
 
 #[cfg(test)]
 #[test]
+fn chat_markdown_wraps_table_notes_and_renders_file_citations() {
+    let note = "财务核对了原始发货数量和售后退款明细，确认这笔订单仍需调整。不含税金额与导出报表一致。".repeat(2);
+    let reply = format!(
+        "| 发货单 | 11 月含税确认收入 | 财务对账金额 | 核对结论 |\n\
+         | --- | ---: | ---: | --- |\n\
+         | `Q26092380068-1A` | 459.19 | 459.19 | `K26010001` {note} |\n\
+         | `Q26092380069-1A` | 28.00 | 28.00 | 已核对。 |\n\n\
+         :codex-file-citation{{path=\"H:/Download/11 月对账.csv\" artifact_kind=\"workbook\" purpose=\"source\"}}\n\
+         :codex-file-citation{{path=\"H:/Download/原始订单.csv\" artifact_kind=\"workbook\" purpose=\"source\"}}\n\n\
+         退款见 :codex-file-citation{{path=\"H:/Download/售后退款.csv\" artifact_kind=\"workbook\" purpose=\"source\"}}。"
+    );
+    let width = 740.;
+    let output = chat_markdown_layout(&reply, width);
+    let cell = chat_markdown_text(&output, &format!(" {note}"));
+    assert!(cell.galley.rows.len() > 1);
+    assert!(cell.visual_bounding_rect().right() <= (960. + width) / 2.);
+    let next_row = chat_markdown_text(&output, "Q26092380069-1A");
+    assert!(next_row.visual_bounding_rect().top() > cell.visual_bounding_rect().bottom());
+    for file in ["11 月对账.csv", "原始订单.csv", "售后退款.csv"] {
+        chat_markdown_text(&output, file);
+    }
+    assert!(!output.shapes.iter().any(|shape| {
+        matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text().contains("artifact_kind="))
+    }));
+}
+
+#[cfg(test)]
+#[test]
 fn wide_markdown_table_does_not_expand_chat_or_prevent_scrolling() {
     let ctx = egui::Context::default();
     setup(&ctx);
     let mut cache = egui_commonmark::CommonMarkCache::default();
     let mut files = files::FileViewer::default();
     let paragraph = "这段聊天正文包含一行连续的中文内容，用来检查窗口内的自动换行。".repeat(4);
-    let cell = "a long table cell with many words ".repeat(12);
-    let reply = format!("| Result | Details |\n| --- | --- |\n| OK | {cell} |\n\n{paragraph}");
+    let cell = "The first cell is visible before scrolling";
+    let reply = format!(
+        "| Details |{}\n{}|\n| {cell} |{}\n\n{paragraph}",
+        " Reference |".repeat(12),
+        "| --- ".repeat(13),
+        " shipment ID |".repeat(12),
+    );
     let work = Work::default();
     let cwd = Path::new("/tmp");
     let mut render = |events| {
