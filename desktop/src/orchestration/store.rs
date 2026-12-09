@@ -943,6 +943,13 @@ impl Store {
             .as_deref()
             .and_then(|tid| self.get_team(tid).ok().flatten());
         let pending_plan = self.latest_pending_plan_for_run(run_id)?;
+        let live_org = Some(build_live_team_org(
+            &run,
+            team.as_ref(),
+            pending_plan.as_ref(),
+            &tasks,
+            &dispatches,
+        ));
         Ok(Some(RunSnapshot {
             run,
             tasks,
@@ -951,6 +958,7 @@ impl Store {
             pending_questions,
             team,
             pending_plan,
+            live_org,
         }))
     }
 
@@ -971,6 +979,13 @@ impl Store {
                 .as_deref()
                 .and_then(|tid| self.get_team(tid).ok().flatten());
             let pending_plan = self.latest_pending_plan_for_run(&run.id)?;
+            let live_org = Some(build_live_team_org(
+                &run,
+                team.as_ref(),
+                pending_plan.as_ref(),
+                &tasks,
+                &dispatches,
+            ));
             out.push(RunSnapshot {
                 run,
                 tasks,
@@ -979,6 +994,7 @@ impl Store {
                 pending_questions,
                 team,
                 pending_plan,
+                live_org,
             });
         }
         Ok(out)

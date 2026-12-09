@@ -9,7 +9,7 @@
 
 use super::*;
 use crate::{
-    orchestration::{RunSnapshot, WorkerDispatch},
+    orchestration::{LiveTeamOrg, RunSnapshot, WorkerDispatch, build_live_team_org},
     service::{Approval, QuestionRequest},
 };
 use std::{
@@ -19,11 +19,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Identity of a sub-tab in the team workspace. `Manager` always comes first;
-/// `Member` keys are dispatch ids so a re-dispatched role keeps one unique tab.
+/// Identity of a sub-tab in the team workspace. `Manager` always comes first,
+/// followed by the first-class `OrgChart` tab for team sessions; `Member` keys
+/// are dispatch ids so a re-dispatched role keeps one unique tab.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TeamTabId {
     Manager,
+    OrgChart,
     Member(String),
 }
 
@@ -258,6 +260,9 @@ fn member_cwd(dispatch: &WorkerDispatch, run_cwd: &str) -> PathBuf {
 /// The whole team workspace state, hung off `Desktop`.
 pub struct TeamWorkspaceState {
     pub active_run_id: Option<String>,
+    /// True only for a non-blank team session (team run or persisted/selected
+    /// team binding). Ordinary single conversations never show team sub-tabs.
+    pub team_active: bool,
     pub tabs: Vec<TeamTabId>,
     pub focused: TeamTabId,
     pub members: HashMap<String, MemberPaneState>,
@@ -265,12 +270,15 @@ pub struct TeamWorkspaceState {
     pub split_x: f32,
     pub split_y: f32,
     pub slots: Vec<TeamTabId>,
+    /// `member_id`s whose org-chart task list is expanded beyond the first 3.
+    pub expanded_org_roles: HashSet<String>,
 }
 
 impl Default for TeamWorkspaceState {
     fn default() -> Self {
         Self {
             active_run_id: None,
+            team_active: false,
             tabs: vec![TeamTabId::Manager],
             focused: TeamTabId::Manager,
             members: HashMap::new(),
@@ -278,22 +286,34 @@ impl Default for TeamWorkspaceState {
             split_x: 0.5,
             split_y: 0.5,
             slots: vec![TeamTabId::Manager],
+            expanded_org_roles: HashSet::new(),
         }
     }
 }
 
 impl TeamWorkspaceState {
-    /// Plan B: only dispatched (non-cleared) members produce a tab.
+    /// Plan B: only dispatched (non-cleared) members produce a tab, and that
+    /// only applies to team sessions. Ordinary conversations stay on `Manager`.
     pub fn plan_tabs(dispatches: &[WorkerDispatch]) -> Vec<TeamTabId> {
+        Self::plan_tabs_for(dispatches, false)
+    }
+
+    /// Full tab plan: team sessions always start with `[Manager, OrgChart]`;
+    /// undispatched roles still never occupy a `Member` tab.
+    pub fn plan_tabs_for(dispatches: &[WorkerDispatch], team_active: bool) -> Vec<TeamTabId> {
         let mut tabs = vec![TeamTabId::Manager];
-        for dispatch in dispatches.iter().filter(|dispatch| !dispatch.cleared) {
-            tabs.push(TeamTabId::Member(dispatch.id.clone()));
+        if team_active {
+            tabs.push(TeamTabId::OrgChart);
+            for dispatch in dispatches.iter().filter(|dispatch| !dispatch.cleared) {
+                tabs.push(TeamTabId::Member(dispatch.id.clone()));
+            }
         }
         tabs
     }
 
     pub fn reset(&mut self) {
         self.active_run_id = None;
+        self.team_active = false;
         self.tabs = vec![TeamTabId::Manager];
         self.focused = TeamTabId::Manager;
         self.members.clear();
@@ -301,6 +321,7 @@ impl TeamWorkspaceState {
         self.split_x = 0.5;
         self.split_y = 0.5;
         self.slots = vec![TeamTabId::Manager];
+        self.expanded_org_roles.clear();
     }
 
     /// Reset focus when the open conversation's team run changes.
@@ -312,7 +333,18 @@ impl TeamWorkspaceState {
     }
 
     pub fn sync_tabs(&mut self, snapshot: &RunSnapshot) {
-        let tabs = Self::plan_tabs(&snapshot.dispatches);
+        let tabs = Self::plan_tabs_for(&snapshot.dispatches, self.team_active);
+        if !tabs.contains(&self.focused) {
+            self.focused = TeamTabId::Manager;
+        }
+        self.tabs = tabs;
+        self.reconcile_slots();
+    }
+
+    /// Keep the `[Manager, OrgChart]` header alive during the planning phase,
+    /// before the backend has produced an `OrchestrationRun`.
+    pub fn sync_team_active_tabs(&mut self) {
+        let tabs = Self::plan_tabs_for(&[], self.team_active);
         if !tabs.contains(&self.focused) {
             self.focused = TeamTabId::Manager;
         }
@@ -353,8 +385,47 @@ impl TeamWorkspaceState {
     pub fn focused_member_id(&self) -> Option<&str> {
         match &self.focused {
             TeamTabId::Member(id) => Some(id.as_str()),
-            TeamTabId::Manager => None,
+            // OrgChart keeps the single fixed composer aimed at the Manager.
+            TeamTabId::Manager | TeamTabId::OrgChart => None,
         }
+    }
+
+    /// Toggle the "查看更多" state of a role card on the org chart.
+    pub fn toggle_org_role_expanded(&mut self, member_id: &str) {
+        if !self.expanded_org_roles.remove(member_id) {
+            self.expanded_org_roles.insert(member_id.to_owned());
+        }
+    }
+
+    /// Jump from an org-chart node to any tab (manager, member, or the chart
+    /// itself). In single mode the pane is simply focused. In multi-slot mode an
+    /// already-visible tab is focused in place; otherwise it takes a slot other
+    /// than the one holding the chart (so "left chart, right target" works with
+    /// one click — including clicking the Master node).
+    pub fn reveal_tab(&mut self, tab: TeamTabId) -> bool {
+        if !self.tabs.contains(&tab) {
+            return false;
+        }
+        if self.layout == TeamLayoutMode::Single {
+            self.focus(tab);
+            return true;
+        }
+        if self.slot_of(&tab).is_some() {
+            self.focused = tab;
+            return true;
+        }
+        let chart_slot = self.slot_of(&TeamTabId::OrgChart);
+        let index = (0..self.slots.len())
+            .find(|index| Some(*index) != chart_slot && self.slots[*index] != self.focused)
+            .or_else(|| (0..self.slots.len()).find(|index| Some(*index) != chart_slot))
+            .unwrap_or(0);
+        self.assign_slot(index, tab);
+        true
+    }
+
+    /// Convenience wrapper for org-chart role nodes.
+    pub fn reveal_member_tab(&mut self, dispatch_id: String) -> bool {
+        self.reveal_tab(TeamTabId::Member(dispatch_id))
     }
 
     pub fn focus(&mut self, tab: TeamTabId) {
@@ -472,7 +543,7 @@ impl Desktop {
     }
 
     /// Resolve the current view's team run snapshot, if any.
-    fn team_run_snapshot(&self) -> Option<Arc<RunSnapshot>> {
+    pub(super) fn team_run_snapshot(&self) -> Option<Arc<RunSnapshot>> {
         if self.view.is_new() {
             return None;
         }
@@ -482,15 +553,51 @@ impl Desktop {
             .and_then(|conv_id| self.collaborations.run_for_conversation(self.view.provider, conv_id))
     }
 
+    /// The org chart to render: the backend aggregate when a run exists, or a
+    /// Master-only planning chart for a team session whose first message has
+    /// not yet produced an `OrchestrationRun`.
+    pub(super) fn team_org_chart(&self) -> Option<LiveTeamOrg> {
+        if let Some(snapshot) = self.team_run_snapshot() {
+            return Some(snapshot.live_org.clone().unwrap_or_else(|| {
+                build_live_team_org(
+                    &snapshot.run,
+                    snapshot.team.as_ref(),
+                    snapshot.pending_plan.as_ref(),
+                    &snapshot.tasks,
+                    &snapshot.dispatches,
+                )
+            }));
+        }
+        if self.view.is_new() {
+            return None;
+        }
+        let team_id = self.effective_team_id(self.view.provider, self.view.id.as_deref())?;
+        let team = self.collaborations.team_by_id(&team_id)?;
+        Some(LiveTeamOrg::planning_only(
+            team,
+            self.view.run.is_some() || self.view.snapshot.is_some() || self.view.pending(),
+        ))
+    }
+
     /// Called from `poll.rs`: keep tabs/members in sync with the current team run
     /// and stream live snapshots + transcripts for each dispatched member.
     pub(super) fn sync_and_poll_team_workspace(&mut self, ctx: &egui::Context) {
-        let Some(snapshot) = self.team_run_snapshot() else {
-            self.team_workspace.switch_run(None);
+        let snapshot = self.team_run_snapshot();
+        let team_active = !self.view.is_new()
+            && (snapshot.as_ref().is_some_and(|snapshot| {
+                snapshot.team.is_some() || snapshot.run.team_id.is_some()
+            }) || self
+                .effective_team_id(self.view.provider, self.view.id.as_deref())
+                .is_some());
+        let run_id = snapshot.as_ref().map(|snapshot| snapshot.run.id.clone());
+        self.team_workspace.switch_run(run_id);
+        self.team_workspace.team_active = team_active;
+
+        let Some(snapshot) = snapshot else {
+            // Planning stage: no run yet, but the team chart is already live.
+            self.team_workspace.sync_team_active_tabs();
             return;
         };
-        let run_id = snapshot.run.id.clone();
-        self.team_workspace.switch_run(Some(run_id));
         self.team_workspace.sync_tabs(&snapshot);
         self.team_workspace.sync_members(&snapshot);
 
@@ -795,32 +902,57 @@ mod tests {
             pending_questions: Vec::new(),
             team: None,
             pending_plan: None,
+            live_org: None,
         }
     }
 
     #[test]
     fn plan_b_dynamic_tabs_only_for_dispatched_members() {
-        // Zero dispatches -> only the manager tab.
+        // Ordinary conversations never show team tabs.
         assert_eq!(TeamWorkspaceState::plan_tabs(&[]), vec![TeamTabId::Manager]);
-        // Two dispatches -> Manager + one tab each.
-        let tabs = TeamWorkspaceState::plan_tabs(&[
-            dispatch("d1", "frontend", "running", false),
-            dispatch("d2", "backend", "completed", false),
-        ]);
+        assert_eq!(
+            TeamWorkspaceState::plan_tabs(&[dispatch("d1", "frontend", "running", false)]),
+            vec![TeamTabId::Manager]
+        );
+
+        // Team sessions: zero dispatches still show Manager + OrgChart.
+        assert_eq!(
+            TeamWorkspaceState::plan_tabs_for(&[], true),
+            vec![TeamTabId::Manager, TeamTabId::OrgChart]
+        );
+        // Two dispatches -> Manager + OrgChart + one tab each.
+        let tabs = TeamWorkspaceState::plan_tabs_for(
+            &[
+                dispatch("d1", "frontend", "running", false),
+                dispatch("d2", "backend", "completed", false),
+            ],
+            true,
+        );
         assert_eq!(
             tabs,
             vec![
                 TeamTabId::Manager,
+                TeamTabId::OrgChart,
                 TeamTabId::Member("d1".into()),
                 TeamTabId::Member("d2".into()),
             ]
         );
         // Cleared dispatches never generate a tab.
-        let tabs = TeamWorkspaceState::plan_tabs(&[
-            dispatch("d1", "frontend", "running", false),
-            dispatch("d2", "backend", "completed", true),
-        ]);
-        assert_eq!(tabs, vec![TeamTabId::Manager, TeamTabId::Member("d1".into())]);
+        let tabs = TeamWorkspaceState::plan_tabs_for(
+            &[
+                dispatch("d1", "frontend", "running", false),
+                dispatch("d2", "backend", "completed", true),
+            ],
+            true,
+        );
+        assert_eq!(
+            tabs,
+            vec![
+                TeamTabId::Manager,
+                TeamTabId::OrgChart,
+                TeamTabId::Member("d1".into()),
+            ]
+        );
     }
 
     #[test]
@@ -1094,17 +1226,18 @@ mod tests {
         assert_eq!(state.slots.len(), 3);
         assert_eq!(state.slot_of(&TeamTabId::Member("d2".into())), Some(0));
 
-        // Simulate d2 being cleared: tabs shrink to [Manager, d1], focus d2 gone.
+        // Simulate d2 being cleared: tabs shrink to [Manager, OrgChart, d1].
+        state.team_active = true;
         state.sync_tabs(&snapshot(vec![
             dispatch("d1", "frontend", "running", false),
             dispatch("d2", "backend", "completed", true),
         ]));
         // Focus fell back to Manager, dangling d2 slot removed, no duplicates.
         assert_eq!(state.focused, TeamTabId::Manager);
-        assert_eq!(state.slots.len(), 2);
+        assert_eq!(state.slots.len(), 3);
         assert!(!state.slots.contains(&TeamTabId::Member("d2".into())));
         let distinct: HashSet<_> = state.slots.iter().cloned().collect();
-        assert_eq!(distinct.len(), 2);
+        assert_eq!(distinct.len(), 3);
     }
 
     #[test]
@@ -1121,5 +1254,135 @@ mod tests {
         assert_eq!(state.layout, TeamLayoutMode::Single);
         assert_eq!(state.slots, vec![TeamTabId::Manager]);
         assert_eq!(state.focused, TeamTabId::Manager);
+    }
+
+    fn team_state(dispatch_ids: &[&str]) -> TeamWorkspaceState {
+        let dispatches: Vec<WorkerDispatch> = dispatch_ids
+            .iter()
+            .map(|id| dispatch(id, id, "running", false))
+            .collect();
+        let mut state = TeamWorkspaceState::default();
+        state.team_active = true;
+        state.sync_tabs(&snapshot(dispatches));
+        state
+    }
+
+    #[test]
+    fn team_session_always_starts_with_manager_and_org_chart() {
+        // Planning phase: team session with zero dispatches still exposes the tab.
+        let mut state = TeamWorkspaceState::default();
+        state.team_active = true;
+        state.sync_team_active_tabs();
+        assert_eq!(
+            state.tabs,
+            vec![TeamTabId::Manager, TeamTabId::OrgChart]
+        );
+
+        // Execution phase: chart stays second, undispatched roles never get a tab.
+        let state = team_state(&["d1"]);
+        assert_eq!(
+            state.tabs,
+            vec![
+                TeamTabId::Manager,
+                TeamTabId::OrgChart,
+                TeamTabId::Member("d1".into()),
+            ]
+        );
+
+        // Ordinary single conversation stays untouched.
+        let state = TeamWorkspaceState::default();
+        assert_eq!(state.tabs, vec![TeamTabId::Manager]);
+        assert!(!state.team_active);
+        assert!(state.focused_member_id().is_none());
+    }
+
+    #[test]
+    fn org_chart_tab_supports_all_layouts_and_slot_assignment() {
+        let mut state = team_state(&["d1", "d2", "d3"]);
+        state.focus(TeamTabId::OrgChart);
+        assert!(state.focused_member_id().is_none());
+
+        for (layout, count) in [
+            (TeamLayoutMode::Single, 1),
+            (TeamLayoutMode::SplitHorizontal, 2),
+            (TeamLayoutMode::SplitVertical, 2),
+            (TeamLayoutMode::GridThree, 3),
+            (TeamLayoutMode::GridFour, 4),
+        ] {
+            state.set_layout(layout);
+            assert_eq!(state.slots.len(), count, "{layout:?}");
+            assert!(state.slots.contains(&TeamTabId::OrgChart), "{layout:?}");
+        }
+
+        state.assign_slot(1, TeamTabId::OrgChart);
+        assert_eq!(state.slot_of(&TeamTabId::OrgChart), Some(1));
+        assert_eq!(state.focused, TeamTabId::OrgChart);
+        let distinct: HashSet<_> = state.slots.iter().cloned().collect();
+        assert_eq!(distinct.len(), state.slots.len());
+    }
+
+    #[test]
+    fn expanded_org_roles_toggle_and_reset_on_session_switch() {
+        let mut state = team_state(&[]);
+        assert!(!state.expanded_org_roles.contains("test"));
+        state.toggle_org_role_expanded("test");
+        assert!(state.expanded_org_roles.contains("test"));
+        state.toggle_org_role_expanded("test");
+        assert!(!state.expanded_org_roles.contains("test"));
+
+        state.toggle_org_role_expanded("frontend");
+        state.switch_run(Some("run-1".into()));
+        assert!(state.expanded_org_roles.is_empty(), "run switch resets expansion");
+        assert!(!state.team_active);
+    }
+
+    #[test]
+    fn revealing_a_member_from_org_chart_reuses_or_creates_a_slot() {
+        // Single mode: focus the member pane directly.
+        let mut state = team_state(&["d1"]);
+        state.focus(TeamTabId::OrgChart);
+        assert!(state.reveal_member_tab("d1".into()));
+        assert_eq!(state.focused, TeamTabId::Member("d1".into()));
+
+        // Multi-slot: an already visible member is focused in place.
+        let mut state = team_state(&["d1", "d2"]);
+        state.set_layout(TeamLayoutMode::SplitHorizontal);
+        state.assign_slot(0, TeamTabId::OrgChart);
+        state.assign_slot(1, TeamTabId::Member("d1".into()));
+        state.focus(TeamTabId::OrgChart);
+        assert!(state.reveal_member_tab("d1".into()));
+        assert_eq!(state.focused, TeamTabId::Member("d1".into()));
+        assert_eq!(state.slots[0], TeamTabId::OrgChart);
+
+        // Multi-slot: a hidden member takes a slot other than the chart's slot.
+        state.focus(TeamTabId::OrgChart);
+        assert!(state.reveal_member_tab("d2".into()));
+        assert_eq!(state.focused, TeamTabId::Member("d2".into()));
+        assert_eq!(state.slots[0], TeamTabId::OrgChart);
+        assert!(state.slots.contains(&TeamTabId::Member("d2".into())));
+
+        // Unknown dispatch ids are ignored.
+        assert!(!state.reveal_member_tab("missing".into()));
+    }
+
+    #[test]
+    fn revealing_manager_from_org_chart_uses_a_visible_non_chart_slot() {
+        let mut state = team_state(&["d1", "d2"]);
+        state.set_layout(TeamLayoutMode::SplitHorizontal);
+        state.assign_slot(0, TeamTabId::OrgChart);
+        state.assign_slot(1, TeamTabId::Member("d1".into()));
+        state.focus(TeamTabId::OrgChart);
+
+        // Manager is hidden: it takes the non-chart slot and gets focus.
+        assert!(state.reveal_tab(TeamTabId::Manager));
+        assert_eq!(state.focused, TeamTabId::Manager);
+        assert_eq!(state.slots[0], TeamTabId::OrgChart);
+        assert!(state.slots.contains(&TeamTabId::Manager));
+
+        // Clicking again focuses the already-visible Manager in place.
+        state.focus(TeamTabId::OrgChart);
+        assert!(state.reveal_tab(TeamTabId::Manager));
+        assert_eq!(state.focused, TeamTabId::Manager);
+        assert_eq!(state.slots[0], TeamTabId::OrgChart);
     }
 }

@@ -1,5 +1,5 @@
 use super::thumbnails::{PromptImage, RemoteImage, ThumbnailSource, Thumbnails};
-use super::team_workspace::TeamLayoutMode;
+use super::team_workspace::{TeamLayoutMode, TeamTabId};
 use super::{style::*, *};
 use crate::{
     engine::{
@@ -38,6 +38,7 @@ mod settings;
 mod sidebar;
 mod teams;
 mod team_workspace;
+mod live_org_chart;
 mod thinking_fidget;
 #[cfg(test)]
 mod tests;
@@ -774,9 +775,25 @@ impl Desktop {
         // single centered column below.
         let grid_mode = self.team_workspace.layout != TeamLayoutMode::Single
             && self.team_workspace.tabs.len() > 1;
+        let org_chart_single = !empty
+            && self.team_workspace.layout == TeamLayoutMode::Single
+            && self.team_workspace.focused == TeamTabId::OrgChart;
 
         if grid_mode && !empty {
             self.paint_team_grid(ui, ctx);
+        } else if org_chart_single {
+            // Give the live chart a wide canvas instead of the narrow chat column.
+            egui::ScrollArea::vertical()
+                .id_salt("live org chart canvas")
+                .scroll_source(SCROLL_SOURCE)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.add_space(16.);
+                    centered(ui, 1120., |ui| {
+                        self.paint_team_pane(ui, TeamTabId::OrgChart);
+                    });
+                    ui.add_space(24.);
+                });
         } else {
             let welcome_offset = (ui.available_height() * 0.375 - 51.).max(0.);
             let reset_scroll = std::mem::take(&mut self.view.reset_chat_scroll);

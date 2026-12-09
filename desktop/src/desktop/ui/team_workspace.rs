@@ -8,6 +8,7 @@
 //! mode every slot owns an independent `ScrollArea` while the single fixed composer
 //! at the bottom keeps following the focused slot.
 
+use super::live_org_chart::{LiveOrgChartAction, render_live_org_chart};
 use super::*;
 use crate::{
     desktop::team_workspace::{MemberPaneState, TeamLayoutMode, TeamTabId},
@@ -15,7 +16,7 @@ use crate::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MemberStatusKind {
+pub(super) enum MemberStatusKind {
     Working,
     Reworking,
     Waiting,
@@ -67,13 +68,34 @@ fn member_status(member: &MemberPaneState) -> (MemberStatusKind, &'static str) {
     (MemberStatusKind::Idle, MemberStatusKind::Idle.label())
 }
 
-fn status_color(kind: MemberStatusKind, palette: Palette) -> Color32 {
+pub(super) fn status_color(kind: MemberStatusKind, palette: Palette) -> Color32 {
     match kind {
         MemberStatusKind::Working | MemberStatusKind::Reworking => palette.accent,
         MemberStatusKind::Waiting => palette.approval,
         MemberStatusKind::Failed => palette.danger,
         MemberStatusKind::Completed => palette.online,
         MemberStatusKind::Idle => palette.muted,
+    }
+}
+
+/// Map a `LiveOrg*` status onto the shared status colour vocabulary.
+///
+/// `failed` always wins (red); approval/question states use the amber
+/// attention colour; dependency waits stay neutral so they are not mistaken
+/// for a blocked approval.
+pub(super) fn org_status_kind(status: &str, needs_attention: bool) -> MemberStatusKind {
+    if status == "failed" {
+        return MemberStatusKind::Failed;
+    }
+    if matches!(status, "waiting_approval" | "waiting_user") || needs_attention {
+        return MemberStatusKind::Waiting;
+    }
+    match status {
+        "working" => MemberStatusKind::Working,
+        "reworking" => MemberStatusKind::Reworking,
+        "completed" => MemberStatusKind::Completed,
+        "waiting_deps" | "ready" => MemberStatusKind::Idle,
+        _ => MemberStatusKind::Idle,
     }
 }
 
@@ -217,6 +239,25 @@ impl Desktop {
                                                 selected,
                                             )
                                         }
+                                        TeamTabId::OrgChart => {
+                                            let language = Language::in_ui(ui);
+                                            let (kind, label) = match self.team_org_chart() {
+                                                Some(org)
+                                                    if org.roles.iter().any(|role| role.needs_attention) =>
+                                                {
+                                                    (MemberStatusKind::Waiting, language.text("待处理").to_owned())
+                                                }
+                                                Some(org) if org.stage == "completed" => {
+                                                    (MemberStatusKind::Completed, language.text("已完成").to_owned())
+                                                }
+                                                Some(org) if !org.roles.is_empty() => (
+                                                    MemberStatusKind::Working,
+                                                    language.format("{count} 干活", &[("count", &org.roles.len().to_string())]),
+                                                ),
+                                                _ => (MemberStatusKind::Idle, language.text("规划中").to_owned()),
+                                            };
+                                            team_sub_tab(ui, None, language.text("团队架构"), kind, &label, selected)
+                                        }
                                         TeamTabId::Member(dispatch_id) => {
                                             match self.team_workspace.members.get(dispatch_id) {
                                                 Some(member) => {
@@ -344,6 +385,7 @@ impl Desktop {
     fn team_tab_display_label(&self, tab: &TeamTabId) -> String {
         match tab {
             TeamTabId::Manager => self.team_manager_name().unwrap_or_else(|| "主管".to_owned()),
+            TeamTabId::OrgChart => "团队架构".to_owned(),
             TeamTabId::Member(id) => self
                 .team_workspace
                 .members
@@ -359,11 +401,55 @@ impl Desktop {
         }
     }
 
+    /// Render the live organisation chart and apply any node interaction.
+    fn paint_org_chart_tab(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let Some(org) = self.team_org_chart() else {
+            ui.label(
+                RichText::new(Language::in_ui(ui).text("当前会话暂无团队架构"))
+                    .color(Palette::of(ui).muted)
+                    .size(12.),
+            );
+            return;
+        };
+        let language = Language::in_ui(ui);
+        let expanded = self.team_workspace.expanded_org_roles.clone();
+        if let Some(action) = render_live_org_chart(ui, &org, language, &expanded) {
+            match action {
+                LiveOrgChartAction::Manager => {
+                    self.team_workspace.reveal_tab(TeamTabId::Manager);
+                }
+                LiveOrgChartAction::ToggleExpand(member_id) => {
+                    self.team_workspace.toggle_org_role_expanded(&member_id);
+                }
+                LiveOrgChartAction::Role {
+                    dispatch_id,
+                    member_id: _,
+                    name,
+                } => {
+                    if let Some(dispatch_id) = dispatch_id {
+                        self.team_workspace.reveal_member_tab(dispatch_id);
+                    } else {
+                        self.note = Some(language.format(
+                            "角色「{name}」正在等待前置任务完成后派发",
+                            &[("name", &name)],
+                        ));
+                    }
+                }
+            }
+            ctx.request_repaint();
+        }
+    }
+
     /// Render the focused member pane. Falls back to the manager conversation for
     /// `TeamTabId::Manager` (single mode only; grids use `paint_team_grid`).
     pub(super) fn paint_team_pane(&mut self, ui: &mut Ui, tab: TeamTabId) {
         let TeamTabId::Member(dispatch_id) = tab else {
-            self.conversation(ui);
+            if tab == TeamTabId::OrgChart {
+                let ctx = ui.ctx().clone();
+                self.paint_org_chart_tab(ui, &ctx);
+            } else {
+                self.conversation(ui);
+            }
             return;
         };
         let Some(member) = self.team_workspace.members.get(&dispatch_id).cloned() else {
@@ -551,6 +637,25 @@ impl Desktop {
     ) {
         let palette = Palette::of(ui);
         let (name, provider, kind, label, model_label, rework, branch) = match tab {
+            TeamTabId::OrgChart => {
+                let (kind, label) = match self.team_org_chart() {
+                    Some(org) if org.roles.iter().any(|role| role.needs_attention) => {
+                        (MemberStatusKind::Waiting, "待处理")
+                    }
+                    Some(org) if org.stage == "completed" => (MemberStatusKind::Completed, "已完成"),
+                    Some(org) if !org.roles.is_empty() => (MemberStatusKind::Working, "实时"),
+                    _ => (MemberStatusKind::Idle, "规划中"),
+                };
+                (
+                    "团队架构".to_owned(),
+                    None,
+                    kind,
+                    label,
+                    String::new(),
+                    0u32,
+                    None,
+                )
+            }
             TeamTabId::Manager => {
                 let working = self.view.run.is_some()
                     || self
@@ -691,6 +796,7 @@ impl Desktop {
     fn paint_team_slot_body(&mut self, ui: &mut Ui, ctx: &egui::Context, tab: TeamTabId) {
         match tab {
             TeamTabId::Manager => self.conversation(ui),
+            TeamTabId::OrgChart => self.paint_org_chart_tab(ui, ctx),
             TeamTabId::Member(dispatch_id) => {
                 let Some(member) = self.team_workspace.members.get(&dispatch_id).cloned() else {
                     let palette = Palette::of(ui);
@@ -1457,6 +1563,26 @@ mod tests {
         assert_eq!(member_status(&MemberPaneState::from_dispatch(&dispatch("circuit_broken", 0), "/work")).0, MemberStatusKind::Failed);
         assert_eq!(member_status(&MemberPaneState::from_dispatch(&dispatch("completed", 0), "/work")).0, MemberStatusKind::Completed);
         assert_eq!(member_status(&MemberPaneState::from_dispatch(&dispatch("", 0), "/work")).0, MemberStatusKind::Idle);
+    }
+
+    #[test]
+    fn org_status_kind_maps_live_org_statuses_to_the_right_colours() {
+        assert_eq!(org_status_kind("working", false), MemberStatusKind::Working);
+        assert_eq!(org_status_kind("reworking", false), MemberStatusKind::Reworking);
+        assert_eq!(org_status_kind("completed", false), MemberStatusKind::Completed);
+        assert_eq!(org_status_kind("waiting_deps", false), MemberStatusKind::Idle);
+        assert_eq!(org_status_kind("ready", false), MemberStatusKind::Idle);
+        assert_eq!(org_status_kind("waiting_approval", false), MemberStatusKind::Waiting);
+        assert_eq!(org_status_kind("waiting_user", false), MemberStatusKind::Waiting);
+        assert_eq!(org_status_kind("idle", false), MemberStatusKind::Idle);
+
+        // Failed is red even when the role also needs attention.
+        assert_eq!(org_status_kind("failed", true), MemberStatusKind::Failed);
+        assert_eq!(org_status_kind("failed", false), MemberStatusKind::Failed);
+        // Any other attention state gets the amber reminder.
+        assert_eq!(org_status_kind("working", true), MemberStatusKind::Waiting);
+        assert_eq!(org_status_kind("waiting_deps", true), MemberStatusKind::Waiting);
+        assert_eq!(org_status_kind("idle", true), MemberStatusKind::Waiting);
     }
 
     #[test]

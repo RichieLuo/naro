@@ -813,6 +813,7 @@ mod tests {
             pending_questions: Vec::new(),
             team: None,
             pending_plan: None,
+            live_org: None,
         }
     }
 

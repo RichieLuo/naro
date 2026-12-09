@@ -2041,3 +2041,226 @@ fn end_to_end_team_collaboration_full_flow() {
     let snap = orch.snapshot(&run_id).unwrap().unwrap();
     assert!(snap.messages.iter().any(|m| m.msg_type == "watchdog_alert"));
 }
+
+// ---------------------------------------------------------------------------
+// Task 5A — live team org-chart projection
+// ---------------------------------------------------------------------------
+
+fn live_run(status: &str) -> OrchestrationRun {
+    OrchestrationRun {
+        id: "live-run".into(),
+        objective: "实时组织架构".into(),
+        coordinator_provider: Provider::Codex,
+        coordinator_session_id: None,
+        coordinator_run_id: None,
+        coordinator_model: Some("master-model".into()),
+        coordinator_reasoning_effort: None,
+        coordinator_permission_mode: None,
+        cwd: "/work".into(),
+        status: status.into(),
+        revision: 1,
+        consumer_generation: 1,
+        origin_client_id: None,
+        created_at: 0,
+        updated_at: 0,
+        team_id: Some("team-live".into()),
+        coordinator_conversation_id: Some("coord-conv".into()),
+    }
+}
+
+fn live_team() -> TeamPreset {
+    let mut team = team_fixture("team-live", "实时研发团队");
+    team.members = vec![
+        team_member("lead", "架构主管", true),
+        team_member("frontend", "前端开发", false),
+        team_member("backend", "后端开发", false),
+        team_member("test", "测试", false),
+    ];
+    for (order, member) in team.members.iter_mut().enumerate() {
+        member.sort_order = order as i32;
+    }
+    team
+}
+
+fn live_task(id: &str, title: &str, member: &str, status: &str, deps: &[&str], created_at: i64) -> TaskNode {
+    TaskNode {
+        id: id.into(),
+        run_id: "live-run".into(),
+        parent_task_id: None,
+        title: title.into(),
+        spec: String::new(),
+        deps: deps.iter().map(|dep| (*dep).to_owned()).collect(),
+        status: status.into(),
+        result_summary: None,
+        created_at,
+        completed_at: None,
+        member_id: Some(member.into()),
+        workspace_policy: None,
+    }
+}
+
+fn live_dispatch(id: &str, task_id: &str, member: &str, status: &str, created_at: i64) -> WorkerDispatch {
+    let mut dispatch = member_dispatch("live-run", member);
+    dispatch.id = id.into();
+    dispatch.task_id = task_id.into();
+    dispatch.status = status.into();
+    dispatch.outcome = None;
+    dispatch.ended_at = None;
+    dispatch.worker_session_id = Some(format!("conv-{id}"));
+    dispatch.worktree_branch = Some(format!("feature/{member}"));
+    dispatch.created_at = created_at;
+    dispatch.updated_at = created_at;
+    dispatch
+}
+
+#[test]
+fn live_org_planning_stage_has_no_roles() {
+    let team = live_team();
+    let org = build_live_team_org(&live_run("active"), Some(&team), None, &[], &[]);
+    assert_eq!(org.stage, "planning");
+    assert!(org.roles.is_empty());
+    assert_eq!(org.manager.name, "架构主管");
+    assert_eq!(org.manager.status, "planning");
+    assert_eq!(org.manager.status_label, "需求沟通中");
+    assert_eq!(org.team_name, "实时研发团队");
+
+    // A cleared dispatch must not resurrect a role.
+    let mut cleared = live_dispatch("d-fe", "t-fe", "frontend", "completed", 1);
+    cleared.cleared = true;
+    let org = build_live_team_org(&live_run("active"), Some(&team), None, &[], &[cleared]);
+    assert!(org.roles.is_empty());
+
+    let planning = LiveTeamOrg::planning_only(&team, true);
+    assert!(planning.roles.is_empty());
+    assert_eq!(planning.stage, "planning");
+    assert_eq!(planning.manager.name, "架构主管");
+    assert_eq!(planning.manager.status_label, "需求沟通中");
+    assert_eq!(LiveTeamOrg::planning_only(&team, false).manager.status_label, "等待开始");
+    let mut empty_team = team_fixture("", "空团队");
+    empty_team.members.clear();
+    assert_eq!(LiveTeamOrg::planning_only(&empty_team, false).manager.name, "Master");
+}
+
+#[test]
+fn live_org_full_battle_map_aggregates_roles_tasks_and_deps_titles() {
+    let team = live_team();
+    let tasks = vec![
+        live_task("t-fe", "前端任务", "frontend", "dispatched", &[], 1),
+        live_task("t-be", "后端任务", "backend", "dispatched", &[], 2),
+        live_task("t-test", "联调测试", "test", "pending", &["t-fe", "t-be"], 3),
+    ];
+    let dispatches = vec![
+        live_dispatch("d-fe", "t-fe", "frontend", "running", 1),
+        live_dispatch("d-be", "t-be", "backend", "running", 2),
+    ];
+    let org = build_live_team_org(&live_run("active"), Some(&team), None, &tasks, &dispatches);
+
+    assert_eq!(org.stage, "running");
+    assert_eq!(org.manager.status, "coordinating");
+    assert_eq!(org.manager.status_label, "协调推进中");
+    let ids: Vec<&str> = org.roles.iter().map(|role| role.member_id.as_str()).collect();
+    assert_eq!(ids, vec!["frontend", "backend", "test"]);
+
+    let frontend = &org.roles[0];
+    assert_eq!(frontend.name, "前端开发");
+    assert_eq!(frontend.status, "working");
+    assert_eq!(frontend.dispatch_id.as_deref(), Some("d-fe"));
+    assert_eq!(frontend.conversation_id.as_deref(), Some("conv-d-fe"));
+    assert_eq!(frontend.tasks.len(), 1);
+
+    let testing = &org.roles[2];
+    assert_eq!(testing.status, "waiting_deps");
+    assert!(testing.dispatch_id.is_none());
+    assert!(!testing.needs_attention);
+    assert_eq!(testing.tasks.len(), 1);
+    assert_eq!(testing.tasks[0].status, "waiting_deps");
+    assert_eq!(testing.tasks[0].deps_titles, vec!["前端任务", "后端任务"]);
+
+    // Unlisted roles follow roster members in appearance order.
+    let extra = live_task("t-x", "额外任务", "contractor", "ready", &[], 4);
+    let mut all = tasks.clone();
+    all.push(extra);
+    let org = build_live_team_org(&live_run("active"), Some(&team), None, &all, &dispatches);
+    assert_eq!(org.roles.last().unwrap().member_id, "contractor");
+
+    // Fallback dispatch without a TaskNode still produces a task card.
+    let orphan = live_dispatch("d-orphan", "task-orphan", "frontend", "running", 9);
+    let org = build_live_team_org(
+        &live_run("active"),
+        Some(&team),
+        None,
+        &tasks,
+        &[dispatches[0].clone(), orphan],
+    );
+    let titles: Vec<&str> = org.roles[0].tasks.iter().map(|task| task.title.as_str()).collect();
+    assert!(titles.contains(&"任务"));
+}
+
+#[test]
+fn live_org_task_priority_keeps_critical_work_on_top() {
+    let team = live_team();
+    let tasks = vec![
+        live_task("t-completed", "完工", "frontend", "completed", &[], 100),
+        live_task("t-deps", "等待前置", "frontend", "pending", &[], 90),
+        live_task("t-failed", "失败", "frontend", "failed", &[], 80),
+        live_task("t-working", "进行中", "frontend", "dispatched", &[], 70),
+        live_task("t-rework", "返工", "frontend", "dispatched", &[], 60),
+        live_task("t-approval", "待审批", "frontend", "dispatched", &[], 50),
+        live_task("t-user", "待提问", "frontend", "dispatched", &[], 40),
+    ];
+    let dispatches = vec![
+        live_dispatch("d-approval", "t-approval", "frontend", "waiting_approval", 50),
+        live_dispatch("d-user", "t-user", "frontend", "waiting_user", 40),
+        {
+            let mut d = live_dispatch("d-rework", "t-rework", "frontend", "running", 60);
+            d.rework_count = 2;
+            d
+        },
+        live_dispatch("d-working", "t-working", "frontend", "running", 70),
+    ];
+    let org = build_live_team_org(&live_run("active"), Some(&team), None, &tasks, &dispatches);
+    let statuses: Vec<&str> = org.roles[0]
+        .tasks
+        .iter()
+        .map(|task| task.status.as_str())
+        .collect();
+    assert_eq!(
+        statuses,
+        vec![
+            "waiting_user",
+            "waiting_approval",
+            "reworking",
+            "working",
+            "failed",
+            "waiting_deps",
+            "completed",
+        ]
+    );
+    assert!(org.roles[0].needs_attention);
+    assert_eq!(org.stage, "waiting_attention");
+}
+
+#[test]
+fn store_snapshot_and_list_snapshots_carry_live_org() {
+    let dir = TempDir::new("live-org-store");
+    let orch = test_orchestrator(&dir);
+    let team = orch.save_team(live_team()).unwrap();
+    let run = live_run("active");
+    {
+        let store = orch.0.store.lock().unwrap();
+        store.upsert_run(&run).unwrap();
+        store.upsert_task(&live_task("t-fe", "前端任务", "frontend", "dispatched", &[], 1)).unwrap();
+        store.upsert_dispatch(&live_dispatch("d-fe", "t-fe", "frontend", "running", 1)).unwrap();
+    }
+
+    let snapshot = orch.snapshot(&run.id).unwrap().unwrap();
+    let live = snapshot.live_org.expect("snapshot carries live_org");
+    assert_eq!(live.team_id.as_deref(), Some(team.id.as_str()));
+    assert_eq!(live.roles.len(), 1);
+    assert_eq!(live.roles[0].member_id, "frontend");
+
+    let listed = orch.0.store.lock().unwrap().list_snapshots(10).unwrap();
+    let live = listed[0].live_org.as_ref().expect("list_snapshots carries live_org");
+    assert_eq!(live.roles.len(), 1);
+    assert_eq!(live.roles[0].tasks[0].title, "前端任务");
+}

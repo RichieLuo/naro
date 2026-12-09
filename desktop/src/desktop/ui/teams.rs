@@ -671,7 +671,7 @@ pub(in crate::desktop) enum TeamsAction {
     RefreshModels { provider: Provider },
 }
 
-fn status_pill(ui: &mut Ui, text: &str, fill: Color32, fg: Color32) {
+pub(super) fn status_pill(ui: &mut Ui, text: &str, fill: Color32, fg: Color32) {
     egui::Frame::new()
         .fill(fill)
         .corner_radius(12)
@@ -1194,13 +1194,13 @@ fn team_sidebar_item(
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-const ORG_MANAGER_W: f32 = 232.;
-const ORG_MANAGER_H: f32 = 100.;
 const ORG_NODE_W: f32 = 176.;
-const ORG_NODE_MIN_W: f32 = 144.;
-const ORG_NODE_H: f32 = 92.;
-const ORG_GAP_X: f32 = 12.;
-const ORG_TRUNK: f32 = 28.;
+pub(super) const ORG_MANAGER_W: f32 = 232.;
+pub(super) const ORG_MANAGER_H: f32 = 100.;
+pub(super) const ORG_NODE_MIN_W: f32 = 144.;
+pub(super) const ORG_NODE_H: f32 = 92.;
+pub(super) const ORG_GAP_X: f32 = 12.;
+pub(super) const ORG_TRUNK: f32 = 28.;
 
 /// A short, single-line summary of a role's model/effort/permission for the
 /// compact org-chart cards. Values are always derived from the current draft.
@@ -1232,7 +1232,7 @@ fn org_role_briefs(
     )
 }
 
-fn org_node_frame(ui: &mut Ui, rect: Rect, manager: bool, hovered: bool, content: impl FnOnce(&mut Ui)) {
+pub(super) fn org_node_frame(ui: &mut Ui, rect: Rect, manager: bool, hovered: bool, content: impl FnOnce(&mut Ui)) {
     let palette = Palette::of(ui);
     let fill = if hovered { palette.tint } else { palette.paper };
     let border = if hovered {
