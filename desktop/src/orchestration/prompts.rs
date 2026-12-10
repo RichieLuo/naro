@@ -86,12 +86,12 @@ pub fn team_coordinator_instructions(
     active_members: &[WorkerDispatch],
 ) -> String {
     let manager = team.members.iter().find(|m| m.is_manager);
-    let manager_name = manager.map(|m| m.name.as_str()).unwrap_or("主管");
+    let manager_name = manager.map(|m| m.name.as_str()).unwrap_or("Master");
     let manager_prompt = manager.map(|m| m.system_prompt.trim()).unwrap_or("");
     let manager_prompt_line = if manager_prompt.is_empty() {
         String::new()
     } else {
-        format!("\n## 主管自定义角色提示词\n{manager_prompt}")
+        format!("\n## Master 自定义角色提示词\n{manager_prompt}")
     };
 
     let mut roster = String::new();
@@ -159,13 +159,13 @@ pub fn team_coordinator_instructions(
         DispatchMode::AutoDispatch => {
             r#"
 ## 派发节奏（自动派发 · AutoDispatch）
-你可以直接调用 `naro_worker_start(member_id=...)` 派活给团队成员；也可以先用 `naro_task_create` 建好 DAG 再按波次派发。无需等待用户审批。"#
+你可以直接调用 `naro_worker_start(member_id=...)` 派发给团队成员；也可以先用 `naro_task_create` 建好 DAG 再按波次派发。无需等待用户审批。"#
         }
     };
 
     format!(
         r#"[Naro 团队编排]
-你是团队“{team_name}”的主管（{manager_name}），负责把用户需求拆解并派发给下面的成员，汇总与验收他们的成果。{team_desc}
+你是团队“{team_name}”的 Master（{manager_name}），负责把用户需求拆解并派发给下面的成员，汇总与验收他们的成果。{team_desc}
 {manager_prompt_line}
 
 ## 团队名册

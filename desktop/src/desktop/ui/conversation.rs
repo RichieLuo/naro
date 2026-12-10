@@ -1,4 +1,8 @@
+use super::effort_wave::motion_allowed;
 use super::*;
+use crate::desktop::team_workspace::{
+    MemberPaneState, TASK_HIGHLIGHT_SECS, TaskScrollContext, find_task_message_index,
+};
 
 #[derive(Default)]
 struct DraftProjectRoot;
@@ -475,14 +479,26 @@ impl Desktop {
     pub(super) fn render_conversation_stream(
         &mut self,
         ui: &mut Ui,
-        transcript: &Transcript,
-        snapshot: Option<&Snapshot>,
-        cwd: &Path,
-        provider: Provider,
+        member: &MemberPaneState,
         agents: &[Agent],
+        task_scroll: &mut TaskScrollContext,
     ) -> Option<Agent> {
+        let transcript = &member.transcript;
+        let snapshot = member.snapshot.as_ref();
+        let cwd = &member.cwd;
+        let provider = member.provider;
         let palette = Palette::of(ui);
         let language = Language::in_ui(ui);
+        let now = ui.input(|input| input.time);
+        let motion = motion_allowed(ui.ctx());
+        // 过期高亮立即丢弃，避免无意义地持续请求重绘。
+        if task_scroll.highlight.is_some_and(|(_, until)| until <= now) {
+            task_scroll.highlight = None;
+        }
+        // 定位目标只计算一次：普通会话没有 pending 时完全零开销。
+        let target_idx = task_scroll.pending.as_ref().and_then(|locator| {
+            find_task_message_index(&transcript.messages, &locator.task_id, &locator.title)
+        });
         let shown = transcript.messages.len().saturating_sub(300);
         if shown > 0 {
             ui.label(
@@ -512,6 +528,18 @@ impl Desktop {
             {
                 render_routing_decision(ui, &self.models, routing);
             }
+            // 「在会话中定位此任务」：命中派发提示词时记录外包矩形并滚动到它。
+            let is_target = target_idx == Some(index);
+            let highlight_remaining = if is_target {
+                Some(TASK_HIGHLIGHT_SECS)
+            } else {
+                task_scroll
+                    .highlight
+                    .filter(|(idx, _)| *idx == index)
+                    .map(|(_, until)| (until - now).max(0.))
+                    .filter(|remaining| *remaining > 0.)
+            };
+            let message_top = ui.cursor().min;
             ui.push_id(("team message", index), |ui| match entry.role {
                 Role::User => {
                     self.thumbnails.show(
@@ -568,7 +596,49 @@ impl Desktop {
                     );
                 }
             });
+            // top_down 布局下 cursor().min 的 x 与 message_top.x 相同（宽度为 0），
+            // 必须取 max_rect 的左右边界，才能让高亮框包住整条消息。
+            let message_rect = Rect::from_min_max(
+                egui::pos2(ui.max_rect().left(), message_top.y),
+                egui::pos2(ui.max_rect().right(), ui.cursor().min.y),
+            );
+            if is_target && message_rect.height() > 0. {
+                // 顶部留一点视口呼吸感，避免目标消息贴死最顶边。
+                let breathing = Rect::from_min_max(
+                    egui::pos2(message_rect.min.x, message_rect.min.y - 12.),
+                    message_rect.max,
+                );
+                ui.scroll_to_rect(breathing, Some(Align::TOP));
+                task_scroll.pending = None;
+                task_scroll.highlight = Some((index, now + TASK_HIGHLIGHT_SECS));
+            }
+            if let Some(remaining) = highlight_remaining.filter(|_| message_rect.height() > 0.) {
+                // 柔和的主题色脉冲/淡出高亮框，只在高亮窗口内请求重绘。
+                let fade = (remaining / TASK_HIGHLIGHT_SECS) as f32;
+                let pulse = if motion {
+                    0.82 + 0.18 * (now * 5.0).sin().max(0.) as f32
+                } else {
+                    1.0
+                };
+                let alpha = fade * pulse;
+                let glow = message_rect.expand(4.);
+                ui.painter().rect_filled(glow, 8., palette.accent.gamma_multiply(0.12 * alpha));
+                ui.painter().rect_stroke(
+                    glow,
+                    8.,
+                    Stroke::new(1.5, palette.accent.gamma_multiply(0.70 * alpha)),
+                    StrokeKind::Outside,
+                );
+                if motion {
+                    ui.ctx().request_repaint();
+                }
+            }
             ui.add_space(10.);
+        }
+        // 历史已加载但确实没命中（极端老数据或目标早于最近 300 条）：清掉
+        // pending，保留当前位置，绝不每帧重复重试。
+        if !transcript.messages.is_empty() && task_scroll.pending.is_some() {
+            task_scroll.pending = None;
         }
         if let Some(snapshot) = snapshot {
             if let Some(agent) = self.render_stream_snapshot(
@@ -582,6 +652,7 @@ impl Desktop {
             ) {
                 selected_agent = Some(agent);
             }
+            render_member_run_footer(ui, member, snapshot);
         }
         selected_agent
     }
@@ -597,8 +668,6 @@ impl Desktop {
         reference_to_open: &mut Option<ConversationReference>,
         unavailable_references: &HashSet<String>,
     ) -> Option<Agent> {
-        let palette = Palette::of(ui);
-        let language = Language::in_ui(ui);
         let remote = self
             .remote
             .as_ref()
@@ -699,35 +768,6 @@ impl Desktop {
                     );
                 }
             });
-        }
-        let running = snapshot.status == Status::Running;
-        let activity = match snapshot.status {
-            Status::Running if snapshot.activity.is_empty() => Some("正在回复"),
-            Status::Running => Some(snapshot.activity.as_str()),
-            Status::Stopped => Some("已停止"),
-            _ => None,
-        };
-        render_run_activity(
-            ui,
-            language,
-            palette,
-            running,
-            activity,
-            snapshot.turn_elapsed_ms,
-        );
-        if !initial_delivery_unconfirmed(snapshot)
-            && let Some(error) = &snapshot.error
-        {
-            ui.label(RichText::new(language.text(error)).color(palette.warn));
-        }
-        // Read-only pending-approval/question hint; interactive approval in the
-        // member sub-tab arrives with phase 3B.
-        if snapshot.approval.is_some() || snapshot.question.is_some() {
-            ui.label(
-                RichText::new(language.text("该成员等待审批或回答"))
-                    .color(palette.approval)
-                    .size(12.),
-            );
         }
         selected_agent
     }
@@ -1607,11 +1647,8 @@ pub(super) fn render_prompt_with_delivery(
             });
             (text_width.max(status_width).ceil() + 1.).min(max_width)
         });
-        // Pure streaming right-alignment: reserve the leftover width on the left
-        // and let the frame lay itself out top-down. Unlike an
-        // `allocate_ui_with_layout(..., 0.)` wrapper this always allocates the
-        // bubble's real height, so multi-line prompts never overlap the next row
-        // or poke outside a narrow split pane.
+        // Reserve space on the left to right-align the bubble. The frame inherits
+        // the horizontal layout, so explicitly stack its body and notice inside it.
         let avail_w = ui.available_width().max(1.);
         let bubble_outer_w = (width + padding.sum().x).min(avail_w);
         let inner_w = (bubble_outer_w - padding.sum().x).max(1.);
@@ -1623,16 +1660,18 @@ pub(super) fn render_prompt_with_delivery(
                 .inner_margin(padding)
                 .corner_radius(13)
                 .show(ui, |ui| {
-                    ui.set_width(inner_w);
-                    if !display.is_empty() {
-                        ui.add(Label::new(display).wrap().selectable(true));
-                    }
-                    if let Some((text, color)) = notice {
-                        ui.add(
-                            Label::new(RichText::new(text).font(status_font).color(color))
-                                .wrap(),
-                        );
-                    }
+                    ui.vertical(|ui| {
+                        ui.set_width(inner_w);
+                        if !display.is_empty() {
+                            ui.add(Label::new(display).wrap().selectable(true));
+                        }
+                        if let Some((text, color)) = notice {
+                            ui.add(
+                                Label::new(RichText::new(text).font(status_font).color(color))
+                                    .wrap(),
+                            );
+                        }
+                    });
                 });
         });
     }
@@ -1675,6 +1714,48 @@ pub(super) fn render_prompt_with_delivery(
     .inner
 }
 
+#[cfg(test)]
+#[test]
+fn prompt_delivery_notice_wraps_below_the_message() {
+    let ctx = egui::Context::default();
+    let body = "A long user message that wraps in a narrow conversation pane. ".repeat(5);
+    let body = body.trim_end();
+    let output = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(320., 600.))),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_prompt_with_delivery(
+                    ui,
+                    body,
+                    Some(PromptDelivery::Notice {
+                        label: "Delivery unconfirmed",
+                        detail: Some("DeepSeek Harness · session/prompt · request failed"),
+                        failed: true,
+                        editable: false,
+                        retryable: false,
+                    }),
+                );
+            });
+        },
+    );
+    let text_shape = |text: &str| {
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(shape) if shape.galley.text() == text => Some(shape),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing text: {text}"))
+    };
+    let message = text_shape(body);
+    let notice = text_shape("Delivery unconfirmed · DeepSeek Harness · session/prompt · request failed");
+    assert!(notice.pos.y >= message.pos.y + message.galley.size().y);
+    assert!((notice.pos.x - message.pos.x).abs() < 1.);
+}
 
 pub(super) fn render_reply(
     ui: &mut Ui,
@@ -3275,6 +3356,43 @@ pub(super) fn layout_single_line(
 
 fn single_line_activity(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn render_member_run_footer(ui: &mut Ui, member: &MemberPaneState, snapshot: &Snapshot) {
+    let live = member.live_snapshot().is_some();
+    // The dispatch can settle before the provider turn does. Keep rendering the
+    // cached reply, but don't show its running footer or stale input requests.
+    if !live && snapshot.status == Status::Running {
+        return;
+    }
+    let language = Language::in_ui(ui);
+    let palette = Palette::of(ui);
+    let activity = match snapshot.status {
+        Status::Running if snapshot.activity.is_empty() => Some("正在回复"),
+        Status::Running => Some(snapshot.activity.as_str()),
+        Status::Stopped => Some("已停止"),
+        _ => None,
+    };
+    render_run_activity(
+        ui,
+        language,
+        palette,
+        snapshot.status == Status::Running,
+        activity,
+        snapshot.turn_elapsed_ms,
+    );
+    if !initial_delivery_unconfirmed(snapshot)
+        && let Some(error) = &snapshot.error
+    {
+        ui.label(RichText::new(language.text(error)).color(palette.warn));
+    }
+    if live && (snapshot.approval.is_some() || snapshot.question.is_some()) {
+        ui.label(
+            RichText::new(language.text("该成员等待审批或回答"))
+                .color(palette.approval)
+                .size(12.),
+        );
+    }
 }
 
 fn render_run_activity(

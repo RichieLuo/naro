@@ -246,6 +246,13 @@ pub struct LiveOrgTask {
     pub result_summary: Option<String>,
     #[serde(default)]
     pub rework_count: u32,
+    /// Task description from `TaskNode.spec`; falls back to
+    /// `WorkerDispatch.spec` for dispatches without a DAG task.
+    #[serde(default)]
+    pub spec: Option<String>,
+    /// Files modified by the worker dispatch bound to this task.
+    #[serde(default)]
+    pub files_modified: Vec<String>,
 }
 
 /// One non-manager role as shown on a live org-chart peer track.
@@ -587,6 +594,10 @@ pub fn build_live_team_org(
                         deps_titles,
                         result_summary: task.result_summary.clone(),
                         rework_count,
+                        spec: (!task.spec.trim().is_empty()).then(|| task.spec.clone()),
+                        files_modified: dispatch
+                            .map(|d| d.files_modified.clone())
+                            .unwrap_or_default(),
                     },
                 ));
             }
@@ -605,6 +616,8 @@ pub fn build_live_team_org(
                         deps_titles: Vec::new(),
                         result_summary: (!summary.is_empty()).then(|| dispatch.summary.clone()),
                         rework_count: dispatch.rework_count,
+                        spec: (!dispatch.spec.trim().is_empty()).then(|| dispatch.spec.clone()),
+                        files_modified: dispatch.files_modified.clone(),
                     },
                 ));
             }
@@ -1006,14 +1019,14 @@ impl TeamPreset {
             return Err("团队名称需为 1–80 个字符".into());
         }
         if team.watchdog_timeout_secs > 86_400 {
-            return Err("主管静默巡检超时需为 0 或不超过 86400 秒".into());
+            return Err("Master 静默巡检超时需为 0 或不超过 86400 秒".into());
         }
         if team.members.is_empty() {
             return Err("团队至少需要 1 名成员".into());
         }
         let managers = team.members.iter().filter(|m| m.is_manager).count();
         if managers != 1 {
-            return Err(format!("团队需恰好 1 名主管（当前 {managers} 名）"));
+            return Err(format!("团队需恰好 1 名 Master（当前 {managers} 名）"));
         }
         let mut seen = std::collections::HashSet::new();
         for (index, member) in team.members.iter_mut().enumerate() {

@@ -9,7 +9,8 @@
 
 use super::*;
 use crate::{
-    orchestration::{LiveTeamOrg, RunSnapshot, WorkerDispatch, build_live_team_org},
+    engine::{Message, Role},
+    orchestration::{LiveOrgTask, LiveTeamOrg, RunSnapshot, WorkerDispatch, build_live_team_org},
     service::{Approval, QuestionRequest},
 };
 use std::{
@@ -74,6 +75,32 @@ const SPLIT_MAX: f32 = 0.78;
 /// in egui seconds. Long enough for two Master-bound trips.
 pub const ORG_RETURN_PULSE_SECS: f64 = 2.2;
 
+/// 从「任务交付详情」定位到派发轮次后，目标消息的高亮时长（egui 秒）。
+pub const TASK_HIGHLIGHT_SECS: f64 = 2.4;
+
+/// org-chart 上一条任务在成员会话中的定位信息。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskLocator {
+    pub task_id: String,
+    pub title: String,
+}
+
+/// 「任务交付详情」弹窗状态：展示某角色下的某条任务，并可跳回派发轮次。
+#[derive(Clone, Debug)]
+pub struct TaskDetailModalState {
+    pub dispatch_id: Option<String>,
+    pub member_id: String,
+    pub role_name: String,
+    pub task: LiveOrgTask,
+}
+
+/// UI 逐帧消费的一次性任务滚动/高亮请求。`highlight` 为 `(消息下标, 高亮截止时刻)`。
+#[derive(Clone, Debug, Default)]
+pub struct TaskScrollContext {
+    pub pending: Option<TaskLocator>,
+    pub highlight: Option<(usize, f64)>,
+}
+
 /// Per-member pane state: history, live snapshot, and the model/permission
 /// overrides bound to the single fixed composer when this member is focused.
 #[derive(Clone)]
@@ -119,6 +146,10 @@ pub struct MemberPaneState {
     /// Set when the user sends an interjection from this member's composer; the
     /// chat pane consumes it once to scroll the freshly-sent bubble into view.
     pub reveal_bottom: bool,
+    /// 「任务交付详情」请求定位到本成员会话的某条派发消息；chat pane 消费后清空。
+    pub pending_scroll_task: Option<TaskLocator>,
+    /// `(消息下标, egui 高亮截止时刻)`；到点后由 UI 清除高亮。
+    pub highlighted_message: Option<(usize, f64)>,
 }
 
 impl MemberPaneState {
@@ -161,6 +192,8 @@ impl MemberPaneState {
             reject_feedback: String::new(),
             cleanup_confirm: false,
             reveal_bottom: false,
+            pending_scroll_task: None,
+            highlighted_message: None,
         };
         state.member_name = member_name(&state.member_id, &dispatch.member_name);
         state.cwd = member_cwd(dispatch, run_cwd);
@@ -241,6 +274,14 @@ impl MemberPaneState {
         }
     }
 
+    /// A cached snapshot can keep supplying reply text after its run is no longer live.
+    /// Only the snapshot for the current live run can supply activity or pending input.
+    pub fn live_snapshot(&self) -> Option<&Snapshot> {
+        self.snapshot
+            .as_ref()
+            .filter(|snapshot| self.live_run_id() == Some(snapshot.run.id.as_str()))
+    }
+
     /// Whether this member currently has anything live to stream.
     pub fn is_live(&self) -> bool {
         self.live_run_id().is_some()
@@ -305,6 +346,8 @@ pub struct TeamWorkspaceState {
     /// Deadline (egui `ctx.input(|i| i.time)`) of each role's upward completion
     /// pulse. Entries outside their window are pruned on the next observation.
     pub org_return_pulses: HashMap<String, f64>,
+    /// 从 org-chart 任务卡片打开的「任务交付详情」弹窗。
+    pub task_detail_modal: Option<TaskDetailModalState>,
 }
 
 impl Default for TeamWorkspaceState {
@@ -324,6 +367,7 @@ impl Default for TeamWorkspaceState {
             expanded_org_roles: HashSet::new(),
             last_org_role_statuses: HashMap::new(),
             org_return_pulses: HashMap::new(),
+            task_detail_modal: None,
         }
     }
 }
@@ -370,6 +414,7 @@ impl TeamWorkspaceState {
         self.expanded_org_roles.clear();
         self.last_org_role_statuses.clear();
         self.org_return_pulses.clear();
+        self.task_detail_modal = None;
     }
 
     /// Legacy run-keyed reset. `sync_and_poll_team_workspace` must never call
@@ -387,6 +432,17 @@ impl TeamWorkspaceState {
     pub fn mark_member_reveal_bottom(&mut self, dispatch_id: &str) {
         if let Some(member) = self.members.get_mut(dispatch_id) {
             member.reveal_bottom = true;
+        }
+    }
+
+    /// 标记某成员会话需要滚动到指定任务的派发轮次，并触发（尚未加载的）历史加载。
+    pub fn mark_task_locator(&mut self, dispatch_id: &str, locator: TaskLocator) {
+        if let Some(member) = self.members.get_mut(dispatch_id) {
+            member.pending_scroll_task = Some(locator);
+            // 定位到历史消息时不再抢占到底部，交由 locator 决定滚动目标。
+            member.reveal_bottom = false;
+            // 让未加载的历史触发一次加载。
+            member.transcript_dirty = true;
         }
     }
 
@@ -674,6 +730,37 @@ impl TeamWorkspaceState {
     }
 }
 
+/// 在成员会话消息里找到任务对应的派发提示下标。
+///
+/// 优先级：带反引号的精确任务 id → 裸任务 id → 非空任务标题。若有返工多轮，
+/// 取首次派发轮次，因为那才是任务最初的交付轮次。空 task_id 时跳过前两阶段，
+/// 避免把 `` (`) `` 这类的空格式当成有效匹配，直接走标题兜底。
+pub fn find_task_message_index(messages: &[Message], task_id: &str, title: &str) -> Option<usize> {
+    if !task_id.is_empty() {
+        let exact = format!("(`{}`)", task_id);
+        if let Some(index) = messages
+            .iter()
+            .position(|message| message.role == Role::User && message.text.contains(&exact))
+        {
+            return Some(index);
+        }
+        if let Some(index) = messages
+            .iter()
+            .position(|message| message.role == Role::User && message.text.contains(task_id))
+        {
+            return Some(index);
+        }
+    }
+    if !title.is_empty()
+        && let Some(index) = messages
+            .iter()
+            .position(|message| message.role == Role::User && message.text.contains(title))
+    {
+        return Some(index);
+    }
+    None
+}
+
 impl Desktop {
     /// The dispatch id of the member the single composer is currently aimed at.
     pub(super) fn focused_member_dispatch_id(&self) -> Option<String> {
@@ -853,6 +940,29 @@ impl Desktop {
                 .map_err(|error| error.message);
             Update::TeamTranscript(dispatch_id, result)
         });
+    }
+
+    /// 从「任务交付详情」弹窗跳到对应成员的会话，定位并高亮任务的派发轮次。
+    pub(super) fn locate_task_in_conversation(
+        &mut self,
+        ctx: &egui::Context,
+        dispatch_id: Option<String>,
+        locator: TaskLocator,
+    ) {
+        self.team_workspace.task_detail_modal = None;
+        if let Some(dispatch_id) = dispatch_id {
+            self.team_workspace.reveal_member_tab(dispatch_id.clone());
+            self.team_workspace.mark_task_locator(&dispatch_id, locator);
+            // 历史尚未加载时清掉退避时间，让这次定位立即触发加载。
+            if let Some(member) = self.team_workspace.members.get_mut(&dispatch_id)
+                && member.transcript.messages.is_empty()
+                && !member.transcript_loading
+            {
+                member.last_transcript_refresh = None;
+            }
+            self.poll_team_transcript(ctx, &dispatch_id);
+        }
+        ctx.request_repaint();
     }
 
     /// Send the single composer draft to the focused team member.
@@ -1244,6 +1354,33 @@ mod tests {
             assert!(!member.is_worker_live(), "{status} should not be live");
             assert_eq!(member.live_run_id(), None);
         }
+    }
+
+    #[test]
+    fn completed_member_keeps_cached_reply_but_only_current_run_provides_live_activity() {
+        let mut dispatch = dispatch("d1", "backend", "running", false);
+        let mut member = MemberPaneState::from_dispatch(&dispatch, "/work");
+        let run_snapshot = |id: &str| -> Snapshot {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "provider": "codex", "title": "Backend",
+                "status": "running", "prompt": "Start", "output": "Cached reply",
+                "images": [], "activity": "正在回复", "turn_elapsed_ms": 305_000,
+            }))
+            .unwrap()
+        };
+        member.snapshot = Some(run_snapshot("run-d1"));
+        assert!(member.live_snapshot().is_some());
+
+        dispatch.status = "completed".into();
+        member.sync_from_dispatch(&dispatch, "/work");
+        assert!(member.transcript_dirty);
+        assert!(member.live_snapshot().is_none());
+        assert_eq!(member.snapshot.as_ref().unwrap().output, "Cached reply");
+
+        member.direct_run_id = Some("direct-run".into());
+        assert!(member.live_snapshot().is_none());
+        member.snapshot = Some(run_snapshot("direct-run"));
+        assert!(member.live_snapshot().is_some());
     }
 
     #[test]
@@ -1704,5 +1841,69 @@ mod tests {
         assert!(idle.org_return_pulses.is_empty());
         state.track_org_role_statuses(&org_with_role_status("completed"), deadline + 0.01);
         assert!(state.org_return_pulses.is_empty());
+    }
+
+    #[test]
+    fn find_task_message_index_prefers_exact_task_id_then_title() {
+        // 同一会话里的四条 user 派发提示，格式与 worker_preamble 的
+        // `- Task: {title} (`{task_id}`)` 一致。
+        let messages: Vec<Message> = [("FE-1", "task-1"), ("FE-2", "task-2"), ("FE-3", "task-3"), ("FE-4", "task-4")]
+            .iter()
+            .map(|(title, id)| Message::new(Role::User, format!("- Task: {title} (`{id}`)")))
+            .collect();
+
+        // 精确格式命中：task-2 → FE-2（下标 1），不同 task_id 不会串台。
+        assert_eq!(find_task_message_index(&messages, "task-2", ""), Some(1));
+        assert_eq!(find_task_message_index(&messages, "task-4", ""), Some(3));
+        // 精确 id 优先于标题：即使标题指向别的消息，仍取带反引号的那条。
+        assert_eq!(find_task_message_index(&messages, "task-2", "FE-1"), Some(1));
+        // 空 task_id 不构造空格式，直接走标题兜底。
+        assert_eq!(find_task_message_index(&messages, "", "FE-3"), Some(2));
+
+        // 只有标题命中（文本不含 task id）时走标题兜底。
+        let title_only = vec![Message::new(Role::User, "继续 FE-2 的登录表单".into())];
+        assert_eq!(find_task_message_index(&title_only, "missing-id", "FE-2"), Some(0));
+        // 完全不相关返回 None。
+        assert_eq!(find_task_message_index(&title_only, "missing-id", "不存在的任务"), None);
+    }
+
+    #[test]
+    fn locating_task_sets_pending_scroll_and_clears_reveal_bottom() {
+        let mut state = TeamWorkspaceState::default();
+        state.sync_members(&snapshot(vec![dispatch("d1", "frontend", "running", false)]));
+        let member = state.members.get_mut("d1").unwrap();
+        member.reveal_bottom = true;
+        member.transcript_dirty = false;
+
+        let locator = TaskLocator {
+            task_id: "task-2".into(),
+            title: "FE-2".into(),
+        };
+        state.mark_task_locator("d1", locator.clone());
+
+        let member = &state.members["d1"];
+        assert_eq!(member.pending_scroll_task, Some(locator));
+        assert!(!member.reveal_bottom);
+        assert!(member.transcript_dirty);
+    }
+
+    #[test]
+    fn exact_task_match_requires_backticked_dispatch_format() {
+        let id = "task-2";
+        let exact = format!("(`{}`)", id);
+        // 真实派发提示的精确格式带反引号；裸括号文本不构成精确命中。
+        assert_eq!(exact, "(`task-2`)");
+        let plain = Message::new(Role::User, "旧记录 (task-2)".into());
+        let precise = Message::new(Role::User, format!("- Task: FE-2 {exact}"));
+        assert!(!plain.text.contains(&exact));
+        assert!(precise.text.contains(&exact));
+
+        // 精确格式优先：即便只有裸括号的消息排在前面，也定位到真正的派发轮次。
+        assert_eq!(find_task_message_index(&[plain, precise], id, ""), Some(1));
+
+        // assistant 消息里的精确格式不算派发轮次。
+        let assistant = Message::new(Role::Assistant, format!("备注 {exact}"));
+        let user = Message::new(Role::User, "没有任务标记".into());
+        assert_eq!(find_task_message_index(&[assistant, user], id, ""), None);
     }
 }

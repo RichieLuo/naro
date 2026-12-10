@@ -11,9 +11,14 @@
 use super::live_org_chart::{LiveOrgChartAction, render_live_org_chart};
 use super::*;
 use crate::{
-    desktop::team_workspace::{MemberPaneState, TeamLayoutMode, TeamTabId},
+    desktop::team_workspace::{
+        MemberPaneState, TaskDetailModalState, TaskLocator, TaskScrollContext, TeamLayoutMode,
+        TeamTabId,
+    },
     service::QuestionRequest,
 };
+use super::live_org_chart::task_status_label;
+use super::teams::status_pill;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum MemberStatusKind {
@@ -53,8 +58,7 @@ fn member_status(member: &MemberPaneState) -> (MemberStatusKind, &'static str) {
     ) || member.approval.is_some()
         || member.question.is_some()
         || member
-            .snapshot
-            .as_ref()
+            .live_snapshot()
             .is_some_and(|snapshot| snapshot.approval.is_some() || snapshot.question.is_some())
     {
         return (MemberStatusKind::Waiting, MemberStatusKind::Waiting.label());
@@ -99,6 +103,51 @@ pub(super) fn org_status_kind(status: &str, needs_attention: bool) -> MemberStat
     }
 }
 
+/// Status of the 「团队架构」 tab, shared by the sub-tab bar and the slot title
+/// bar so both always read the same semantics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OrgTabStatus {
+    /// At least one role needs a human decision.
+    Waiting,
+    /// The whole team run finished.
+    Completed,
+    /// `count` roles are genuinely executing right now.
+    Working(usize),
+    /// Roles exist but nobody is executing (wave gap, Master summarising, …).
+    Coordinating,
+    /// No roles have been planned/dispatched yet.
+    Planning,
+}
+
+/// Resolve the 「团队架构」 tab status from a live org snapshot.
+///
+/// Only roles that are truly executing (`working` / `reworking`) count as
+/// active; the raw `roles.len()` used to over-report every role as busy while
+/// members were actually waiting on dependencies or between waves.
+fn org_tab_status(org: Option<&crate::orchestration::LiveTeamOrg>) -> OrgTabStatus {
+    let Some(org) = org else {
+        return OrgTabStatus::Planning;
+    };
+    if org.roles.iter().any(|role| role.needs_attention) {
+        return OrgTabStatus::Waiting;
+    }
+    if org.stage == "completed" {
+        return OrgTabStatus::Completed;
+    }
+    let active = org
+        .roles
+        .iter()
+        .filter(|r| matches!(r.status.as_str(), "working" | "reworking"))
+        .count();
+    if active > 0 {
+        OrgTabStatus::Working(active)
+    } else if !org.roles.is_empty() {
+        OrgTabStatus::Coordinating
+    } else {
+        OrgTabStatus::Planning
+    }
+}
+
 fn member_agents(transcript: &Transcript, snapshot: Option<&Snapshot>) -> Vec<Agent> {
     let history = transcript
         .messages
@@ -118,6 +167,17 @@ fn member_agents(transcript: &Transcript, snapshot: Option<&Snapshot>) -> Vec<Ag
         live.chain(transcript.agents.iter().flatten())
             .chain(history),
     )
+}
+
+fn member_heading(ui: &mut Ui, name: &str, palette: Palette) -> AtomLayoutResponse {
+    let heading = AtomLayout::new((
+        Icon::Agent.atom(),
+        RichText::new(name).strong().size(12.5).color(palette.ink),
+    ))
+    .gap(7.)
+    .show(ui);
+    Icon::Agent.paint_in(ui, &heading, palette.muted);
+    heading
 }
 
 /// Gap between two grid slots (and the draggable divider thickness).
@@ -229,7 +289,7 @@ impl Desktop {
                                             };
                                             let name = self
                                                 .team_manager_name()
-                                                .unwrap_or_else(|| "主管".to_owned());
+                                                .unwrap_or_else(|| "Master".to_owned());
                                             team_sub_tab(
                                                 ui,
                                                 Some(self.view.provider),
@@ -241,21 +301,32 @@ impl Desktop {
                                         }
                                         TeamTabId::OrgChart => {
                                             let language = Language::in_ui(ui);
-                                            let (kind, label) = match self.team_org_chart() {
-                                                Some(org)
-                                                    if org.roles.iter().any(|role| role.needs_attention) =>
-                                                {
-                                                    (MemberStatusKind::Waiting, language.text("待处理").to_owned())
-                                                }
-                                                Some(org) if org.stage == "completed" => {
-                                                    (MemberStatusKind::Completed, language.text("已完成").to_owned())
-                                                }
-                                                Some(org) if !org.roles.is_empty() => (
-                                                    MemberStatusKind::Working,
-                                                    language.format("{count} 干活", &[("count", &org.roles.len().to_string())]),
-                                                ),
-                                                _ => (MemberStatusKind::Idle, language.text("规划中").to_owned()),
-                                            };
+                                            let (kind, label) =
+                                                match org_tab_status(self.team_org_chart().as_ref()) {
+                                                    OrgTabStatus::Waiting => (
+                                                        MemberStatusKind::Waiting,
+                                                        language.text("待处理").to_owned(),
+                                                    ),
+                                                    OrgTabStatus::Completed => (
+                                                        MemberStatusKind::Completed,
+                                                        language.text("已完成").to_owned(),
+                                                    ),
+                                                    OrgTabStatus::Working(active) => (
+                                                        MemberStatusKind::Working,
+                                                        language.format(
+                                                            "{count} 执行中",
+                                                            &[("count", &active.to_string())],
+                                                        ),
+                                                    ),
+                                                    OrgTabStatus::Coordinating => (
+                                                        MemberStatusKind::Idle,
+                                                        language.text("协调中").to_owned(),
+                                                    ),
+                                                    OrgTabStatus::Planning => (
+                                                        MemberStatusKind::Idle,
+                                                        language.text("规划中").to_owned(),
+                                                    ),
+                                                };
                                             team_sub_tab(ui, None, language.text("团队架构"), kind, &label, selected)
                                         }
                                         TeamTabId::Member(dispatch_id) => {
@@ -384,7 +455,7 @@ impl Desktop {
     /// A human-readable label for a tab, used by the slot swap dropdowns.
     fn team_tab_display_label(&self, tab: &TeamTabId) -> String {
         match tab {
-            TeamTabId::Manager => self.team_manager_name().unwrap_or_else(|| "主管".to_owned()),
+            TeamTabId::Manager => self.team_manager_name().unwrap_or_else(|| "Master".to_owned()),
             TeamTabId::OrgChart => "团队架构".to_owned(),
             TeamTabId::Member(id) => self
                 .team_workspace
@@ -422,6 +493,19 @@ impl Desktop {
                 LiveOrgChartAction::ToggleExpand(member_id) => {
                     self.team_workspace.toggle_org_role_expanded(&member_id);
                 }
+                LiveOrgChartAction::Task {
+                    dispatch_id,
+                    member_id,
+                    role_name,
+                    task,
+                } => {
+                    self.team_workspace.task_detail_modal = Some(TaskDetailModalState {
+                        dispatch_id,
+                        member_id,
+                        role_name,
+                        task,
+                    });
+                }
                 LiveOrgChartAction::Role {
                     dispatch_id,
                     member_id: _,
@@ -438,6 +522,222 @@ impl Desktop {
                 }
             }
             ctx.request_repaint();
+        }
+    }
+
+    /// 「任务交付详情」弹窗。由任务卡片点击打开，提供交付摘要、说明、依赖、
+    /// 改动文件清单，以及一键跳进该角色会话定位对应派发轮次的入口。
+    pub(super) fn paint_task_detail_modal(&mut self, ctx: &egui::Context) {
+        let Some(detail) = self.team_workspace.task_detail_modal.take() else {
+            return;
+        };
+        let palette = Palette::from_context(ctx);
+        let screen = ctx.content_rect();
+        let mut locate: Option<(Option<String>, TaskLocator)> = None;
+        let modal = egui::Modal::new(egui::Id::new("naro task delivery detail"))
+            .frame(popup(palette, Margin::same(20)).corner_radius(16))
+            .backdrop_color(palette.backdrop)
+            .show(ctx, |ui| {
+                let language = Language::in_ui(ui);
+                ui.set_width((screen.width() - 72.).clamp(240., 520.));
+
+                // 顶部：标题 + 状态胶囊 + 归属角色与 task_id。
+                let close = ui
+                    .horizontal(|ui| {
+                        ui.label(
+                            RichText::new(language.text("任务交付详情"))
+                                .strong()
+                                .size(17.)
+                                .color(palette.ink),
+                        );
+                        let kind = org_status_kind(&detail.task.status, false);
+                        status_pill(
+                            ui,
+                            task_status_label(language, &detail.task.status),
+                            palette.tint,
+                            status_color(kind, palette),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            Icon::Close
+                                .button(ui, language.text("关闭"), palette.muted)
+                                .clicked()
+                        })
+                        .inner
+                    })
+                    .inner;
+                ui.add(
+                    Label::new(
+                        RichText::new(&detail.task.title)
+                            .strong()
+                            .size(14.5)
+                            .color(palette.ink),
+                    )
+                    .wrap(),
+                );
+                ui.label(
+                    RichText::new(format!("{} · {}", detail.role_name, detail.task.task_id))
+                        .size(11.5)
+                        .color(palette.muted),
+                )
+                .on_hover_text(format!("{} · {}", detail.role_name, detail.member_id));
+
+                let height = (screen.height() * 0.62).clamp(180., 460.);
+                egui::ScrollArea::vertical()
+                    .id_salt(("task delivery detail", &detail.task.task_id))
+                    .scroll_source(SCROLL_SOURCE)
+                    .max_height(height)
+                    .min_scrolled_height(height)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        // 前置依赖。
+                        if !detail.task.deps_titles.is_empty() {
+                            ui.add_space(10.);
+                            ui.label(
+                                RichText::new(language.text("前置依赖"))
+                                    .strong()
+                                    .size(12.)
+                                    .color(palette.ink),
+                            );
+                            ui.add(
+                                Label::new(
+                                    RichText::new(detail.task.deps_titles.join("、"))
+                                        .size(12.)
+                                        .color(palette.muted),
+                                )
+                                .wrap(),
+                            );
+                        }
+
+                        // 任务说明：柔和底框。
+                        if let Some(spec) = detail
+                            .task
+                            .spec
+                            .as_deref()
+                            .filter(|spec| !spec.trim().is_empty())
+                        {
+                            ui.add_space(10.);
+                            egui::Frame::new()
+                                .fill(palette.soft)
+                                .corner_radius(8)
+                                .inner_margin(Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(
+                                        RichText::new(language.text("任务说明"))
+                                            .size(11.)
+                                            .color(palette.muted),
+                                    );
+                                    ui.add(
+                                        Label::new(RichText::new(spec).size(12.).color(palette.ink))
+                                            .wrap(),
+                                    );
+                                });
+                        }
+
+                        // 交付摘要；未完成时给出当前阶段提示。
+                        ui.add_space(10.);
+                        ui.label(
+                            RichText::new(language.text("交付摘要"))
+                                .strong()
+                                .size(12.)
+                                .color(palette.ink),
+                        );
+                        if let Some(summary) = detail
+                            .task
+                            .result_summary
+                            .as_deref()
+                            .filter(|summary| !summary.trim().is_empty())
+                        {
+                            ui.add(
+                                Label::new(RichText::new(summary).size(12.).color(palette.ink))
+                                    .wrap(),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}：{}",
+                                    language.text("当前阶段"),
+                                    task_status_label(language, &detail.task.status)
+                                ))
+                                .size(12.)
+                                .color(palette.muted),
+                            );
+                        }
+
+                        // 改动文件清单：等宽逐行展示。
+                        if !detail.task.files_modified.is_empty() {
+                            ui.add_space(10.);
+                            ui.label(
+                                RichText::new(language.text("改动文件"))
+                                    .strong()
+                                    .size(12.)
+                                    .color(palette.ink),
+                            );
+                            egui::Frame::new()
+                                .fill(palette.soft)
+                                .corner_radius(8)
+                                .inner_margin(Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    for file in &detail.task.files_modified {
+                                        ui.label(
+                                            RichText::new(file)
+                                                .monospace()
+                                                .size(11.5)
+                                                .color(palette.ink),
+                                        );
+                                    }
+                                });
+                        }
+                    });
+
+                ui.add_space(12.);
+                ui.separator();
+                ui.add_space(8.);
+                ui.horizontal(|ui| {
+                    let enabled = detail.dispatch_id.is_some();
+                    let clicked = ui
+                        .add_enabled(
+                            enabled,
+                            Button::new(
+                                RichText::new(language.text("在会话中定位此任务"))
+                                    .size(12.5)
+                                    .strong(),
+                            )
+                            .corner_radius(7)
+                            .min_size(vec2(64., 28.)),
+                        )
+                        .clicked();
+                    if clicked {
+                        locate = Some((
+                            detail.dispatch_id.clone(),
+                            TaskLocator {
+                                task_id: detail.task.task_id.clone(),
+                                title: detail.task.title.clone(),
+                            },
+                        ));
+                    }
+                    if ui
+                        .add(Button::new(RichText::new(language.text("关闭")).size(12.5)))
+                        .clicked()
+                    {
+                        locate = None;
+                    }
+                });
+                if detail.dispatch_id.is_none() {
+                    ui.label(
+                        RichText::new(language.text("该任务尚未派发，正等待前置任务完成"))
+                            .size(11.)
+                            .color(palette.muted),
+                    );
+                }
+                close
+            });
+        // 遮罩点击 / ESC / 关闭按钮都会让 state 因 take() 在本帧被丢弃；
+        // 只有「在会话中定位此任务」按钮才需要额外的定位联动。
+        let _ = (modal.inner, modal.should_close());
+        if let Some((dispatch_id, locator)) = locate {
+            self.locate_task_in_conversation(ctx, dispatch_id, locator);
         }
     }
 
@@ -628,11 +928,20 @@ impl Desktop {
         // The scroll id must follow the *tab*, not the slot index: swapping slots
         // must not carry one conversation's scroll offset into another's.
         let is_chat = matches!(tab, TeamTabId::Manager | TeamTabId::Member(_));
+        // 任务轮次定位的那一帧不能跟随底部，否则高亮目标会被立即拉回最新消息。
+        let locating_task = match &tab {
+            TeamTabId::Member(id) => self
+                .team_workspace
+                .members
+                .get(id)
+                .is_some_and(|member| member.pending_scroll_task.is_some()),
+            _ => false,
+        };
         let mut scroll = egui::ScrollArea::vertical()
             .id_salt(("team slot", &tab))
             .scroll_source(SCROLL_SOURCE)
             .auto_shrink([false, false]);
-        if is_chat {
+        if is_chat && !locating_task {
             scroll = scroll.stick_to_bottom(true);
         }
         scroll.show(&mut content_ui, |ui| {
@@ -668,13 +977,12 @@ impl Desktop {
         let palette = Palette::of(ui);
         let (name, provider, kind, label, model_label, rework, branch) = match tab {
             TeamTabId::OrgChart => {
-                let (kind, label) = match self.team_org_chart() {
-                    Some(org) if org.roles.iter().any(|role| role.needs_attention) => {
-                        (MemberStatusKind::Waiting, "待处理")
-                    }
-                    Some(org) if org.stage == "completed" => (MemberStatusKind::Completed, "已完成"),
-                    Some(org) if !org.roles.is_empty() => (MemberStatusKind::Working, "实时"),
-                    _ => (MemberStatusKind::Idle, "规划中"),
+                let (kind, label) = match org_tab_status(self.team_org_chart().as_ref()) {
+                    OrgTabStatus::Waiting => (MemberStatusKind::Waiting, "待处理"),
+                    OrgTabStatus::Completed => (MemberStatusKind::Completed, "已完成"),
+                    OrgTabStatus::Working(_) => (MemberStatusKind::Working, "执行中"),
+                    OrgTabStatus::Coordinating => (MemberStatusKind::Idle, "协调中"),
+                    OrgTabStatus::Planning => (MemberStatusKind::Idle, "规划中"),
                 };
                 (
                     "团队架构".to_owned(),
@@ -698,7 +1006,7 @@ impl Desktop {
                 } else {
                     (MemberStatusKind::Idle, MemberStatusKind::Idle.label())
                 };
-                let name = self.team_manager_name().unwrap_or_else(|| "主管".to_owned());
+                let name = self.team_manager_name().unwrap_or_else(|| "Master".to_owned());
                 (
                     name,
                     Some(self.view.provider),
@@ -850,28 +1158,28 @@ impl Desktop {
     }
 
     fn paint_member_stream(&mut self, ui: &mut Ui, member: &MemberPaneState) {
-        let transcript = member.transcript.clone();
-        let snapshot = member.snapshot.clone();
-        let cwd = member.cwd.clone();
-        let provider = member.provider;
-        let output = member.output.clone();
-        let agents = member_agents(&transcript, snapshot.as_ref());
-        let _ = self.render_conversation_stream(
-            ui,
-            &transcript,
-            snapshot.as_ref(),
-            &cwd,
-            provider,
-            &agents,
-        );
+        let transcript = &member.transcript;
+        let snapshot = member.snapshot.as_ref();
+        let agents = member_agents(transcript, snapshot);
+        let mut task_scroll = TaskScrollContext {
+            pending: member.pending_scroll_task.clone(),
+            highlight: member.highlighted_message,
+        };
+        let selected = self.render_conversation_stream(ui, member, &agents, &mut task_scroll);
+        // 渲染期间消费掉一次性定位请求，并把新的高亮截止时间写回成员状态。
+        if let Some(state) = self.team_workspace.members.get_mut(&member.dispatch_id) {
+            state.pending_scroll_task = task_scroll.pending;
+            state.highlighted_message = task_scroll.highlight;
+        }
+        let _ = selected;
 
         // Fallback: history may not be loaded yet (fresh dispatch or app restore).
         // Show the dispatch's accumulated output so the pane is never blank.
-        if transcript.messages.is_empty() && snapshot.is_none() && !output.trim().is_empty() {
+        if transcript.messages.is_empty() && snapshot.is_none() && !member.output.trim().is_empty() {
             ui.add_space(6.);
             let work = Work::default();
-            let links = ReplyFileLinks::new(&cwd, self.remote.as_ref(), &work);
-            render_document(ui, &mut self.markdown, &mut self.files, &output, links);
+            let links = ReplyFileLinks::new(&member.cwd, self.remote.as_ref(), &work);
+            render_document(ui, &mut self.markdown, &mut self.files, &member.output, links);
         }
     }
 
@@ -887,29 +1195,23 @@ impl Desktop {
         let Some(member) = self.team_workspace.members.get(dispatch_id).cloned() else {
             return;
         };
-        let snapshot = member.snapshot.clone();
-        let title = member.title.clone();
-        let direct_run = member.direct_run_id.clone();
-        let dispatch_approval = member.approval.clone();
-        let dispatch_question = member.question.clone();
+        let live = member.live_snapshot();
+        let approval = live.and_then(|snapshot| snapshot.approval.as_ref());
+        let question = live.and_then(|snapshot| snapshot.question.as_ref());
 
-        if let Some(run_id) = direct_run.as_deref() {
-            if let Some(approval) = snapshot.as_ref().and_then(|snapshot| snapshot.approval.clone()) {
-                self.paint_member_direct_approval(ui, ctx, run_id, &approval);
+        if let Some(run_id) = member.direct_run_id.as_deref() {
+            if let Some(approval) = approval {
+                self.paint_member_direct_approval(ui, ctx, run_id, approval);
             }
-            if let Some(question) = snapshot.as_ref().and_then(|snapshot| snapshot.question.clone()) {
-                self.paint_member_direct_question(ui, ctx, run_id, &question);
+            if let Some(question) = question {
+                self.paint_member_direct_question(ui, ctx, run_id, question);
             }
         } else {
-            let approval = dispatch_approval
-                .or_else(|| snapshot.as_ref().and_then(|snapshot| snapshot.approval.clone()));
-            if let Some(approval) = approval {
-                self.paint_member_orch_approval(ui, ctx, dispatch_id, &title, &approval);
+            if let Some(approval) = member.approval.as_ref().or(approval) {
+                self.paint_member_orch_approval(ui, ctx, dispatch_id, &member.title, approval);
             }
-            let question = dispatch_question
-                .or_else(|| snapshot.as_ref().and_then(|snapshot| snapshot.question.clone()));
-            if let Some(question) = question {
-                self.paint_member_orch_question(ui, ctx, dispatch_id, &title, &question);
+            if let Some(question) = member.question.as_ref().or(question) {
+                self.paint_member_orch_question(ui, ctx, dispatch_id, &member.title, question);
             }
         }
     }
@@ -1173,13 +1475,7 @@ impl Desktop {
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 7.;
-                    Icon::Agent.paint(
-                        ui.painter(),
-                        egui::pos2(ui.cursor().min.x + 8., ui.cursor().center().y),
-                        palette.muted,
-                    );
-                    ui.add_space(12.);
-                    ui.label(RichText::new(name).strong().size(12.5).color(palette.ink));
+                    member_heading(ui, name, palette);
                     ui.add(AtomLayout::new((
                         provider_logo(ui, provider),
                         RichText::new(model_label).size(11.5).color(palette.muted),
@@ -1213,7 +1509,7 @@ impl Desktop {
                         ui.label(RichText::new(error).size(11.).color(palette.danger));
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button(language.text("返回主管")).clicked() {
+                        if ui.button(language.text("返回 Master")).clicked() {
                             back = true;
                         }
                     });
@@ -1534,7 +1830,70 @@ fn team_sub_tab(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::orchestration::WorkerDispatch;
+    use crate::orchestration::{LiveOrgManager, LiveOrgRole, LiveTeamOrg, WorkerDispatch};
+
+    fn org_for_tab_status(stage: &str, roles: &[(&str, bool)]) -> LiveTeamOrg {
+        LiveTeamOrg {
+            team_id: Some("team".into()),
+            team_name: "研发团队".into(),
+            stage: stage.into(),
+            manager: LiveOrgManager {
+                name: "Master".into(),
+                provider: Provider::Codex,
+                model: None,
+                status: "coordinating".into(),
+                status_label: "协调推进中".into(),
+            },
+            roles: roles
+                .iter()
+                .enumerate()
+                .map(|(index, (status, needs_attention))| LiveOrgRole {
+                    member_id: format!("m{index}"),
+                    name: format!("角色{index}"),
+                    provider: Provider::Codex,
+                    model: None,
+                    reasoning_effort: None,
+                    dispatch_id: None,
+                    conversation_id: None,
+                    status: (*status).into(),
+                    rework_count: 0,
+                    worktree_branch: None,
+                    needs_attention: *needs_attention,
+                    tasks: Vec::new(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn org_tab_status_counts_only_truly_executing_roles() {
+        // No snapshot at all → still planning.
+        assert_eq!(org_tab_status(None), OrgTabStatus::Planning);
+
+        // Attention wins over every other state.
+        let org = org_for_tab_status("running", &[("working", true)]);
+        assert_eq!(org_tab_status(Some(&org)), OrgTabStatus::Waiting);
+
+        // A finished run wins over the executing count.
+        let org = org_for_tab_status("completed", &[("working", false)]);
+        assert_eq!(org_tab_status(Some(&org)), OrgTabStatus::Completed);
+
+        // Only `working` / `reworking` roles count as active.
+        let org = org_for_tab_status(
+            "running",
+            &[("working", false), ("waiting_deps", false), ("reworking", false)],
+        );
+        assert_eq!(org_tab_status(Some(&org)), OrgTabStatus::Working(2));
+
+        // Roles exist but nobody executes (wave gap / Master summarising) →
+        // 协调中, never a bogus busy count over every role.
+        let org = org_for_tab_status("running", &[("waiting_deps", false), ("idle", false)]);
+        assert_eq!(org_tab_status(Some(&org)), OrgTabStatus::Coordinating);
+
+        // No roles planned yet → 规划中.
+        let org = org_for_tab_status("planning", &[]);
+        assert_eq!(org_tab_status(Some(&org)), OrgTabStatus::Planning);
+    }
 
     fn dispatch(status: &str, rework: u32) -> WorkerDispatch {
         WorkerDispatch {
@@ -1579,6 +1938,28 @@ mod tests {
             rework_count: rework,
             last_activity_at: None,
         }
+    }
+
+    #[test]
+    fn member_heading_reserves_space_between_icon_and_role_name() {
+        let ctx = egui::Context::default();
+        setup(&ctx);
+        let mut icon_rect = Rect::NOTHING;
+        let frame = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let palette = Palette::of(ui);
+                    icon_rect = member_heading(ui, "后端", palette)
+                        .rect(egui::Id::new(Icon::Agent))
+                        .unwrap();
+                });
+            });
+        });
+        let role = frame.shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.text() == "后端" => Some(text),
+            _ => None,
+        });
+        assert!(role.unwrap().pos.x >= icon_rect.right() + 6.);
     }
 
     #[test]

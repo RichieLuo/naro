@@ -180,7 +180,7 @@ fn validate_team(team: &TeamPreset) -> Result<(), String> {
     }
     let managers = team.members.iter().filter(|m| m.is_manager).count();
     if managers != 1 {
-        return Err(format!("团队需恰好 1 名主管（当前 {managers} 名）"));
+        return Err(format!("团队需恰好 1 名 Master（当前 {managers} 名）"));
     }
     let mut seen: HashSet<String> = HashSet::new();
     for m in &team.members {
@@ -322,7 +322,7 @@ fn apply_plan_overrides(
                 .find(|m| m.id == mid)
                 .ok_or_else(|| format!("覆盖的成员 `{mid}` 不在团队名册中"))?;
             if member.is_manager {
-                return Err(format!("覆盖的成员 `{mid}` 是主管，不能作为 Worker"));
+                return Err(format!("覆盖的成员 `{mid}` 是 Master，不能作为 Worker"));
             }
             item.member_id = mid.to_owned();
         }
@@ -1442,7 +1442,7 @@ impl Orchestrator {
         let member = if let Some(team) = team.as_ref() {
             let member_id = optional_str(&args, "member_id", 64)
                 .or_else(|| task.member_id.clone())
-                .ok_or_else(|| "团队模式下派活必须指定 `member_id`".to_owned())?;
+                .ok_or_else(|| "团队模式下派发必须指定 `member_id`".to_owned())?;
             let member = team
                 .members
                 .iter()
@@ -1450,7 +1450,7 @@ impl Orchestrator {
                 .ok_or_else(|| format!("成员 `{member_id}` 不在团队名册中"))?
                 .clone();
             if member.is_manager {
-                return Err(format!("`{member_id}` 是主管，不能作为 Worker 派发"));
+                return Err(format!("`{member_id}` 是 Master，不能作为 Worker 派发"));
             }
             // Confirm-before-dispatch hard gate: no worker start before an approved plan.
             if team.dispatch_mode == DispatchMode::ConfirmBeforeDispatch
@@ -2669,7 +2669,7 @@ impl Orchestrator {
                 .find(|m| m.id == member_id)
                 .ok_or_else(|| format!("成员 `{member_id}` 不在团队名册中"))?;
             if member.is_manager {
-                return Err(format!("`{member_id}` 是主管，不能作为 Worker 指派"));
+                return Err(format!("`{member_id}` 是 Master，不能作为 Worker 指派"));
             }
             items.push(DispatchPlanItem {
                 task_key,
@@ -2783,7 +2783,7 @@ impl Orchestrator {
         // Re-wake the member's same sub-session (full context preserved). A failed wake
         // must NOT leave a fake "running" zombie: roll back to the original status.
         let wake_prompt =
-            format!("[主管返工要求]\n{feedback}\n\n请按上述要求修改，完成后重新调用 naro_worker_done 汇报。");
+            format!("[Master 返工要求]\n{feedback}\n\n请按上述要求修改，完成后重新调用 naro_worker_done 汇报。");
         if let Err(err) = self.deliver_to_worker(dispatch_id, wake_prompt, false) {
             let store = self.0.store.lock().unwrap();
             if let Some(mut d) = store.get_dispatch(dispatch_id)? {
@@ -3007,7 +3007,7 @@ impl Orchestrator {
             .ok_or_else(|| format!("成员 `{member_id}` 不在团队名册中"))?
             .clone();
         if member.is_manager {
-            return Err(format!("`{member_id}` 是主管，不能作为 Worker"));
+            return Err(format!("`{member_id}` 是 Master，不能作为 Worker"));
         }
         engine::ensure_cli_available(member.provider)?;
         let ts = now_unix();
@@ -3253,7 +3253,7 @@ impl Orchestrator {
             "plan_id": plan_id,
             "status": "rejected",
             "feedback": feedback,
-            "next": "驳回意见已通知主管，主管将自动被唤醒修订方案。"
+            "next": "驳回意见已通知 Master，Master 将自动被唤醒修订方案。"
         }))
     }
 

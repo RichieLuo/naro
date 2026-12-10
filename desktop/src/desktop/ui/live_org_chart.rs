@@ -115,19 +115,22 @@ fn paint_pulse_dot(painter: &egui::Painter, point: OrgPulsePoint, color: Color32
 // Style B metrics: a compact role header plus a vertical stack of independent
 // task cards. Every value is consumed by both the painter and the height
 // helpers below, so the shared rail row can never clip an expanded column.
-const CARD_PAD_Y: f32 = 16.; // org_node_frame shrink2(vec2(10., 8.))
-const HEADER_TOP_PAD: f32 = 6.; // breathing room above row 1 inside the frame
-const ROW_GAP_Y: f32 = 6.; // loosened item_spacing.y inside the header
+const CARD_PAD_Y: f32 = 16.; // org_node_frame shrink2(vec2(10., 8.)) — 上下对称各 8px
+const HEADER_ITEM_SPACING_Y: f32 = 3.; // 收紧后的 item_spacing.y（两行之间）
+const HEADER_INTERACT_H: f32 = 18.; // 收紧后的 interact_size.y，主导每行实际高度
 const HEADER_ROW_H: f32 = 16.; // 16x16 provider logo / status dot + label
 const STATUS_ROW_H: f32 = 16.; // status text + model name
 const BADGE_ROW_H: f32 = 20.; // worktree branch + rework pill
-/// Two content rows plus relaxed padding (70px). Comfortable enough that the
-/// frame never clips the logo, status or model at high DPI.
-const ROLE_HEADER_BASE_H: f32 =
-    CARD_PAD_Y + HEADER_TOP_PAD + HEADER_ROW_H + ROW_GAP_Y + STATUS_ROW_H + 10.;
-/// Extra height for the optional badge row: its own 20px plus 4px of breathing
-/// room (the inter-row gap reuses a little of the base card's spare padding).
-const ROLE_HEADER_BADGE_H: f32 = BADGE_ROW_H + 4.;
+/// 两行内容 + 上下各 8px 的框内边距 + 3px 行间距。`interact_size.y = 18`
+/// 会让每行至少占 18px，因此这里按 effective row height 计算而非文字字号，
+/// 保证高 DPI 下状态与模型行既不贴底也不被裁切（56px）。
+const ROLE_HEADER_BASE_H: f32 = CARD_PAD_Y
+    + HEADER_INTERACT_H.max(HEADER_ROW_H)
+    + HEADER_ITEM_SPACING_Y
+    + HEADER_INTERACT_H.max(STATUS_ROW_H)
+    + 1.;
+/// 徽章行只需再叠加一个行间距和自身高度（3 + 20 = 23px）。
+const ROLE_HEADER_BADGE_H: f32 = HEADER_ITEM_SPACING_Y + BADGE_ROW_H;
 
 const TASK_CARD_H: f32 = 30.;
 const EMPTY_CARD_H: f32 = 24.;
@@ -181,10 +184,18 @@ pub(super) fn role_column_height(role: &LiveOrgRole, expanded: bool) -> f32 {
 /// What a click on the live chart should do. The caller owns all state changes.
 pub(super) enum LiveOrgChartAction {
     Manager,
+    /// 点击角色主卡：直接跳到该角色子 Tab 查看最新进度。
     Role {
         dispatch_id: Option<String>,
         member_id: String,
         name: String,
+    },
+    /// 点击下方某张具体任务卡片：弹出「任务交付详情」。
+    Task {
+        dispatch_id: Option<String>,
+        member_id: String,
+        role_name: String,
+        task: LiveOrgTask,
     },
     ToggleExpand(String),
 }
@@ -203,7 +214,7 @@ fn status_text<'a>(language: Language, role: &'a LiveOrgRole) -> &'a str {
     language.text(zh)
 }
 
-fn task_status_label(language: Language, status: &str) -> &'static str {
+pub(super) fn task_status_label(language: Language, status: &str) -> &'static str {
     let zh = match status {
         "working" => "进行中",
         "reworking" => "返工中",
@@ -330,8 +341,10 @@ fn paint_live_role(
     let mut action = None;
 
     org_node_frame(ui, header_rect, false, header_response.hovered() || attention, |ui| {
-        ui.add_space(HEADER_TOP_PAD);
-        ui.spacing_mut().item_spacing.y = ROW_GAP_Y;
+        // 留白统一交给 org_node_frame 上下各 8px 的对称内边距控制；这里只收紧
+        // 两行之间的间距和每行的最小交互高度，避免第 2 行被顶到贴底边。
+        ui.spacing_mut().item_spacing.y = HEADER_ITEM_SPACING_Y;
+        ui.spacing_mut().interact_size.y = HEADER_INTERACT_H;
         // Row 1: provider logo + bold role name (hover reveals the full name).
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = vec2(5., 0.);
@@ -435,7 +448,13 @@ fn paint_live_role(
                 &task.task_id,
             ));
             if paint_task_card(ui, card_rect, task, language, palette, id) {
-                action = Some(role_click());
+                // 具体任务卡片走详情弹窗；只有主卡才直接跳转到角色 Tab。
+                action = Some(LiveOrgChartAction::Task {
+                    dispatch_id: role.dispatch_id.clone(),
+                    member_id: role.member_id.clone(),
+                    role_name: role.name.clone(),
+                    task: task.clone(),
+                });
             }
             next_y += TASK_CARD_H + TASK_CARD_GAP;
         }
@@ -561,7 +580,7 @@ pub(super) fn render_live_org_chart(
     });
     let mut action = manager_response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(language.text("点击跳转到主管会话"))
+        .on_hover_text(language.text("点击跳转到 Master 会话"))
         .clicked()
         .then_some(LiveOrgChartAction::Manager);
 
@@ -793,6 +812,8 @@ mod tests {
                 },
                 deps_titles: vec!["Design".into(), "API".into()],
                 result_summary: None,
+                spec: None,
+                files_modified: Vec::new(),
                 rework_count: 0,
             })
             .collect();
@@ -814,16 +835,25 @@ mod tests {
 
     #[test]
     fn role_header_height_fits_content_without_clipping() {
+        // 紧凑排版：框内上下对称各 8px，两行之间 3px，每行最小交互高度 18px。
+        assert_eq!(HEADER_ITEM_SPACING_Y, 3.);
+        assert_eq!(HEADER_INTERACT_H, 18.);
+        assert_eq!(CARD_PAD_Y, 16.);
+        assert!(
+            HEADER_INTERACT_H >= HEADER_ROW_H.max(STATUS_ROW_H),
+            "18px 的交互行高必须容纳 16px 的 logo / 状态行"
+        );
+
         let role = role_with_tasks(0);
         let plain = role_header_height(&role);
         assert!(
-            (68. ..=72.).contains(&plain),
-            "无徽章主卡高度应在 68~72px：{plain}"
+            (54. ..=60.).contains(&plain),
+            "无徽章主卡高度应在 54~60px：{plain}"
         );
-        let plain_content = CARD_PAD_Y + HEADER_TOP_PAD + HEADER_ROW_H + ROW_GAP_Y + STATUS_ROW_H;
+        let plain_content = CARD_PAD_Y + HEADER_INTERACT_H + HEADER_ITEM_SPACING_Y + HEADER_INTERACT_H;
         assert!(
-            plain >= plain_content + 8.,
-            "主卡内容 {plain_content} 必须留出舒适上下留白：{plain}"
+            plain >= plain_content && plain - plain_content <= 4.,
+            "两行内容 {plain_content} 必须完整容纳且上下留白均衡：{plain}"
         );
 
         let mut with_branch = role.clone();
@@ -833,15 +863,16 @@ mod tests {
         let badged = role_header_height(&with_branch);
         assert_eq!(badged, role_header_height(&with_rework));
         assert!(
-            (90. ..=94.).contains(&badged),
-            "有徽章主卡高度应在 90~94px：{badged}"
+            (74. ..=82.).contains(&badged),
+            "有徽章主卡高度应在 74~82px：{badged}"
         );
-        let badge_content = plain_content + ROW_GAP_Y + BADGE_ROW_H;
+        let badge_content = plain_content + HEADER_ITEM_SPACING_Y + BADGE_ROW_H;
         assert!(
-            badged >= badge_content + 8.,
-            "徽章行不能被裁切：content={badge_content}, height={badged}"
+            badged >= badge_content && badged - badge_content <= 4.,
+            "徽章行不能被裁切且留白均衡：content={badge_content}, height={badged}"
         );
         assert_eq!(badged - plain, ROLE_HEADER_BADGE_H);
+        assert_eq!(badged - plain, HEADER_ITEM_SPACING_Y + BADGE_ROW_H);
         assert!(!has_badges(&role));
         assert!(has_badges(&with_branch));
         assert!(has_badges(&with_rework));

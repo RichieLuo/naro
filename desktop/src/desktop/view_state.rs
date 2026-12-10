@@ -1229,7 +1229,7 @@ mod tests {
     fn selecting_a_team_mirrors_the_manager_configuration() {
         let manager = TeamMemberPreset {
             id: "lead".into(),
-            name: "主管".into(),
+            name: "Master".into(),
             role_description: String::new(),
             is_manager: true,
             provider: Provider::Claude,

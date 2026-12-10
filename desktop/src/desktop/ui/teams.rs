@@ -487,7 +487,7 @@ impl TeamForm {
         }
         let managers = self.members.iter().filter(|m| m.is_manager).count();
         if managers != 1 {
-            return Err(format!("团队需恰好 1 名主管（当前 {managers} 名）"));
+            return Err(format!("团队需恰好 1 名 Master（当前 {managers} 名）"));
         }
         if self.members.is_empty() {
             return Err("团队至少需要 1 名成员".into());
@@ -498,10 +498,10 @@ impl TeamForm {
             self.watchdog_timeout_secs
                 .trim()
                 .parse::<u64>()
-                .map_err(|_| "主管静默巡检超时必须为秒数".to_owned())?
+                .map_err(|_| "Master 静默巡检超时必须为秒数".to_owned())?
         };
         if watchdog > 86_400 {
-            return Err("主管静默巡检超时需为 0 或不超过 86400 秒".into());
+            return Err("Master 静默巡检超时需为 0 或不超过 86400 秒".into());
         }
         let mut seen: HashSet<String> = HashSet::new();
         for member in &self.members {
@@ -602,7 +602,7 @@ fn template_member(name: &str, id: &str, provider: Provider, role: &str) -> Memb
 fn template_software_team() -> TeamForm {
     TeamForm {
         name: "软件研发团队".into(),
-        description: "从需求到交付的研发协作团队，主管拆解任务并分派给各角色。".into(),
+        description: "从需求到交付的研发协作团队，Master 拆解任务并分派给各角色。".into(),
         members: vec![
             MemberForm::new_manager(Provider::Codex),
             template_member("前端", "frontend", Provider::Claude, "负责界面与交互实现。"),
@@ -986,9 +986,9 @@ pub(in crate::desktop) fn show_teams_page(
                                     ui.add(
                                         Label::new(
                                             RichText::new(t(
-                                                "把主管与多名成员组成一个团队，Naro 会在会话中自动协调分工、派发任务并汇总结果。",
-                                                "Combine a manager with members so Naro coordinates, dispatches, and summarizes work in a session.",
-                                                "マネージャーとメンバーでチームを作ると、Naro がセッション内で分担・タスク配信・結果集約を自動で行います。",
+                                                "把 Master 与多名成员组成一个团队，Naro 会在会话中自动协调分工、派发任务并汇总结果。",
+                                                "Combine a Master with members so Naro coordinates, dispatches, and summarizes work in a session.",
+                                                "Master とメンバーでチームを作ると、Naro がセッション内で分担・タスク配信・結果集約を自動で行います。",
                                             ))
                                             .size(13.)
                                             .color(palette.muted),
@@ -1782,7 +1782,7 @@ fn render_member_editor_modal(
                         if !is_manager
                             && small_button(
                                 ui,
-                                t("设为主管", "Make manager", "マネージャーにする"),
+                                t("设为 Master", "Make Master", "Master に設定"),
                                 true,
                             )
                             .clicked()
@@ -2215,9 +2215,9 @@ fn render_detail_body(
                 ui,
                 t("团队简介", "Description", "説明"),
                 Some(t(
-                    "一句话说明这个团队负责什么，帮助主管更好地拆解任务。",
-                    "A one-line description of what this team owns.",
-                    "このチームの役割を一言で説明します。",
+                    "一句话说明这个团队负责什么，帮助 Master 更好地拆解任务。",
+                    "A one-line description of what this team owns, so Master can break down tasks.",
+                    "このチームの役割を一言で説明し、Master がタスクを分解できるようにします。",
                 )),
                 |ui| {
                     let w = (ui.available_width() * 0.62).clamp(200., 380.);
@@ -2249,7 +2249,7 @@ fn render_detail_body(
                 ui,
                 t("派发节奏", "Dispatch rhythm", "ディスパッチ"),
                 Some(t(
-                    "先审方案会在派发成员前让主管确认计划；自动派发则直接开工。",
+                    "先审方案会在派发成员前让 Master 确认计划；自动派发则直接开工。",
                     "Review the plan before dispatching, or dispatch automatically.",
                     "プランを確認してから配信するか、自動で配信します。",
                 )),
@@ -2303,7 +2303,7 @@ fn render_detail_body(
             settings_divider(ui);
             settings_row(
                 ui,
-                t("主管静默巡检超时（秒）", "Manager watchdog (s)", "マネージャー監視 (秒)"),
+                t("Master 静默巡检超时（秒）", "Master watchdog (s)", "Master 監視 (秒)"),
                 Some(t(
                     "默认 300（5 分钟）。0 表示关闭自动巡检。",
                     "Defaults to 300 (5 min). 0 disables the watchdog.",
@@ -2569,12 +2569,12 @@ impl Desktop {
                 self.view.select_initial_model(catalog);
             }
             self.note = Some(self.language.format(
-                "已由团队「{team}」接管，引擎与模型已同步为主管配置。",
+                "已由团队「{team}」接管，引擎与模型已同步为 Master 配置。",
                 &[("team", &team.name)],
             ));
         } else {
             self.note = Some(self.language.format(
-                "团队「{team}」的主管使用 {engine}，当前会话保持 {current} 引擎，后续由团队接管。",
+                "团队「{team}」的 Master 使用 {engine}，当前会话保持 {current} 引擎，后续由团队接管。",
                 &[
                     ("team", &team.name),
                     ("engine", manager.provider.label()),
@@ -2970,7 +2970,7 @@ fn render_plan_approval_card(
                                 .desired_rows(2)
                                 .desired_width(f32::INFINITY)
                                 .font(FontId::proportional(12.5))
-                                .hint_text(input::hint_text("说明需要主管如何修改方案…")),
+                                .hint_text(input::hint_text("说明需要 Master 如何修改方案…")),
                             false,
                         );
                     });
@@ -3545,7 +3545,7 @@ mod tests {
             "id": "should-be-cleared",
             "name": "极简团队",
             "members": [
-                { "name": "主管", "is_manager": true, "provider": "codex" }
+                { "name": "Master", "is_manager": true, "provider": "codex" }
             ]
         }"#;
         let bare_imported = TeamPreset::import_json(bare).unwrap();
@@ -3558,7 +3558,7 @@ mod tests {
         assert!(TeamPreset::import_json("not json").is_err());
         assert!(TeamPreset::import_json(r#"{"naro":"routing_group","version":1,"team":{"name":"x","members":[]}}"#).is_err());
         assert!(TeamPreset::import_json(r#"{"naro":"team","version":99,"team":{"name":"x","members":[{"name":"m","is_manager":true,"provider":"codex"}]}}"#).is_err());
-        assert!(TeamPreset::import_json(r#"{"name":"无主管","members":[{"name":"a","is_manager":false,"provider":"codex"}]}"#).is_err());
+        assert!(TeamPreset::import_json(r#"{"name":"无 Master","members":[{"name":"a","is_manager":false,"provider":"codex"}]}"#).is_err());
         assert!(TeamPreset::import_json(r#"{"name":"重复ID","members":[{"id":"dup","name":"a","is_manager":true,"provider":"codex"},{"id":"dup","name":"b","is_manager":false,"provider":"claude"}]}"#).is_err());
     }
 

@@ -563,6 +563,8 @@ impl Desktop {
             snapshot.and_then(|snapshot| snapshot.active_permission_mode.as_ref()),
         );
         self.paint_agent_inspection(ctx);
+        // 任务交付详情（由实时架构图的任务卡片点击打开）。
+        self.paint_task_detail_modal(ctx);
         self.devices(ctx);
         self.settings(ctx);
         self.privacy_modal(ctx);
@@ -798,11 +800,21 @@ impl Desktop {
         } else {
             let welcome_offset = (ui.available_height() * 0.375 - 51.).max(0.);
             let reset_scroll = std::mem::take(&mut self.view.reset_chat_scroll);
+            // 定位任务轮次的那一帧必须关掉「跟随最新」，否则 scroll_to_rect
+            // 会被 stick_to_bottom 立刻拉回底部。
+            let locating_task = match &self.team_workspace.focused {
+                TeamTabId::Member(id) => self
+                    .team_workspace
+                    .members
+                    .get(id)
+                    .is_some_and(|member| member.pending_scroll_task.is_some()),
+                _ => false,
+            };
             let _chat = show_chat_scroll(
                 ui,
                 self.epoch,
                 reset_scroll,
-                !empty || !self.view.outgoing.is_empty(),
+                (!empty || !self.view.outgoing.is_empty()) && !locating_task,
                 |ui| {
                     if empty {
                         ui.add_space(welcome_offset);

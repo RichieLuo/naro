@@ -346,7 +346,7 @@ fn team_fixture(id: &str, name: &str) -> TeamPreset {
         default_workspace_policy: WorkspacePolicy::Shared,
         watchdog_timeout_secs: 300,
         members: vec![
-            team_member("lead", "架构主管", true),
+            team_member("lead", "架构 Master", true),
             team_member("frontend", "前端开发", false),
         ],
         created_at: 0,
@@ -388,7 +388,7 @@ fn team_crud_preserves_created_at_and_cascades_delete() {
     let mut updated = saved.clone();
     updated.name = "研发团队（改）".to_owned();
     updated.members = vec![
-        team_member("lead", "架构主管", true),
+        team_member("lead", "架构 Master", true),
         team_member("backend", "后端开发", false),
         team_member("frontend", "前端开发", false),
     ];
@@ -423,7 +423,7 @@ fn team_validation_rejects_bad_input_and_autofills_member_ids() {
     // Zero managers.
     let mut no_manager = team_fixture("", "团队");
     no_manager.members = vec![team_member("lead", "成员", false)];
-    assert!(orch.save_team(no_manager).unwrap_err().contains("主管"));
+    assert!(orch.save_team(no_manager).unwrap_err().contains("Master"));
 
     // Multiple managers.
     let mut two_managers = team_fixture("", "团队");
@@ -431,7 +431,7 @@ fn team_validation_rejects_bad_input_and_autofills_member_ids() {
         team_member("a", "甲", true),
         team_member("b", "乙", true),
     ];
-    assert!(orch.save_team(two_managers).unwrap_err().contains("主管"));
+    assert!(orch.save_team(two_managers).unwrap_err().contains("Master"));
 
     // Duplicate member id.
     let mut dup = team_fixture("", "团队");
@@ -444,7 +444,7 @@ fn team_validation_rejects_bad_input_and_autofills_member_ids() {
     // Empty member ids are auto-generated to distinct stable short IDs.
     let mut auto = team_fixture("", "团队");
     auto.members = vec![
-        team_member("", "架构主管", true),
+        team_member("", "架构 Master", true),
         team_member("", "前端开发", false),
     ];
     let saved = orch.save_team(auto).unwrap();
@@ -548,7 +548,7 @@ fn team_member_fast_mode_migrates_and_roundtrips() {
              INSERT INTO team_members(id, team_id, name, role_description, is_manager,
                                       provider, model, reasoning_effort, permission_mode,
                                       system_prompt, sort_order)
-             VALUES('lead', 'team-old', '架构主管', '', 1, 'codex', NULL, NULL, NULL, '', 0);",
+             VALUES('lead', 'team-old', '架构 Master', '', 1, 'codex', NULL, NULL, NULL, '', 0);",
         )
         .unwrap();
     }
@@ -762,7 +762,7 @@ fn team_roster_prompt_includes_manager_prompt_and_mode_rules() {
         members: vec![
             TeamMemberPreset {
                 id: "lead".into(),
-                name: "架构主管".into(),
+                name: "架构 Master".into(),
                 role_description: "统筹拆解与验收".into(),
                 is_manager: true,
                 provider: Provider::Claude,
@@ -770,7 +770,7 @@ fn team_roster_prompt_includes_manager_prompt_and_mode_rules() {
                 reasoning_effort: None,
                 fast_mode: None,
                 permission_mode: None,
-                system_prompt: "你是严苛的架构主管。".into(),
+                system_prompt: "你是严苛的架构 Master。".into(),
                 sort_order: 0,
             },
             TeamMemberPreset {
@@ -792,8 +792,8 @@ fn team_roster_prompt_includes_manager_prompt_and_mode_rules() {
     };
 
     let prompt = super::prompts::team_coordinator_instructions(&team, None, &[]);
-    assert!(prompt.contains("架构主管"));
-    assert!(prompt.contains("你是严苛的架构主管"));
+    assert!(prompt.contains("架构 Master"));
+    assert!(prompt.contains("你是严苛的架构 Master"));
     assert!(prompt.contains("frontend"));
     assert!(prompt.contains("前端开发"));
     assert!(prompt.contains("负责 UI"));
@@ -856,7 +856,7 @@ fn propose_plan_validates_member_task_key_and_cycles() {
             json!({"summary": "s", "items": [{"task_key": "t1", "member_id": "lead", "title": "t", "spec": "s"}]}),
         )
         .unwrap_err();
-    assert!(err.contains("主管"));
+    assert!(err.contains("Master"));
 
     // Duplicate task_key.
     let err = orch
@@ -1768,14 +1768,14 @@ fn end_to_end_team_collaboration_full_flow() {
         .save_team(TeamPreset {
             id: String::new(),
             name: "端到端全栈团队".into(),
-            description: "主管 + 前端 + 后端 + 测试".into(),
+            description: "Master + 前端 + 后端 + 测试".into(),
             dispatch_mode: DispatchMode::ConfirmBeforeDispatch,
             default_workspace_policy: WorkspacePolicy::Shared,
             watchdog_timeout_secs: 300,
             members: vec![
                 TeamMemberPreset {
                     id: "lead".into(),
-                    name: "架构主管".into(),
+                    name: "架构 Master".into(),
                     role_description: "统筹拆解与验收".into(),
                     is_manager: true,
                     provider: Provider::Claude,
@@ -1783,7 +1783,7 @@ fn end_to_end_team_collaboration_full_flow() {
                     reasoning_effort: None,
                     fast_mode: None,
                     permission_mode: None,
-                    system_prompt: "你是严苛的架构主管，先审后派。".into(),
+                    system_prompt: "你是严苛的架构 Master，先审后派。".into(),
                     sort_order: 0,
                 },
                 e2e_worker("frontend", "前端开发", Provider::Codex),
@@ -1811,8 +1811,8 @@ fn end_to_end_team_collaboration_full_flow() {
         .unwrap()
         .expect("bound session should resolve the team and inject coordinator tools");
     let instructions = req.helper_tools.as_ref().unwrap().instructions.clone();
-    assert!(instructions.contains("架构主管"));
-    assert!(instructions.contains("你是严苛的架构主管"));
+    assert!(instructions.contains("架构 Master"));
+    assert!(instructions.contains("你是严苛的架构 Master"));
     assert!(instructions.contains("前端开发"));
     assert!(instructions.contains("backend"));
     assert!(instructions.contains("测试工程师"));
@@ -2071,7 +2071,7 @@ fn live_run(status: &str) -> OrchestrationRun {
 fn live_team() -> TeamPreset {
     let mut team = team_fixture("team-live", "实时研发团队");
     team.members = vec![
-        team_member("lead", "架构主管", true),
+        team_member("lead", "架构 Master", true),
         team_member("frontend", "前端开发", false),
         team_member("backend", "后端开发", false),
         team_member("test", "测试", false),
@@ -2119,7 +2119,7 @@ fn live_org_planning_stage_has_no_roles() {
     let org = build_live_team_org(&live_run("active"), Some(&team), None, &[], &[]);
     assert_eq!(org.stage, "planning");
     assert!(org.roles.is_empty());
-    assert_eq!(org.manager.name, "架构主管");
+    assert_eq!(org.manager.name, "架构 Master");
     assert_eq!(org.manager.status, "planning");
     assert_eq!(org.manager.status_label, "需求沟通中");
     assert_eq!(org.team_name, "实时研发团队");
@@ -2133,7 +2133,7 @@ fn live_org_planning_stage_has_no_roles() {
     let planning = LiveTeamOrg::planning_only(&team, true);
     assert!(planning.roles.is_empty());
     assert_eq!(planning.stage, "planning");
-    assert_eq!(planning.manager.name, "架构主管");
+    assert_eq!(planning.manager.name, "架构 Master");
     assert_eq!(planning.manager.status_label, "需求沟通中");
     assert_eq!(LiveTeamOrg::planning_only(&team, false).manager.status_label, "等待开始");
     let mut empty_team = team_fixture("", "空团队");
@@ -2414,4 +2414,62 @@ fn live_org_fully_settled_run_projects_completed_stage_and_manager() {
         &[live_dispatch("d-fe", "t-fe", "frontend", "running", 1)],
     );
     assert_eq!(org.stage, "running");
+}
+
+#[test]
+fn live_org_task_projects_spec_and_files_modified() {
+    let team = live_team();
+
+    // TaskNode spec + the modified files of its bound WorkerDispatch.
+    let mut task = live_task("t-spec", "带说明的任务", "frontend", "dispatched", &[], 1);
+    task.spec = "实现前端页面".into();
+    let mut dispatch = live_dispatch("d-spec", "t-spec", "frontend", "running", 1);
+    dispatch.files_modified = vec!["src/a.rs".into(), "src/b.rs".into()];
+
+    // A task with no dispatch at all: spec survives, files stay empty.
+    let mut undispatcher = live_task("t-only", "仅 DAG 任务", "test", "ready", &[], 2);
+    undispatcher.spec = "仅 TaskNode 提供说明".into();
+
+    // An orphan dispatch with no TaskNode: its own spec/files feed the fallback card.
+    let mut orphan = live_dispatch("d-orphan", "t-orphan", "backend", "running", 3);
+    orphan.spec = "孤儿派发说明".into();
+    orphan.files_modified = vec!["src/orphan.rs".into()];
+
+    let org = build_live_team_org(
+        &live_run("active"),
+        Some(&team),
+        None,
+        &[task, undispatcher],
+        &[dispatch, orphan],
+    );
+    let cards: Vec<&LiveOrgTask> = org
+        .roles
+        .iter()
+        .flat_map(|role| role.tasks.iter())
+        .collect();
+
+    let bound = cards.iter().find(|t| t.task_id == "t-spec").unwrap();
+    assert_eq!(bound.spec.as_deref(), Some("实现前端页面"));
+    assert_eq!(bound.files_modified, vec!["src/a.rs", "src/b.rs"]);
+
+    let unbound = cards.iter().find(|t| t.task_id == "t-only").unwrap();
+    assert_eq!(unbound.spec.as_deref(), Some("仅 TaskNode 提供说明"));
+    assert!(unbound.files_modified.is_empty());
+
+    let orphan_card = cards.iter().find(|t| t.task_id == "t-orphan").unwrap();
+    assert_eq!(orphan_card.spec.as_deref(), Some("孤儿派发说明"));
+    assert_eq!(orphan_card.files_modified, vec!["src/orphan.rs"]);
+
+    // Old snapshots predating the two new fields still deserialize with defaults.
+    let old: LiveOrgTask = serde_json::from_value(json!({
+        "task_id": "t-old",
+        "title": "旧任务",
+        "status": "completed",
+        "deps_titles": ["前置"],
+        "result_summary": null,
+        "rework_count": 0
+    }))
+    .unwrap();
+    assert_eq!(old.spec, None);
+    assert!(old.files_modified.is_empty());
 }

@@ -268,7 +268,7 @@ impl Desktop {
             .and_then(|dispatch_id| self.team_workspace.members.get(dispatch_id))
             .map(|member| {
                 language.format(
-                    "对「{name}」发言 · 完成后自动汇报主管",
+                    "对「{name}」发言 · 完成后自动汇报 Master",
                     &[("name", member.member_name.as_str())],
                 )
             })
@@ -488,7 +488,7 @@ impl Desktop {
         };
         let label = language.format("对「{name}」", &[("name", name.as_str())]);
         let tooltip = language.format(
-            "正在对「{name}」发言 · 完成后自动汇报主管 · 点击切回主管",
+            "正在对「{name}」发言 · 完成后自动汇报 Master · 点击切回 Master",
             &[("name", name.as_str())],
         );
         let text_galley = ui.painter().layout_no_wrap(
