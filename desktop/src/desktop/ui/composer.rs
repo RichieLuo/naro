@@ -84,9 +84,6 @@ impl Desktop {
             } else {
                 self.view.run.is_some()
             };
-            if let Some(dispatch_id) = member_focused.as_deref() {
-                self.member_composer_hint(ui, dispatch_id);
-            }
             if self.view.editing_withdrawn || !self.view.other_drafts.is_empty() {
                 ui.horizontal(|ui| {
                     if self.view.editing_withdrawn {
@@ -117,7 +114,13 @@ impl Desktop {
                 form.open = true;
             }
             self.draft_attachments(ui);
-            self.compose_editor(ui, editor_id, editor_max_height, keyboard_enabled);
+            self.compose_editor(
+                ui,
+                editor_id,
+                editor_max_height,
+                keyboard_enabled,
+                member_focused.as_deref(),
+            );
             ui.allocate_ui_with_layout(
                 vec2(ui.available_width(), 34.),
                 Layout::left_to_right(Align::Center),
@@ -137,6 +140,8 @@ impl Desktop {
                         }
                         if let Some(dispatch_id) = member_focused.as_deref() {
                             self.member_permission_settings(ui, dispatch_id);
+                            ui.add_space(4.);
+                            self.member_composer_chip(ui, dispatch_id);
                         } else {
                             self.permission_settings(ui, busy);
                         }
@@ -245,6 +250,7 @@ impl Desktop {
         id: egui::Id,
         max_height: f32,
         keyboard_enabled: bool,
+        member_focused: Option<&str>,
     ) {
         let palette = Palette::of(ui);
         let language = Language::in_ui(ui);
@@ -258,9 +264,18 @@ impl Desktop {
         } else {
             None
         };
+        let hint = member_focused
+            .and_then(|dispatch_id| self.team_workspace.members.get(dispatch_id))
+            .map(|member| {
+                language.format(
+                    "对「{name}」发言 · 完成后自动汇报主管",
+                    &[("name", member.member_name.as_str())],
+                )
+            })
+            .unwrap_or_else(|| language.text("输入消息…").to_owned());
         let previous_len = self.view.draft.len();
         let editor = TextEdit::multiline(&mut self.view.draft)
-            .hint_text(input::hint_text(language.text("输入消息…")))
+            .hint_text(input::hint_text(hint))
             .text_color(palette.composer_text)
             .desired_rows(COMPOSER_MIN_EDITOR_ROWS)
             .desired_width(f32::INFINITY)
@@ -460,38 +475,82 @@ impl Desktop {
         }
     }
 
-    fn member_composer_hint(&mut self, ui: &mut Ui, dispatch_id: &str) {
+    fn member_composer_chip(&mut self, ui: &mut Ui, dispatch_id: &str) {
         let palette = Palette::of(ui);
         let language = Language::in_ui(ui);
-        let Some(name) = self
+        let Some((provider, name)) = self
             .team_workspace
             .members
             .get(dispatch_id)
-            .map(|member| member.member_name.clone())
+            .map(|member| (member.provider, member.member_name.clone()))
         else {
             return;
         };
-        let mut back = false;
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(language.format(
-                    "正在对「{name}」发言 · 完成后自动汇报主管",
-                    &[("name", &name)],
-                ))
-                .size(11.5)
-                .color(palette.muted),
+        let label = language.format("对「{name}」", &[("name", name.as_str())]);
+        let tooltip = language.format(
+            "正在对「{name}」发言 · 完成后自动汇报主管 · 点击切回主管",
+            &[("name", name.as_str())],
+        );
+        let text_galley = ui.painter().layout_no_wrap(
+            label.clone(),
+            FontId::proportional(12.),
+            palette.ink,
+        );
+        let close_galley = ui.painter().layout_no_wrap(
+            "×".to_owned(),
+            FontId::proportional(13.),
+            palette.muted,
+        );
+        let text_w = text_galley.size().x;
+        let close_w = close_galley.size().x;
+        let logo_w = 14.;
+        let gap = 5.;
+        let pad_x = 9.;
+        let width = pad_x + logo_w + gap + text_w + gap + close_w + pad_x;
+        let (rect, response) = ui.allocate_exact_size(vec2(width, 26.), egui::Sense::click());
+        response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, &tooltip));
+        if ui.is_rect_visible(rect) {
+            let hovered = response.hovered() || response.has_focus();
+            let fill = if hovered {
+                palette.accent_soft
+            } else {
+                palette.tint
+            };
+            ui.painter().rect(
+                rect,
+                8.,
+                fill,
+                Stroke::new(1., palette.tint_line),
+                StrokeKind::Inside,
             );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.add(Button::new(language.text("切回主管")).small()).clicked() {
-                    back = true;
-                }
-            });
-        });
-        if back {
+            let mut x = rect.left() + pad_x;
+            let logo_rect = Rect::from_center_size(
+                egui::pos2(x + logo_w * 0.5, rect.center().y),
+                vec2(logo_w, logo_w),
+            );
+            paint_provider_logo(ui, provider, logo_rect);
+            x += logo_w + gap;
+            ui.painter().galley(
+                egui::pos2(x, rect.center().y - text_galley.size().y * 0.5),
+                text_galley,
+                palette.ink,
+            );
+            x += text_w + gap;
+            let close_color = if hovered { palette.ink } else { palette.muted };
+            ui.painter().galley(
+                egui::pos2(x, rect.center().y - close_galley.size().y * 0.5 - 0.5),
+                close_galley,
+                close_color,
+            );
+        }
+        if response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(tooltip)
+            .clicked()
+        {
             self.team_workspace.focus(TeamTabId::Manager);
             ui.ctx().request_repaint();
         }
-        ui.add_space(2.);
     }
 
     pub(super) fn compose_member_send(
@@ -748,7 +807,9 @@ impl Desktop {
                 show_effort_text: self.show_effort_text,
             },
         }
-        .show_with_footer(ui, &mut routing_dropdown_open, |ui, dropdown_open| {
+        .show_with_footer(ui, &mut routing_dropdown_open, |_ui, _dropdown_open| {
+            // 会话模型面板中的路由组入口暂时屏蔽
+            /*
             ui.add_space(6.);
             ui.separator();
             ui.add_space(4.);
@@ -774,6 +835,7 @@ impl Desktop {
                 self.view.routing_mode,
                 self.view.routing_group_id.as_deref(),
             );
+            */
         });
         ui.data_mut(|d| d.insert_temp(routing_dropdown_id, routing_dropdown_open));
         let routing_dropdown_opened =

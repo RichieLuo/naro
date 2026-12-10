@@ -7,6 +7,7 @@ use emath::GuiRounding as _;
 use crate::{
     Context, CursorIcon, Id, NumExt as _, Pos2, Rangef, Rect, Response, Sense, Ui, UiBuilder,
     UiKind, UiStackInfo, Vec2, Vec2b, emath, epaint, lerp, pass_state, pos2, remap, remap_clamp,
+    text_selection::LabelSelectionState,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -986,8 +987,19 @@ impl ScrollArea {
         let mut prepared = self.begin(ui);
         let id = prepared.id;
         let inner_rect = prepared.inner_rect;
+        let reached_secondary_before = ui
+            .ctx()
+            .plugin::<LabelSelectionState>()
+            .lock()
+            .has_reached_secondary();
         let inner = add_contents(&mut prepared.content_ui, prepared.viewport);
-        let (content_size, state) = prepared.end(ui);
+        let selection_in_content = !reached_secondary_before
+            && ui
+                .ctx()
+                .plugin::<LabelSelectionState>()
+                .lock()
+                .has_reached_secondary();
+        let (content_size, state) = prepared.end(ui, selection_in_content);
         ScrollAreaOutput {
             inner,
             id,
@@ -1000,7 +1012,7 @@ impl ScrollArea {
 
 impl Prepared {
     /// Returns content size and state
-    fn end(self, ui: &mut Ui) -> (Vec2, State) {
+    fn end(self, ui: &mut Ui, selection_in_content: bool) -> (Vec2, State) {
         let Self {
             id,
             mut state,
@@ -1139,8 +1151,15 @@ impl Prepared {
             .as_ref()
             .is_some_and(|r| r.dragged());
 
+        let is_dragging_label_selection = selection_in_content
+            && ui
+                .ctx()
+                .plugin::<LabelSelectionState>()
+                .lock()
+                .is_dragging();
+
         let is_hovering_outer_rect = ui.rect_contains_pointer(outer_rect)
-            && ui.ctx().dragged_id().is_none()
+            && (ui.ctx().dragged_id().is_none() || is_dragging_label_selection)
             || is_dragging_background;
 
         if scroll_source.mouse_wheel && ui.is_enabled() && is_hovering_outer_rect {
@@ -1176,6 +1195,43 @@ impl Prepared {
 
                         state.scroll_stuck_to_end[d] = false;
                         state.offset_target[d] = None;
+                    }
+                }
+            }
+        }
+
+        // Naro patch: auto-scroll when dragging a label text selection past the viewport edges.
+        if is_dragging_label_selection && ui.is_enabled() {
+            let plugin = ui.ctx().plugin::<LabelSelectionState>();
+            let mut selection_state = plugin.lock();
+            if selection_state.is_dragging()
+                && selection_state.selection_layer_id() == Some(content_ui.layer_id())
+                && let Some(pointer_pos) = ui.ctx().pointer_interact_pos()
+            {
+                let viewport = inner_rect.intersect(ui.clip_rect());
+                let dt = ui.input(|i| i.stable_dt).clamp(1.0 / 240.0, 0.05);
+                for d in 0..2 {
+                    if !direction_enabled[d]
+                        || max_offset[d] <= 0.0
+                        || selection_state.drag_auto_scrolled(d)
+                    {
+                        continue;
+                    }
+                    let overshoot = if pointer_pos[d] < viewport.min[d] && state.offset[d] > 0.0 {
+                        -(viewport.min[d] - pointer_pos[d])
+                    } else if pointer_pos[d] > viewport.max[d] && state.offset[d] < max_offset[d] {
+                        pointer_pos[d] - viewport.max[d]
+                    } else {
+                        0.0
+                    };
+                    if overshoot != 0.0 {
+                        let speed = (240.0 + overshoot.abs() * 10.0).clamp(240.0, 1800.0);
+                        state.offset[d] = (state.offset[d] + overshoot.signum() * speed * dt)
+                            .clamp(0.0, max_offset[d]);
+                        state.scroll_stuck_to_end[d] = false;
+                        state.offset_target[d] = None;
+                        selection_state.mark_drag_auto_scrolled(d);
+                        ui.ctx().request_repaint();
                     }
                 }
             }

@@ -14,7 +14,8 @@ const conversations = [
   {id: "antigravity", title: "Antigravity conversation", last_provider: "antigravity"},
   {id: "grok", title: "Grok Build conversation", last_provider: "grok"},
   {id: "deepseek", title: "DeepSeek Harness conversation", last_provider: "deepseek"},
-  {id: "linked", title: "Multiple providers", last_provider: "claude", linked_providers: ["claude", "codex", "antigravity", "grok", "deepseek", "claude"], updated_at: 1733270400},
+  {id: "muse", title: "Muse Code conversation", last_provider: "muse"},
+  {id: "linked", title: "Multiple providers", last_provider: "claude", linked_providers: ["claude", "codex", "antigravity", "grok", "deepseek", "muse", "claude"], updated_at: 1733270400},
 ].map(session => ({...session, project_id: "project", cwd: "/workspace"}));
 const server = createServer(async (req, res) => {
   const pathname = new URL(req.url, "http://localhost").pathname;
@@ -50,7 +51,7 @@ try {
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
     await page.goto(origin);
-    const providers = ["codex", "claude", "antigravity", "grok", "deepseek"];
+    const providers = ["codex", "claude", "antigravity", "grok", "deepseek", "muse"];
     async function checkMarks(scope, expected) {
       const logos = scope.locator("img.provider-logo");
       await logos.first().waitFor();
@@ -67,7 +68,7 @@ try {
         items.map(item => item.textContent.trim())
       );
       assert.deepEqual(names, expected.map(id => ({
-        codex: "Codex", claude: "Claude Code", antigravity: "Antigravity", grok: "Grok Build", deepseek: "DeepSeek Harness",
+        codex: "Codex", claude: "Claude Code", antigravity: "Antigravity", grok: "Grok Build", deepseek: "DeepSeek Harness", muse: "Muse Code",
       }[id])));
     }
     const greetings = [
@@ -104,8 +105,8 @@ try {
     const engineOptions = page.locator("#conversation-model-choice-engine-options");
     await checkMarks(engineTrigger, ["codex"]);
     await checkEngineDropdown(engineTrigger, engineOptions, providers);
-    await engineOptions.getByRole("option", {name: "DeepSeek Harness", exact: true}).click();
-    await checkMarks(engineTrigger, ["deepseek"]);
+    await engineOptions.getByRole("option", {name: "Muse Code", exact: true}).click();
+    await checkMarks(engineTrigger, ["muse"]);
     const conversationModel = page.locator("#conversation-model-choice");
     await conversationModel.getByText("Logo model").waitFor();
     await conversationModel.click();
@@ -121,7 +122,7 @@ try {
     await page.locator("#compose-action").click();
     const submitted = (await outgoing).postDataJSON();
     assert.equal(submitted.prompt, "Keep this draft");
-    assert.equal(submitted.provider, "deepseek");
+    assert.equal(submitted.provider, "muse");
     assert.equal(submitted.cwd, "/workspace");
     assert.equal(submitted.project_id, "project");
     if (width === 390) await page.locator("#open-drawer").click();
@@ -134,7 +135,7 @@ try {
       assert.equal(await item.locator(".session-date").count(), session.updated_at ? 1 : 0);
       for (const provider of expected) {
         const logo = item.locator(`img[data-provider="${provider}"]`);
-        const label = {codex: "Codex", claude: "Claude Code", antigravity: "Antigravity", grok: "Grok Build", deepseek: "DeepSeek Harness"}[provider];
+        const label = {codex: "Codex", claude: "Claude Code", antigravity: "Antigravity", grok: "Grok Build", deepseek: "DeepSeek Harness", muse: "Muse Code"}[provider];
         assert.equal(await logo.getAttribute("title"), label);
         assert.ok((await item.getAttribute("aria-label")).includes(label));
         await logo.evaluate(image => image.decode());
@@ -145,7 +146,7 @@ try {
         const titleBounds = await item.locator("strong").boundingBox();
         assert.ok(bounds.y > titleBounds.y + titleBounds.height, "Logo occupies the subtitle line");
       }
-      assert.ok(!(await item.locator(".session-subtitle").textContent()).match(/Claude|Codex|Antigravity|Grok|DeepSeek/));
+      assert.ok(!(await item.locator(".session-subtitle").textContent()).match(/Claude|Codex|Antigravity|Grok|DeepSeek|Muse/));
     }
     const attention = page.locator("#attention-list .session");
     await attention.locator('img[data-provider="claude"]').waitFor();
@@ -159,7 +160,7 @@ try {
     assert.equal(await options.getByRole("option", {name: "自动选择"}).locator(".provider-logo").count(), 0);
     await defaultEngine.press("End");
     await defaultEngine.press("Enter");
-    await checkMarks(defaultEngine, ["deepseek"]);
+    await checkMarks(defaultEngine, ["muse"]);
     await page.locator("#default-session-model").click();
     const defaultEngineTrigger = page.locator("#default-session-model-choice-engine");
     const defaultEngineOptions = page.locator("#default-session-model-choice-engine-options");
@@ -187,7 +188,7 @@ try {
       if (!navigator.serviceWorker.controller) await new Promise(resolve => navigator.serviceWorker.addEventListener("controllerchange", resolve, {once: true}));
     });
     await page.context().setOffline(true);
-    for (const logo of ["claude", "openai", "antigravity", "grok", "deepseek"]) {
+    for (const logo of ["claude", "openai", "antigravity", "grok", "deepseek", "muse"]) {
       assert.equal(await page.evaluate(async logo => (await fetch(`/providers/${logo}.png`)).ok, logo), true);
     }
     await page.context().setOffline(false);

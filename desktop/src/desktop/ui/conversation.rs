@@ -185,14 +185,7 @@ impl Desktop {
         }
         self.render_outgoing(ui, &models);
         if self.view.run.is_some() && self.view.snapshot.is_none() {
-            ui.horizontal(|ui| {
-                run_indicator::show(ui, 14.);
-                ui.label(
-                    RichText::new(language.text("正在回复"))
-                        .color(palette.muted)
-                        .size(13.),
-                );
-            });
+            render_run_activity(ui, language, palette, true, Some("正在回复"), None);
         }
         // Smart Teams / Orchestration dock hidden in this version.
         if self.view.preview_model_change
@@ -455,27 +448,14 @@ impl Desktop {
             Status::Stopped => Some("已停止"),
             _ => None,
         };
-        if activity.is_some() || snapshot.turn_elapsed_ms.is_some() {
-            ui.horizontal_wrapped(|ui| {
-                if running {
-                    run_indicator::show(ui, 14.);
-                }
-                if let Some(activity) = activity {
-                    ui.label(
-                        RichText::new(language.text(activity))
-                            .color(palette.muted)
-                            .size(13.),
-                    );
-                }
-                if let Some(elapsed_ms) = snapshot.turn_elapsed_ms {
-                    ui.label(
-                        RichText::new(language.elapsed(elapsed_ms / 1000, running))
-                            .color(palette.muted)
-                            .size(13.),
-                    );
-                }
-            });
-        }
+        render_run_activity(
+            ui,
+            language,
+            palette,
+            running,
+            activity,
+            snapshot.turn_elapsed_ms,
+        );
         if !initial_delivery_unconfirmed(snapshot)
             && let Some(error) = &snapshot.error
         {
@@ -727,27 +707,14 @@ impl Desktop {
             Status::Stopped => Some("已停止"),
             _ => None,
         };
-        if activity.is_some() || snapshot.turn_elapsed_ms.is_some() {
-            ui.horizontal_wrapped(|ui| {
-                if running {
-                    run_indicator::show(ui, 14.);
-                }
-                if let Some(activity) = activity {
-                    ui.label(
-                        RichText::new(language.text(activity))
-                            .color(palette.muted)
-                            .size(13.),
-                    );
-                }
-                if let Some(elapsed_ms) = snapshot.turn_elapsed_ms {
-                    ui.label(
-                        RichText::new(language.elapsed(elapsed_ms / 1000, running))
-                            .color(palette.muted)
-                            .size(13.),
-                    );
-                }
-            });
-        }
+        render_run_activity(
+            ui,
+            language,
+            palette,
+            running,
+            activity,
+            snapshot.turn_elapsed_ms,
+        );
         if !initial_delivery_unconfirmed(snapshot)
             && let Some(error) = &snapshot.error
         {
@@ -1640,29 +1607,33 @@ pub(super) fn render_prompt_with_delivery(
             });
             (text_width.max(status_width).ceil() + 1.).min(max_width)
         });
-        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-            ui.allocate_ui_with_layout(
-                vec2(width + padding.sum().x, 0.),
-                Layout::top_down(Align::Min),
-                |ui| {
-                    egui::Frame::new()
-                        .fill(palette.soft)
-                        .inner_margin(padding)
-                        .corner_radius(13)
-                        .show(ui, |ui| {
-                            ui.set_width(width);
-                            if !display.is_empty() {
-                                ui.add(Label::new(display).wrap().selectable(true));
-                            }
-                            if let Some((text, color)) = notice {
-                                ui.add(
-                                    Label::new(RichText::new(text).font(status_font).color(color))
-                                        .wrap(),
-                                );
-                            }
-                        });
-                },
-            );
+        // Pure streaming right-alignment: reserve the leftover width on the left
+        // and let the frame lay itself out top-down. Unlike an
+        // `allocate_ui_with_layout(..., 0.)` wrapper this always allocates the
+        // bubble's real height, so multi-line prompts never overlap the next row
+        // or poke outside a narrow split pane.
+        let avail_w = ui.available_width().max(1.);
+        let bubble_outer_w = (width + padding.sum().x).min(avail_w);
+        let inner_w = (bubble_outer_w - padding.sum().x).max(1.);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.;
+            ui.add_space((avail_w - bubble_outer_w).max(0.));
+            egui::Frame::new()
+                .fill(palette.soft)
+                .inner_margin(padding)
+                .corner_radius(13)
+                .show(ui, |ui| {
+                    ui.set_width(inner_w);
+                    if !display.is_empty() {
+                        ui.add(Label::new(display).wrap().selectable(true));
+                    }
+                    if let Some((text, color)) = notice {
+                        ui.add(
+                            Label::new(RichText::new(text).font(status_font).color(color))
+                                .wrap(),
+                        );
+                    }
+                });
         });
     }
     if display.is_empty() && !sending && !editable && !retryable {
@@ -3302,6 +3273,53 @@ pub(super) fn layout_single_line(
     ui.painter().layout_job(job)
 }
 
+fn single_line_activity(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn render_run_activity(
+    ui: &mut Ui,
+    language: Language,
+    palette: Palette,
+    running: bool,
+    activity: Option<&str>,
+    elapsed_ms: Option<u64>,
+) {
+    if !running && activity.is_none() && elapsed_ms.is_none() {
+        return;
+    }
+    ui.horizontal_top(|ui| {
+        if running {
+            ui.vertical(|ui| {
+                ui.add_space(2.);
+                run_indicator::show(ui, 14.);
+            });
+        }
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 3.;
+            if let Some(activity) = activity {
+                let text = single_line_activity(&language.text(activity));
+                let response = ui.add(
+                    Label::new(RichText::new(&text).color(palette.muted).size(13.)).truncate(),
+                );
+                if response.hovered() && !text.is_empty() {
+                    response.on_hover_text(text);
+                }
+            }
+            if let Some(elapsed_ms) = elapsed_ms {
+                ui.add(
+                    Label::new(
+                        RichText::new(language.elapsed(elapsed_ms / 1000, running))
+                            .color(palette.muted)
+                            .size(13.),
+                    )
+                    .truncate(),
+                );
+            }
+        });
+    });
+}
+
 #[cfg(test)]
 mod routing_flow_tests {
     use super::*;
@@ -3434,5 +3452,64 @@ mod routing_flow_tests {
         let _ = render(vec![click(true)], false);
         let _ = render(vec![click(false)], false);
         assert!(contains(&render(vec![], false), "FIRST_RESULT"));
+    }
+
+    #[test]
+    fn run_activity_truncates_to_one_line_and_places_elapsed_on_second_line() {
+        let ctx = egui::Context::default();
+        let long_activity = "Antigravity · curl.exe -sSL --max-time 10 \"https://raw.githubusercontent.com/lobehub/lobe-icons/master/packages/static-png/light/antigravity.png\"\nsecond line detail";
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(420., 240.))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_max_width(360.);
+                    let palette = Palette::of(ui);
+                    render_run_activity(
+                        ui,
+                        Language::Chinese,
+                        palette,
+                        true,
+                        Some(long_activity),
+                        Some(287_000),
+                    );
+                });
+            },
+        );
+        let texts: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some((text.pos, text.galley.clone())),
+                _ => None,
+            })
+            .collect();
+        let (activity_pos, activity_galley) = texts
+            .iter()
+            .find(|(_, galley)| galley.text().contains("curl.exe"))
+            .expect("activity label");
+        let (elapsed_pos, elapsed_galley) = texts
+            .iter()
+            .find(|(_, galley)| galley.text().contains("4 分钟 47 秒"))
+            .expect("elapsed label");
+        assert_eq!(
+            activity_galley.rows.len(),
+            1,
+            "activity text must stay on a single line without wrapping"
+        );
+        assert!(
+            activity_galley.size().x <= 360.,
+            "truncated activity width {} should stay within container width",
+            activity_galley.size().x
+        );
+        assert_eq!(elapsed_galley.rows.len(), 1);
+        assert!(
+            elapsed_pos.y > activity_pos.y + 10.,
+            "elapsed time (y={}) should render on the second line below activity (y={})",
+            elapsed_pos.y,
+            activity_pos.y
+        );
     }
 }

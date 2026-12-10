@@ -9,6 +9,7 @@ fn provider_label(p: Provider) -> &'static str {
         Provider::Antigravity => "antigravity (Antigravity)",
         Provider::Grok => "grok (Grok Build)",
         Provider::DeepSeek => "deepseek (DeepSeek Harness)",
+        Provider::Muse => "muse (Muse Code)",
     }
 }
 
@@ -27,6 +28,7 @@ pub fn coordinator_instructions(
             Provider::Antigravity => "antigravity (Antigravity)",
             Provider::Grok => "grok (Grok Build)",
             Provider::DeepSeek => "deepseek (DeepSeek Harness)",
+            Provider::Muse => "muse (Muse Code)",
         })
         .collect();
     let default_engine = match current_provider {
@@ -35,6 +37,7 @@ pub fn coordinator_instructions(
         Provider::Antigravity => "antigravity",
         Provider::Grok => "grok",
         Provider::DeepSeek => "deepseek",
+        Provider::Muse => "muse",
     };
 
     format!(
@@ -66,7 +69,7 @@ Available engines on this machine: {} (default if omitted: `{}`).
 - A worker reporting `outcome: "succeeded"` with findings (e.g. failing tests or review bugs) is a completed result, not a failed dispatch.
 - When all workers settle, synthesize per-task outcomes, key evidence, modified files (and worktree branches if any), and open blockers concisely for the user."#,
         if engines.is_empty() {
-            "claude, codex, antigravity, grok".to_owned()
+            "claude, codex, antigravity, grok, muse".to_owned()
         } else {
             engines.join(", ")
         },

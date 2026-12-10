@@ -20,7 +20,7 @@ pub fn coordinator_tool_definitions() -> Value {
                 "properties": {
                     "spec": {"type":"string","minLength":1,"description":"Self-contained task instructions (goal, scope, constraints, verification evidence). Optional if task_id is provided."},
                     "title": {"type":"string","description":"Short 3-8 word label shown in the Worker Dock UI."},
-                    "agent": {"type":"string","enum":["claude","codex","antigravity","grok","deepseek"],"description":"Engine to run the worker on (defaults to your own engine)."},
+                    "agent": {"type":"string","enum":["claude","codex","antigravity","grok","deepseek","muse"],"description":"Engine to run the worker on (defaults to your own engine)."},
                     "model": {"type":"string","description":"Optional specific model ID."},
                     "reasoning_effort": {"type":"string","description":"Optional reasoning effort level."},
                     "permission_mode": {"type":"string","description":"Optional permission mode."},

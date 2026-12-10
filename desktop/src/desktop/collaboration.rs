@@ -697,9 +697,15 @@ impl Collaborations {
     /// Aggregated live/attention status for the team main session row.
     pub fn team_run_summary(&self, provider: Provider, conv_id: &str) -> Option<TeamRunSummary> {
         let snapshot = self.run_for_conversation(provider, conv_id)?;
-        let any_live = snapshot.run.status == "active"
+        // A team is "running" only while its coordinator turn or a worker is
+        // actually live — `run.status == "active"` alone is not enough, since a
+        // finished-but-not-yet-reaped run would keep the sidebar spinning.
+        let any_live = snapshot.run.coordinator_run_id.is_some()
             || snapshot.dispatches.iter().any(|d| d.is_live());
-        let needs_attention = snapshot.pending_plan.is_some()
+        let needs_attention = snapshot
+            .pending_plan
+            .as_ref()
+            .is_some_and(|plan| plan.status == "pending")
             || snapshot.dispatches.iter().any(|d| d.needs_attention());
         let team_name = snapshot
             .team
@@ -736,7 +742,7 @@ pub(super) fn is_access_denied(error: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::orchestration::OrchestrationRun;
+    use crate::orchestration::{DispatchPlan, OrchestrationRun};
 
     fn dispatch(
         id: &str,
@@ -910,5 +916,64 @@ mod tests {
 
         // Plain conversation has no team run summary at all.
         assert!(collaborations.team_run_summary(Provider::Codex, "ordinary").is_none());
+    }
+
+    #[test]
+    fn team_run_summary_is_idle_without_a_live_turn_or_dispatch() {
+        let mut collaborations = Collaborations::default();
+        let mut snap = snapshot(
+            vec![dispatch(
+                "d1",
+                Some("conv-1"),
+                Some("run-1"),
+                "completed",
+                false,
+            )],
+            Some("finished-team"),
+            // Even a stale `active` status must not keep the sidebar spinning.
+            "active",
+        );
+        snap.run.coordinator_run_id = None;
+        collaborations.runs = vec![Arc::new(snap)];
+        let summary = collaborations.team_run_summary(Provider::Codex, "main").unwrap();
+        assert!(!summary.any_live);
+        assert!(!summary.needs_attention);
+
+        // A live coordinator turn is enough to mark the team as running again.
+        let mut live = (*collaborations.runs[0]).clone();
+        live.run.coordinator_run_id = Some("coord-run".into());
+        collaborations.runs = vec![Arc::new(live)];
+        assert!(collaborations.team_run_summary(Provider::Codex, "main").unwrap().any_live);
+    }
+
+    #[test]
+    fn team_run_summary_shows_attention_for_a_pending_plan_without_live_work() {
+        let mut snap = snapshot(
+            vec![dispatch(
+                "d1",
+                Some("conv-1"),
+                Some("run-1"),
+                "completed",
+                false,
+            )],
+            Some("team"),
+            "active",
+        );
+        snap.pending_plan = Some(DispatchPlan {
+            id: "plan-1".into(),
+            run_id: snap.run.id.clone(),
+            team_id: "team".into(),
+            summary: String::new(),
+            items: Vec::new(),
+            status: "pending".into(),
+            feedback: None,
+            created_at: 0,
+            updated_at: 0,
+        });
+        let mut collaborations = Collaborations::default();
+        collaborations.runs = vec![Arc::new(snap)];
+        let summary = collaborations.team_run_summary(Provider::Codex, "main").unwrap();
+        assert!(!summary.any_live, "waiting for approval is not live work");
+        assert!(summary.needs_attention, "pending plan needs an amber reminder");
     }
 }

@@ -589,22 +589,37 @@ internal fun ChatRunStatus(
         }
         if (active || baseElapsed >= 0 || snapshot.s("status") == "stopped")
             Row(
-                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.Top,
                 horizontalArrangement = Arrangement.spacedBy(7.dp),
             ) {
-                if (active) NaroRunIndicator(size = 14.dp)
-                ChatLabel(
-                    if (active) tr(snapshot.s("activity").ifBlank { "正在回复" })
-                    else if (snapshot.s("status") == "stopped") tr("已停止") else tr("已完成"),
-                    13,
-                    color = p.muted,
-                )
-                if (baseElapsed >= 0)
+                if (active) {
+                    Box(Modifier.padding(top = 2.dp)) {
+                        NaroRunIndicator(size = 14.dp)
+                    }
+                }
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    val activityText = (
+                        if (active) tr(snapshot.s("activity").ifBlank { "正在回复" })
+                        else if (snapshot.s("status") == "stopped") tr("已停止") else tr("已完成")
+                    ).replace(Regex("\\s+"), " ").trim()
                     ChatLabel(
-                        "${sec/60}:${(sec%60).toString().padStart(2,'0')}",
-                        12,
+                        activityText,
+                        13,
                         color = p.muted,
+                        lines = 1,
                     )
+                    if (baseElapsed >= 0)
+                        ChatLabel(
+                            "${sec/60}:${(sec%60).toString().padStart(2,'0')}",
+                            12,
+                            color = p.muted,
+                            lines = 1,
+                        )
+                }
             }
         if (error.isNotBlank()) SelectionContainer { ChatLabel(tr(error), 13, color = p.danger) }
         snapshot.optJSONObject("approval")?.let { approval ->

@@ -67,3 +67,17 @@ fn forwarded_shim_rejects_unknown_layout() {
     write(&shim, "@echo off\r\nrem no node runtime or script here\r\n");
     assert!(forwarded_shim_command(Provider::DeepSeek, &shim, &bin, OsStr::new("")).is_none());
 }
+
+#[test]
+fn muse_cmd_resolves_native_binary_from_version_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let dir = directory.path();
+    let shim = dir.join("muse.cmd");
+    let exe = dir.join("muse-bin-1.4.28-R10562.1.exe");
+    write(&shim, "@echo off\r\n");
+    write(&exe, "fixture muse");
+    write(&dir.join(".muse-version"), "1.4.28-R10562.1\n");
+
+    let command = command_for_executable(Provider::Muse, shim, OsString::new()).unwrap();
+    assert_eq!(command.get_program(), exe.as_os_str());
+}

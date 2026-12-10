@@ -286,6 +286,7 @@ fn roots(provider: Provider) -> Vec<PathBuf> {
         Provider::Claude => super::claude::projects().into_iter().collect(),
         Provider::Grok => vec![super::grok::home().join("sessions")],
         Provider::DeepSeek => vec![super::deepseek::sessions_root()],
+        Provider::Muse => Vec::new(),
         Provider::Antigravity => std::env::var_os("ANTIGRAVITY_DATA_DIR")
             .filter(|path| !path.is_empty())
             .map(|path| vec![PathBuf::from(path).join("conversations")])
@@ -350,7 +351,7 @@ impl Discover {
                 Provider::Claude => extension == Some("jsonl"),
                 Provider::Antigravity => matches!(extension, Some("db" | "pb")),
                 Provider::Grok => entry.file_name() == "updates.jsonl",
-                Provider::DeepSeek => false,
+                Provider::DeepSeek | Provider::Muse => false,
             };
             if kind.is_file() && accepted {
                 self.add_file(path);

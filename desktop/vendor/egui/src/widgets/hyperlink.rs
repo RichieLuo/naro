@@ -43,6 +43,8 @@ impl Widget for Link {
         response
             .widget_info(|| WidgetInfo::labeled(WidgetType::Link, ui.is_enabled(), galley.text()));
 
+        let selectable = ui.style().interaction.selectable_labels;
+
         if ui.is_rect_visible(response.rect) {
             let color = ui.visuals().hyperlink_color;
             let visuals = ui.style().interact(&response);
@@ -53,7 +55,6 @@ impl Widget for Link {
                 Stroke::NONE
             };
 
-            let selectable = ui.style().interaction.selectable_labels;
             if selectable {
                 LabelSelectionState::label_text_selection(
                     ui, &response, galley_pos, galley, color, underline,
@@ -67,6 +68,10 @@ impl Widget for Link {
             if response.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
+        } else if selectable {
+            LabelSelectionState::label_text_selection_invisible(
+                ui, &response, galley_pos, &galley,
+            );
         }
 
         response

@@ -1120,6 +1120,7 @@ fn provider_name(provider: Provider) -> &'static str {
         Provider::Antigravity => "antigravity",
         Provider::Grok => "grok",
         Provider::DeepSeek => "deepseek",
+        Provider::Muse => "muse",
     }
 }
 

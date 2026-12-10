@@ -304,6 +304,8 @@ fn settings_layout_is_compact_and_aligned() {
         .insert(Provider::Grok, "/Users/richie/.local/bin/grok".into());
     page.cli_paths
         .insert(Provider::DeepSeek, "/Users/richie/.local/bin/dsh".into());
+    page.cli_paths
+        .insert(Provider::Muse, "/Users/richie/.local/bin/muse".into());
     page.proxy_address = "http://127.0.0.1:7897/".into();
 
     let mut cli_section_rect = Rect::NOTHING;
@@ -397,19 +399,21 @@ fn settings_layout_is_compact_and_aligned() {
     let agy_x = text_x("/Users/richie/.local/bin/agy");
     let grok_x = text_x("/Users/richie/.local/bin/grok");
     let deepseek_x = text_x("/Users/richie/.local/bin/dsh");
+    let muse_x = text_x("/Users/richie/.local/bin/muse");
     let proxy_x = text_x("http://127.0.0.1:7897/");
     assert!(
         (codex_x - claude_x).abs() <= 1.
             && (codex_x - agy_x).abs() <= 1.
             && (codex_x - grok_x).abs() <= 1.
             && (codex_x - deepseek_x).abs() <= 1.
+            && (codex_x - muse_x).abs() <= 1.
             && (codex_x - proxy_x).abs() <= 1.,
-        "CLI and proxy input fields should align vertically: codex={codex_x:.1} claude={claude_x:.1} agy={agy_x:.1} grok={grok_x:.1} deepseek={deepseek_x:.1} proxy={proxy_x:.1}"
+        "CLI and proxy input fields should align vertically: codex={codex_x:.1} claude={claude_x:.1} agy={agy_x:.1} grok={grok_x:.1} deepseek={deepseek_x:.1} muse={muse_x:.1} proxy={proxy_x:.1}"
     );
 
     // Compact vertical footprint for CLI paths + proxy sections combined.
     assert!(
-        total_height < 465.,
+        total_height < 520.,
         "CLI + proxy settings should stay compact, got {total_height:.1}px"
     );
     assert!(

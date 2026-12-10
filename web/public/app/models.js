@@ -952,6 +952,8 @@ export function createModelsModule({
     if (selected && !efforts.length && !selected.fast_mode) {
       conversationModelPicker.details.append(element("p", t("此模型由引擎管理思考强度和速度。"), "model-hint"));
     }
+    // 会话模型面板中的路由组入口暂时屏蔽
+    /*
     if (onChangeRouting || onOpenRouting) {
       const routingSection = element("div", "", "model-section model-routing-section");
       const routingRow = element("div", "", "model-routing-row");
@@ -1010,6 +1012,7 @@ export function createModelsModule({
       }
       conversationModelPicker.details.append(routingSection);
     }
+    */
     if (restore) {
       const controls = [...options.querySelectorAll("button, select")];
       (controls.find(control => control.dataset.choice === focusedChoice && !control.closest("[hidden]")) || controls[0])

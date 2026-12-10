@@ -86,6 +86,7 @@ fn provider_logo_texture(ctx: &egui::Context, provider: Provider) -> egui::Textu
         Provider::Antigravity => include_bytes!("../../../web/public/providers/antigravity.png"),
         Provider::Grok => include_bytes!("../../../web/public/providers/grok.png"),
         Provider::DeepSeek => include_bytes!("../../../web/public/providers/deepseek.png"),
+        Provider::Muse => include_bytes!("../../../web/public/providers/muse.png"),
     };
     let mut image = image::load_from_memory(bytes)
         .expect("bundled provider logo")

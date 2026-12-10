@@ -623,6 +623,10 @@ fn routes(web: Web) -> Router {
             "/providers/deepseek.png",
             get(|| async { asset("image/png", include_bytes!("../../web/public/providers/deepseek.png")) }),
         )
+        .route(
+            "/providers/muse.png",
+            get(|| async { asset("image/png", include_bytes!("../../web/public/providers/muse.png")) }),
+        )
         .route("/api/access", get(access))
         .route("/api/activity", get(activity))
         .route("/api/pair", post(pair))

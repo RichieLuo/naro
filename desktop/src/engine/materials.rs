@@ -99,6 +99,9 @@ pub fn helper_permission_options(
             Provider::Antigravity | Provider::Grok => {
                 options.permission_mode = Some("plan".into());
             }
+            Provider::Muse => {
+                options.permission_mode = Some(":read-only".into());
+            }
             Provider::DeepSeek => require_helper_materials(provider)?,
         }
     }

@@ -34,6 +34,7 @@ const shell = [
   "/providers/antigravity.png",
   "/providers/grok.png",
   "/providers/deepseek.png",
+  "/providers/muse.png",
   "/qr-worker.js",
   "/vendor/jsqr.js",
   "/vendor/liquid-glass.css",

@@ -413,7 +413,8 @@ impl Desktop {
         };
         let language = Language::in_ui(ui);
         let expanded = self.team_workspace.expanded_org_roles.clone();
-        if let Some(action) = render_live_org_chart(ui, &org, language, &expanded) {
+        let return_pulses = self.team_workspace.org_return_pulses.clone();
+        if let Some(action) = render_live_org_chart(ui, &org, language, &expanded, &return_pulses) {
             match action {
                 LiveOrgChartAction::Manager => {
                     self.team_workspace.reveal_tab(TeamTabId::Manager);
@@ -490,8 +491,18 @@ impl Desktop {
 
         let ctx = ui.ctx().clone();
         self.paint_member_actions(ui, &ctx, &dispatch_id);
-        self.paint_member_approval_question(ui, &ctx, &dispatch_id);
         self.paint_member_stream(ui, &member);
+        // Approval / question cards are part of the chat timeline: they must be
+        // painted below the newest bubble, never above it.
+        self.paint_member_approval_question(ui, &ctx, &dispatch_id);
+        if self
+            .team_workspace
+            .members
+            .get_mut(&dispatch_id)
+            .is_some_and(|member| std::mem::take(&mut member.reveal_bottom))
+        {
+            ui.scroll_to_cursor(Some(Align::Max));
+        }
     }
 
     /// Paint the 3B multi-slot grid, filling the whole remaining chat area so every
@@ -518,19 +529,14 @@ impl Desktop {
                 } else {
                     egui::CursorIcon::ResizeVertical
                 });
-            let stroke = Stroke::new(
-                1.,
-                if response.hovered() || response.dragged() {
-                    palette.accent
+            if response.hovered() || response.dragged() {
+                let stroke = Stroke::new(1.5, palette.accent);
+                if *vertical {
+                    ui.painter().vline(div_rect.center().x, div_rect.y_range(), stroke);
                 } else {
-                    palette.line
-                },
-            );
-            if *vertical {
-                ui.painter().vline(div_rect.center().x, div_rect.y_range(), stroke);
-            } else {
-                ui.painter()
-                    .hline(div_rect.x_range(), div_rect.center().y, stroke);
+                    ui.painter()
+                        .hline(div_rect.x_range(), div_rect.center().y, stroke);
+                }
             }
             if response.dragged()
                 && let Some(pointer) = response.interact_pointer_pos()
@@ -575,7 +581,9 @@ impl Desktop {
     ) {
         let palette = Palette::of(ui);
         let mut pane = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-        pane.set_clip_rect(rect);
+        // Never let slot content (scrollbars, long bubbles, tooltips) spill over
+        // the rounded border or into the neighbouring slot.
+        pane.set_clip_rect(ui.clip_rect().intersect(rect));
 
         // Focus outline (accent for focused, thin line otherwise).
         let stroke = Stroke::new(if focused { 1.5 } else { 1. }, if focused { palette.accent } else { palette.line });
@@ -605,25 +613,47 @@ impl Desktop {
             Rect::from_min_max(rect.min, egui::pos2(rect.max.x, (rect.min.y + title_h).min(rect.max.y)));
         self.paint_slot_title_bar(&mut pane, ctx, index, title_rect, &tab, focused);
 
+        // Keep a small safe margin at the bottom so scrolled content never draws
+        // over the rounded bottom corners of the slot.
         let content_rect = Rect::from_min_max(
             egui::pos2(rect.min.x + 8., title_rect.max.y),
-            egui::pos2(rect.max.x - 8., rect.max.y),
+            egui::pos2(rect.max.x - 8., rect.max.y - 4.),
         );
         let mut content_ui = pane.new_child(
             egui::UiBuilder::new()
                 .id(("team slot content", index, self.epoch))
                 .max_rect(content_rect),
         );
-        content_ui.set_clip_rect(content_rect);
-        egui::ScrollArea::vertical()
-            .id_salt(("team slot", index))
+        content_ui.set_clip_rect(pane.clip_rect().intersect(content_rect));
+        // The scroll id must follow the *tab*, not the slot index: swapping slots
+        // must not carry one conversation's scroll offset into another's.
+        let is_chat = matches!(tab, TeamTabId::Manager | TeamTabId::Member(_));
+        let mut scroll = egui::ScrollArea::vertical()
+            .id_salt(("team slot", &tab))
             .scroll_source(SCROLL_SOURCE)
-            .auto_shrink([false, false])
-            .show(&mut content_ui, |ui| {
-                ui.add_space(4.);
-                self.paint_team_slot_body(ui, ctx, tab);
-                ui.add_space(12.);
-            });
+            .auto_shrink([false, false]);
+        if is_chat {
+            scroll = scroll.stick_to_bottom(true);
+        }
+        scroll.show(&mut content_ui, |ui| {
+            ui.add_space(4.);
+            self.paint_team_slot_body(ui, ctx, tab.clone());
+            // Consume the one-shot reveal flags at the very end of the chat so
+            // egui scrolls to the freshly written cursor, not the previous turn.
+            let reveal = match &tab {
+                TeamTabId::Manager => std::mem::take(&mut self.view.reveal_outgoing),
+                TeamTabId::Member(id) => self
+                    .team_workspace
+                    .members
+                    .get_mut(id)
+                    .is_some_and(|member| std::mem::take(&mut member.reveal_bottom)),
+                TeamTabId::OrgChart => false,
+            };
+            if reveal {
+                ui.scroll_to_cursor(Some(Align::Max));
+            }
+            ui.add_space(12.);
+        });
     }
 
     fn paint_slot_title_bar(
@@ -726,10 +756,10 @@ impl Desktop {
         bar.spacing_mut().item_spacing.x = 6.;
 
         if let Some(provider) = provider {
-            let logo_rect =
-                Rect::from_center_size(bar.cursor().min + vec2(7., 0.), vec2(14., 14.));
+            // A real layout item keeps the logo vertically centred with the
+            // title in `Align::Center` and prevents its top half being clipped.
+            let (logo_rect, _) = bar.allocate_exact_size(vec2(14., 14.), egui::Sense::hover());
             paint_provider_logo(&bar, provider, logo_rect);
-            bar.add_space(16.);
         }
         bar.label(RichText::new(&name).strong().size(12.5).color(palette.ink));
         let dot_color = status_color(kind, palette);
@@ -811,8 +841,10 @@ impl Desktop {
                     ui.label(RichText::new(error).size(11.).color(Palette::of(ui).danger));
                 }
                 self.paint_member_actions(ui, ctx, &dispatch_id);
-                self.paint_member_approval_question(ui, ctx, &dispatch_id);
                 self.paint_member_stream(ui, &member);
+                // Keep the chat chronological: newest message first, then the
+                // approval / question that arrived after it.
+                self.paint_member_approval_question(ui, ctx, &dispatch_id);
             }
         }
     }
@@ -929,12 +961,9 @@ impl Desktop {
             .stroke(Stroke::new(1., palette.accent))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.painter().circle_filled(
-                        ui.cursor().min + vec2(5., 8.),
-                        4.,
-                        Color32::from_rgb(217, 119, 6),
-                    );
-                    ui.add_space(12.);
+                    let (dot, _) = ui.allocate_exact_size(vec2(8., 8.), egui::Sense::hover());
+                    ui.painter()
+                        .circle_filled(dot.center(), 4., Color32::from_rgb(217, 119, 6));
                     ui.label(
                         RichText::new(format!("{member_title} · 需要审批：{}", approval.title))
                             .strong()

@@ -16,6 +16,7 @@ fn provider_str(p: Provider) -> &'static str {
         Provider::Antigravity => "antigravity",
         Provider::Grok => "grok",
         Provider::DeepSeek => "deepseek",
+        Provider::Muse => "muse",
     }
 }
 
@@ -25,6 +26,7 @@ fn parse_provider(s: &str) -> Provider {
         "antigravity" => Provider::Antigravity,
         "grok" => Provider::Grok,
         "deepseek" => Provider::DeepSeek,
+        "muse" => Provider::Muse,
         _ => Provider::Codex,
     }
 }

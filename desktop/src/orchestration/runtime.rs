@@ -17,6 +17,41 @@ use std::{
 const MAX_CIRCUIT_FAILURES: u32 = 3;
 const MAX_OUTPUT_CHARS: usize = 24_000;
 
+/// A run is "fully settled" when the coordinator turn is gone, no plan is
+/// waiting for approval, nothing is live, and at least one non-cleared task or
+/// dispatch exists whose every row reached a terminal successful state.
+///
+/// This is shared by the coordinator-turn exit and the dispatch-terminal paths
+/// so a finished team never lingers as `active` in the sidebar.
+pub(super) fn run_fully_settled(store: &Store, run: &OrchestrationRun) -> bool {
+    if run.status != "active" || run.coordinator_run_id.is_some() {
+        return false;
+    }
+    if store
+        .latest_pending_plan_for_run(&run.id)
+        .unwrap_or(None)
+        .is_some()
+    {
+        return false;
+    }
+    let Ok(tasks) = store.list_tasks(&run.id) else {
+        return false;
+    };
+    let Ok(dispatches) = store.list_dispatches(&run.id) else {
+        return false;
+    };
+    let dispatches: Vec<&WorkerDispatch> = dispatches.iter().filter(|d| !d.cleared).collect();
+    if dispatches.iter().any(|dispatch| dispatch.is_live()) {
+        return false;
+    }
+    if tasks.is_empty() && dispatches.is_empty() {
+        return false;
+    }
+    let settled = |status: &str| matches!(status, "completed" | "stopped");
+    tasks.iter().all(|task| settled(&task.status))
+        && dispatches.iter().all(|dispatch| settled(&dispatch.status))
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct CoordinatorContext {
     pub run_id: Option<String>,
@@ -191,7 +226,8 @@ fn parse_agent_provider(raw: Option<&str>, default: Provider) -> Result<Provider
         "antigravity" | "agy" => Ok(Provider::Antigravity),
         "grok" | "grok-build" => Ok(Provider::Grok),
         "deepseek" | "dsh" | "deepseek-harness" => Ok(Provider::DeepSeek),
-        other => Err(format!("未知引擎 `{other}`，支持：claude、codex、antigravity、grok、deepseek")),
+        "muse" | "muse-code" => Ok(Provider::Muse),
+        other => Err(format!("未知引擎 `{other}`，支持：claude、codex、antigravity、grok、deepseek、muse")),
     }
 }
 
@@ -840,6 +876,22 @@ impl Orchestrator {
         }
     }
 
+    /// Persist `status = "completed"` once a team run has truly settled. A later
+    /// user turn re-activates the run in `prepare_coordinator`, so this is safe.
+    pub(super) fn maybe_complete_run(&self, run_id: &str) {
+        {
+            let store = self.0.store.lock().unwrap();
+            if let Ok(Some(mut run)) = store.get_run(run_id)
+                && run_fully_settled(&store, &run)
+            {
+                run.status = "completed".into();
+                run.updated_at = now_unix();
+                let _ = store.upsert_run(&run);
+            }
+        }
+        self.0.changed.notify_all();
+    }
+
     /// Called when a coordinator turn ends (normally or cancelled).
     /// Crucially: active workers keep running and will Auto-Wake the coordinator when done!
     pub fn coordinator_turn_finished(&self, coord_token: &str, _cancelled: bool) {
@@ -847,24 +899,26 @@ impl Orchestrator {
         if let Some(TokenGrant::Coordinator(ctx)) = removed
             && let Some(run_id) = ctx.run_id
         {
-            let store = self.0.store.lock().unwrap();
-            if let Ok(Some(mut run)) = store.get_run(&run_id) {
-                if run.coordinator_run_id.as_deref() == Some(ctx.parent_run_id.as_str()) {
-                    run.coordinator_run_id = None;
+            {
+                let store = self.0.store.lock().unwrap();
+                if let Ok(Some(mut run)) = store.get_run(&run_id) {
+                    if run.coordinator_run_id.as_deref() == Some(ctx.parent_run_id.as_str()) {
+                        run.coordinator_run_id = None;
+                    }
+                    if run.coordinator_session_id.is_none() {
+                        run.coordinator_session_id = ctx.session_id;
+                    }
+                    if run.coordinator_conversation_id.is_none() {
+                        run.coordinator_conversation_id = ctx.conversation_id;
+                    }
+                    run.updated_at = now_unix();
+                    let _ = store.upsert_run(&run);
+                    drop(store);
+                    self.maybe_bind_run_team(&run);
                 }
-                if run.coordinator_session_id.is_none() {
-                    run.coordinator_session_id = ctx.session_id;
-                }
-                if run.coordinator_conversation_id.is_none() {
-                    run.coordinator_conversation_id = ctx.conversation_id;
-                }
-                run.updated_at = now_unix();
-                let _ = store.upsert_run(&run);
-                drop(store);
-                self.maybe_bind_run_team(&run);
             }
             // Trigger wake check immediately in case mail arrived right as turn was finishing.
-            self.0.changed.notify_all();
+            self.maybe_complete_run(&run_id);
         }
     }
 
@@ -1925,146 +1979,153 @@ impl Orchestrator {
     }
 
     fn handle_worker_turn_exit(&self, dispatch_id: &str, snap: &crate::service::Snapshot) {
-        let store = self.0.store.lock().unwrap();
-        let Ok(Some(mut d)) = store.get_dispatch(dispatch_id) else {
-            return;
-        };
-        d.approval = None;
-        d.question = None;
-        d.updated_at = now_unix();
+        let run_id = 'settle: {
+            let store = self.0.store.lock().unwrap();
+            let Ok(Some(mut d)) = store.get_dispatch(dispatch_id) else {
+                return;
+            };
+            let run_id = d.run_id.clone();
+            d.approval = None;
+            d.question = None;
+            d.updated_at = now_unix();
 
-        // Already settled explicitly via naro_worker_done, or waiting for coordinator's naro_reply.
-        if matches!(
-            d.status.as_str(),
-            "completed" | "failed" | "stopped" | "circuit_broken" | "waiting_answer"
-        ) {
-            let _ = store.upsert_dispatch(&d);
-            let _ = store.bump_run_revision(&d.run_id);
-            return;
-        }
+            // Already settled explicitly via naro_worker_done, or waiting for coordinator's naro_reply.
+            if matches!(
+                d.status.as_str(),
+                "completed" | "failed" | "stopped" | "circuit_broken" | "waiting_answer"
+            ) {
+                let _ = store.upsert_dispatch(&d);
+                let _ = store.bump_run_revision(&d.run_id);
+                break 'settle run_id;
+            }
 
-        let ts = now_unix();
-        match snap.status {
-            Status::Complete => {
-                // Resilient auto-settlement: if the worker finished cleanly and replied but forgot
-                // to invoke `naro_worker_done`, settle with its captured output so the coordinator
-                // always wakes up with the result.
-                let reply = snap
-                    .replies()
-                    .iter()
-                    .map(|r| r.text.as_ref())
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
-                let summary = if reply.trim().is_empty() {
-                    "Worker ended turn without output.".into()
-                } else {
-                    truncate_chars(reply.trim(), 4000)
-                };
-
-                // Host-side fallback: when the member never called `naro_worker_done`,
-                // harvest the actually-modified files from its captured work so the
-                // coordinator still receives a complete, reviewable delivery.
-                if d.files_modified.is_empty() {
-                    let mut files: Vec<String> = snap
-                        .work
-                        .changes
+            let ts = now_unix();
+            match snap.status {
+                Status::Complete => {
+                    // Resilient auto-settlement: if the worker finished cleanly and replied but forgot
+                    // to invoke `naro_worker_done`, settle with its captured output so the coordinator
+                    // always wakes up with the result.
+                    let reply = snap
+                        .replies()
                         .iter()
-                        .map(|c| c.path.clone())
-                        .collect();
-                    files.sort();
-                    files.dedup();
-                    d.files_modified = files;
-                }
+                        .map(|r| r.text.as_ref())
+                        .collect::<Vec<_>>()
+                        .join("\n\n");
+                    let summary = if reply.trim().is_empty() {
+                        "Worker ended turn without output.".into()
+                    } else {
+                        truncate_chars(reply.trim(), 4000)
+                    };
 
-                let mut body = summary.clone();
-                if !d.files_modified.is_empty() {
-                    body.push_str(&format!(
-                        "\n\nFiles modified: {}",
-                        d.files_modified.join(", ")
-                    ));
-                }
-                // Independent-worktree members: attach a compact diff summary (branch +
-                // changed file list) so the review is self-contained even without a report.
-                if let (Some(wt), Some(base)) = (&d.worktree_path, &d.base_commit) {
-                    if let Ok(diff) = git::worktree_diff(std::path::Path::new(wt), base) {
-                        if let Some(branch) = d.worktree_branch.as_deref() {
+                    // Host-side fallback: when the member never called `naro_worker_done`,
+                    // harvest the actually-modified files from its captured work so the
+                    // coordinator still receives a complete, reviewable delivery.
+                    if d.files_modified.is_empty() {
+                        let mut files: Vec<String> = snap
+                            .work
+                            .changes
+                            .iter()
+                            .map(|c| c.path.clone())
+                            .collect();
+                        files.sort();
+                        files.dedup();
+                        d.files_modified = files;
+                    }
+
+                    let mut body = summary.clone();
+                    if !d.files_modified.is_empty() {
+                        body.push_str(&format!(
+                            "\n\nFiles modified: {}",
+                            d.files_modified.join(", ")
+                        ));
+                    }
+                    // Independent-worktree members: attach a compact diff summary (branch +
+                    // changed file list) so the review is self-contained even without a report.
+                    if let (Some(wt), Some(base)) = (&d.worktree_path, &d.base_commit) {
+                        if let Ok(diff) = git::worktree_diff(std::path::Path::new(wt), base) {
+                            if let Some(branch) = d.worktree_branch.as_deref() {
+                                body.push_str(&format!("\nWorktree branch: `{branch}`"));
+                            }
+                            if !diff.files.is_empty() {
+                                body.push_str(&format!("\nWorktree changed files: {}", diff.files.join(", ")));
+                            }
+                        } else if let Some(branch) = d.worktree_branch.as_deref() {
                             body.push_str(&format!("\nWorktree branch: `{branch}`"));
                         }
-                        if !diff.files.is_empty() {
-                            body.push_str(&format!("\nWorktree changed files: {}", diff.files.join(", ")));
-                        }
-                    } else if let Some(branch) = d.worktree_branch.as_deref() {
-                        body.push_str(&format!("\nWorktree branch: `{branch}`"));
                     }
-                }
 
-                d.status = "completed".into();
-                d.outcome = Some("succeeded".into());
-                d.summary = summary.clone();
-                d.ended_at = Some(ts);
-                let _ = store.upsert_dispatch(&d);
-                if let Ok(Some(mut t)) = store.get_task(&d.task_id) {
-                    t.status = "completed".into();
-                    t.result_summary = Some(summary.clone());
-                    t.completed_at = Some(ts);
-                    let _ = store.upsert_task(&t);
+                    d.status = "completed".into();
+                    d.outcome = Some("succeeded".into());
+                    d.summary = summary.clone();
+                    d.ended_at = Some(ts);
+                    let _ = store.upsert_dispatch(&d);
+                    if let Ok(Some(mut t)) = store.get_task(&d.task_id) {
+                        t.status = "completed".into();
+                        t.result_summary = Some(summary.clone());
+                        t.completed_at = Some(ts);
+                        let _ = store.upsert_task(&t);
+                    }
+                    let _ = store.unlock_ready_tasks(&d.run_id);
+                    let _ = store.insert_message(&MailMessage {
+                        id: new_id("msg"),
+                        run_id: d.run_id.clone(),
+                        from_actor: format!("dispatch:{}", d.id),
+                        to_actor: "coordinator".into(),
+                        msg_type: "worker_done".into(),
+                        subject: format!("Completed: {}", d.title),
+                        body,
+                        thread_id: None,
+                        delivered_at: None,
+                        read_at: None,
+                        created_at: ts,
+                    });
+                    let _ = store.bump_run_revision(&d.run_id);
                 }
-                let _ = store.unlock_ready_tasks(&d.run_id);
-                let _ = store.insert_message(&MailMessage {
-                    id: new_id("msg"),
-                    run_id: d.run_id.clone(),
-                    from_actor: format!("dispatch:{}", d.id),
-                    to_actor: "coordinator".into(),
-                    msg_type: "worker_done".into(),
-                    subject: format!("Completed: {}", d.title),
-                    body,
-                    thread_id: None,
-                    delivered_at: None,
-                    read_at: None,
-                    created_at: ts,
-                });
-                let _ = store.bump_run_revision(&d.run_id);
-            }
-            Status::Stopped => {
-                d.status = "stopped".into();
-                d.outcome = Some("stopped".into());
-                d.ended_at = Some(ts);
-                let _ = store.upsert_dispatch(&d);
-                let _ = store.bump_run_revision(&d.run_id);
-            }
-            Status::Failed | Status::Running => {
-                let err = snap
-                    .error
-                    .clone()
-                    .unwrap_or_else(|| "Worker 异常退出，未提交报告".into());
-                d.failure_count += 1;
-                let tripped = d.failure_count >= MAX_CIRCUIT_FAILURES;
-                d.status = if tripped { "circuit_broken" } else { "failed" }.into();
-                d.outcome = Some("failed".into());
-                d.error = Some(err.clone());
-                d.ended_at = Some(ts);
-                let _ = store.upsert_dispatch(&d);
-                if let Ok(Some(mut t)) = store.get_task(&d.task_id) {
-                    t.status = if tripped { "failed" } else { "ready" }.into();
-                    t.result_summary = Some(err.clone());
-                    let _ = store.upsert_task(&t);
+                Status::Stopped => {
+                    d.status = "stopped".into();
+                    d.outcome = Some("stopped".into());
+                    d.ended_at = Some(ts);
+                    let _ = store.upsert_dispatch(&d);
+                    let _ = store.bump_run_revision(&d.run_id);
                 }
-                let _ = store.insert_message(&MailMessage {
-                    id: new_id("msg"),
-                    run_id: d.run_id.clone(),
-                    from_actor: format!("dispatch:{}", d.id),
-                    to_actor: "coordinator".into(),
-                    msg_type: "escalation".into(),
-                    subject: format!("Worker exited with error: {}", d.title),
-                    body: format!("Error: {err}\nDispatch ID: {}\nStatus: {}", d.id, d.status),
-                    thread_id: None,
-                    delivered_at: None,
-                    read_at: None,
-                    created_at: ts,
-                });
-                let _ = store.bump_run_revision(&d.run_id);
+                Status::Failed | Status::Running => {
+                    let err = snap
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "Worker 异常退出，未提交报告".into());
+                    d.failure_count += 1;
+                    let tripped = d.failure_count >= MAX_CIRCUIT_FAILURES;
+                    d.status = if tripped { "circuit_broken" } else { "failed" }.into();
+                    d.outcome = Some("failed".into());
+                    d.error = Some(err.clone());
+                    d.ended_at = Some(ts);
+                    let _ = store.upsert_dispatch(&d);
+                    if let Ok(Some(mut t)) = store.get_task(&d.task_id) {
+                        t.status = if tripped { "failed" } else { "ready" }.into();
+                        t.result_summary = Some(err.clone());
+                        let _ = store.upsert_task(&t);
+                    }
+                    let _ = store.insert_message(&MailMessage {
+                        id: new_id("msg"),
+                        run_id: d.run_id.clone(),
+                        from_actor: format!("dispatch:{}", d.id),
+                        to_actor: "coordinator".into(),
+                        msg_type: "escalation".into(),
+                        subject: format!("Worker exited with error: {}", d.title),
+                        body: format!("Error: {err}\nDispatch ID: {}\nStatus: {}", d.id, d.status),
+                        thread_id: None,
+                        delivered_at: None,
+                        read_at: None,
+                        created_at: ts,
+                    });
+                    let _ = store.bump_run_revision(&d.run_id);
+                }
             }
-        }
+            run_id
+        };
+        // A terminal dispatch with no live coordinator/work can be the last
+        // piece of work in the run: close the run out here as well.
+        self.maybe_complete_run(&run_id);
     }
 
     fn fail_dispatch(&self, dispatch_id: &str, err: &str) {
@@ -2296,7 +2357,7 @@ impl Orchestrator {
             store.bump_run_revision(run_id)?;
             unlocked
         };
-        self.0.changed.notify_all();
+        self.maybe_complete_run(run_id);
         Ok(json!({
             "settled": true,
             "outcome": outcome,
@@ -3687,6 +3748,7 @@ fn provider_label_key(p: Provider) -> &'static str {
         Provider::Antigravity => "antigravity",
         Provider::Grok => "grok",
         Provider::DeepSeek => "deepseek",
+        Provider::Muse => "muse",
     }
 }
 

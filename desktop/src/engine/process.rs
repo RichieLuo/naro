@@ -70,10 +70,20 @@ fn auto_cli_executable(provider: Provider, path: &OsStr) -> Option<PathBuf> {
         Provider::Antigravity => "agy",
         Provider::Grok => "grok",
         Provider::DeepSeek => "dsh",
+        Provider::Muse => "muse",
     };
     std::env::var_os(format!("NAROLINK_{}_CLI", name.to_ascii_uppercase()))
         .map(PathBuf::from)
-        .or_else(|| executable_on_path(name, path))
+        .or_else(|| {
+            if cfg!(windows) && provider == Provider::Muse {
+                let home = directories::BaseDirs::new()?;
+                let muse_dir = home.data_local_dir().join("Programs").join("muse");
+                if let Some(native) = resolve_muse_native_binary(&muse_dir) {
+                    return Some(native);
+                }
+            }
+            executable_on_path(name, path)
+        })
         .or_else(|| {
             let home = directories::BaseDirs::new()?;
             if cfg!(windows) && provider == Provider::Antigravity {
@@ -85,6 +95,32 @@ fn auto_cli_executable(provider: Provider, path: &OsStr) -> Option<PathBuf> {
                     .flatten()
             })
         })
+}
+
+fn resolve_muse_native_binary(dir: &Path) -> Option<PathBuf> {
+    let version_file = dir.join(".muse-version");
+    if let Ok(version) = std::fs::read_to_string(&version_file) {
+        let trimmed = version.trim();
+        if !trimmed.is_empty() && !trimmed.contains(['/', '\\']) {
+            let exe = dir.join(format!("muse-bin-{trimmed}.exe"));
+            if exe.is_file() {
+                return Some(exe);
+            }
+        }
+    }
+    let mut candidates: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+                    name.starts_with("muse-bin-") && name.ends_with(".exe")
+                })
+        })
+        .collect();
+    candidates.sort();
+    candidates.pop()
 }
 
 /// Refresh only known, managed Codex aliases/version paths. Custom paths stay explicit.
@@ -157,12 +193,21 @@ fn command_for_executable(
     }) || executable.extension().is_none() && cfg!(windows)
     {
         let parent = executable.parent().ok_or("Invalid CLI executable")?;
+        if cfg!(windows)
+            && provider == Provider::Muse
+            && let Some(native) = resolve_muse_native_binary(parent)
+        {
+            let mut command = Command::new(native);
+            command.env("PATH", path);
+            return Ok(command);
+        }
         let package = match provider {
             Provider::Codex => "node_modules/@openai/codex/bin/codex.js",
             Provider::Claude => "node_modules/@anthropic-ai/claude-code/cli.js",
             Provider::Antigravity => return Err("请选择 Antigravity 的原生 agy.exe 文件".into()),
             Provider::Grok => return Err("请选择 Grok Build 的原生 grok.exe 文件".into()),
             Provider::DeepSeek => "node_modules/@deepseek-ai/dsh/lib/bin.js",
+            Provider::Muse => return Err("请选择 Muse Code 的原生 muse-bin-*.exe 或官方安装目录下的 muse.cmd".into()),
         };
         let script = parent.join(package);
         if script.is_file() {
@@ -234,7 +279,7 @@ fn cli_script_marker(provider: Provider) -> Option<&'static str> {
         Provider::Codex => Some("node_modules/@openai/codex/bin/codex.js"),
         Provider::Claude => Some("node_modules/@anthropic-ai/claude-code/cli.js"),
         Provider::DeepSeek => Some("node_modules/@deepseek-ai/dsh/lib/bin.js"),
-        Provider::Antigravity | Provider::Grok => None,
+        Provider::Antigravity | Provider::Grok | Provider::Muse => None,
     }
 }
 

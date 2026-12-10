@@ -435,12 +435,41 @@ fn live_role_status(tasks: &[LiveOrgTask], dispatches: &[&WorkerDispatch], rewor
     (status.to_owned(), needs_attention)
 }
 
+/// Pure projection-side twin of `runtime::run_fully_settled`: a snapshot whose
+/// stored run status may lag one tick still reports a fully finished team when
+/// the coordinator turn, pending plan, live dispatch and unsettled rows are all
+/// gone.
+fn live_team_fully_settled(
+    run: &OrchestrationRun,
+    pending_plan: Option<&DispatchPlan>,
+    tasks: &[TaskNode],
+    dispatches: &[WorkerDispatch],
+) -> bool {
+    if run.status == "stopped" || run.coordinator_run_id.is_some() {
+        return false;
+    }
+    if pending_plan.is_some_and(|plan| plan.status == "pending") {
+        return false;
+    }
+    let active: Vec<&WorkerDispatch> = dispatches.iter().filter(|d| !d.cleared).collect();
+    if active.iter().any(|dispatch| dispatch.is_live()) {
+        return false;
+    }
+    if tasks.is_empty() && active.is_empty() {
+        return false;
+    }
+    let settled = |status: &str| matches!(status, "completed" | "stopped");
+    tasks.iter().all(|task| settled(&task.status))
+        && active.iter().all(|dispatch| settled(&dispatch.status))
+}
+
 fn live_manager_status(
     run: &OrchestrationRun,
     pending_plan: Option<&DispatchPlan>,
     has_work: bool,
+    fully_settled: bool,
 ) -> (String, String) {
-    if run.status == "completed" {
+    if run.status == "completed" || fully_settled {
         ("completed".to_owned(), "已完成".to_owned())
     } else if run.status == "stopped" {
         ("stopped".to_owned(), "已停止".to_owned())
@@ -649,9 +678,11 @@ pub fn build_live_team_org(
         .filter(|name| !name.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| "Master".to_owned());
+    let fully_settled = run.status == "completed"
+        || live_team_fully_settled(run, pending_plan, tasks, dispatches);
     let (manager_status, manager_label) =
-        live_manager_status(run, pending_plan, !roles.is_empty());
-    let stage = if run.status == "completed" {
+        live_manager_status(run, pending_plan, !roles.is_empty(), fully_settled);
+    let stage = if fully_settled {
         "completed".to_owned()
     } else if run.status == "stopped" {
         "stopped".to_owned()

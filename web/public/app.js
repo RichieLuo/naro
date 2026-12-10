@@ -21,6 +21,7 @@ const engines = {
   antigravity: {label: "Antigravity", short: "Antigravity", steering: true},
   grok: {label: "Grok Build", short: "Grok", steering: false},
   deepseek: {label: "DeepSeek Harness", short: "DeepSeek", steering: false, classification: false},
+  muse: {label: "Muse Code", short: "Muse", steering: true, classification: false},
 };
 const providers = Object.keys(engines);
 let availableEngines = null;
@@ -3031,14 +3032,17 @@ function runActivityRow(key, activity, elapsed, running) {
     const status = row ?? element("div", "", "activity");
     if (!row) {
       const indicator = createRunIndicatorElement("activity-indicator");
+      const body = element("div", "", "activity-body");
       const label = element("span", "", "activity-label");
       label.setAttribute("role", "status");
-      status.append(indicator, label, element("span", "", "activity-elapsed"));
+      body.append(label, element("span", "", "activity-elapsed"));
+      status.append(indicator, body);
     }
-    const [indicator, label, timer] = status.children;
+    const [indicator, body] = status.children;
+    const [label, timer] = body.children;
     indicator.hidden = !running;
-    const translated = t(activity);
-    label.hidden = !activity;
+    const translated = t(activity).replace(/\s+/g, " ").trim();
+    label.hidden = !translated;
     label.title = translated;
     setText(label, translated);
     timer.hidden = timing === null;
@@ -5969,10 +5973,11 @@ const routingUI = createRoutingModule({
   },
 });
 routingUI.bindEvents();
-$("settings-routing")?.addEventListener("click", () => {
-  settingsDialog?.close();
-  routingUI.openRoutingDialog();
-});
+// 路由组设置入口暂时屏蔽
+// $("settings-routing")?.addEventListener("click", () => {
+//   settingsDialog?.close();
+//   routingUI.openRoutingDialog();
+// });
 
 const usageUI = createUsageModule({
   $,

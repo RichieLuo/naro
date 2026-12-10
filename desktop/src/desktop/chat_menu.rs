@@ -496,4 +496,265 @@ mod tests {
         ]);
         assert_eq!(opened, Some(document));
     }
+
+    #[test]
+    fn dragging_selection_past_top_auto_scrolls_and_copies_offscreen_text() {
+        let ctx = egui::Context::default();
+        let paragraphs: Vec<String> = (0..36)
+            .map(|i| format!("Line {i:02} alpha beta gamma delta"))
+            .collect();
+        let mut time = 0.0_f64;
+
+        let mut frame = |events: Vec<egui::Event>| -> (egui::FullOutput, f32, Rect) {
+            time += 1.0 / 60.0;
+            let mut offset_y = 0.0_f32;
+            let mut viewport = Rect::NOTHING;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(520., 320.),
+                )),
+                time: Some(time),
+                predicted_dt: 1.0 / 60.0,
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                egui::TopBottomPanel::top("header")
+                    .exact_height(60.)
+                    .show(ctx, |ui| {
+                        ui.label("Header");
+                    });
+                egui::TopBottomPanel::bottom("composer")
+                    .exact_height(60.)
+                    .show(ctx, |ui| {
+                        ui.label("Composer");
+                    });
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let scroll = egui::ScrollArea::vertical()
+                        .id_salt("chat auto scroll up test")
+                        .scroll_source(super::super::style::SCROLL_SOURCE)
+                        .stick_to_bottom(true)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for line in &paragraphs {
+                                ui.add(egui::Label::new(line).selectable(true));
+                                ui.add_space(4.);
+                            }
+                        });
+                    offset_y = scroll.state.offset.y;
+                    viewport = scroll.inner_rect;
+                });
+            });
+            (output, offset_y, viewport)
+        };
+
+        // Warm up two frames so stick_to_bottom settles at the bottom.
+        frame(Vec::new());
+        let (settled, initial_offset_y, viewport) = frame(Vec::new());
+        assert!(
+            initial_offset_y > 200.,
+            "expected scrollable content, got offset {initial_offset_y}"
+        );
+
+        let find = |output: &egui::FullOutput, needle: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text().contains(needle) => {
+                        Some(Rect::from_min_size(text.pos, text.galley.size()))
+                    }
+                    _ => None,
+                })
+        };
+
+        let start_rect = find(&settled, "Line 35").expect("bottom line should be visible");
+        let start = start_rect.right_center() - egui::vec2(4., 0.);
+        let above_viewport = egui::pos2(start_rect.left() + 8., viewport.top() - 36.);
+
+        frame(vec![egui::Event::PointerMoved(start)]);
+        frame(vec![button(start, PointerButton::Primary, true)]);
+        frame(vec![egui::Event::PointerMoved(above_viewport)]);
+
+        // Hold pointer above the viewport for multiple frames to auto-scroll up.
+        let mut last_offset_y = initial_offset_y;
+        for _ in 0..90 {
+            let (_, offset_y, _) = frame(Vec::new());
+            last_offset_y = offset_y;
+            if last_offset_y <= 1.0 {
+                break;
+            }
+        }
+
+        assert!(
+            last_offset_y < initial_offset_y - 150.,
+            "expected upward auto-scroll, initial={initial_offset_y}, after={last_offset_y}"
+        );
+        assert!(
+            ctx.plugin::<LabelSelectionState>().lock().has_selection(),
+            "selection must survive after the anchor scrolls offscreen"
+        );
+
+        let (after_release, _, _) =
+            frame(vec![button(above_viewport, PointerButton::Primary, false)]);
+        assert!(
+            find(&after_release, "Line 35").is_none(),
+            "anchor line should have scrolled below the viewport"
+        );
+        assert!(
+            find(&after_release, "Line 00").is_some(),
+            "top line should have scrolled into view"
+        );
+
+        let (copied, _, _) = frame(vec![egui::Event::Copy]);
+        let copied_text = copied
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .expect("expected CopyText command");
+
+        assert!(
+            copied_text.contains("Line 00"),
+            "missing top line in {copied_text:?}"
+        );
+        assert!(
+            copied_text.contains("Line 18"),
+            "missing middle offscreen line in {copied_text:?}"
+        );
+        assert!(
+            copied_text.contains("Line 35"),
+            "missing anchor offscreen line in {copied_text:?}"
+        );
+    }
+
+    #[test]
+    fn dragging_selection_past_bottom_auto_scrolls_and_copies_offscreen_text() {
+        let ctx = egui::Context::default();
+        let paragraphs: Vec<String> = (0..36)
+            .map(|i| format!("Row {i:02} lorem ipsum dolor sit amet"))
+            .collect();
+        let mut time = 0.0_f64;
+
+        let mut frame = |events: Vec<egui::Event>| -> (egui::FullOutput, f32, Rect) {
+            time += 1.0 / 60.0;
+            let mut offset_y = 0.0_f32;
+            let mut viewport = Rect::NOTHING;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(520., 320.),
+                )),
+                time: Some(time),
+                predicted_dt: 1.0 / 60.0,
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                egui::TopBottomPanel::top("header")
+                    .exact_height(60.)
+                    .show(ctx, |ui| {
+                        ui.label("Header");
+                    });
+                egui::TopBottomPanel::bottom("composer")
+                    .exact_height(60.)
+                    .show(ctx, |ui| {
+                        ui.label("Composer");
+                    });
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let scroll = egui::ScrollArea::vertical()
+                        .id_salt("chat auto scroll down test")
+                        .scroll_source(super::super::style::SCROLL_SOURCE)
+                        .stick_to_bottom(false)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for line in &paragraphs {
+                                ui.add(egui::Label::new(line).selectable(true));
+                                ui.add_space(4.);
+                            }
+                        });
+                    offset_y = scroll.state.offset.y;
+                    viewport = scroll.inner_rect;
+                });
+            });
+            (output, offset_y, viewport)
+        };
+
+        let (first, initial_offset_y, viewport) = frame(Vec::new());
+        assert_eq!(initial_offset_y, 0.0);
+
+        let find = |output: &egui::FullOutput, needle: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text().contains(needle) => {
+                        Some(Rect::from_min_size(text.pos, text.galley.size()))
+                    }
+                    _ => None,
+                })
+        };
+
+        let start_rect = find(&first, "Row 00").expect("top line should be visible");
+        let start = start_rect.left_center() + egui::vec2(2., 0.);
+        let below_viewport = egui::pos2(start_rect.left() + 8., viewport.bottom() + 36.);
+
+        frame(vec![egui::Event::PointerMoved(start)]);
+        frame(vec![button(start, PointerButton::Primary, true)]);
+        frame(vec![egui::Event::PointerMoved(below_viewport)]);
+
+        let mut last_offset_y = 0.0_f32;
+        for _ in 0..90 {
+            let (_, offset_y, _) = frame(Vec::new());
+            last_offset_y = offset_y;
+        }
+
+        assert!(
+            last_offset_y > 150.,
+            "expected downward auto-scroll, got offset {last_offset_y}"
+        );
+        assert!(
+            ctx.plugin::<LabelSelectionState>().lock().has_selection(),
+            "selection must survive after the anchor scrolls above the viewport"
+        );
+
+        let (after_release, _, _) =
+            frame(vec![button(below_viewport, PointerButton::Primary, false)]);
+        assert!(
+            find(&after_release, "Row 00").is_none(),
+            "anchor line should have scrolled above the viewport"
+        );
+        assert!(
+            find(&after_release, "Row 35").is_some(),
+            "bottom line should have scrolled into view"
+        );
+
+        let (copied, _, _) = frame(vec![egui::Event::Copy]);
+        let copied_text = copied
+            .platform_output
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .expect("expected CopyText command");
+
+        assert!(
+            copied_text.contains("Row 00"),
+            "missing anchor offscreen line in {copied_text:?}"
+        );
+        assert!(
+            copied_text.contains("Row 18"),
+            "missing middle offscreen line in {copied_text:?}"
+        );
+        assert!(
+            copied_text.contains("Row 35"),
+            "missing bottom line in {copied_text:?}"
+        );
+    }
 }

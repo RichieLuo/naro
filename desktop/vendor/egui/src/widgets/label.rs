@@ -304,6 +304,8 @@ impl Widget for Label {
         response
             .widget_info(|| WidgetInfo::labeled(WidgetType::Label, ui.is_enabled(), galley.text()));
 
+        let selectable = selectable.unwrap_or_else(|| ui.style().interaction.selectable_labels);
+
         if ui.is_rect_visible(response.rect) {
             if show_tooltip_when_elided && galley.elided {
                 // Keep the sections and text, but reset everything else (especially wrapping):
@@ -328,7 +330,6 @@ impl Widget for Label {
                 Stroke::NONE
             };
 
-            let selectable = selectable.unwrap_or_else(|| ui.style().interaction.selectable_labels);
             if selectable {
                 LabelSelectionState::label_text_selection(
                     ui,
@@ -344,6 +345,10 @@ impl Widget for Label {
                         .with_underline(underline),
                 );
             }
+        } else if selectable {
+            LabelSelectionState::label_text_selection_invisible(
+                ui, &response, galley_pos, &galley,
+            );
         }
 
         response

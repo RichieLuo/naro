@@ -70,6 +70,10 @@ impl TeamLayoutMode {
 const SPLIT_MIN: f32 = 0.22;
 const SPLIT_MAX: f32 = 0.78;
 
+/// Lifetime of the upward "work reported" pulse on an org-chart connection,
+/// in egui seconds. Long enough for two Master-bound trips.
+pub const ORG_RETURN_PULSE_SECS: f64 = 2.2;
+
 /// Per-member pane state: history, live snapshot, and the model/permission
 /// overrides bound to the single fixed composer when this member is focused.
 #[derive(Clone)]
@@ -112,6 +116,9 @@ pub struct MemberPaneState {
     pub reject_feedback: String,
     /// Transient UI state for the two-step "清理 Worktree" confirmation.
     pub cleanup_confirm: bool,
+    /// Set when the user sends an interjection from this member's composer; the
+    /// chat pane consumes it once to scroll the freshly-sent bubble into view.
+    pub reveal_bottom: bool,
 }
 
 impl MemberPaneState {
@@ -153,6 +160,7 @@ impl MemberPaneState {
             reject_open: false,
             reject_feedback: String::new(),
             cleanup_confirm: false,
+            reveal_bottom: false,
         };
         state.member_name = member_name(&state.member_id, &dispatch.member_name);
         state.cwd = member_cwd(dispatch, run_cwd);
@@ -257,9 +265,28 @@ fn member_cwd(dispatch: &WorkerDispatch, run_cwd: &str) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(run_cwd))
 }
 
+/// Lightweight, per-conversation snapshot of the user's tab/split layout. It is
+/// deliberately independent of `members`/`tabs`: only the *user-chosen* view
+/// state is remembered, while live rows are re-derived from the fresh snapshot.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedTeamLayout {
+    pub layout: TeamLayoutMode,
+    pub slots: Vec<TeamTabId>,
+    pub focused: TeamTabId,
+    pub split_x: f32,
+    pub split_y: f32,
+    pub expanded_org_roles: HashSet<String>,
+}
+
 /// The whole team workspace state, hung off `Desktop`.
 pub struct TeamWorkspaceState {
     pub active_run_id: Option<String>,
+    /// The conversation the workspace currently belongs to. Layout switching is
+    /// keyed on this, never on the (per-turn) `active_run_id`.
+    pub active_conversation_id: Option<String>,
+    /// Remembered view state, keyed by conversation id. Kept across switches so
+    /// returning to a team session restores its exact split/expanded state.
+    pub saved_layouts: HashMap<String, SavedTeamLayout>,
     /// True only for a non-blank team session (team run or persisted/selected
     /// team binding). Ordinary single conversations never show team sub-tabs.
     pub team_active: bool,
@@ -272,12 +299,20 @@ pub struct TeamWorkspaceState {
     pub slots: Vec<TeamTabId>,
     /// `member_id`s whose org-chart task list is expanded beyond the first 3.
     pub expanded_org_roles: HashSet<String>,
+    /// Last observed live-org status per `member_id`, used to detect the
+    /// active → completed transition that fires a return pulse.
+    pub last_org_role_statuses: HashMap<String, String>,
+    /// Deadline (egui `ctx.input(|i| i.time)`) of each role's upward completion
+    /// pulse. Entries outside their window are pruned on the next observation.
+    pub org_return_pulses: HashMap<String, f64>,
 }
 
 impl Default for TeamWorkspaceState {
     fn default() -> Self {
         Self {
             active_run_id: None,
+            active_conversation_id: None,
+            saved_layouts: HashMap::new(),
             team_active: false,
             tabs: vec![TeamTabId::Manager],
             focused: TeamTabId::Manager,
@@ -287,6 +322,8 @@ impl Default for TeamWorkspaceState {
             split_y: 0.5,
             slots: vec![TeamTabId::Manager],
             expanded_org_roles: HashSet::new(),
+            last_org_role_statuses: HashMap::new(),
+            org_return_pulses: HashMap::new(),
         }
     }
 }
@@ -311,7 +348,16 @@ impl TeamWorkspaceState {
         tabs
     }
 
+    /// Fully clear the transient view. Used only when leaving a conversation
+    /// without a remembered layout; `saved_layouts` intentionally survives.
     pub fn reset(&mut self) {
+        self.reset_transient();
+        self.active_conversation_id = None;
+    }
+
+    /// Reset everything tied to the *currently open* conversation while keeping
+    /// the per-conversation layout archive and the new conversation anchor.
+    fn reset_transient(&mut self) {
         self.active_run_id = None;
         self.team_active = false;
         self.tabs = vec![TeamTabId::Manager];
@@ -322,14 +368,106 @@ impl TeamWorkspaceState {
         self.split_y = 0.5;
         self.slots = vec![TeamTabId::Manager];
         self.expanded_org_roles.clear();
+        self.last_org_role_statuses.clear();
+        self.org_return_pulses.clear();
     }
 
-    /// Reset focus when the open conversation's team run changes.
+    /// Legacy run-keyed reset. `sync_and_poll_team_workspace` must never call
+    /// this for a same-conversation run change — use `switch_conversation`.
     pub fn switch_run(&mut self, run_id: Option<String>) {
         if self.active_run_id != run_id {
             self.reset();
             self.active_run_id = run_id;
         }
+    }
+
+    /// Flag a member pane to scroll to its newest bubble after a send. Called by
+    /// `send_to_team_member`; kept on the state so it is unit-testable without a
+    /// full `Desktop`/`egui::Context`.
+    pub fn mark_member_reveal_bottom(&mut self, dispatch_id: &str) {
+        if let Some(member) = self.members.get_mut(dispatch_id) {
+            member.reveal_bottom = true;
+        }
+    }
+
+    /// Snapshot the current conversation's user-chosen view state, if any.
+    pub fn save_current_layout(&mut self) {
+        let Some(id) = self.active_conversation_id.clone() else {
+            return;
+        };
+        self.saved_layouts.insert(
+            id,
+            SavedTeamLayout {
+                layout: self.layout,
+                slots: self.slots.clone(),
+                focused: self.focused.clone(),
+                split_x: self.split_x,
+                split_y: self.split_y,
+                expanded_org_roles: self.expanded_org_roles.clone(),
+            },
+        );
+    }
+
+    /// Switch to another conversation (or `None` for a blank/new session).
+    /// Returns `true` when a previously saved layout was restored; the caller
+    /// should then re-run `reconcile_slots()` after the fresh snapshot/tabs are
+    /// synced so stale dispatch ids are replaced while valid tabs stay in place.
+    pub fn switch_conversation(&mut self, conversation_id: Option<String>) -> bool {
+        if self.active_conversation_id == conversation_id {
+            return false;
+        }
+        self.save_current_layout();
+        let saved = conversation_id
+            .as_ref()
+            .and_then(|id| self.saved_layouts.get(id).cloned());
+        self.reset_transient();
+        self.active_conversation_id = conversation_id;
+        let Some(saved) = saved else {
+            return false;
+        };
+        self.layout = saved.layout;
+        self.slots = saved.slots;
+        self.focused = saved.focused;
+        self.split_x = saved.split_x;
+        self.split_y = saved.split_y;
+        self.expanded_org_roles = saved.expanded_org_roles;
+        true
+    }
+
+    /// Track live-org role statuses and start an upward completion pulse when a
+    /// role transitions from an active state to `completed`. `now` is egui time.
+    pub fn track_org_role_statuses(&mut self, org: &LiveTeamOrg, now: f64) {
+        for role in &org.roles {
+            if role.status == "completed"
+                && self
+                    .last_org_role_statuses
+                    .get(&role.member_id)
+                    .is_some_and(|previous| Self::is_active_org_status(previous))
+            {
+                self.org_return_pulses
+                    .insert(role.member_id.clone(), now + ORG_RETURN_PULSE_SECS);
+            }
+            self.last_org_role_statuses
+                .insert(role.member_id.clone(), role.status.clone());
+        }
+        self.org_return_pulses.retain(|_, deadline| *deadline > now);
+    }
+
+    fn is_active_org_status(status: &str) -> bool {
+        matches!(
+            status,
+            "working" | "reworking" | "waiting_approval" | "waiting_user"
+        )
+    }
+
+    /// Fraction (0..=1) of an upward return pulse that has elapsed, or `None`
+    /// when the role has no live pulse. Exposed for rendering/tests; the chart
+    /// itself works off the deadline map directly.
+    #[allow(dead_code)]
+    pub fn org_return_pulse_progress(&self, member_id: &str, now: f64) -> Option<f32> {
+        let deadline = *self.org_return_pulses.get(member_id)?;
+        let remaining = (deadline - now).clamp(0., ORG_RETURN_PULSE_SECS);
+        Some((1. - remaining / ORG_RETURN_PULSE_SECS) as f32)
     }
 
     pub fn sync_tabs(&mut self, snapshot: &RunSnapshot) {
@@ -582,6 +720,15 @@ impl Desktop {
     /// Called from `poll.rs`: keep tabs/members in sync with the current team run
     /// and stream live snapshots + transcripts for each dispatched member.
     pub(super) fn sync_and_poll_team_workspace(&mut self, ctx: &egui::Context) {
+        // Conversation identity — not the per-turn run id — decides whether the
+        // workspace belongs to a different session. A new run id inside the same
+        // conversation is just an incremental snapshot update.
+        let conversation_id = if self.view.is_new() {
+            None
+        } else {
+            self.view.id.clone()
+        };
+        let restored = self.team_workspace.switch_conversation(conversation_id);
         let snapshot = self.team_run_snapshot();
         let team_active = !self.view.is_new()
             && (snapshot.as_ref().is_some_and(|snapshot| {
@@ -589,17 +736,38 @@ impl Desktop {
             }) || self
                 .effective_team_id(self.view.provider, self.view.id.as_deref())
                 .is_some());
-        let run_id = snapshot.as_ref().map(|snapshot| snapshot.run.id.clone());
-        self.team_workspace.switch_run(run_id);
         self.team_workspace.team_active = team_active;
 
         let Some(snapshot) = snapshot else {
-            // Planning stage: no run yet, but the team chart is already live.
+            // Planning stage (or a momentarily missing snapshot): keep tabs live
+            // but NEVER reset layout / slots / focus / splits for this session.
             self.team_workspace.sync_team_active_tabs();
+            if restored {
+                self.team_workspace.reconcile_slots();
+            }
             return;
         };
+        // Same session, new run: advance the anchor without dropping the view.
+        self.team_workspace.active_run_id = Some(snapshot.run.id.clone());
         self.team_workspace.sync_tabs(&snapshot);
         self.team_workspace.sync_members(&snapshot);
+        if restored {
+            // Restored slots must survive as-is; only stale dispatch tabs are
+            // replaced by `reconcile_slots`.
+            self.team_workspace.reconcile_slots();
+        }
+
+        let org = snapshot.live_org.clone().unwrap_or_else(|| {
+            build_live_team_org(
+                &snapshot.run,
+                snapshot.team.as_ref(),
+                snapshot.pending_plan.as_ref(),
+                &snapshot.tasks,
+                &snapshot.dispatches,
+            )
+        });
+        let now = ctx.input(|input| input.time);
+        self.team_workspace.track_org_role_statuses(&org, now);
 
         let dispatch_ids: Vec<String> = self.team_workspace.members.keys().cloned().collect();
         for dispatch_id in dispatch_ids {
@@ -753,6 +921,8 @@ impl Desktop {
             member.pending_send = true;
             member.error = None;
         }
+        // The pane will scroll this newly-sent interjection into view once.
+        self.team_workspace.mark_member_reveal_bottom(&dispatch_id);
         self.note = None;
         self.background(ctx, move |workspace| {
             Update::MemberSubmitted(
@@ -828,7 +998,9 @@ fn apply_member_snapshot(member: &mut MemberPaneState, run_id: &str, snapshot: O
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::orchestration::{OrchestrationRun, WorkerDispatch};
+    use crate::orchestration::{
+        LiveOrgManager, LiveOrgRole, LiveTeamOrg, OrchestrationRun, WorkerDispatch,
+    };
 
     fn dispatch(id: &str, member_id: &str, status: &str, cleared: bool) -> WorkerDispatch {
         WorkerDispatch {
@@ -1384,5 +1556,153 @@ mod tests {
         assert!(state.reveal_tab(TeamTabId::Manager));
         assert_eq!(state.focused, TeamTabId::Manager);
         assert_eq!(state.slots[0], TeamTabId::OrgChart);
+    }
+
+    fn org_with_role_status(status: &str) -> LiveTeamOrg {
+        LiveTeamOrg {
+            team_id: Some("team".into()),
+            team_name: "研发团队".into(),
+            stage: "running".into(),
+            manager: LiveOrgManager {
+                name: "Master".into(),
+                provider: Provider::Codex,
+                model: None,
+                status: "coordinating".into(),
+                status_label: "协调推进中".into(),
+            },
+            roles: vec![LiveOrgRole {
+                member_id: "frontend".into(),
+                name: "前端开发".into(),
+                provider: Provider::Codex,
+                model: None,
+                reasoning_effort: None,
+                dispatch_id: Some("d1".into()),
+                conversation_id: None,
+                status: status.into(),
+                rework_count: 0,
+                worktree_branch: None,
+                needs_attention: false,
+                tasks: Vec::new(),
+            }],
+        }
+    }
+
+    #[test]
+    fn switching_conversations_restores_every_layout_field() {
+        let mut state = team_state(&["d1", "d2", "d3"]);
+        state.active_conversation_id = Some("conv-a".into());
+        state.active_run_id = Some("run-a".into());
+        state.set_layout(TeamLayoutMode::GridThree);
+        state.assign_slot(0, TeamTabId::Member("d2".into()));
+        state.assign_slot(1, TeamTabId::OrgChart);
+        state.assign_slot(2, TeamTabId::Member("d1".into()));
+        state.split_x = 0.67;
+        state.split_y = 0.31;
+        state.toggle_org_role_expanded("frontend");
+        let expected_slots = state.slots.clone();
+
+        // Leaving the conversation archives the view and clears transient state.
+        assert!(!state.switch_conversation(Some("conv-b".into())));
+        assert_eq!(state.active_conversation_id.as_deref(), Some("conv-b"));
+        assert_eq!(state.layout, TeamLayoutMode::Single);
+        assert!(state.expanded_org_roles.is_empty());
+        assert!(state.active_run_id.is_none());
+        assert!(state.saved_layouts.contains_key("conv-a"));
+
+        // Coming back restores layout / slots / focus / ratios / expansions.
+        assert!(state.switch_conversation(Some("conv-a".into())));
+        assert_eq!(state.layout, TeamLayoutMode::GridThree);
+        assert_eq!(state.slots, expected_slots);
+        assert_eq!(state.focused, TeamTabId::Member("d1".into()));
+        assert_eq!(state.split_x, 0.67);
+        assert_eq!(state.split_y, 0.31);
+        assert!(state.expanded_org_roles.contains("frontend"));
+
+        // A post-restore sync keeps every still-valid tab exactly where it was
+        // and only replaces the cleared one.
+        let snap = snapshot(vec![
+            dispatch("d1", "frontend", "running", false),
+            dispatch("d2", "backend", "running", false),
+            dispatch("d3", "test", "completed", true),
+        ]);
+        state.team_active = true;
+        state.sync_tabs(&snap);
+        state.reconcile_slots();
+        assert_eq!(state.layout, TeamLayoutMode::GridThree);
+        assert!(!state.slots.contains(&TeamTabId::Member("d3".into())));
+        assert!(state.slots.contains(&TeamTabId::Member("d1".into())));
+        assert!(state.slots.contains(&TeamTabId::Member("d2".into())));
+        assert!(state.expanded_org_roles.contains("frontend"));
+    }
+
+    #[test]
+    fn same_conversation_new_run_keeps_split_layout_and_slots() {
+        let mut state = team_state(&["d1", "d2"]);
+        state.active_conversation_id = Some("conv-a".into());
+        state.set_layout(TeamLayoutMode::SplitVertical);
+        state.assign_slot(0, TeamTabId::OrgChart);
+        state.assign_slot(1, TeamTabId::Member("d1".into()));
+        state.split_x = 0.64;
+        state.split_y = 0.29;
+        state.toggle_org_role_expanded("backend");
+        let slots = state.slots.clone();
+
+        // Same conversation: not a switch, so nothing is reset when a new run
+        // id arrives (first proposal / dispatch).
+        assert!(!state.switch_conversation(Some("conv-a".into())));
+        state.active_run_id = Some("run-new".into());
+        let snap = snapshot(vec![
+            dispatch("d1", "frontend", "running", false),
+            dispatch("d2", "backend", "running", false),
+        ]);
+        state.sync_tabs(&snap);
+        state.sync_members(&snap);
+
+        assert_eq!(state.active_run_id.as_deref(), Some("run-new"));
+        assert_eq!(state.layout, TeamLayoutMode::SplitVertical);
+        assert_eq!(state.slots, slots);
+        assert_eq!(state.split_x, 0.64);
+        assert_eq!(state.split_y, 0.29);
+        assert!(state.expanded_org_roles.contains("backend"));
+
+        // A momentarily missing snapshot must not reset the session either.
+        assert!(!state.switch_conversation(Some("conv-a".into())));
+        state.sync_team_active_tabs();
+        assert_eq!(state.active_conversation_id.as_deref(), Some("conv-a"));
+        assert_eq!(state.active_run_id.as_deref(), Some("run-new"));
+        assert_eq!(state.layout, TeamLayoutMode::SplitVertical);
+        assert!(state.expanded_org_roles.contains("backend"));
+    }
+
+    #[test]
+    fn member_send_and_role_completion_set_scroll_and_return_pulse() {
+        let mut state = team_state(&["d1"]);
+        state.sync_members(&snapshot(vec![dispatch("d1", "frontend", "running", false)]));
+        assert!(!state.members["d1"].reveal_bottom);
+
+        // `send_to_team_member` routes through this helper after a submit.
+        state.mark_member_reveal_bottom("d1");
+        assert!(state.members["d1"].reveal_bottom);
+        assert!(std::mem::take(&mut state.members.get_mut("d1").unwrap().reveal_bottom));
+        assert!(!state.members["d1"].reveal_bottom);
+
+        // Active → completed starts the upward return pulse.
+        state.track_org_role_statuses(&org_with_role_status("working"), 0.0);
+        assert!(state.org_return_pulses.is_empty());
+        state.track_org_role_statuses(&org_with_role_status("completed"), 1.0);
+        let deadline = state.org_return_pulses["frontend"];
+        assert!((deadline - (1.0 + ORG_RETURN_PULSE_SECS)).abs() < 1e-6);
+        assert!(state.org_return_pulse_progress("frontend", 1.0).unwrap() < 0.01);
+        assert!(
+            (state.org_return_pulse_progress("frontend", 2.1).unwrap() - 0.5).abs() < 0.02
+        );
+
+        // A non-active status is not a transition, and expired pulses are pruned.
+        let mut idle = team_state(&[]);
+        idle.track_org_role_statuses(&org_with_role_status("idle"), 0.0);
+        idle.track_org_role_statuses(&org_with_role_status("completed"), 1.0);
+        assert!(idle.org_return_pulses.is_empty());
+        state.track_org_role_statuses(&org_with_role_status("completed"), deadline + 0.01);
+        assert!(state.org_return_pulses.is_empty());
     }
 }

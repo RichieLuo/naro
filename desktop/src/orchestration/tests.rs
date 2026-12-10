@@ -2264,3 +2264,154 @@ fn store_snapshot_and_list_snapshots_carry_live_org() {
     assert_eq!(live.roles.len(), 1);
     assert_eq!(live.roles[0].tasks[0].title, "前端任务");
 }
+
+// ---------------------------------------------------------------------------
+// Task 5B — finished team runs must close out (backend + projection)
+// ---------------------------------------------------------------------------
+
+fn pending_plan(run_id: &str) -> DispatchPlan {
+    DispatchPlan {
+        id: format!("plan-{run_id}"),
+        run_id: run_id.into(),
+        team_id: "team-live".into(),
+        summary: "待审批方案".into(),
+        items: Vec::new(),
+        status: "pending".into(),
+        feedback: None,
+        created_at: 1,
+        updated_at: 1,
+    }
+}
+
+#[test]
+fn team_run_closes_out_when_coordinator_and_all_work_finish() {
+    let dir = TempDir::new("run-closeout");
+    let orch = test_orchestrator(&dir);
+    let run = live_run("active");
+    let mut active = run.clone();
+    active.coordinator_run_id = Some("coord-run".into());
+    {
+        let store = orch.0.store.lock().unwrap();
+        store.upsert_run(&active).unwrap();
+        store
+            .upsert_task(&live_task("t-fe", "前端任务", "frontend", "completed", &[], 1))
+            .unwrap();
+        let mut dispatch = live_dispatch("d-fe", "t-fe", "frontend", "completed", 1);
+        dispatch.ended_at = Some(10);
+        store.upsert_dispatch(&dispatch).unwrap();
+    }
+
+    // While the coordinator turn is live the run must stay active.
+    assert!(!runtime::run_fully_settled(&orch.0.store.lock().unwrap(), &active));
+
+    let token = "c".repeat(64);
+    orch.0.tokens.lock().unwrap().insert(
+        token.clone(),
+        runtime::TokenGrant::Coordinator(runtime::CoordinatorContext {
+            run_id: Some(run.id.clone()),
+            provider: Provider::Codex,
+            session_id: None,
+            conversation_id: None,
+            parent_run_id: "coord-run".into(),
+            cwd: std::path::PathBuf::from("/work"),
+            model: None,
+            reasoning_effort: None,
+            permission_mode: None,
+            origin_client_id: None,
+            objective_hint: String::new(),
+            team_id: None,
+            turn_wave_id: None,
+        }),
+    );
+    orch.coordinator_turn_finished(&token, false);
+
+    let settled = orch
+        .0
+        .store
+        .lock()
+        .unwrap()
+        .get_run(&run.id)
+        .unwrap()
+        .unwrap();
+    assert!(settled.coordinator_run_id.is_none());
+    assert_eq!(settled.status, "completed");
+
+    // A pending plan blocks closeout even with no live work.
+    let run2 = OrchestrationRun {
+        id: "closeout-plan".into(),
+        ..live_run("active")
+    };
+    {
+        let store = orch.0.store.lock().unwrap();
+        store.upsert_run(&run2).unwrap();
+        let mut task = live_task("t-fe", "前端任务", "frontend", "completed", &[], 1);
+        task.run_id = run2.id.clone();
+        store.upsert_task(&task).unwrap();
+        store
+            .upsert_plan(&DispatchPlan {
+                run_id: run2.id.clone(),
+                ..pending_plan(&run2.id)
+            })
+            .unwrap();
+    }
+    orch.maybe_complete_run(&run2.id);
+    assert_eq!(
+        orch.0.store.lock().unwrap().get_run(&run2.id).unwrap().unwrap().status,
+        "active",
+        "pending approval must keep the run active"
+    );
+
+    // An unfinished (failed) dispatch also blocks closeout.
+    let run3 = OrchestrationRun {
+        id: "closeout-failed".into(),
+        ..live_run("active")
+    };
+    {
+        let store = orch.0.store.lock().unwrap();
+        store.upsert_run(&run3).unwrap();
+        let mut dispatch = live_dispatch("d-fe", "t-fe", "frontend", "failed", 1);
+        dispatch.run_id = run3.id.clone();
+        store.upsert_dispatch(&dispatch).unwrap();
+    }
+    orch.maybe_complete_run(&run3.id);
+    assert_eq!(
+        orch.0.store.lock().unwrap().get_run(&run3.id).unwrap().unwrap().status,
+        "active"
+    );
+}
+
+#[test]
+fn live_org_fully_settled_run_projects_completed_stage_and_manager() {
+    let team = live_team();
+    let tasks = vec![live_task("t-fe", "前端任务", "frontend", "completed", &[], 1)];
+    let dispatches = vec![live_dispatch("d-fe", "t-fe", "frontend", "completed", 1)];
+    let mut run = live_run("active");
+    run.coordinator_run_id = None;
+
+    let org = build_live_team_org(&run, Some(&team), None, &tasks, &dispatches);
+    assert_eq!(org.stage, "completed");
+    assert_eq!(org.manager.status, "completed");
+    assert_eq!(org.manager.status_label, "已完成");
+    assert_eq!(org.roles[0].status, "completed");
+
+    // Still awaiting plan approval → not completed, amber manager state.
+    let org = build_live_team_org(
+        &run,
+        Some(&team),
+        Some(&pending_plan(&run.id)),
+        &tasks,
+        &dispatches,
+    );
+    assert_eq!(org.manager.status, "pending_approval");
+    assert_ne!(org.stage, "completed");
+
+    // A live dispatch keeps the chart in the running stage.
+    let org = build_live_team_org(
+        &run,
+        Some(&team),
+        None,
+        &tasks,
+        &[live_dispatch("d-fe", "t-fe", "frontend", "running", 1)],
+    );
+    assert_eq!(org.stage, "running");
+}

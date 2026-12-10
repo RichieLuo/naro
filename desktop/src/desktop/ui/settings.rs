@@ -80,7 +80,7 @@ const SETTINGS_SEARCH_ENTRIES: &[SettingsSearchEntry] = &[
         tab: SettingsTab::Session,
         title: "默认引擎",
         description: "配置新建会话时默认使用的 AI 引擎。",
-        keywords: "engine provider codex claude antigravity grok deepseek",
+        keywords: "engine provider codex claude antigravity grok deepseek muse",
     },
     SettingsSearchEntry {
         tab: SettingsTab::Session,
@@ -100,12 +100,15 @@ const SETTINGS_SEARCH_ENTRIES: &[SettingsSearchEntry] = &[
         description: "加入队列会在当前回复结束后发送。引导会话会把消息送入正在回复的当前轮。",
         keywords: "queue steer send mode message composer",
     },
+    // 路由组设置入口暂时屏蔽
+    /*
     SettingsSearchEntry {
         tab: SettingsTab::Session,
         title: "任务模型路由组",
         description: "可配置多个不同路由组，全局启用或按会话单独指定。规则修改从下一轮生效。",
         keywords: "routing group classifier rule intent json split",
     },
+    */
     SettingsSearchEntry {
         tab: SettingsTab::Notifications,
         title: "启用通知",
@@ -744,6 +747,8 @@ impl Desktop {
                                                         },
                                                     );
                                                 });
+                                                // 路由组设置区暂时屏蔽
+                                                /*
                                                 ui.add_space(16.);
                                                 let all_models = aggregated_models(&self.models);
                                                 if page.routing_config.groups.is_empty() {
@@ -1262,6 +1267,7 @@ impl Desktop {
                                                             });
                                                     },
                                                 );
+                                                */
                                             }
                                             SettingsTab::Notifications => {
                                                 let previous = self.notification_settings;

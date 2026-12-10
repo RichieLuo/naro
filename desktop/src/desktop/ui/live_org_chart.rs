@@ -5,30 +5,136 @@
 //! row of peer cards. Unlike the team editor preview, these cards are live:
 //! they show task previews, dependency hints and attention states.
 
+use super::effort_wave::motion_allowed;
 use super::team_workspace::{org_status_kind, status_color};
-use super::teams::{
-    ORG_GAP_X, ORG_MANAGER_H, ORG_MANAGER_W, ORG_TRUNK, org_node_frame, status_pill,
-};
+use super::teams::{ORG_GAP_X, ORG_TRUNK, org_node_frame, status_pill};
 use super::*;
+use crate::desktop::team_workspace::ORG_RETURN_PULSE_SECS;
 use crate::orchestration::{LiveOrgRole, LiveOrgTask, LiveTeamOrg};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
+/// Dedicated Master-node metrics for the live chart. The settings-page preview
+/// uses a shorter `ORG_MANAGER_H`; the live node carries four dense rows and
+/// needs the extra height to keep every line inside the frame at high DPI.
+pub(super) const LIVE_MANAGER_W: f32 = 256.;
+pub(super) const LIVE_MANAGER_H: f32 = 124.;
 const LIVE_ROLE_MIN_W: f32 = 220.;
 const LIVE_ROLE_MAX_W: f32 = 248.;
 const TASK_PREVIEW_LIMIT: usize = 3;
 
-// Vertical metrics mirrored from `org_node_frame` and the widgets painted
-// inside a role card. `role_card_height` uses these to grow the card on demand
-// instead of clipping expanded task rows.
+/// One full downward trip takes this long; the upward report completes two
+/// trips inside its `ORG_RETURN_PULSE_SECS` window.
+const DOWN_PULSE_CYCLE_SECS: f64 = 1.4;
+const ORG_RETURN_PULSE_LOOPS: f64 = 2.0;
+
+/// A point on the orthogonal Master ↔ role connection path.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct OrgPulsePoint {
+    pub x: f32,
+    pub y: f32,
+}
+
+/// `Master bottom → (master_cx, rail_y) → (role_cx, rail_y) → Role top`, with
+/// the three segment lengths. Geometry is shared by the trunk painter (outside
+/// the horizontal scroll area) and the rail/branch painter (inside it), so a
+/// pulse stays continuous where the two painters meet.
+pub(super) fn org_pulse_path(
+    master_cx: f32,
+    master_bottom: f32,
+    rail_y: f32,
+    role_cx: f32,
+    role_top: f32,
+) -> ([OrgPulsePoint; 4], [f32; 3]) {
+    let points = [
+        OrgPulsePoint {
+            x: master_cx,
+            y: master_bottom,
+        },
+        OrgPulsePoint {
+            x: master_cx,
+            y: rail_y,
+        },
+        OrgPulsePoint {
+            x: role_cx,
+            y: rail_y,
+        },
+        OrgPulsePoint {
+            x: role_cx,
+            y: role_top,
+        },
+    ];
+    let lengths = [
+        (points[1].y - points[0].y).abs(),
+        (points[2].x - points[1].x).abs(),
+        (points[3].y - points[2].y).abs(),
+    ];
+    (points, lengths)
+}
+
+/// Sample the path by *global* path length. Returns the point and the segment
+/// index (0 = trunk, 1 = rail, 2 = role branch) it lies on.
+pub(super) fn org_pulse_sample(
+    path: &([OrgPulsePoint; 4], [f32; 3]),
+    t: f32,
+) -> (OrgPulsePoint, usize) {
+    let (points, lengths) = path;
+    let total: f32 = lengths.iter().sum();
+    if total <= 0. {
+        return (points[0], 0);
+    }
+    let mut distance = t.clamp(0., 1.) * total;
+    for (index, length) in lengths.iter().enumerate() {
+        if distance <= *length || index == lengths.len() - 1 {
+            let fraction = if *length <= 0. {
+                0.
+            } else {
+                (distance / *length).clamp(0., 1.)
+            };
+            return (
+                OrgPulsePoint {
+                    x: points[index].x + (points[index + 1].x - points[index].x) * fraction,
+                    y: points[index].y + (points[index + 1].y - points[index].y) * fraction,
+                },
+                index,
+            );
+        }
+        distance -= *length;
+    }
+    (points[3], lengths.len() - 1)
+}
+
+/// Draw a soft glow around a solid core, independent of which painter owns the
+/// segment, so the dot looks identical on trunk and rail.
+fn paint_pulse_dot(painter: &egui::Painter, point: OrgPulsePoint, color: Color32) {
+    let center = egui::pos2(point.x, point.y);
+    painter.circle_filled(center, 7., color.gamma_multiply(0.18));
+    painter.circle_filled(center, 4.2, color.gamma_multiply(0.42));
+    painter.circle_filled(center, 2.1, color);
+}
+
+// Style B metrics: a compact role header plus a vertical stack of independent
+// task cards. Every value is consumed by both the painter and the height
+// helpers below, so the shared rail row can never clip an expanded column.
 const CARD_PAD_Y: f32 = 16.; // org_node_frame shrink2(vec2(10., 8.))
-const CARD_GAP_Y: f32 = 2.; // org_node_frame item_spacing.y
-const HEADER_H: f32 = 16.;
-const STATUS_H: f32 = 15.;
-const BADGE_H: f32 = 20.;
-const SEPARATOR_H: f32 = 3.;
-const TASK_ROW_H: f32 = 22.;
-const EMPTY_H: f32 = 14.;
+const HEADER_TOP_PAD: f32 = 6.; // breathing room above row 1 inside the frame
+const ROW_GAP_Y: f32 = 6.; // loosened item_spacing.y inside the header
+const HEADER_ROW_H: f32 = 16.; // 16x16 provider logo / status dot + label
+const STATUS_ROW_H: f32 = 16.; // status text + model name
+const BADGE_ROW_H: f32 = 20.; // worktree branch + rework pill
+/// Two content rows plus relaxed padding (70px). Comfortable enough that the
+/// frame never clips the logo, status or model at high DPI.
+const ROLE_HEADER_BASE_H: f32 =
+    CARD_PAD_Y + HEADER_TOP_PAD + HEADER_ROW_H + ROW_GAP_Y + STATUS_ROW_H + 10.;
+/// Extra height for the optional badge row: its own 20px plus 4px of breathing
+/// room (the inter-row gap reuses a little of the base card's spare padding).
+const ROLE_HEADER_BADGE_H: f32 = BADGE_ROW_H + 4.;
+
+const TASK_CARD_H: f32 = 30.;
+const EMPTY_CARD_H: f32 = 24.;
+const TASK_CARD_GAP: f32 = 6.;
+const TASK_CARD_TOP_GAP: f32 = 8.;
 const TOGGLE_H: f32 = 22.;
+const COLUMN_BOTTOM_PAD: f32 = 6.;
 
 fn has_badges(role: &LiveOrgRole) -> bool {
     role.worktree_branch
@@ -37,30 +143,39 @@ fn has_badges(role: &LiveOrgRole) -> bool {
         || role.rework_count > 0
 }
 
-/// Exact height a role card needs for its current rows. Used both for the card
-/// itself and for the shared rail row height, so expanding one role never
-/// clips its tasks or its "收起" button.
-pub(super) fn role_card_height(role: &LiveOrgRole, expanded: bool) -> f32 {
-    let visible_tasks = if expanded {
+/// Height of the top role card. Row 1 is the provider logo + role name, row 2
+/// the status dot + status + model, and row 3 only exists when there are
+/// branch/rework badges to show.
+pub(super) fn role_header_height(role: &LiveOrgRole) -> f32 {
+    ROLE_HEADER_BASE_H + if has_badges(role) { ROLE_HEADER_BADGE_H } else { 0. }
+}
+
+/// How many task cards are visible for a role in the current expand state.
+fn visible_task_count(role: &LiveOrgRole, expanded: bool) -> usize {
+    if expanded {
         role.tasks.len()
     } else {
-        role.tasks.len().min(TASK_PREVIEW_LIMIT).max(1)
-    };
-    let task_h = if role.tasks.is_empty() {
-        EMPTY_H
+        role.tasks.len().min(TASK_PREVIEW_LIMIT)
+    }
+}
+
+/// Exact height of a whole role column: header + connector gap + visible task
+/// cards (including the gaps between them) + optional toggle + bottom safety
+/// padding. Used as the shared horizontal ScrollArea row height so expanding
+/// any role never clips its cards or its "收起" button.
+pub(super) fn role_column_height(role: &LiveOrgRole, expanded: bool) -> f32 {
+    let mut height = role_header_height(role) + TASK_CARD_TOP_GAP;
+    if role.tasks.is_empty() {
+        height += EMPTY_CARD_H;
     } else {
-        visible_tasks as f32 * TASK_ROW_H
-    };
-    let badge_h = if has_badges(role) { BADGE_H } else { 0. };
-    let toggle_h = if role.tasks.len() > TASK_PREVIEW_LIMIT {
-        TOGGLE_H
-    } else {
-        0.
-    };
-    // header, status, [badge], separator, task block, [toggle]
-    let widgets = 4 + usize::from(has_badges(role)) + usize::from(toggle_h > 0.);
-    let gaps = (widgets - 1) as f32 * CARD_GAP_Y;
-    CARD_PAD_Y + HEADER_H + STATUS_H + badge_h + SEPARATOR_H + task_h + toggle_h + gaps
+        let visible = visible_task_count(role, expanded);
+        height += visible as f32 * TASK_CARD_H
+            + visible.saturating_sub(1) as f32 * TASK_CARD_GAP;
+    }
+    if role.tasks.len() > TASK_PREVIEW_LIMIT {
+        height += TASK_CARD_GAP + TOGGLE_H;
+    }
+    height + COLUMN_BOTTOM_PAD
 }
 
 /// What a click on the live chart should do. The caller owns all state changes.
@@ -103,30 +218,45 @@ fn task_status_label(language: Language, status: &str) -> &'static str {
     language.text(zh)
 }
 
-/// Paint one live task row. Returns true when the row itself was clicked.
-fn paint_task_row(ui: &mut Ui, task: &LiveOrgTask, language: Language, palette: Palette) -> bool {
-    let (rect, response) = ui.allocate_exact_size(
-        vec2(ui.available_width().max(1.), TASK_ROW_H),
-        egui::Sense::click(),
-    );
+/// Paint one independent, rounded task card. Returns true when it was clicked.
+fn paint_task_card(
+    ui: &mut Ui,
+    rect: Rect,
+    task: &LiveOrgTask,
+    language: Language,
+    palette: Palette,
+    id: egui::Id,
+) -> bool {
+    let response = ui.interact(rect, id, egui::Sense::click());
+    let hovered = response.hovered();
     if ui.is_rect_visible(rect) {
+        ui.painter().rect(
+            rect,
+            7.,
+            if hovered { palette.tint } else { palette.paper },
+            Stroke::new(1., if hovered { palette.accent } else { palette.line }),
+            StrokeKind::Inside,
+        );
+
         let kind = org_status_kind(&task.status, false);
         let dot = status_color(kind, palette);
-        ui.painter()
-            .circle_filled(egui::pos2(rect.left() + 5., rect.center().y), 3., dot);
-        let mut x = rect.left() + 13.;
+        let center_y = rect.center().y;
+        let mut x = rect.left() + 9.;
+        ui.painter().circle_filled(egui::pos2(x, center_y), 3., dot);
+        x += 6.;
+
         let label_galley = ui.painter().layout_no_wrap(
             task_status_label(language, &task.status).to_owned(),
             FontId::proportional(9.5),
             dot,
         );
         let label_width = label_galley.size().x;
-        let label_pos = egui::pos2(x, rect.center().y - label_galley.size().y * 0.5);
+        let label_pos = egui::pos2(x, center_y - label_galley.size().y * 0.5);
         ui.painter().galley(label_pos, label_galley, dot);
         x += label_width + 6.;
 
         // waiting_deps keeps a short, clipped inline dependency hint so the
-        // reason for the wait is legible without overflowing the card.
+        // reason for the wait stays legible without overflowing the card.
         let hint = (task.status == "waiting_deps" && !task.deps_titles.is_empty())
             .then(|| format!("{}: {}", language.text("等待"), task.deps_titles.join("、")));
         let hint_galley = hint.as_deref().map(|text| {
@@ -135,27 +265,26 @@ fn paint_task_row(ui: &mut Ui, task: &LiveOrgTask, language: Language, palette: 
         });
         let hint_w = hint_galley
             .as_ref()
-            .map(|galley| galley.size().x.min((rect.width() * 0.55).max(24.)))
+            .map(|galley| galley.size().x.min((rect.width() * 0.42).max(24.)))
             .unwrap_or(0.);
         let gap = if hint.is_some() { 6. } else { 0. };
-        let title_end = (rect.right() - 4. - hint_w - gap).max(x + 1.);
+        let title_end = (rect.right() - 9. - hint_w - gap).max(x + 1.);
 
         let title_galley = ui.painter().layout_no_wrap(
             task.title.clone(),
             FontId::proportional(10.5),
             palette.ink,
         );
-        let title_pos = egui::pos2(x, rect.center().y - title_galley.size().y * 0.5);
+        let title_pos = egui::pos2(x, center_y - title_galley.size().y * 0.5);
         let title_clip = egui::Rect::from_x_y_ranges(x..=title_end, rect.y_range())
             .intersect(ui.clip_rect());
-        ui.painter().with_clip_rect(title_clip).galley(
-            title_pos,
-            title_galley,
-            if response.hovered() { palette.accent } else { palette.ink },
-        );
+        let title_color = if hovered { palette.accent } else { palette.ink };
+        ui.painter()
+            .with_clip_rect(title_clip)
+            .galley(title_pos, title_galley, title_color);
         if let Some(galley) = hint_galley {
-            let hint_x = rect.right() - hint_w - 2.;
-            let hint_pos = egui::pos2(hint_x, rect.center().y - galley.size().y * 0.5);
+            let hint_x = rect.right() - 9. - hint_w;
+            let hint_pos = egui::pos2(hint_x, center_y - galley.size().y * 0.5);
             let hint_clip = egui::Rect::from_x_y_ranges(hint_x..=rect.right(), rect.y_range())
                 .intersect(ui.clip_rect());
             ui.painter().with_clip_rect(hint_clip).galley(hint_pos, galley, palette.muted);
@@ -172,7 +301,10 @@ fn paint_task_row(ui: &mut Ui, task: &LiveOrgTask, language: Language, palette: 
     if let Some(summary) = task.result_summary.as_deref().filter(|text| !text.trim().is_empty()) {
         hover.push_str(&format!("\n{summary}"));
     }
-    response.on_hover_text(hover).clicked()
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(hover)
+        .clicked()
 }
 
 fn paint_live_role(
@@ -185,18 +317,25 @@ fn paint_live_role(
     let palette = Palette::of(ui);
     let kind = org_status_kind(&role.status, role.needs_attention);
     let color = status_color(kind, palette);
-    let response = ui.interact(
-        rect,
+
+    // Style B: the frame holds only role information. The pulse still lands
+    // on this card's top midpoint; the task cards live entirely below it.
+    let header_rect = Rect::from_min_size(rect.min, vec2(rect.width(), role_header_height(role)));
+    let header_response = ui.interact(
+        header_rect,
         ui.make_persistent_id(("live org role", &role.member_id)),
         egui::Sense::click(),
     );
     let attention = role.needs_attention || role.status == "failed";
     let mut action = None;
-    org_node_frame(ui, rect, false, response.hovered() || attention, |ui| {
-        // Header: provider logo, role name, status dot + label.
+
+    org_node_frame(ui, header_rect, false, header_response.hovered() || attention, |ui| {
+        ui.add_space(HEADER_TOP_PAD);
+        ui.spacing_mut().item_spacing.y = ROW_GAP_Y;
+        // Row 1: provider logo + bold role name (hover reveals the full name).
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = vec2(5., 0.);
-            let (logo_rect, _) = ui.allocate_exact_size(vec2(14., 14.), egui::Sense::hover());
+            let (logo_rect, _) = ui.allocate_exact_size(vec2(16., 16.), egui::Sense::hover());
             paint_provider_logo(ui, role.provider, logo_rect);
             ui.add(
                 Label::new(RichText::new(&role.name).size(12.5).strong().color(palette.ink))
@@ -204,6 +343,7 @@ fn paint_live_role(
             )
             .on_hover_text(role.name.clone());
         });
+        // Row 2: status dot + status text + model name.
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = vec2(5., 0.);
             let (dot, _) = ui.allocate_exact_size(vec2(8., 8.), egui::Sense::hover());
@@ -216,8 +356,7 @@ fn paint_live_role(
                 .unwrap_or_else(|| role.provider.label());
             ui.add(Label::new(RichText::new(model).size(10.).color(palette.muted)).truncate());
         });
-        // Lightweight branch / rework badges — only when there is something to
-        // show, so cards without badges do not waste a blank row.
+        // Row 3 (only when needed): worktree branch + rework pill.
         if has_badges(role) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = vec2(5., 0.);
@@ -243,45 +382,109 @@ fn paint_live_role(
                 }
             });
         }
-        ui.separator();
+    });
 
-        let limit = if expanded { role.tasks.len() } else { role.tasks.len().min(TASK_PREVIEW_LIMIT) };
-        let mut task_clicked = false;
-        for task in role.tasks.iter().take(limit) {
-            task_clicked |= paint_task_row(ui, task, language, palette);
-        }
-        if role.tasks.is_empty() {
-            ui.label(
-                RichText::new(language.text("等待任务派发"))
-                    .size(10.5)
-                    .color(palette.muted),
+    let role_click = || LiveOrgChartAction::Role {
+        dispatch_id: role.dispatch_id.clone(),
+        member_id: role.member_id.clone(),
+        name: role.name.clone(),
+    };
+
+    // A short vertical rule ties the stacked cards back to their role.
+    let first_card_top = header_rect.bottom() + TASK_CARD_TOP_GAP;
+    ui.painter().vline(
+        rect.center().x,
+        header_rect.bottom()..=first_card_top,
+        Stroke::new(1., palette.line),
+    );
+
+    let mut next_y = first_card_top;
+    if role.tasks.is_empty() {
+        // Pale placeholder card, aligned with the real task cards below.
+        let card_rect = Rect::from_min_size(
+            egui::pos2(rect.left(), next_y),
+            vec2(rect.width(), EMPTY_CARD_H),
+        );
+        if ui.is_rect_visible(card_rect) {
+            ui.painter().rect(
+                card_rect,
+                7.,
+                palette.soft,
+                Stroke::new(1., palette.line),
+                StrokeKind::Inside,
+            );
+            ui.painter().text(
+                card_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                language.text("等待任务派发"),
+                FontId::proportional(10.5),
+                palette.muted,
             );
         }
-        let mut toggle_clicked = false;
-        if role.tasks.len() > TASK_PREVIEW_LIMIT {
-            let label = if expanded {
-                language.text("收起").to_owned()
-            } else {
-                language.format("查看更多 (+{count})", &[("count", &(role.tasks.len() - TASK_PREVIEW_LIMIT).to_string())])
-            };
-            if ui
-                .add(Button::new(RichText::new(label).size(10.5).color(palette.accent)).frame(false))
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .clicked()
-            {
-                toggle_clicked = true;
+    } else {
+        let visible = visible_task_count(role, expanded);
+        for (index, task) in role.tasks.iter().take(visible).enumerate() {
+            let card_rect = Rect::from_min_size(
+                egui::pos2(rect.left(), next_y),
+                vec2(rect.width(), TASK_CARD_H),
+            );
+            let id = ui.make_persistent_id((
+                "live org task",
+                &role.member_id,
+                index,
+                &task.task_id,
+            ));
+            if paint_task_card(ui, card_rect, task, language, palette, id) {
+                action = Some(role_click());
             }
+            next_y += TASK_CARD_H + TASK_CARD_GAP;
         }
-        if toggle_clicked {
+    }
+
+    // Lightweight full-width toggle, tucked directly under the last card.
+    if role.tasks.len() > TASK_PREVIEW_LIMIT {
+        let label = if expanded {
+            language.text("收起").to_owned()
+        } else {
+            language.format(
+                "查看更多 (+{count})",
+                &[("count", &(role.tasks.len() - TASK_PREVIEW_LIMIT).to_string())],
+            )
+        };
+        let toggle_rect = Rect::from_min_size(
+            egui::pos2(rect.left(), next_y),
+            vec2(rect.width(), TOGGLE_H),
+        );
+        let toggle_response = ui.interact(
+            toggle_rect,
+            ui.make_persistent_id(("live org toggle", &role.member_id)),
+            egui::Sense::click(),
+        );
+        if ui.is_rect_visible(toggle_rect) {
+            let galley = ui
+                .painter()
+                .layout_no_wrap(label, FontId::proportional(10.5), palette.accent);
+            let pos = egui::pos2(
+                toggle_rect.center().x - galley.size().x * 0.5,
+                toggle_rect.center().y - galley.size().y * 0.5,
+            );
+            ui.painter().galley(pos, galley, palette.accent);
+        }
+        if toggle_response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
             action = Some(LiveOrgChartAction::ToggleExpand(role.member_id.clone()));
-        } else if task_clicked || response.clicked() {
-            action = Some(LiveOrgChartAction::Role {
-                dispatch_id: role.dispatch_id.clone(),
-                member_id: role.member_id.clone(),
-                name: role.name.clone(),
-            });
         }
-    });
+    }
+
+    if action.is_none()
+        && header_response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+    {
+        action = Some(role_click());
+    }
     action
 }
 
@@ -292,13 +495,15 @@ pub(super) fn render_live_org_chart(
     org: &LiveTeamOrg,
     language: Language,
     expanded: &HashSet<String>,
+    return_pulses: &HashMap<String, f64>,
 ) -> Option<LiveOrgChartAction> {
     let palette = Palette::of(ui);
     let width = ui.available_width().max(1.);
-    let (manager_row, _) = ui.allocate_exact_size(vec2(width, ORG_MANAGER_H), egui::Sense::hover());
+    let (manager_row, _) =
+        ui.allocate_exact_size(vec2(width, LIVE_MANAGER_H), egui::Sense::hover());
     let manager_rect = Rect::from_center_size(
         manager_row.center(),
-        vec2(ORG_MANAGER_W.min(width), ORG_MANAGER_H),
+        vec2(LIVE_MANAGER_W.min(width), LIVE_MANAGER_H),
     );
     let manager_response = ui.interact(
         manager_rect,
@@ -308,6 +513,9 @@ pub(super) fn render_live_org_chart(
     let manager_kind = org_status_kind(&org.manager.status, false);
     let manager_color = status_color(manager_kind, palette);
     org_node_frame(ui, manager_rect, true, manager_response.hovered(), |ui| {
+        // Four compact rows with a tight vertical rhythm leave comfortable
+        // breathing room inside the taller live-only frame.
+        ui.spacing_mut().item_spacing.y = 1.;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = vec2(6., 0.);
             let (logo_rect, _) = ui.allocate_exact_size(vec2(16., 16.), egui::Sense::hover());
@@ -315,7 +523,7 @@ pub(super) fn render_live_org_chart(
             ui.add(
                 Label::new(
                     RichText::new(&org.manager.name)
-                        .size(13.5)
+                        .size(12.5)
                         .strong()
                         .color(palette.ink),
                 )
@@ -342,13 +550,13 @@ pub(super) fn render_live_org_chart(
         ui.add(
             Label::new(
                 RichText::new(format!("{} · {}", org.manager.provider.label(), model))
-                    .size(11.)
+                    .size(10.5)
                     .color(palette.muted),
             )
             .truncate(),
         );
         ui.add(
-            Label::new(RichText::new(&org.team_name).size(10.5).color(palette.muted)).truncate(),
+            Label::new(RichText::new(&org.team_name).size(10.).color(palette.muted)).truncate(),
         );
     });
     let mut action = manager_response
@@ -374,41 +582,113 @@ pub(super) fn render_live_org_chart(
     let node_w = ((width - gaps) / peer_count as f32)
         .clamp(LIVE_ROLE_MIN_W.min(width), LIVE_ROLE_MAX_W);
     let row_width = peer_count as f32 * node_w + gaps;
-    let max_card_h = org
+    // Allocate the row for the tallest *column* (header + stacked task cards),
+    // not for a single card, so an expanded role never clips its tail.
+    let max_column_h = org
         .roles
         .iter()
-        .map(|role| role_card_height(role, expanded.contains(&role.member_id)))
+        .map(|role| role_column_height(role, expanded.contains(&role.member_id)))
         .fold(0.0_f32, f32::max);
     let stroke = Stroke::new(1.5, palette.line);
+    // One coordinate system for all three path segments. The trunk is painted
+    // here, outside the horizontal ScrollArea; the rail and branches are painted
+    // inside it with the very same numbers so a pulse never jumps at the seam.
     let rail_y = ui.available_rect_before_wrap().top() + ORG_TRUNK / 2.;
+    let row_top = rail_y - ORG_TRUNK / 2.;
+    // Top midpoint of every role's *main* card, where the branch line and both
+    // pulse directions terminate. Task cards below never move this anchor.
+    let role_top_y = row_top + ORG_TRUNK;
+    // The rail/branch/card geometry lives inside a horizontal ScrollArea, whose
+    // child UI is shifted left by its scroll offset. Read that same state so the
+    // Master-side trunk pulse and the scrolled card share one x coordinate.
+    let scroll_id = ui.make_persistent_id(egui::Id::new("live team org roles"));
+    let scroll_x = egui::containers::scroll_area::State::load(ui.ctx(), scroll_id)
+        .map(|state| state.offset.x)
+        .unwrap_or(0.);
+    let row_left = ui.available_rect_before_wrap().left() - scroll_x;
+    let first_center_x = row_left + (row_width.max(width) - row_width + node_w) * 0.5;
+    let last_center_x = first_center_x + row_width - node_w;
+    let master_cx = manager_rect.center().x;
+    let master_bottom = manager_rect.bottom();
+
     ui.painter().line_segment(
         [
-            manager_rect.center_bottom(),
-            egui::pos2(manager_rect.center().x, rail_y),
+            egui::pos2(master_cx, master_bottom),
+            egui::pos2(master_cx, rail_y),
         ],
         stroke,
     );
+
+    let now = ui.ctx().input(|input| input.time);
+    let motion = motion_allowed(ui.ctx());
+    let mut active_pulse = false;
+    let mut outer_pulses: Vec<(OrgPulsePoint, Color32)> = Vec::new();
+    let mut inner_pulses: Vec<(OrgPulsePoint, Color32)> = Vec::new();
+
+    for (column, role) in org.roles.iter().enumerate() {
+        let x = first_center_x + column as f32 * (node_w + ORG_GAP_X);
+        let path = org_pulse_path(master_cx, master_bottom, rail_y, x, role_top_y);
+        let has_up = return_pulses
+            .get(&role.member_id)
+            .is_some_and(|deadline| *deadline > now);
+        active_pulse |= has_up || matches!(role.status.as_str(), "working" | "reworking");
+        if !motion {
+            continue;
+        }
+
+        // Downward dispatch/work pulse: loops while the role is working.
+        if matches!(role.status.as_str(), "working" | "reworking") {
+            let kind = org_status_kind(&role.status, role.needs_attention);
+            let color = if role.status == "reworking" {
+                palette.warn
+            } else {
+                status_color(kind, palette)
+            };
+            let t = ((now / DOWN_PULSE_CYCLE_SECS) + column as f64 * 0.19) % 1.0;
+            let (point, segment) = org_pulse_sample(&path, t as f32);
+            if segment == 0 {
+                outer_pulses.push((point, color));
+            } else {
+                inner_pulses.push((point, color));
+            }
+        }
+
+        // Upward completion-report pulse: reverse the same path (role → Master)
+        // twice inside its short lifetime.
+        if let Some(deadline) = return_pulses.get(&role.member_id).filter(|deadline| **deadline > now) {
+            let elapsed = (deadline - now).clamp(0., ORG_RETURN_PULSE_SECS);
+            let progress = 1. - elapsed / ORG_RETURN_PULSE_SECS;
+            let t = ((progress * ORG_RETURN_PULSE_LOOPS) % 1.0) as f32;
+            let (point, segment) = org_pulse_sample(&path, 1. - t);
+            if segment == 0 {
+                outer_pulses.push((point, palette.online));
+            } else {
+                inner_pulses.push((point, palette.online));
+            }
+        }
+    }
+    for (point, color) in outer_pulses {
+        paint_pulse_dot(&ui.painter(), point, color);
+    }
 
     let peer_action = egui::ScrollArea::horizontal()
         .id_salt("live team org roles")
         .scroll_source(SCROLL_SOURCE)
         .auto_shrink([false, true])
         .show(ui, |ui| {
-            let (row, _) = ui.allocate_exact_size(
-                vec2(row_width.max(width), ORG_TRUNK + max_card_h),
+            let (_row, _) = ui.allocate_exact_size(
+                vec2(row_width.max(width), ORG_TRUNK + max_column_h),
                 egui::Sense::hover(),
             );
-            let first_center_x = row.center().x - (row_width - node_w) * 0.5;
-            let last_center_x = first_center_x + row_width - node_w;
             ui.painter().hline(first_center_x..=last_center_x, rail_y, stroke);
             let mut clicked = None;
             for (column, role) in org.roles.iter().enumerate() {
                 let x = first_center_x + column as f32 * (node_w + ORG_GAP_X);
                 let is_expanded = expanded.contains(&role.member_id);
-                let card_h = role_card_height(role, is_expanded);
+                let column_h = role_column_height(role, is_expanded);
                 let rect = Rect::from_min_size(
-                    egui::pos2(x - node_w * 0.5, row.top() + ORG_TRUNK),
-                    vec2(node_w, card_h),
+                    egui::pos2(x - node_w * 0.5, role_top_y),
+                    vec2(node_w, column_h),
                 );
                 ui.painter().vline(x, rail_y..=rect.top(), stroke);
                 if ui.is_rect_visible(rect) {
@@ -417,9 +697,17 @@ pub(super) fn render_live_org_chart(
                     }
                 }
             }
+            for (point, color) in inner_pulses {
+                paint_pulse_dot(&ui.painter(), point, color);
+            }
             clicked
         })
         .inner;
+    if active_pulse && motion {
+        // Only animate while something is actually moving; a settled chart
+        // must not keep the UI loop awake.
+        ui.ctx().request_repaint();
+    }
     if action.is_none() {
         action = peer_action;
     }
@@ -436,18 +724,79 @@ mod tests {
     }
 
     #[test]
-    fn role_card_height_grows_for_expanded_tasks() {
-        let tasks: Vec<LiveOrgTask> = (0..5)
+    fn org_pulse_path_samples_are_continuous_in_both_directions() {
+        // Master bottom (0,100) → rail (0,50) → (200,50) → role top (200,0).
+        let path = org_pulse_path(0., 100., 50., 200., 0.);
+        assert_eq!(path.1, [50., 200., 50.]);
+
+        let start = org_pulse_sample(&path, 0.0);
+        assert_eq!(start.0, OrgPulsePoint { x: 0., y: 100. });
+        assert_eq!(start.1, 0, "t=0 must sit on the vertical trunk");
+
+        let mid = org_pulse_sample(&path, 0.5);
+        assert_eq!(mid.0, OrgPulsePoint { x: 100., y: 50. });
+        assert_eq!(mid.1, 1, "t=0.5 must sit on the horizontal rail");
+
+        let end = org_pulse_sample(&path, 1.0);
+        assert_eq!(end.0, OrgPulsePoint { x: 200., y: 0. });
+        assert_eq!(end.1, 2, "t=1 must sit on the role branch");
+
+        // No jump where the trunk painter hands over to the scroll-area painter.
+        let seam = org_pulse_sample(&path, 50. / 300.);
+        assert_eq!(seam.0, OrgPulsePoint { x: 0., y: 50. });
+        let after_seam = org_pulse_sample(&path, 51. / 300.).0;
+        assert!((after_seam.x - 1.).abs() < 1e-4, "{after_seam:?}");
+        assert!((after_seam.y - 50.).abs() < 1e-4, "{after_seam:?}");
+
+        // Completion reports walk the same path backwards: progress 0 starts at
+        // the role, progress 1 ends at Master.
+        assert_eq!(org_pulse_sample(&path, 1.0).0, OrgPulsePoint { x: 200., y: 0. });
+        assert_eq!(org_pulse_sample(&path, 0.0).0, OrgPulsePoint { x: 0., y: 100. });
+
+        // A role directly beneath Master has a zero-length rail; sampling still
+        // covers the full path without a discontinuity.
+        let aligned = org_pulse_path(0., 100., 50., 0., 0.);
+        assert_eq!(aligned.1, [50., 0., 50.]);
+        assert_eq!(org_pulse_sample(&aligned, 0.5).0, OrgPulsePoint { x: 0., y: 50. });
+        assert_eq!(org_pulse_sample(&aligned, 0.75).0, OrgPulsePoint { x: 0., y: 25. });
+        assert_eq!(org_pulse_sample(&aligned, 1.0).0, OrgPulsePoint { x: 0., y: 0. });
+    }
+
+    #[test]
+    fn live_manager_frame_fits_four_content_rows() {
+        // `org_node_frame` insets by shrink2(vec2(10., 8.)) → 16px of vertical
+        // chrome. The live node packs logo+name, status pill, engine·model and
+        // team name with a 1px tightened row gap.
+        let chrome = 16.;
+        let header = 16.; // 16x16 provider logo row
+        let status = 16.; // 11.5pt pill with its 2px vertical margin
+        let model = 14.; // 10.5pt label
+        let team = 13.; // 10pt label
+        let gaps = 3.; // three 1px gaps
+        let used = chrome + header + status + model + team + gaps;
+        assert!(
+            LIVE_MANAGER_H > used + 8.,
+            "LIVE_MANAGER_H={LIVE_MANAGER_H} must leave comfortable bottom padding, used={used}"
+        );
+        assert!(LIVE_MANAGER_W >= 256.);
+    }
+
+    fn role_with_tasks(task_count: usize) -> LiveOrgRole {
+        let tasks = (0..task_count)
             .map(|index| LiveOrgTask {
                 task_id: format!("t{index}"),
                 title: format!("任务 {index}"),
-                status: "waiting_deps".into(),
+                status: if index % 2 == 0 {
+                    "waiting_deps".into()
+                } else {
+                    "working".into()
+                },
                 deps_titles: vec!["Design".into(), "API".into()],
                 result_summary: None,
                 rework_count: 0,
             })
             .collect();
-        let role = LiveOrgRole {
+        LiveOrgRole {
             member_id: "test".into(),
             name: "测试".into(),
             provider: Provider::Codex,
@@ -460,29 +809,167 @@ mod tests {
             worktree_branch: None,
             needs_attention: false,
             tasks,
-        };
+        }
+    }
 
-        let collapsed = role_card_height(&role, false);
-        let expanded = role_card_height(&role, true);
-        assert!(expanded > collapsed, "展开后卡片必须更高：{expanded} <= {collapsed}");
+    #[test]
+    fn role_header_height_fits_content_without_clipping() {
+        let role = role_with_tasks(0);
+        let plain = role_header_height(&role);
         assert!(
-            expanded >= 5. * TASK_ROW_H + TOGGLE_H,
-            "必须容纳 5 条任务与收起按钮：{expanded}"
+            (68. ..=72.).contains(&plain),
+            "无徽章主卡高度应在 68~72px：{plain}"
         );
-        let minimum_with_chrome = CARD_PAD_Y
-            + HEADER_H
-            + STATUS_H
-            + SEPARATOR_H
-            + 5. * TASK_ROW_H
-            + TOGGLE_H
-            + 4. * CARD_GAP_Y;
-        assert!(expanded >= minimum_with_chrome);
+        let plain_content = CARD_PAD_Y + HEADER_TOP_PAD + HEADER_ROW_H + ROW_GAP_Y + STATUS_ROW_H;
+        assert!(
+            plain >= plain_content + 8.,
+            "主卡内容 {plain_content} 必须留出舒适上下留白：{plain}"
+        );
 
-        // A badge row adds its own height; cards without badges stay compact.
-        let mut with_badge = role.clone();
-        with_badge.rework_count = 2;
-        assert!(role_card_height(&with_badge, false) > collapsed);
+        let mut with_branch = role.clone();
+        with_branch.worktree_branch = Some("feature/style-b".into());
+        let mut with_rework = role.clone();
+        with_rework.rework_count = 2;
+        let badged = role_header_height(&with_branch);
+        assert_eq!(badged, role_header_height(&with_rework));
+        assert!(
+            (90. ..=94.).contains(&badged),
+            "有徽章主卡高度应在 90~94px：{badged}"
+        );
+        let badge_content = plain_content + ROW_GAP_Y + BADGE_ROW_H;
+        assert!(
+            badged >= badge_content + 8.,
+            "徽章行不能被裁切：content={badge_content}, height={badged}"
+        );
+        assert_eq!(badged - plain, ROLE_HEADER_BADGE_H);
         assert!(!has_badges(&role));
-        assert!(has_badges(&with_badge));
+        assert!(has_badges(&with_branch));
+        assert!(has_badges(&with_rework));
+    }
+
+    #[test]
+    fn role_column_height_accumulates_every_style_b_piece() {
+        let empty = role_with_tasks(0);
+        assert_eq!(
+            role_column_height(&empty, false),
+            role_header_height(&empty) + TASK_CARD_TOP_GAP + EMPTY_CARD_H + COLUMN_BOTTOM_PAD,
+            "无任务：占位小卡片也必须完整容纳"
+        );
+
+        let one = role_with_tasks(1);
+        assert_eq!(
+            role_column_height(&one, false),
+            role_header_height(&one) + TASK_CARD_TOP_GAP + TASK_CARD_H + COLUMN_BOTTOM_PAD
+        );
+        assert!(role_column_height(&one, false) > role_column_height(&empty, false));
+
+        let three = role_with_tasks(3);
+        assert_eq!(
+            role_column_height(&three, false),
+            role_header_height(&three)
+                + TASK_CARD_TOP_GAP
+                + 3. * TASK_CARD_H
+                + 2. * TASK_CARD_GAP
+                + COLUMN_BOTTOM_PAD
+        );
+        // Exactly three tasks is the preview limit: no toggle button yet.
+        assert_eq!(
+            role_column_height(&three, false),
+            role_column_height(&three, true)
+        );
+
+        let five = role_with_tasks(5);
+        let collapsed = role_column_height(&five, false);
+        let expanded = role_column_height(&five, true);
+        assert_eq!(
+            collapsed,
+            role_header_height(&five)
+                + TASK_CARD_TOP_GAP
+                + 3. * TASK_CARD_H
+                + 2. * TASK_CARD_GAP
+                + TASK_CARD_GAP
+                + TOGGLE_H
+                + COLUMN_BOTTOM_PAD
+        );
+        assert_eq!(
+            expanded,
+            role_header_height(&five)
+                + TASK_CARD_TOP_GAP
+                + 5. * TASK_CARD_H
+                + 4. * TASK_CARD_GAP
+                + TASK_CARD_GAP
+                + TOGGLE_H
+                + COLUMN_BOTTOM_PAD
+        );
+        assert!(expanded > collapsed, "展开后列必须更高：{expanded} <= {collapsed}");
+        assert_eq!(expanded - collapsed, 2. * (TASK_CARD_H + TASK_CARD_GAP));
+
+        let mut badged = five.clone();
+        badged.worktree_branch = Some("feature/style-b".into());
+        assert_eq!(
+            role_column_height(&badged, true) - expanded,
+            ROLE_HEADER_BADGE_H,
+            "徽章只影响主卡高度，不影响任务堆叠"
+        );
+    }
+
+    #[test]
+    fn role_column_height_grows_monotonically_with_task_count() {
+        let mut previous_collapsed = 0.;
+        let mut previous_expanded = 0.;
+        for count in 0..=8 {
+            let role = role_with_tasks(count);
+            let collapsed = role_column_height(&role, false);
+            let expanded = role_column_height(&role, true);
+            // Collapsed height plateaus after the 3-card preview limit (only
+            // the "+N" counter changes), so it must never shrink.
+            assert!(
+                collapsed >= previous_collapsed,
+                "任务数 {count} 的折叠高度回退：{collapsed} < {previous_collapsed}"
+            );
+            // Expanding always reveals one more real card, so it grows strictly.
+            assert!(
+                expanded > previous_expanded,
+                "任务数 {count} 的展开高度未增长：{expanded} <= {previous_expanded}"
+            );
+            assert!(
+                expanded >= collapsed,
+                "任务数 {count} 的展开高度不应小于折叠高度"
+            );
+            previous_collapsed = collapsed;
+            previous_expanded = expanded;
+        }
+        let many = role_with_tasks(8);
+        assert!(
+            role_column_height(&many, true) > role_column_height(&many, false),
+            "超出预览上限后展开必须增加真实卡片空间"
+        );
+    }
+
+    #[test]
+    fn expanded_column_contains_last_card_toggle_and_bottom_pad() {
+        let role = role_with_tasks(5);
+        let visible = visible_task_count(&role, true);
+        assert_eq!(visible, 5);
+        let last_card_bottom = role_header_height(&role)
+            + TASK_CARD_TOP_GAP
+            + (visible - 1) as f32 * (TASK_CARD_H + TASK_CARD_GAP)
+            + TASK_CARD_H;
+        let toggle_bottom = last_card_bottom + TASK_CARD_GAP + TOGGLE_H;
+        let column = role_column_height(&role, true);
+        assert_eq!(column, toggle_bottom + COLUMN_BOTTOM_PAD);
+        assert!(last_card_bottom < column, "最后一张任务卡不能被裁切");
+        assert!(toggle_bottom < column, "收起按钮不能被裁切");
+    }
+
+    #[test]
+    fn pulse_anchor_stays_on_role_header_top_for_any_task_count() {
+        let top = 42.;
+        let path = org_pulse_path(0., 100., 50., 200., top);
+        assert_eq!(org_pulse_sample(&path, 1.).0, OrgPulsePoint { x: 200., y: top });
+        let empty = role_with_tasks(0);
+        let many = role_with_tasks(5);
+        assert_eq!(role_header_height(&empty), role_header_height(&many));
+        assert!(role_column_height(&many, true) > role_column_height(&empty, false));
     }
 }

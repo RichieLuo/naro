@@ -104,6 +104,10 @@ pub struct LabelSelectionState {
     ///
     /// Kept so we can undo a bad selection visualization if we don't see both ends of the selection this frame.
     painted_selections: Vec<(ShapeIdx, Vec<RowVertexIndices>)>,
+
+    /// Naro patch: tracks whether an inner [`crate::ScrollArea`] already consumed
+    /// drag-selection auto-scroll along each axis (`[x, y]`) during this pass.
+    drag_auto_scrolled_this_pass: [bool; 2],
 }
 
 impl Default for LabelSelectionState {
@@ -119,6 +123,7 @@ impl Default for LabelSelectionState {
             text_to_copy: Default::default(),
             last_copied_galley_rect: Default::default(),
             painted_selections: Default::default(),
+            drag_auto_scrolled_this_pass: [false; 2],
         }
     }
 }
@@ -143,6 +148,7 @@ impl Plugin for LabelSelectionState {
         self.text_to_copy.clear();
         self.last_copied_galley_rect = None;
         self.painted_selections.clear();
+        self.drag_auto_scrolled_this_pass = [false; 2];
     }
 
     fn on_end_pass(&mut self, ctx: &Context) {
@@ -212,6 +218,26 @@ impl Plugin for LabelSelectionState {
 impl LabelSelectionState {
     pub fn has_selection(&self) -> bool {
         self.selection.is_some()
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.is_dragging
+    }
+
+    pub(crate) fn has_reached_secondary(&self) -> bool {
+        self.has_reached_secondary
+    }
+
+    pub(crate) fn selection_layer_id(&self) -> Option<LayerId> {
+        self.selection.map(|selection| selection.layer_id)
+    }
+
+    pub(crate) fn drag_auto_scrolled(&self, axis: usize) -> bool {
+        self.drag_auto_scrolled_this_pass[axis]
+    }
+
+    pub(crate) fn mark_drag_auto_scrolled(&mut self, axis: usize) {
+        self.drag_auto_scrolled_this_pass[axis] = true;
     }
 
     pub fn clear_selection(&mut self) {
@@ -301,12 +327,55 @@ impl LabelSelectionState {
         }
     }
 
+    /// Naro patch: keep offscreen labels participating in an active selection so
+    /// scrolling an endpoint out of view neither drops the selection nor truncates copy.
+    pub(crate) fn label_text_selection_invisible(
+        ui: &Ui,
+        response: &Response,
+        galley_pos_in_layer: Pos2,
+        galley: &Galley,
+    ) {
+        let plugin = ui.ctx().plugin::<Self>();
+        let mut state = plugin.lock();
+        if !state.has_selection() {
+            return;
+        }
+        state.on_invisible_label(ui, response, galley_pos_in_layer, galley);
+    }
+
+    fn on_invisible_label(
+        &mut self,
+        ui: &Ui,
+        response: &Response,
+        galley_pos_in_layer: Pos2,
+        galley: &Galley,
+    ) {
+        let global_from_layer = ui
+            .ctx()
+            .layer_transform_to_global(ui.layer_id())
+            .unwrap_or_default();
+        let layer_from_galley = TSTransform::from_translation(galley_pos_in_layer.to_vec2());
+        let global_from_galley = global_from_layer * layer_from_galley;
+
+        let cursor_state = self.cursor_for(ui, response, global_from_galley, galley, false);
+
+        if let Some(cursor_range) = cursor_state.range(galley) {
+            let galley_rect = global_from_galley * Rect::from_min_size(Pos2::ZERO, galley.size());
+            self.selection_bbox_this_frame |= galley_rect;
+
+            if got_copy_event(ui.ctx()) {
+                self.copy_text(galley_rect, galley, &cursor_range);
+            }
+        }
+    }
+
     fn cursor_for(
         &mut self,
         ui: &Ui,
         response: &Response,
         global_from_galley: TSTransform,
         galley: &Galley,
+        is_visible: bool,
     ) -> TextCursorState {
         let Some(selection) = &mut self.selection else {
             // Nothing selected.
@@ -325,12 +394,14 @@ impl LabelSelectionState {
         let may_select_widget =
             multi_widget_text_select || selection.primary.widget_id == response.id;
 
-        if self.is_dragging
+        if is_visible
+            && self.is_dragging
             && may_select_widget
             && let Some(pointer_pos) = ui.ctx().pointer_interact_pos()
         {
-            let galley_rect = global_from_galley * Rect::from_min_size(Pos2::ZERO, galley.size());
-            let galley_rect = galley_rect.intersect(ui.clip_rect());
+            let full_galley_rect =
+                global_from_galley * Rect::from_min_size(Pos2::ZERO, galley.size());
+            let galley_rect = full_galley_rect.intersect(ui.clip_rect());
 
             let is_in_same_column = galley_rect
                 .x_range()
@@ -346,7 +417,6 @@ impl LabelSelectionState {
                 Some(galley.cursor_from_pos((galley_from_global * pointer_pos).to_vec2()))
             } else if is_in_same_column
                 && !self.has_reached_primary
-                && selection.primary.pos.y <= selection.secondary.pos.y
                 && pointer_pos.y <= galley_rect.top()
                 && galley_rect.top() <= selection.secondary.pos.y
             {
@@ -355,11 +425,18 @@ impl LabelSelectionState {
                     ui.ctx()
                         .debug_text(format!("Upwards drag; include {:?}", response.id));
                 }
-                Some(galley.begin())
+                if full_galley_rect.top() < ui.clip_rect().top() {
+                    let edge_pos = crate::pos2(
+                        pointer_pos.x.clamp(galley_rect.left(), galley_rect.right()),
+                        ui.clip_rect().top(),
+                    );
+                    Some(galley.cursor_from_pos((galley_from_global * edge_pos).to_vec2()))
+                } else {
+                    Some(galley.begin())
+                }
             } else if is_in_same_column
                 && has_reached_secondary
                 && has_reached_primary
-                && selection.secondary.pos.y <= selection.primary.pos.y
                 && selection.secondary.pos.y <= galley_rect.bottom()
                 && galley_rect.bottom() <= pointer_pos.y
             {
@@ -370,7 +447,15 @@ impl LabelSelectionState {
                     ui.ctx()
                         .debug_text(format!("Downwards drag; include {:?}", response.id));
                 }
-                Some(galley.end())
+                if full_galley_rect.bottom() > ui.clip_rect().bottom() {
+                    let edge_pos = crate::pos2(
+                        pointer_pos.x.clamp(galley_rect.left(), galley_rect.right()),
+                        ui.clip_rect().bottom(),
+                    );
+                    Some(galley.cursor_from_pos((galley_from_global * edge_pos).to_vec2()))
+                } else {
+                    Some(galley.end())
+                }
             } else {
                 None
             };
@@ -516,7 +601,7 @@ impl LabelSelectionState {
 
         let old_selection = self.selection;
 
-        let mut cursor_state = self.cursor_for(ui, response, global_from_galley, galley);
+        let mut cursor_state = self.cursor_for(ui, response, global_from_galley, galley, true);
 
         let old_range = cursor_state.range(galley);
 
@@ -608,8 +693,12 @@ impl LabelSelectionState {
                     old.widget_id != new_primary.widget_id || old.ccursor != new_primary.ccursor
                 });
                 if primary_changed && new_primary.widget_id == widget_id {
+                    let dragging_outside_clip = self.is_dragging
+                        && ui.ctx().pointer_interact_pos().is_some_and(|pos| {
+                            pos.y < ui.clip_rect().top() || pos.y > ui.clip_rect().bottom()
+                        });
                     let is_fully_visible = ui.clip_rect().contains_rect(response.rect); // TODO(emilk): remove this HACK workaround for https://github.com/emilk/egui/issues/1531
-                    if selection_changed && !is_fully_visible {
+                    if selection_changed && !is_fully_visible && !dragging_outside_clip {
                         // Scroll to keep primary cursor in view:
                         let row_height = estimate_row_height(galley);
                         let primary_cursor_rect =

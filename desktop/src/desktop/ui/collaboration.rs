@@ -1197,6 +1197,7 @@ fn provider_color(provider: Provider, _palette: Palette) -> Color32 {
         Provider::Antigravity => Color32::from_rgb(66, 133, 244),
         Provider::Grok => Color32::from_rgb(137, 114, 190),
         Provider::DeepSeek => Color32::from_rgb(77, 107, 254),
+        Provider::Muse => Color32::from_rgb(0, 130, 251),
     }
 }
 

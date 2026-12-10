@@ -9,6 +9,7 @@ Naro bundles these marks locally for use wherever the interface identifies an en
 | Antigravity | Antigravity | https://github.com/lobehub/lobe-icons/blob/master/packages/static-svg/icons/antigravity-color.svg |
 | Grok Build | Grok | https://github.com/lobehub/lobe-icons/blob/master/packages/static-svg/icons/grok.svg |
 | DeepSeek Harness | DeepSeek | https://github.com/lobehub/lobe-icons/blob/master/packages/static-svg/icons/deepseek-color.svg |
+| Muse Code | Meta | https://github.com/lobehub/lobe-icons/blob/master/packages/static-svg/icons/meta-color.svg |
 
 Retrieved from Lobe Icons (LobeHub); the upstream MIT license is included in `LICENSE`. Brand names and marks belong to their respective owners; the icon license does not grant trademark rights or imply endorsement.
 

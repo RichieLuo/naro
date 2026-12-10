@@ -35,6 +35,7 @@ pub fn provider_key(provider: Provider) -> &'static str {
         Provider::Antigravity => "antigravity",
         Provider::Grok => "grok",
         Provider::DeepSeek => "deepseek",
+        Provider::Muse => "muse",
     }
 }
 
@@ -45,6 +46,7 @@ pub fn parse_provider(value: &str) -> Option<Provider> {
         "antigravity" => Some(Provider::Antigravity),
         "grok" => Some(Provider::Grok),
         "deepseek" => Some(Provider::DeepSeek),
+        "muse" => Some(Provider::Muse),
         _ => None,
     }
 }

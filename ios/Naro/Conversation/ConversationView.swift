@@ -1135,9 +1135,14 @@ private struct ConversationLiveSection: View {
                         .padding(.top, 1)
                     VStack(alignment: .leading, spacing: 3) {
                         let activity = snapshot["activity"].string
-                        Text(language(activity.isEmpty ? "正在回复" : activity))
+                        let activityText = language(activity.isEmpty ? "正在回复" : activity)
+                            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        Text(activityText)
                             .font(.footnote)
                             .foregroundStyle(palette.muted)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                             .accessibilityIdentifier("conversation.activity")
                         if model.runID == turns.runID, let start = model.turnClockStartedAt {
                             TimelineView(.periodic(from: .now, by: 1)) { _ in
@@ -1147,11 +1152,13 @@ private struct ConversationLiveSection: View {
                     }
                 }
             } else if stopped || elapsed != nil {
-                HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
                     if stopped {
                         Text(language("已停止"))
                             .font(.footnote)
                             .foregroundStyle(palette.muted)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                             .accessibilityIdentifier("conversation.activity")
                     }
                     if let elapsed {
@@ -1189,6 +1196,8 @@ private struct ConversationLiveSection: View {
         Text(language.elapsedLabel(seconds, running: running))
             .font((running ? Font.caption : .footnote).monospacedDigit())
             .foregroundStyle(palette.muted)
+            .lineLimit(1)
+            .truncationMode(.tail)
             .layoutPriority(1)
             .accessibilityIdentifier("conversation.elapsed")
     }
