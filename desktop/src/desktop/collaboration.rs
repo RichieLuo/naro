@@ -125,6 +125,7 @@ pub(super) struct Collaborations {
     pub teams: Vec<TeamPreset>,
     pub team_bindings: Vec<TeamSessionBinding>,
     pub teams_loaded: bool,
+    pub teams_seq: u64,
     pub error: Option<String>,
     pub notice: Option<String>,
     pub access_revoked: bool,
@@ -155,6 +156,7 @@ impl Default for Collaborations {
             teams: vec![],
             team_bindings: vec![],
             teams_loaded: false,
+            teams_seq: 0,
             error: None,
             notice: None,
             access_revoked: false,
@@ -290,6 +292,7 @@ impl Collaborations {
                     self.teams = payload.teams;
                     self.team_bindings = payload.bindings;
                     self.teams_loaded = true;
+                    self.teams_seq = self.teams_seq.wrapping_add(1);
                     self.error = None;
                 }
                 Event::Teams(Err(err)) => {

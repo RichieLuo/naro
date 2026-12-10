@@ -33,6 +33,10 @@ pub(in crate::desktop) struct TeamsState {
     pending_new_name: Option<String>,
     pending_write: Option<PendingWrite>,
     seen_mutation_seq: u64,
+    current_teams_seq: u64,
+    /// After saving edits to an existing team, wait until the async team list
+    /// refresh advances `teams_seq` before reloading `form` from `teams`.
+    pending_reload_after_seq: Option<(String, u64)>,
     form: TeamForm,
     pub error: Option<String>,
     pub notice: Option<String>,
@@ -67,6 +71,8 @@ impl Default for TeamsState {
             pending_new_name: None,
             pending_write: None,
             seen_mutation_seq: 0,
+            current_teams_seq: 0,
+            pending_reload_after_seq: None,
             form: TeamForm::default(),
             error: None,
             notice: None,
@@ -85,6 +91,7 @@ impl TeamsState {
         self.pending_new_id = None;
         self.pending_new_name = None;
         self.pending_write = None;
+        self.pending_reload_after_seq = None;
         self.confirm_delete = None;
         self.error = None;
         self.notice = None;
@@ -102,6 +109,7 @@ impl TeamsState {
         self.pending_new_id = None;
         self.pending_new_name = None;
         self.pending_write = None;
+        self.pending_reload_after_seq = None;
         self.confirm_delete = None;
         self.error = None;
         self.notice = None;
@@ -111,6 +119,7 @@ impl TeamsState {
 
     fn finish_new_team(&mut self, name: String, saved_id: Option<String>, notice: &'static str) {
         self.creating = false;
+        self.pending_reload_after_seq = None;
         if let Some(id) = saved_id {
             self.pending_new_id = Some(id);
             self.pending_new_name = None;
@@ -147,16 +156,38 @@ impl TeamsState {
     }
 
     fn on_updated(&mut self) {
-        self.loaded_team_id = None;
+        // Keep the edited draft visible until the async teams refresh returns
+        // the updated preset; resetting `loaded_team_id` immediately would
+        // reload the stale pre-save team on the next `sync_selection`.
+        self.pending_reload_after_seq = self
+            .selected_id
+            .clone()
+            .map(|id| (id, self.current_teams_seq));
         self.error = None;
         self.notice = Some("已保存修改".into());
         self.editing_member = None;
+    }
+
+    fn note_teams_seq(&mut self, teams_seq: u64) {
+        self.current_teams_seq = teams_seq;
+        if let Some((ref expected_id, after_seq)) = self.pending_reload_after_seq
+            && teams_seq != after_seq
+        {
+            if self.selected_id.as_deref() == Some(expected_id.as_str())
+                && !self.creating
+                && self.editing_member.is_none()
+            {
+                self.loaded_team_id = None;
+            }
+            self.pending_reload_after_seq = None;
+        }
     }
 
     fn on_deleted(&mut self, deleted_id: &str) {
         if self.selected_id.as_deref() == Some(deleted_id) {
             self.selected_id = None;
             self.loaded_team_id = None;
+            self.pending_reload_after_seq = None;
         }
         self.confirm_delete = None;
         self.error = None;
@@ -879,6 +910,7 @@ pub(in crate::desktop) fn show_teams_page(
                             state.pending_new_id = None;
                             state.pending_new_name = None;
                             state.pending_write = None;
+                            state.pending_reload_after_seq = None;
                             state.editing_member = None;
                         }
                     }
@@ -2402,6 +2434,7 @@ impl Desktop {
         let server_error = self.collaborations.error.clone();
 
         // Only advance the draft after a real save/delete success.
+        self.teams_page.note_teams_seq(self.collaborations.teams_seq);
         self.teams_page.apply_mutation_outcome(
             self.collaborations.team_mutation_seq,
             self.collaborations.last_team_mutation.as_ref(),
@@ -3601,5 +3634,51 @@ mod tests {
         assert_eq!(export_team_filename("软件研发团队"), "软件研发团队.json");
         assert_eq!(export_team_filename("a/b:c*d"), "a-b-c-d.json");
         assert_eq!(export_team_filename("   ...  "), "naro-team.json");
+    }
+
+    #[test]
+    fn editing_existing_team_keeps_saved_draft_until_async_refresh_arrives() {
+        let original = template_software_team().to_team("team_a".into()).unwrap();
+        let mut state = TeamsState::default();
+        state.note_teams_seq(1);
+        state.sync_selection(std::slice::from_ref(&original));
+        assert_eq!(state.selected_id.as_deref(), Some("team_a"));
+
+        // Edit the existing team and add a new member before saving.
+        state.form.name = "更新后的研发团队".into();
+        state.form.add_member();
+        let added_idx = state.form.members.len() - 1;
+        state.form.members[added_idx].name = "测试工程师".into();
+
+        state.pending_write = Some(PendingWrite::Save {
+            is_new: false,
+            name: state.form.name.clone(),
+        });
+        state.apply_mutation_outcome(
+            1,
+            Some(&TeamMutationOutcome {
+                key: "team-save:team_a".into(),
+                ok: true,
+                error: None,
+                saved_team_id: Some("team_a".into()),
+            }),
+        );
+        assert_eq!(state.notice.as_deref(), Some("已保存修改"));
+
+        // Before `Event::Teams` arrives, `teams` still holds the stale preset and
+        // `teams_seq` has not changed; the UI must NOT snap back to `original`.
+        state.note_teams_seq(1);
+        state.sync_selection(std::slice::from_ref(&original));
+        assert_eq!(state.form.name, "更新后的研发团队");
+        assert_eq!(state.form.members.len(), original.members.len() + 1);
+
+        // Once the async refresh returns with `teams_seq` incremented, reload from
+        // the server preset so backend-assigned fields (like member IDs) sync.
+        let mut refreshed = state.form.to_team("team_a".into()).unwrap();
+        refreshed.members[added_idx].id = "mem_backend_1".into();
+        state.note_teams_seq(2);
+        state.sync_selection(std::slice::from_ref(&refreshed));
+        assert_eq!(state.form.name, "更新后的研发团队");
+        assert_eq!(state.form.members[added_idx].id, "mem_backend_1");
     }
 }

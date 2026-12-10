@@ -687,7 +687,9 @@ private struct ConversationTranscriptView: View {
 
         ScrollViewReader { reader in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 17) {
+                // Render history rows in a non-lazy VStack so tall variable-height replies
+                // never remain unrealized (blank) or shift estimated heights after jumping to bottom.
+                VStack(alignment: .leading, spacing: 17) {
                     if transcriptIsEmpty && !loadingTranscript {
                         emptyTranscript(viewportHeight: emptyViewportHeight)
                     }
@@ -752,7 +754,7 @@ private struct ConversationTranscriptView: View {
             }
             // Recreate the ScrollView when transitioning from an empty pre-load placeholder
             // to populated content so `.defaultScrollAnchor(.bottom, for: .initialOffset)`
-            // realizes tail rows directly instead of jumping across unrealized LazyVStack rows.
+            // lands directly at the bottom without animating from the empty top offset.
             .id(!transcriptIsEmpty)
             .modifier(ConversationScrollAnchor())
             .naroSoftScrollEdges(.all)
