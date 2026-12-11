@@ -13,6 +13,18 @@ pub(in crate::desktop) struct LocalApi {
 }
 
 impl LocalApi {
+    #[cfg(test)]
+    pub(super) fn dummy(address: &str) -> Self {
+        let base = url::Url::parse(address).expect("valid dummy url");
+        let origin = base.origin().ascii_serialization();
+        Self {
+            http: Client::new(),
+            base,
+            origin,
+            cookie: "narolink=test".to_owned(),
+        }
+    }
+
     pub fn connect(address: &str, code: &str) -> Result<Self, String> {
         let base = url::Url::parse(address).map_err(|error| error.to_string())?;
         if base.scheme() != "http"

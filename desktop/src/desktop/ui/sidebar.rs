@@ -818,10 +818,7 @@ impl Desktop {
                     );
                 }
                 if teams_btn.response.clicked() {
-                    self.teams_page.open = true;
-                    self.settings_page = None;
-                    self.scheduled_tasks.open = false;
-                    ctx.memory_mut(|memory| memory.stop_text_input());
+                    self.open_teams_page(ctx);
                 }
 
                 let enabled_schedules = self.enabled_scheduled_task_count();

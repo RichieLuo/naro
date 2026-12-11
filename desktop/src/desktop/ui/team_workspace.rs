@@ -894,8 +894,14 @@ impl Desktop {
         };
         let Some(member) = self.team_workspace.members.get(&dispatch_id).cloned() else {
             let palette = Palette::of(ui);
+            let message = if !self.collaborations.runs_loaded && !self.collaborations.access_revoked
+            {
+                "正在读取成员会话…"
+            } else {
+                "该成员已清空"
+            };
             ui.label(
-                RichText::new(Language::in_ui(ui).text("该成员已清空"))
+                RichText::new(Language::in_ui(ui).text(message))
                     .color(palette.muted)
                     .size(13.),
             );

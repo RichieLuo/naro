@@ -32,6 +32,13 @@ pub(in crate::desktop) struct TeamsState {
     selected_id: Option<String>,
     creating: bool,
     loaded_team_id: Option<String>,
+    /// Snapshot of the selected team as last loaded from the backend, used to
+    /// distinguish an unmodified view (safe to auto-sync on external DB/API
+    /// updates) from an in-progress local draft.
+    loaded_baseline: Option<TeamForm>,
+    /// Set when the selected team changed externally while the user has unsaved
+    /// local edits in `form`.
+    external_update_available: bool,
     pending_new_id: Option<String>,
     pending_new_name: Option<String>,
     pending_write: Option<PendingWrite>,
@@ -70,6 +77,8 @@ impl Default for TeamsState {
             selected_id: None,
             creating: false,
             loaded_team_id: None,
+            loaded_baseline: None,
+            external_update_available: false,
             pending_new_id: None,
             pending_new_name: None,
             pending_write: None,
@@ -91,6 +100,8 @@ impl TeamsState {
         self.creating = true;
         self.selected_id = None;
         self.loaded_team_id = None;
+        self.loaded_baseline = None;
+        self.external_update_available = false;
         self.pending_new_id = None;
         self.pending_new_name = None;
         self.pending_write = None;
@@ -109,6 +120,8 @@ impl TeamsState {
         self.creating = true;
         self.selected_id = None;
         self.loaded_team_id = None;
+        self.loaded_baseline = None;
+        self.external_update_available = false;
         self.pending_new_id = None;
         self.pending_new_name = None;
         self.pending_write = None;
@@ -129,6 +142,8 @@ impl TeamsState {
         } else {
             self.selected_id = None;
             self.loaded_team_id = None;
+            self.loaded_baseline = None;
+            self.external_update_available = false;
             self.pending_new_id = None;
             self.pending_new_name = Some(name);
         }
@@ -166,6 +181,7 @@ impl TeamsState {
             .selected_id
             .clone()
             .map(|id| (id, self.current_teams_seq));
+        self.external_update_available = false;
         self.error = None;
         self.notice = Some("已保存修改".into());
         self.editing_member = None;
@@ -190,6 +206,8 @@ impl TeamsState {
         if self.selected_id.as_deref() == Some(deleted_id) {
             self.selected_id = None;
             self.loaded_team_id = None;
+            self.loaded_baseline = None;
+            self.external_update_available = false;
             self.pending_reload_after_seq = None;
         }
         self.confirm_delete = None;
@@ -266,6 +284,12 @@ impl TeamsState {
         }
         self.seen_mutation_seq = seq;
         let Some(outcome) = outcome else { return };
+        if outcome.kind() == TeamMutationKind::Reorder {
+            if !outcome.ok {
+                self.error = outcome.error.clone();
+            }
+            return;
+        }
         let matches = match &self.pending_write {
             Some(PendingWrite::Save { .. } | PendingWrite::Duplicate { .. } | PendingWrite::Import { .. }) => {
                 outcome.kind() == TeamMutationKind::Save
@@ -319,6 +343,40 @@ impl TeamsState {
         self.form.members.iter().map(|m| m.provider).collect()
     }
 
+    fn has_unsaved_changes(&self) -> bool {
+        self.loaded_baseline
+            .as_ref()
+            .is_some_and(|baseline| baseline != &self.form)
+    }
+
+    fn load_team_into_form(&mut self, team: &TeamPreset, preserve_editor: bool) {
+        let previous_member_id = if preserve_editor {
+            self.editing_member
+                .and_then(|idx| self.form.members.get(idx))
+                .map(|m| m.id.clone())
+                .filter(|id| !id.is_empty())
+        } else {
+            None
+        };
+        let previous_index = if preserve_editor {
+            self.editing_member
+        } else {
+            None
+        };
+        let loaded = TeamForm::from_team(team);
+        self.editing_member = if preserve_editor {
+            previous_member_id
+                .and_then(|id| loaded.members.iter().position(|m| m.id == id))
+                .or_else(|| previous_index.filter(|&idx| idx < loaded.members.len()))
+        } else {
+            None
+        };
+        self.form = loaded.clone();
+        self.loaded_team_id = Some(team.id.clone());
+        self.loaded_baseline = Some(loaded);
+        self.external_update_available = false;
+    }
+
     fn sync_selection(&mut self, teams: &[TeamPreset]) {
         if self.creating {
             return;
@@ -330,12 +388,16 @@ impl TeamsState {
             self.pending_new_name = None;
             self.selected_id = Some(id);
             self.loaded_team_id = None;
+            self.loaded_baseline = None;
+            self.external_update_available = false;
         }
         if let Some(id) = &self.selected_id
             && !teams.iter().any(|t| &t.id == id)
         {
             self.selected_id = None;
             self.loaded_team_id = None;
+            self.loaded_baseline = None;
+            self.external_update_available = false;
             self.editing_member = None;
         }
         if self.selected_id.is_none() {
@@ -351,20 +413,30 @@ impl TeamsState {
                 self.selected_id = Some(first.id.clone());
             }
         }
-        if let Some(id) = &self.selected_id
-            && self.loaded_team_id.as_deref() != Some(id.as_str())
-            && let Some(team) = teams.iter().find(|t| &t.id == id)
+        if let Some(id) = self.selected_id.clone()
+            && let Some(team) = teams.iter().find(|t| t.id == id)
         {
-            self.form = TeamForm::from_team(team);
-            self.loaded_team_id = Some(team.id.clone());
-            self.confirm_delete = None;
-            self.editing_member = None;
+            if self.loaded_team_id.as_deref() != Some(id.as_str()) {
+                self.load_team_into_form(team, false);
+                self.confirm_delete = None;
+            } else if self.pending_write.is_none() && self.pending_reload_after_seq.is_none() {
+                let latest = TeamForm::from_team(team);
+                if self.loaded_baseline.as_ref() != Some(&latest) {
+                    if !self.has_unsaved_changes() {
+                        self.load_team_into_form(team, true);
+                    } else {
+                        self.external_update_available = true;
+                    }
+                } else {
+                    self.external_update_available = false;
+                }
+            }
         }
         self.clamp_editor_index();
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq)]
 struct MemberForm {
     name: String,
     id: String,
@@ -447,7 +519,7 @@ impl MemberForm {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq)]
 struct TeamForm {
     name: String,
     description: String,
@@ -542,6 +614,7 @@ impl TeamForm {
             default_workspace_policy: self.default_workspace_policy,
             watchdog_timeout_secs: watchdog,
             members,
+            sort_order: 0,
             created_at: 0,
             updated_at: 0,
         })
@@ -697,12 +770,55 @@ fn tr(language: Language, zh: &'static str, en: &'static str, ja: &'static str) 
 pub(in crate::desktop) enum TeamsAction {
     Back,
     Save(TeamPreset),
+    Reorder(Vec<String>),
     Duplicate(TeamPreset),
     Import(TeamPreset),
     Export(TeamPreset),
     Delete { id: String },
     Launch { id: String },
     RefreshModels { provider: Provider },
+}
+
+#[derive(Clone)]
+struct TeamDragPayload {
+    index: usize,
+    name: String,
+}
+
+enum SidebarItemAction {
+    None,
+    Select,
+    Move { from: usize, to: usize },
+    MoveToSlot { from: usize, insert_slot: usize },
+}
+
+fn reorder_team_ids(teams: &[TeamPreset], from: usize, to: usize) -> Option<Vec<String>> {
+    if from >= teams.len() || to >= teams.len() || from == to {
+        return None;
+    }
+    let mut ids: Vec<String> = teams.iter().map(|team| team.id.clone()).collect();
+    let moved = ids.remove(from);
+    ids.insert(to, moved);
+    Some(ids)
+}
+
+fn reorder_team_ids_by_slot(
+    teams: &[TeamPreset],
+    from: usize,
+    insert_slot: usize,
+) -> Option<Vec<String>> {
+    if from >= teams.len() || insert_slot > teams.len() {
+        return None;
+    }
+    if insert_slot == from || insert_slot == from + 1 {
+        return None;
+    }
+    let to = if insert_slot > from {
+        insert_slot - 1
+    } else {
+        insert_slot
+    };
+    reorder_team_ids(teams, from, to)
 }
 
 pub(super) fn status_pill(ui: &mut Ui, text: &str, fill: Color32, fg: Color32) {
@@ -876,6 +992,27 @@ pub(in crate::desktop) fn show_teams_page(
 
             ui.add_space(6.);
 
+            if teams.len() > 1 {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(4., 0.);
+                    ui.label(
+                        RichText::new(t("团队列表", "Teams", "チーム一覧"))
+                            .size(11.5)
+                            .strong()
+                            .color(palette.muted),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(t("拖拽或箭头排序", "Drag or arrows", "ドラッグ / 矢印"))
+                                .size(11.)
+                                .color(palette.muted),
+                        );
+                    });
+                });
+                ui.add_space(2.);
+            }
+
+            let can_reorder = teams.len() > 1 && !state.is_busy();
             egui::ScrollArea::vertical()
                 .id_salt("teams-list")
                 .scroll_source(SCROLL_SOURCE)
@@ -899,25 +1036,75 @@ pub(in crate::desktop) fn show_teams_page(
                             );
                         });
                     }
-                    for team in teams {
+                    for (index, team) in teams.iter().enumerate() {
                         let selected = !state.creating
                             && state.selected_id.as_deref() == Some(team.id.as_str());
-                        if team_sidebar_item(ui, team, selected, language).clicked() {
-                            state.creating = false;
-                            state.selected_id = Some(team.id.clone());
-                            state.form = TeamForm::from_team(team);
-                            state.loaded_team_id = Some(team.id.clone());
-                            state.confirm_delete = None;
-                            state.error = None;
-                            state.notice = None;
-                            state.pending_new_id = None;
-                            state.pending_new_name = None;
-                            state.pending_write = None;
-                            state.pending_reload_after_seq = None;
-                            state.editing_member = None;
+                        let item_action = ui
+                            .push_id(("team-sidebar-item", &team.id), |ui| {
+                                team_sidebar_item(
+                                    ui,
+                                    team,
+                                    index,
+                                    teams.len(),
+                                    selected,
+                                    can_reorder,
+                                    language,
+                                )
+                            })
+                            .inner;
+                        match item_action {
+                            SidebarItemAction::Select => {
+                                state.creating = false;
+                                state.selected_id = Some(team.id.clone());
+                                state.load_team_into_form(team, false);
+                                state.confirm_delete = None;
+                                state.error = None;
+                                state.notice = None;
+                                state.pending_new_id = None;
+                                state.pending_new_name = None;
+                                state.pending_write = None;
+                                state.pending_reload_after_seq = None;
+                            }
+                            SidebarItemAction::Move { from, to } => {
+                                if let Some(ids) = reorder_team_ids(teams, from, to) {
+                                    actions.push(TeamsAction::Reorder(ids));
+                                }
+                            }
+                            SidebarItemAction::MoveToSlot { from, insert_slot } => {
+                                if let Some(ids) =
+                                    reorder_team_ids_by_slot(teams, from, insert_slot)
+                                {
+                                    actions.push(TeamsAction::Reorder(ids));
+                                }
+                            }
+                            SidebarItemAction::None => {}
                         }
                     }
                 });
+
+            if let Some(dragged) = egui::DragAndDrop::payload::<TeamDragPayload>(ctx)
+                && let Some(pos) = ctx.pointer_interact_pos()
+            {
+                egui::Area::new(egui::Id::new("team-drag-preview"))
+                    .order(egui::Order::Tooltip)
+                    .fixed_pos(pos + vec2(12., 10.))
+                    .interactable(false)
+                    .show(ctx, |ui| {
+                        egui::Frame::new()
+                            .fill(palette.paper)
+                            .stroke(Stroke::new(1., palette.accent))
+                            .corner_radius(8)
+                            .inner_margin(Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(&dragged.name)
+                                        .size(12.5)
+                                        .strong()
+                                        .color(palette.ink),
+                                );
+                            });
+                    });
+            }
 
             let rect = ui.max_rect();
             ui.painter().vline(
@@ -1131,20 +1318,82 @@ fn team_provider_order(team: &TeamPreset) -> Vec<Provider> {
     providers
 }
 
+fn team_reorder_icon_button(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    icon: Icon,
+    enabled: bool,
+    tooltip: &str,
+) -> egui::Response {
+    ui.push_id(id_salt, |ui| {
+        let palette = Palette::of(ui);
+        let size = vec2(20., 20.);
+        let (rect, response) = ui.allocate_exact_size(
+            size,
+            if enabled {
+                egui::Sense::click()
+            } else {
+                egui::Sense::hover()
+            },
+        );
+        if enabled && response.hovered() {
+            ui.painter().rect_filled(rect, 5., palette.tint);
+        }
+        let color = if !enabled {
+            palette.muted.gamma_multiply(0.38)
+        } else if response.hovered() {
+            palette.accent
+        } else {
+            palette.muted
+        };
+        icon.paint_scaled(ui.painter(), rect.center(), 0.78, color);
+        let response = if enabled {
+            response.on_hover_cursor(egui::CursorIcon::PointingHand)
+        } else {
+            response
+        };
+        response.on_hover_text(tooltip)
+    })
+    .inner
+}
+
 fn team_sidebar_item(
     ui: &mut Ui,
     team: &TeamPreset,
+    index: usize,
+    team_count: usize,
     selected: bool,
+    can_reorder: bool,
     language: Language,
-) -> egui::Response {
+) -> SidebarItemAction {
     let palette = Palette::of(ui);
+    let t = |zh, en, ja| tr(language, zh, en, ja);
     let width = ui.available_width();
     let height = 60.;
-    let (rect, response) = ui.allocate_exact_size(vec2(width, height), egui::Sense::click());
-    let hovered = response.hovered();
-    let (fill, stroke) = if selected {
+    let sense = if can_reorder {
+        egui::Sense::click_and_drag()
+    } else {
+        egui::Sense::click()
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), sense);
+    let dragging_any = egui::DragAndDrop::has_payload_of_type::<TeamDragPayload>(ui.ctx());
+    let is_dragging_self = can_reorder && response.dragged();
+    if is_dragging_self {
+        response.dnd_set_drag_payload(TeamDragPayload {
+            index,
+            name: team.name.clone(),
+        });
+    }
+
+    let card_hovered = !dragging_any && ui.rect_contains_pointer(rect);
+    let (fill, stroke) = if is_dragging_self {
+        (
+            palette.soft.gamma_multiply(0.7),
+            Stroke::new(1., palette.accent.gamma_multiply(0.6)),
+        )
+    } else if selected {
         (palette.tint, Stroke::new(1., palette.tint_line))
-    } else if hovered {
+    } else if card_hovered {
         (palette.soft, Stroke::NONE)
     } else {
         (Color32::TRANSPARENT, Stroke::NONE)
@@ -1154,6 +1403,10 @@ fn team_sidebar_item(
             .rect(rect, 8., fill, stroke, StrokeKind::Inside);
     }
 
+    let show_controls = team_count > 1 && (selected || card_hovered) && !dragging_any;
+    let mut action = SidebarItemAction::None;
+    let mut control_clicked = false;
+
     let inner = rect.shrink2(vec2(10., 8.));
     ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
         // Hard clipping is the last line of defence: neither a long team name nor
@@ -1162,16 +1415,67 @@ fn team_sidebar_item(
         ui.set_max_width(inner.width());
         ui.spacing_mut().item_spacing = vec2(6., 4.);
 
-        let name = ui.add(
-            Label::new(
-                RichText::new(&team.name)
-                    .size(13.)
-                    .strong()
-                    .color(if selected { palette.accent } else { palette.ink }),
-            )
-            .truncate(),
-        );
-        name.on_hover_text(team.name.clone());
+        ui.horizontal(|ui| {
+            ui.set_max_width(inner.width());
+            ui.spacing_mut().item_spacing = vec2(4., 0.);
+            let controls_width = if show_controls { 46. } else { 0. };
+            let title_max_width = (inner.width() - controls_width).max(24.);
+            ui.allocate_ui_with_layout(
+                vec2(title_max_width, 20.),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_max_width(title_max_width);
+                    let name = ui.add(
+                        Label::new(
+                            RichText::new(&team.name)
+                                .size(13.)
+                                .strong()
+                                .color(if selected { palette.accent } else { palette.ink }),
+                        )
+                        .truncate(),
+                    );
+                    name.on_hover_text(team.name.clone());
+                },
+            );
+
+            if show_controls {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing = vec2(2., 0.);
+                    let can_move_down = can_reorder && index + 1 < team_count;
+                    let can_move_up = can_reorder && index > 0;
+                    if team_reorder_icon_button(
+                        ui,
+                        ("team-move-down", &team.id),
+                        Icon::Down,
+                        can_move_down,
+                        t("下移", "Move down", "下へ"),
+                    )
+                    .clicked()
+                    {
+                        control_clicked = true;
+                        action = SidebarItemAction::Move {
+                            from: index,
+                            to: index + 1,
+                        };
+                    }
+                    if team_reorder_icon_button(
+                        ui,
+                        ("team-move-up", &team.id),
+                        Icon::Up,
+                        can_move_up,
+                        t("上移", "Move up", "上へ"),
+                    )
+                    .clicked()
+                    {
+                        control_clicked = true;
+                        action = SidebarItemAction::Move {
+                            from: index,
+                            to: index - 1,
+                        };
+                    }
+                });
+            }
+        });
 
         let providers = team_provider_order(team);
         ui.horizontal(|ui| {
@@ -1226,7 +1530,99 @@ fn team_sidebar_item(
         });
     });
 
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    if can_reorder
+        && let Some(dragged) = response.dnd_hover_payload::<TeamDragPayload>()
+    {
+        let pointer_y = ui
+            .ctx()
+            .pointer_interact_pos()
+            .map(|pos| pos.y)
+            .unwrap_or_else(|| rect.center().y);
+        let insert_above = pointer_y < rect.center().y;
+        let insert_slot = if insert_above { index } else { index + 1 };
+        if insert_slot != dragged.index && insert_slot != dragged.index + 1 {
+            let line_y = if insert_above {
+                rect.top() - 1.5
+            } else {
+                rect.bottom() + 1.5
+            };
+            let line_left = rect.left() + 6.;
+            let line_right = rect.right() - 6.;
+            ui.painter().line_segment(
+                [egui::pos2(line_left, line_y), egui::pos2(line_right, line_y)],
+                Stroke::new(2., palette.accent),
+            );
+            ui.painter()
+                .circle_filled(egui::pos2(line_left, line_y), 3., palette.accent);
+            if response
+                .dnd_release_payload::<TeamDragPayload>()
+                .is_some()
+            {
+                action = SidebarItemAction::MoveToSlot {
+                    from: dragged.index,
+                    insert_slot,
+                };
+            }
+        }
+    }
+
+    if team_count > 1 {
+        response.context_menu(|ui| {
+            let can_up = can_reorder && index > 0;
+            let can_down = can_reorder && index + 1 < team_count;
+            if ui
+                .add_enabled(can_up, Button::new(t("上移", "Move up", "上へ")))
+                .clicked()
+            {
+                action = SidebarItemAction::Move {
+                    from: index,
+                    to: index - 1,
+                };
+                ui.close();
+            }
+            if ui
+                .add_enabled(can_down, Button::new(t("下移", "Move down", "下へ")))
+                .clicked()
+            {
+                action = SidebarItemAction::Move {
+                    from: index,
+                    to: index + 1,
+                };
+                ui.close();
+            }
+            ui.separator();
+            if ui
+                .add_enabled(can_up, Button::new(t("移到顶部", "Move to top", "一番上へ")))
+                .clicked()
+            {
+                action = SidebarItemAction::Move { from: index, to: 0 };
+                ui.close();
+            }
+            if ui
+                .add_enabled(
+                    can_down,
+                    Button::new(t("移到底部", "Move to bottom", "一番下へ")),
+                )
+                .clicked()
+            {
+                action = SidebarItemAction::Move {
+                    from: index,
+                    to: team_count - 1,
+                };
+                ui.close();
+            }
+        });
+    }
+
+    let response = if is_dragging_self {
+        response.on_hover_cursor(egui::CursorIcon::Grabbing)
+    } else {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    };
+    if !control_clicked && matches!(action, SidebarItemAction::None) && response.clicked() {
+        action = SidebarItemAction::Select;
+    }
+    action
 }
 
 const ORG_NODE_W: f32 = 176.;
@@ -2157,6 +2553,55 @@ fn render_detail_body(
         ui.add_space(12.);
     }
 
+    if state.external_update_available
+        && let Some(team) = selected_team
+    {
+        surface(palette, palette.tint, Margin::symmetric(12, 9))
+            .corner_radius(8)
+            .stroke(Stroke::new(1., palette.tint_line))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(10., 0.);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if small_button(
+                            ui,
+                            t("载入最新配置", "Load latest", "最新を読み込む"),
+                            !state.is_busy(),
+                        )
+                        .clicked()
+                        {
+                            state.load_team_into_form(team, true);
+                            state.error = None;
+                            state.notice = Some(
+                                t(
+                                    "已载入最新团队配置",
+                                    "Loaded latest team configuration",
+                                    "最新のチーム設定を読み込みました",
+                                )
+                                .into(),
+                            );
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(
+                                Label::new(
+                                    RichText::new(t(
+                                        "该团队已在外部更新，当前保留你的未保存草稿。",
+                                        "This team was updated externally; keeping your unsaved draft.",
+                                        "このチームは外部で更新されました。未保存の下書きを保持しています。",
+                                    ))
+                                    .size(12.5)
+                                    .color(palette.ink),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    });
+                });
+            });
+        ui.add_space(12.);
+    }
+
     // 3. Basic info
     settings_section(
         ui,
@@ -2397,6 +2842,14 @@ fn manager_of(team: &TeamPreset) -> Option<&TeamMemberPreset> {
 }
 
 impl Desktop {
+    pub(super) fn open_teams_page(&mut self, ctx: &egui::Context) {
+        self.teams_page.open = true;
+        self.settings_page = None;
+        self.scheduled_tasks.open = false;
+        self.collaborations.refresh_teams(ctx);
+        ctx.memory_mut(|memory| memory.stop_text_input());
+    }
+
     pub(super) fn paint_teams_page(&mut self, ctx: &egui::Context, header: &WindowHeader) {
         if !self.teams_page.open {
             return;
@@ -2435,6 +2888,10 @@ impl Desktop {
                     let name = team.name.clone();
                     self.collaborations.save_team(ctx, team);
                     self.teams_page.pending_write = Some(PendingWrite::Save { is_new, name });
+                }
+                TeamsAction::Reorder(team_ids) => {
+                    self.teams_page.error = None;
+                    self.collaborations.reorder_teams(ctx, team_ids);
                 }
                 TeamsAction::Duplicate(team) => {
                     let name = team.name.clone();
@@ -2609,12 +3066,7 @@ impl Desktop {
                             match kind {
                                 ChipKind::Single => self.view.clear_team(),
                                 ChipKind::Team(id) => self.select_team_for_view(ctx, id.clone()),
-                                ChipKind::Manage => {
-                                    self.teams_page.open = true;
-                                    self.settings_page = None;
-                                    self.scheduled_tasks.open = false;
-                                    ctx.memory_mut(|memory| memory.stop_text_input());
-                                }
+                                ChipKind::Manage => self.open_teams_page(ctx),
                             }
                         }
                     }
@@ -2665,17 +3117,19 @@ impl Desktop {
             self.note = Some(language.text("已退出团队接管").to_owned());
         }
         if ui.button(language.text("管理智能团队…")).clicked() {
-            self.teams_page.open = true;
-            self.settings_page = None;
-            self.scheduled_tasks.open = false;
-            ctx.memory_mut(|memory| memory.stop_text_input());
+            self.open_teams_page(ctx);
         }
     }
 
     /// 《方案与分工审批卡》rendered above the composer for the currently-open
     /// coordinator conversation when it has a pending dispatch plan. Ordinary
     /// conversations never reach this branch and stay completely untouched.
-    pub(super) fn plan_approval_card(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+    pub(super) fn plan_approval_card(
+        &mut self,
+        ui: &mut Ui,
+        ctx: &egui::Context,
+        max_body_height: f32,
+    ) {
         if self.view.is_new() {
             return;
         }
@@ -2702,8 +3156,16 @@ impl Desktop {
 
         let palette = Palette::of(ui);
         let draft = self.plan_approval.draft_for(&plan.id);
-        let actions =
-            render_plan_approval_card(ui, palette, &plan, &team, draft, approve_busy, reject_busy);
+        let actions = render_plan_approval_card(
+            ui,
+            palette,
+            &plan,
+            &team,
+            draft,
+            approve_busy,
+            reject_busy,
+            max_body_height,
+        );
 
         for action in actions {
             match action {
@@ -2747,6 +3209,7 @@ fn member_choice_label(member: &TeamMemberPreset) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_plan_approval_card(
     ui: &mut Ui,
     palette: Palette,
@@ -2755,9 +3218,15 @@ fn render_plan_approval_card(
     draft: &mut PlanApprovalDraft,
     approve_busy: bool,
     reject_busy: bool,
+    max_body_height: f32,
 ) -> Vec<PlanApprovalAction> {
     let mut actions = Vec::new();
     let workers: Vec<&TeamMemberPreset> = team.members.iter().filter(|m| !m.is_manager).collect();
+    let body_max_height = if draft.reject_open {
+        (max_body_height - 68.).max(110.)
+    } else {
+        max_body_height.max(110.)
+    };
 
     surface(palette, palette.tint, Margin::symmetric(12, 10))
         .corner_radius(12)
@@ -2767,8 +3236,8 @@ fn render_plan_approval_card(
             ui.spacing_mut().item_spacing = vec2(8., 5.);
 
             // Title row: pending plan + team name + task count.
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing = vec2(8., 0.);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(8., 4.);
                 ui.label(
                     RichText::new("方案与分工待审批")
                         .size(13.5)
@@ -2778,7 +3247,7 @@ fn render_plan_approval_card(
                 status_pill(
                     ui,
                     &team.name,
-                    palette.tint,
+                    palette.paper,
                     palette.accent,
                 );
                 ui.label(
@@ -2789,19 +3258,26 @@ fn render_plan_approval_card(
             });
             ui.add_space(2.);
 
-            // Overall rationale, height-limited so it never squashes the chat.
-            if !plan.summary.trim().is_empty() {
-                ui.label(
-                    RichText::new("方案总体说明")
-                        .size(12.)
-                        .strong()
-                        .color(palette.ink),
-                );
-                egui::ScrollArea::vertical()
-                    .id_salt(("plan summary", &plan.id))
-                    .max_height(96.)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
+            // Unified scrollable body (rationale + division-of-labour cards).
+            // Must set `min_scrolled_height` because the card lives inside a
+            // bottom-panel `centered()` container whose `available_height()` is 0,
+            // which otherwise collapses egui's ScrollArea to its 64px default.
+            egui::ScrollArea::vertical()
+                .id_salt(("plan body", &plan.id))
+                .scroll_source(SCROLL_SOURCE)
+                .min_scrolled_height(body_max_height)
+                .max_height(body_max_height)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+
+                    if !plan.summary.trim().is_empty() {
+                        ui.label(
+                            RichText::new("方案总体说明")
+                                .size(12.)
+                                .strong()
+                                .color(palette.ink),
+                        );
                         ui.add(
                             Label::new(
                                 RichText::new(&plan.summary)
@@ -2810,15 +3286,9 @@ fn render_plan_approval_card(
                             )
                             .wrap(),
                         );
-                    });
-            }
+                        ui.add_space(6.);
+                    }
 
-            // Division-of-labour item list.
-            egui::ScrollArea::vertical()
-                .id_salt(("plan items", &plan.id))
-                .max_height(260.)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
                     for item in &plan.items {
                         let wave_label = if item.deps.is_empty() {
                             "第 1 波并行".to_owned()
@@ -2841,25 +3311,29 @@ fn render_plan_approval_card(
                             .corner_radius(9)
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing = vec2(6., 0.);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(6., 4.);
                                     status_pill(
                                         ui,
                                         &wave_label,
                                         palette.soft,
                                         palette.muted,
                                     );
-                                    ui.label(
-                                        RichText::new(&item.title)
-                                            .size(12.5)
-                                            .strong()
-                                            .color(palette.ink),
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(&item.title)
+                                                .size(12.5)
+                                                .strong()
+                                                .color(palette.ink),
+                                        )
+                                        .wrap(),
                                     );
                                 });
                                 ui.add_space(3.);
 
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing = vec2(8., 0.);
+                                let combo_width = (ui.available_width() - 300.).clamp(160., 280.);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(8., 4.);
                                     ui.label(
                                         RichText::new("负责角色")
                                             .size(11.5)
@@ -2871,18 +3345,22 @@ fn render_plan_approval_card(
                                         .find(|m| m.id == member_id)
                                         .map(member_choice_label)
                                         .unwrap_or_else(|| member_id.clone());
-                                    egui::ComboBox::from_id_salt(("plan member", &plan.id, &item.task_key))
-                                        .width(180.)
-                                        .selected_text(selected_label)
-                                        .show_ui(ui, |ui| {
-                                            for worker in &workers {
-                                                ui.selectable_value(
-                                                    &mut member_id,
-                                                    worker.id.clone(),
-                                                    member_choice_label(worker),
-                                                );
-                                            }
-                                        });
+                                    egui::ComboBox::from_id_salt((
+                                        "plan member",
+                                        &plan.id,
+                                        &item.task_key,
+                                    ))
+                                    .width(combo_width)
+                                    .selected_text(selected_label)
+                                    .show_ui(ui, |ui| {
+                                        for worker in &workers {
+                                            ui.selectable_value(
+                                                &mut member_id,
+                                                worker.id.clone(),
+                                                member_choice_label(worker),
+                                            );
+                                        }
+                                    });
                                     ui.label(
                                         RichText::new("工作区")
                                             .size(11.5)
@@ -2898,22 +3376,25 @@ fn render_plan_approval_card(
                                         ],
                                     );
                                 });
-                                ui.add_space(2.);
 
-                                egui::CollapsingHeader::new(
-                                    RichText::new("任务说明").size(11.5).color(palette.muted),
-                                )
-                                .default_open(false)
-                                .show(ui, |ui| {
-                                    ui.add(
-                                        Label::new(
-                                            RichText::new(&item.spec)
-                                                .size(12.)
-                                                .color(palette.muted),
-                                        )
-                                        .wrap(),
-                                    );
-                                });
+                                if !item.spec.trim().is_empty() {
+                                    ui.add_space(2.);
+                                    egui::CollapsingHeader::new(
+                                        RichText::new("任务说明").size(11.5).color(palette.muted),
+                                    )
+                                    .id_salt(("plan item spec", &plan.id, &item.task_key))
+                                    .default_open(false)
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(&item.spec)
+                                                    .size(12.)
+                                                    .color(palette.muted),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                                }
                             });
 
                         draft
@@ -2936,7 +3417,7 @@ fn render_plan_approval_card(
                     .corner_radius(7)
                     .inner_margin(Margin::symmetric(10, 6))
                     .show(ui, |ui| {
-                        ui.set_width((ui.available_width() - 20.).max(1.));
+                        ui.set_width(ui.available_width());
                         input::text_edit(
                             ui,
                             TextEdit::multiline(&mut draft.reject_feedback)
@@ -3286,6 +3767,7 @@ mod tests {
                 member("qa", Provider::Antigravity, false, 3),
                 member("ops", Provider::Codex, false, 4),
             ],
+            sort_order: 0,
             created_at: 0,
             updated_at: 0,
         };
@@ -3705,5 +4187,444 @@ mod tests {
         state.sync_selection(std::slice::from_ref(&refreshed));
         assert_eq!(state.form.name, "更新后的研发团队");
         assert_eq!(state.form.members[added_idx].id, "mem_backend_1");
+    }
+
+    #[test]
+    fn external_team_update_auto_reloads_clean_form_and_preserves_open_editor() {
+        let v1 = template_software_team().to_team("team_a".into()).unwrap();
+        let mut state = TeamsState::default();
+        state.sync_selection(std::slice::from_ref(&v1));
+        assert_eq!(state.selected_id.as_deref(), Some("team_a"));
+        assert!(!state.has_unsaved_changes());
+
+        // User opens the QA member modal to inspect it without making local edits.
+        state.open_member_editor(3);
+        assert_eq!(state.editing_member, Some(3));
+
+        // External agent updates master prompt and updates QA role in SQLite.
+        let mut v2 = v1.clone();
+        v2.members[0].system_prompt = "Master 负责亲自代码审查".into();
+        v2.members[3].id = "qa_only".into();
+        v2.members[3].name = "测试与回归验证".into();
+        v2.members[3].system_prompt = "专注单测，不做代码审查".into();
+
+        state.sync_selection(std::slice::from_ref(&v2));
+        assert!(!state.external_update_available);
+        assert_eq!(state.form.members[0].system_prompt, "Master 负责亲自代码审查");
+        assert_eq!(state.form.members[3].id, "qa_only");
+        assert_eq!(state.form.members[3].system_prompt, "专注单测，不做代码审查");
+        assert_eq!(state.editing_member, Some(3));
+
+        // Reordering members externally keeps the modal attached to the same member id.
+        let mut v3 = v2.clone();
+        v3.members.swap(2, 3);
+        state.sync_selection(std::slice::from_ref(&v3));
+        assert_eq!(state.editing_member, Some(2));
+        assert_eq!(state.form.members[2].id, "qa_only");
+
+        // Deleting members so the edited index is no longer valid closes the modal safely.
+        let mut v4 = v3.clone();
+        v4.members.truncate(2);
+        state.sync_selection(std::slice::from_ref(&v4));
+        assert_eq!(state.editing_member, None);
+    }
+
+    #[test]
+    fn external_team_update_preserves_unsaved_draft_and_flags_reload() {
+        let v1 = template_software_team().to_team("team_a".into()).unwrap();
+        let mut state = TeamsState::default();
+        state.sync_selection(std::slice::from_ref(&v1));
+
+        // User makes an unsaved local edit.
+        state.form.name = "用户未保存草稿".into();
+        assert!(state.has_unsaved_changes());
+
+        // External update arrives; local draft must NOT be clobbered.
+        let mut v2 = v1.clone();
+        v2.members[0].system_prompt = "外部新提示词".into();
+        state.sync_selection(std::slice::from_ref(&v2));
+        assert_eq!(state.form.name, "用户未保存草稿");
+        assert_ne!(state.form.members[0].system_prompt, "外部新提示词");
+        assert!(state.external_update_available);
+
+        // User explicitly reloads the latest preset.
+        state.load_team_into_form(&v2, true);
+        assert_eq!(state.form.name, v2.name);
+        assert_eq!(state.form.members[0].system_prompt, "外部新提示词");
+        assert!(!state.external_update_available);
+        assert!(!state.has_unsaved_changes());
+    }
+
+    #[test]
+    fn reorder_team_ids_and_slots_cover_moves_and_noops() {
+        let make = |id: &str, name: &str| {
+            let mut team = template_software_team().to_team(id.into()).unwrap();
+            team.name = name.into();
+            team
+        };
+        let teams = vec![
+            make("team_a", "A"),
+            make("team_b", "B"),
+            make("team_c", "C"),
+        ];
+
+        assert_eq!(
+            reorder_team_ids(&teams, 1, 0),
+            Some(vec!["team_b".into(), "team_a".into(), "team_c".into()])
+        );
+        assert_eq!(
+            reorder_team_ids(&teams, 0, 2),
+            Some(vec!["team_b".into(), "team_c".into(), "team_a".into()])
+        );
+        assert_eq!(
+            reorder_team_ids(&teams, 2, 0),
+            Some(vec!["team_c".into(), "team_a".into(), "team_b".into()])
+        );
+        assert_eq!(reorder_team_ids(&teams, 1, 1), None);
+        assert_eq!(reorder_team_ids(&teams, 0, 5), None);
+
+        // Slot-based drag-and-drop placement.
+        assert_eq!(reorder_team_ids_by_slot(&teams, 0, 0), None);
+        assert_eq!(reorder_team_ids_by_slot(&teams, 0, 1), None);
+        assert_eq!(
+            reorder_team_ids_by_slot(&teams, 0, 2),
+            Some(vec!["team_b".into(), "team_a".into(), "team_c".into()])
+        );
+        assert_eq!(
+            reorder_team_ids_by_slot(&teams, 0, 3),
+            Some(vec!["team_b".into(), "team_c".into(), "team_a".into()])
+        );
+        assert_eq!(
+            reorder_team_ids_by_slot(&teams, 2, 0),
+            Some(vec!["team_c".into(), "team_a".into(), "team_b".into()])
+        );
+        assert_eq!(
+            reorder_team_ids_by_slot(&teams, 2, 1),
+            Some(vec!["team_a".into(), "team_c".into(), "team_b".into()])
+        );
+        assert_eq!(reorder_team_ids_by_slot(&teams, 2, 2), None);
+        assert_eq!(reorder_team_ids_by_slot(&teams, 2, 3), None);
+    }
+
+    #[test]
+    fn reordering_teams_preserves_selected_team_and_unsaved_draft() {
+        let mut team_a = template_software_team().to_team("team_a".into()).unwrap();
+        team_a.name = "A".into();
+        team_a.sort_order = 0;
+        let mut team_b = template_research_team().to_team("team_b".into()).unwrap();
+        team_b.name = "B".into();
+        team_b.sort_order = 1;
+
+        let mut state = TeamsState::default();
+        state.sync_selection(&[team_a.clone(), team_b.clone()]);
+        assert_eq!(state.selected_id.as_deref(), Some("team_a"));
+
+        // Make an unsaved local edit to team A.
+        state.form.name = "A 草稿".into();
+        assert!(state.has_unsaved_changes());
+
+        // Reorder teams so B comes first and A moves to sort_order = 1.
+        team_b.sort_order = 0;
+        team_a.sort_order = 1;
+        state.sync_selection(&[team_b, team_a]);
+
+        assert_eq!(state.selected_id.as_deref(), Some("team_a"));
+        assert_eq!(state.form.name, "A 草稿");
+        assert!(!state.external_update_available);
+
+        // Reorder mutation failure reports error without touching selection/draft.
+        state.apply_mutation_outcome(
+            1,
+            Some(&TeamMutationOutcome {
+                key: "team-reorder:list".into(),
+                ok: false,
+                error: Some("排序保存失败".into()),
+                saved_team_id: None,
+            }),
+        );
+        assert_eq!(state.error.as_deref(), Some("排序保存失败"));
+        assert_eq!(state.form.name, "A 草稿");
+    }
+
+    fn fully_visible_text_rects(frame: &egui::FullOutput, needle: &str) -> Vec<Rect> {
+        frame
+            .shapes
+            .iter()
+            .filter_map(|clipped| {
+                let egui::Shape::Text(text) = &clipped.shape else {
+                    return None;
+                };
+                if !text.galley.text().contains(needle) {
+                    return None;
+                }
+                let rect = text.visual_bounding_rect();
+                (clipped.clip_rect.top() <= rect.top() + 1.
+                    && clipped.clip_rect.bottom() >= rect.bottom() - 1.
+                    && clipped.clip_rect.left() <= rect.left() + 1.
+                    && clipped.clip_rect.right() >= rect.right() - 1.)
+                    .then_some(rect)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn plan_approval_card_renders_all_items_without_collapsing_in_bottom_panel() {
+        let ctx = egui::Context::default();
+        setup(&ctx);
+        Language::Chinese.apply(&ctx);
+
+        let team = template_software_team().to_team("team-1".into()).unwrap();
+        let worker_id = team
+            .members
+            .iter()
+            .find(|m| !m.is_manager)
+            .unwrap()
+            .id
+            .clone();
+        let plan = DispatchPlan {
+            id: "plan-1".into(),
+            run_id: "run-1".into(),
+            team_id: team.id.clone(),
+            summary: "经跨系统排查，问题根因在订单侧：1）手动拆单拦截被注释且未扣减数量；2）订单维度提交售后时未暂停出库与拣货工作流。计划分两波并行修复并回归验证。".into(),
+            items: vec![
+                crate::orchestration::DispatchPlanItem {
+                    task_key: "t1".into(),
+                    member_id: worker_id.clone(),
+                    title: "修复订单侧售后审批期间手动拆单与拣货暂停恢复逻辑".into(),
+                    spec: "SPEC_ONE_UNIQUE_BODY".into(),
+                    deps: vec![],
+                    workspace_policy: WorkspacePolicy::Shared,
+                },
+                crate::orchestration::DispatchPlanItem {
+                    task_key: "t2".into(),
+                    member_id: worker_id,
+                    title: "补齐发货单维度售后清理残留备货单与集成测试".into(),
+                    spec: "SPEC_TWO_UNIQUE_BODY".into(),
+                    deps: vec!["t1".into()],
+                    workspace_policy: WorkspacePolicy::Worktree,
+                },
+            ],
+            status: "pending".into(),
+            feedback: None,
+            created_at: 0,
+            updated_at: 0,
+        };
+
+        let mut draft = PlanApprovalDraft::default();
+        let mut time = 0.0_f64;
+        let mut draw = |events| {
+            time += 0.5;
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(980., 900.))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let palette = Palette::from_context(ctx);
+                    let chat_bounds = ctx.available_rect();
+                    let approval_max_height = (chat_bounds.height() * 0.45).clamp(140., 380.);
+                    egui::TopBottomPanel::bottom("composer")
+                        .show_separator_line(false)
+                        .frame(
+                            egui::Frame::new()
+                                .fill(palette.conversation)
+                                .inner_margin(Margin::symmetric(20, 16)),
+                        )
+                        .show(ctx, |ui| {
+                            centered(ui, COLUMN, |ui| {
+                                render_plan_approval_card(
+                                    ui,
+                                    palette,
+                                    &plan,
+                                    &team,
+                                    &mut draft,
+                                    false,
+                                    false,
+                                    approval_max_height,
+                                );
+                            });
+                        });
+                },
+            )
+        };
+
+        // Run a couple frames so TopBottomPanel settles its height.
+        let _ = draw(Vec::new());
+        let _ = draw(Vec::new());
+        let frame = draw(Vec::new());
+
+        let summary_rects = fully_visible_text_rects(&frame, "计划分两波并行修复并回归验证");
+        assert!(
+            !summary_rects.is_empty(),
+            "summary end must be fully visible and unclipped"
+        );
+        let task1 = fully_visible_text_rects(&frame, "修复订单侧售后审批期间手动拆单与拣货暂停恢复逻辑");
+        let task2 = fully_visible_text_rects(&frame, "补齐发货单维度售后清理残留备货单与集成测试");
+        assert_eq!(task1.len(), 1, "task 1 title should be fully visible");
+        assert_eq!(task2.len(), 1, "task 2 title should be fully visible");
+        assert!(
+            task2[0].top() > task1[0].bottom(),
+            "task 2 should sit cleanly below task 1"
+        );
+
+        let spec_toggles = fully_visible_text_rects(&frame, "任务说明");
+        assert_eq!(
+            spec_toggles.len(),
+            2,
+            "both task spec toggles should be fully visible"
+        );
+        let approve = fully_visible_text_rects(&frame, "确认开工");
+        assert_eq!(approve.len(), 1);
+        assert!(
+            approve[0].top() > spec_toggles[1].bottom(),
+            "action bar should sit below task 2"
+        );
+
+        // Clicking task 1's spec toggle opens only task 1's spec, not task 2's.
+        let click_pos = spec_toggles[0].center();
+        let _ = draw(vec![
+            egui::Event::PointerMoved(click_pos),
+            egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let _ = draw(Vec::new());
+        let expanded = draw(Vec::new());
+        assert!(
+            !fully_visible_text_rects(&expanded, "SPEC_ONE_UNIQUE_BODY").is_empty(),
+            "task 1 spec should expand when clicked"
+        );
+        assert!(
+            fully_visible_text_rects(&expanded, "SPEC_TWO_UNIQUE_BODY").is_empty(),
+            "task 2 spec must remain collapsed when task 1 is toggled"
+        );
+    }
+
+    #[test]
+    fn plan_approval_card_scrolls_many_items_while_pinning_header_and_actions() {
+        let ctx = egui::Context::default();
+        setup(&ctx);
+        Language::Chinese.apply(&ctx);
+
+        let team = template_software_team().to_team("team-1".into()).unwrap();
+        let worker_id = team
+            .members
+            .iter()
+            .find(|m| !m.is_manager)
+            .unwrap()
+            .id
+            .clone();
+        let items = (1..=6)
+            .map(|i| crate::orchestration::DispatchPlanItem {
+                task_key: format!("t{i}"),
+                member_id: worker_id.clone(),
+                title: format!("第 {i} 项并行修复任务"),
+                spec: format!("任务 {i} 的详细说明"),
+                deps: vec![],
+                workspace_policy: WorkspacePolicy::Shared,
+            })
+            .collect();
+        let plan = DispatchPlan {
+            id: "plan-many".into(),
+            run_id: "run-1".into(),
+            team_id: team.id.clone(),
+            summary: "多项任务回归方案说明。".into(),
+            items,
+            status: "pending".into(),
+            feedback: None,
+            created_at: 0,
+            updated_at: 0,
+        };
+
+        let mut draft = PlanApprovalDraft::default();
+        let mut draw = |events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(980., 600.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let palette = Palette::from_context(ctx);
+                    let chat_bounds = ctx.available_rect();
+                    let approval_max_height = (chat_bounds.height() * 0.45).clamp(140., 380.);
+                    egui::TopBottomPanel::bottom("composer")
+                        .show_separator_line(false)
+                        .frame(
+                            egui::Frame::new()
+                                .fill(palette.conversation)
+                                .inner_margin(Margin::symmetric(20, 16)),
+                        )
+                        .show(ctx, |ui| {
+                            centered(ui, COLUMN, |ui| {
+                                render_plan_approval_card(
+                                    ui,
+                                    palette,
+                                    &plan,
+                                    &team,
+                                    &mut draft,
+                                    false,
+                                    false,
+                                    approval_max_height,
+                                );
+                            });
+                        });
+                },
+            )
+        };
+
+        let _ = draw(Vec::new());
+        let _ = draw(Vec::new());
+        let frame = draw(Vec::new());
+
+        let header = fully_visible_text_rects(&frame, "方案与分工待审批");
+        let task1 = fully_visible_text_rects(&frame, "第 1 项并行修复任务");
+        let approve = fully_visible_text_rects(&frame, "确认开工");
+        assert_eq!(header.len(), 1);
+        assert_eq!(task1.len(), 1);
+        assert_eq!(approve.len(), 1);
+        assert!(
+            header[0].top() > 140.,
+            "card should leave room above for conversation history, header top = {}",
+            header[0].top()
+        );
+
+        // Scroll inside the card body to reveal task 6.
+        let scroll_pos = task1[0].center();
+        let _ = draw(vec![
+            egui::Event::PointerMoved(scroll_pos),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0., -4096.),
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let scrolled = draw(Vec::new());
+        assert_eq!(
+            fully_visible_text_rects(&scrolled, "第 6 项并行修复任务").len(),
+            1,
+            "scrolling should bring the last task into view"
+        );
+        assert_eq!(
+            fully_visible_text_rects(&scrolled, "方案与分工待审批").len(),
+            1,
+            "header should stay pinned while scrolling"
+        );
+        assert_eq!(
+            fully_visible_text_rects(&scrolled, "确认开工").len(),
+            1,
+            "action bar should stay pinned while scrolling"
+        );
     }
 }

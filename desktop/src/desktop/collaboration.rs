@@ -85,14 +85,17 @@ enum Event {
     Diff(String, String, Result<WorktreeDiff, String>),
 }
 
+const TEAM_REORDER_KEY: &str = "team-reorder:list";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TeamMutationKind {
     Save,
+    Reorder,
     Delete,
     Bind,
 }
 
-/// Outcome of the most recently completed team write (save / delete / bind).
+/// Outcome of the most recently completed team write (save / reorder / delete / bind).
 #[derive(Clone, Debug)]
 pub struct TeamMutationOutcome {
     pub key: String,
@@ -105,6 +108,8 @@ impl TeamMutationOutcome {
     pub fn kind(&self) -> TeamMutationKind {
         if self.key.starts_with("team-save:") {
             TeamMutationKind::Save
+        } else if self.key.starts_with("team-reorder:") {
+            TeamMutationKind::Reorder
         } else if self.key.starts_with("team-delete:") {
             TeamMutationKind::Delete
         } else {
@@ -115,11 +120,13 @@ impl TeamMutationOutcome {
 
 pub(super) struct Collaborations {
     api: Option<Api>,
-    local_target: Option<(String, String)>,
+    local_target: Option<String>,
     connecting: bool,
+    last_connect_attempt: Option<Instant>,
     tx: Sender<Event>,
     rx: Receiver<Event>,
     pub runs: Vec<Arc<RunSnapshot>>,
+    pub runs_loaded: bool,
     pub settings: OrchestrationSettings,
     pub engines: Vec<EngineInfo>,
     pub teams: Vec<TeamPreset>,
@@ -137,7 +144,10 @@ pub(super) struct Collaborations {
     loading_runs: bool,
     last_refresh: Option<Instant>,
     loading_teams: bool,
+    pending_teams_refresh: bool,
     last_teams_refresh: Option<Instant>,
+    pending_team_reorder: Option<Vec<String>>,
+    desired_team_order: Option<Vec<String>>,
     generation: u64,
 }
 
@@ -148,9 +158,11 @@ impl Default for Collaborations {
             api: None,
             local_target: None,
             connecting: false,
+            last_connect_attempt: None,
             tx,
             rx,
             runs: vec![],
+            runs_loaded: false,
             settings: OrchestrationSettings::default(),
             engines: vec![],
             teams: vec![],
@@ -168,7 +180,10 @@ impl Default for Collaborations {
             loading_runs: false,
             last_refresh: None,
             loading_teams: false,
+            pending_teams_refresh: false,
             last_teams_refresh: None,
+            pending_team_reorder: None,
+            desired_team_order: None,
             generation: 0,
         }
     }
@@ -176,14 +191,27 @@ impl Default for Collaborations {
 
 impl Collaborations {
     pub fn connect_local(&mut self, ctx: &egui::Context, address: String, code: String) {
-        if self.local_target.as_ref() == Some(&(address.clone(), code.clone()))
-            && (self.api.is_some() || self.connecting)
+        // The local pairing code rotates every 5 minutes, while the local
+        // session cookie stays valid for 30 days. Key on the loopback address
+        // only so code rotation never resets `runs`/`teams` or kicks the team
+        // workspace back to Master.
+        let same_target = self.local_target.as_deref() == Some(address.as_str());
+        if same_target && (matches!(self.api, Some(Api::Local(_))) || self.connecting) {
+            return;
+        }
+        if same_target
+            && self
+                .last_connect_attempt
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
         {
             return;
         }
-        self.reset();
-        self.local_target = Some((address.clone(), code.clone()));
+        if !same_target || self.api.is_some() {
+            self.reset();
+        }
+        self.local_target = Some(address.clone());
         self.connecting = true;
+        self.last_connect_attempt = Some(Instant::now());
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -213,7 +241,9 @@ impl Collaborations {
         self.api = None;
         self.local_target = None;
         self.connecting = false;
+        self.last_connect_attempt = None;
         self.runs.clear();
+        self.runs_loaded = false;
         self.teams.clear();
         self.team_bindings.clear();
         self.teams_loaded = false;
@@ -227,19 +257,38 @@ impl Collaborations {
         self.loading_runs = false;
         self.last_refresh = None;
         self.loading_teams = false;
+        self.pending_teams_refresh = false;
         self.last_teams_refresh = None;
+        self.pending_team_reorder = None;
+        self.desired_team_order = None;
     }
 
     pub fn revoke(&mut self, message: String) {
         self.access_revoked = true;
         self.error = Some(message);
         self.runs.clear();
+        self.runs_loaded = false;
         self.teams.clear();
         self.team_bindings.clear();
         self.teams_loaded = false;
         self.loading_teams = false;
+        self.pending_teams_refresh = false;
         self.last_teams_refresh = None;
+        self.pending_team_reorder = None;
+        self.desired_team_order = None;
         self.last_team_mutation = None;
+    }
+
+    fn handle_access_denied(&mut self, err: String) {
+        if matches!(self.api, Some(Api::Local(_))) {
+            // If the 30-day local cookie ever expires, drop only the expired
+            // transport so `connect_local` silently re-pairs on the next frame
+            // without wiping cached runs/teams or resetting team tabs.
+            self.api = None;
+            self.last_connect_attempt = None;
+        } else {
+            self.revoke(err);
+        }
     }
 
     pub fn is_enabled_for(&self, session_override: Option<bool>) -> bool {
@@ -249,11 +298,12 @@ impl Collaborations {
         session_override.unwrap_or(self.settings.enabled)
     }
 
-    pub fn poll(&mut self, ctx: &egui::Context) {
+    pub fn poll(&mut self, ctx: &egui::Context, teams_page_open: bool) {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 Event::Connected(Ok(local)) => {
                     self.connecting = false;
+                    self.last_connect_attempt = None;
                     self.api = Some(Api::Local(local));
                     self.error = None;
                     self.refresh_settings(ctx);
@@ -271,18 +321,19 @@ impl Collaborations {
                 }
                 Event::Settings(Err(err)) => {
                     if is_access_denied(&err) {
-                        self.revoke(err);
+                        self.handle_access_denied(err);
                     }
                 }
                 Event::Runs(Ok(list)) => {
                     self.loading_runs = false;
                     self.runs = list.into_iter().map(Arc::new).collect();
+                    self.runs_loaded = true;
                     self.error = None;
                 }
                 Event::Runs(Err(err)) => {
                     self.loading_runs = false;
                     if is_access_denied(&err) {
-                        self.revoke(err);
+                        self.handle_access_denied(err);
                     } else {
                         self.error = Some(err);
                     }
@@ -290,15 +341,22 @@ impl Collaborations {
                 Event::Teams(Ok(payload)) => {
                     self.loading_teams = false;
                     self.teams = payload.teams;
+                    if let Some(desired) = self.desired_team_order.clone() {
+                        Self::apply_order_to_vec(&mut self.teams, &desired);
+                    }
                     self.team_bindings = payload.bindings;
                     self.teams_loaded = true;
                     self.teams_seq = self.teams_seq.wrapping_add(1);
                     self.error = None;
+                    if std::mem::take(&mut self.pending_teams_refresh) {
+                        self.refresh_teams(ctx);
+                    }
                 }
                 Event::Teams(Err(err)) => {
                     self.loading_teams = false;
+                    self.pending_teams_refresh = false;
                     if is_access_denied(&err) {
-                        self.revoke(err);
+                        self.handle_access_denied(err);
                     } else {
                         self.error = Some(err);
                     }
@@ -317,16 +375,50 @@ impl Collaborations {
                             .map(str::to_owned),
                         key: key.clone(),
                     });
-                    match res {
-                        Ok(_) => {
-                            self.error = None;
-                            self.refresh_teams(ctx);
+                    if key == TEAM_REORDER_KEY {
+                        match res {
+                            Ok(val) => {
+                                self.error = None;
+                                if let Some(next_ids) = self.pending_team_reorder.take() {
+                                    self.desired_team_order = Some(next_ids.clone());
+                                    let body = serde_json::json!({ "team_ids": next_ids });
+                                    self.team_write(ctx, TEAM_REORDER_KEY.into(), "reorder", body);
+                                } else {
+                                    self.desired_team_order = None;
+                                    if let Some(teams) = val
+                                        .get("teams")
+                                        .cloned()
+                                        .and_then(|v| serde_json::from_value::<Vec<TeamPreset>>(v).ok())
+                                    {
+                                        self.teams = teams;
+                                        self.teams_seq = self.teams_seq.wrapping_add(1);
+                                    }
+                                    self.refresh_teams(ctx);
+                                }
+                            }
+                            Err(err) => {
+                                self.pending_team_reorder = None;
+                                self.desired_team_order = None;
+                                if is_access_denied(&err) {
+                                    self.handle_access_denied(err);
+                                } else {
+                                    self.error = Some(err);
+                                    self.refresh_teams(ctx);
+                                }
+                            }
                         }
-                        Err(err) => {
-                            if is_access_denied(&err) {
-                                self.revoke(err);
-                            } else {
-                                self.error = Some(err);
+                    } else {
+                        match res {
+                            Ok(_) => {
+                                self.error = None;
+                                self.refresh_teams(ctx);
+                            }
+                            Err(err) => {
+                                if is_access_denied(&err) {
+                                    self.handle_access_denied(err);
+                                } else {
+                                    self.error = Some(err);
+                                }
                             }
                         }
                     }
@@ -348,7 +440,7 @@ impl Collaborations {
                         }
                         Err(err) => {
                             if is_access_denied(&err) {
-                                self.revoke(err);
+                                self.handle_access_denied(err);
                             } else {
                                 self.error = Some(err);
                             }
@@ -373,11 +465,17 @@ impl Collaborations {
             if !self.settings_loaded {
                 self.refresh_settings(ctx);
             }
-            if !self.teams_loaded
-                && !self.loading_teams
+            let teams_interval = if !self.teams_loaded {
+                Duration::from_secs(3)
+            } else if teams_page_open {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_secs(4)
+            };
+            if !self.loading_teams
                 && self
                     .last_teams_refresh
-                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
+                    .is_none_or(|t| t.elapsed() >= teams_interval)
             {
                 self.refresh_teams(ctx);
             }
@@ -398,6 +496,8 @@ impl Collaborations {
             }
             if has_live {
                 ctx.request_repaint_after(Duration::from_millis(500));
+            } else if teams_page_open {
+                ctx.request_repaint_after(Duration::from_secs(2));
             }
         }
     }
@@ -434,13 +534,18 @@ impl Collaborations {
     }
 
     pub fn refresh_teams(&mut self, ctx: &egui::Context) {
-        if self.loading_teams || self.access_revoked {
+        if self.access_revoked {
+            return;
+        }
+        if self.loading_teams {
+            self.pending_teams_refresh = true;
             return;
         }
         let Some(api) = self.api.clone() else {
             return;
         };
         self.loading_teams = true;
+        self.pending_teams_refresh = false;
         self.last_teams_refresh = Some(Instant::now());
         let tx = self.tx.clone();
         let ctx = ctx.clone();
@@ -477,6 +582,45 @@ impl Collaborations {
         let key = format!("team-save:{}", team.id);
         let body = serde_json::to_value(&team).unwrap_or(Value::Null);
         self.team_write(ctx, key, "save", body);
+    }
+
+    fn apply_order_to_vec(teams: &mut Vec<TeamPreset>, team_ids: &[String]) {
+        let mut by_id: std::collections::HashMap<String, TeamPreset> =
+            teams.drain(..).map(|t| (t.id.clone(), t)).collect();
+        let mut ordered = Vec::with_capacity(by_id.len());
+        for id in team_ids {
+            if let Some(team) = by_id.remove(id) {
+                ordered.push(team);
+            }
+        }
+        let mut remaining: Vec<TeamPreset> = by_id.into_values().collect();
+        remaining.sort_by(|a, b| {
+            (a.sort_order, a.created_at, a.id.as_str()).cmp(&(
+                b.sort_order,
+                b.created_at,
+                b.id.as_str(),
+            ))
+        });
+        ordered.extend(remaining);
+        for (index, team) in ordered.iter_mut().enumerate() {
+            team.sort_order = index as i32;
+        }
+        *teams = ordered;
+    }
+
+    pub fn reorder_teams(&mut self, ctx: &egui::Context, team_ids: Vec<String>) {
+        if team_ids.is_empty() {
+            return;
+        }
+        Self::apply_order_to_vec(&mut self.teams, &team_ids);
+        self.teams_seq = self.teams_seq.wrapping_add(1);
+        self.desired_team_order = Some(team_ids.clone());
+        if self.writing.contains(TEAM_REORDER_KEY) {
+            self.pending_team_reorder = Some(team_ids);
+            return;
+        }
+        let body = serde_json::json!({ "team_ids": team_ids });
+        self.team_write(ctx, TEAM_REORDER_KEY.into(), "reorder", body);
     }
 
     pub fn delete_team(&mut self, ctx: &egui::Context, team_id: String) {
@@ -587,11 +731,19 @@ impl Collaborations {
         provider: Provider,
         conv_id: &str,
     ) -> Option<Arc<RunSnapshot>> {
-        self.runs.iter().find(|s| {
-            s.run.coordinator_provider == provider
-                && (s.run.coordinator_conversation_id.as_deref() == Some(conv_id)
-                    || s.run.coordinator_session_id.as_deref() == Some(conv_id))
-        }).cloned()
+        self.runs
+            .iter()
+            .find(|s| {
+                s.run.coordinator_provider == provider
+                    && (s.run.coordinator_conversation_id.as_deref() == Some(conv_id)
+                        || s.run.coordinator_session_id.as_deref() == Some(conv_id))
+            })
+            .or_else(|| {
+                self.runs
+                    .iter()
+                    .find(|s| s.run.coordinator_conversation_id.as_deref() == Some(conv_id))
+            })
+            .cloned()
     }
 
     /// Approve a pending dispatch plan, optionally applying per-task overrides built
@@ -975,5 +1127,164 @@ mod tests {
         let summary = collaborations.team_run_summary(Provider::Codex, "main").unwrap();
         assert!(!summary.any_live, "waiting for approval is not live work");
         assert!(summary.needs_attention, "pending plan needs an amber reminder");
+    }
+
+    #[test]
+    fn refresh_teams_queues_followup_when_already_loading() {
+        let ctx = egui::Context::default();
+        let mut collaborations = Collaborations::default();
+        collaborations.loading_teams = true;
+        collaborations.refresh_teams(&ctx);
+        assert!(
+            collaborations.pending_teams_refresh,
+            "a refresh requested while another is in flight must not be dropped"
+        );
+    }
+
+    #[test]
+    fn reorder_teams_updates_locally_coalesces_in_flight_and_keeps_order_across_stale_refresh() {
+        let ctx = egui::Context::default();
+        let make_team = |id: &str, sort_order: i32| TeamPreset {
+            id: id.into(),
+            name: id.into(),
+            description: String::new(),
+            dispatch_mode: crate::orchestration::DispatchMode::ConfirmBeforeDispatch,
+            default_workspace_policy: crate::orchestration::WorkspacePolicy::Shared,
+            watchdog_timeout_secs: 300,
+            members: Vec::new(),
+            sort_order,
+            created_at: sort_order as i64,
+            updated_at: sort_order as i64,
+        };
+        let mut collaborations = Collaborations::default();
+        collaborations.teams = vec![
+            make_team("team_a", 0),
+            make_team("team_b", 1),
+            make_team("team_c", 2),
+        ];
+        // Simulate an in-flight reorder request so follow-up moves coalesce.
+        collaborations.writing.insert(TEAM_REORDER_KEY.into());
+
+        collaborations.reorder_teams(
+            &ctx,
+            vec!["team_b".into(), "team_a".into(), "team_c".into()],
+        );
+        collaborations.reorder_teams(
+            &ctx,
+            vec!["team_c".into(), "team_b".into(), "team_a".into()],
+        );
+        let ids: Vec<&str> = collaborations.teams.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["team_c", "team_b", "team_a"]);
+        assert_eq!(
+            collaborations.pending_team_reorder.as_deref(),
+            Some(&["team_c".to_owned(), "team_b".to_owned(), "team_a".to_owned()][..])
+        );
+
+        // A stale Teams refresh arriving while reorder is still in flight must not
+        // snap the local list back to the pre-reorder order.
+        let _ = collaborations.tx.send(Event::Teams(Ok(TeamsPayload {
+            teams: vec![
+                make_team("team_a", 0),
+                make_team("team_b", 1),
+                make_team("team_c", 2),
+            ],
+            bindings: Vec::new(),
+        })));
+        collaborations.poll(&ctx, true);
+        let ids_after_stale: Vec<&str> =
+            collaborations.teams.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids_after_stale, vec!["team_c", "team_b", "team_a"]);
+
+        // A reorder failure clears queued state and surfaces the error.
+        let _ = collaborations.tx.send(Event::TeamMutation(
+            TEAM_REORDER_KEY.into(),
+            Err("保存排序失败".into()),
+        ));
+        collaborations.poll(&ctx, true);
+        assert!(collaborations.pending_team_reorder.is_none());
+        assert!(collaborations.desired_team_order.is_none());
+        assert_eq!(collaborations.error.as_deref(), Some("保存排序失败"));
+        assert_eq!(
+            collaborations
+                .last_team_mutation
+                .as_ref()
+                .map(TeamMutationOutcome::kind),
+            Some(TeamMutationKind::Reorder)
+        );
+    }
+
+    #[test]
+    fn connect_local_ignores_rotating_pairing_code_while_connected_or_connecting() {
+        let ctx = egui::Context::default();
+        let addr = "http://127.0.0.1:41234";
+        let mut collaborations = Collaborations::default();
+        collaborations.local_target = Some(addr.to_owned());
+        collaborations.api = Some(Api::Local(LocalApi::dummy(addr)));
+        collaborations.runs = vec![Arc::new(snapshot(
+            vec![dispatch("d1", Some("conv-1"), Some("run-1"), "running", false)],
+            Some("team-1"),
+            "active",
+        ))];
+        collaborations.runs_loaded = true;
+        collaborations.teams_loaded = true;
+        collaborations.team_bindings.push(TeamSessionBinding {
+            provider: Provider::Codex,
+            session_id: "main".into(),
+            team_id: "team-1".into(),
+            bound_at: 1,
+        });
+        let initial_generation = collaborations.generation;
+
+        // Pairing codes rotate every 5 minutes; passing a brand-new code for
+        // the same loopback address must not reset runs/bindings or reconnect.
+        collaborations.connect_local(&ctx, addr.to_owned(), "87654321".to_owned());
+        assert_eq!(collaborations.generation, initial_generation);
+        assert!(matches!(collaborations.api, Some(Api::Local(_))));
+        assert!(!collaborations.connecting);
+        assert_eq!(collaborations.runs.len(), 1);
+        assert_eq!(collaborations.team_bindings.len(), 1);
+        assert!(collaborations.runs_loaded);
+        assert!(collaborations.teams_loaded);
+
+        // Even while a local connect is already in flight, a code rotation must
+        // not tear down the channel or reset cached state.
+        collaborations.api = None;
+        collaborations.connecting = true;
+        collaborations.connect_local(&ctx, addr.to_owned(), "99999999".to_owned());
+        assert_eq!(collaborations.generation, initial_generation);
+        assert!(collaborations.connecting);
+        assert_eq!(collaborations.runs.len(), 1);
+    }
+
+    #[test]
+    fn local_access_denied_clears_transport_without_wiping_cached_team_state() {
+        let addr = "http://127.0.0.1:41234";
+        let mut collaborations = Collaborations::default();
+        collaborations.local_target = Some(addr.to_owned());
+        collaborations.api = Some(Api::Local(LocalApi::dummy(addr)));
+        collaborations.runs = vec![Arc::new(snapshot(vec![], Some("team-1"), "active"))];
+        collaborations.runs_loaded = true;
+        collaborations.teams_loaded = true;
+
+        collaborations.handle_access_denied("401 先和电脑配对".into());
+        assert!(collaborations.api.is_none());
+        assert!(!collaborations.access_revoked);
+        assert_eq!(collaborations.runs.len(), 1);
+        assert!(collaborations.runs_loaded);
+        assert!(collaborations.teams_loaded);
+    }
+
+    #[test]
+    fn run_for_conversation_falls_back_to_conversation_id_across_providers() {
+        let mut collaborations = Collaborations::default();
+        collaborations.runs = vec![Arc::new(snapshot(vec![], Some("team-1"), "active"))];
+
+        assert!(collaborations.run_for_conversation(Provider::Codex, "main").is_some());
+        assert!(
+            collaborations
+                .run_for_conversation(Provider::Claude, "main")
+                .is_some(),
+            "Naro conversation UUID should still match its team run even if the view provider changed"
+        );
     }
 }

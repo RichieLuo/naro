@@ -92,6 +92,7 @@ impl Store {
                dispatch_mode TEXT NOT NULL DEFAULT 'confirm_before_dispatch',
                default_workspace_policy TEXT NOT NULL DEFAULT 'shared',
                watchdog_timeout_secs INTEGER NOT NULL DEFAULT 300,
+               sort_order INTEGER NOT NULL DEFAULT 0,
                created_at INTEGER NOT NULL,
                updated_at INTEGER NOT NULL
              );
@@ -272,6 +273,36 @@ impl Store {
                 self.conn
                     .execute_batch(&format!("ALTER TABLE team_members ADD COLUMN {column} {ty};"))
                     .map_err(|e| format!("无法为 team_members 表补充 {column} 列：{e}"))?;
+            }
+        }
+        if !column_exists(&self.conn, "teams", "sort_order")? {
+            self.conn
+                .execute_batch("ALTER TABLE teams ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0;")
+                .map_err(|e| format!("无法为 teams 表补充 sort_order 列：{e}"))?;
+            let existing_ids: Vec<String> = {
+                let mut stmt = self
+                    .conn
+                    .prepare("SELECT id FROM teams ORDER BY created_at ASC, id ASC")
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?;
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| e.to_string())?
+            };
+            if !existing_ids.is_empty() {
+                let tx = self
+                    .conn
+                    .unchecked_transaction()
+                    .map_err(|e| e.to_string())?;
+                for (index, id) in existing_ids.iter().enumerate() {
+                    tx.execute(
+                        "UPDATE teams SET sort_order = ?1 WHERE id = ?2",
+                        params![index as i64, id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                tx.commit().map_err(|e| e.to_string())?;
             }
         }
         Ok(())
@@ -1007,8 +1038,8 @@ impl Store {
             .conn
             .prepare(
                 "SELECT id, name, description, dispatch_mode, default_workspace_policy,
-                        watchdog_timeout_secs, created_at, updated_at
-                 FROM teams ORDER BY created_at ASC, id ASC",
+                        watchdog_timeout_secs, sort_order, created_at, updated_at
+                 FROM teams ORDER BY sort_order ASC, created_at ASC, id ASC",
             )
             .map_err(|e| e.to_string())?;
         let teams = stmt
@@ -1028,7 +1059,7 @@ impl Store {
             .conn
             .query_row(
                 "SELECT id, name, description, dispatch_mode, default_workspace_policy,
-                        watchdog_timeout_secs, created_at, updated_at
+                        watchdog_timeout_secs, sort_order, created_at, updated_at
                  FROM teams WHERE id = ?1",
                 params![team_id],
                 row_to_team,
@@ -1042,6 +1073,59 @@ impl Store {
             }
             None => Ok(None),
         }
+    }
+
+    pub fn next_team_sort_order(&self) -> Result<i32, String> {
+        let next: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(sort_order) + 1, 0) FROM teams",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(next.clamp(i32::MIN as i64, i32::MAX as i64) as i32)
+    }
+
+    pub fn reorder_teams(&self, team_ids: &[String]) -> Result<Vec<TeamPreset>, String> {
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| e.to_string())?;
+        let existing_ids: Vec<String> = {
+            let mut stmt = tx
+                .prepare("SELECT id FROM teams ORDER BY sort_order ASC, created_at ASC, id ASC")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|e| e.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
+        };
+        let existing_set: std::collections::HashSet<&str> =
+            existing_ids.iter().map(String::as_str).collect();
+        let mut ordered: Vec<String> = Vec::with_capacity(existing_ids.len());
+        let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for id in team_ids {
+            let trimmed = id.trim();
+            if existing_set.contains(trimmed) && seen.insert(trimmed) {
+                ordered.push(trimmed.to_owned());
+            }
+        }
+        for id in &existing_ids {
+            if seen.insert(id.as_str()) {
+                ordered.push(id.clone());
+            }
+        }
+        for (index, id) in ordered.iter().enumerate() {
+            tx.execute(
+                "UPDATE teams SET sort_order = ?1 WHERE id = ?2",
+                params![index as i64, id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        self.list_teams()
     }
 
     fn list_team_members(&self, team_id: &str) -> Result<Vec<TeamMemberPreset>, String> {
@@ -1066,14 +1150,15 @@ impl Store {
             .map_err(|e| e.to_string())?;
         tx.execute(
             "INSERT INTO teams(id, name, description, dispatch_mode, default_workspace_policy,
-                               watchdog_timeout_secs, created_at, updated_at)
-             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+                               watchdog_timeout_secs, sort_order, created_at, updated_at)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
              ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 description = excluded.description,
                 dispatch_mode = excluded.dispatch_mode,
                 default_workspace_policy = excluded.default_workspace_policy,
                 watchdog_timeout_secs = excluded.watchdog_timeout_secs,
+                sort_order = excluded.sort_order,
                 updated_at = excluded.updated_at",
             params![
                 team.id,
@@ -1082,6 +1167,7 @@ impl Store {
                 dispatch_mode_str(team.dispatch_mode),
                 workspace_policy_str(team.default_workspace_policy),
                 team.watchdog_timeout_secs as i64,
+                team.sort_order as i64,
                 team.created_at,
                 team.updated_at,
             ],
@@ -1451,8 +1537,9 @@ fn row_to_team(r: &rusqlite::Row<'_>) -> rusqlite::Result<TeamPreset> {
         dispatch_mode: parse_dispatch_mode(&r.get::<_, String>(3)?),
         default_workspace_policy: parse_workspace_policy(&r.get::<_, String>(4)?),
         watchdog_timeout_secs: r.get::<_, i64>(5)? as u64,
-        created_at: r.get(6)?,
-        updated_at: r.get(7)?,
+        sort_order: r.get::<_, i64>(6)? as i32,
+        created_at: r.get(7)?,
+        updated_at: r.get(8)?,
         members: Vec::new(),
     })
 }

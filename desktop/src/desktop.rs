@@ -703,7 +703,7 @@ impl eframe::App for Desktop {
             );
         }
         let was_revoked = self.collaborations.access_revoked;
-        self.collaborations.poll(ctx);
+        self.collaborations.poll(ctx, self.teams_page.open);
         if !was_revoked && self.collaborations.access_revoked {
             self.view.helper_authorization = collaboration::Draft::default();
             self.view.helper_forms = ui::HelperForms::default();

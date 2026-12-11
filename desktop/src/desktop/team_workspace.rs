@@ -665,7 +665,20 @@ impl TeamWorkspaceState {
 
     /// Keep the `[Manager, OrgChart]` header alive during the planning phase,
     /// before the backend has produced an `OrchestrationRun`.
+    ///
+    /// When `team_active` is still true and this session already has an
+    /// `active_run_id`, a missing snapshot is transient — preserve existing
+    /// member tabs, focus, and split slots until a fresh snapshot arrives.
     pub fn sync_team_active_tabs(&mut self) {
+        if self.team_active && self.active_run_id.is_some() {
+            if !self.tabs.contains(&TeamTabId::Manager) {
+                self.tabs.insert(0, TeamTabId::Manager);
+            }
+            if !self.tabs.contains(&TeamTabId::OrgChart) {
+                self.tabs.insert(1, TeamTabId::OrgChart);
+            }
+            return;
+        }
         let tabs = Self::plan_tabs_for(&[], self.team_active);
         if !tabs.contains(&self.focused) {
             self.focused = TeamTabId::Manager;
@@ -958,6 +971,26 @@ impl Desktop {
             }) || self
                 .effective_team_id(self.view.provider, self.view.id.as_deref())
                 .is_some());
+        let orchestration_ready =
+            self.collaborations.runs_loaded && self.collaborations.teams_loaded;
+        if snapshot.is_none()
+            && !self.view.is_new()
+            && !self.collaborations.access_revoked
+            && !orchestration_ready
+        {
+            // Orchestration payloads are still loading (startup / remote
+            // switch): preserve any active or restored team tabs, focus, and
+            // split layout until the initial `runs` + `teams` responses arrive.
+            if team_active && !self.team_workspace.team_active {
+                self.team_workspace.team_active = true;
+                if self.team_workspace.focused == TeamTabId::Manager
+                    && self.team_workspace.tabs.len() <= 1
+                {
+                    self.team_workspace.sync_team_active_tabs();
+                }
+            }
+            return;
+        }
         self.team_workspace.team_active = team_active;
 
         let Some(snapshot) = snapshot else {
@@ -2109,12 +2142,15 @@ mod tests {
         assert_eq!(state.split_y, 0.29);
         assert!(state.expanded_org_roles.contains("backend"));
 
-        // A momentarily missing snapshot must not reset the session either.
+        // A momentarily missing snapshot must not reset the session, focus, or
+        // slots either.
         assert!(!state.switch_conversation(Some("conv-a".into())));
         state.sync_team_active_tabs();
         assert_eq!(state.active_conversation_id.as_deref(), Some("conv-a"));
         assert_eq!(state.active_run_id.as_deref(), Some("run-new"));
         assert_eq!(state.layout, TeamLayoutMode::SplitVertical);
+        assert_eq!(state.focused, TeamTabId::Member("d1".into()));
+        assert_eq!(state.slots, slots);
         assert!(state.expanded_org_roles.contains("backend"));
     }
 

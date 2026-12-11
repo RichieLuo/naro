@@ -505,6 +505,7 @@ impl Desktop {
 
         let chat_bounds = ctx.available_rect();
         let editor_max_height = (chat_bounds.height() * 0.3).min(COMPOSER_MAX_EDITOR_HEIGHT);
+        let approval_max_height = (chat_bounds.height() * 0.45).clamp(140., 380.);
         self.sync_home_playground(ctx, has_routing_tab);
         let effort_palette = self.selected_effort_palette();
         let wave = self.composer_effort_wave(ctx, chat_bounds, effort_palette, animate_home);
@@ -524,7 +525,7 @@ impl Desktop {
                 });
                 centered(ui, COLUMN, |ui| {
                     self.team_chips(ui, ctx);
-                    self.plan_approval_card(ui, ctx);
+                    self.plan_approval_card(ui, ctx, approval_max_height);
                     self.composer(ui, ctx, editor_max_height);
                 });
                 background

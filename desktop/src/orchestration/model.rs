@@ -877,6 +877,8 @@ pub struct TeamPreset {
     #[serde(default)]
     pub members: Vec<TeamMemberPreset>,
     #[serde(default)]
+    pub sort_order: i32,
+    #[serde(default)]
     pub created_at: i64,
     #[serde(default)]
     pub updated_at: i64,
@@ -937,6 +939,7 @@ impl From<TeamExportPreset> for TeamPreset {
             default_workspace_policy: export.default_workspace_policy,
             watchdog_timeout_secs: export.watchdog_timeout_secs,
             members: export.members,
+            sort_order: 0,
             created_at: 0,
             updated_at: 0,
         }
@@ -962,6 +965,7 @@ impl TeamPreset {
         let mut cloned = self.clone();
         cloned.id = String::new();
         cloned.name = duplicated_team_name(&self.name);
+        cloned.sort_order = 0;
         cloned.created_at = 0;
         cloned.updated_at = 0;
         cloned
@@ -1006,6 +1010,7 @@ impl TeamPreset {
         };
 
         team.id = String::new();
+        team.sort_order = 0;
         team.created_at = 0;
         team.updated_at = 0;
         team.name = team.name.trim().to_owned();

@@ -325,6 +325,7 @@ fn team_fixture(id: &str, name: &str) -> TeamPreset {
             team_member("lead", "架构 Master", true),
             team_member("frontend", "前端开发", false),
         ],
+        sort_order: 0,
         created_at: 0,
         updated_at: 0,
     }
@@ -927,6 +928,7 @@ fn team_roster_prompt_includes_manager_prompt_and_mode_rules() {
                 sort_order: 1,
             },
         ],
+        sort_order: 0,
         created_at: 0,
         updated_at: 0,
     };
@@ -2002,6 +2004,7 @@ fn end_to_end_team_collaboration_full_flow() {
                 e2e_worker("backend", "后端开发", Provider::DeepSeek),
                 e2e_worker("test", "测试工程师", Provider::DeepSeek),
             ],
+            sort_order: 0,
             created_at: 0,
             updated_at: 0,
         })
@@ -2698,4 +2701,109 @@ fn live_org_task_projects_spec_and_files_modified() {
     .unwrap();
     assert_eq!(old.spec, None);
     assert!(old.files_modified.is_empty());
+}
+
+#[test]
+fn team_sort_order_assigns_incrementally_reorders_and_survives_edits() {
+    let dir = temp_dir("team-sort-order");
+    let orch = test_orchestrator(&dir);
+
+    let a = orch.save_team(team_fixture("", "团队 A")).unwrap();
+    let b = orch.save_team(team_fixture("", "团队 B")).unwrap();
+    let c = orch.save_team(team_fixture("", "团队 C")).unwrap();
+    assert_eq!((a.sort_order, b.sort_order, c.sort_order), (0, 1, 2));
+
+    let initial_ids: Vec<String> = orch
+        .list_teams()
+        .unwrap()
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(initial_ids, vec![a.id.clone(), b.id.clone(), c.id.clone()]);
+
+    let reordered = orch
+        .reorder_teams(vec![c.id.clone(), a.id.clone(), b.id.clone()])
+        .unwrap();
+    let reordered_ids: Vec<String> = reordered.iter().map(|t| t.id.clone()).collect();
+    let reordered_orders: Vec<i32> = reordered.iter().map(|t| t.sort_order).collect();
+    assert_eq!(reordered_ids, vec![c.id.clone(), a.id.clone(), b.id.clone()]);
+    assert_eq!(reordered_orders, vec![0, 1, 2]);
+    assert_eq!(reordered[0].updated_at, c.updated_at);
+    assert_eq!(reordered[1].updated_at, a.updated_at);
+
+    // Editing an existing team preserves its custom sort_order.
+    let mut edited_a = orch.get_team(&a.id).unwrap().unwrap();
+    edited_a.name = "团队 A（已修改）".into();
+    let saved_a = orch.save_team(edited_a).unwrap();
+    assert_eq!(saved_a.sort_order, 1);
+
+    // Creating a new team appends it after the current maximum sort_order.
+    let d = orch.save_team(team_fixture("", "团队 D")).unwrap();
+    assert_eq!(d.sort_order, 3);
+    let after_create: Vec<String> = orch
+        .list_teams()
+        .unwrap()
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(
+        after_create,
+        vec![c.id.clone(), a.id.clone(), b.id.clone(), d.id.clone()]
+    );
+
+    // Partial, duplicate, and unknown IDs are handled gracefully: valid IDs move
+    // to the front in order, and remaining teams preserve their relative order.
+    let partial = orch
+        .reorder_teams(vec![
+            d.id.clone(),
+            d.id.clone(),
+            "team_nonexistent".into(),
+            b.id.clone(),
+        ])
+        .unwrap();
+    let partial_ids: Vec<String> = partial.iter().map(|t| t.id.clone()).collect();
+    assert_eq!(
+        partial_ids,
+        vec![d.id.clone(), b.id.clone(), c.id.clone(), a.id.clone()]
+    );
+}
+
+#[test]
+fn old_database_migrates_teams_sort_order_column() {
+    let dir = temp_dir("migrate-team-sort-order");
+    let db_path = dir.path().join("orchestration.db");
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE teams (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                dispatch_mode TEXT NOT NULL DEFAULT 'confirm_before_dispatch',
+                default_workspace_policy TEXT NOT NULL DEFAULT 'shared',
+                watchdog_timeout_secs INTEGER NOT NULL DEFAULT 300,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+             );
+             INSERT INTO teams(id, name, created_at, updated_at) VALUES
+                ('team_2', '第二团队', 200, 200),
+                ('team_1', '第一团队', 100, 100),
+                ('team_3', '第三团队', 300, 300);",
+        )
+        .unwrap();
+    }
+
+    let store = store::Store::open(dir.path()).unwrap();
+    let listed = store.list_teams().unwrap();
+    let ids: Vec<&str> = listed.iter().map(|t| t.id.as_str()).collect();
+    let orders: Vec<i32> = listed.iter().map(|t| t.sort_order).collect();
+    assert_eq!(ids, vec!["team_1", "team_2", "team_3"]);
+    assert_eq!(orders, vec![0, 1, 2]);
+
+    let reordered = store
+        .reorder_teams(&["team_3".into(), "team_1".into(), "team_2".into()])
+        .unwrap();
+    let reordered_ids: Vec<&str> = reordered.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(reordered_ids, vec!["team_3", "team_1", "team_2"]);
 }

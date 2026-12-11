@@ -579,20 +579,29 @@ impl Orchestrator {
         } else {
             team.updated_at = ts;
         }
-        // Resolve `created_at` and persist under a single store lock to avoid a
-        // read-then-write race across two separate lock acquisitions.
+        // Resolve `created_at` and `sort_order` and persist under a single store
+        // lock to avoid a read-then-write race across two separate lock acquisitions.
         let saved = {
             let store = self.0.store.lock().unwrap();
-            if !is_new {
-                team.created_at = store
-                    .get_team(&team.id)?
-                    .map(|t| t.created_at)
-                    .unwrap_or(ts);
+            if is_new {
+                team.sort_order = store.next_team_sort_order()?;
+            } else if let Some(existing) = store.get_team(&team.id)? {
+                team.created_at = existing.created_at;
+                team.sort_order = existing.sort_order;
+            } else {
+                team.created_at = ts;
+                team.sort_order = store.next_team_sort_order()?;
             }
             store.save_team(&team)?
         };
         self.0.changed.notify_all();
         Ok(saved)
+    }
+
+    pub fn reorder_teams(&self, team_ids: Vec<String>) -> Result<Vec<TeamPreset>, String> {
+        let teams = self.0.store.lock().unwrap().reorder_teams(&team_ids)?;
+        self.0.changed.notify_all();
+        Ok(teams)
     }
 
     pub fn delete_team(&self, team_id: &str) -> Result<bool, String> {

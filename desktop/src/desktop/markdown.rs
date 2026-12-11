@@ -443,144 +443,7 @@ fn show_markdown(
     } else {
         Cow::Borrowed(source)
     };
-    let wrapped = guard_indented_wrap(&source);
-    viewer.show(ui, cache, &wrapped);
-}
-
-/// Work around an upstream epaint 0.33 line-breaking bug where `first_row_indentation`
-/// is not cleared after wrapping row 0, causing a later row with a long unspaced non-CJK
-/// run to shift left by `-first_row_indentation` (negative X) outside the chat column.
-/// Encoding break characters as HTML numeric character references splits them into
-/// separate `pulldown_cmark` text events while decoding back to the exact original text.
-fn guard_indented_wrap(source: &str) -> Cow<'_, str> {
-    let mut out = String::new();
-    let mut cursor = 0usize;
-    let mut skip_depth = 0usize;
-
-    for (event, range) in Parser::new_ext(source, parser_options()).into_offset_iter() {
-        match event {
-            Event::Start(Tag::CodeBlock(_) | Tag::Link { .. } | Tag::Image { .. }) => {
-                skip_depth += 1;
-            }
-            Event::End(TagEnd::CodeBlock | TagEnd::Link | TagEnd::Image) => {
-                skip_depth = skip_depth.saturating_sub(1);
-            }
-            Event::Text(_) if skip_depth == 0 => {
-                let raw = &source[range.clone()];
-                if let Some(rewritten) = split_unspaced_markdown_text(raw) {
-                    if out.is_empty() {
-                        out.reserve(source.len() + 64);
-                    }
-                    out.push_str(&source[cursor..range.start]);
-                    out.push_str(&rewritten);
-                    cursor = range.end;
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if cursor == 0 {
-        Cow::Borrowed(source)
-    } else {
-        out.push_str(&source[cursor..]);
-        Cow::Owned(out)
-    }
-}
-
-fn is_epaint_cjk(c: char) -> bool {
-    ('\u{4E00}'..='\u{9FFF}').contains(&c)
-        || ('\u{3400}'..='\u{4DBF}').contains(&c)
-        || ('\u{2B740}'..='\u{2B81F}').contains(&c)
-        || ('\u{3040}'..='\u{30FF}').contains(&c)
-}
-
-fn is_cjk_break_punct(c: char) -> bool {
-    matches!(
-        c,
-        '、' | '，' | '。' | '；' | '：' | '！' | '？' | '）' | '】' | '》' | '」' | '』' | '·'
-    )
-}
-
-fn split_unspaced_markdown_text(raw: &str) -> Option<String> {
-    // Fast check: only rewrite if the slice has a run of >= 16 non-whitespace non-CJK chars
-    // or CJK punctuation adjacent to non-CJK text.
-    let mut needs_rewrite = false;
-    let mut run = 0usize;
-    for ch in raw.chars() {
-        if (ch.is_whitespace() && ch != '\u{A0}') || is_epaint_cjk(ch) {
-            run = 0;
-        } else {
-            run += 1;
-            if run >= 16 {
-                needs_rewrite = true;
-                break;
-            }
-        }
-    }
-    if !needs_rewrite {
-        return None;
-    }
-
-    let mut out = String::with_capacity(raw.len() + 32);
-    let mut run = 0usize;
-    let mut changed = false;
-    let mut prev_backslash = false;
-    let mut in_entity = false;
-
-    for ch in raw.chars() {
-        if prev_backslash {
-            prev_backslash = false;
-            out.push(ch);
-            run += 1;
-            continue;
-        }
-        if ch == '\\' {
-            prev_backslash = true;
-            out.push(ch);
-            run += 1;
-            continue;
-        }
-        if in_entity {
-            out.push(ch);
-            if ch == ';' || !ch.is_ascii_alphanumeric() && ch != '#' {
-                in_entity = false;
-            }
-            run += 1;
-            continue;
-        }
-        if ch == '&' {
-            in_entity = true;
-            out.push(ch);
-            run += 1;
-            continue;
-        }
-
-        if (ch.is_whitespace() && ch != '\u{A0}') || is_epaint_cjk(ch) {
-            out.push(ch);
-            run = 0;
-            continue;
-        }
-
-        let should_split = (is_cjk_break_punct(ch) && run >= 1)
-            || (run >= 10
-                && matches!(
-                    ch,
-                    '/' | '-' | '_' | '.' | ',' | ';' | ':' | '?' | '=' | '+'
-                ))
-            || (run >= 18 && ch.is_ascii_alphanumeric());
-
-        if should_split {
-            let _ = write!(out, "&#x{:x};", ch as u32);
-            run = 0;
-            changed = true;
-        } else {
-            out.push(ch);
-            run += 1;
-        }
-    }
-
-    changed.then_some(out)
+    viewer.show(ui, cache, &source);
 }
 
 fn image_alt_text<'a>(source: &'a str, cache: &mut CommonMarkCache) -> Cow<'a, str> {
@@ -1721,14 +1584,26 @@ print(1)
     }
 
     #[test]
-    fn long_unspaced_list_after_inline_links_stays_inside_column() {
+    fn long_list_text_and_inline_code_stay_inside_column() {
+        let command = "dotnet test test/Example.AfterSaleManagement.Admin.Application.Tests/Example.AfterSaleManagement.Admin.Application.Tests.csproj --filter FullyQualifiedName~AfterSaleRequestSecondAuditAppService_Tests --no-restore";
+        let command_item = format!("- **构建与测试验证**：`{command}` → 测试通过。\n");
         let documents = [
-            "- **统一语法分词器**（[src/syntax.rs](file:///tmp/src/syntax.rs)、[src/file_preview.rs](file:///tmp/src/file_preview.rs)）：支持 Rust、TypeScript/TSX、JavaScript/JSX/MJS、Python、Go、C/C++、Java、Kotlin、Swift、C#、Ruby、PHP、Lua、Zig、Dart、Shell/PowerShell、SQL、HTML/XML/Vue/Svelte（含内嵌 `<script>`/`<style>`）、CSS/SCSS/Less、JSON/JSONC、YAML、TOML、INI/ENV、Markdown、Dockerfile、Makefile、Protobuf、GraphQL、Diff 等常见语言。\n",
-            "- **参考路径**（[README.md](file:///tmp/README.md)）：说明 very_long_unspaced_identifier_segment_one/segment_two/segment_three/segment_four/segment_five/segment_six/segment_seven。\n",
+            (
+                "- **统一语法分词器**（[src/syntax.rs](file:///tmp/src/syntax.rs)、[src/file_preview.rs](file:///tmp/src/file_preview.rs)）：支持 Rust、TypeScript/TSX、JavaScript/JSX/MJS、Python、Go、C/C++、Java、Kotlin、Swift、C#、Ruby、PHP、Lua、Zig、Dart、Shell/PowerShell、SQL、HTML/XML/Vue/Svelte（含内嵌 `<script>`/`<style>`）、CSS/SCSS/Less、JSON/JSONC、YAML、TOML、INI/ENV、Markdown、Dockerfile、Makefile、Protobuf、GraphQL、Diff 等常见语言。\n",
+                &[
+                    "Rust、TypeScript/TSX、JavaScript/JSX/MJS",
+                    "Shell/PowerShell",
+                ][..],
+            ),
+            (
+                "- **参考路径**（[README.md](file:///tmp/README.md)）：说明 very_long_unspaced_identifier_segment_one/segment_two/segment_three/segment_four/segment_five/segment_six/segment_seven。\n",
+                &["segment_one/segment_two/segment_three"],
+            ),
+            (command_item.as_str(), &[command, "测试通过。"]),
         ];
         let column_left = 260.0;
-        for document in documents {
-            for column_width in [560.0, 400.0, 320.0] {
+        for (document, expected) in documents {
+            for column_width in [745.0, 560.0, 400.0, 320.0] {
                 let ctx = egui::Context::default();
                 super::super::style::setup(&ctx);
                 ctx.set_theme(egui::Theme::Light);
@@ -1780,11 +1655,8 @@ print(1)
                         }
                     }
                 }
-                if document.contains("TypeScript") {
-                    assert!(combined.contains("Rust、TypeScript/TSX、JavaScript/JSX/MJS"));
-                    assert!(combined.contains("Shell/PowerShell"));
-                } else {
-                    assert!(combined.contains("segment_one/segment_two/segment_three"));
+                for text in expected {
+                    assert!(combined.contains(text), "missing {text:?} in {combined:?}");
                 }
             }
         }

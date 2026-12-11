@@ -742,6 +742,10 @@ fn routes(web: Web) -> Router {
         .route("/api/orchestration/actions", post(orchestration_action))
         .route("/api/orchestration/teams", get(orchestration_teams))
         .route("/api/orchestration/teams/save", post(orchestration_team_save))
+        .route(
+            "/api/orchestration/teams/reorder",
+            post(orchestration_team_reorder),
+        )
         .route("/api/orchestration/teams/delete", post(orchestration_team_delete))
         .route("/api/orchestration/teams/bind", post(orchestration_team_bind))
         .route(
@@ -2404,6 +2408,24 @@ async fn orchestration_team_save(
 ) -> Result<Json<crate::orchestration::TeamPreset>, ApiError> {
     orchestration_remote_access(&source)?;
     blocking(move || web.orchestrator.save_team(team)).await
+}
+
+#[derive(Deserialize)]
+struct TeamReorderRequest {
+    team_ids: Vec<String>,
+}
+
+async fn orchestration_team_reorder(
+    State(web): State<Web>,
+    Extension(source): Extension<RequestSource>,
+    Json(req): Json<TeamReorderRequest>,
+) -> Result<Json<Value>, ApiError> {
+    orchestration_remote_access(&source)?;
+    blocking(move || {
+        let teams = web.orchestrator.reorder_teams(req.team_ids)?;
+        Ok(json!({ "teams": teams }))
+    })
+    .await
 }
 
 #[derive(Deserialize)]

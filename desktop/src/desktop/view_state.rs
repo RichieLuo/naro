@@ -156,7 +156,7 @@ pub(super) struct NewSessionDefaults {
     pub(super) models: HashMap<Provider, ModelSelection>,
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct ModelSelection {
     pub(super) model: Option<String>,
     pub(super) reasoning_effort: Option<String>,

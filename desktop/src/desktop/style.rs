@@ -390,6 +390,7 @@ pub(super) enum Icon {
     Close,
     Left,
     Right,
+    Up,
     Down,
     Chat,
     Check,
@@ -778,6 +779,7 @@ impl Icon {
                 line((4., -4.), (-4., 4.));
             }
             Self::Right => path(&[(-1.5, -3.5), (2., 0.), (-1.5, 3.5)]),
+            Self::Up => path(&[(-3.5, 1.5), (0., -2.), (3.5, 1.5)]),
             Self::Down => path(&[(-3.5, -1.5), (0., 2.), (3.5, -1.5)]),
             Self::Check => path(&[(-4., 0.), (-1.1, 2.8), (4.7, -3.4)]),
             Self::Lightning | Self::LightningFilled => {

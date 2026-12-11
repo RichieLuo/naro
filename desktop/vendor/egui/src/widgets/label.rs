@@ -212,6 +212,21 @@ impl Label {
                 first_section.leading_space = first_row_indentation;
             }
             let mut galley = ui.fonts_mut(|fonts| fonts.layout_job(layout_job));
+            if first_row_indentation > 0.0
+                && !galley.job.wrap.break_anywhere
+                && galley.rows.iter().skip(1).any(|row| {
+                    row.glyphs
+                        .first()
+                        .is_some_and(|glyph| row.pos.x + glyph.pos.x < 0.0)
+                })
+            {
+                // epaint 0.33 can reapply the first-row indent on a later wrap if
+                // a long token has no word boundary. Fall back to character breaks
+                // only for the affected label, without rewriting its text.
+                let mut job = (*galley.job).clone();
+                job.wrap.break_anywhere = true;
+                galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+            }
             if let [empty, row] = galley.rows.as_slice()
                 && empty.glyphs.is_empty()
                 && !empty.ends_with_newline
