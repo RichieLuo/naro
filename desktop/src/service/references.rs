@@ -753,14 +753,6 @@ fn fetch_full_remote_turn(
 mod tests {
     use super::*;
 
-    fn temp_service() -> Service {
-        let service = Service::default();
-        let connection = rusqlite::Connection::open_in_memory().unwrap();
-        store::init_schema(&connection).unwrap();
-        *service.0.store.lock().unwrap() = Some(connection);
-        service
-    }
-
     fn insert_remote_link(service: &Service, link_id: &str, title: &str) {
         let label = ConversationReference {
             id: link_id.into(),
@@ -783,7 +775,8 @@ mod tests {
 
     #[test]
     fn remote_reference_falls_back_to_local_cache_when_source_offline() {
-        let service = temp_service();
+        let directory = tempfile::tempdir().unwrap();
+        let service = Service::for_test(directory.path());
         let link_id = "remote-test-offline-1";
         insert_remote_link(&service, link_id, "重启智能团队功能需求");
 

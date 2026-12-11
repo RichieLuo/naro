@@ -8,7 +8,6 @@ use crate::{
         attachments::{HistoryImage, ImageAttachment, LocalAttachment, UserAttachment},
         work::{StepKind, StepStatus, Work},
     },
-    settings,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -448,8 +447,8 @@ pub fn default_project_name(root_path: &Path) -> String {
         .unwrap_or_else(|| root_path.to_string_lossy().into_owned())
 }
 
-fn managed_project_workspace(id: &str) -> Result<PathBuf, String> {
-    let path = settings::state_dir()?.join(PROJECT_WORKSPACES_DIR).join(id);
+fn managed_project_workspace(state_dir: &Path, id: &str) -> Result<PathBuf, String> {
+    let path = state_dir.join(PROJECT_WORKSPACES_DIR).join(id);
     fs::create_dir_all(&path)
         .and_then(|()| fs::canonicalize(&path))
         .map_err(|_| "无法创建项目的工作目录".into())
@@ -698,10 +697,22 @@ pub(super) fn recover_turn_checkpoints(
 }
 
 impl Service {
+    fn conversation_attachments_dir(&self, conversation_id: &str) -> Option<PathBuf> {
+        self.state_dir()
+            .ok()
+            .map(|dir| dir.join(ATTACHMENTS_DIR).join(conversation_id))
+    }
+
+    fn remove_conversation_attachments(&self, conversation_id: &str) {
+        if let Some(dir) = self.conversation_attachments_dir(conversation_id) {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
     pub(super) fn db(&self) -> Result<MutexGuard<'_, Option<Connection>>, String> {
         let mut db = self.0.store.lock().unwrap();
         if db.is_none() {
-            let dir = settings::state_dir()?;
+            let dir = self.state_dir()?;
             fs::create_dir_all(&dir).map_err(|_| DB_ERROR)?;
             let mut connection = Connection::open(dir.join(DB_FILE)).map_err(|_| DB_ERROR)?;
             init_schema(&connection).map_err(|_| DB_ERROR)?;
@@ -748,7 +759,7 @@ impl Service {
             let extra = normalize_extra_roots(&primary, extra)?;
             (primary, extra)
         } else {
-            (managed_project_workspace(&id)?, Vec::new())
+            (managed_project_workspace(&self.state_dir()?, &id)?, Vec::new())
         };
         let project = NaroProject {
             id,
@@ -879,7 +890,7 @@ impl Service {
                 project.managed_workspace = false;
             } else {
                 if !project.managed_workspace {
-                    project.root_path = managed_project_workspace(&project.id)?;
+                    project.root_path = managed_project_workspace(&self.state_dir()?, &project.id)?;
                     check_project_root_available(conn, &project.root_path, &project.id)?;
                 }
                 project.extra_roots.clear();
@@ -961,7 +972,7 @@ impl Service {
         self.notify_task_share_change();
         for conv_id in conv_ids {
             self.forget_transcript(&conv_id);
-            remove_conversation_attachments(&conv_id);
+            self.remove_conversation_attachments(&conv_id);
         }
         Ok(())
     }
@@ -1269,7 +1280,7 @@ impl Service {
         self.notify_task_share_change();
         self.0.title_revision.fetch_add(1, std::sync::atomic::Ordering::Release);
         self.forget_transcript(conversation_id);
-        remove_conversation_attachments(conversation_id);
+        self.remove_conversation_attachments(conversation_id);
         Ok(())
     }
 
@@ -1400,8 +1411,9 @@ impl Service {
             .map_err(|_| DB_ERROR)?
             .flatten();
         let attachments_json = saved_attachments.unwrap_or_else(|| {
+            let dir = self.conversation_attachments_dir(conversation_id);
             let stored =
-                save_image_attachments(conversation_id, &next_seq.to_string(), record.images);
+                save_image_attachments(dir.as_deref(), &next_seq.to_string(), record.images);
             serde_json::to_string(&stored).unwrap_or_else(|_| "[]".into())
         });
         let local_files_json =
@@ -1541,13 +1553,15 @@ impl Service {
                  routing_json = excluded.routing_json",
             )
             .map_err(|_| DB_ERROR)?;
+        let attachment_dir = self.conversation_attachments_dir(conversation_id);
         for (index, turn) in segments.iter().enumerate() {
             let segment = first_segment + index;
             let attachments = checkpoint_attachments(&tx, run_id, segment)
                 .map_err(|_| DB_ERROR)?
                 .unwrap_or_else(|| {
                     let prefix = format!("{run_id}-{segment}");
-                    let stored = save_image_attachments(conversation_id, &prefix, &turn.images);
+                    let stored =
+                        save_image_attachments(attachment_dir.as_deref(), &prefix, &turn.images);
                     serde_json::to_string(&stored).unwrap_or_else(|_| "[]".into())
                 });
             let routing = turn
@@ -1606,7 +1620,14 @@ impl Service {
         let now = engine::unix_time(SystemTime::now());
         let ts = updated_at.max(1);
         let conv_id = uuid::Uuid::new_v4().to_string();
-        let turns = extract_baseline_turns(&conv_id, provider, native_session_id, model, transcript);
+        let attachment_dir = self.conversation_attachments_dir(&conv_id);
+        let turns = extract_baseline_turns(
+            attachment_dir.as_deref(),
+            provider,
+            native_session_id,
+            model,
+            transcript,
+        );
         let last_model = turns
             .iter()
             .rev()
@@ -1756,9 +1777,7 @@ impl Service {
         let db = self.db()?;
         let turns = load_turns(db.as_ref().unwrap(), conversation_id)?;
         let turn_seq = turns.last().map_or(0, |turn| turn.turn_seq);
-        let attachment_base = settings::state_dir()
-            .ok()
-            .map(|dir| dir.join(ATTACHMENTS_DIR).join(conversation_id));
+        let attachment_base = self.conversation_attachments_dir(conversation_id);
         let mut messages = Vec::with_capacity(turns.len() * 2);
         let mut last_model = record.conversation.last_model.clone();
         for turn in &turns {
@@ -2676,7 +2695,7 @@ fn load_turns(conn: &Connection, conversation_id: &str) -> Result<Vec<StoredTurn
 }
 
 fn extract_baseline_turns(
-    conversation_id: &str,
+    attachment_dir: Option<&Path>,
     provider: Provider,
     native_session_id: &str,
     default_model: Option<&str>,
@@ -2688,8 +2707,7 @@ fn extract_baseline_turns(
         let seq = (turns.len() + 1) as i64;
         let current = &transcript.messages[index];
         if current.role == Role::User {
-            let saved_attachments =
-                save_user_attachments(conversation_id, seq, &current.attachments);
+            let saved_attachments = save_user_attachments(attachment_dir, seq, &current.attachments);
             let mut assistant_text = String::new();
             let mut assistant_work = Work::default();
             let mut model = current.model.clone();
@@ -2755,18 +2773,17 @@ fn extract_baseline_turns(
 }
 
 fn save_image_attachments(
-    conversation_id: &str,
+    dir: Option<&Path>,
     file_prefix: &str,
     images: &[ImageAttachment],
 ) -> Vec<StoredAttachment> {
     if images.is_empty() {
         return Vec::new();
     }
-    let Ok(dir) = settings::state_dir().map(|dir| dir.join(ATTACHMENTS_DIR).join(conversation_id))
-    else {
+    let Some(dir) = dir else {
         return Vec::new();
     };
-    if fs::create_dir_all(&dir).is_err() {
+    if fs::create_dir_all(dir).is_err() {
         return Vec::new();
     }
     let mut saved = Vec::with_capacity(images.len());
@@ -2784,18 +2801,17 @@ fn save_image_attachments(
 }
 
 fn save_user_attachments(
-    conversation_id: &str,
+    dir: Option<&Path>,
     turn_seq: i64,
     attachments: &[UserAttachment],
 ) -> Vec<StoredAttachment> {
     if attachments.is_empty() {
         return Vec::new();
     }
-    let Ok(dir) = settings::state_dir().map(|dir| dir.join(ATTACHMENTS_DIR).join(conversation_id))
-    else {
+    let Some(dir) = dir else {
         return Vec::new();
     };
-    if fs::create_dir_all(&dir).is_err() {
+    if fs::create_dir_all(dir).is_err() {
         return Vec::new();
     }
     let mut saved = Vec::new();
@@ -2818,13 +2834,6 @@ fn save_user_attachments(
         }
     }
     saved
-}
-
-fn remove_conversation_attachments(conversation_id: &str) {
-    if let Ok(dir) = settings::state_dir().map(|dir| dir.join(ATTACHMENTS_DIR).join(conversation_id))
-    {
-        let _ = fs::remove_dir_all(dir);
-    }
 }
 
 fn extract_snippet(text: &str, needle_lower: &str) -> Option<String> {

@@ -430,7 +430,7 @@ mod tests {
             .build()
             .unwrap();
         rt.block_on(async {
-            let service = task_share::tests::fixture();
+            let (_directory, service) = task_share::tests::fixture();
             service
                 .enable_task_share("conversation", "Shared", ShareContent::default())
                 .unwrap();

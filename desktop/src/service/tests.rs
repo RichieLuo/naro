@@ -44,7 +44,8 @@ fn wait_for_model_load_waiters(loading: &Arc<ModelCatalogLoad>, waiters: usize) 
 
 #[test]
 fn model_catalog_cache_reuses_success_until_force_or_invalidation() {
-    let service = Service::default();
+    let directory = tempfile::tempdir().unwrap();
+    let service = Service::for_test(directory.path());
     let cache = &service.0.models;
     assert_eq!(
         model_catalog_id(cache.get(Provider::Codex, false, |_| Ok(model_catalog("first")))),
@@ -220,7 +221,8 @@ fn model_catalog_cache_concurrent_failed_refresh_preserves_success() {
 
 #[test]
 fn model_catalog_cache_invalidation_isolates_in_flight_generations() {
-    let service = Service::default();
+    let directory = tempfile::tempdir().unwrap();
+    let service = Service::for_test(directory.path());
     let cache = &service.0.models;
     cache
         .get(Provider::Codex, false, |_| Ok(model_catalog("saved")))
@@ -289,7 +291,8 @@ fn model_catalog_cache_invalidation_isolates_in_flight_generations() {
 
 #[test]
 fn model_catalog_cache_invalidation_discards_success_and_error_backoff() {
-    let service = Service::default();
+    let directory = tempfile::tempdir().unwrap();
+    let service = Service::for_test(directory.path());
     let cache = &service.0.models;
     cache
         .get(Provider::Codex, false, |_| Ok(model_catalog("saved")))
@@ -477,14 +480,7 @@ fn elapsed_time_tracks_native_turns_and_freezes_at_completion() {
 #[test]
 fn conversation_attention_survives_restart_and_only_clears_observed_results() {
     let directory = tempfile::tempdir().unwrap();
-    let database = directory.path().join("naro.sqlite3");
-    let open = || {
-        let service = Service::default();
-        let connection = rusqlite::Connection::open(&database).unwrap();
-        store::init_schema(&connection).unwrap();
-        *service.0.store.lock().unwrap() = Some(connection);
-        service
-    };
+    let open = || Service::for_test(directory.path());
     let service = open();
     let project = service.ensure_project(directory.path(), Some("Demo")).unwrap();
     let conv = service
@@ -558,10 +554,8 @@ fn conversation_attention_survives_restart_and_only_clears_observed_results() {
 
 #[test]
 fn conversation_attention_for_unbound_run_tracks_approval_and_failure_independently() {
-    let service = Service::default();
-    let connection = rusqlite::Connection::open_in_memory().unwrap();
-    store::init_schema(&connection).unwrap();
-    *service.0.store.lock().unwrap() = Some(connection);
+    let directory = tempfile::tempdir().unwrap();
+    let service = Service::for_test(directory.path());
     let run = Arc::new(test_run(PathBuf::from("/tmp")));
     let id = uuid::Uuid::new_v4().to_string();
     let (send, receive) = mpsc::sync_channel(1);
@@ -613,10 +607,8 @@ fn conversation_attention_for_unbound_run_tracks_approval_and_failure_independen
 
 #[test]
 fn pending_question_is_reported_in_activity_attention() {
-    let service = Service::default();
-    let connection = rusqlite::Connection::open_in_memory().unwrap();
-    store::init_schema(&connection).unwrap();
-    *service.0.store.lock().unwrap() = Some(connection);
+    let directory = tempfile::tempdir().unwrap();
+    let service = Service::for_test(directory.path());
     let run = Arc::new(test_run(PathBuf::from("/tmp")));
     let id = uuid::Uuid::new_v4().to_string();
     {
@@ -752,7 +744,7 @@ fn run_activity_status_projects_the_dispatched_task_and_operation_only() {
 #[test]
 fn update_restart_waits_for_hosted_work_and_then_closes_admission() {
     let directory = tempfile::tempdir().unwrap();
-    let service = Service::default();
+    let service = Service::for_test(directory.path());
     let run = Arc::new(test_run(directory.path().to_owned()));
     service
         .0
@@ -780,7 +772,8 @@ fn update_restart_waits_for_hosted_work_and_then_closes_admission() {
 
 #[test]
 fn shutdown_waits_for_interrupted_worker_to_finish() {
-    let service = Service::default();
+    let directory = tempfile::tempdir().unwrap();
+    let service = Service::for_test(directory.path());
     let run = Arc::new(test_run(PathBuf::new()));
     service.0.runs.lock().unwrap().insert("run".into(), run.clone());
     let worker = run.clone();
@@ -907,7 +900,8 @@ fn tool_finishing_after_steering_updates_its_original_reply() {
 
 #[test]
 fn revoking_client_cancels_queue_approvals_and_stops_runs_without_affecting_other_clients() {
-    let service = Service::default();
+    let directory = tempfile::tempdir().unwrap();
+    let service = Service::for_test(directory.path());
     let (approval_tx, approval_rx) = mpsc::sync_channel(1);
     let mut run_a = test_run(PathBuf::from("/tmp"));
     run_a.origin_client_id = Some("phone-a".into());
@@ -1036,7 +1030,7 @@ fn serialized_materials_flag_is_not_a_remote_capability() {
 #[test]
 fn leases_block_active_queue_and_survive_member_completion_and_stop_request() {
     let directory = tempfile::tempdir().unwrap();
-    let service = Service::default();
+    let service = Service::for_test(directory.path());
     let mut ordinary = test_run(directory.path().to_owned());
     ordinary.workspace = workspace::Workspace::resolve(directory.path(), &[]).unwrap();
     service
@@ -1230,7 +1224,7 @@ fn check_worker_conversation_reuse(root: &Path) {
     use crate::orchestration::{Orchestrator, WorkerDispatch};
     use serde_json::json;
 
-    let service = Service::default();
+    let service = Service::for_cli_test(&root.join("state"));
     service
         .save_routing_config(
             serde_json::from_value(json!({
@@ -1395,7 +1389,7 @@ fn check_worker_conversation_reuse(root: &Path) {
     assert!(activity.attention.is_empty());
     assert!(service.reference_candidates().unwrap().is_empty());
 
-    let reopened_service = Service::default();
+    let reopened_service = Service::for_cli_test(&root.join("state"));
     let history = reopened_service.transcript(conv_id, false).unwrap();
     assert_eq!(history.messages.len(), 4);
     for (pair, prompt) in history
@@ -1631,7 +1625,7 @@ fn run_multi_engine_acceptance(root: &Path) {
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
     };
-    let service = Service::default();
+    let service = Service::for_cli_test(&root.join("state"));
 
     // Configure distinct default permissions per engine to prove each engine uses its own.
     service
@@ -1920,7 +1914,7 @@ fn run_multi_engine_acceptance(root: &Path) {
 
     // 3. Restart recovery: drop Service and create a brand-new Service pointing at same state dir!
     drop(service);
-    let restarted = Service::default();
+    let restarted = Service::for_cli_test(&root.join("state"));
     let restored_record = restarted.conversation_record(&conv_id).unwrap().unwrap();
     assert_eq!(restored_record.bindings.len(), 3);
     let candidates = restarted.reference_candidates().unwrap();
@@ -2077,7 +2071,7 @@ fn run_multi_engine_acceptance(root: &Path) {
                 .and_then(|p| std::fs::canonicalize(p).ok())
                 .is_some_and(|p| p == wt_canon)
     }));
-    let restarted2 = Service::default();
+    let restarted2 = Service::for_cli_test(&root.join("state"));
     let restored_wt = restarted2.conversation(&wt_conv.id).unwrap().unwrap();
     assert_eq!(restored_wt.worktree.as_deref(), Some("feat-auth"));
     assert_eq!(restored_wt.cwd, wt_cwd);
@@ -2223,7 +2217,7 @@ fn run_multi_engine_acceptance(root: &Path) {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        let reopened = Service::default();
+        let reopened = Service::for_cli_test(&root.join("state"));
         let linked = reopened
             .conversation_record(&review_conv.id)
             .unwrap()
@@ -2274,7 +2268,7 @@ fn run_multi_engine_acceptance(root: &Path) {
         .unwrap();
         let next_summary = reopened.start(next).unwrap();
         wait_for_fixture_turn(&reopened.run(&next_summary.id).unwrap(), false);
-        let fresh = Service::default();
+        let fresh = Service::for_cli_test(&root.join("state"));
         let rec = fresh.conversation_record(&review_conv.id).unwrap().unwrap();
         if let Some(native_sid) = review_native {
             assert_eq!(
@@ -2365,7 +2359,7 @@ fn run_multi_engine_acceptance(root: &Path) {
         .unwrap();
     assert!(queued_prompt.contains("Fix token refresh bug and keep backward compat"));
     assert!(queued_prompt.contains("latest source requirement"));
-    let persisted = Service::default();
+    let persisted = Service::for_cli_test(&root.join("state"));
     assert!(
         persisted
             .completed_client_message(&queue_conv.id, origin_message_id)
@@ -2391,10 +2385,7 @@ fn project_roots_patch_sets_primary_and_extra_folders() {
         std::fs::canonicalize(path).unwrap()
     };
     let (app, ops, other) = (make("app"), make("server-ops"), make("other"));
-    let service = Service::default();
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
-    store::init_schema(&conn).unwrap();
-    *service.0.store.lock().unwrap() = Some(conn);
+    let service = Service::for_test(dir.path());
     let project = service.ensure_project(&app, None).unwrap();
     let patch = |roots: Vec<PathBuf>| ProjectPatch {
         roots: Some(roots),
@@ -2444,10 +2435,7 @@ fn naro_store_resolves_git_worktree_to_main_project_root_and_supports_crud() {
     let resolved_wt = store::resolve_project_root(&wt_dir);
     assert_eq!(resolved_main, resolved_wt);
 
-    let service = Service::default();
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
-    store::init_schema(&conn).unwrap();
-    *service.0.store.lock().unwrap() = Some(conn);
+    let service = Service::for_test(dir.path());
 
     let p1 = service.ensure_project(&main_repo, None).unwrap();
     let p2 = service.ensure_project(&wt_dir, None).unwrap();
@@ -2517,10 +2505,7 @@ fn naro_store_resolves_git_worktree_to_main_project_root_and_supports_crud() {
 #[test]
 fn saved_history_confirms_only_completed_message_ids() {
     let dir = tempfile::tempdir().unwrap();
-    let service = Service::default();
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
-    store::init_schema(&conn).unwrap();
-    *service.0.store.lock().unwrap() = Some(conn);
+    let service = Service::for_test(dir.path());
     let project = service.ensure_project(dir.path(), None).unwrap();
     let conv = service
         .create_conversation(
@@ -2589,10 +2574,7 @@ fn saved_history_confirms_only_completed_message_ids() {
 #[test]
 fn interrupted_checkpoints_are_recovered_once_in_delivery_order() {
     let state = tempfile::tempdir().unwrap();
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
-    store::init_schema(&conn).unwrap();
-    let service = Service::default();
-    *service.0.store.lock().unwrap() = Some(conn);
+    let service = Service::for_test(state.path());
     let project = service.ensure_project(state.path(), None).unwrap();
     let conversation = service
         .create_conversation(
@@ -2700,10 +2682,7 @@ fn interrupted_checkpoints_are_recovered_once_in_delivery_order() {
 #[test]
 fn naro_store_supports_chinese_english_full_text_search_occurrences_and_cascade_delete() {
     let dir = tempfile::tempdir().unwrap();
-    let service = Service::default();
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
-    store::init_schema(&conn).unwrap();
-    *service.0.store.lock().unwrap() = Some(conn);
+    let service = Service::for_test(dir.path());
 
     let project = service.ensure_project(dir.path(), Some("搜索测试")).unwrap();
     let conv = service
@@ -2847,17 +2826,12 @@ fn naro_store_supports_chinese_english_full_text_search_occurrences_and_cascade_
     assert_eq!(perm_rows, 0);
 }
 
-#[cfg(any(unix, windows))]
 #[test]
 fn routing_group_json_import_persists_new_groups_without_changing_global_selection() {
     use crate::routing::{RoutingConfig, RoutingGroup};
 
-    const PROBE: &str = "NAROLINK_ROUTING_IMPORT_PROBE";
-    if std::env::var_os(PROBE).is_none() {
-        run_task_routing_fixture(PROBE, "routing_group_json_import_persists_new_groups_without_changing_global_selection");
-        return;
-    }
-    let service = Service::default();
+    let directory = tempfile::tempdir().unwrap();
+    let service = Service::for_test(directory.path());
     let original = RoutingGroup::default();
     service.save_routing_config(RoutingConfig {
         active_group_id: Some(original.id.clone()),
@@ -2868,7 +2842,7 @@ fn routing_group_json_import_persists_new_groups_without_changing_global_selecti
     let imported = service.import_routing_group(&json).unwrap();
     assert_ne!(imported.group_id, original.id);
     assert_eq!(imported.config.active_group(), Some(&original));
-    let reopened = Service::default().routing_settings().unwrap().config;
+    let reopened = Service::for_test(directory.path()).routing_settings().unwrap().config;
     assert_eq!(reopened, imported.config);
     let exported = serde_json::to_value(service.export_routing_group(&imported.group_id).unwrap()).unwrap();
     assert_eq!(exported["group"]["id"], imported.group_id);
@@ -3142,7 +3116,7 @@ fn compound_task_routing_uses_each_model_and_saves_one_turn() {
     };
     let root = Path::new(&root);
     let cwd = root.join("source");
-    let service = Service::default();
+    let service = Service::for_cli_test(&root.join("state"));
     let mut config: RoutingConfig = serde_json::from_value(json!({
         "active_group_id": "split",
         "groups": [{
@@ -3170,7 +3144,7 @@ fn compound_task_routing_uses_each_model_and_saves_one_turn() {
 
     config.groups[0].split_tasks = true;
     service.save_routing_config(config).unwrap();
-    assert!(crate::settings::task_routing_config().unwrap().groups[0].split_tasks);
+    assert!(service.task_routing_config().unwrap().groups[0].split_tasks);
     let summary = send(Some(&off.conversation_id), original);
     let plan = &summary.routing.as_ref().unwrap().tasks;
     assert_eq!(plan.len(), 2);
@@ -3198,7 +3172,7 @@ fn compound_task_routing_uses_each_model_and_saves_one_turn() {
                 && input.contains("codex(gpt-5.4-mini)")
         })));
 
-    let reopened = Service::default();
+    let reopened = Service::for_cli_test(&root.join("state"));
     let transcript = reopened.transcript(&off.conversation_id, true).unwrap();
     assert_eq!(transcript.messages.len(), 4);
     assert_eq!(transcript.messages[2].text, original);
@@ -3218,7 +3192,7 @@ fn compound_task_routing_uses_each_model_and_saves_one_turn() {
             .bindings[&Provider::Codex].session_id.clone()
     };
     let previous_binding = codex_binding(&service);
-    let mut config = crate::settings::task_routing_config().unwrap();
+    let mut config = service.task_routing_config().unwrap();
     config.groups[0].rules[1].provider = Provider::Codex;
     config.groups[0].rules[1].model = "gpt-5.4".into();
     service.save_routing_config(config).unwrap();
@@ -3278,7 +3252,7 @@ fn run_task_routing_acceptance(root: &Path) {
             .collect()
     };
 
-    let service = Service::default();
+    let service = Service::for_cli_test(&root.join("state"));
     // Distinct per-engine permissions to verify target engine permissions are applied.
     service
         .save_permission_mode(Provider::Codex, &PermissionTarget::default(), Some("request-approval"))
@@ -3675,7 +3649,7 @@ fn run_task_routing_acceptance(root: &Path) {
 
     // 8. Verify historical transcript preserves exact rule & execution metadata for every turn after restart!
     drop(service);
-    let restarted = Service::default();
+    let restarted = Service::for_cli_test(&root.join("state"));
     let transcript = restarted.transcript(&conv_id, true).unwrap();
     let assistant_turns: Vec<&Message> = transcript
         .messages
@@ -3738,7 +3712,7 @@ fn real_engine_task_routing_acceptance() {
                 "--ignored",
                 "--nocapture",
             ])
-            .env(PROBE, &work)
+            .env(PROBE, root)
             .env("NAROLINK_STATE_DIR", &state)
             .output()
             .unwrap();
@@ -3748,8 +3722,9 @@ fn real_engine_task_routing_acceptance() {
         return;
     }
 
-    let cwd = PathBuf::from(std::env::var_os(PROBE).unwrap());
-    let service = Service::default();
+    let root = PathBuf::from(std::env::var_os(PROBE).unwrap());
+    let cwd = root.join("work");
+    let service = Service::for_cli_test(&root.join("state"));
 
     // Warm model catalogs for all 3 real engines.
     let codex_models = service.models(Provider::Codex, true).unwrap();

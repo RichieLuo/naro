@@ -249,6 +249,110 @@ fn team_grid_geometry(
     (rects, dividers)
 }
 
+const TEAM_LAYOUT_OPTIONS: [(TeamLayoutMode, [&str; 3]); 5] = [
+    (TeamLayoutMode::Single, ["单屏", "Single pane", "単一ペイン"]),
+    (
+        TeamLayoutMode::SplitHorizontal,
+        ["左右分屏", "Side by side", "左右に分割"],
+    ),
+    (
+        TeamLayoutMode::SplitVertical,
+        ["上下分屏", "Stacked panes", "上下に分割"],
+    ),
+    (
+        TeamLayoutMode::GridThree,
+        ["三格分屏", "Three panes", "3 ペイン"],
+    ),
+    (
+        TeamLayoutMode::GridFour,
+        ["四宫格", "Four panes", "4 ペイン"],
+    ),
+];
+const TEAM_LAYOUT_BUTTON_SIZE: egui::Vec2 = vec2(28., 24.);
+const TEAM_LAYOUT_BUTTON_GAP: f32 = 3.;
+
+/// Compact layout mode switcher (single / split / grid).
+fn team_layout_switcher(ui: &mut Ui, current: TeamLayoutMode) -> Option<TeamLayoutMode> {
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        let palette = Palette::of(ui);
+        let language = Language::in_ui(ui);
+        let mut clicked = None;
+        ui.spacing_mut().item_spacing.x = TEAM_LAYOUT_BUTTON_GAP;
+        // Place the rightmost button first in the right-to-left layout.
+        for (mode, [label, english, japanese]) in TEAM_LAYOUT_OPTIONS.into_iter().rev() {
+            let selected = current == mode;
+            let text = language.text(label);
+            // The shared catalog has no entries for these desktop-only labels.
+            let text = match language {
+                Language::English if text == label => english,
+                Language::Japanese if text == label => japanese,
+                _ => text,
+            };
+            let (rect, response) =
+                ui.allocate_exact_size(TEAM_LAYOUT_BUTTON_SIZE, egui::Sense::click());
+            response.widget_info(|| {
+                WidgetInfo::selected(WidgetType::RadioButton, response.enabled(), selected, text)
+            });
+            if ui.is_rect_visible(rect) {
+                let (fill, color) = if selected {
+                    (palette.accent, palette.on_accent)
+                } else if response.hovered() {
+                    (palette.soft, palette.ink)
+                } else {
+                    (palette.canvas, palette.muted)
+                };
+                let painter = ui.painter();
+                painter.rect(
+                    rect,
+                    7.,
+                    fill,
+                    Stroke::new(1., if selected { palette.accent } else { palette.line }),
+                    StrokeKind::Inside,
+                );
+                paint_team_layout_icon(painter, rect.center(), mode, color);
+            }
+            if response.on_hover_text(text).clicked() {
+                clicked = Some(mode);
+            }
+        }
+        clicked
+    })
+    .inner
+}
+
+fn paint_team_layout_icon(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    mode: TeamLayoutMode,
+    color: Color32,
+) {
+    let window = Rect::from_center_size(center, vec2(14., 12.));
+    let stroke = Stroke::new(1.25, color);
+    // egui pixel-aligns centered rectangle strokes and axis-aligned segments.
+    painter.rect_stroke(window, 2., stroke, StrokeKind::Middle);
+    let vertical = || painter.line_segment([window.center_top(), window.center_bottom()], stroke);
+    let horizontal = |left| {
+        painter.line_segment([egui::pos2(left, center.y), window.right_center()], stroke)
+    };
+    match mode {
+        TeamLayoutMode::Single => {}
+        TeamLayoutMode::SplitHorizontal => {
+            vertical();
+        }
+        TeamLayoutMode::SplitVertical => {
+            horizontal(window.left());
+        }
+        TeamLayoutMode::GridThree => {
+            vertical();
+            horizontal(center.x);
+        }
+        TeamLayoutMode::GridFour => {
+            vertical();
+            horizontal(window.left());
+        }
+    }
+}
+
 impl Desktop {
     /// Render the horizontal sub-tab bar above the conversation, only for team
     /// sessions that have dispatched at least one member. The right side carries
@@ -260,7 +364,10 @@ impl Desktop {
         ui.add_space(4.);
         ui.horizontal(|ui| {
             let tabs = self.team_workspace.tabs.clone();
-            let reserved = 208.;
+            let button_count = TEAM_LAYOUT_OPTIONS.len() as f32;
+            let reserved = button_count * TEAM_LAYOUT_BUTTON_SIZE.x
+                + (button_count - 1.) * TEAM_LAYOUT_BUTTON_GAP
+                + ui.spacing().item_spacing.x;
             let tabs_width = (ui.available_width() - reserved).max(1.);
             ui.allocate_ui_with_layout(
                 vec2(tabs_width, 28.),
@@ -380,65 +487,12 @@ impl Desktop {
                         });
                 },
             );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                self.team_layout_switcher(ui, ctx);
-            });
-        });
-        ui.add_space(4.);
-    }
-
-    /// Compact layout mode switcher (single / split / grid).
-    fn team_layout_switcher(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        let palette = Palette::of(ui);
-        let language = Language::in_ui(ui);
-        let current = self.team_workspace.layout;
-        let options: [(TeamLayoutMode, &str); 5] = [
-            (TeamLayoutMode::Single, "单屏"),
-            (TeamLayoutMode::SplitHorizontal, "左右"),
-            (TeamLayoutMode::SplitVertical, "上下"),
-            (TeamLayoutMode::GridThree, "3格"),
-            (TeamLayoutMode::GridFour, "4宫格"),
-        ];
-        ui.spacing_mut().item_spacing.x = 4.;
-        for (mode, label) in options {
-            let selected = current == mode;
-            let text = language.text(label);
-            let galley = ui
-                .painter()
-                .layout_no_wrap(text.to_owned(), FontId::proportional(11.5), palette.ink);
-            let width = galley.size().x + 16.;
-            let (rect, response) =
-                ui.allocate_exact_size(vec2(width, 24.), egui::Sense::click());
-            response.widget_info(|| {
-                WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, &text)
-            });
-            if ui.is_rect_visible(rect) {
-                let fill = if selected {
-                    palette.accent
-                } else if response.hovered() {
-                    palette.soft
-                } else {
-                    palette.canvas
-                };
-                ui.painter().rect(
-                    rect,
-                    7.,
-                    fill,
-                    Stroke::new(1., if selected { palette.accent } else { palette.line }),
-                    StrokeKind::Inside,
-                );
-                let color = if selected { palette.on_accent } else { palette.muted };
-                ui.painter().galley(
-                    egui::pos2(rect.center().x - galley.size().x * 0.5, rect.center().y - galley.size().y * 0.5),
-                    galley,
-                    color,
-                );
-            }
-            if response.on_hover_text(text).clicked() {
+            if let Some(mode) = team_layout_switcher(ui, self.team_workspace.layout) {
                 self.team_workspace.set_layout(mode);
                 ctx.request_repaint();
             }
-        }
+        });
+        ui.add_space(4.);
     }
 
     fn team_manager_name(&self) -> Option<String> {
@@ -2005,6 +2059,71 @@ mod tests {
         assert_eq!(org_status_kind("working", true), MemberStatusKind::Waiting);
         assert_eq!(org_status_kind("waiting_deps", true), MemberStatusKind::Waiting);
         assert_eq!(org_status_kind("idle", true), MemberStatusKind::Waiting);
+    }
+
+    #[test]
+    fn layout_switcher_renders_pane_order_and_theme_contrast() {
+        for (theme, palette) in [
+            (egui::Theme::Light, Palette::LIGHT),
+            (egui::Theme::Dark, Palette::DARK),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.set_theme(theme);
+            let frame = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    team_layout_switcher(ui, TeamLayoutMode::GridThree);
+                });
+            });
+            let mut windows: Vec<_> = frame
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(window) if window.rect.size() == vec2(14., 12.) => Some(window),
+                    _ => None,
+                })
+                .collect();
+            windows.sort_by(|a, b| a.rect.left().total_cmp(&b.rect.left()));
+            assert_eq!(windows.len(), 5);
+            for (index, window) in windows.into_iter().enumerate() {
+                let (fill, color) = if index == 3 {
+                    (palette.accent, palette.on_accent)
+                } else {
+                    (palette.canvas, palette.muted)
+                };
+                let bounds = window.rect;
+                assert_eq!(window.stroke, Stroke::new(1.25, color));
+                assert!(frame.shapes.iter().any(|shape| matches!(
+                    &shape.shape,
+                    egui::Shape::Rect(button)
+                        if button.rect == Rect::from_center_size(bounds.center(), TEAM_LAYOUT_BUTTON_SIZE)
+                            && button.fill == fill
+                )));
+                let dividers: Vec<_> = frame
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::Shape::LineSegment { points, stroke }
+                            if points.iter().all(|&point| bounds.contains(point)) =>
+                        {
+                            assert_eq!(*stroke, window.stroke);
+                            Some(*points)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let vertical = [bounds.center_top(), bounds.center_bottom()];
+                let horizontal = [bounds.left_center(), bounds.right_center()];
+                let right_half = [bounds.center(), bounds.right_center()];
+                let expected: &[_] = match index {
+                    0 => &[],
+                    1 => &[vertical],
+                    2 => &[horizontal],
+                    3 => &[vertical, right_half],
+                    _ => &[vertical, horizontal],
+                };
+                assert_eq!(dividers, expected);
+            }
+        }
     }
 
     #[test]

@@ -614,7 +614,7 @@ impl Service {
             let config = if mode == SessionRoutingMode::Off {
                 Default::default()
             } else {
-                crate::settings::task_routing_config().unwrap_or_default()
+                self.task_routing_config().unwrap_or_default()
             };
             let group = match config.resolve_group(mode, routing_group.as_deref()) {
                 ResolvedSessionRouting::Active(group) => Some(PublicRoutingGroup {
@@ -666,10 +666,11 @@ pub(crate) mod tests {
     use super::*;
     use serde_json::{Value, json};
 
-    pub(crate) fn fixture() -> Service {
-        let service = Service::default();
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        super::super::store::init_schema(&conn).unwrap();
+    pub(crate) fn fixture() -> (tempfile::TempDir, Service) {
+        let directory = tempfile::tempdir().unwrap();
+        let service = Service::for_test(directory.path());
+        let db = service.db().unwrap();
+        let conn = db.as_ref().unwrap();
         conn.execute_batch(
             "INSERT INTO projects (id, name, root_path, created_at, updated_at)
              VALUES ('project', 'Private project', '/home/private', 1, 1);
@@ -689,8 +690,8 @@ pub(crate) mod tests {
                ('other', 1, 'codex', '', 'Other conversation', '', '{}', NULL, 'completed', NULL, 1, 1)",
             [routing.to_string()],
         ).unwrap();
-        *service.0.store.lock().unwrap() = Some(conn);
-        service
+        drop(db);
+        (directory, service)
     }
 
     fn token(service: &Service) -> String {
@@ -704,7 +705,7 @@ pub(crate) mod tests {
 
     #[test]
     fn task_share_filters_all_content_combinations() {
-        let service = fixture();
+        let (_directory, service) = fixture();
         for mask in 0..8 {
             let content = ShareContent {
                 user: mask & 1 != 0,
@@ -765,7 +766,7 @@ pub(crate) mod tests {
         };
         use std::{path::PathBuf, sync::Arc};
 
-        let service = fixture();
+        let (_directory, service) = fixture();
         service
             .enable_task_share(
                 "conversation",
@@ -815,7 +816,7 @@ pub(crate) mod tests {
 
     #[test]
     fn task_share_replaces_raw_reply_with_display_html_on_the_wire() {
-        let service = fixture();
+        let (_directory, service) = fixture();
         service
             .enable_task_share(
                 "conversation",
@@ -839,7 +840,7 @@ pub(crate) mod tests {
 
     #[test]
     fn task_share_revokes_rotates_and_cascades() {
-        let service = fixture();
+        let (_directory, service) = fixture();
         assert!(
             !service
                 .enable_task_share("missing", "Public title", ShareContent::default())
@@ -907,7 +908,7 @@ pub(crate) mod tests {
         use crate::engine::work::{Step, StepStatus};
         use std::{path::PathBuf, sync::Arc};
 
-        let service = fixture();
+        let (_directory, service) = fixture();
         let interrupted_work = json!({
             "plan": [{"step": "private-plan", "status": "inProgress"}],
             "steps": [

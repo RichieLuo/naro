@@ -91,7 +91,13 @@ pub fn save_cli_proxy(address: &str) -> Result<(), String> {
 }
 
 pub fn task_routing_config() -> Result<crate::routing::RoutingConfig, String> {
-    match fs::read(state_dir()?.join(TASK_ROUTING_FILE)) {
+    task_routing_config_at(&state_dir()?)
+}
+
+pub(crate) fn task_routing_config_at(
+    directory: &Path,
+) -> Result<crate::routing::RoutingConfig, String> {
+    match fs::read(directory.join(TASK_ROUTING_FILE)) {
         Ok(bytes) => {
             let mut config: crate::routing::RoutingConfig =
                 serde_json::from_slice(&bytes).map_err(|_| "无法读取任务路由设置。".to_owned())?;
@@ -107,14 +113,14 @@ pub fn task_routing_config() -> Result<crate::routing::RoutingConfig, String> {
     }
 }
 
-pub fn save_task_routing_config(
+pub(crate) fn save_task_routing_config_at(
+    directory: &Path,
     config: &mut crate::routing::RoutingConfig,
 ) -> Result<(), String> {
     config.validate_and_normalize()?;
-    let directory = state_dir()?;
     let bytes = serde_json::to_vec_pretty(config)
         .map_err(|_| "无法序列化任务路由设置。".to_owned())?;
-    save_setting(&directory, TASK_ROUTING_FILE, &bytes)
+    save_setting(directory, TASK_ROUTING_FILE, &bytes)
         .map_err(|_| "无法保存任务路由设置，请检查本机数据目录的权限。".into())
 }
 

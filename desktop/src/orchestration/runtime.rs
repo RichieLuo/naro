@@ -424,17 +424,20 @@ fn short_title(spec: &str) -> String {
 impl Orchestrator {
     pub fn open(service: Service, endpoint: String) -> Result<Self, String> {
         let state_dir = crate::settings::state_dir()?;
-        Self::open_at(service, endpoint, &state_dir.join("orchestration"))
+        let host = Self::open_at(service, endpoint, &state_dir.join("orchestration"))?;
+        host.start_background_loops();
+        Ok(host)
     }
 
-    pub fn open_at(
+    // Fixtures open the store without a background loop retaining it past teardown.
+    pub(crate) fn open_at(
         service: Service,
         endpoint: String,
         dir: &std::path::Path,
     ) -> Result<Self, String> {
         let store = Store::open(dir)?;
         let worktrees_dir = dir.join("worktrees");
-        let host = Self(Arc::new(Inner {
+        Ok(Self(Arc::new(Inner {
             service,
             browser: Default::default(),
             store: Mutex::new(store),
@@ -447,9 +450,7 @@ impl Orchestrator {
             endpoint,
             worktrees_dir,
             watchdog_notified_at: Mutex::new(HashMap::new()),
-        }));
-        host.start_background_loops();
-        Ok(host)
+        })))
     }
 
     pub fn browser(&self) -> &crate::browser_bridge::Bridge {

@@ -2,44 +2,26 @@
 use super::*;
 use crate::engine::Provider;
 use serde_json::json;
-use std::path::PathBuf;
+use tempfile::TempDir;
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(name: &str) -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "naro-orch-test-{name}-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
-        std::fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+fn temp_dir(name: &str) -> TempDir {
+    tempfile::Builder::new()
+        .prefix(&format!("naro-orch-test-{name}-"))
+        .tempdir()
+        .unwrap()
 }
 
 #[test]
 fn dag_tasks_unlock_and_worker_tools_settle_cleanly() {
-    let dir = TempDir::new("dag");
-    let service = crate::service::Service::default();
-    let orch = Orchestrator::open_at(
-        service,
-        "http://127.0.0.1:9/api/local/orchestration-tools".into(),
-        &dir.0,
-    )
-    .unwrap();
+    let dir = temp_dir("dag");
+    let orch = test_orchestrator(&dir);
 
     // Prepare coordinator turn bound to a team (orchestration is team-only in 2A).
     let team = orch.save_team(team_fixture("", "研发团队")).unwrap();
     let mut req: crate::engine::TurnRequest = serde_json::from_value(json!({
         "provider": "codex",
         "session_id": "coord-sess-1",
-        "cwd": dir.0,
+        "cwd": dir.path(),
         "prompt": "Refactor auth module in phases"
     }))
     .unwrap();
@@ -210,19 +192,13 @@ fn dag_tasks_unlock_and_worker_tools_settle_cleanly() {
 
 #[test]
 fn coordinator_turn_override_disables_orchestration_cleanly() {
-    let dir = TempDir::new("disable");
-    let service = crate::service::Service::default();
-    let orch = Orchestrator::open_at(
-        service,
-        "http://127.0.0.1:9/api/local/orchestration-tools".into(),
-        &dir.0,
-    )
-    .unwrap();
+    let dir = temp_dir("disable");
+    let orch = test_orchestrator(&dir);
 
     let mut req: crate::engine::TurnRequest = serde_json::from_value(json!({
         "provider": "claude",
         "session_id": "s-off",
-        "cwd": dir.0,
+        "cwd": dir.path(),
         "prompt": "Just answer directly",
         "orchestration": {"enabled": false}
     }))
@@ -234,8 +210,8 @@ fn coordinator_turn_override_disables_orchestration_cleanly() {
 
 #[test]
 fn git_worktree_create_diff_merge_and_cleanup_roundtrip() {
-    let repo = TempDir::new("wt-repo");
-    let wt_base = TempDir::new("wt-base");
+    let repo = temp_dir("wt-repo");
+    let wt_base = temp_dir("wt-base");
 
     let run = |dir: &std::path::Path, args: &[&str]| {
         let out = std::process::Command::new("git")
@@ -251,25 +227,25 @@ fn git_worktree_create_diff_merge_and_cleanup_roundtrip() {
         );
     };
 
-    run(&repo.0, &["init", "-b", "main"]);
-    run(&repo.0, &["config", "user.name", "Naro Test"]);
-    run(&repo.0, &["config", "user.email", "test@naro.local"]);
-    run(&repo.0, &["config", "commit.gpgsign", "false"]);
-    run(&repo.0, &["config", "core.autocrlf", "false"]);
-    run(&repo.0, &["config", "core.safecrlf", "false"]);
-    std::fs::write(repo.0.join("app.txt"), "v1\n").unwrap();
-    run(&repo.0, &["add", "."]);
-    run(&repo.0, &["commit", "-m", "init"]);
+    run(repo.path(), &["init", "-b", "main"]);
+    run(repo.path(), &["config", "user.name", "Naro Test"]);
+    run(repo.path(), &["config", "user.email", "test@naro.local"]);
+    run(repo.path(), &["config", "commit.gpgsign", "false"]);
+    run(repo.path(), &["config", "core.autocrlf", "false"]);
+    run(repo.path(), &["config", "core.safecrlf", "false"]);
+    std::fs::write(repo.path().join("app.txt"), "v1\n").unwrap();
+    run(repo.path(), &["add", "."]);
+    run(repo.path(), &["commit", "-m", "init"]);
 
     // 1. Create isolated worktree
-    let info = crate::git::worktree_create(&repo.0, "Fix Login Flow", &wt_base.0).unwrap();
+    let info = crate::git::worktree_create(repo.path(), "Fix Login Flow", wt_base.path()).unwrap();
     assert!(info.path.is_dir());
     assert!(info.branch.starts_with("naro/fix-login-flow-"));
 
     // 2. Worker edits inside isolated worktree without touching main repo
     std::fs::write(info.path.join("app.txt"), "v1\nv2-from-worker\n").unwrap();
     std::fs::write(info.path.join("new.txt"), "hello\n").unwrap();
-    assert_eq!(std::fs::read_to_string(repo.0.join("app.txt")).unwrap(), "v1\n");
+    assert_eq!(std::fs::read_to_string(repo.path().join("app.txt")).unwrap(), "v1\n");
 
     // 3. Diff against base commit sees both modified and new files
     let diff = crate::git::worktree_diff(&info.path, &info.base_commit).unwrap();
@@ -283,11 +259,11 @@ fn git_worktree_create_diff_merge_and_cleanup_roundtrip() {
         .unwrap();
     assert!(merged.contains(&info.branch));
     assert_eq!(
-        std::fs::read_to_string(repo.0.join("app.txt")).unwrap(),
+        std::fs::read_to_string(repo.path().join("app.txt")).unwrap(),
         "v1\nv2-from-worker\n"
     );
     assert_eq!(
-        std::fs::read_to_string(repo.0.join("new.txt")).unwrap(),
+        std::fs::read_to_string(repo.path().join("new.txt")).unwrap(),
         "hello\n"
     );
 
@@ -355,18 +331,48 @@ fn team_fixture(id: &str, name: &str) -> TeamPreset {
 }
 
 fn test_orchestrator(dir: &TempDir) -> Orchestrator {
-    let service = crate::service::Service::default();
+    let service = crate::service::Service::for_test(dir.path());
     Orchestrator::open_at(
         service,
         "http://127.0.0.1:9/api/local/orchestration-tools".into(),
-        &dir.0,
+        dir.path(),
     )
     .unwrap()
 }
 
 #[test]
+fn orchestrator_fixture_persists_projects_only_in_its_temp_dir() {
+    let dir = temp_dir("service-isolation");
+    let path = dir.path().to_owned();
+    let project = {
+        let orch = test_orchestrator(&dir);
+        orch.0
+            .service
+            .create_project("Fixture workspace", &[])
+            .unwrap()
+    };
+    assert!(path.join("naro.sqlite3").is_file());
+    assert!(project.root_path.starts_with(path.canonicalize().unwrap()));
+
+    let other_dir = temp_dir("service-isolation");
+    assert!(
+        test_orchestrator(&other_dir)
+            .0
+            .service
+            .projects(true)
+            .unwrap()
+            .is_empty()
+    );
+    let reopened = test_orchestrator(&dir);
+    assert!(reopened.0.service.project(&project.id).unwrap().is_some());
+    drop(reopened);
+    drop(dir);
+    assert!(!path.exists());
+}
+
+#[test]
 fn team_crud_preserves_created_at_and_cascades_delete() {
-    let dir = TempDir::new("team-crud");
+    let dir = temp_dir("team-crud");
     let orch = test_orchestrator(&dir);
 
     // Create: id is generated with a `team_` prefix, timestamps are stamped.
@@ -414,7 +420,7 @@ fn team_crud_preserves_created_at_and_cascades_delete() {
 
 #[test]
 fn team_validation_rejects_bad_input_and_autofills_member_ids() {
-    let dir = TempDir::new("team-validation");
+    let dir = temp_dir("team-validation");
     let orch = test_orchestrator(&dir);
 
     // Empty (after trim) name.
@@ -454,8 +460,8 @@ fn team_validation_rejects_bad_input_and_autofills_member_ids() {
 
 #[test]
 fn old_database_migrates_runs_team_id_column() {
-    let dir = TempDir::new("migrate");
-    let db_path = dir.0.join("orchestration.db");
+    let dir = temp_dir("migrate");
+    let db_path = dir.path().join("orchestration.db");
 
     // Simulate a pre-team-era database: `runs` table exists without `team_id`.
     {
@@ -489,7 +495,7 @@ fn old_database_migrates_runs_team_id_column() {
     }
 
     // Opening the Store applies the idempotent migration.
-    let store = store::Store::open(&dir.0).unwrap();
+    let store = store::Store::open(dir.path()).unwrap();
 
     // Existing rows survive and read back with `team_id = None`.
     let run = store.get_run("run-old").unwrap().unwrap();
@@ -504,14 +510,14 @@ fn old_database_migrates_runs_team_id_column() {
     assert_eq!(back.team_id.as_deref(), Some("team_x"));
 
     // Re-opening is a no-op (idempotent).
-    let store2 = store::Store::open(&dir.0).unwrap();
+    let store2 = store::Store::open(dir.path()).unwrap();
     assert_eq!(store2.get_run("run-old").unwrap().unwrap().team_id.as_deref(), Some("team_x"));
 }
 
 #[test]
 fn team_member_fast_mode_migrates_and_roundtrips() {
-    let dir = TempDir::new("fast-mode-migrate");
-    let db_path = dir.0.join("orchestration.db");
+    let dir = temp_dir("fast-mode-migrate");
+    let db_path = dir.path().join("orchestration.db");
 
     // Simulate an older database whose `team_members` table predates `fast_mode`.
     {
@@ -554,7 +560,7 @@ fn team_member_fast_mode_migrates_and_roundtrips() {
     }
 
     // Opening the Store applies the idempotent migration.
-    let store = store::Store::open(&dir.0).unwrap();
+    let store = store::Store::open(dir.path()).unwrap();
 
     // The new column is present and the legacy row survives with `None`.
     {
@@ -597,7 +603,7 @@ fn team_member_fast_mode_migrates_and_roundtrips() {
 
     // Re-opening is a no-op (idempotent migration, values unchanged).
     drop(store);
-    let store2 = store::Store::open(&dir.0).unwrap();
+    let store2 = store::Store::open(dir.path()).unwrap();
     let back = store2.get_team("team-old").unwrap().unwrap();
     let back_modes: Vec<Option<bool>> = back.members.iter().map(|m| m.fast_mode).collect();
     assert_eq!(back_modes, expected);
@@ -626,7 +632,7 @@ fn team_member_fast_mode_serde_defaults_and_roundtrips() {
 
 #[test]
 fn session_team_binding_override_and_unbind() {
-    let dir = TempDir::new("team-bindings");
+    let dir = temp_dir("team-bindings");
     let orch = test_orchestrator(&dir);
 
     let team_a = orch.save_team(team_fixture("", "团队 A")).unwrap();
@@ -677,8 +683,7 @@ fn session_team_binding_override_and_unbind() {
         .unwrap());
 }
 
-/// A team whose worker members use an offline provider so `approve_plan`'s
-/// first-wave auto-dispatch never spawns a real CLI during tests.
+/// A team that exercises the first-wave dispatch path with the fixture's CLI disabled.
 fn team_fixture_offline() -> TeamPreset {
     let mut team = team_fixture("", "研发团队");
     for m in &mut team.members {
@@ -814,10 +819,10 @@ fn team_roster_prompt_includes_manager_prompt_and_mode_rules() {
 
 #[test]
 fn confirm_before_dispatch_gate_blocks_worker_start() {
-    let dir = TempDir::new("gate");
+    let dir = temp_dir("gate");
     let orch = test_orchestrator(&dir);
     let team = orch.save_team(team_fixture("", "研发团队")).unwrap();
-    let mut req = team_turn_request(&dir.0, &team.id);
+    let mut req = team_turn_request(dir.path(), &team.id);
     let token = orch
         .prepare_coordinator(&mut req, "r1", None)
         .unwrap()
@@ -834,10 +839,10 @@ fn confirm_before_dispatch_gate_blocks_worker_start() {
 
 #[test]
 fn propose_plan_validates_member_task_key_and_cycles() {
-    let dir = TempDir::new("propose");
+    let dir = temp_dir("propose");
     let orch = test_orchestrator(&dir);
     let team = orch.save_team(team_fixture("", "研发团队")).unwrap();
-    let mut req = team_turn_request(&dir.0, &team.id);
+    let mut req = team_turn_request(dir.path(), &team.id);
     let token = orch
         .prepare_coordinator(&mut req, "r1", None)
         .unwrap()
@@ -892,7 +897,7 @@ fn propose_plan_validates_member_task_key_and_cycles() {
 
 #[test]
 fn approve_plan_creates_dag_with_overrides_and_reject_plan_writes_mailbox() {
-    let dir = TempDir::new("plan");
+    let dir = temp_dir("plan");
     let orch = test_orchestrator(&dir);
     let mut team = team_fixture_offline();
     team.members.push(TeamMemberPreset {
@@ -901,7 +906,7 @@ fn approve_plan_creates_dag_with_overrides_and_reject_plan_writes_mailbox() {
         ..team_member("backend", "后端开发", false)
     });
     let team = orch.save_team(team).unwrap();
-    let mut req = team_turn_request(&dir.0, &team.id);
+    let mut req = team_turn_request(dir.path(), &team.id);
     let token = orch
         .prepare_coordinator(&mut req, "r1", None)
         .unwrap()
@@ -984,8 +989,8 @@ fn approve_plan_creates_dag_with_overrides_and_reject_plan_writes_mailbox() {
 
 #[test]
 fn old_database_migrates_dispatches_and_tasks_new_columns() {
-    let dir = TempDir::new("migrate-dt");
-    let db_path = dir.0.join("orchestration.db");
+    let dir = temp_dir("migrate-dt");
+    let db_path = dir.path().join("orchestration.db");
     {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         conn.execute_batch(
@@ -1056,7 +1061,7 @@ fn old_database_migrates_dispatches_and_tasks_new_columns() {
         .unwrap();
     }
 
-    let store = store::Store::open(&dir.0).unwrap();
+    let store = store::Store::open(dir.path()).unwrap();
     let d = store.get_dispatch("disp-old").unwrap().unwrap();
     assert_eq!(d.member_id, None);
     assert_eq!(d.rework_count, 0);
@@ -1081,7 +1086,7 @@ fn old_database_migrates_dispatches_and_tasks_new_columns() {
         Some(WorkspacePolicy::Worktree)
     );
 
-    let store2 = store::Store::open(&dir.0).unwrap();
+    let store2 = store::Store::open(dir.path()).unwrap();
     assert_eq!(
         store2
             .get_dispatch("disp-old")
@@ -1095,10 +1100,10 @@ fn old_database_migrates_dispatches_and_tasks_new_columns() {
 
 #[test]
 fn member_reject_increments_rework_and_inspect_reads() {
-    let dir = TempDir::new("rework");
+    let dir = temp_dir("rework");
     let orch = test_orchestrator(&dir);
     let team = orch.save_team(team_fixture("", "研发团队")).unwrap();
-    let mut req = team_turn_request(&dir.0, &team.id);
+    let mut req = team_turn_request(dir.path(), &team.id);
     let token = orch
         .prepare_coordinator(&mut req, "r1", None)
         .unwrap()
@@ -1135,10 +1140,10 @@ fn member_reject_increments_rework_and_inspect_reads() {
 
 #[test]
 fn ui_action_reject_member_shares_rework_logic_and_resets_task() {
-    let dir = TempDir::new("ui-reject");
+    let dir = temp_dir("ui-reject");
     let orch = test_orchestrator(&dir);
     let team = orch.save_team(team_fixture("", "研发团队")).unwrap();
-    let mut req = team_turn_request(&dir.0, &team.id);
+    let mut req = team_turn_request(dir.path(), &team.id);
     let token = orch
         .prepare_coordinator(&mut req, "r1", None)
         .unwrap()
@@ -1193,7 +1198,7 @@ fn ui_action_reject_member_shares_rework_logic_and_resets_task() {
 
 #[test]
 fn ui_action_reject_member_rolls_back_on_wake_failure() {
-    let dir = TempDir::new("ui-reject-rollback");
+    let dir = temp_dir("ui-reject-rollback");
     let orch = test_orchestrator(&dir);
     {
         let s = orch.0.store.lock().unwrap();
@@ -1224,12 +1229,12 @@ fn ui_action_reject_member_rolls_back_on_wake_failure() {
 
 #[test]
 fn non_team_ordinary_conversation_prepare_returns_none() {
-    let dir = TempDir::new("zero");
+    let dir = temp_dir("zero");
     let orch = test_orchestrator(&dir);
     let mut req: crate::engine::TurnRequest = serde_json::from_value(json!({
         "provider": "codex",
         "session_id": "ordinary-sess",
-        "cwd": dir.0,
+        "cwd": dir.path(),
         "prompt": "帮我写首诗"
     }))
     .unwrap();
@@ -1240,12 +1245,12 @@ fn non_team_ordinary_conversation_prepare_returns_none() {
 
 #[test]
 fn same_role_reuse_after_rework_resets_delivery_and_preserves_old_task() {
-    let dir = TempDir::new("reuse-task");
+    let dir = temp_dir("reuse-task");
     let orch = test_orchestrator(&dir);
     let mut team = team_fixture("", "研发团队");
     team.dispatch_mode = DispatchMode::AutoDispatch;
     let team = orch.save_team(team).unwrap();
-    let mut req = team_turn_request(&dir.0, &team.id);
+    let mut req = team_turn_request(dir.path(), &team.id);
     let token = orch
         .prepare_coordinator(&mut req, "r1", None)
         .unwrap()
@@ -1398,10 +1403,10 @@ fn same_role_reuse_after_rework_resets_delivery_and_preserves_old_task() {
 
 #[test]
 fn approve_and_reject_reject_non_pending_plans() {
-    let dir = TempDir::new("plan-gate");
+    let dir = temp_dir("plan-gate");
     let orch = test_orchestrator(&dir);
     let team = orch.save_team(team_fixture_offline()).unwrap();
-    let mut req = team_turn_request(&dir.0, &team.id);
+    let mut req = team_turn_request(dir.path(), &team.id);
     let token = orch
         .prepare_coordinator(&mut req, "r1", None)
         .unwrap()
@@ -1470,10 +1475,10 @@ fn approve_and_reject_reject_non_pending_plans() {
 
 #[test]
 fn approve_plan_first_wave_does_not_double_open_same_member() {
-    let dir = TempDir::new("wave-dedup");
+    let dir = temp_dir("wave-dedup");
     let orch = test_orchestrator(&dir);
     let team = orch.save_team(team_fixture_offline()).unwrap();
-    let mut req = team_turn_request(&dir.0, &team.id);
+    let mut req = team_turn_request(dir.path(), &team.id);
     let token = orch
         .prepare_coordinator(&mut req, "r1", None)
         .unwrap()
@@ -1588,10 +1593,10 @@ fn wave_barrier_holds_until_wave_settles_or_urgent_arrives() {
 
 #[test]
 fn direct_worker_turn_finished_writes_intervention_and_merges_files() {
-    let dir = TempDir::new("direct-cb");
+    let dir = temp_dir("direct-cb");
     let orch = test_orchestrator(&dir);
     let team = orch.save_team(team_fixture("", "研发团队")).unwrap();
-    let mut req = team_turn_request(&dir.0, &team.id);
+    let mut req = team_turn_request(dir.path(), &team.id);
     let token = orch
         .prepare_coordinator(&mut req, "r1", None)
         .unwrap()
@@ -1640,10 +1645,10 @@ fn direct_worker_turn_finished_writes_intervention_and_merges_files() {
 
 #[test]
 fn direct_worker_turn_finished_ignores_cancelled_and_unknown_sessions() {
-    let dir = TempDir::new("direct-noop");
+    let dir = temp_dir("direct-noop");
     let orch = test_orchestrator(&dir);
     let team = orch.save_team(team_fixture("", "研发团队")).unwrap();
-    let mut req = team_turn_request(&dir.0, &team.id);
+    let mut req = team_turn_request(dir.path(), &team.id);
     let token = orch
         .prepare_coordinator(&mut req, "r1", None)
         .unwrap()
@@ -1677,12 +1682,12 @@ fn direct_worker_turn_finished_ignores_cancelled_and_unknown_sessions() {
 
 #[test]
 fn watchdog_flags_silent_running_member_with_cooldown_and_skips_waiting() {
-    let dir = TempDir::new("watchdog");
+    let dir = temp_dir("watchdog");
     let orch = test_orchestrator(&dir);
     let mut team = team_fixture("", "研发团队");
     team.watchdog_timeout_secs = 60;
     let team = orch.save_team(team).unwrap();
-    let mut req = team_turn_request(&dir.0, &team.id);
+    let mut req = team_turn_request(dir.path(), &team.id);
     let token = orch
         .prepare_coordinator(&mut req, "r1", None)
         .unwrap()
@@ -1732,12 +1737,12 @@ fn watchdog_flags_silent_running_member_with_cooldown_and_skips_waiting() {
 
 #[test]
 fn watchdog_timeout_zero_skips_sweep() {
-    let dir = TempDir::new("watchdog-off");
+    let dir = temp_dir("watchdog-off");
     let orch = test_orchestrator(&dir);
     let mut team = team_fixture("", "研发团队");
     team.watchdog_timeout_secs = 0;
     let team = orch.save_team(team).unwrap();
-    let mut req = team_turn_request(&dir.0, &team.id);
+    let mut req = team_turn_request(dir.path(), &team.id);
     let token = orch
         .prepare_coordinator(&mut req, "r1", None)
         .unwrap()
@@ -1763,7 +1768,7 @@ fn watchdog_timeout_zero_skips_sweep() {
 
 #[test]
 fn desktop_approval_overrides_serialize_into_backend_contract() {
-    let dir = TempDir::new("overrides-dt");
+    let dir = temp_dir("overrides-dt");
     let orch = test_orchestrator(&dir);
     let mut team = team_fixture_offline();
     team.members.push(TeamMemberPreset {
@@ -1772,7 +1777,7 @@ fn desktop_approval_overrides_serialize_into_backend_contract() {
         ..team_member("backend", "后端开发", false)
     });
     let team = orch.save_team(team).unwrap();
-    let mut req = team_turn_request(&dir.0, &team.id);
+    let mut req = team_turn_request(dir.path(), &team.id);
     let token = orch
         .prepare_coordinator(&mut req, "r1", None)
         .unwrap()
@@ -1832,7 +1837,7 @@ fn e2e_worker(id: &str, name: &str, provider: Provider) -> TeamMemberPreset {
 /// callback → rework rejection → watchdog silence sweep.
 #[test]
 fn end_to_end_team_collaboration_full_flow() {
-    let dir = TempDir::new("e2e-team");
+    let dir = temp_dir("e2e-team");
     let orch = test_orchestrator(&dir);
 
     // (1) Custom 4-member team: 1 manager + frontend + backend + test.
@@ -1874,7 +1879,7 @@ fn end_to_end_team_collaboration_full_flow() {
     let mut req: crate::engine::TurnRequest = serde_json::from_value(json!({
         "provider": "claude",
         "session_id": "sess-e2e",
-        "cwd": dir.0,
+        "cwd": dir.path(),
         "prompt": "请为登录功能拆解协作任务"
     }))
     .unwrap();
@@ -1893,7 +1898,7 @@ fn end_to_end_team_collaboration_full_flow() {
     let mut ordinary: crate::engine::TurnRequest = serde_json::from_value(json!({
         "provider": "codex",
         "session_id": "ordinary-sess",
-        "cwd": dir.0,
+        "cwd": dir.path(),
         "prompt": "帮我写首诗"
     }))
     .unwrap();
@@ -2089,7 +2094,7 @@ fn end_to_end_team_collaboration_full_flow() {
     let worker_run_id = orch
         .0
         .service
-        .test_active_orchestration_worker(dir.0.clone(), "conv-frontend");
+        .test_active_orchestration_worker(dir.path().to_owned(), "conv-frontend");
     {
         let store = orch.0.store.lock().unwrap();
         let mut dispatch = store.get_dispatch("disp-frontend").unwrap().unwrap();
@@ -2328,7 +2333,7 @@ fn live_org_task_priority_keeps_critical_work_on_top() {
 
 #[test]
 fn store_snapshot_and_list_snapshots_carry_live_org() {
-    let dir = TempDir::new("live-org-store");
+    let dir = temp_dir("live-org-store");
     let orch = test_orchestrator(&dir);
     let team = orch.save_team(live_team()).unwrap();
     let run = live_run("active");
@@ -2371,7 +2376,7 @@ fn pending_plan(run_id: &str) -> DispatchPlan {
 
 #[test]
 fn team_run_closes_out_when_coordinator_and_all_work_finish() {
-    let dir = TempDir::new("run-closeout");
+    let dir = temp_dir("run-closeout");
     let orch = test_orchestrator(&dir);
     let run = live_run("active");
     let mut active = run.clone();

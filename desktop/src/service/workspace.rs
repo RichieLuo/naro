@@ -218,7 +218,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let child = root.path().join("child");
         std::fs::create_dir(&child).unwrap();
-        let service = Service::default();
+        let service = Service::for_test(root.path());
         service.acquire_helper_workspace(&child, "helper").unwrap();
         let held = service.0.workspaces.lock().unwrap();
         assert!(
@@ -282,7 +282,7 @@ mod tests {
         for dir in ["a", "b"] {
             std::fs::create_dir(root.path().join(dir)).unwrap();
         }
-        let service = Service::default();
+        let service = Service::for_test(root.path());
         service
             .acquire_helper_workspace(&root.path().join("a"), "helper")
             .unwrap();

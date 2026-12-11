@@ -152,6 +152,10 @@ type ClientAuthChecker = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 #[derive(Default)]
 struct Shared {
     store: Mutex<Option<rusqlite::Connection>>,
+    #[cfg(test)]
+    test_state_dir: Option<PathBuf>,
+    #[cfg(test)]
+    test_cli_enabled: bool,
     reference_network: Mutex<Option<crate::web::reference_links::ReferenceNetwork>>,
     models: ModelCatalogCache,
     transcripts: Mutex<HashMap<String, Timed<Transcript>>>,
@@ -683,6 +687,41 @@ impl TurnSegmentToPersist {
 }
 
 impl Service {
+    #[cfg(test)]
+    pub(crate) fn for_test(state_dir: &Path) -> Self {
+        Self(Arc::new(Shared {
+            test_state_dir: Some(state_dir.to_owned()),
+            ..Shared::default()
+        }))
+    }
+
+    #[cfg(test)]
+    fn for_cli_test(state_dir: &Path) -> Self {
+        Self(Arc::new(Shared {
+            test_state_dir: Some(state_dir.to_owned()),
+            test_cli_enabled: true,
+            ..Shared::default()
+        }))
+    }
+
+    fn state_dir(&self) -> Result<PathBuf, String> {
+        #[cfg(test)]
+        {
+            self.0
+                .test_state_dir
+                .clone()
+                .ok_or_else(|| "Disk-backed tests must use Service::for_test".into())
+        }
+        #[cfg(not(test))]
+        {
+            crate::settings::state_dir()
+        }
+    }
+
+    fn task_routing_config(&self) -> Result<crate::routing::RoutingConfig, String> {
+        crate::settings::task_routing_config_at(&self.state_dir()?)
+    }
+
     pub fn set_client_auth_checker(&self, checker: ClientAuthChecker) {
         *self.0.client_auth_check.lock().unwrap() = Some(checker);
     }
@@ -781,7 +820,7 @@ impl Service {
 
     pub fn routing_settings(&self) -> Result<crate::routing::RoutingSettingsPayload, String> {
         Ok(crate::routing::RoutingSettingsPayload {
-            config: crate::settings::task_routing_config()?,
+            config: self.task_routing_config()?,
             presets: crate::routing::preset_intents(),
         })
     }
@@ -791,7 +830,7 @@ impl Service {
         mut config: crate::routing::RoutingConfig,
     ) -> Result<crate::routing::RoutingConfig, String> {
         let _write = ROUTING_CONFIG_WRITE.lock().unwrap();
-        crate::settings::save_task_routing_config(&mut config)?;
+        crate::settings::save_task_routing_config_at(&self.state_dir()?, &mut config)?;
         self.notify_task_share_change();
         Ok(config)
     }
@@ -801,9 +840,9 @@ impl Service {
         json: &str,
     ) -> Result<crate::routing::RoutingGroupImport, String> {
         let _write = ROUTING_CONFIG_WRITE.lock().unwrap();
-        let mut config = crate::settings::task_routing_config()?;
+        let mut config = self.task_routing_config()?;
         let group_id = config.import_group_json(json)?;
-        crate::settings::save_task_routing_config(&mut config)?;
+        crate::settings::save_task_routing_config_at(&self.state_dir()?, &mut config)?;
         self.notify_task_share_change();
         Ok(crate::routing::RoutingGroupImport { group_id, config })
     }
@@ -812,7 +851,7 @@ impl Service {
         &self,
         id: &str,
     ) -> Result<crate::routing::RoutingGroupDocument, String> {
-        crate::settings::task_routing_config()?
+        self.task_routing_config()?
             .group(id)
             .ok_or_else(|| "找不到要导出的路由组。".to_owned())?
             .export_document()
@@ -823,7 +862,7 @@ impl Service {
         active_group_id: Option<String>,
     ) -> Result<crate::routing::RoutingConfig, String> {
         let _write = ROUTING_CONFIG_WRITE.lock().unwrap();
-        let mut config = crate::settings::task_routing_config()?;
+        let mut config = self.task_routing_config()?;
         let next = active_group_id
             .map(|id| id.trim().to_owned())
             .filter(|id| !id.is_empty());
@@ -833,7 +872,7 @@ impl Service {
             return Err(format!("找不到路由组「{gid}」。"));
         }
         config.active_group_id = next;
-        crate::settings::save_task_routing_config(&mut config)?;
+        crate::settings::save_task_routing_config_at(&self.state_dir()?, &mut config)?;
         self.notify_task_share_change();
         Ok(config)
     }
@@ -844,7 +883,7 @@ impl Service {
         custom_intents: Option<Vec<crate::routing::CustomIntent>>,
     ) -> Result<crate::routing::RoutingConfig, String> {
         let _write = ROUTING_CONFIG_WRITE.lock().unwrap();
-        let mut config = crate::settings::task_routing_config()?;
+        let mut config = self.task_routing_config()?;
         if let Some(intents) = custom_intents {
             for intent in intents {
                 if !config.custom_intents.iter().any(|existing| existing.id == intent.id) {
@@ -857,7 +896,7 @@ impl Service {
         } else {
             config.groups.push(group);
         }
-        crate::settings::save_task_routing_config(&mut config)?;
+        crate::settings::save_task_routing_config_at(&self.state_dir()?, &mut config)?;
         self.notify_task_share_change();
         Ok(config)
     }
@@ -867,7 +906,7 @@ impl Service {
         group_id: &str,
     ) -> Result<crate::routing::RoutingConfig, String> {
         let _write = ROUTING_CONFIG_WRITE.lock().unwrap();
-        let mut config = crate::settings::task_routing_config()?;
+        let mut config = self.task_routing_config()?;
         let before = config.groups.len();
         config.groups.retain(|g| g.id != group_id);
         if config.groups.len() == before {
@@ -876,7 +915,7 @@ impl Service {
         if config.active_group_id.as_deref() == Some(group_id) {
             config.active_group_id = None;
         }
-        crate::settings::save_task_routing_config(&mut config)?;
+        crate::settings::save_task_routing_config_at(&self.state_dir()?, &mut config)?;
         self.notify_task_share_change();
         Ok(config)
     }
@@ -966,7 +1005,7 @@ impl Service {
             .model
             .clone()
             .filter(|id| !id.eq_ignore_ascii_case("default"));
-        let config = match crate::settings::task_routing_config() {
+        let config = match self.task_routing_config() {
             Ok(config) => config,
             Err(error) => {
                 return Some(TurnRoutingDecision {
@@ -2072,7 +2111,7 @@ impl Service {
                 return Err("运行任务过多，请稍后重试".into());
             }
             let checkpoint = if let Some(conv_id) = run_ctx.conversation_id.as_deref() {
-                let lease = checkpoints::Lease::new(&crate::settings::state_dir()?, &summary.id)?;
+                let lease = checkpoints::Lease::new(&self.state_dir()?, &summary.id)?;
                 let segments = run.view.lock().unwrap().turn_segments(0, &request, &run_ctx);
                 self.save_turn_checkpoints(
                     conv_id,
@@ -2516,6 +2555,10 @@ impl Service {
                 next_steering: &next_steering,
             };
             let mut execute = || {
+                #[cfg(test)]
+                if !self.0.test_cli_enabled {
+                    return Err("Native CLI execution is disabled for this test fixture".into());
+                }
                 if !ctx.references.is_empty() && reference_tool.is_none() {
                     Err("本轮无法引用其他会话。".into())
                 } else if routed_tasks.is_empty() {
