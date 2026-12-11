@@ -45,6 +45,13 @@ pub enum TeamLayoutMode {
     GridFour,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OrgChartOrientation {
+    #[default]
+    Horizontal,
+    Vertical,
+}
+
 impl TeamLayoutMode {
     /// Number of visible slots for this mode.
     pub fn slot_count(self) -> usize {
@@ -70,6 +77,13 @@ impl TeamLayoutMode {
 /// Clamp range for the split ratios.
 const SPLIT_MIN: f32 = 0.22;
 const SPLIT_MAX: f32 = 0.78;
+const TRANSCRIPT_RETRY_DELAY: Duration = Duration::from_millis(500);
+const TRANSCRIPT_RETRY_WINDOW: Duration = Duration::from_secs(8);
+
+pub(super) struct TeamTranscriptRead {
+    transcript: Option<Transcript>,
+    snapshot: Option<Snapshot>,
+}
 
 /// Lifetime of the upward "work reported" pulse on an org-chart connection,
 /// in egui seconds. Long enough for two Master-bound trips.
@@ -121,11 +135,13 @@ pub struct MemberPaneState {
     pub user_model_overridden: bool,
     pub user_permission_overridden: bool,
     pub transcript: Transcript,
-    pub transcript_loading: bool,
-    pub transcript_loaded_conv: Option<String>,
-    pub transcript_dirty: bool,
-    pub last_transcript_refresh: Option<Instant>,
-    pub last_dispatch_ended_at: Option<i64>,
+    transcript_request: Option<uuid::Uuid>,
+    transcript_run_id: Option<String>,
+    transcript_dirty: bool,
+    transcript_retry_started: Option<Instant>,
+    last_transcript_refresh: Option<Instant>,
+    last_dispatch_updated_at: i64,
+    last_dispatch_ended_at: Option<i64>,
     pub snapshot: Option<Snapshot>,
     pub snapshot_pending: bool,
     pub direct_run_id: Option<String>,
@@ -172,11 +188,13 @@ impl MemberPaneState {
             user_model_overridden: false,
             user_permission_overridden: false,
             transcript: Transcript::default(),
-            transcript_loading: false,
-            transcript_loaded_conv: None,
-            transcript_dirty: false,
+            transcript_request: None,
+            transcript_run_id: dispatch.worker_run_id.clone(),
+            transcript_dirty: dispatch.worker_session_id.is_some(),
+            transcript_retry_started: None,
             last_transcript_refresh: None,
-            last_dispatch_ended_at: None,
+            last_dispatch_updated_at: dispatch.updated_at,
+            last_dispatch_ended_at: dispatch.ended_at,
             snapshot: None,
             snapshot_pending: false,
             direct_run_id: None,
@@ -201,10 +219,13 @@ impl MemberPaneState {
     }
 
     /// Refresh non-user-editable fields from a fresh dispatch while preserving
-    /// any model/permission the user just picked in the composer. Also tracks
-    /// `transcript_dirty` so a finished round triggers exactly one history reload.
+    /// any model/permission the user just picked in the composer.
     pub fn sync_from_dispatch(&mut self, dispatch: &WorkerDispatch, run_cwd: &str) {
         let was_worker_live = self.is_worker_live();
+        let conversation_changed = self.conversation_id != dispatch.worker_session_id;
+        let run_changed = self.run_id != dispatch.worker_run_id;
+        let dispatch_changed = self.last_dispatch_updated_at != dispatch.updated_at
+            || self.last_dispatch_ended_at != dispatch.ended_at;
         self.member_id = dispatch.member_id.clone();
         self.member_name = member_name(&self.member_id, &dispatch.member_name);
         self.title = dispatch.title.clone();
@@ -231,22 +252,100 @@ impl MemberPaneState {
             self.permission_mode = dispatch.permission_mode.clone();
         }
 
-        // Transcript dirtiness: first conversation id, a worker round ending, or
-        // a non-live dispatch whose `ended_at` changed under us.
-        if self.transcript_loaded_conv.as_deref() != dispatch.worker_session_id.as_deref() {
-            self.transcript_dirty = true;
+        if conversation_changed {
+            self.transcript = Transcript::default();
+            self.snapshot = None;
         }
-        if was_worker_live && !self.is_worker_live() {
-            self.transcript_dirty = true;
-        }
-        if !self.is_worker_live() {
-            if self
-                .last_dispatch_ended_at
-                .is_some_and(|previous| Some(previous) != dispatch.ended_at)
-            {
-                self.transcript_dirty = true;
+        let worker_live = self.is_worker_live();
+        if conversation_changed
+            || run_changed
+            || (!worker_live && (was_worker_live || dispatch_changed))
+        {
+            if conversation_changed || run_changed || was_worker_live {
+                self.transcript_run_id.clone_from(&self.run_id);
             }
-            self.last_dispatch_ended_at = dispatch.ended_at;
+            self.mark_transcript_dirty();
+        }
+        self.last_dispatch_updated_at = dispatch.updated_at;
+        self.last_dispatch_ended_at = dispatch.ended_at;
+    }
+
+    fn mark_transcript_dirty(&mut self) {
+        self.transcript_dirty = self.conversation_id.is_some();
+        self.transcript_request = None;
+        self.transcript_retry_started = None;
+        self.last_transcript_refresh = None;
+    }
+
+    fn start_transcript_refresh(&mut self, now: Instant) -> Option<uuid::Uuid> {
+        if !self.transcript_dirty || self.transcript_request.is_some() {
+            return None;
+        }
+        let started = *self.transcript_retry_started.get_or_insert(now);
+        if now.duration_since(started) >= TRANSCRIPT_RETRY_WINDOW {
+            self.transcript_dirty = false;
+            return None;
+        }
+        if self
+            .last_transcript_refresh
+            .is_some_and(|last| now.duration_since(last) < TRANSCRIPT_RETRY_DELAY)
+        {
+            return None;
+        }
+        let request = uuid::Uuid::new_v4();
+        self.transcript_request = Some(request);
+        Some(request)
+    }
+
+    pub(super) fn finish_transcript_refresh(
+        &mut self,
+        request: uuid::Uuid,
+        result: Result<TeamTranscriptRead, String>,
+        now: Instant,
+    ) {
+        if self.transcript_request != Some(request) {
+            return;
+        }
+        self.transcript_request = None;
+        self.last_transcript_refresh = Some(now);
+        let TeamTranscriptRead {
+            transcript,
+            snapshot,
+        } = match result {
+            Ok(read) => read,
+            Err(problem) => {
+                self.error = Some(problem);
+                return;
+            }
+        };
+        let live = self.live_run_id().is_some();
+        let worker_running = snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.status == Status::Running);
+        if !live && let Some(snapshot) = snapshot {
+            self.snapshot = Some(snapshot);
+        }
+        let Some(transcript) = transcript else {
+            return;
+        };
+        let history_count = self.transcript.messages.len();
+        let handoff_pending = !live
+            && (worker_running
+                || self
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| !snapshot.appears_in(&transcript, history_count)));
+        if transcript.messages.is_empty()
+            || transcript.messages.len() < history_count
+            || handoff_pending
+        {
+            return;
+        }
+        self.transcript = transcript;
+        self.transcript_dirty = false;
+        self.error = None;
+        if !live {
+            self.snapshot = None;
         }
     }
 
@@ -317,6 +416,7 @@ pub struct SavedTeamLayout {
     pub split_x: f32,
     pub split_y: f32,
     pub expanded_org_roles: HashSet<String>,
+    pub org_chart_orientation: OrgChartOrientation,
 }
 
 /// The whole team workspace state, hung off `Desktop`.
@@ -340,6 +440,7 @@ pub struct TeamWorkspaceState {
     pub slots: Vec<TeamTabId>,
     /// `member_id`s whose org-chart task list is expanded beyond the first 3.
     pub expanded_org_roles: HashSet<String>,
+    pub org_chart_orientation: OrgChartOrientation,
     /// Last observed live-org status per `member_id`, used to detect the
     /// active → completed transition that fires a return pulse.
     pub last_org_role_statuses: HashMap<String, String>,
@@ -367,6 +468,7 @@ impl Default for TeamWorkspaceState {
             split_y: 0.5,
             slots: vec![TeamTabId::Manager],
             expanded_org_roles: HashSet::new(),
+            org_chart_orientation: OrgChartOrientation::default(),
             last_org_role_statuses: HashMap::new(),
             org_return_pulses: HashMap::new(),
             last_org_active_tasks: HashSet::new(),
@@ -416,6 +518,7 @@ impl TeamWorkspaceState {
         self.split_y = 0.5;
         self.slots = vec![TeamTabId::Manager];
         self.expanded_org_roles.clear();
+        self.org_chart_orientation = OrgChartOrientation::default();
         self.last_org_role_statuses.clear();
         self.org_return_pulses.clear();
         self.last_org_active_tasks.clear();
@@ -448,7 +551,7 @@ impl TeamWorkspaceState {
             // 定位到历史消息时不再抢占到底部，交由 locator 决定滚动目标。
             member.reveal_bottom = false;
             // 让未加载的历史触发一次加载。
-            member.transcript_dirty = true;
+            member.mark_transcript_dirty();
         }
     }
 
@@ -466,6 +569,7 @@ impl TeamWorkspaceState {
                 split_x: self.split_x,
                 split_y: self.split_y,
                 expanded_org_roles: self.expanded_org_roles.clone(),
+                org_chart_orientation: self.org_chart_orientation,
             },
         );
     }
@@ -493,6 +597,7 @@ impl TeamWorkspaceState {
         self.split_x = saved.split_x;
         self.split_y = saved.split_y;
         self.expanded_org_roles = saved.expanded_org_roles;
+        self.org_chart_orientation = saved.org_chart_orientation;
         true
     }
 
@@ -646,8 +751,16 @@ impl TeamWorkspaceState {
     }
 
     pub fn focus(&mut self, tab: TeamTabId) {
+        if self.focused != tab
+            && let TeamTabId::Member(id) = &tab
+            && let Some(member) = self.members.get_mut(id)
+            && !member.transcript_dirty
+            && member.transcript.messages.is_empty()
+        {
+            member.mark_transcript_dirty();
+        }
         self.focused = tab.clone();
-        if self.layout == TeamLayoutMode::Single {
+        if self.layout == TeamLayoutMode::Single || self.slots.is_empty() {
             self.slots = vec![tab];
         }
     }
@@ -676,8 +789,7 @@ impl TeamWorkspaceState {
     /// follows the new tab.
     pub fn assign_slot(&mut self, slot_index: usize, tab: TeamTabId) {
         if self.layout == TeamLayoutMode::Single || self.slots.is_empty() {
-            self.focused = tab.clone();
-            self.slots = vec![tab];
+            self.focus(tab);
             return;
         }
         let index = slot_index.min(self.slots.len() - 1);
@@ -686,7 +798,7 @@ impl TeamWorkspaceState {
         } else {
             self.slots[index] = tab.clone();
         }
-        self.focused = tab;
+        self.focus(tab);
     }
 
     /// Reconcile `slots` after `sync_tabs`: drop slots whose dispatch id no longer
@@ -907,6 +1019,7 @@ impl Desktop {
                     .get(dispatch_id)
                     .is_some_and(|member| member.snapshot_pending);
                 if in_flight {
+                    self.poll_team_transcript(ctx, dispatch_id);
                     return;
                 }
                 if let Some(member) = self.team_workspace.members.get_mut(dispatch_id) {
@@ -931,37 +1044,46 @@ impl Desktop {
     }
 
     fn poll_team_transcript(&mut self, ctx: &egui::Context, dispatch_id: &str) {
-        let (conv_id, should_load) = match self.team_workspace.members.get(dispatch_id) {
-            Some(member) => {
-                let Some(conv_id) = member.conversation_id.clone() else {
-                    return;
-                };
-                if member.transcript_loading {
-                    return;
-                }
-                let dirty = member.transcript_dirty
-                    || member.transcript_loaded_conv.as_deref() != Some(conv_id.as_str());
-                // First attempt fires immediately; retries back off for 3 seconds.
-                let backoff_ok = member
-                    .last_transcript_refresh
-                    .is_none_or(|attempt| attempt.elapsed() >= Duration::from_secs(3));
-                (conv_id, dirty && backoff_ok)
-            }
-            None => return,
-        };
-        if !should_load {
+        let Some(member) = self.team_workspace.members.get_mut(dispatch_id) else {
             return;
-        }
-        if let Some(member) = self.team_workspace.members.get_mut(dispatch_id) {
-            member.transcript_loading = true;
-        }
+        };
+        let Some(conv_id) = member.conversation_id.clone() else {
+            return;
+        };
+        let Some(request) = member.start_transcript_refresh(Instant::now()) else {
+            return;
+        };
+        // A dispatch report can arrive before the underlying run is finished.
+        // Probe that run before reading history, on either a local or remote host.
+        let run_to_probe = if member.is_live() {
+            None
+        } else {
+            member.transcript_run_id.clone()
+        };
         let dispatch_id = dispatch_id.to_owned();
         self.background(ctx, move |workspace| {
-            let result = workspace
-                .history(&conv_id, true, None)
-                .map(|(_, transcript, _)| transcript)
-                .map_err(|error| error.message);
-            Update::TeamTranscript(dispatch_id, result)
+            let result = (|| {
+                let snapshot = match (run_to_probe, &workspace) {
+                    (Some(id), Workspace::Local(service)) => {
+                        service.run(&id).ok().map(|run| run.snapshot())
+                    }
+                    (Some(id), Workspace::Remote(remote)) => remote.snapshot(&id)?,
+                    (None, _) => None,
+                };
+                let transcript = if snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.status == Status::Running)
+                {
+                    None
+                } else {
+                    workspace
+                        .history(&conv_id, true, None)
+                        .map_err(|error| error.message)?
+                        .1
+                };
+                Ok(TeamTranscriptRead { transcript, snapshot })
+            })();
+            Update::TeamTranscript(dispatch_id, request, result)
         });
     }
 
@@ -976,13 +1098,6 @@ impl Desktop {
         if let Some(dispatch_id) = dispatch_id {
             self.team_workspace.reveal_member_tab(dispatch_id.clone());
             self.team_workspace.mark_task_locator(&dispatch_id, locator);
-            // 历史尚未加载时清掉退避时间，让这次定位立即触发加载。
-            if let Some(member) = self.team_workspace.members.get_mut(&dispatch_id)
-                && member.transcript.messages.is_empty()
-                && !member.transcript_loading
-            {
-                member.last_transcript_refresh = None;
-            }
             self.poll_team_transcript(ctx, &dispatch_id);
         }
         ctx.request_repaint();
@@ -1117,8 +1232,6 @@ impl Desktop {
                     .run(&run_id)
                     .map(|run| run.stop());
                 if let Some(member) = self.team_workspace.members.get_mut(&dispatch_id) {
-                    member.direct_run_id = None;
-                    member.snapshot = None;
                     if let Err(problem) = result {
                         member.error = Some(problem);
                     }
@@ -1128,28 +1241,36 @@ impl Desktop {
     }
 }
 
-fn apply_member_snapshot(member: &mut MemberPaneState, run_id: &str, snapshot: Option<Snapshot>) {
+pub(super) fn apply_member_snapshot(
+    member: &mut MemberPaneState,
+    run_id: &str,
+    snapshot: Option<Snapshot>,
+) {
+    if member.live_run_id() != Some(run_id) {
+        return;
+    }
+    let direct = member.direct_run_id.as_deref() == Some(run_id);
     match snapshot {
         Some(snapshot) => {
             let finished = snapshot.status != Status::Running;
-            let was_running = member
-                .snapshot
-                .as_ref()
-                .is_some_and(|previous| previous.status == Status::Running);
+            let already_finished = member.snapshot.as_ref().is_some_and(|previous| {
+                previous.run.id == run_id && previous.status != Status::Running
+            });
             member.snapshot = Some(snapshot);
-            if was_running && finished {
-                // A live stream just settled: reload history once it's persisted.
-                member.transcript_dirty = true;
+            if finished && !already_finished {
+                member.transcript_run_id = Some(run_id.to_owned());
+                member.mark_transcript_dirty();
             }
-            if finished && member.direct_run_id.as_deref() == Some(run_id) {
+            if finished && direct {
                 member.direct_run_id = None;
             }
         }
-        None => {
-            if member.direct_run_id.as_deref() == Some(run_id) {
-                member.direct_run_id = None;
-            }
+        None if direct => {
+            member.direct_run_id = None;
+            member.transcript_run_id = Some(run_id.to_owned());
+            member.mark_transcript_dirty();
         }
+        None => {}
     }
 }
 
@@ -1451,7 +1572,6 @@ mod tests {
     fn worker_round_ending_marks_transcript_dirty() {
         let mut member =
             MemberPaneState::from_dispatch(&dispatch("d1", "frontend", "running", false), "/work");
-        member.transcript_loaded_conv = Some("conv-d1".into());
         member.transcript_dirty = false;
         assert!(!member.transcript_dirty);
 
@@ -1463,6 +1583,138 @@ mod tests {
         member.transcript_dirty = false;
         member.sync_from_dispatch(&dispatch("d1", "frontend", "completed", false), "/work");
         assert!(!member.transcript_dirty);
+    }
+
+    #[test]
+    fn worker_report_keeps_snapshot_until_each_saved_round_arrives() {
+        let mut row = dispatch("d1", "frontend", "running", false);
+        let mut member = MemberPaneState::from_dispatch(&row, "/work");
+        let started = Instant::now();
+        let mut history = Transcript::default();
+        for (round, prompt) in ["初稿", "返工", "新任务"].into_iter().enumerate() {
+            let round = round + 1;
+            let now = started + Duration::from_secs(round as u64);
+            let run_id = format!("worker-{round}");
+            let run_snapshot = |status, saved: Vec<usize>| -> Snapshot {
+                serde_json::from_value(serde_json::json!({
+                    "id": run_id, "provider": "codex", "title": "前端",
+                    "status": status, "prompt": prompt, "output": format!("回复 {prompt}"),
+                    "images": [], "activity": "", "saved_turn_seqs": saved,
+                }))
+                .unwrap()
+            };
+            row.status = "running".into();
+            row.worker_run_id = Some(run_id.clone());
+            member.sync_from_dispatch(&row, "/work");
+            apply_member_snapshot(
+                &mut member,
+                &run_id,
+                Some(run_snapshot("running", vec![])),
+            );
+
+            row.status = "completed".into();
+            row.updated_at += 1;
+            row.ended_at = Some(row.updated_at);
+            member.sync_from_dispatch(&row, "/work");
+            let request = member.start_transcript_refresh(now).unwrap();
+            member.finish_transcript_refresh(
+                request,
+                Ok(TeamTranscriptRead {
+                    transcript: Some(history.clone()),
+                    snapshot: Some(run_snapshot("running", vec![])),
+                }),
+                now,
+            );
+            assert!(member.transcript_dirty);
+            assert_eq!(member.snapshot.as_ref().unwrap().run.id, run_id);
+            assert_eq!(member.transcript.messages.len(), (round - 1) * 2);
+            assert!(member.start_transcript_refresh(now).is_none());
+
+            // A response captured before the final revision cannot settle the handoff.
+            let request = member
+                .start_transcript_refresh(now + TRANSCRIPT_RETRY_DELAY)
+                .unwrap();
+            row.updated_at += 1;
+            member.sync_from_dispatch(&row, "/work");
+            member.finish_transcript_refresh(
+                request,
+                Ok(TeamTranscriptRead {
+                    transcript: Some(history.clone()),
+                    snapshot: None,
+                }),
+                now + TRANSCRIPT_RETRY_DELAY,
+            );
+            assert!(member.transcript_dirty);
+            assert_eq!(member.snapshot.as_ref().unwrap().status, Status::Running);
+
+            let complete = Some(run_snapshot("complete", vec![round]));
+            let now = now + TRANSCRIPT_RETRY_DELAY;
+            let request = member.start_transcript_refresh(now).unwrap();
+            member.finish_transcript_refresh(
+                request,
+                Ok(TeamTranscriptRead {
+                    transcript: Some(history.clone()),
+                    snapshot: complete.clone(),
+                }),
+                now,
+            );
+            assert!(member.transcript_dirty);
+            assert_eq!(member.snapshot.as_ref().unwrap().status, Status::Complete);
+            assert_eq!(member.transcript.messages.len(), (round - 1) * 2);
+
+            let mut user = Message::new(Role::User, prompt.into());
+            let mut assistant = Message::new(Role::Assistant, format!("回复 {prompt}"));
+            user.turn_id = Some(format!("turn-{round}"));
+            assistant.turn_id = user.turn_id.clone();
+            history.messages.extend([user, assistant]);
+            let now = now + TRANSCRIPT_RETRY_DELAY;
+            let request = member.start_transcript_refresh(now).unwrap();
+            member.finish_transcript_refresh(
+                request,
+                Ok(TeamTranscriptRead {
+                    transcript: Some(history.clone()),
+                    snapshot: complete,
+                }),
+                now,
+            );
+            assert!(!member.transcript_dirty);
+            assert!(member.snapshot.is_none());
+            assert_eq!(member.transcript.messages.len(), round * 2);
+        }
+        assert_eq!(
+            member
+                .transcript
+                .messages
+                .iter()
+                .map(|message| message.text.as_str())
+                .collect::<Vec<_>>(),
+            ["初稿", "回复 初稿", "返工", "回复 返工", "新任务", "回复 新任务"],
+        );
+    }
+
+    #[test]
+    fn empty_legacy_member_history_stops_retrying_until_dispatch_changes() {
+        let mut row = dispatch("d1", "frontend", "completed", false);
+        row.worker_run_id = None;
+        let mut member = MemberPaneState::from_dispatch(&row, "/work");
+        let now = Instant::now();
+        let request = member.start_transcript_refresh(now).unwrap();
+        member.finish_transcript_refresh(
+            request,
+            Ok(TeamTranscriptRead {
+                transcript: Some(Transcript::default()),
+                snapshot: None,
+            }),
+            now,
+        );
+        assert!(member.transcript_dirty);
+        let later = now + TRANSCRIPT_RETRY_WINDOW;
+        assert!(member.start_transcript_refresh(later).is_none());
+        member.sync_from_dispatch(&row, "/work");
+        assert!(member.start_transcript_refresh(later).is_none());
+        row.updated_at += 1;
+        member.sync_from_dispatch(&row, "/work");
+        assert!(member.start_transcript_refresh(later).is_some());
     }
 
     fn layout_state(tabs: &[TeamTabId], focused: TeamTabId) -> TeamWorkspaceState {
@@ -1784,6 +2036,7 @@ mod tests {
         state.split_x = 0.67;
         state.split_y = 0.31;
         state.toggle_org_role_expanded("frontend");
+        state.org_chart_orientation = OrgChartOrientation::Vertical;
         let expected_slots = state.slots.clone();
 
         // Leaving the conversation archives the view and clears transient state.
@@ -1791,8 +2044,13 @@ mod tests {
         assert_eq!(state.active_conversation_id.as_deref(), Some("conv-b"));
         assert_eq!(state.layout, TeamLayoutMode::Single);
         assert!(state.expanded_org_roles.is_empty());
+        assert_eq!(state.org_chart_orientation, OrgChartOrientation::Horizontal);
         assert!(state.active_run_id.is_none());
         assert!(state.saved_layouts.contains_key("conv-a"));
+        assert_eq!(
+            state.saved_layouts["conv-a"].org_chart_orientation,
+            OrgChartOrientation::Vertical
+        );
 
         // Coming back restores layout / slots / focus / ratios / expansions.
         assert!(state.switch_conversation(Some("conv-a".into())));
@@ -1801,6 +2059,7 @@ mod tests {
         assert_eq!(state.focused, TeamTabId::Member("d1".into()));
         assert_eq!(state.split_x, 0.67);
         assert_eq!(state.split_y, 0.31);
+        assert_eq!(state.org_chart_orientation, OrgChartOrientation::Vertical);
         assert!(state.expanded_org_roles.contains("frontend"));
 
         // A post-restore sync keeps every still-valid tab exactly where it was

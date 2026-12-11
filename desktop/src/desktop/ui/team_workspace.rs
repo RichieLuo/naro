@@ -269,12 +269,105 @@ const TEAM_LAYOUT_OPTIONS: [(TeamLayoutMode, [&str; 3]); 5] = [
     ),
 ];
 const TEAM_LAYOUT_BUTTON_SIZE: egui::Vec2 = vec2(28., 24.);
-const TEAM_LAYOUT_BUTTON_GAP: f32 = 3.;
+pub(super) const TEAM_LAYOUT_BUTTON_GAP: f32 = 3.;
+pub(super) const THIN_SCROLL_CLEARANCE: f32 = 5.;
+
+pub(super) fn thin_team_scroll_style(ui: &mut Ui) {
+    ui.spacing_mut().scroll = egui::style::ScrollStyle {
+        bar_width: 3.,
+        floating_width: 3.,
+        bar_inner_margin: 1.,
+        bar_outer_margin: 0.,
+        handle_min_length: 24.,
+        active_handle_opacity: 0.20,
+        interact_handle_opacity: 0.35,
+        ..egui::style::ScrollStyle::floating()
+    };
+}
+
+fn team_tab_scroll_target(
+    offset: f32,
+    max_scroll: f32,
+    delta: egui::Vec2,
+    shift: bool,
+) -> (f32, bool) {
+    let map_vertical = !shift && delta.y.abs() > delta.x.abs();
+    let delta = if map_vertical { delta.y } else { delta.x };
+    ((offset - delta).clamp(0., max_scroll.max(0.)), map_vertical)
+}
+
+fn team_tab_scroll(ui: &mut Ui, paint_tabs: impl FnOnce(&mut Ui)) {
+    thin_team_scroll_style(ui);
+    let scroll = egui::ScrollArea::horizontal()
+        .id_salt("team sub-tabs")
+        .min_scrolled_width(0.)
+        .scroll_source(egui::scroll_area::ScrollSource {
+            mouse_wheel: false,
+            ..SCROLL_SOURCE
+        })
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+                paint_tabs(ui);
+                ui.add_space(THIN_SCROLL_CLEARANCE);
+            });
+        });
+    if !ui.rect_contains_pointer(scroll.inner_rect) || ui.ctx().dragged_id().is_some() {
+        return;
+    }
+    // Use egui's smoothed input so a raw wheel event is never counted a second
+    // time during its smoothing tail. Shift input is already horizontal here.
+    let (delta, shift) = ui.input(|input| (input.smooth_scroll_delta, input.modifiers.shift));
+    let max_scroll = scroll.content_size.x - scroll.inner_rect.width();
+    let mut state = scroll.state;
+    let (target, mapped_vertical) = team_tab_scroll_target(state.offset.x, max_scroll, delta, shift);
+    if target != state.offset.x {
+        state.offset.x = target;
+        state.store(ui.ctx(), scroll.id);
+        ui.input_mut(|input| {
+            input.smooth_scroll_delta.x = 0.;
+            if mapped_vertical {
+                input.smooth_scroll_delta.y = 0.;
+            }
+        });
+        ui.ctx().request_repaint();
+    }
+}
+
+pub(super) fn team_icon_button(
+    ui: &mut Ui,
+    selected: bool,
+    text: &str,
+    paint_icon: impl FnOnce(&egui::Painter, egui::Pos2, Color32),
+) -> bool {
+    let palette = Palette::of(ui);
+    let (rect, response) = ui.allocate_exact_size(TEAM_LAYOUT_BUTTON_SIZE, egui::Sense::click());
+    response.widget_info(|| {
+        WidgetInfo::selected(WidgetType::RadioButton, response.enabled(), selected, text)
+    });
+    if ui.is_rect_visible(rect) {
+        let (fill, color) = if selected {
+            (palette.accent, palette.on_accent)
+        } else if response.hovered() {
+            (palette.soft, palette.ink)
+        } else {
+            (palette.canvas, palette.muted)
+        };
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            7.,
+            fill,
+            Stroke::new(1., if selected { palette.accent } else { palette.line }),
+            StrokeKind::Inside,
+        );
+        paint_icon(painter, rect.center(), color);
+    }
+    response.on_hover_text(text).clicked()
+}
 
 /// Compact layout mode switcher (single / split / grid).
 fn team_layout_switcher(ui: &mut Ui, current: TeamLayoutMode) -> Option<TeamLayoutMode> {
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        let palette = Palette::of(ui);
         let language = Language::in_ui(ui);
         let mut clicked = None;
         ui.spacing_mut().item_spacing.x = TEAM_LAYOUT_BUTTON_GAP;
@@ -288,30 +381,9 @@ fn team_layout_switcher(ui: &mut Ui, current: TeamLayoutMode) -> Option<TeamLayo
                 Language::Japanese if text == label => japanese,
                 _ => text,
             };
-            let (rect, response) =
-                ui.allocate_exact_size(TEAM_LAYOUT_BUTTON_SIZE, egui::Sense::click());
-            response.widget_info(|| {
-                WidgetInfo::selected(WidgetType::RadioButton, response.enabled(), selected, text)
-            });
-            if ui.is_rect_visible(rect) {
-                let (fill, color) = if selected {
-                    (palette.accent, palette.on_accent)
-                } else if response.hovered() {
-                    (palette.soft, palette.ink)
-                } else {
-                    (palette.canvas, palette.muted)
-                };
-                let painter = ui.painter();
-                painter.rect(
-                    rect,
-                    7.,
-                    fill,
-                    Stroke::new(1., if selected { palette.accent } else { palette.line }),
-                    StrokeKind::Inside,
-                );
-                paint_team_layout_icon(painter, rect.center(), mode, color);
-            }
-            if response.on_hover_text(text).clicked() {
+            if team_icon_button(ui, selected, text, |painter, center, color| {
+                paint_team_layout_icon(painter, center, mode, color);
+            }) {
                 clicked = Some(mode);
             }
         }
@@ -370,121 +442,118 @@ impl Desktop {
                 + ui.spacing().item_spacing.x;
             let tabs_width = (ui.available_width() - reserved).max(1.);
             ui.allocate_ui_with_layout(
-                vec2(tabs_width, 28.),
+                vec2(tabs_width, 28. + THIN_SCROLL_CLEARANCE),
                 Layout::left_to_right(Align::Center),
                 |ui| {
-                    egui::ScrollArea::horizontal()
-                        .id_salt("team sub-tabs")
-                        .scroll_source(SCROLL_SOURCE)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.;
-                                for tab in tabs {
-                                    let selected = self.team_workspace.focused == tab;
-                                    let response = match &tab {
-                                        TeamTabId::Manager => {
-                                            let working = self.view.run.is_some()
-                                                || self
-                                                    .team_workspace
-                                                    .members
-                                                    .values()
-                                                    .any(MemberPaneState::is_live);
-                                            let (kind, label) = if working {
-                                                (MemberStatusKind::Working, MemberStatusKind::Working.label())
-                                            } else {
-                                                (MemberStatusKind::Idle, MemberStatusKind::Idle.label())
-                                            };
-                                            let name = self
-                                                .team_manager_name()
-                                                .unwrap_or_else(|| "Master".to_owned());
-                                            team_sub_tab(
-                                                ui,
-                                                Some(self.view.provider),
-                                                &name,
-                                                kind,
-                                                label,
-                                                selected,
-                                            )
-                                        }
-                                        TeamTabId::OrgChart => {
-                                            let language = Language::in_ui(ui);
-                                            let (kind, label) =
-                                                match org_tab_status(self.team_org_chart().as_ref()) {
-                                                    OrgTabStatus::Waiting => (
-                                                        MemberStatusKind::Waiting,
-                                                        language.text("待处理").to_owned(),
-                                                    ),
-                                                    OrgTabStatus::Completed => (
-                                                        MemberStatusKind::Completed,
-                                                        language.text("已完成").to_owned(),
-                                                    ),
-                                                    OrgTabStatus::Working(active) => (
-                                                        MemberStatusKind::Working,
-                                                        language.format(
-                                                            "{count} 执行中",
-                                                            &[("count", &active.to_string())],
-                                                        ),
-                                                    ),
-                                                    OrgTabStatus::Coordinating => (
-                                                        MemberStatusKind::Idle,
-                                                        language.text("协调中").to_owned(),
-                                                    ),
-                                                    OrgTabStatus::Planning => (
-                                                        MemberStatusKind::Idle,
-                                                        language.text("规划中").to_owned(),
-                                                    ),
-                                                };
-                                            team_sub_tab(ui, None, language.text("团队架构"), kind, &label, selected)
-                                        }
-                                        TeamTabId::Member(dispatch_id) => {
-                                            match self.team_workspace.members.get(dispatch_id) {
-                                                Some(member) => {
-                                                    let (kind, label) = member_status(member);
-                                                    team_sub_tab(
-                                                        ui,
-                                                        Some(member.provider),
-                                                        &member.member_name,
-                                                        kind,
-                                                        label,
-                                                        selected,
-                                                    )
-                                                }
-                                                None => team_sub_tab(
-                                                    ui,
-                                                    None,
-                                                    "成员",
-                                                    MemberStatusKind::Idle,
-                                                    "空闲",
-                                                    selected,
-                                                ),
-                                            }
-                                        }
-                                    };
-                                    response.dnd_set_drag_payload((self.epoch, tab.clone()));
-                                    if response.clicked() {
-                                        if self.team_workspace.layout == TeamLayoutMode::Single {
-                                            self.team_workspace.focus(tab.clone());
-                                        } else {
-                                            // Bring the clicked tab into the previously-focused
-                                            // slot (swap if it already lives elsewhere).
-                                            let old_focused = self.team_workspace.focused.clone();
-                                            let index = self
+                    team_tab_scroll(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.;
+                            for tab in tabs {
+                                let selected = self.team_workspace.focused == tab;
+                                let response = match &tab {
+                                    TeamTabId::Manager => {
+                                        let working = self.view.run.is_some()
+                                            || self
                                                 .team_workspace
-                                                .slot_of(&old_focused)
-                                                .unwrap_or(0);
-                                            self.team_workspace.assign_slot(index, tab.clone());
-                                        }
-                                        if let TeamTabId::Member(dispatch_id) = tab
-                                            && let Some(member) =
-                                                self.team_workspace.members.get(&dispatch_id)
-                                        {
-                                            self.load_models(ctx, member.provider, false);
-                                        }
-                                        ctx.request_repaint();
+                                                .members
+                                                .values()
+                                                .any(MemberPaneState::is_live);
+                                        let (kind, label) = if working {
+                                            (MemberStatusKind::Working, MemberStatusKind::Working.label())
+                                        } else {
+                                            (MemberStatusKind::Idle, MemberStatusKind::Idle.label())
+                                        };
+                                        let name = self
+                                            .team_manager_name()
+                                            .unwrap_or_else(|| "Master".to_owned());
+                                        team_sub_tab(
+                                            ui,
+                                            Some(self.view.provider),
+                                            &name,
+                                            kind,
+                                            label,
+                                            selected,
+                                        )
                                     }
+                                    TeamTabId::OrgChart => {
+                                        let language = Language::in_ui(ui);
+                                        let (kind, label) =
+                                            match org_tab_status(self.team_org_chart().as_ref()) {
+                                                OrgTabStatus::Waiting => (
+                                                    MemberStatusKind::Waiting,
+                                                    language.text("待处理").to_owned(),
+                                                ),
+                                                OrgTabStatus::Completed => (
+                                                    MemberStatusKind::Completed,
+                                                    language.text("已完成").to_owned(),
+                                                ),
+                                                OrgTabStatus::Working(active) => (
+                                                    MemberStatusKind::Working,
+                                                    language.format(
+                                                        "{count} 执行中",
+                                                        &[("count", &active.to_string())],
+                                                    ),
+                                                ),
+                                                OrgTabStatus::Coordinating => (
+                                                    MemberStatusKind::Idle,
+                                                    language.text("协调中").to_owned(),
+                                                ),
+                                                OrgTabStatus::Planning => (
+                                                    MemberStatusKind::Idle,
+                                                    language.text("规划中").to_owned(),
+                                                ),
+                                            };
+                                        team_sub_tab(ui, None, language.text("团队架构"), kind, &label, selected)
+                                    }
+                                    TeamTabId::Member(dispatch_id) => {
+                                        match self.team_workspace.members.get(dispatch_id) {
+                                            Some(member) => {
+                                                let (kind, label) = member_status(member);
+                                                team_sub_tab(
+                                                    ui,
+                                                    Some(member.provider),
+                                                    &member.member_name,
+                                                    kind,
+                                                    label,
+                                                    selected,
+                                                )
+                                            }
+                                            None => team_sub_tab(
+                                                ui,
+                                                None,
+                                                "成员",
+                                                MemberStatusKind::Idle,
+                                                "空闲",
+                                                selected,
+                                            ),
+                                        }
+                                    }
+                                };
+                                response.dnd_set_drag_payload((self.epoch, tab.clone()));
+                                if response.clicked() {
+                                    if self.team_workspace.layout == TeamLayoutMode::Single {
+                                        self.team_workspace.focus(tab.clone());
+                                    } else {
+                                        // Bring the clicked tab into the previously-focused
+                                        // slot (swap if it already lives elsewhere).
+                                        let old_focused = self.team_workspace.focused.clone();
+                                        let index = self
+                                            .team_workspace
+                                            .slot_of(&old_focused)
+                                            .unwrap_or(0);
+                                        self.team_workspace.assign_slot(index, tab.clone());
+                                    }
+                                    if let TeamTabId::Member(dispatch_id) = tab
+                                        && let Some(member) =
+                                            self.team_workspace.members.get(&dispatch_id)
+                                    {
+                                        self.load_models(ctx, member.provider, false);
+                                    }
+                                    ctx.request_repaint();
                                 }
-                            });
+                            }
                         });
+                    });
                 },
             );
             if let Some(mode) = team_layout_switcher(ui, self.team_workspace.layout) {
@@ -542,6 +611,7 @@ impl Desktop {
             ui,
             &org,
             language,
+            self.team_workspace.org_chart_orientation,
             &expanded,
             &self.team_workspace.org_return_pulses,
             &self.team_workspace.org_task_return_pulses,
@@ -549,6 +619,9 @@ impl Desktop {
             match action {
                 LiveOrgChartAction::Manager => {
                     self.team_workspace.reveal_tab(TeamTabId::Manager);
+                }
+                LiveOrgChartAction::SetOrientation(orientation) => {
+                    self.team_workspace.org_chart_orientation = orientation;
                 }
                 LiveOrgChartAction::ToggleExpand(member_id) => {
                     self.team_workspace.toggle_org_role_expanded(&member_id);
@@ -1896,6 +1969,57 @@ fn team_sub_tab(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn team_tab_wheel_maps_vertical_and_preserves_horizontal_input() {
+        assert_eq!(team_tab_scroll_target(20., 80., vec2(-2., -18.), false), (38., true));
+        assert_eq!(team_tab_scroll_target(20., 80., vec2(1., 18.), false), (2., true));
+        assert_eq!(team_tab_scroll_target(2., 80., vec2(0., 50.), false), (0., true));
+        assert_eq!(team_tab_scroll_target(78., 80., vec2(0., -50.), false), (80., true));
+        assert_eq!(team_tab_scroll_target(20., 80., vec2(-14., -6.), false), (34., false));
+        assert_eq!(team_tab_scroll_target(20., 80., vec2(-8., -18.), true), (28., false));
+        assert_eq!(team_tab_scroll_target(0., -5., vec2(0., -18.), false), (0., true));
+    }
+
+    #[test]
+    fn team_tab_wheel_scrolls_the_viewport_only_when_hovered() {
+        let ctx = egui::Context::default();
+        let frame = |events| {
+            let mut tabs = Rect::NOTHING;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(320., 180.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.allocate_ui_with_layout(
+                            vec2(120., 28. + THIN_SCROLL_CLEARANCE),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                team_tab_scroll(ui, |ui| {
+                                    tabs = ui.allocate_exact_size(vec2(350., 28.), egui::Sense::hover()).0;
+                                });
+                            },
+                        );
+                    });
+                },
+            );
+            tabs
+        };
+        let wheel = || egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0., -6.),
+            modifiers: egui::Modifiers::NONE,
+        };
+        let original = frame(vec![]);
+        frame(vec![egui::Event::PointerMoved(original.min + vec2(30., 14.)), wheel()]);
+        let scrolled = frame(vec![]);
+        assert_eq!(scrolled.left(), original.left() - 6.);
+        frame(vec![egui::Event::PointerMoved(egui::pos2(250., 120.)), wheel()]);
+        assert_eq!(frame(vec![]).left(), scrolled.left());
+    }
     use crate::orchestration::{LiveOrgManager, LiveOrgRole, LiveTeamOrg, WorkerDispatch};
 
     fn org_for_tab_status(stage: &str, roles: &[(&str, bool)]) -> LiveTeamOrg {

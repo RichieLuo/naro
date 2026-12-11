@@ -309,42 +309,17 @@ impl Desktop {
                     };
                     member.snapshot_pending = false;
                     match result {
-                        Ok(Some(snapshot)) => {
-                            let finished = snapshot.status != Status::Running;
-                            member.snapshot = Some(snapshot);
-                            if finished && member.direct_run_id.as_deref() == Some(run_id.as_str()) {
-                                member.direct_run_id = None;
-                            }
-                        }
-                        Ok(None) => {
-                            if member.direct_run_id.as_deref() == Some(run_id.as_str()) {
-                                member.direct_run_id = None;
-                            }
+                        Ok(snapshot) => {
+                            team_workspace::apply_member_snapshot(member, &run_id, snapshot);
                         }
                         Err(problem) => member.error = Some(problem),
                     }
                 }
-                Update::TeamTranscript(dispatch_id, result) => {
+                Update::TeamTranscript(dispatch_id, request, result) => {
                     let Some(member) = self.team_workspace.members.get_mut(&dispatch_id) else {
                         continue;
                     };
-                    member.transcript_loading = false;
-                    member.last_transcript_refresh = Some(Instant::now());
-                    match result {
-                        Ok(Some(transcript)) => {
-                            member.transcript = transcript;
-                            member.transcript_loaded_conv = member.conversation_id.clone();
-                            member.transcript_dirty = false;
-                            // The finished round is now persisted: drop the stale
-                            // snapshot so the same turn isn't shown twice.
-                            if member.live_run_id().is_none() {
-                                member.snapshot = None;
-                            }
-                            member.error = None;
-                        }
-                        Ok(None) => {}
-                        Err(problem) => member.error = Some(problem),
-                    }
+                    member.finish_transcript_refresh(request, result, Instant::now());
                 }
                 Update::MemberSubmitted(dispatch_id, result) => {
                     let Some(member) = self.team_workspace.members.get_mut(&dispatch_id) else {
@@ -370,13 +345,12 @@ impl Desktop {
                         }
                     }
                 }
-                Update::TeamStop(dispatch_id, _run_id, result) => {
-                    if let Some(member) = self.team_workspace.members.get_mut(&dispatch_id) {
-                        member.direct_run_id = None;
-                        member.snapshot = None;
-                        if let Err(problem) = result {
-                            member.error = Some(problem);
-                        }
+                Update::TeamStop(dispatch_id, run_id, result) => {
+                    if let Some(member) = self.team_workspace.members.get_mut(&dispatch_id)
+                        && member.direct_run_id.as_deref() == Some(run_id.as_str())
+                        && let Err(problem) = result
+                    {
+                        member.error = Some(problem);
                     }
                 }
                 Update::Permission(serial, result) if serial == self.permission_serial => {

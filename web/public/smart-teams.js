@@ -5,6 +5,7 @@ const waitingStatuses = new Set(['waiting_approval', 'waiting_answer', 'waiting_
 const executing = status => status === 'working' || status === 'reworking';
 const undispatched = status => ['waiting_deps', 'ready', 'pending'].includes(status);
 const returnDuration = 2200;
+const layoutPreference = 'narolink.team-chart-layout';
 const roleLinkKey = member => `role:${member}`;
 const taskLinkKey = task => `task:${task}`;
 const waitingForWork = status => status?.startsWith('waiting_');
@@ -237,14 +238,9 @@ function connectChart(chart, master, cards, deadlines) {
   function layout() {
     const bounds = chart.getBoundingClientRect();
     const top = master.getBoundingClientRect();
-    const x = top.left + top.width / 2 - bounds.left;
-    const y = top.bottom - bounds.top;
-    const vertical = getComputedStyle(chart).getPropertyValue('--team-vertical').trim() === '1';
-    const elbow = y + 16;
-    const masterLeft = top.left - bounds.left;
-    const masterMidY = top.top + top.height / 2 - bounds.top;
+    const mobile = matchMedia('(max-width: 759px)').matches;
+    const vertical = !mobile && chart.dataset.layout === 'vertical';
     const measured = cards.map(entry => ({...entry, rect: entry.card.getBoundingClientRect()}));
-    const trunkX = Math.min(masterLeft, ...measured.map(({rect}) => rect.left - bounds.left)) - 16;
     svg.replaceChildren();
     links = [];
     function addLink(key, status, index, period, kind, geometry) {
@@ -262,17 +258,50 @@ function connectChart(chart, master, cards, deadlines) {
       const roleMidY = rect.top + rect.height / 2 - bounds.top;
       const roleCenter = roleLeft + rect.width / 2;
       const roleTop = rect.top - bounds.top;
-      addLink(roleLinkKey(role.member_id), role.status, index, 1400, 'role', vertical
-        ? `M ${masterLeft} ${masterMidY} H ${trunkX} V ${roleMidY} H ${roleLeft}`
-        : `M ${x} ${y} V ${elbow} H ${roleCenter} V ${roleTop}`);
-      const taskTrunkX = roleLeft + 10;
+      const offset = (index - (measured.length - 1) / 2) * Math.min(8, top.width / Math.max(1, measured.length));
+      let startX, startY, geometry;
+      if (mobile) {
+        startX = top.left - bounds.left;
+        const spread = measured.length > 1 ? index / (measured.length - 1) : 0;
+        startY = top.bottom - bounds.top - spread * Math.min(12, top.height * .2);
+        const bendX = Math.max(4, Math.min(startX, roleLeft) * (.55 - .30 * spread));
+        geometry = `M ${startX} ${startY} C ${bendX} ${startY}, ${bendX} ${roleMidY}, ${roleLeft} ${roleMidY}`;
+      } else if (vertical) {
+        if (index === 0) {
+          startX = top.right - bounds.left;
+          startY = Math.max(top.top - bounds.top + 12, Math.min(roleMidY, top.bottom - bounds.top - 12));
+          const reach = Math.max(24, (roleLeft - startX) * .6);
+          geometry = `M ${startX} ${startY} C ${startX + reach} ${startY}, ${roleLeft - reach} ${roleMidY}, ${roleLeft} ${roleMidY}`;
+        } else {
+          startX = top.right - bounds.left - Math.min(10 + (index - 1) * 6, top.width * .45);
+          startY = top.bottom - bounds.top;
+          const bend = Math.max(24, (roleLeft - startX) * .48);
+          geometry = `M ${startX} ${startY} C ${startX + 2} ${startY + (roleMidY - startY) * .62}, ${roleLeft - bend} ${roleMidY}, ${roleLeft} ${roleMidY}`;
+        }
+      } else {
+        startX = top.left + top.width / 2 - bounds.left + offset;
+        startY = top.bottom - bounds.top;
+        const bend = Math.max(20, (roleTop - startY) * .5);
+        geometry = `M ${startX} ${startY} C ${startX} ${startY + bend}, ${roleCenter} ${roleTop - bend}, ${roleCenter} ${roleTop}`;
+      }
+      addLink(roleLinkKey(role.member_id), role.status, index, 1400, 'role', geometry);
       const roleBottom = rect.bottom - bounds.top;
       for (const [taskIndex, {button, task}] of taskRows.entries()) {
         const taskRect = button.getBoundingClientRect();
         const taskMidY = taskRect.top + taskRect.height / 2 - bounds.top;
         const taskLeft = taskRect.left - bounds.left;
-        addLink(taskLinkKey(task.task_id), task.status, taskIndex, 1300, 'task',
-          `M ${taskTrunkX} ${roleBottom} V ${taskMidY} H ${taskLeft}`);
+        if (vertical) {
+          const sx = rect.right - bounds.left;
+          const sy = Math.max(rect.top - bounds.top + 10, Math.min(rect.bottom - bounds.top - 10,
+            roleMidY + (taskIndex - (taskRows.length - 1) / 2) * 4));
+          const bend = Math.max(12, (taskLeft - sx) * .5);
+          geometry = `M ${sx} ${sy} C ${sx + bend} ${sy}, ${taskLeft - bend} ${taskMidY}, ${taskLeft} ${taskMidY}`;
+        } else {
+          const sx = roleLeft + 10 + taskIndex * 2;
+          const channel = roleLeft + 6;
+          geometry = `M ${sx} ${roleBottom} C ${channel} ${roleBottom + 12}, ${channel} ${taskMidY}, ${taskLeft} ${taskMidY}`;
+        }
+        addLink(taskLinkKey(task.task_id), task.status, taskIndex, 1300, 'task', geometry);
       }
     }
     svg.append(...links.map(({pulse}) => pulse));
@@ -286,12 +315,14 @@ function connectChart(chart, master, cards, deadlines) {
     resize.observe(card);
     for (const {button} of taskRows) resize.observe(button);
   }
+  window.addEventListener('resize', layout);
   reduced.addEventListener('change', syncMotion);
   document.addEventListener('visibilitychange', syncMotion);
   layout();
   return () => {
     cancelAnimationFrame(frame);
     resize.disconnect();
+    window.removeEventListener('resize', layout);
     reduced.removeEventListener('change', syncMotion);
     document.removeEventListener('visibilitychange', syncMotion);
   };
@@ -653,6 +684,30 @@ export function createConversationHelpers({
     const manager = org?.manager;
     const preset = info.team?.members?.find(member => member.is_manager);
     const chart = node('div', '', 'team-org');
+    let selectedLayout;
+    try { selectedLayout = localStorage.getItem(layoutPreference); } catch {}
+    chart.dataset.layout = selectedLayout === 'vertical' ? 'vertical' : 'horizontal';
+    const layoutControls = node('div', '', 'team-layout-controls');
+    for (const [layout, label] of [['horizontal', '横向布局'], ['vertical', '纵向布局']]) {
+      const control = button('', () => {
+        chart.dataset.layout = layout;
+        for (const item of layoutControls.children) item.setAttribute('aria-pressed', String(item.dataset.layout === layout));
+        try { localStorage.setItem(layoutPreference, layout); } catch {}
+      }, 'team-layout-button');
+      control.dataset.layout = layout;
+      control.title = t(label);
+      control.setAttribute('aria-label', t(label));
+      control.setAttribute('aria-pressed', String(chart.dataset.layout === layout));
+      const icon = svgNode('svg');
+      icon.setAttribute('viewBox', '0 0 20 20');
+      icon.setAttribute('aria-hidden', 'true');
+      const path = svgNode('path');
+      path.setAttribute('d', layout === 'horizontal' ? 'M10 3v4M4 12V9h12v3M10 9v3M7 3h6M2 15h4M8 15h4M14 15h4' : 'M3 10h4M12 4H9v12h3M9 10h3M3 7v6M15 2v4M15 8v4M15 14v4');
+      icon.append(path);
+      control.append(icon);
+      layoutControls.append(control);
+    }
+    chart.append(layoutControls);
     const master = roleCard('Master', manager?.provider || preset?.provider || info.provider, manager?.model || preset?.model,
       manager?.status || 'planning', statusLabels[manager?.status] || (info.running ? '需求沟通中' : '等待开始'),
       false, null, 0, () => switchTab('master'));

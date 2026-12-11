@@ -267,16 +267,79 @@ class SmartTeamTypesTest {
         assertTrue(tracker.taskDeadlines.isEmpty())
     }
 
-    @Test fun orgPathsConnectCardEdgesAndTaskCompletionMakesTwoUpwardTrips() {
-        val master = Rect(30f, 0f, 180f, 40f)
-        val role = Rect(30f, 60f, 180f, 120f)
-        assertEquals(listOf(Offset(30f, 20f), Offset(14f, 20f), Offset(14f, 90f), Offset(30f, 90f)),
-            teamRolePath(master, role, 14f))
-        val path = teamTaskPath(role, Offset(54f, 150f), 10f)
-        assertEquals(listOf(Offset(40f, 120f), Offset(40f, 150f), Offset(54f, 150f)), path)
-        val times = listOf(200L, 750L, 1300L, 1850L)
-        val points = times.map { teamPulsePoint(path, requireNotNull(TeamPulseTracker.completionPhase(it, 2400L))) }
-        assertEquals(listOf(Offset(54f, 150f), Offset(40f, 142f), Offset(54f, 150f), Offset(40f, 142f)), points)
+    @Test fun orgCurvesConnectCardEdgesWithinTheirGutters() {
+        val master = Rect(30f, 0f, 180f, 60f)
+        val firstRole = Rect(30f, 74f, 180f, 124f)
+        val secondRole = Rect(30f, 238f, 180f, 288f)
+        val first = teamRolePath(master, firstRole, 0, 2)
+        val second = teamRolePath(master, secondRole, 1, 2)
+        assertTrue(second.start.y < first.start.y)
+        for ((curve, roleBounds) in listOf(first to firstRole, second to secondRole)) {
+            assertEquals(master.left, curve.start.x, 0f)
+            assertTrue(curve.start.y in master.center.y..master.bottom)
+            assertEquals(roleBounds.centerLeft, curve.end)
+            assertEquals(curve.start.y, curve.control1.y, 0f)
+            assertEquals(curve.end.y, curve.control2.y, 0f)
+            assertTrue((1..63).all { curve.pointAt(it / 64f).x in 3.5f..<master.left })
+        }
+
+        val taskCenters = listOf(Offset(54f, 151f), Offset(54f, 200f))
+        val taskCurves = taskCenters.map { teamTaskPath(firstRole, it) }
+        for ((index, curve) in taskCurves.withIndex()) {
+            assertEquals(firstRole.bottom, curve.start.y, 0f)
+            assertTrue(curve.start.x in firstRole.left..<taskCenters[index].x)
+            assertEquals(taskCenters[index], curve.end)
+            assertEquals(curve.start.x, curve.control1.x, 0f)
+            assertEquals(curve.end.y, curve.control2.y, 0f)
+            assertTrue((1..63).all { curve.pointAt(it / 64f).x in firstRole.left..<taskCenters[index].x })
+        }
+        assertNotEquals(taskCurves.first().pointAt(0.5f), taskCurves.last().pointAt(0.5f))
+    }
+
+    @Test fun orgPulsesTravelEqualArcDistancesAndReachExactEndpoints() {
+        val master = Rect(30f, 0f, 180f, 60f)
+        val roleBounds = Rect(30f, 74f, 180f, 124f)
+        val curves = listOf(
+            teamRolePath(master, roleBounds, 0, 1),
+            teamRolePath(master, roleBounds.translate(Offset(0f, 3000f)), 4, 5),
+            teamTaskPath(roleBounds, Offset(54f, 151f)),
+            teamTaskPath(roleBounds, Offset(54f, 520f)),
+        )
+        for (curve in curves) {
+            assertEquals(curve.start, teamPulsePoint(curve, 0f))
+            assertEquals(curve.end, teamPulsePoint(curve, 1f))
+            val reference = (0..4096).map { curve.pointAt(it / 4096f) }
+            val distances = reference.zipWithNext { start, end -> (end - start).getDistance() }
+                .runningFold(0f, Float::plus)
+            val total = distances.last()
+            for (step in 1..19) {
+                val fraction = step / 20f
+                val next = distances.indexOfFirst { it >= total * fraction }
+                val segmentFraction = (total * fraction - distances[next - 1]) / (distances[next] - distances[next - 1])
+                val expected = reference[next - 1] + (reference[next] - reference[next - 1]) * segmentFraction
+                val error = (teamPulsePoint(curve, fraction) - expected).getDistance()
+                assertTrue("Pulse at fraction $fraction was $error px from the arc-length reference", error < total * 0.0003f)
+            }
+        }
+    }
+
+    @Test fun orgCompletionMakesTwoReverseTripsOnTheExecutionCurve() {
+        val master = Rect(30f, 0f, 180f, 60f)
+        val roleBounds = Rect(30f, 74f, 180f, 124f)
+        val curves = listOf(teamRolePath(master, roleBounds, 0, 1), teamTaskPath(roleBounds, Offset(54f, 151f)))
+        for (curve in curves) {
+            for (lapStart in listOf(200L, 1300L)) {
+                val startPhase = requireNotNull(TeamPulseTracker.completionPhase(lapStart, 2400L))
+                assertEquals(curve.end, teamPulsePoint(curve, startPhase))
+                for (step in 1..3) {
+                    val forward = TeamPulseTracker.executionPhase(step * 350L, 0)
+                    val reverse = requireNotNull(TeamPulseTracker.completionPhase(lapStart + (4 - step) * 275L, 2400L))
+                    assertEquals(teamPulsePoint(curve, forward), teamPulsePoint(curve, reverse))
+                }
+            }
+            val last = teamPulsePoint(curve, requireNotNull(TeamPulseTracker.completionPhase(2399L, 2400L)))
+            assertTrue((last - curve.start).getDistance() < 0.1f)
+        }
         assertNull(TeamPulseTracker.completionPhase(199, 2400))
         assertNull(TeamPulseTracker.completionPhase(2400, 2400))
         assertNotEquals(TeamPulseTracker.executionPhase(200, 0), TeamPulseTracker.executionPhase(200, 1))

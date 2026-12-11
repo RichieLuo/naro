@@ -1266,6 +1266,8 @@
   "任务说明": ["Task description", "タスクの説明"],
   "依赖 {tasks}": ["Depends on {tasks}", "依存先 {tasks}"],
   "前置依赖": ["Dependencies", "前提タスク"],
+  "横向布局": ["Horizontal layout", "横向きレイアウト"],
+  "纵向布局": ["Vertical layout", "縦向きレイアウト"],
   "团队接管": ["Assign a team", "チームに引き継ぐ"],
   "在会话中定位此任务": ["Locate task in conversation", "会話内のタスクに移動"],
   "对「{member}」发言 · 完成后自动汇报 Master": ["Message “{member}” · Reports back to Master when finished", "「{member}」にメッセージを送信 · 完了後に Master へ自動報告"],

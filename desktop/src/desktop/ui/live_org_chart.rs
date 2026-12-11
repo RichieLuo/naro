@@ -1,15 +1,16 @@
 //! Real-time team organisation chart for the `团队架构` sub-tab.
 //!
-//! Visual language is inherited from `teams.rs::render_org_chart`: a centred
-//! Master node, an orthogonal trunk/rail, and a single horizontally-scrollable
-//! row of peer cards. Unlike the team editor preview, these cards are live:
-//! they show task previews, dependency hints and attention states.
+//! Geometry and connections share the canvas coordinate system, including
+//! when a narrow vertical chart needs horizontal scrolling.
 
 use super::effort_wave::motion_allowed;
-use super::team_workspace::{org_status_kind, status_color};
-use super::teams::{ORG_GAP_X, ORG_TRUNK, org_node_frame, status_pill};
+use super::team_workspace::{
+    TEAM_LAYOUT_BUTTON_GAP, THIN_SCROLL_CLEARANCE, org_status_kind, status_color, team_icon_button,
+    thin_team_scroll_style,
+};
+use super::teams::{org_node_frame, status_pill};
 use super::*;
-use crate::desktop::team_workspace::ORG_RETURN_PULSE_SECS;
+use crate::desktop::team_workspace::{ORG_RETURN_PULSE_SECS, OrgChartOrientation};
 use crate::orchestration::{LiveOrgRole, LiveOrgTask, LiveTeamOrg};
 use std::collections::{HashMap, HashSet};
 
@@ -35,86 +36,55 @@ fn org_return_pulse_phase(now: f64, deadline: f64) -> Option<f32> {
     Some(1. - (progress * ORG_RETURN_PULSE_LOOPS).fract() as f32)
 }
 
-/// A point on the orthogonal Master ↔ role connection path.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct OrgPulsePoint {
-    pub x: f32,
-    pub y: f32,
-}
+#[derive(Clone, Copy)]
+pub(super) struct CubicBezier([egui::Pos2; 4]);
 
-/// `Master bottom → (master_cx, rail_y) → (role_cx, rail_y) → Role top`, with
-/// the three segment lengths. Geometry is shared by the trunk painter (outside
-/// the horizontal scroll area) and the rail/branch painter (inside it), so a
-/// pulse stays continuous where the two painters meet.
-pub(super) fn org_pulse_path(
-    master_cx: f32,
-    master_bottom: f32,
-    rail_y: f32,
-    role_cx: f32,
-    role_top: f32,
-) -> ([OrgPulsePoint; 4], [f32; 3]) {
-    let points = [
-        OrgPulsePoint {
-            x: master_cx,
-            y: master_bottom,
-        },
-        OrgPulsePoint {
-            x: master_cx,
-            y: rail_y,
-        },
-        OrgPulsePoint {
-            x: role_cx,
-            y: rail_y,
-        },
-        OrgPulsePoint {
-            x: role_cx,
-            y: role_top,
-        },
-    ];
-    let lengths = [
-        (points[1].y - points[0].y).abs(),
-        (points[2].x - points[1].x).abs(),
-        (points[3].y - points[2].y).abs(),
-    ];
-    (points, lengths)
-}
-
-/// Sample the path by *global* path length. Returns the point and the segment
-/// index (0 = trunk, 1 = rail, 2 = role branch) it lies on.
-pub(super) fn org_pulse_sample(
-    path: &([OrgPulsePoint; 4], [f32; 3]),
-    t: f32,
-) -> (OrgPulsePoint, usize) {
-    let (points, lengths) = path;
-    let total: f32 = lengths.iter().sum();
-    if total <= 0. {
-        return (points[0], 0);
+impl CubicBezier {
+    pub(super) fn eval(self, t: f32) -> egui::Pos2 {
+        let [a, b, c, d] = self.0;
+        let ab = a.lerp(b, t);
+        let bc = b.lerp(c, t);
+        let cd = c.lerp(d, t);
+        ab.lerp(bc, t).lerp(bc.lerp(cd, t), t)
     }
-    let mut distance = t.clamp(0., 1.) * total;
-    for (index, length) in lengths.iter().enumerate() {
-        if distance <= *length || index == lengths.len() - 1 {
-            let fraction = if *length <= 0. {
-                0.
-            } else {
-                (distance / *length).clamp(0., 1.)
-            };
-            return (
-                OrgPulsePoint {
-                    x: points[index].x + (points[index + 1].x - points[index].x) * fraction,
-                    y: points[index].y + (points[index + 1].y - points[index].y) * fraction,
-                },
-                index,
-            );
+
+    fn polyline(self) -> [egui::Pos2; 49] {
+        std::array::from_fn(|index| self.eval(index as f32 / 48.))
+    }
+
+    fn bounds(self) -> Rect {
+        Rect::from_points(&self.0)
+    }
+
+    pub(super) fn paint(self, painter: &egui::Painter, origin: egui::Vec2, stroke: Stroke) {
+        painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
+            self.0.map(|point| point + origin),
+            false,
+            Color32::TRANSPARENT,
+            stroke,
+        ));
+    }
+}
+
+fn sample_arc_length(points: &[egui::Pos2; 49], fraction: f32) -> egui::Pos2 {
+    if fraction <= 0. {
+        return points[0];
+    }
+    if fraction >= 1. {
+        return points[48];
+    }
+    let lengths: [f32; 48] = std::array::from_fn(|index| points[index].distance(points[index + 1]));
+    let mut remaining = fraction * lengths.iter().sum::<f32>();
+    for (index, distance) in lengths.into_iter().enumerate() {
+        if distance > 0. && remaining <= distance {
+            return points[index].lerp(points[index + 1], remaining / distance);
         }
-        distance -= *length;
+        remaining -= distance;
     }
-    (points[3], lengths.len() - 1)
+    points[48]
 }
 
-/// Draw a soft glow around a solid core, independent of which painter owns the
-/// segment, so the dot looks identical on trunk and rail.
-fn paint_pulse_dot(painter: &egui::Painter, point: OrgPulsePoint, color: Color32) {
-    let center = egui::pos2(point.x, point.y);
+fn paint_pulse_dot(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
     painter.circle_filled(center, 7., color.gamma_multiply(0.18));
     painter.circle_filled(center, 4.2, color.gamma_multiply(0.42));
     painter.circle_filled(center, 2.1, color);
@@ -122,7 +92,7 @@ fn paint_pulse_dot(painter: &egui::Painter, point: OrgPulsePoint, color: Color32
 
 // Style B metrics: a compact role header plus a vertical stack of independent
 // task cards. Every value is consumed by both the painter and the height
-// helpers below, so the shared rail row can never clip an expanded column.
+// helpers below, so an expanded stack fits in either direction.
 const CARD_PAD_Y: f32 = 16.; // org_node_frame shrink2(vec2(10., 8.)) — 上下对称各 8px
 const HEADER_ITEM_SPACING_Y: f32 = 3.; // 收紧后的 item_spacing.y（两行之间）
 const HEADER_INTERACT_H: f32 = 18.; // 收紧后的 interact_size.y，主导每行实际高度
@@ -144,7 +114,7 @@ const TASK_CARD_H: f32 = 30.;
 const EMPTY_CARD_H: f32 = 24.;
 const TASK_CARD_GAP: f32 = 6.;
 const TASK_CARD_TOP_GAP: f32 = 8.;
-const TASK_CARD_INSET: f32 = 17.;
+const TASK_CARD_INSET: f32 = 24.;
 const TOGGLE_H: f32 = 22.;
 const COLUMN_BOTTOM_PAD: f32 = 6.;
 
@@ -159,7 +129,12 @@ fn has_badges(role: &LiveOrgRole) -> bool {
 /// the status dot + status + model, and row 3 only exists when there are
 /// branch/rework badges to show.
 pub(super) fn role_header_height(role: &LiveOrgRole) -> f32 {
-    ROLE_HEADER_BASE_H + if has_badges(role) { ROLE_HEADER_BADGE_H } else { 0. }
+    ROLE_HEADER_BASE_H
+        + if has_badges(role) {
+            ROLE_HEADER_BADGE_H
+        } else {
+            0.
+        }
 }
 
 /// How many task cards are visible for a role in the current expand state.
@@ -171,28 +146,344 @@ fn visible_task_count(role: &LiveOrgRole, expanded: bool) -> usize {
     }
 }
 
-/// Exact height of a whole role column: header + connector gap + visible task
-/// cards (including the gaps between them) + optional toggle + bottom safety
-/// padding. Used as the shared horizontal ScrollArea row height so expanding
-/// any role never clips its cards or its "收起" button.
-pub(super) fn role_column_height(role: &LiveOrgRole, expanded: bool) -> f32 {
-    let mut height = role_header_height(role) + TASK_CARD_TOP_GAP;
-    if role.tasks.is_empty() {
-        height += EMPTY_CARD_H;
+const CHART_PAD_X: f32 = 10.;
+const HORIZONTAL_GAP: f32 = 24.;
+const HORIZONTAL_ROW_GAP: f32 = 34.;
+const MASTER_TO_FIRST_ROW: f32 = 54.;
+const VERTICAL_GAP: f32 = 36.;
+const VERTICAL_ROW_GAP: f32 = 20.;
+const VERTICAL_MIN_COLUMNS: [f32; 3] = [160., 164., 176.];
+
+fn task_stack_height(role: &LiveOrgRole, expanded: bool) -> f32 {
+    let visible = visible_task_count(role, expanded);
+    let cards = if visible == 0 {
+        EMPTY_CARD_H
     } else {
-        let visible = visible_task_count(role, expanded);
-        height += visible as f32 * TASK_CARD_H
-            + visible.saturating_sub(1) as f32 * TASK_CARD_GAP;
+        visible as f32 * TASK_CARD_H + (visible - 1) as f32 * TASK_CARD_GAP
+    };
+    let toggle = if role.tasks.len() > TASK_PREVIEW_LIMIT {
+        TASK_CARD_GAP + TOGGLE_H
+    } else {
+        0.
+    };
+    cards + toggle
+}
+
+fn role_column_height(role: &LiveOrgRole, expanded: bool) -> f32 {
+    role_header_height(role)
+        + TASK_CARD_TOP_GAP
+        + task_stack_height(role, expanded)
+        + COLUMN_BOTTOM_PAD
+}
+
+struct RoleGeometry {
+    header: Rect,
+    task_cards: Vec<Rect>,
+    toggle: Option<Rect>,
+}
+
+fn role_geometry(
+    header: Rect,
+    task_origin: egui::Pos2,
+    task_width: f32,
+    role: &LiveOrgRole,
+    expanded: bool,
+) -> RoleGeometry {
+    let visible = visible_task_count(role, expanded);
+    let card_height = if visible == 0 {
+        EMPTY_CARD_H
+    } else {
+        TASK_CARD_H
+    };
+    let task_cards = (0..visible.max(1))
+        .map(|index| {
+            Rect::from_min_size(
+                task_origin + vec2(0., index as f32 * (card_height + TASK_CARD_GAP)),
+                vec2(task_width, card_height),
+            )
+        })
+        .collect();
+    let toggle = (role.tasks.len() > TASK_PREVIEW_LIMIT).then(|| {
+        Rect::from_min_size(
+            task_origin + vec2(0., visible as f32 * (TASK_CARD_H + TASK_CARD_GAP)),
+            vec2(task_width, TOGGLE_H),
+        )
+    });
+    RoleGeometry {
+        header,
+        task_cards,
+        toggle,
     }
-    if role.tasks.len() > TASK_PREVIEW_LIMIT {
-        height += TASK_CARD_GAP + TOGGLE_H;
+}
+
+struct ChartGeometry {
+    size: egui::Vec2,
+    manager: Rect,
+    roles: Vec<RoleGeometry>,
+}
+
+pub(super) struct HorizontalCardGeometry {
+    pub(super) size: egui::Vec2,
+    pub(super) manager: Rect,
+    pub(super) cards: Vec<Rect>,
+}
+
+/// Positions the Master and member cards. The second height from `heights`
+/// includes any content below the member's card that the next row must clear.
+pub(super) fn horizontal_card_geometry(
+    width: f32,
+    manager_size: egui::Vec2,
+    card_widths: egui::Rangef,
+    card_count: usize,
+    heights: impl Fn(usize) -> (f32, f32),
+) -> HorizontalCardGeometry {
+    let pad = CHART_PAD_X.min(width * 0.1);
+    let available = width - 2. * pad;
+    let manager = Rect::from_center_size(
+        egui::pos2(width * 0.5, manager_size.y * 0.5),
+        vec2(available.min(manager_size.x), manager_size.y),
+    );
+    let role_count = card_count.max(1);
+    let capacity = (((available + HORIZONTAL_GAP) / (card_widths.min + HORIZONTAL_GAP)) as usize)
+        .clamp(1, role_count);
+    let rows = role_count.div_ceil(capacity);
+    // Keep the smallest row count the width allows and avoid an isolated last
+    // card when the same number of rows can be filled more evenly.
+    let columns = role_count.div_ceil(rows);
+    let gaps = (columns - 1) as f32 * HORIZONTAL_GAP;
+    let card_width = ((available - gaps) / columns as f32).min(card_widths.max);
+    let mut cards = Vec::with_capacity(card_count);
+    let mut y = manager.bottom() + MASTER_TO_FIRST_ROW;
+    let mut bottom = manager.bottom();
+    for first in (0..card_count).step_by(columns) {
+        let count = columns.min(card_count - first);
+        let row_width = count as f32 * card_width + (count - 1) as f32 * HORIZONTAL_GAP;
+        let start_x = (width - row_width) * 0.5;
+        let mut row_height: f32 = 0.;
+        for column in 0..count {
+            let (header_height, full_height) = heights(first + column);
+            let left = start_x + column as f32 * (card_width + HORIZONTAL_GAP);
+            cards.push(Rect::from_min_size(
+                egui::pos2(left, y),
+                vec2(card_width, header_height),
+            ));
+            row_height = row_height.max(full_height);
+        }
+        bottom = y + row_height;
+        y = bottom + HORIZONTAL_ROW_GAP;
     }
-    height + COLUMN_BOTTOM_PAD
+    HorizontalCardGeometry {
+        size: vec2(width, bottom),
+        manager,
+        cards,
+    }
+}
+
+fn horizontal_geometry(
+    width: f32,
+    roles: &[LiveOrgRole],
+    expanded: &HashSet<String>,
+) -> ChartGeometry {
+    let layout = horizontal_card_geometry(
+        width,
+        vec2(LIVE_MANAGER_W, LIVE_MANAGER_H),
+        egui::Rangef::new(LIVE_ROLE_MIN_W, LIVE_ROLE_MAX_W),
+        roles.len(),
+        |index| {
+            let role = &roles[index];
+            (
+                role_header_height(role),
+                role_column_height(role, expanded.contains(&role.member_id)),
+            )
+        },
+    );
+    let geometry = roles
+        .iter()
+        .zip(layout.cards)
+        .map(|(role, header)| {
+            let inset = TASK_CARD_INSET.min(header.width() * 0.22);
+            role_geometry(
+                header,
+                egui::pos2(header.left() + inset, header.bottom() + TASK_CARD_TOP_GAP),
+                header.width() - inset,
+                role,
+                expanded.contains(&role.member_id),
+            )
+        })
+        .collect();
+    ChartGeometry {
+        size: layout.size,
+        manager: layout.manager,
+        roles: geometry,
+    }
+}
+
+fn vertical_geometry(
+    width: f32,
+    roles: &[LiveOrgRole],
+    expanded: &HashSet<String>,
+) -> ChartGeometry {
+    if roles.is_empty() {
+        let manager = Rect::from_min_size(
+            egui::pos2(CHART_PAD_X.min(width * 0.1), 0.),
+            vec2((width * 0.8).min(LIVE_MANAGER_W), LIVE_MANAGER_H),
+        );
+        return ChartGeometry {
+            size: vec2(width, LIVE_MANAGER_H),
+            manager,
+            roles: Vec::new(),
+        };
+    }
+    let gutters = 2. * (CHART_PAD_X + VERTICAL_GAP);
+    let min_width = VERTICAL_MIN_COLUMNS.iter().sum::<f32>() + gutters;
+    let additional = (width - min_width).max(0.) / 3.;
+    let [master_w, role_w, task_w] = [
+        (VERTICAL_MIN_COLUMNS[0] + additional).min(LIVE_MANAGER_W),
+        (VERTICAL_MIN_COLUMNS[1] + additional).min(LIVE_ROLE_MAX_W),
+        (VERTICAL_MIN_COLUMNS[2] + additional).min(LIVE_ROLE_MAX_W),
+    ];
+    let manager = Rect::from_min_size(egui::pos2(CHART_PAD_X, 0.), vec2(master_w, LIVE_MANAGER_H));
+    let role_x = manager.right() + VERTICAL_GAP;
+    let task_x = role_x + role_w + VERTICAL_GAP;
+    let mut y: f32 = 0.;
+    let mut bottom = manager.bottom();
+    let mut geometry = Vec::with_capacity(roles.len());
+    for (index, role) in roles.iter().enumerate() {
+        if index == 1 {
+            y = y.max(manager.bottom() + 12.);
+        }
+        let expanded = expanded.contains(&role.member_id);
+        let header = Rect::from_min_size(
+            egui::pos2(role_x, y),
+            vec2(role_w, role_header_height(role)),
+        );
+        geometry.push(role_geometry(
+            header,
+            egui::pos2(task_x, y),
+            task_w,
+            role,
+            expanded,
+        ));
+        let row_bottom = y + header.height().max(task_stack_height(role, expanded));
+        bottom = bottom.max(row_bottom);
+        y = row_bottom + VERTICAL_ROW_GAP;
+    }
+    ChartGeometry {
+        size: vec2(
+            width.max(task_x + task_w + CHART_PAD_X),
+            bottom + COLUMN_BOTTOM_PAD,
+        ),
+        manager,
+        roles: geometry,
+    }
+}
+
+fn sideways_curve(start: egui::Pos2, end: egui::Pos2) -> CubicBezier {
+    let reach = (end.x - start.x) * 0.6;
+    CubicBezier([start, start + vec2(reach, 0.), end - vec2(reach, 0.), end])
+}
+
+fn manager_connection(
+    chart: &ChartGeometry,
+    index: usize,
+    orientation: OrgChartOrientation,
+) -> CubicBezier {
+    let manager = chart.manager;
+    let header = chart.roles[index].header;
+    if orientation == OrgChartOrientation::Vertical {
+        let end = header.left_center();
+        if index == 0 {
+            return sideways_curve(egui::pos2(manager.right(), end.y), end);
+        }
+        let start = egui::pos2(
+            manager.right() - 9. - ((index - 1) % 7) as f32 * 4.,
+            manager.bottom(),
+        );
+        return CubicBezier([
+            start,
+            start + vec2(2., (end.y - start.y) * 0.62),
+            end - vec2((end.x - start.x) * 0.48, 0.),
+            end,
+        ]);
+    }
+
+    horizontal_manager_curve(
+        chart.size.x,
+        manager,
+        header,
+        chart.roles.iter().map(|role| role.header),
+    )
+}
+
+/// Connect a Master to a member below it. Headers are supplied in row order so
+/// a rear branch can bend through the nearest gap in the first row.
+pub(super) fn horizontal_manager_curve(
+    width: f32,
+    manager: Rect,
+    header: Rect,
+    mut headers: impl Iterator<Item = Rect>,
+) -> CubicBezier {
+    let start = manager.center_bottom();
+    let end = header.center_top();
+    let reach = (end.y - start.y) * 0.55;
+    let mut curve = CubicBezier([start, start + vec2(0., reach), end - vec2(0., reach), end]);
+    if let Some(first) = headers.next()
+        && header.top() > first.top()
+    {
+        let mut previous = first;
+        let mut gate_x = first.left() * 0.5;
+        for next in headers.take_while(|rect| rect.top() == first.top()) {
+            let gap = (previous.right() + next.left()) * 0.5;
+            if (gap - end.x).abs() < (gate_x - end.x).abs() {
+                gate_x = gap;
+            }
+            previous = next;
+        }
+        let right_gap = (previous.right() + width) * 0.5;
+        if (right_gap - end.x).abs() < (gate_x - end.x).abs() {
+            gate_x = right_gap;
+        }
+        // Shape rear branches through a first-row gap while preserving the
+        // vertical arrival tangent at the destination.
+        let mut lo = 0.;
+        let mut hi = 1.;
+        for _ in 0..12 {
+            let t = (lo + hi) * 0.5;
+            if curve.eval(t).y < first.center().y {
+                lo = t;
+            } else {
+                hi = t;
+            }
+        }
+        let t = (lo + hi) * 0.5;
+        let first_control_weight = 3. * t * (1. - t) * (1. - t);
+        if first_control_weight > 0. {
+            curve.0[1].x =
+                (curve.0[1].x + (gate_x - curve.eval(t).x) / first_control_weight).clamp(0., width);
+        }
+    }
+    curve
+}
+
+fn task_connection(header: Rect, task: Rect, orientation: OrgChartOrientation) -> CubicBezier {
+    let end = task.left_center();
+    if orientation == OrgChartOrientation::Vertical {
+        return sideways_curve(header.right_center(), end);
+    }
+    let inset = task.left() - header.left();
+    let start = egui::pos2(header.left() + inset * 0.32, header.bottom());
+    CubicBezier([
+        start,
+        start + vec2(0., (end.y - start.y) * 0.74),
+        end - vec2(inset * 0.43, 0.),
+        end,
+    ])
 }
 
 /// What a click on the live chart should do. The caller owns all state changes.
 pub(super) enum LiveOrgChartAction {
     Manager,
+    SetOrientation(OrgChartOrientation),
     /// 点击角色主卡：直接跳到该角色子 Tab 查看最新进度。
     Role {
         dispatch_id: Option<String>,
@@ -254,7 +545,14 @@ fn paint_task_card(
             rect,
             7.,
             if hovered { palette.tint } else { palette.paper },
-            Stroke::new(1., if hovered { palette.accent } else { palette.line }),
+            Stroke::new(
+                1.,
+                if hovered {
+                    palette.accent
+                } else {
+                    palette.line
+                },
+            ),
             StrokeKind::Inside,
         );
 
@@ -296,8 +594,8 @@ fn paint_task_card(
             palette.ink,
         );
         let title_pos = egui::pos2(x, center_y - title_galley.size().y * 0.5);
-        let title_clip = egui::Rect::from_x_y_ranges(x..=title_end, rect.y_range())
-            .intersect(ui.clip_rect());
+        let title_clip =
+            egui::Rect::from_x_y_ranges(x..=title_end, rect.y_range()).intersect(ui.clip_rect());
         let title_color = if hovered { palette.accent } else { palette.ink };
         ui.painter()
             .with_clip_rect(title_clip)
@@ -307,7 +605,9 @@ fn paint_task_card(
             let hint_pos = egui::pos2(hint_x, center_y - galley.size().y * 0.5);
             let hint_clip = egui::Rect::from_x_y_ranges(hint_x..=rect.right(), rect.y_range())
                 .intersect(ui.clip_rect());
-            ui.painter().with_clip_rect(hint_clip).galley(hint_pos, galley, palette.muted);
+            ui.painter()
+                .with_clip_rect(hint_clip)
+                .galley(hint_pos, galley, palette.muted);
         }
     }
     let mut hover = task.title.clone();
@@ -318,7 +618,11 @@ fn paint_task_card(
             task.deps_titles.join("、")
         ));
     }
-    if let Some(summary) = task.result_summary.as_deref().filter(|text| !text.trim().is_empty()) {
+    if let Some(summary) = task
+        .result_summary
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+    {
         hover.push_str(&format!("\n{summary}"));
     }
     response
@@ -329,19 +633,17 @@ fn paint_task_card(
 
 fn paint_live_role(
     ui: &mut Ui,
-    rect: Rect,
+    origin: egui::Vec2,
+    geometry: &RoleGeometry,
     role: &LiveOrgRole,
     language: Language,
     expanded: bool,
-    task_pulses: Option<(f64, &HashMap<String, f64>)>,
 ) -> Option<LiveOrgChartAction> {
     let palette = Palette::of(ui);
     let kind = org_status_kind(&role.status, role.needs_attention);
     let color = status_color(kind, palette);
 
-    // Style B: the frame holds only role information. The pulse still lands
-    // on this card's top midpoint; the task cards live entirely below it.
-    let header_rect = Rect::from_min_size(rect.min, vec2(rect.width(), role_header_height(role)));
+    let header_rect = geometry.header.translate(origin);
     let header_response = ui.interact(
         header_rect,
         ui.make_persistent_id(("live org role", &role.member_id)),
@@ -350,62 +652,84 @@ fn paint_live_role(
     let attention = role.needs_attention || role.status == "failed";
     let mut action = None;
 
-    org_node_frame(ui, header_rect, false, header_response.hovered() || attention, |ui| {
-        // 留白统一交给 org_node_frame 上下各 8px 的对称内边距控制；这里只收紧
-        // 两行之间的间距和每行的最小交互高度，避免第 2 行被顶到贴底边。
-        ui.spacing_mut().item_spacing.y = HEADER_ITEM_SPACING_Y;
-        ui.spacing_mut().interact_size.y = HEADER_INTERACT_H;
-        // Row 1: provider logo + bold role name (hover reveals the full name).
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing = vec2(5., 0.);
-            let (logo_rect, _) = ui.allocate_exact_size(vec2(16., 16.), egui::Sense::hover());
-            paint_provider_logo(ui, role.provider, logo_rect);
-            ui.add(
-                Label::new(RichText::new(&role.name).size(12.5).strong().color(palette.ink))
-                    .truncate(),
-            )
-            .on_hover_text(role.name.clone());
-        });
-        // Row 2: status dot + status text + model name.
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing = vec2(5., 0.);
-            let (dot, _) = ui.allocate_exact_size(vec2(8., 8.), egui::Sense::hover());
-            ui.painter().circle_filled(dot.center(), 3.5, color);
-            ui.label(RichText::new(status_text(language, role)).size(10.5).color(color));
-            let model = role
-                .model
-                .as_deref()
-                .filter(|model| !model.is_empty())
-                .unwrap_or_else(|| role.provider.label());
-            ui.add(Label::new(RichText::new(model).size(10.).color(palette.muted)).truncate());
-        });
-        // Row 3 (only when needed): worktree branch + rework pill.
-        if has_badges(role) {
+    org_node_frame(
+        ui,
+        header_rect,
+        false,
+        header_response.hovered() || attention,
+        |ui| {
+            // 留白统一交给 org_node_frame 上下各 8px 的对称内边距控制；这里只收紧
+            // 两行之间的间距和每行的最小交互高度，避免第 2 行被顶到贴底边。
+            ui.spacing_mut().item_spacing.y = HEADER_ITEM_SPACING_Y;
+            ui.spacing_mut().interact_size.y = HEADER_INTERACT_H;
+            // Row 1: provider logo + bold role name (hover reveals the full name).
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing = vec2(5., 0.);
-                if let Some(branch) = role.worktree_branch.as_deref().filter(|branch| !branch.is_empty()) {
-                    ui.add(
-                        Label::new(
-                            RichText::new(branch)
-                                .monospace()
-                                .size(9.5)
-                                .color(palette.muted),
-                        )
-                        .truncate(),
+                let (logo_rect, _) = ui.allocate_exact_size(vec2(16., 16.), egui::Sense::hover());
+                paint_provider_logo(ui, role.provider, logo_rect);
+                ui.add(
+                    Label::new(
+                        RichText::new(&role.name)
+                            .size(12.5)
+                            .strong()
+                            .color(palette.ink),
                     )
-                    .on_hover_text(branch);
-                }
-                if role.rework_count > 0 {
-                    status_pill(
-                        ui,
-                        &language.format("返工 {count} 次", &[("count", &role.rework_count.to_string())]),
-                        palette.soft,
-                        palette.warn,
-                    );
-                }
+                    .truncate(),
+                )
+                .on_hover_text(role.name.clone());
             });
-        }
-    });
+            // Row 2: status dot + status text + model name.
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing = vec2(5., 0.);
+                let (dot, _) = ui.allocate_exact_size(vec2(8., 8.), egui::Sense::hover());
+                ui.painter().circle_filled(dot.center(), 3.5, color);
+                ui.label(
+                    RichText::new(status_text(language, role))
+                        .size(10.5)
+                        .color(color),
+                );
+                let model = role
+                    .model
+                    .as_deref()
+                    .filter(|model| !model.is_empty())
+                    .unwrap_or_else(|| role.provider.label());
+                ui.add(Label::new(RichText::new(model).size(10.).color(palette.muted)).truncate());
+            });
+            // Row 3 (only when needed): worktree branch + rework pill.
+            if has_badges(role) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(5., 0.);
+                    if let Some(branch) = role
+                        .worktree_branch
+                        .as_deref()
+                        .filter(|branch| !branch.is_empty())
+                    {
+                        ui.add(
+                            Label::new(
+                                RichText::new(branch)
+                                    .monospace()
+                                    .size(9.5)
+                                    .color(palette.muted),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(branch);
+                    }
+                    if role.rework_count > 0 {
+                        status_pill(
+                            ui,
+                            &language.format(
+                                "返工 {count} 次",
+                                &[("count", &role.rework_count.to_string())],
+                            ),
+                            palette.soft,
+                            palette.warn,
+                        );
+                    }
+                });
+            }
+        },
+    );
 
     let role_click = || LiveOrgChartAction::Role {
         dispatch_id: role.dispatch_id.clone(),
@@ -413,55 +737,31 @@ fn paint_live_role(
         name: role.name.clone(),
     };
 
-    let first_card_top = header_rect.bottom() + TASK_CARD_TOP_GAP;
-    let mut next_y = first_card_top;
     if role.tasks.is_empty() {
-        // Pale placeholder card, aligned with the real task cards below.
-        ui.painter().vline(
-            rect.center().x,
-            header_rect.bottom()..=first_card_top,
-            Stroke::new(1., palette.line),
-        );
-        let card_rect = Rect::from_min_size(
-            egui::pos2(rect.left(), next_y),
-            vec2(rect.width(), EMPTY_CARD_H),
-        );
-        if ui.is_rect_visible(card_rect) {
+        let card = geometry.task_cards[0].translate(origin);
+        if ui.is_rect_visible(card) {
             ui.painter().rect(
-                card_rect,
+                card,
                 7.,
                 palette.soft,
                 Stroke::new(1., palette.line),
                 StrokeKind::Inside,
             );
-            ui.painter().text(
-                card_rect.center(),
-                egui::Align2::CENTER_CENTER,
-                language.text("等待任务派发"),
-                FontId::proportional(10.5),
-                palette.muted,
-            );
+            ui.painter()
+                .with_clip_rect(card.intersect(ui.clip_rect()))
+                .text(
+                    card.center(),
+                    egui::Align2::CENTER_CENTER,
+                    language.text("等待任务派发"),
+                    FontId::proportional(10.5),
+                    palette.muted,
+                );
         }
     } else {
-        let visible = visible_task_count(role, expanded);
-        let inset = TASK_CARD_INSET.min(rect.width() * 0.25);
-        let spine_x = rect.left() + inset * 0.4;
-        let stroke = Stroke::new(1., palette.line);
-        let mut spine_y = header_rect.bottom();
-        for (index, task) in role.tasks.iter().take(visible).enumerate() {
-            let card_rect = Rect::from_min_size(
-                egui::pos2(rect.left() + inset, next_y),
-                vec2(rect.width() - inset, TASK_CARD_H),
-            );
-            let branch_y = card_rect.center().y;
-            ui.painter().vline(spine_x, spine_y..=branch_y, stroke);
-            ui.painter()
-                .hline(spine_x..=card_rect.left(), branch_y, stroke);
-            spine_y = branch_y;
-            let id =
-                ui.make_persistent_id(("live org task", &role.member_id, index, &task.task_id));
-            if paint_task_card(ui, card_rect, task, language, palette, id) {
-                // 具体任务卡片走详情弹窗；只有主卡才直接跳转到角色 Tab。
+        for (task, card) in role.tasks.iter().zip(&geometry.task_cards) {
+            let card = card.translate(origin);
+            let id = ui.make_persistent_id(("live org task", &role.member_id, &task.task_id));
+            if ui.is_rect_visible(card) && paint_task_card(ui, card, task, language, palette, id) {
                 action = Some(LiveOrgChartAction::Task {
                     dispatch_id: role.dispatch_id.clone(),
                     member_id: role.member_id.clone(),
@@ -469,75 +769,38 @@ fn paint_live_role(
                     task: task.clone(),
                 });
             }
-            if let Some((now, return_pulses)) = task_pulses {
-                let pulse = match task.status.as_str() {
-                    "working" | "reworking" => {
-                        let color = if task.status == "reworking" {
-                            palette.warn
-                        } else {
-                            palette.accent
-                        };
-                        let phase = (now / DOWN_PULSE_CYCLE_SECS + index as f64 * 0.19).fract();
-                        Some((phase as f32, color))
-                    }
-                    "completed" => return_pulses
-                        .get(&task.task_id)
-                        .and_then(|&deadline| org_return_pulse_phase(now, deadline))
-                        .map(|phase| (phase, palette.online)),
-                    _ => None,
-                };
-                if let Some((phase, color)) = pulse {
-                    let path = org_pulse_path(
-                        spine_x,
-                        header_rect.bottom(),
-                        branch_y,
-                        card_rect.left(),
-                        branch_y,
-                    );
-                    let (point, _) = org_pulse_sample(&path, phase);
-                    if ui.clip_rect().intersects(Rect::from_two_pos(
-                        egui::pos2(spine_x, header_rect.bottom()),
-                        egui::pos2(card_rect.left(), branch_y),
-                    )) {
-                        paint_pulse_dot(ui.painter(), point, color);
-                        ui.ctx().request_repaint();
-                    }
-                }
-            }
-            next_y += TASK_CARD_H + TASK_CARD_GAP;
         }
     }
 
-    // Lightweight full-width toggle, tucked directly under the last card.
-    if role.tasks.len() > TASK_PREVIEW_LIMIT {
+    if let Some(toggle_rect) = geometry.toggle.map(|rect| rect.translate(origin))
+        && ui.is_rect_visible(toggle_rect)
+    {
         let label = if expanded {
             language.text("收起").to_owned()
         } else {
             language.format(
                 "查看更多 (+{count})",
-                &[("count", &(role.tasks.len() - TASK_PREVIEW_LIMIT).to_string())],
+                &[(
+                    "count",
+                    &(role.tasks.len() - TASK_PREVIEW_LIMIT).to_string(),
+                )],
             )
         };
-        let toggle_rect = Rect::from_min_size(
-            egui::pos2(rect.left(), next_y),
-            vec2(rect.width(), TOGGLE_H),
-        );
-        let toggle_response = ui.interact(
+        let response = ui.interact(
             toggle_rect,
             ui.make_persistent_id(("live org toggle", &role.member_id)),
             egui::Sense::click(),
         );
-        if ui.is_rect_visible(toggle_rect) {
-            let galley = ui
-                .painter()
-                .layout_no_wrap(label, FontId::proportional(10.5), palette.accent);
-            let pos = egui::pos2(
-                toggle_rect.center().x - galley.size().x * 0.5,
-                toggle_rect.center().y - galley.size().y * 0.5,
+        ui.painter()
+            .with_clip_rect(toggle_rect.intersect(ui.clip_rect()))
+            .text(
+                toggle_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                label,
+                FontId::proportional(10.5),
+                palette.accent,
             );
-            ui.painter().galley(pos, galley, palette.accent);
-        }
-        if toggle_response
+        if response
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .clicked()
         {
@@ -555,24 +818,13 @@ fn paint_live_role(
     action
 }
 
-/// Render the full live chart. Returns the first interaction that happened
-/// this frame, if any.
-pub(super) fn render_live_org_chart(
+fn paint_manager(
     ui: &mut Ui,
+    manager_rect: Rect,
     org: &LiveTeamOrg,
     language: Language,
-    expanded: &HashSet<String>,
-    return_pulses: &HashMap<String, f64>,
-    task_return_pulses: &HashMap<String, f64>,
 ) -> Option<LiveOrgChartAction> {
     let palette = Palette::of(ui);
-    let width = ui.available_width().max(1.);
-    let (manager_row, _) =
-        ui.allocate_exact_size(vec2(width, LIVE_MANAGER_H), egui::Sense::hover());
-    let manager_rect = Rect::from_center_size(
-        manager_row.center(),
-        vec2(LIVE_MANAGER_W.min(width), LIVE_MANAGER_H),
-    );
     let manager_response = ui.interact(
         manager_rect,
         ui.make_persistent_id("live org manager"),
@@ -623,170 +875,264 @@ pub(super) fn render_live_org_chart(
             )
             .truncate(),
         );
-        ui.add(
-            Label::new(RichText::new(&org.team_name).size(10.).color(palette.muted)).truncate(),
-        );
+        ui.add(Label::new(RichText::new(&org.team_name).size(10.).color(palette.muted)).truncate());
     });
-    let mut action = manager_response
+    manager_response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(language.text("点击跳转到 Master 会话"))
         .clicked()
-        .then_some(LiveOrgChartAction::Manager);
+        .then_some(LiveOrgChartAction::Manager)
+}
 
+fn paint_orientation_icon(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    orientation: OrgChartOrientation,
+    color: Color32,
+) {
+    let point = |x, y| {
+        center
+            + match orientation {
+                OrgChartOrientation::Horizontal => vec2(x, y),
+                OrgChartOrientation::Vertical => vec2(y, x),
+            }
+    };
+    let stroke = Stroke::new(1.25, color);
+    painter.line_segment([point(-4., 2.5), point(0., -1.5)], stroke);
+    painter.line_segment([point(4., 2.5), point(0., -1.5)], stroke);
+    for (x, y) in [(0., -3.5), (-4.5, 4.), (4.5, 4.)] {
+        painter.rect_stroke(
+            Rect::from_center_size(point(x, y), vec2(4., 3.)),
+            1.,
+            stroke,
+            StrokeKind::Middle,
+        );
+    }
+}
+
+fn orientation_switcher(
+    ui: &mut Ui,
+    language: Language,
+    current: OrgChartOrientation,
+) -> Option<OrgChartOrientation> {
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), 24.),
+        Layout::right_to_left(Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = TEAM_LAYOUT_BUTTON_GAP;
+            let mut clicked = None;
+            for (direction, labels) in [
+                (
+                    OrgChartOrientation::Vertical,
+                    ["纵向", "Vertical", "縦方向"],
+                ),
+                (
+                    OrgChartOrientation::Horizontal,
+                    ["横向", "Horizontal", "横方向"],
+                ),
+            ] {
+                let label = match language {
+                    Language::Chinese => labels[0],
+                    Language::English => labels[1],
+                    Language::Japanese => labels[2],
+                };
+                if team_icon_button(ui, current == direction, label, |painter, center, color| {
+                    paint_orientation_icon(painter, center, direction, color);
+                }) {
+                    clicked = Some(direction);
+                }
+            }
+            clicked
+        },
+    )
+    .inner
+}
+
+fn paint_connection(
+    painter: &egui::Painter,
+    curve: CubicBezier,
+    origin: egui::Vec2,
+    stroke: Stroke,
+    pulses: impl Iterator<Item = (f32, Color32)>,
+) -> bool {
+    if !painter
+        .clip_rect()
+        .intersects(curve.bounds().translate(origin).expand(7.))
+    {
+        return false;
+    }
+    curve.paint(painter, origin, stroke);
+    let mut pulses = pulses.peekable();
+    if pulses.peek().is_none() {
+        return false;
+    }
+    let path = curve.polyline();
+    for (fraction, color) in pulses {
+        paint_pulse_dot(painter, sample_arc_length(&path, fraction) + origin, color);
+    }
+    true
+}
+
+fn connection_pulses(
+    now: Option<f64>,
+    deadline: Option<f64>,
+    working_color: Option<Color32>,
+    return_color: Color32,
+    index: usize,
+) -> impl Iterator<Item = (f32, Color32)> {
+    let down = now.zip(working_color).map(|(now, color)| {
+        (
+            ((now / DOWN_PULSE_CYCLE_SECS + index as f64 * 0.19).fract()) as f32,
+            color,
+        )
+    });
+    let up = now
+        .zip(deadline)
+        .and_then(|(now, deadline)| org_return_pulse_phase(now, deadline))
+        .map(|phase| (phase, return_color));
+    down.into_iter().chain(up)
+}
+
+fn working_pulse_color(status: &str, palette: Palette) -> Option<Color32> {
+    match status {
+        "reworking" => Some(palette.warn),
+        "working" => Some(palette.accent),
+        _ => None,
+    }
+}
+
+fn paint_chart_canvas(
+    ui: &mut Ui,
+    org: &LiveTeamOrg,
+    language: Language,
+    orientation: OrgChartOrientation,
+    chart: &ChartGeometry,
+    expanded: &HashSet<String>,
+    return_pulses: &HashMap<String, f64>,
+    task_return_pulses: &HashMap<String, f64>,
+) -> Option<LiveOrgChartAction> {
+    let (canvas, _) = ui.allocate_exact_size(chart.size, egui::Sense::hover());
+    let origin = canvas.min.to_vec2();
+    let palette = Palette::of(ui);
+    let now = motion_allowed(ui.ctx()).then(|| ui.input(|input| input.time));
+    let mut animate = false;
+    // Paint every connection and pulse before drawing any card. Curves can pass
+    // behind earlier rows, and a scrolled chart moves every layer together.
+    for (index, (role, geometry)) in org.roles.iter().zip(&chart.roles).enumerate() {
+        animate |= paint_connection(
+            ui.painter(),
+            manager_connection(chart, index, orientation),
+            origin,
+            Stroke::new(1.5, palette.line),
+            connection_pulses(
+                now,
+                return_pulses.get(&role.member_id).copied(),
+                working_pulse_color(&role.status, palette),
+                palette.online,
+                index,
+            ),
+        );
+        for (task_index, &card) in geometry.task_cards.iter().enumerate() {
+            let task = role.tasks.get(task_index);
+            animate |= paint_connection(
+                ui.painter(),
+                task_connection(geometry.header, card, orientation),
+                origin,
+                Stroke::new(1., palette.line),
+                connection_pulses(
+                    now,
+                    task.and_then(|task| task_return_pulses.get(&task.task_id).copied()),
+                    task.and_then(|task| working_pulse_color(&task.status, palette)),
+                    palette.online,
+                    task_index,
+                ),
+            );
+        }
+    }
+    if animate {
+        ui.ctx().request_repaint();
+    }
+
+    let mut action = None;
+    let manager = chart.manager.translate(origin);
+    if ui.is_rect_visible(manager) {
+        action = paint_manager(ui, manager, org, language);
+    }
+    for (role, geometry) in org.roles.iter().zip(&chart.roles) {
+        if let Some(clicked) = paint_live_role(
+            ui,
+            origin,
+            geometry,
+            role,
+            language,
+            expanded.contains(&role.member_id),
+        ) {
+            action = Some(clicked);
+        }
+    }
+    action
+}
+
+pub(super) fn render_live_org_chart(
+    ui: &mut Ui,
+    org: &LiveTeamOrg,
+    language: Language,
+    orientation: OrgChartOrientation,
+    expanded: &HashSet<String>,
+    return_pulses: &HashMap<String, f64>,
+    task_return_pulses: &HashMap<String, f64>,
+) -> Option<LiveOrgChartAction> {
+    let toggle =
+        orientation_switcher(ui, language, orientation).map(LiveOrgChartAction::SetOrientation);
+    let width = ui.available_width().max(1.);
+    let chart = match orientation {
+        OrgChartOrientation::Horizontal => horizontal_geometry(width, &org.roles, expanded),
+        OrgChartOrientation::Vertical => vertical_geometry(width, &org.roles, expanded),
+    };
+    let paint = |ui: &mut Ui| {
+        paint_chart_canvas(
+            ui,
+            org,
+            language,
+            orientation,
+            &chart,
+            expanded,
+            return_pulses,
+            task_return_pulses,
+        )
+    };
+    let clicked = if chart.size.x > width {
+        ui.scope(|ui| {
+            thin_team_scroll_style(ui);
+            // Leave vertical wheel input available to the containing pane.
+            ui.style_mut().always_scroll_the_only_direction = false;
+            egui::ScrollArea::horizontal()
+                .id_salt("live team org vertical chart")
+                .min_scrolled_width(0.)
+                .scroll_source(SCROLL_SOURCE)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    let action = paint(ui);
+                    ui.add_space(THIN_SCROLL_CLEARANCE);
+                    action
+                })
+                .inner
+        })
+        .inner
+    } else {
+        paint(ui)
+    };
     if org.roles.is_empty() {
         ui.add_space(18.);
         centered(ui, 480., |ui| {
             ui.label(
                 RichText::new(language.text("需求定型并派发后，执行角色与任务将在此动态出现"))
                     .size(12.)
-                    .color(palette.muted),
+                    .color(Palette::of(ui).muted),
             );
         });
-        return action;
     }
-
-    let peer_count = org.roles.len();
-    let gaps = (peer_count - 1) as f32 * ORG_GAP_X;
-    let node_w = ((width - gaps) / peer_count as f32)
-        .clamp(LIVE_ROLE_MIN_W.min(width), LIVE_ROLE_MAX_W);
-    let row_width = peer_count as f32 * node_w + gaps;
-    // Allocate the row for the tallest *column* (header + stacked task cards),
-    // not for a single card, so an expanded role never clips its tail.
-    let max_column_h = org
-        .roles
-        .iter()
-        .map(|role| role_column_height(role, expanded.contains(&role.member_id)))
-        .fold(0.0_f32, f32::max);
-    let stroke = Stroke::new(1.5, palette.line);
-    // One coordinate system for all three path segments. The trunk is painted
-    // here, outside the horizontal ScrollArea; the rail and branches are painted
-    // inside it with the very same numbers so a pulse never jumps at the seam.
-    let rail_y = ui.available_rect_before_wrap().top() + ORG_TRUNK / 2.;
-    let row_top = rail_y - ORG_TRUNK / 2.;
-    // Top midpoint of every role's *main* card, where the branch line and both
-    // pulse directions terminate. Task cards below never move this anchor.
-    let role_top_y = row_top + ORG_TRUNK;
-    // The rail/branch/card geometry lives inside a horizontal ScrollArea, whose
-    // child UI is shifted left by its scroll offset. Read that same state so the
-    // Master-side trunk pulse and the scrolled card share one x coordinate.
-    let scroll_id = ui.make_persistent_id(egui::Id::new("live team org roles"));
-    let scroll_x = egui::containers::scroll_area::State::load(ui.ctx(), scroll_id)
-        .map(|state| state.offset.x)
-        .unwrap_or(0.);
-    let row_left = ui.available_rect_before_wrap().left() - scroll_x;
-    let first_center_x = row_left + (row_width.max(width) - row_width + node_w) * 0.5;
-    let last_center_x = first_center_x + row_width - node_w;
-    let master_cx = manager_rect.center().x;
-    let master_bottom = manager_rect.bottom();
-
-    ui.painter().line_segment(
-        [
-            egui::pos2(master_cx, master_bottom),
-            egui::pos2(master_cx, rail_y),
-        ],
-        stroke,
-    );
-
-    let now = ui.ctx().input(|input| input.time);
-    let motion = motion_allowed(ui.ctx());
-    let mut active_pulse = false;
-    let mut outer_pulses: Vec<(OrgPulsePoint, Color32)> = Vec::new();
-    let mut inner_pulses: Vec<(OrgPulsePoint, Color32)> = Vec::new();
-
-    for (column, role) in org.roles.iter().enumerate() {
-        let x = first_center_x + column as f32 * (node_w + ORG_GAP_X);
-        let path = org_pulse_path(master_cx, master_bottom, rail_y, x, role_top_y);
-        let has_up = return_pulses
-            .get(&role.member_id)
-            .is_some_and(|deadline| *deadline > now);
-        active_pulse |= has_up || matches!(role.status.as_str(), "working" | "reworking");
-        if !motion {
-            continue;
-        }
-
-        // Downward dispatch/work pulse: loops while the role is working.
-        if matches!(role.status.as_str(), "working" | "reworking") {
-            let kind = org_status_kind(&role.status, role.needs_attention);
-            let color = if role.status == "reworking" {
-                palette.warn
-            } else {
-                status_color(kind, palette)
-            };
-            let t = ((now / DOWN_PULSE_CYCLE_SECS) + column as f64 * 0.19) % 1.0;
-            let (point, segment) = org_pulse_sample(&path, t as f32);
-            if segment == 0 {
-                outer_pulses.push((point, color));
-            } else {
-                inner_pulses.push((point, color));
-            }
-        }
-
-        // Upward completion-report pulse: reverse the same path (role → Master)
-        // twice inside its short lifetime.
-        if let Some(phase) = return_pulses
-            .get(&role.member_id)
-            .and_then(|&deadline| org_return_pulse_phase(now, deadline))
-        {
-            let (point, segment) = org_pulse_sample(&path, phase);
-            if segment == 0 {
-                outer_pulses.push((point, palette.online));
-            } else {
-                inner_pulses.push((point, palette.online));
-            }
-        }
-    }
-    for (point, color) in outer_pulses {
-        paint_pulse_dot(&ui.painter(), point, color);
-    }
-
-    let peer_action = egui::ScrollArea::horizontal()
-        .id_salt("live team org roles")
-        .scroll_source(SCROLL_SOURCE)
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            let (_row, _) = ui.allocate_exact_size(
-                vec2(row_width.max(width), ORG_TRUNK + max_column_h),
-                egui::Sense::hover(),
-            );
-            ui.painter().hline(first_center_x..=last_center_x, rail_y, stroke);
-            let mut clicked = None;
-            for (column, role) in org.roles.iter().enumerate() {
-                let x = first_center_x + column as f32 * (node_w + ORG_GAP_X);
-                let is_expanded = expanded.contains(&role.member_id);
-                let column_h = role_column_height(role, is_expanded);
-                let rect = Rect::from_min_size(
-                    egui::pos2(x - node_w * 0.5, role_top_y),
-                    vec2(node_w, column_h),
-                );
-                ui.painter().vline(x, rail_y..=rect.top(), stroke);
-                if ui.is_rect_visible(rect) {
-                    if let Some(node_action) = paint_live_role(
-                        ui,
-                        rect,
-                        role,
-                        language,
-                        is_expanded,
-                        motion.then_some((now, task_return_pulses)),
-                    ) {
-                        clicked = Some(node_action);
-                    }
-                }
-            }
-            for (point, color) in inner_pulses {
-                paint_pulse_dot(&ui.painter(), point, color);
-            }
-            clicked
-        })
-        .inner;
-    if active_pulse && motion {
-        // Only animate while something is actually moving; a settled chart
-        // must not keep the UI loop awake.
-        ui.ctx().request_repaint();
-    }
-    if action.is_none() {
-        action = peer_action;
-    }
-    action
+    toggle.or(clicked)
 }
 
 #[cfg(test)]
@@ -796,45 +1142,6 @@ mod tests {
     #[test]
     fn task_preview_limit_is_three() {
         assert_eq!(TASK_PREVIEW_LIMIT, 3);
-    }
-
-    #[test]
-    fn org_pulse_path_samples_are_continuous_in_both_directions() {
-        // Master bottom (0,100) → rail (0,50) → (200,50) → role top (200,0).
-        let path = org_pulse_path(0., 100., 50., 200., 0.);
-        assert_eq!(path.1, [50., 200., 50.]);
-
-        let start = org_pulse_sample(&path, 0.0);
-        assert_eq!(start.0, OrgPulsePoint { x: 0., y: 100. });
-        assert_eq!(start.1, 0, "t=0 must sit on the vertical trunk");
-
-        let mid = org_pulse_sample(&path, 0.5);
-        assert_eq!(mid.0, OrgPulsePoint { x: 100., y: 50. });
-        assert_eq!(mid.1, 1, "t=0.5 must sit on the horizontal rail");
-
-        let end = org_pulse_sample(&path, 1.0);
-        assert_eq!(end.0, OrgPulsePoint { x: 200., y: 0. });
-        assert_eq!(end.1, 2, "t=1 must sit on the role branch");
-
-        // No jump where the trunk painter hands over to the scroll-area painter.
-        let seam = org_pulse_sample(&path, 50. / 300.);
-        assert_eq!(seam.0, OrgPulsePoint { x: 0., y: 50. });
-        let after_seam = org_pulse_sample(&path, 51. / 300.).0;
-        assert!((after_seam.x - 1.).abs() < 1e-4, "{after_seam:?}");
-        assert!((after_seam.y - 50.).abs() < 1e-4, "{after_seam:?}");
-
-        // Completion reports walk the same path backwards: progress 0 starts at
-        // the role, progress 1 ends at Master.
-        assert_eq!(org_pulse_sample(&path, 1.0).0, OrgPulsePoint { x: 200., y: 0. });
-        assert_eq!(org_pulse_sample(&path, 0.0).0, OrgPulsePoint { x: 0., y: 100. });
-
-        // A role directly beneath Master has a zero-length rail; sampling still
-        // covers the full path without a discontinuity.
-        let aligned = org_pulse_path(0., 100., 50., 0., 0.);
-        assert_eq!(aligned.1, [50., 0., 50.]);
-        assert_eq!(org_pulse_sample(&aligned, 0.5).0, OrgPulsePoint { x: 0., y: 50. });
-        assert_eq!(org_pulse_sample(&aligned, 0.75).0, OrgPulsePoint { x: 0., y: 25. });
-        assert_eq!(org_pulse_sample(&aligned, 1.0).0, OrgPulsePoint { x: 0., y: 0. });
     }
 
     #[test]
@@ -906,7 +1213,8 @@ mod tests {
             (54. ..=60.).contains(&plain),
             "无徽章主卡高度应在 54~60px：{plain}"
         );
-        let plain_content = CARD_PAD_Y + HEADER_INTERACT_H + HEADER_ITEM_SPACING_Y + HEADER_INTERACT_H;
+        let plain_content =
+            CARD_PAD_Y + HEADER_INTERACT_H + HEADER_ITEM_SPACING_Y + HEADER_INTERACT_H;
         assert!(
             plain >= plain_content && plain - plain_content <= 4.,
             "两行内容 {plain_content} 必须完整容纳且上下留白均衡：{plain}"
@@ -988,7 +1296,10 @@ mod tests {
                 + TOGGLE_H
                 + COLUMN_BOTTOM_PAD
         );
-        assert!(expanded > collapsed, "展开后列必须更高：{expanded} <= {collapsed}");
+        assert!(
+            expanded > collapsed,
+            "展开后列必须更高：{expanded} <= {collapsed}"
+        );
         assert_eq!(expanded - collapsed, 2. * (TASK_CARD_H + TASK_CARD_GAP));
 
         let mut badged = five.clone();
@@ -1050,13 +1361,130 @@ mod tests {
     }
 
     #[test]
-    fn pulse_anchor_stays_on_role_header_top_for_any_task_count() {
-        let top = 42.;
-        let path = org_pulse_path(0., 100., 50., 200., top);
-        assert_eq!(org_pulse_sample(&path, 1.).0, OrgPulsePoint { x: 200., y: top });
-        let empty = role_with_tasks(0);
-        let many = role_with_tasks(5);
-        assert_eq!(role_header_height(&empty), role_header_height(&many));
-        assert!(role_column_height(&many, true) > role_column_height(&empty, false));
+    fn bezier_samples_are_equidistant_and_reverse_on_the_same_path() {
+        let curve = sideways_curve(egui::pos2(0., 0.), egui::pos2(65., 100.));
+        let forward = curve.polyline();
+        let reversed = CubicBezier([curve.0[3], curve.0[2], curve.0[1], curve.0[0]]).polyline();
+        assert_eq!(curve.eval(0.), curve.0[0]);
+        assert_eq!(curve.eval(1.), curve.0[3]);
+        assert_eq!(sample_arc_length(&forward, 0.), curve.0[0]);
+        assert_eq!(sample_arc_length(&forward, 1.), curve.0[3]);
+        let mut previous = curve.0[0];
+        let length: f32 = forward
+            .windows(2)
+            .map(|segment| segment[0].distance(segment[1]))
+            .sum();
+        for step in 1..=20 {
+            let fraction = step as f32 / 20.;
+            let point = sample_arc_length(&forward, fraction);
+            assert!(point.distance(sample_arc_length(&reversed, 1. - fraction)) < 0.001);
+            assert!((previous.distance(point) - length / 20.).abs() < 0.15);
+            previous = point;
+        }
+        assert_eq!(sample_arc_length(&[curve.0[0]; 49], 0.5), curve.0[0]);
+    }
+
+    #[test]
+    fn report_pulse_starts_at_the_child_and_expires_after_2_2_seconds() {
+        let deadline = ORG_RETURN_PULSE_SECS;
+        assert_eq!(org_return_pulse_phase(0., deadline), Some(1.));
+        assert_eq!(org_return_pulse_phase(deadline * 0.25, deadline), Some(0.5));
+        assert_eq!(org_return_pulse_phase(deadline * 0.5, deadline), Some(1.));
+        assert_eq!(org_return_pulse_phase(deadline, deadline), None);
+    }
+
+    #[test]
+    fn horizontal_chart_wraps_five_roles_into_centered_rows() {
+        let mut roles = vec![role_with_tasks(5); 5];
+        roles[1].member_id = "expanded".into();
+        let expanded = HashSet::from(["expanded".into()]);
+        let chart = horizontal_geometry(750., &roles, &expanded);
+        let headers: Vec<_> = chart.roles.iter().map(|role| role.header).collect();
+        assert_eq!(chart.manager.center().x, 375.);
+        assert_eq!(headers[0].top(), headers[2].top());
+        assert_eq!(headers[3].top(), headers[4].top());
+        assert_eq!((headers[3].left() + headers[4].right()) * 0.5, 375.);
+        assert!(headers[3].top() > chart.roles[1].toggle.unwrap().bottom());
+        for (index, role) in chart.roles.iter().enumerate() {
+            assert!(Rect::from_min_size(egui::Pos2::ZERO, chart.size).contains_rect(role.header));
+            assert!(
+                role.task_cards
+                    .iter()
+                    .all(|card| card.left() >= role.header.left()
+                        && card.right() <= role.header.right()
+                        && card.top() >= role.header.bottom())
+            );
+            for other in &headers[index + 1..] {
+                assert!(!role.header.intersects(*other));
+            }
+            let curve = manager_connection(&chart, index, OrgChartOrientation::Horizontal);
+            assert_eq!(curve.0[0], chart.manager.center_bottom());
+            assert_eq!(curve.0[3], role.header.center_top());
+            if index >= 3 {
+                let crossing = curve
+                    .polyline()
+                    .into_iter()
+                    .min_by(|a, b| {
+                        (a.y - headers[0].center().y)
+                            .abs()
+                            .total_cmp(&(b.y - headers[0].center().y).abs())
+                    })
+                    .unwrap();
+                assert!(!headers[..3].iter().any(|header| header.contains(crossing)));
+            }
+        }
+        let narrow = horizontal_geometry(160., &roles, &expanded);
+        assert_eq!(narrow.size.x, 160.);
+        assert!(
+            narrow
+                .roles
+                .windows(2)
+                .all(|pair| pair[0].header.bottom() < pair[1].header.top())
+        );
+        let wider = horizontal_geometry(1000., &roles, &expanded);
+        assert_eq!(wider.roles[0].header.top(), wider.roles[2].header.top());
+        assert!(wider.roles[2].header.top() < wider.roles[3].header.top());
+        assert_eq!(wider.roles[3].header.top(), wider.roles[4].header.top());
+    }
+
+    #[test]
+    fn vertical_chart_preserves_three_columns_and_expanded_row_clearance() {
+        let mut roles = vec![role_with_tasks(0), role_with_tasks(8), role_with_tasks(3)];
+        roles[1].member_id = "expanded".into();
+        let collapsed = vertical_geometry(250., &roles, &HashSet::new());
+        let chart = vertical_geometry(250., &roles, &HashSet::from(["expanded".into()]));
+        assert!(chart.size.x > 250.);
+        assert!(chart.manager.left() < chart.roles[0].header.left());
+        assert_eq!(chart.roles[0].task_cards.len(), 1);
+        assert_eq!(collapsed.roles[1].task_cards.len(), 3);
+        assert_eq!(chart.roles[1].task_cards.len(), 8);
+        assert_eq!(
+            chart.roles[2].header.top() - collapsed.roles[2].header.top(),
+            5. * (TASK_CARD_H + TASK_CARD_GAP)
+        );
+        for (index, role) in chart.roles.iter().enumerate() {
+            let task = role.task_cards[0];
+            assert_eq!(role.header.top(), task.top());
+            assert!(role.header.right() < task.left());
+            assert!(task.right() <= chart.size.x);
+            let curve = manager_connection(&chart, index, OrgChartOrientation::Vertical);
+            assert_eq!(curve.0[3], role.header.left_center());
+            assert_eq!(
+                if index == 0 {
+                    curve.0[0].x
+                } else {
+                    curve.0[0].y
+                },
+                if index == 0 {
+                    chart.manager.right()
+                } else {
+                    chart.manager.bottom()
+                }
+            );
+            let curve = task_connection(role.header, task, OrgChartOrientation::Vertical);
+            assert_eq!(curve.0[0], role.header.right_center());
+            assert_eq!(curve.0[3], task.left_center());
+        }
+        assert!(chart.roles[1].toggle.unwrap().bottom() < chart.roles[2].header.top());
     }
 }

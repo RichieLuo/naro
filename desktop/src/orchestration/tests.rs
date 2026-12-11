@@ -340,6 +340,141 @@ fn test_orchestrator(dir: &TempDir) -> Orchestrator {
     .unwrap()
 }
 
+#[cfg(unix)]
+#[test]
+fn reported_worker_publishes_another_revision_after_each_turn_is_saved() {
+    use crate::{
+        engine::Role,
+        service::{Service, Status, with_mock_multi_engine},
+    };
+    use std::time::{Duration, Instant};
+
+    with_mock_multi_engine(
+        "orchestration::tests::reported_worker_publishes_another_revision_after_each_turn_is_saved",
+        |root| {
+            let service = Service::for_cli_test(&root.join("state"));
+            let orch = Orchestrator::open_at(
+                service.clone(),
+                "http://127.0.0.1:9/api/local/orchestration-tools".into(),
+                &root.join("orchestration"),
+            )
+            .unwrap();
+            service.set_orchestrator(orch.downgrade());
+            let mut team = team_fixture("", "History test");
+            team.dispatch_mode = DispatchMode::AutoDispatch;
+            team.members[1].permission_mode = Some("request-approval".into());
+            let team = orch.save_team(team).unwrap();
+            let mut request = team_turn_request(&root.join("source"), &team.id);
+            let coordinator = orch
+                .prepare_coordinator(&mut request, "test-coordinator", None)
+                .unwrap()
+                .unwrap();
+            let start = |title: &str, spec: &str| {
+                orch.call_tool(
+                    &coordinator,
+                    "naro_worker_start",
+                    json!({"title": title, "spec": spec, "member_id": "frontend"}),
+                )
+                .unwrap()
+            };
+            let first = start("Initial task", "Initial work WAIT_APPROVAL");
+            let run_id = first["run_id"].as_str().unwrap();
+            let dispatch_id = first["dispatch_id"].as_str().unwrap();
+            let read_dispatch = || {
+                let snapshot = orch.snapshot(run_id).unwrap().unwrap();
+                let dispatch = snapshot
+                    .dispatches
+                    .into_iter()
+                    .find(|row| row.id == dispatch_id)
+                    .unwrap();
+                (snapshot.run.revision, dispatch)
+            };
+            let conversation = read_dispatch().1.worker_session_id.unwrap();
+            for (index, expected) in ["Initial work", "Rework", "New work"].into_iter().enumerate() {
+                if index == 1 {
+                    orch.call_tool(
+                        &coordinator,
+                        "naro_member_reject",
+                        json!({"dispatch_id": dispatch_id, "feedback": "Rework WAIT_APPROVAL"}),
+                    )
+                    .unwrap();
+                } else if index == 2 {
+                    let next = start("New task", "New work WAIT_APPROVAL");
+                    assert_eq!(next["dispatch_id"].as_str(), Some(dispatch_id));
+                }
+                let (_, dispatch) = read_dispatch();
+                assert_eq!(
+                    dispatch.worker_session_id.as_deref(),
+                    Some(conversation.as_str())
+                );
+                let worker = service
+                    .run(dispatch.worker_run_id.as_deref().unwrap())
+                    .unwrap();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let approval = loop {
+                    let snapshot = worker.snapshot();
+                    assert_eq!(snapshot.status, Status::Running);
+                    if let Some(approval) = snapshot.approval {
+                        break approval.id;
+                    }
+                    assert!(Instant::now() < deadline, "fixture never requested approval");
+                    std::thread::sleep(Duration::from_millis(10));
+                };
+                let worker_token = orch
+                    .0
+                    .tokens
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find_map(|(token, grant)| match grant {
+                        runtime::TokenGrant::Worker { dispatch_id: id, .. } if id == dispatch_id => {
+                            Some(token.clone())
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                orch.call_tool(
+                    &worker_token,
+                    "naro_worker_done",
+                    json!({"outcome": "succeeded", "summary": "Short worker report"}),
+                )
+                .unwrap();
+                let (reported_revision, reported) = read_dispatch();
+                assert_eq!(reported.status, "completed");
+                assert_eq!(worker.snapshot().status, Status::Running);
+                assert_eq!(
+                    service.transcript(&conversation, true).unwrap().messages.len(),
+                    index * 2
+                );
+
+                worker.approve(&approval, true).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    let (revision, finished) = read_dispatch();
+                    if finished.updated_at > reported.updated_at {
+                        assert!(revision > reported_revision);
+                        assert_eq!(finished.status, "completed");
+                        let terminal = worker.snapshot();
+                        assert_eq!(terminal.status, Status::Complete);
+                        let history = service.transcript(&conversation, true).unwrap();
+                        assert_eq!(history.messages.len(), (index + 1) * 2);
+                        assert!(terminal.appears_in(&history, index * 2));
+                        assert_eq!(history.messages[index * 2].role, Role::User);
+                        assert!(history.messages[index * 2].text.contains(expected));
+                        let reply = history.messages.last().unwrap();
+                        assert_eq!(reply.role, Role::Assistant);
+                        assert!(!reply.text.is_empty());
+                        assert!(!reply.work.is_empty());
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "saved turn did not publish a new revision");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        },
+    );
+}
+
 #[test]
 fn orchestrator_fixture_persists_projects_only_in_its_temp_dir() {
     let dir = temp_dir("service-isolation");

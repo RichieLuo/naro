@@ -23,6 +23,9 @@ import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.testTag
@@ -223,6 +226,13 @@ internal fun TeamAlertDot(modifier: Modifier = Modifier) {
     Box(modifier.size(8.dp).background(NaroTheme.colors.warning, CircleShape))
 }
 
+private class TeamChartLink(val curve: TeamCurve) {
+    val path = Path().apply {
+        moveTo(curve.start.x, curve.start.y)
+        cubicTo(curve.control1.x, curve.control1.y, curve.control2.x, curve.control2.y, curve.end.x, curve.end.y)
+    }
+}
+
 @Composable
 internal fun TeamOrgChart(
     state: ChatState, run: TeamRun?, modifier: Modifier, active: Boolean, open: (TeamMemberRoute) -> Unit,
@@ -266,46 +276,41 @@ internal fun TeamOrgChart(
         Box(modifier.verticalScroll(rememberScrollState()).padding(start = 14.dp, end = 14.dp, bottom = 16.dp)) {
             Box(Modifier.fillMaxWidth().onGloballyPositioned { origin = it.positionInRoot() }.drawWithCache {
                 val master = masterBounds?.translate(-origin)
-                val trunk = 14.dp.toPx()
-                val taskInset = 10.dp.toPx()
-                val stroke = 1.5.dp.toPx()
+                val lineStyle = Stroke(width = 1.5.dp.toPx(), cap = StrokeCap.Round)
                 val rolePulseRadius = 3.5.dp.toPx()
                 val taskPulseRadius = 3.dp.toPx()
-                val links = roles.mapNotNull { role ->
-                    val bounds = roleBounds[role.id]?.translate(-origin) ?: return@mapNotNull null
-                    val rolePath = teamRolePath(master ?: return@mapNotNull null, bounds, trunk)
+                val links = roles.mapIndexedNotNull { index, role ->
+                    if (master == null) return@mapIndexedNotNull null
+                    val bounds = roleBounds[role.id]?.translate(-origin) ?: return@mapIndexedNotNull null
+                    val roleLink = TeamChartLink(teamRolePath(master, bounds, index, roles.size))
                     val taskLinks = visibleTasks[role.id].orEmpty().mapNotNull taskLink@{ task ->
                         val end = taskPoints[role.id to task.id]?.minus(origin) ?: return@taskLink null
-                        task to teamTaskPath(bounds, end, taskInset)
+                        task to TeamChartLink(teamTaskPath(bounds, end))
                     }
-                    Triple(role, rolePath, taskLinks)
+                    Triple(role, roleLink, taskLinks)
                 }
                 onDrawBehind {
-                    val now = clock.takeIf { active } ?: 0L
-                    links.firstOrNull()?.second?.let { path ->
-                        drawLine(p.line, path[0], path[1], stroke)
-                        val lastBranch = links.maxBy { it.second[2].y }.second[2]
-                        drawLine(p.line, path[1], lastBranch, stroke)
+                    links.forEach { (_, roleLink, taskLinks) ->
+                        drawPath(roleLink.path, p.line, style = lineStyle)
+                        taskLinks.forEach { (_, link) -> drawPath(link.path, p.line, style = lineStyle) }
                     }
-                    links.forEachIndexed { roleIndex, (role, rolePath, taskLinks) ->
-                        drawLine(p.line, rolePath[2], rolePath[3], stroke)
-                        taskLinks.lastOrNull()?.second?.let { drawLine(p.line, it[0], it[1], stroke) }
-                        taskLinks.forEach { (_, path) -> drawLine(p.line, path[1], path[2], stroke) }
-                        if (now == 0L) return@forEachIndexed
+                    val now = if (active) clock else 0L
+                    if (now == 0L) return@onDrawBehind
 
+                    links.forEachIndexed { roleIndex, (role, roleLink, taskLinks) ->
                         if (role.executing) drawCircle(p.accent, rolePulseRadius,
-                            teamPulsePoint(rolePath, TeamPulseTracker.executionPhase(now, roleIndex)))
+                            teamPulsePoint(roleLink.curve, TeamPulseTracker.executionPhase(now, roleIndex)))
                         TeamPulseTracker.completionPhase(now, deadlines[run?.id to role.id] ?: 0L)?.let { phase ->
-                            drawCircle(p.online, rolePulseRadius, teamPulsePoint(rolePath, phase))
+                            drawCircle(p.online, rolePulseRadius, teamPulsePoint(roleLink.curve, phase))
                         }
-                        taskLinks.forEachIndexed { taskIndex, (task, path) ->
+                        taskLinks.forEachIndexed { taskIndex, (task, link) ->
                             if (task.executing) {
                                 val phase = TeamPulseTracker.executionPhase(now, roleIndex + taskIndex + 1)
                                 val color = if (task.status == "reworking") p.warning else p.accent
-                                drawCircle(color, taskPulseRadius, teamPulsePoint(path, phase))
+                                drawCircle(color, taskPulseRadius, teamPulsePoint(link.curve, phase))
                             }
                             TeamPulseTracker.completionPhase(now, taskDeadlines[run?.id to task.id] ?: 0L)?.let { phase ->
-                                drawCircle(p.online, taskPulseRadius, teamPulsePoint(path, phase))
+                                drawCircle(p.online, taskPulseRadius, teamPulsePoint(link.curve, phase))
                             }
                         }
                     }
@@ -425,29 +430,6 @@ internal fun TeamOrgChart(
             }
         }
     }
-}
-
-internal fun teamRolePath(master: Rect, role: Rect, trunkX: Float): List<Offset> = listOf(
-    master.centerLeft, Offset(trunkX, master.center.y), Offset(trunkX, role.center.y), role.centerLeft,
-)
-
-internal fun teamTaskPath(role: Rect, task: Offset, inset: Float): List<Offset> {
-    val stemX = role.left + inset
-    return listOf(Offset(stemX, role.bottom), Offset(stemX, task.y), task)
-}
-
-internal fun teamPulsePoint(points: List<Offset>, fraction: Float): Offset {
-    var distance = 0f
-    for (index in 1..points.lastIndex) distance += (points[index] - points[index - 1]).getDistance()
-    var remaining = distance * fraction
-    for (index in 1..points.lastIndex) {
-        val from = points[index - 1]
-        val vector = points[index] - from
-        val length = vector.getDistance()
-        if (length > 0f && remaining <= length) return from + vector * (remaining / length)
-        remaining -= length
-    }
-    return points.last()
 }
 
 @Composable

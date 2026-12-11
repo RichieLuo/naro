@@ -295,6 +295,19 @@ try {
   assert.equal(await approval.isVisible(), false);
   assert.equal(await roleCards.count(), 2);
   assert.deepEqual(await roleCards.locator("img").evaluateAll(nodes => nodes.map(node => node.dataset.provider)), ["claude", "codex"]);
+  assert.equal(await page.locator(".team-roles").evaluate(roles => {
+    const chart = roles.parentElement;
+    const originalWidth = chart.style.width;
+    chart.style.width = "720px";
+    const clones = Array.from({length: 3}, () => roles.firstElementChild.cloneNode(true));
+    roles.append(...clones);
+    const boxes = [...roles.children].map(child => child.getBoundingClientRect());
+    const centered = Math.abs((boxes[3].left + boxes[4].right) / 2 - (boxes[0].left + boxes[2].right) / 2) < 2;
+    const wraps = boxes[0].top === boxes[2].top && boxes[3].top > boxes[2].bottom && boxes[3].top === boxes[4].top;
+    clones.forEach(clone => clone.remove());
+    chart.style.width = originalWidth;
+    return centered && wraps;
+  }), true, "Five roles wrap into centered rows of three and two");
   await roleCards.first().getByText("fixture/team").waitFor();
   await roleCards.first().getByText("返工 1 次").waitFor();
   assert.equal(await page.locator(".team-role-link").count(), 2);
@@ -303,9 +316,9 @@ try {
     const master = document.querySelector(".team-master").getBoundingClientRect();
     const chart = document.querySelector(".team-org").getBoundingClientRect();
     const point = path.getPointAtLength(0);
-    return Math.abs(point.x - (master.left + master.width / 2 - chart.left)) < 1
+    return Math.abs(point.x - (master.left + master.width / 2 - chart.left)) < 10
       && Math.abs(point.y - (master.bottom - chart.top)) < 1;
-  }), true, "Wide mode leaves the bottom center of Master");
+  }), true, "Wide mode leaves near the bottom center of Master");
   await page.locator('.team-role-pulse.working[visibility="visible"]').waitFor({state: "attached"});
   await page.locator('.team-pulse.reworking[visibility="visible"]').waitFor({state: "attached"});
   const workingTask = page.locator('.team-task-pulse.working[visibility="visible"]');
@@ -317,6 +330,24 @@ try {
   assert.equal(await page.locator(".team-task").count(), 4);
   assert.equal(await page.locator(".team-task-link").count(), 4);
   await page.locator('.team-task-pulse.reworking[visibility="visible"]').waitFor({state: "attached"});
+  const verticalLayout = page.getByRole("button", {name: "纵向布局"});
+  await verticalLayout.click();
+  assert.equal(await page.evaluate(() => localStorage.getItem("narolink.team-chart-layout")), "vertical");
+  await page.waitForFunction(() => {
+    const role = document.querySelector(".team-role-column > .team-role").getBoundingClientRect();
+    const tasks = document.querySelector(".team-tasks").getBoundingClientRect();
+    const next = document.querySelectorAll(".team-role-column")[1].getBoundingClientRect();
+    return tasks.left > role.right && next.top >= tasks.bottom;
+  });
+  assert.equal(await page.locator(".team-links path").evaluateAll(paths => paths.every(path => /^M [^C]+ C /.test(path.getAttribute("d")))), true);
+  await page.waitForFunction(() => {
+    const path = document.querySelector(".team-task-link");
+    const chart = document.querySelector(".team-org").getBoundingClientRect();
+    const role = document.querySelector(".team-role-column > .team-role").getBoundingClientRect();
+    return Math.abs(path.getPointAtLength(0).x - (role.right - chart.left)) < 1;
+  });
+  await page.getByRole("button", {name: "横向布局"}).click();
+  assert.equal(await page.evaluate(() => localStorage.getItem("narolink.team-chart-layout")), "horizontal");
   await page.getByRole("button", {name: "收起", exact: true}).click();
   assert.equal(await page.locator(".team-task").count(), 3);
 
@@ -381,11 +412,16 @@ try {
   assert.equal(await org.getAttribute("aria-pressed"), "true", "The tab is remembered per conversation");
 
   await page.setViewportSize({width: 390, height: 844});
+  assert.equal(await page.getByRole("button", {name: "横向布局"}).isVisible(), false);
   await page.waitForFunction(() => {
     const [first, second] = [...document.querySelectorAll(".team-role-column")];
     const commands = document.querySelector(".team-role-link")?.getAttribute("d").match(/[A-Z]/g).join("");
-    return second?.getBoundingClientRect().top > first?.getBoundingClientRect().bottom && commands === "MHVH";
+    return second?.getBoundingClientRect().top > first?.getBoundingClientRect().bottom && commands === "MC";
   });
+  assert.equal(await page.locator(".team-links path").evaluateAll(paths => paths.every(path => {
+    const coordinates = path.getAttribute("d").match(/-?\d+(?:\.\d+)?/g).map(Number);
+    return coordinates.every((value, index) => index % 2 !== 0 || value >= 0);
+  })), true, "Narrow curves keep all X coordinates inside the SVG");
   assert.equal(await page.locator(".team-role-link").first().evaluate(path => {
     const chart = document.querySelector(".team-org").getBoundingClientRect();
     const master = document.querySelector(".team-master").getBoundingClientRect();
@@ -394,11 +430,11 @@ try {
     const direction = path.getPointAtLength(5);
     const end = path.getPointAtLength(path.getTotalLength());
     const close = (actual, expected) => Math.abs(actual - expected) < 1;
-    return close(start.x, master.left - chart.left) && close(start.y, master.top + master.height / 2 - chart.top)
-      && direction.x < start.x && close(direction.y, start.y)
+    return close(start.x, master.left - chart.left) && close(start.y, master.bottom - chart.top)
+      && direction.x < start.x
       && close(end.x, role.left - chart.left) && close(end.y, role.top + role.height / 2 - chart.top)
-      && path.getAttribute("d").match(/[A-Z]/g).join("") === "MHVH";
-  }), true, "Narrow mode connects left midpoints with a four-point orthogonal path");
+      && path.getAttribute("d").match(/[A-Z]/g).join("") === "MC";
+  }), true, "Narrow mode connects Master to roles with a cubic curve");
   assert.equal(await page.locator(".team-task-link").first().evaluate(path => {
     const chart = document.querySelector(".team-org").getBoundingClientRect();
     const role = document.querySelector(".team-role-column > .team-role").getBoundingClientRect();
@@ -408,8 +444,8 @@ try {
     const close = (actual, expected) => Math.abs(actual - expected) < 1;
     return close(start.y, role.bottom - chart.top) && start.x < end.x
       && close(end.x, task.left - chart.left) && close(end.y, task.top + task.height / 2 - chart.top)
-      && path.getAttribute("d").match(/[A-Z]/g).join("") === "MVH";
-  }), true, "Task paths run from the role bottom to the task's left midpoint");
+      && path.getAttribute("d").match(/[A-Z]/g).join("") === "MC";
+  }), true, "Task curves run from the role bottom to the task left midpoint");
   function travels(locator, down) {
     return locator.evaluate(async (pulse, down) => {
       const path = document.querySelector(".team-task-link");

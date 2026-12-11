@@ -692,49 +692,84 @@ private func smartTeamMarkdownSummary(_ text: String) -> String {
 }
 
 struct SmartTeamPulsePath: Sendable {
-    let points: [CGPoint]
-    private let lengths: [CGFloat]
-    private let totalLength: CGFloat
+    let start: CGPoint
+    let control1: CGPoint
+    let control2: CGPoint
+    let end: CGPoint
+    private let cumulativeLengths: [CGFloat]
+    private static let subdivisionCount = 64
 
-    init(master: CGRect, role: CGRect, trunkX: CGFloat) {
-        self.init(points: [
-            CGPoint(x: master.minX, y: master.midY),
-            CGPoint(x: trunkX, y: master.midY),
-            CGPoint(x: trunkX, y: role.midY),
-            CGPoint(x: role.minX, y: role.midY),
-        ])
+    init(master: CGRect, role: CGRect, roleIndex: Int, roleCount: Int) {
+        let intervals = CGFloat(max(1, roleCount - 1))
+        let fan = CGFloat(roleIndex) / intervals
+        let stagger = min(intervals * 5, 28, max(0, master.height - 28)) * fan
+        let start = CGPoint(x: master.minX, y: master.maxY - min(14, master.height / 2) - stagger)
+        let end = CGPoint(x: role.minX, y: role.midY)
+        // Later roles use more of the left gutter as they pass the cards above them.
+        let bendX = min(start.x, end.x) * (0.55 - 0.30 * fan)
+        self.init(start: start, control1: CGPoint(x: bendX, y: start.y),
+                  control2: CGPoint(x: bendX, y: end.y), end: end)
     }
 
-    init(role: CGRect, task: CGRect, trunkX: CGFloat) {
-        self.init(points: [
-            CGPoint(x: trunkX, y: role.maxY),
-            CGPoint(x: trunkX, y: task.midY),
-            CGPoint(x: task.minX, y: task.midY),
-        ])
+    init(role: CGRect, task: CGRect) {
+        let inset = task.minX - role.minX
+        let start = CGPoint(x: role.minX + inset * 0.32, y: role.maxY)
+        let end = CGPoint(x: task.minX, y: task.midY)
+        self.init(start: start, control1: CGPoint(x: start.x, y: start.y + (end.y - start.y) * 0.74),
+                  control2: CGPoint(x: end.x - inset * 0.43, y: end.y), end: end)
     }
 
-    private init(points: [CGPoint]) {
-        let lengths: [CGFloat] = zip(points, points.dropFirst()).map { start, end in
-            abs(start.x - end.x) + abs(start.y - end.y)
+    init(start: CGPoint, control1: CGPoint, control2: CGPoint, end: CGPoint) {
+        self.start = start
+        self.control1 = control1
+        self.control2 = control2
+        self.end = end
+
+        // Cache the arc-length approximation before the animation starts.
+        var lengths: [CGFloat] = [0]
+        lengths.reserveCapacity(Self.subdivisionCount + 1)
+        var previous = start
+        var length: CGFloat = 0
+        for index in 1...Self.subdivisionCount {
+            let t = CGFloat(index) / CGFloat(Self.subdivisionCount)
+            let point = Self.evaluate(at: t, start: start, control1: control1, control2: control2, end: end)
+            length += hypot(point.x - previous.x, point.y - previous.y)
+            lengths.append(length)
+            previous = point
         }
-        self.points = points
-        self.lengths = lengths
-        totalLength = lengths.reduce(0, +)
+        cumulativeLengths = lengths
     }
 
     func sample(at progress: Double) -> CGPoint {
-        var distance = CGFloat(min(max(progress, 0), 1)) * totalLength
-        for (index, length) in lengths.enumerated() where length > 0 {
-            if distance <= length {
-                let start = points[index]
-                let end = points[index + 1]
-                let fraction = distance / length
-                return CGPoint(x: start.x + (end.x - start.x) * fraction,
-                               y: start.y + (end.y - start.y) * fraction)
+        guard progress > 0 else { return start }
+        guard progress < 1 else { return end }
+        let distance = CGFloat(progress) * cumulativeLengths[Self.subdivisionCount]
+        guard distance > 0 else { return start }
+
+        var lower = 0
+        var upper = Self.subdivisionCount
+        while upper - lower > 1 {
+            let middle = (lower + upper) / 2
+            if cumulativeLengths[middle] < distance {
+                lower = middle
+            } else {
+                upper = middle
             }
-            distance -= length
         }
-        return points[points.count - 1]
+        let fraction = (distance - cumulativeLengths[lower]) / (cumulativeLengths[upper] - cumulativeLengths[lower])
+        let t = (CGFloat(lower) + fraction) / CGFloat(Self.subdivisionCount)
+        return Self.evaluate(at: t, start: start, control1: control1, control2: control2, end: end)
+    }
+
+    private static func evaluate(at t: CGFloat, start: CGPoint, control1: CGPoint, control2: CGPoint, end: CGPoint) -> CGPoint {
+        let remaining = 1 - t
+        let firstWeight = 3 * remaining * remaining * t
+        let secondWeight = 3 * remaining * t * t
+        let endWeight = t * t * t
+        return CGPoint(
+            x: start.x + firstWeight * (control1.x - start.x) + secondWeight * (control2.x - start.x) + endWeight * (end.x - start.x),
+            y: start.y + firstWeight * (control1.y - start.y) + secondWeight * (control2.y - start.y) + endWeight * (end.y - start.y)
+        )
     }
 
     static func downProgress(at time: TimeInterval, index: Int, period: TimeInterval = 1.4) -> Double {

@@ -1,4 +1,4 @@
-const cacheName = "narolink-shell-v202";
+const cacheName = "narolink-shell-v204";
 const shell = [
   "/",
   "/theme.js",

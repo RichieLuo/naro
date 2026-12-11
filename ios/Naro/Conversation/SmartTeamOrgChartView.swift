@@ -347,11 +347,6 @@ private struct SmartTeamOrgConnections: View {
     let motionEnabled: Bool
     let palette: NaroWorkspacePalette
 
-    private struct Branch {
-        let role: Connection
-        let tasks: [Connection]
-    }
-
     private struct Connection {
         let index: Int
         let path: SmartTeamPulsePath
@@ -363,9 +358,14 @@ private struct SmartTeamOrgConnections: View {
     }
 
     var body: some View {
-        let branches = branches()
-        let lines = lines(for: branches)
-        let connections = branches.flatMap { [$0.role] + $0.tasks }
+        let connections = connections()
+        let lines = Path { path in
+            for connection in connections {
+                let curve = connection.path
+                path.move(to: curve.start)
+                path.addCurve(to: curve.end, control1: curve.control1, control2: curve.control2)
+            }
+        }
         let motionAllowed = motionEnabled && !reduceMotion && scenePhase == .active
         let now = max(Date.now, expiredThrough)
         let returnDeadline = motionAllowed ? connections.compactMap(\.deadline).filter { $0 > now }.max() : nil
@@ -373,7 +373,7 @@ private struct SmartTeamOrgConnections: View {
 
         TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !animating)) { timeline in
             Canvas { context, _ in
-                context.stroke(lines, with: .color(palette.line), style: StrokeStyle(lineWidth: 1.25, lineCap: .round, lineJoin: .round))
+                context.stroke(lines, with: .color(palette.line), style: StrokeStyle(lineWidth: 1.25, lineCap: .round))
                 guard animating else { return }
                 for connection in connections {
                     if connection.isExecuting {
@@ -401,47 +401,31 @@ private struct SmartTeamOrgConnections: View {
         }
     }
 
-    private func branches() -> [Branch] {
+    private func connections() -> [Connection] {
         guard let master = frames[.master] else { return [] }
-        let roleLeading = roles.compactMap { frames[.role($0.id)]?.minX }.min() ?? master.minX
-        let trunkX = min(master.minX, roleLeading) - 18
-        return roles.enumerated().compactMap { index, role in
-            guard let frame = frames[.role(role.id)] else { return nil }
-            let roleConnection = Connection(
-                index: index, path: SmartTeamPulsePath(master: master, role: frame, trunkX: trunkX),
+        var connections: [Connection] = []
+        for (index, role) in roles.enumerated() {
+            guard let frame = frames[.role(role.id)] else { continue }
+            connections.append(Connection(
+                index: index,
+                path: SmartTeamPulsePath(master: master, role: frame, roleIndex: index, roleCount: roles.count),
                 status: role.status, deadline: deadlines[.role(role.id)], period: 1.4
-            )
-            let taskTrunkX = frame.minX + 11
-            var tasks: [Connection] = role.tasks.enumerated().compactMap { taskIndex, task in
-                guard let taskFrame = frames[.task(role.id, task.id)] else { return nil }
-                return Connection(
-                    index: taskIndex, path: SmartTeamPulsePath(role: frame, task: taskFrame, trunkX: taskTrunkX),
+            ))
+            for (taskIndex, task) in role.tasks.enumerated() {
+                guard let taskFrame = frames[.task(role.id, task.id)] else { continue }
+                connections.append(Connection(
+                    index: taskIndex, path: SmartTeamPulsePath(role: frame, task: taskFrame),
                     status: task.status, deadline: deadlines[.task(task.id)], period: 1.3
-                )
+                ))
             }
             if let placeholder = frames[.placeholder(role.id)] {
-                tasks.append(Connection(index: 0, path: SmartTeamPulsePath(role: frame, task: placeholder, trunkX: taskTrunkX),
-                                        status: "", deadline: nil, period: 1.3))
-            }
-            return Branch(role: roleConnection, tasks: tasks)
-        }
-    }
-
-    private func lines(for branches: [Branch]) -> Path {
-        var lines = Path()
-        if let last = branches.last {
-            lines.addLines(Array(last.role.path.points.dropLast()))
-        }
-        for branch in branches {
-            lines.addLines(Array(branch.role.path.points.suffix(2)))
-            if let last = branch.tasks.last {
-                lines.addLines(Array(last.path.points.dropLast()))
-            }
-            for task in branch.tasks {
-                lines.addLines(Array(task.path.points.suffix(2)))
+                connections.append(Connection(
+                    index: 0, path: SmartTeamPulsePath(role: frame, task: placeholder),
+                    status: "", deadline: nil, period: 1.3
+                ))
             }
         }
-        return lines
+        return connections
     }
 
     private func drawPulse(at point: CGPoint, color: Color, in context: GraphicsContext) {

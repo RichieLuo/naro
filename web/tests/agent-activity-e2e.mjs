@@ -120,9 +120,15 @@ async function capture(page, name) {
   if (screenshots) await page.screenshot({path: path.join(screenshots, `${name}.png`), animations: "disabled"});
 }
 
-async function checkLongWorkPanel(page, panel, name) {
+async function checkLongWorkPanel(page, panel, name, {borderVisible = true} = {}) {
   const summary = panel.locator("summary");
-  assert.equal(await summary.evaluate(node => getComputedStyle(node).borderTopWidth), "1px");
+  const {borderTopWidth, borderTopColor, backgroundColor} = await summary.evaluate(node => {
+    const {borderTopWidth, borderTopColor, backgroundColor} = getComputedStyle(node);
+    return {borderTopWidth, borderTopColor, backgroundColor};
+  });
+  const transparent = "rgba(0, 0, 0, 0)";
+  assert.equal(parseFloat(borderTopWidth) > 0 && borderTopColor !== transparent, borderVisible, "work header outline visibility");
+  if (!borderVisible) assert.equal(backgroundColor, transparent, "mobile running work header has no capsule fill");
   assert.equal(await panel.evaluate(node => node.open), false);
   await summary.click();
   const list = panel.locator(".turn-steps");
@@ -240,7 +246,7 @@ try {
         const liveWork = page.locator("#live .turn-work");
         await liveWork.locator("summary").getByText("正在运行命令", {exact: true}).waitFor();
         await liveWork.locator("summary").getByText("2 项", {exact: true}).waitFor();
-        await checkLongWorkPanel(page, liveWork, `${name}-${width}-long-work`);
+        await checkLongWorkPanel(page, liveWork, `${name}-${width}-long-work`, {borderVisible: width > 740});
         assert.equal(await page.locator("#agent-count").textContent(), "3 个智能体", "agents with the same id in follow-ups count once");
         const toggle = page.locator("#agent-toggle");
         const capsule = await toggle.evaluate(async button => {

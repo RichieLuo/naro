@@ -1995,21 +1995,26 @@ impl Orchestrator {
                     if let Some(status) = new_status {
                         d.status = status;
                     }
-                    d.updated_at = now_unix();
+                    if snap.status == Status::Running && d.is_live() {
+                        d.updated_at = d.updated_at.max(now_unix());
+                    }
                     let _ = store.upsert_dispatch(&d);
-                    let _ = store.bump_run_revision(&d.run_id);
+                    if snap.status == Status::Running {
+                        let _ = store.bump_run_revision(&d.run_id);
+                    }
 
                     prev_reply = combined_reply;
                     prev_draft = snap.draft.clone();
                     prev_steps_len = snap.work.steps.len();
                 }
             }
-            self.0.changed.notify_all();
-
             if snap.status != Status::Running {
+                // Service publishes terminal status after attempting to commit the turn.
+                // Publish the final dispatch revision here, even after an explicit report.
                 self.handle_worker_turn_exit(&dispatch_id, &snap);
                 break;
             }
+            self.0.changed.notify_all();
 
             if let Some(ref rt) = rt {
                 let _ = rt.block_on(async {
@@ -2037,7 +2042,9 @@ impl Orchestrator {
             let run_id = d.run_id.clone();
             d.approval = None;
             d.question = None;
-            d.updated_at = now_unix();
+            // A worker can report and exit in the same second. Make the
+            // history-ready update distinct from the earlier report.
+            d.updated_at = now_unix().max(d.updated_at.saturating_add(1));
 
             // Already settled explicitly via naro_worker_done, or waiting for coordinator's naro_reply.
             if matches!(

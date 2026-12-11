@@ -1176,7 +1176,7 @@ fn orchestration_worker_persists_and_resumes_member_conversation() {
 }
 
 #[cfg(unix)]
-fn with_mock_multi_engine(test: &str, check: fn(&Path)) {
+pub(crate) fn with_mock_multi_engine(test: &str, check: fn(&Path)) {
     const PROBE: &str = "NAROLINK_MULTI_ENGINE_TEST_ROOT";
     if let Ok(root) = std::env::var(PROBE) {
         check(Path::new(&root));

@@ -434,25 +434,54 @@ struct SmartTeamTypesTests {
         }
         let masterFrame = CGRect(x: 38, y: 10, width: 100, height: 40)
         let roleFrame = CGRect(x: 38, y: 80, width: 100, height: 40)
-        let master = CGPoint(x: 38, y: 30)
-        let role = CGPoint(x: 38, y: 100)
-        let path = SmartTeamPulsePath(master: masterFrame, role: roleFrame, trunkX: 20)
-        precondition(path.points == [master, CGPoint(x: 20, y: 30), CGPoint(x: 20, y: 100), role])
-        precondition(matches(path.sample(at: 0), master))
-        precondition(matches(path.sample(at: 18.0 / 106), CGPoint(x: 20, y: 30)))
-        precondition(matches(path.sample(at: 0.5), CGPoint(x: 20, y: 65)))
-        precondition(matches(path.sample(at: 88.0 / 106), CGPoint(x: 20, y: 100)))
-        precondition(matches(path.sample(at: 1), role))
-        precondition(matches(path.sample(at: -1), master) && matches(path.sample(at: 2), role))
-        let collapsed = SmartTeamPulsePath(master: masterFrame, role: masterFrame, trunkX: master.x)
-        precondition(matches(collapsed.sample(at: 0.5), master))
+        let path = SmartTeamPulsePath(master: masterFrame, role: roleFrame, roleIndex: 0, roleCount: 2)
+        let laterRole = roleFrame.offsetBy(dx: 0, dy: 760)
+        let laterPath = SmartTeamPulsePath(master: masterFrame, role: laterRole, roleIndex: 1, roleCount: 2)
+        precondition(path.start == CGPoint(x: 38, y: 36) && path.end == CGPoint(x: 38, y: 100))
+        precondition(laterPath.start.x == path.start.x && laterPath.start.y == path.start.y - 5)
+        precondition(laterPath.end == CGPoint(x: laterRole.minX, y: laterRole.midY))
+        precondition(laterPath.control1.x < path.control1.x)
+        for curve in [path, laterPath] {
+            precondition(curve.control1.y == curve.start.y && curve.control2.y == curve.end.y)
+            precondition(curve.control1.x > 0 && curve.control1.x < curve.start.x)
+            precondition(curve.control2.x > 0 && curve.control2.x < curve.end.x)
+        }
+        // Equal control x values and horizontal endpoint tangents make this cubic symmetric.
+        let midpoint = CGPoint(x: path.start.x * 0.25 + path.control1.x * 0.75, y: 68)
+        precondition(matches(path.sample(at: 0.5), midpoint))
+        precondition(path.sample(at: -1) == path.start && path.sample(at: 2) == path.end)
+        let collapsed = SmartTeamPulsePath(start: path.start, control1: path.start, control2: path.start, end: path.start)
+        precondition(collapsed.sample(at: 0.5) == path.start)
 
-        let taskPath = SmartTeamPulsePath(role: roleFrame, task: CGRect(x: 62, y: 128, width: 76, height: 44), trunkX: 49)
-        let taskStart = CGPoint(x: 49, y: 120)
-        let taskEnd = CGPoint(x: 62, y: 150)
-        precondition(taskPath.points == [taskStart, CGPoint(x: 49, y: 150), taskEnd])
-        precondition(matches(taskPath.sample(at: 30.0 / 43), CGPoint(x: 49, y: 150)))
-        precondition(matches(taskPath.sample(at: 1), taskEnd))
+        let taskFrame = CGRect(x: 62, y: 128, width: 76, height: 44)
+        let taskPath = SmartTeamPulsePath(role: roleFrame, task: taskFrame)
+        let furtherTask = taskFrame.offsetBy(dx: 0, dy: 320)
+        let furtherTaskPath = SmartTeamPulsePath(role: roleFrame, task: furtherTask)
+        for (curve, target) in [(taskPath, taskFrame), (furtherTaskPath, furtherTask)] {
+            precondition(curve.start.y == roleFrame.maxY)
+            precondition(curve.start.x > roleFrame.minX && curve.start.x < target.minX)
+            precondition(curve.end == CGPoint(x: target.minX, y: target.midY))
+            precondition(curve.control1.x == curve.start.x && curve.control1.y > curve.start.y)
+            precondition(curve.control2.x > roleFrame.minX && curve.control2.x < target.minX)
+            precondition(curve.control2.y == curve.end.y)
+        }
+
+        for curve in [path, laterPath, taskPath, furtherTaskPath] {
+            precondition(curve.sample(at: 0) == curve.start && curve.sample(at: 1) == curve.end)
+            // Measure equal progress intervals with smaller chords to account for curvature.
+            var previous = curve.start
+            let distances: [CGFloat] = (0..<12).map { interval in
+                var distance: CGFloat = 0
+                for step in 1...16 {
+                    let point = curve.sample(at: Double(interval * 16 + step) / 192)
+                    distance += hypot(point.x - previous.x, point.y - previous.y)
+                    previous = point
+                }
+                return distance
+            }
+            let average = distances.reduce(0, +) / CGFloat(distances.count)
+            precondition(average > 0 && distances.allSatisfy { abs($0 - average) < average * 0.01 })
+        }
 
         precondition(SmartTeamPulsePath.downProgress(at: 0, index: 0) == 0)
         precondition(SmartTeamPulsePath.downProgress(at: 0, index: 1) == 0.19)
@@ -466,10 +495,15 @@ struct SmartTeamTypesTests {
         func reverse(at elapsed: TimeInterval) -> Double {
             SmartTeamPulsePath.returnProgress(at: started.addingTimeInterval(elapsed), deadline: deadline) ?? -1
         }
-        precondition(matches(path.sample(at: reverse(at: 0)), role))
-        precondition(matches(taskPath.sample(at: reverse(at: 0)), taskEnd))
-        precondition(matches(taskPath.sample(at: reverse(at: 1.1)), taskEnd))
-        precondition(taskPath.sample(at: reverse(at: 2.19)).y < taskStart.y + 1)
+        for (curve, period) in [(path, 1.4), (taskPath, 1.3)] {
+            precondition(curve.sample(at: reverse(at: 0)) == curve.end)
+            precondition(curve.sample(at: reverse(at: 1.1)) == curve.end)
+            precondition(curve.sample(at: reverse(at: 2.19)).y < curve.start.y + 1)
+            for fraction in [0.25, 0.5, 0.75] {
+                let forward = SmartTeamPulsePath.downProgress(at: fraction * period, index: 0, period: period)
+                precondition(matches(curve.sample(at: forward), curve.sample(at: reverse(at: (1 - fraction) * 1.1))))
+            }
+        }
         precondition(abs(reverse(at: 0.55) - 0.5) < 1e-8)
         precondition(reverse(at: 1.09) < 0.02)
         precondition(abs(reverse(at: 1.1) - 1) < 1e-8)

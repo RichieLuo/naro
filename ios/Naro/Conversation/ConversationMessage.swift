@@ -863,7 +863,11 @@ private struct WorkStepsPanel<Content: View>: View {
                 .foregroundStyle(running ? palette.ink : palette.muted)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
-                .overlay(Capsule().stroke(palette.line, lineWidth: 1))
+                .overlay {
+                    if !running {
+                        Capsule().stroke(palette.line, lineWidth: 1)
+                    }
+                }
                 .frame(minHeight: 36)
                 .contentShape(Rectangle())
             }

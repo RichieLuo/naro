@@ -6,6 +6,8 @@ pub(crate) mod task_share;
 mod store;
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, unix))]
+pub(crate) use tests::with_mock_multi_engine;
 mod workspace;
 
 pub use importer::{CliImportCandidate, CliImportReport, CliImportScanResult};
@@ -696,7 +698,7 @@ impl Service {
     }
 
     #[cfg(test)]
-    fn for_cli_test(state_dir: &Path) -> Self {
+    pub(crate) fn for_cli_test(state_dir: &Path) -> Self {
         Self(Arc::new(Shared {
             test_state_dir: Some(state_dir.to_owned()),
             test_cli_enabled: true,
@@ -2662,6 +2664,8 @@ impl Service {
             };
             persisted_segments += segments_to_persist.len();
 
+            // Commit conversation turns before either finish path below publishes
+            // terminal status to the worker monitor and desktop history readers.
             if let Some(conv_id) = &ctx.conversation_id {
                 let status = if cancelled {
                     "stopped"

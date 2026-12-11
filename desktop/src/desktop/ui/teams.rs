@@ -1,6 +1,9 @@
 //! Full-page Naro smart-team management view. Matches the Scheduler page layout
 //! (left team sidebar + centered card-based detail/editor panel).
 
+use super::live_org_chart::{
+    HorizontalCardGeometry, horizontal_card_geometry, horizontal_manager_curve,
+};
 use super::model_picker::{ModelPicker, ModelPickerChange, ModelPickerMode};
 use super::settings::{
     settings_danger_button, settings_divider, settings_input, settings_primary_button,
@@ -1227,12 +1230,20 @@ fn team_sidebar_item(
 }
 
 const ORG_NODE_W: f32 = 176.;
-pub(super) const ORG_MANAGER_W: f32 = 232.;
-pub(super) const ORG_MANAGER_H: f32 = 100.;
-pub(super) const ORG_NODE_MIN_W: f32 = 144.;
-pub(super) const ORG_NODE_H: f32 = 92.;
-pub(super) const ORG_GAP_X: f32 = 12.;
-pub(super) const ORG_TRUNK: f32 = 28.;
+const ORG_MANAGER_W: f32 = 232.;
+const ORG_MANAGER_H: f32 = 100.;
+const ORG_NODE_MIN_W: f32 = 144.;
+const ORG_NODE_H: f32 = 92.;
+
+fn org_chart_geometry(width: f32, member_count: usize) -> HorizontalCardGeometry {
+    horizontal_card_geometry(
+        width,
+        vec2(ORG_MANAGER_W, ORG_MANAGER_H),
+        egui::Rangef::new(ORG_NODE_MIN_W, ORG_NODE_W),
+        member_count,
+        |_| (ORG_NODE_H, ORG_NODE_H),
+    )
+}
 
 /// A short, single-line summary of a role's model/effort/permission for the
 /// compact org-chart cards. Values are always derived from the current draft.
@@ -1300,12 +1311,15 @@ fn render_org_chart(
         .unwrap_or(0);
     let manager = members.get(manager_index)?;
     let width = ui.available_width().max(1.);
-    let (manager_row, _) =
-        ui.allocate_exact_size(vec2(width, ORG_MANAGER_H), egui::Sense::hover());
-    let manager_rect = Rect::from_center_size(
-        manager_row.center(),
-        vec2(ORG_MANAGER_W.min(width), ORG_MANAGER_H),
-    );
+    let chart = org_chart_geometry(width, members.len() - 1);
+    let (canvas, _) = ui.allocate_exact_size(chart.size, egui::Sense::hover());
+    let origin = canvas.min.to_vec2();
+    let manager_rect = chart.manager.translate(origin);
+    let stroke = Stroke::new(1.5, palette.line);
+    for &card in &chart.cards {
+        horizontal_manager_curve(width, chart.manager, card, chart.cards.iter().copied())
+            .paint(ui.painter(), origin, stroke);
+    }
 
     let manager_clicked = {
         let catalog = model_catalogs
@@ -1377,64 +1391,23 @@ fn render_org_chart(
             .then_some(manager_index)
     };
 
-    let peer_count = members.len() - 1;
-    if peer_count == 0 {
-        return manager_clicked;
-    }
-
-    let gaps = (peer_count - 1) as f32 * ORG_GAP_X;
-    let node_w = ((width - gaps) / peer_count as f32).clamp(ORG_NODE_MIN_W.min(width), ORG_NODE_W);
-    let row_width = peer_count as f32 * node_w + gaps;
-    let stroke = Stroke::new(1.5, palette.line);
-    let rail_y = ui.available_rect_before_wrap().top() + ORG_TRUNK / 2.;
-    ui.painter().line_segment(
-        [
-            manager_rect.center_bottom(),
-            egui::pos2(manager_rect.center().x, rail_y),
-        ],
-        stroke,
-    );
-
-    // Every peer connects to the same rail. Only the peer row moves when it scrolls.
-    let peer_clicked = egui::ScrollArea::horizontal()
-        .id_salt("team role peers")
-        .scroll_source(SCROLL_SOURCE)
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            let (row, _) = ui.allocate_exact_size(
-                vec2(row_width.max(width), ORG_TRUNK + ORG_NODE_H),
-                egui::Sense::hover(),
-            );
-            let first_center_x = row.center().x - (row_width - node_w) * 0.5;
-            let last_center_x = first_center_x + row_width - node_w;
-            ui.painter().hline(first_center_x..=last_center_x, rail_y, stroke);
-
-            let mut clicked = None;
-            for (column, (index, member)) in members
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| *index != manager_index)
-                .enumerate()
-            {
-                let x = first_center_x + column as f32 * (node_w + ORG_GAP_X);
-                let rect = Rect::from_min_size(
-                    egui::pos2(x - node_w * 0.5, row.top() + ORG_TRUNK),
-                    vec2(node_w, ORG_NODE_H),
-                );
-                ui.painter().vline(x, rail_y..=rect.top(), stroke);
-                if ui.is_rect_visible(rect) {
-                    let catalog = model_catalogs
-                        .entry(scope, member.provider)
-                        .and_then(|entry| entry.catalog.as_ref());
-                    if render_org_member(ui, rect, index, member, catalog, language) {
-                        clicked = Some(index);
-                    }
-                }
+    let mut clicked = manager_clicked;
+    let peers = members
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != manager_index);
+    for ((index, member), card) in peers.zip(chart.cards) {
+        let rect = card.translate(origin);
+        if ui.is_rect_visible(rect) {
+            let catalog = model_catalogs
+                .entry(scope, member.provider)
+                .and_then(|entry| entry.catalog.as_ref());
+            if render_org_member(ui, rect, index, member, catalog, language) {
+                clicked = Some(index);
             }
-            clicked
-        })
-        .inner;
-    manager_clicked.or(peer_clicked)
+        }
+    }
+    clicked
 }
 
 fn render_org_member(
@@ -3135,7 +3108,53 @@ mod tests {
     }
 
     #[test]
-    fn org_chart_aligns_software_team_peers_and_keeps_them_editable_when_scrolled() {
+    fn org_chart_geometry_balances_rows_and_anchors_each_curve() {
+        for (width, member_count, expected_rows) in [
+            (COLUMN, 3, &[3][..]),
+            (COLUMN, 5, &[3, 2][..]),
+            (180., 3, &[1, 1, 1][..]),
+        ] {
+            let chart = org_chart_geometry(width, member_count);
+            let bounds = Rect::from_min_size(egui::Pos2::ZERO, chart.size);
+            assert_eq!(chart.manager.center_top(), egui::pos2(width * 0.5, 0.));
+            assert_eq!(chart.manager.height(), ORG_MANAGER_H);
+            if width >= ORG_MANAGER_W + 20. {
+                assert_eq!(chart.manager.width(), ORG_MANAGER_W);
+            }
+            assert!(bounds.contains_rect(chart.manager));
+            let mut remaining = chart.cards.as_slice();
+            let mut bottom = chart.manager.bottom();
+            for &count in expected_rows {
+                let (row, rest) = remaining.split_at(count);
+                let first = row.first().unwrap();
+                let last = row.last().unwrap();
+                assert!(first.top() > bottom);
+                assert!(((first.left() + last.right()) * 0.5 - width * 0.5).abs() < 0.001);
+                assert!(row.iter().all(|card| {
+                    card.top() == first.top()
+                        && card.height() == ORG_NODE_H
+                        && bounds.contains_rect(*card)
+                }));
+                assert!(row.windows(2).all(|pair| pair[0].right() < pair[1].left()));
+                remaining = rest;
+                bottom = first.bottom();
+            }
+            assert!(remaining.is_empty());
+            for &card in &chart.cards {
+                let curve = horizontal_manager_curve(
+                    width,
+                    chart.manager,
+                    card,
+                    chart.cards.iter().copied(),
+                );
+                assert_eq!(curve.eval(0.), chart.manager.center_bottom());
+                assert_eq!(curve.eval(1.), card.center_top());
+            }
+        }
+    }
+
+    #[test]
+    fn org_chart_wraps_software_team_peers_and_keeps_them_editable() {
         let ctx = egui::Context::default();
         setup(&ctx);
         Language::Chinese.apply(&ctx);
@@ -3197,7 +3216,14 @@ mod tests {
         let narrow = draw(&mut state, narrow_width, Vec::new());
         let manager = visible_text_rect(&narrow, "原组长").unwrap();
         let frontend = visible_text_rect(&narrow, "前端").unwrap();
-        assert!(visible_text_rect(&narrow, "美工").is_none());
+        assert!(visible_text_rect(&narrow, "+ 添加成员").is_some());
+
+        let _ = draw(&mut state, narrow_width, click(manager.center()));
+        assert_eq!(state.editing_member, Some(0));
+        state.close_member_editor();
+        let _ = draw(&mut state, narrow_width, Vec::new());
+        // Wrapped rows below the viewport are reachable via the settings page's
+        // vertical scrollbar, even when the preview is only two cards wide.
         let _ = draw(
             &mut state,
             narrow_width,
@@ -3205,18 +3231,17 @@ mod tests {
                 egui::Event::PointerMoved(frontend.center()),
                 egui::Event::MouseWheel {
                     unit: egui::MouseWheelUnit::Point,
-                    delta: vec2(-4096., 0.),
+                    delta: vec2(0., -600.),
                     modifiers: egui::Modifiers::NONE,
                 },
             ],
         );
+        for _ in 0..8 {
+            let _ = draw(&mut state, narrow_width, Vec::new());
+        }
         let scrolled = draw(&mut state, narrow_width, Vec::new());
         let designer = visible_text_rect(&scrolled, "美工").unwrap();
-        assert_eq!(visible_text_rect(&scrolled, "原组长"), Some(manager));
-        assert!((designer.top() - frontend.top()).abs() < 1.);
-        assert!(visible_text_rect(&scrolled, "前端").is_none());
-        assert!(visible_text_rect(&scrolled, "+ 添加成员").is_some());
-
+        assert!(designer.top() > visible_text_rect(&scrolled, "前端").unwrap().bottom());
         let _ = draw(&mut state, narrow_width, click(designer.center()));
         let index = state.editing_member.unwrap();
         assert_eq!(state.form.members[index].id, "designer");

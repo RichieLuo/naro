@@ -233,7 +233,11 @@ enum Update {
     Snapshot(u64, String, Result<Option<Snapshot>, String>),
     OutgoingSnapshot(u64, String, Result<Option<Snapshot>, String>),
     TeamSnapshot(String, String, Result<Option<Snapshot>, String>),
-    TeamTranscript(String, Result<Option<Transcript>, String>),
+    TeamTranscript(
+        String,
+        uuid::Uuid,
+        Result<team_workspace::TeamTranscriptRead, String>,
+    ),
     MemberSubmitted(
         String,
         Result<Option<RunSummary>, (SendFailure, ComposerDraft)>,
