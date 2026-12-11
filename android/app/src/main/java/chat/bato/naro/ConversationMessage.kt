@@ -438,14 +438,13 @@ private fun ChatWorkSteps(
     var expanded by rememberSaveable { mutableStateOf(false) }
     val p = NaroTheme.colors
     val pill = RoundedCornerShape(50)
-    val outline = if (running == null) Modifier.clip(pill).border(1.dp, p.line, pill) else Modifier
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Box(
             Modifier.heightIn(min = 44.dp).clickable(role = Role.Button) { expanded = !expanded },
             contentAlignment = Alignment.CenterStart,
         ) {
             Row(
-                outline.padding(horizontal = 10.dp, vertical = 5.dp),
+                Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {

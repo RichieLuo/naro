@@ -1089,8 +1089,8 @@ img.provider-logo { width: 14px; height: 14px; }
 .turn-work summary, .turn-plan summary, .turn-changes summary, .file-change summary { cursor: pointer; }
 .turn-work > summary {
   display: flex; align-items: center; gap: .42rem; list-style: none; user-select: none;
-  padding: .3rem .65rem .3rem .5rem; border: 1px solid var(--line); border-radius: 999px;
-  background: var(--canvas); transition: color var(--t-fast) var(--ease-out), background var(--t-fast) var(--ease-out), border-color var(--t-fast) var(--ease-out);
+  padding: .3rem .65rem .3rem .5rem; border-radius: 999px;
+  background: var(--canvas); transition: color var(--t-fast) var(--ease-out), background var(--t-fast) var(--ease-out);
 }
 .turn-work > summary::-webkit-details-marker { display: none; }
 .turn-work > summary::before {
@@ -1099,13 +1099,13 @@ img.provider-logo { width: 14px; height: 14px; }
   transform: translateY(-.1rem) rotate(-45deg); transition: transform var(--t-fast) var(--ease-out);
 }
 .turn-work[open] > summary::before { transform: translateY(-.14rem) rotate(45deg); }
-.turn-work > summary:hover { background: var(--soft); border-color: var(--tint-line); }
+.turn-work > summary:hover { background: var(--soft); }
 .turn-work > summary .work-label { font-weight: 600; }
 .turn-work > summary .work-count {
   margin: 0; padding: .02rem .45rem; border-radius: 999px; background: var(--soft); color: var(--muted);
   font-size: .72rem; font-variant-numeric: tabular-nums;
 }
-.turn-work[data-state="running"] > summary { color: var(--ink); border-color: var(--tint-line); }
+.turn-work[data-state="running"] > summary { color: var(--ink); }
 .turn-work[data-state="running"] > summary::before {
   width: .8rem; height: .8rem; margin-inline: .05rem; border: 1.5px solid var(--tint-line);
   border-top-color: var(--accent); border-radius: 50%; transform: none; animation: running-spin .85s linear infinite;
@@ -1949,7 +1949,7 @@ code.step-text { font-size: .78rem; }
   .message.user { max-width: 87%; }
   .message-copy, .work-scroll-to-bottom { width: 44px; min-height: 44px; }
   .turn-work > summary { min-height: 44px; }
-  .turn-work[data-state="running"] > summary { border-color: transparent; background: transparent; }
+  .turn-work[data-state="running"] > summary { background: transparent; }
   .composer-wrap { padding-inline: max(.68rem, env(safe-area-inset-left)) max(.68rem, env(safe-area-inset-right)); }
   .composer { padding: .375rem .5rem .5rem; }
   .image-button, .model-trigger, .permission-trigger, .speed-toggle, .queue-actions button, .draft-switch { min-height: 44px; }
