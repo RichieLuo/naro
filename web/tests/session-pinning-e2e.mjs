@@ -15,7 +15,7 @@ const ordinary = {id: "ordinary", title: "Recent ordinary conversation", updated
 const active = {id: "active", title: "Pinned running conversation " + "long title ".repeat(12), updated_at: 20, pinned: true};
 const idle = {id: "idle", title: "Pinned idle conversation", updated_at: 10, pinned: true};
 let conversations;
-let pinRequests = 0;
+let pinRequests, activityRevision, pinGate, pinResponseGate, rejectPin;
 const run = {id: "active-run", conversation_id: active.id, project_id: "pinned", provider: "codex", title: active.title};
 const labels = {
   "zh-CN": {pinned: "已置顶", unpin: "取消置顶", pin: "置顶会话", running: "正在运行", unread: "未读回复"},
@@ -27,15 +27,31 @@ const server = createServer(async (req, res) => {
   const pathname = new URL(req.url, "http://localhost").pathname;
   if (pathname.startsWith("/api/")) {
     if (req.method === "PATCH" && /^\/api\/(projects|conversations)\//.test(pathname)) {
-      pinRequests += 1;
-      res.writeHead(405).end();
+      const [, , kind, id] = pathname.split("/");
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      const {pinned} = JSON.parse(body);
+      pinRequests.push([id, pinned]);
+      await pinGate;
+      res.setHeader("Content-Type", "application/json");
+      if (rejectPin) {
+        rejectPin = false;
+        res.writeHead(500).end(JSON.stringify({error: "Could not save fixture pin"}));
+        return;
+      }
+      const row = (kind === "projects" ? projects : conversations).find(row => row.id === id);
+      row.pinned = pinned;
+      activityRevision++;
+      const saved = JSON.stringify(row);
+      await pinResponseGate;
+      res.end(saved);
       return;
     }
     const selected = conversations.find(row => pathname === `/api/conversations/${row.id}`);
     const data = {
       "/api/access": {paired: true, online: true, name: "Test host"},
       "/api/workspace": {projects, conversations},
-      "/api/activity": {running: [run], finished: [], attention: [{provider: "codex", conversation_id: active.id,
+      "/api/activity": {running: [run], finished: [], title_revision: activityRevision, attention: [{provider: "codex", conversation_id: active.id,
         run_id: run.id, title: active.title, unread_reply: "previous-run"}]},
     };
     res.setHeader("Content-Type", "application/json");
@@ -64,11 +80,20 @@ try {
     try {
       for (const width of [390, 1280]) {
         for (const [locale, text] of Object.entries(labels)) {
-          conversations = [ordinary, active, idle].map(session => ({...session, project_id: "pinned", cwd: "/pinned", last_provider: "codex"}));
+          projects[1].pinned = false;
+          conversations = [ordinary, active, idle].map(session => ({...session, pinned: session.id === active.id,
+            project_id: "pinned", cwd: "/pinned", last_provider: "codex"}));
+          pinRequests = [];
+          activityRevision = 0;
+          pinGate = pinResponseGate = undefined;
+          rejectPin = false;
           const page = await browser.newPage({viewport: {width, height: 844}, serviceWorkers: "block"});
           const errors = [];
           page.on("pageerror", error => errors.push(error.message));
-          await page.addInitScript(locale => localStorage.setItem("narolink.language", locale), locale);
+          await page.addInitScript(locale => {
+            localStorage.setItem("narolink.language", locale);
+            localStorage.setItem("narolink.sidebar-pins:v1:/:conversations", '["ordinary"]');
+          }, locale);
           await page.goto(origin);
           await page.waitForFunction(locale => document.documentElement.lang === locale, locale);
           if (width === 390) await page.locator("#open-drawer").click();
@@ -79,20 +104,30 @@ try {
           assert.deepEqual(await page.locator(".project-heading strong").allTextContents(), ["Other project", "Pinned project"]);
           if ((await heading.getAttribute("aria-expanded")) === "false") await heading.click();
           await rows.nth(2).waitFor();
-          assert.deepEqual(await rows.locator(".session-title").allTextContents(), [ordinary.title, active.title, idle.title]);
-          assert.equal(await page.locator(".project-pin, .session-pin").count(), 0);
+          assert.deepEqual(await rows.locator(".session-title").allTextContents(), [active.title, ordinary.title, idle.title]);
+          assert.equal(await rows.nth(0).locator(".session-pin").count(), 1);
+          assert.equal(await rows.nth(1).locator(".session-pin").count(), 0);
 
-          // Simulate a pin made before the active conversation started running.
-          await page.evaluate(id => localStorage.setItem("narolink.sidebar-pins:v1:/:conversations", JSON.stringify([id])), active.id);
-          await page.reload();
-          if (width === 390) await page.locator("#open-drawer").click();
-          await heading.waitFor();
+          const patchResponse = id => page.waitForResponse(response =>
+            response.request().method() === "PATCH" && response.url().endsWith("/" + id));
+          let releasePin;
+          if (locale === "zh-CN") pinGate = new Promise(resolve => { releasePin = resolve; });
+          const projectPinResponse = patchResponse("pinned");
           await project.locator(".project-actions summary").click();
           await project.locator(".project-pin-action").click();
+          if (releasePin) {
+            try {
+              await heading.locator(".project-pin").waitFor();
+              assert.equal(projects[1].pinned, false, "Project pin moves before the PATCH returns");
+            } finally { releasePin(); }
+          }
+          assert.equal((await projectPinResponse).status(), 200);
           await rows.nth(2).waitFor();
           await rows.nth(2).click();
+          const sessionPinResponse = patchResponse(idle.id);
           await page.locator("#session-more").click();
           await page.locator("#session-menu-list").getByRole("button", {name: text.pin, exact: true}).click();
+          assert.equal((await sessionPinResponse).status(), 200);
           if (width === 390) await page.locator("#open-drawer").click();
           await rows.nth(2).waitFor();
           assert.deepEqual(await rows.locator(".session-title").allTextContents(), [active.title, idle.title, ordinary.title]);
@@ -157,31 +192,43 @@ try {
           await rows.nth(2).waitFor();
           if (width === 390) await page.locator("#cancel-session-search").click();
 
-          // Server pin changes do not change this client's picks.
-          conversations = conversations.map(session => session.id === idle.id ? {...session, pinned: false} : session);
-          projects[1].pinned = false;
-          const refresh = page.waitForResponse(response => response.url().endsWith("/api/workspace"));
-          await page.locator("#refresh").click();
-          await refresh;
-          await page.waitForFunction(() => !document.getElementById("refresh").disabled);
-          assert.deepEqual(await rows.locator(".session-title").allTextContents(), [active.title, idle.title, ordinary.title]);
-          assert.equal(await heading.locator(".project-pin").count(), 1);
-          conversations = conversations.map(session => session.id === idle.id ? {...session, pinned: true} : session);
-          projects[1].pinned = true;
+          // A separately paired page follows changes through activity polling.
+          const observer = locale === "zh-CN" ? await browser.newPage({viewport: {width: 1280, height: 844}, serviceWorkers: "block"}) : null;
+          const observedProject = observer?.locator(".project").filter({hasText: "Pinned project"});
+          const observedIdle = observedProject?.locator(".session").filter({hasText: idle.title});
+          if (observer) {
+            await observer.goto(origin);
+            await observedProject.locator(".project-pin").waitFor();
+            await observedIdle.locator(".session-pin").waitFor();
+          }
 
           await rows.nth(1).click();
+          if (locale === "zh-CN") pinGate = new Promise(resolve => { releasePin = resolve; });
+          else releasePin = null;
+          const unpinSessionResponse = patchResponse(idle.id);
           await page.locator("#session-more").click();
           await page.locator("#session-menu-list").getByRole("button", {name: text.unpin, exact: true}).click();
-          if (width === 390) await page.locator("#open-drawer").click();
-          assert.deepEqual(await rows.locator(".session-title").allTextContents(), [active.title, ordinary.title, idle.title]);
+          try {
+            if (width === 390) await page.locator("#open-drawer").click();
+            assert.deepEqual(await rows.locator(".session-title").allTextContents(), [active.title, ordinary.title, idle.title]);
+            if (releasePin) assert.equal(conversations.find(row => row.id === idle.id).pinned, true,
+              "Session pin moves before the PATCH returns");
+          } finally { releasePin?.(); }
+          assert.equal((await unpinSessionResponse).status(), 200);
+          if (observer) {
+            await observedIdle.locator(".session-pin").waitFor({state: "detached"});
+            await observer.close();
+          }
           assert.equal(await rows.nth(2).locator(".session-pin").count(), 0);
           const unpinnedLabel = await rows.nth(2).getAttribute("aria-label");
           assert.ok(unpinnedLabel.includes("Codex"), "Provider names remain accessible when represented by logos");
           assert.ok(!unpinnedLabel.split(" · ").includes(text.pinned), "Unpinning removes the pinned accessibility state");
 
+          const unpinProjectResponse = patchResponse("pinned");
           await project.locator(".project-actions summary").click();
           await project.locator(".project-pin-action").click();
           await heading.locator(".project-pin").waitFor({state: "detached"});
+          assert.equal((await unpinProjectResponse).status(), 200);
           assert.deepEqual(await page.locator(".project-heading strong").allTextContents(), ["Other project", "Pinned project"]);
           await page.reload();
           if (width === 390) await page.locator("#open-drawer").click();
@@ -191,12 +238,53 @@ try {
           await rows.nth(2).waitFor();
           assert.deepEqual(await rows.locator(".session-title").allTextContents(), [active.title, ordinary.title, idle.title]);
 
-          await project.locator(".project-actions summary").click();
-          await project.locator(".project-pin-action").click();
-          await heading.locator(".project-pin").waitFor();
-          assert.deepEqual(await page.locator(".project-heading strong").allTextContents(), ["Pinned project", "Other project"]);
-          assert.equal(await page.locator("#session-list > :not(.project)").count(), 0);
-          assert.equal(pinRequests, 0, "Local pin changes send no server PATCH request");
+          const toggleProject = async () => {
+            await project.locator(".project-actions summary").click();
+            await project.locator(".project-pin-action").click();
+          };
+          if (locale === "zh-CN") {
+            pinGate = new Promise(resolve => { releasePin = resolve; });
+            const previousRequests = pinRequests.length;
+            try {
+              await toggleProject();
+              await heading.locator(".project-pin").waitFor();
+              await toggleProject();
+              await heading.locator(".project-pin").waitFor({state: "detached"});
+              assert.ok(pinRequests.length <= previousRequests + 1, "Writes to the same pin are serialized");
+            } finally { releasePin(); }
+            await page.waitForResponse(response => response.request().method() === "PATCH" &&
+              response.url().endsWith("/projects/pinned") && response.request().postDataJSON()?.pinned === false);
+            assert.deepEqual(pinRequests.slice(-2), [["pinned", true], ["pinned", false]]);
+            assert.equal(projects[1].pinned, false);
+
+            rejectPin = true;
+            const failed = patchResponse("pinned");
+            await toggleProject();
+            assert.equal((await failed).status(), 500);
+            await heading.locator(".project-pin").waitFor({state: "detached"});
+            assert.equal(projects[1].pinned, false);
+
+            if (width === 1280) {
+              pinResponseGate = new Promise(resolve => { releasePin = resolve; });
+              const lateAck = patchResponse("pinned");
+              try {
+                const receivedPin = page.waitForResponse(async response => response.url().endsWith("/api/workspace") &&
+                  (await response.json()).projects.find(row => row.id === "pinned")?.pinned === true);
+                await toggleProject();
+                await receivedPin;
+                const receivedUnpin = page.waitForResponse(async response => response.url().endsWith("/api/workspace") &&
+                  (await response.json()).projects.find(row => row.id === "pinned")?.pinned === false);
+                projects[1].pinned = false;
+                activityRevision++;
+                await receivedUnpin;
+                await page.locator("#refresh:enabled").waitFor();
+                assert.equal(await heading.locator(".project-pin").count(), 1, "Pending intent stays visible during polling");
+              } finally { releasePin(); }
+              assert.equal((await lateAck).status(), 200);
+              await heading.locator(".project-pin").waitFor({state: "detached"});
+            }
+          }
+          assert.deepEqual(pinRequests.slice(0, 4), [["pinned", true], [idle.id, true], [idle.id, false], ["pinned", false]]);
           assert.deepEqual(errors, []);
           await page.close();
           console.log(`${name} ${width}px ${locale}: projects and sessions use inline pin markers without extra headings`);

@@ -6,6 +6,38 @@ enum ConversationSidebarDrag {
     case changed(distance: CGFloat)
     case ended(distance: CGFloat, velocity: CGFloat)
     case cancelled
+
+    var completesTeamPaneSwitch: Bool {
+        guard case .ended(let distance, let velocity) = self else { return false }
+        return distance >= 72 || (distance >= 28 && velocity >= 550)
+    }
+}
+
+final class ConversationSwipeTapGuard {
+    private var dragging = false
+    private var suppressUntil = ContinuousClock.Instant.now
+
+    var canActivate: Bool { !dragging && .now >= suppressUntil }
+
+    func begin() {
+        dragging = false
+        suppressUntil = .now
+    }
+
+    func handle(_ event: ConversationSidebarDrag) {
+        switch event {
+        case .changed:
+            dragging = true
+        case .ended, .cancelled:
+            dragging = false
+            // SwiftUI can deliver a button or link action after UIKit finishes the drag.
+            suppressUntil = .now.advanced(by: .milliseconds(250))
+        }
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var conversationSwipeTapGuard: ConversationSwipeTapGuard? = nil
 }
 
 struct ConversationSidebarSwipe: UIViewRepresentable {
@@ -24,13 +56,22 @@ struct ConversationSidebarSwipe: UIViewRepresentable {
     let enabled: Bool
     let direction: Direction
     let target: Target
+    let cancelsTouchesInScrollView: Bool
+    let yieldsToLeftEdgePan: Bool
+    let onTouchBegan: (() -> Void)?
     let onDrag: (ConversationSidebarDrag) -> Void
 
     init(enabled: Bool, direction: Direction = .right, target: Target = .scrollView,
+         cancelsTouchesInScrollView: Bool = false,
+         yieldsToLeftEdgePan: Bool = false,
+         onTouchBegan: (() -> Void)? = nil,
          onDrag: @escaping (ConversationSidebarDrag) -> Void) {
         self.enabled = enabled
         self.direction = direction
         self.target = target
+        self.cancelsTouchesInScrollView = cancelsTouchesInScrollView
+        self.yieldsToLeftEdgePan = yieldsToLeftEdgePan
+        self.onTouchBegan = onTouchBegan
         self.onDrag = onDrag
     }
 
@@ -44,7 +85,9 @@ struct ConversationSidebarSwipe: UIViewRepresentable {
         view.target = target
         view.recognizer.direction = direction
         view.recognizer.container = target == .container ? view : nil
-        view.recognizer.cancelsTouchesInView = target == .container
+        view.recognizer.cancelsTouchesInView = target == .container || cancelsTouchesInScrollView
+        view.recognizer.yieldsToLeftEdgePan = yieldsToLeftEdgePan
+        view.recognizer.onTouchBegan = onTouchBegan
         view.recognizer.onDrag = onDrag
         if view.recognizer.isEnabled != enabled {
             view.recognizer.isEnabled = enabled
@@ -95,6 +138,8 @@ struct ConversationSidebarSwipe: UIViewRepresentable {
 private final class SidebarSwipeRecognizer: UIGestureRecognizer {
     var direction: ConversationSidebarSwipe.Direction = .right
     weak var container: UIView?
+    var yieldsToLeftEdgePan = false
+    var onTouchBegan: (() -> Void)?
     var onDrag: ((ConversationSidebarDrag) -> Void)?
     private weak var tracking: UITouch?
     private var origin: CGPoint = .zero
@@ -114,8 +159,17 @@ private final class SidebarSwipeRecognizer: UIGestureRecognizer {
         delaysTouchesEnded = false
     }
 
+    override func shouldRequireFailure(of otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        if yieldsToLeftEdgePan,
+           let edgePan = otherGestureRecognizer as? UIScreenEdgePanGestureRecognizer,
+           edgePan.edges.contains(.left) {
+            return true
+        }
+        return super.shouldRequireFailure(of: otherGestureRecognizer)
+    }
+
     override func canPrevent(_ preventedGestureRecognizer: UIGestureRecognizer) -> Bool {
-        guard container != nil else { return false }
+        guard cancelsTouchesInView else { return false }
         if let scroll = preventedGestureRecognizer.view as? UIScrollView,
            preventedGestureRecognizer === scroll.panGestureRecognizer {
             return false
@@ -127,8 +181,8 @@ private final class SidebarSwipeRecognizer: UIGestureRecognizer {
         if let owner = preventingGestureRecognizer.view, isControlHierarchy(owner) {
             return true
         }
-        // Keep text selection available until a rightward drag has started.
-        return preventingGestureRecognizer is UILongPressGestureRecognizer && (direction == .left || !dragging)
+        // Keep text selection available until a transcript or chart drag starts.
+        return preventingGestureRecognizer is UILongPressGestureRecognizer && (isDismissingSidebar || !dragging)
     }
 
     private func isControlHierarchy(_ view: UIView) -> Bool {
@@ -150,6 +204,7 @@ private final class SidebarSwipeRecognizer: UIGestureRecognizer {
         tracking = touch
         origin = touch.location(in: nil)
         recordPosition(origin.x, at: touch.timestamp)
+        onTouchBegan?()
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
@@ -157,26 +212,26 @@ private final class SidebarSwipeRecognizer: UIGestureRecognizer {
         let point = tracking.location(in: nil)
         let dx = direction.distance(point.x - origin.x)
         let dy = abs(point.y - origin.y)
-        let opening = direction == .right
         let isHorizontal = dx >= horizontalRatio * dy
-        // Keep checking an opening drag so a turn into vertical scrolling cancels it.
-        guard !hasOtherActiveTouches(in: event, besides: tracking), dx > -12,
-              dy < 12 || (opening ? isHorizontal : dy < dx) else {
+        // Once a pane drag claims the touch, keep suppressing taps until release.
+        let claimedScrollTouch = isRecognizing && container == nil
+        let followsDirection = dx > -12 && (dy < 12 || (isDismissingSidebar ? dy < dx : isHorizontal))
+        guard !hasOtherActiveTouches(in: event, besides: tracking), claimedScrollTouch || followsDirection else {
             failDrag()
             return
         }
         recordPosition(point.x, at: tracking.timestamp)
-        let minimumDistance: CGFloat = opening ? 16 : 12
+        let minimumDistance: CGFloat = isDismissingSidebar ? 12 : 16
         guard dragging || (dx >= minimumDistance && isHorizontal) else { return }
-        if opening, !dragging, textSelectionOwns(tracking) ||
+        if !isDismissingSidebar, !dragging, textSelectionOwns(tracking) ||
             view?.window.map({ hasSelectionHandle(near: origin, in: $0) }) == true {
             failDrag()
             return
         }
         let wasDragging = dragging
         dragging = true
-        if container != nil {
-            // Cancel any pending row tap once the touch is a horizontal dismissal.
+        if cancelsTouchesInView {
+            // Begin immediately to cancel pending taps, even if the drag falls short on release.
             state = wasDragging ? .changed : .began
         }
         onDrag?(.changed(distance: max(0, dx)))
@@ -210,6 +265,7 @@ private final class SidebarSwipeRecognizer: UIGestureRecognizer {
     }
 
     private var isRecognizing: Bool { state == .began || state == .changed }
+    private var isDismissingSidebar: Bool { direction == .left && container != nil }
 
     private func failDrag() {
         cancelDrag()
@@ -268,13 +324,13 @@ private final class SidebarSwipeRecognizer: UIGestureRecognizer {
         let name = NSStringFromClass(type(of: view))
         if name.contains("Segmented") || name.contains("Slider") { return true }
         guard let input = view as? UITextInput else { return false }
-        if direction == .left || input.selectedTextRange?.isEmpty == false { return true }
+        if isDismissingSidebar || input.selectedTextRange?.isEmpty == false { return true }
         if let textView = view as? UITextView { return textView.isEditable }
         return view.isFirstResponder
     }
 
     private func textSelectionOwns(_ touch: UITouch) -> Bool {
-        guard direction == .right else { return false }
+        guard !isDismissingSidebar else { return false }
         // SwiftUI and UIKit can route a handle's touch through another view in the text interaction.
         var candidates = touch.gestureRecognizers?.compactMap(\.view) ?? []
         if let touchedView = touch.view { candidates.append(touchedView) }

@@ -193,11 +193,18 @@ pub struct WorkRevocationResult {
     pub stopped_runs: Vec<StoppedRunOutcome>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunKind {
+    Interactive,
+    MaterialsHelper,
+    OrchestrationWorker,
+}
+
 pub struct Run {
     cwd: PathBuf,
     workspace: workspace::Workspace,
     helper_lease_id: Option<String>,
-    helper_run: bool,
+    kind: RunKind,
     orchestration_token: Option<String>,
     orchestrator: crate::orchestration::WeakOrchestrator,
     origin_client_id: Option<String>,
@@ -369,6 +376,8 @@ pub struct FollowUp {
     default_options: Option<ModelOptions>,
     #[serde(skip)]
     origin_client_id: Option<String>,
+    #[serde(skip)]
+    user_intervention: bool,
     pub error: Option<String>,
 }
 
@@ -634,6 +643,7 @@ struct TurnSegmentToPersist {
     routing: Option<crate::routing::TurnRoutingDecision>,
     client_message_id: Option<uuid::Uuid>,
     user_text: String,
+    user_intervention: bool,
     references: Vec<ConversationReference>,
     local_files: Vec<attachments::LocalAttachment>,
     images: Vec<ImageAttachment>,
@@ -1402,7 +1412,12 @@ impl Service {
     ) -> Result<RunSummary, String> {
         let images = attachments::decode_uploads(std::mem::take(&mut request.images))
             .map_err(|error| error.to_string())?;
-        self.start_with_images_for_client(request, images, origin_client_id, None, false)
+        let kind = if request.materials_only {
+            RunKind::MaterialsHelper
+        } else {
+            RunKind::Interactive
+        };
+        self.start_with_images_for_client(request, images, origin_client_id, None, kind)
     }
 
     pub fn start_with_images(
@@ -1410,7 +1425,12 @@ impl Service {
         request: TurnRequest,
         images: Vec<ImageAttachment>,
     ) -> Result<RunSummary, String> {
-        self.start_with_images_for_client(request, images, None, None, false)
+        let kind = if request.materials_only {
+            RunKind::MaterialsHelper
+        } else {
+            RunKind::Interactive
+        };
+        self.start_with_images_for_client(request, images, None, None, kind)
     }
 
     pub fn follow_up_for_client(
@@ -1435,7 +1455,7 @@ impl Service {
         let references = if request.conversation_reference_ids.is_empty() {
             Vec::new()
         } else {
-            if run.helper_run || self.orchestrator().is_none() {
+            if run.kind != RunKind::Interactive || self.orchestrator().is_none() {
                 return Err("本轮无法引用其他会话。".into());
             }
             let state = run.view.lock().unwrap();
@@ -1446,7 +1466,14 @@ impl Service {
             drop(state);
             self.resolve_references(&request.conversation_reference_ids, Some(&destination), origin_client_id.as_deref())?
         };
-        run.enqueue_follow_up(request, images, local_files, references, origin_client_id)
+        run.enqueue_follow_up(
+            request,
+            images,
+            local_files,
+            references,
+            origin_client_id,
+            run.kind == RunKind::OrchestrationWorker,
+        )
     }
 
     pub(crate) fn start_orchestration_worker(
@@ -1455,7 +1482,16 @@ impl Service {
         origin_client_id: Option<String>,
     ) -> Result<RunSummary, String> {
         request.orchestration = None;
-        self.start_with_images_for_client(request, vec![], origin_client_id, None, true)
+        request.routing_enabled = Some(false);
+        request.routing_mode = Some(crate::routing::SessionRoutingMode::Off);
+        request.routing_group_id = None;
+        self.start_with_images_for_client(
+            request,
+            vec![],
+            origin_client_id,
+            None,
+            RunKind::OrchestrationWorker,
+        )
     }
 
     fn resolve_target_permission_mode(
@@ -1479,6 +1515,7 @@ impl Service {
         request: &mut TurnRequest,
         record: &store::ConversationRecord,
         prompt: &str,
+        kind: RunKind,
     ) -> Result<(), String> {
         let provider = request.provider;
         let binding = record.bindings.get(&provider);
@@ -1490,10 +1527,12 @@ impl Service {
             self.build_handoff_prompt(record, provider, binding)?
         };
         request.session_id = binding.map(|b| b.session_id.clone());
-        request.cwd.clone_from(&record.conversation.cwd);
+        if kind != RunKind::OrchestrationWorker {
+            request.cwd.clone_from(&record.conversation.cwd);
+        }
         request.project_id = None;
         request.worktree = None;
-        if request.options.permission_mode.is_none() {
+        if kind == RunKind::Interactive && request.options.permission_mode.is_none() {
             request.options.permission_mode =
                 self.resolve_target_permission_mode(provider, Some(&record.conversation.id));
         }
@@ -1531,6 +1570,7 @@ impl Service {
         saved_message: (uuid::Uuid, i64, Vec<ConversationReference>),
         prompt: &str,
         model: Option<String>,
+        kind: RunKind,
     ) -> RunSummary {
         let summary = RunSummary {
             id: uuid::Uuid::new_v4().to_string(),
@@ -1548,7 +1588,7 @@ impl Service {
             workspace,
             cwd: conv.cwd.clone(),
             helper_lease_id: None,
-            helper_run: false,
+            kind,
             orchestration_token: None,
             orchestrator: Default::default(),
             origin_client_id: None,
@@ -1619,7 +1659,7 @@ impl Service {
         images: Vec<ImageAttachment>,
         origin_client_id: Option<String>,
         helper_lease_id: Option<String>,
-        helper_run: bool,
+        kind: RunKind,
     ) -> Result<RunSummary, String> {
         if self.0.restarting_for_update.load(Ordering::Relaxed) {
             return Err("Naro 正在重启更新，请稍后重试".into());
@@ -1638,7 +1678,7 @@ impl Service {
         }
         let has_references = !request.conversation_reference_ids.is_empty();
         if has_references
-            && (request.materials_only || helper_run || helper_lease_id.is_some()
+            && (kind != RunKind::Interactive || helper_lease_id.is_some()
                 || request.helper_tools.is_some() || self.orchestrator().is_none())
         {
             return Err("本轮无法引用其他会话。".into());
@@ -1706,7 +1746,7 @@ impl Service {
         }
         let mut created_fresh_conversation = false;
         let mut initial_routing = None;
-        let (conversation_id, project_id, title, conv_worktree) = if helper_run {
+        let (conversation_id, project_id, title, conv_worktree) = if kind == RunKind::MaterialsHelper {
             request.project_id = None;
             (
                 String::new(),
@@ -1727,6 +1767,7 @@ impl Service {
                     (cmid, seq, references),
                     &clean_prompt,
                     default_model,
+                    kind,
                 ));
             }
             let (effective_mode, effective_group_id, routing_changed) =
@@ -1758,8 +1799,10 @@ impl Service {
                 );
                 Self::apply_routing_decision(&mut request, initial_routing.as_ref());
             }
-            self.prepare_conversation_turn(&mut request, &record, &clean_prompt)?;
-            self.apply_project_roots(&mut request, &record.conversation.project_id);
+            self.prepare_conversation_turn(&mut request, &record, &clean_prompt, kind)?;
+            if kind == RunKind::Interactive {
+                self.apply_project_roots(&mut request, &record.conversation.project_id);
+            }
             (
                 record.conversation.id,
                 record.conversation.project_id,
@@ -1809,7 +1852,7 @@ impl Service {
             if !request.cwd.is_absolute() || !request.cwd.is_dir() {
                 return Err("在电脑上选择一个存在的工作目录".into());
             }
-            if request.options.permission_mode.is_none() {
+            if kind == RunKind::Interactive && request.options.permission_mode.is_none() {
                 request.options.permission_mode =
                     self.resolve_target_permission_mode(target_provider, None);
             }
@@ -1831,13 +1874,16 @@ impl Service {
                 default_options.reasoning_effort.as_deref(),
                 default_options.fast_mode,
                 Some(&clean_prompt),
+                kind == RunKind::OrchestrationWorker,
             )?;
-            if let Some(mode) = request.options.permission_mode.as_deref() {
-                let _ = self.save_initial_permission(&record.conversation.id, target_provider, mode);
-            }
             request.session_id = None;
             request.project_id = None;
-            self.apply_project_roots(&mut request, &project.id);
+            if kind == RunKind::Interactive {
+                if let Some(mode) = request.options.permission_mode.as_deref() {
+                    let _ = self.save_initial_permission(&record.conversation.id, target_provider, mode);
+                }
+                self.apply_project_roots(&mut request, &project.id);
+            }
             created_fresh_conversation = true;
             (
                 record.conversation.id,
@@ -1912,7 +1958,9 @@ impl Service {
         // Smart Teams: activate the coordinator lifecycle ONLY for team turns.
         // Ordinary single conversations resolve to Ok(None) and stay 100% untouched.
         let mut orchestrator_weak = crate::orchestration::WeakOrchestrator::default();
-        let orchestration_token: Option<String> = if !helper_run && !request.materials_only {
+        let orchestration_token: Option<String> = if kind == RunKind::Interactive
+            && (created_fresh_conversation || !self.is_worker_conversation(&conversation_id)?)
+        {
             match self.orchestrator() {
                 Some(host) => {
                     orchestrator_weak = host.downgrade();
@@ -1930,7 +1978,7 @@ impl Service {
             workspace,
             cwd: request.cwd.clone(),
             helper_lease_id,
-            helper_run,
+            kind,
             orchestration_token,
             orchestrator: orchestrator_weak,
             origin_client_id: origin_client_id.clone(),
@@ -2038,7 +2086,7 @@ impl Service {
                 None
             };
             runs.insert(summary.id.clone(), run.clone());
-            if !helper_run {
+            if kind == RunKind::Interactive {
                 self.notify_task_share_change();
             }
             Ok(checkpoint)
@@ -2053,7 +2101,7 @@ impl Service {
             }
         };
 
-        if created_fresh_conversation && !request.materials_only && !conversation_id.is_empty() {
+        if created_fresh_conversation && kind == RunKind::Interactive {
             self.generate_title(
                 run.clone(),
                 conversation_id.clone(),
@@ -2105,7 +2153,7 @@ impl Service {
                 .as_ref()
                 .filter(|_| {
                     routed_tasks.is_empty()
-                        && !run.helper_run
+                        && run.kind == RunKind::Interactive
                         && run.origin_client_id.is_none()
                         && !request.materials_only
                         && request.helper_tools.is_none()
@@ -2128,8 +2176,7 @@ impl Service {
                 engine_request.helper_tools = browser;
             }
             let reference_tool = host.as_ref().and_then(|host| {
-                if run.helper_run || run.helper_lease_id.is_some() || request.materials_only
-                    || request.helper_tools.is_some() {
+                if run.kind != RunKind::Interactive || run.helper_lease_id.is_some() {
                     return None;
                 }
                 let conversation_id = ctx.conversation_id.as_deref()?;
@@ -2138,9 +2185,12 @@ impl Service {
                 if sources.is_empty() {
                     return None;
                 }
-                Some(host.bind_reference_tool(
-                    run, sources, ctx.reference_client_id.clone(), &mut engine_request.helper_tools,
-                ))
+                host.bind_reference_tool(
+                    run,
+                    sources,
+                    ctx.reference_client_id.clone(),
+                    &mut engine_request.helper_tools,
+                )
             });
             let turn_native_session = Mutex::new(if routed_tasks.is_empty() {
                 request.session_id.clone()
@@ -2516,7 +2566,6 @@ impl Service {
                 && !cancelled
                 && browser_token.is_none()
                 && !retried_without_binding
-                && !run.helper_run
                 && routed_tasks.is_empty()
                 && request.session_id.is_some()
                 && let Some(conv_id) = ctx.conversation_id.as_deref()
@@ -2539,7 +2588,7 @@ impl Service {
                     let _ = self.clear_conversation_binding(conv_id, request.provider);
                     if let Ok(Some(record)) = self.conversation_record(conv_id)
                         && self
-                            .prepare_conversation_turn(&mut request, &record, &ctx.clean_prompt)
+                            .prepare_conversation_turn(&mut request, &record, &ctx.clean_prompt, run.kind)
                             .is_ok()
                     {
                         let mut state = run.edit(false);
@@ -2598,6 +2647,23 @@ impl Service {
                             Some((&run_id, first_segment + idx)),
                         )?;
                         run.edit(false).info.saved_turn_seqs.push(turn_seq);
+                        if seg.user_intervention
+                            && !cancelled
+                            && (!is_last || result.is_ok())
+                            && let Some(host) = &host
+                        {
+                            let changed_files = seg.assistant_work.changes.iter()
+                                .map(|change| change.path.clone())
+                                .collect::<Vec<_>>();
+                            host.on_direct_worker_turn_finished(
+                                seg.provider,
+                                conv_id,
+                                &seg.user_text,
+                                &seg.assistant_text,
+                                &changed_files,
+                                false,
+                            );
+                        }
                     }
                     Ok(())
                 })();
@@ -2696,6 +2762,10 @@ impl Service {
                         let record = self
                             .conversation_record(&conv_id)?
                             .ok_or("找不到原 Naro 会话，已保留队列消息")?;
+                        if run.kind == RunKind::OrchestrationWorker {
+                            self.prepare_conversation_turn(&mut request, &record, &next.prompt, run.kind)?;
+                            return Ok((None, request.options.clone()));
+                        }
                         let (effective_mode, effective_group_id, routing_changed) =
                             Self::resolve_routing_selection(
                                 next_routing_mode,
@@ -2733,7 +2803,7 @@ impl Service {
                         );
                         Self::apply_routing_decision(&mut request, decision.as_ref());
                         engine::ensure_cli_available(request.provider)?;
-                        self.prepare_conversation_turn(&mut request, &record, &next.prompt)?;
+                        self.prepare_conversation_turn(&mut request, &record, &next.prompt, run.kind)?;
                         Ok((decision, default_opts))
                     })();
                     match prepare_result {
@@ -2802,7 +2872,7 @@ impl Service {
                                 state.sent -= 1;
                             }
                             state.finish(Err(error), false);
-                            if !run.helper_run
+                            if run.kind == RunKind::Interactive
                                 && let Err(problem) = self.record_attention(&state.info)
                             {
                                 eprintln!("Naro: {problem}");
@@ -2827,7 +2897,7 @@ impl Service {
                 state.info.follow_ups[failed_idx].error = Some(err.clone());
             }
             state.finish(result, cancelled);
-            if !run.helper_run
+            if run.kind == RunKind::Interactive
                 && let Err(problem) = self.record_attention(&state.info)
             {
                 eprintln!("Naro: {problem}");
@@ -2848,7 +2918,7 @@ impl Service {
         // worker's conversation directly (NOT a coordinator turn and NOT an
         // orchestration-internal worker run), auto-relay the finished turn back to the
         // coordinator mailbox — zero manual buttons or conversation references.
-        if !run.helper_run
+        if run.kind == RunKind::Interactive
             && run.orchestration_token.is_none()
             && let Some(conv_id) = ctx.conversation_id.clone()
             && let Some(host) = self.orchestrator()
@@ -2926,7 +2996,7 @@ impl Service {
         };
         let mut finished = Vec::new();
         let mut pending = Vec::new();
-        for run in runs.values().filter(|run| !run.helper_run) {
+        for run in runs.values().filter(|run| run.kind == RunKind::Interactive) {
             let state = run.view.lock().unwrap();
             if let Some(ended) = state.finished {
                 if ended.elapsed() < Duration::from_secs(300) {
@@ -2960,7 +3030,7 @@ impl Service {
             .lock()
             .unwrap()
             .values()
-            .filter(|run| !run.helper_run)
+            .filter(|run| run.kind == RunKind::Interactive)
             .filter_map(|run| {
                 let state = run.view.lock().unwrap();
                 (state.info.status == Status::Running).then(|| state.info.run.clone())
@@ -3119,7 +3189,7 @@ impl Run {
         }
         let images = attachments::decode_uploads(std::mem::take(&mut request.images))
             .map_err(|error| error.to_string())?;
-        self.enqueue_follow_up(request, images, Vec::new(), Vec::new(), None)
+        self.enqueue_follow_up(request, images, Vec::new(), Vec::new(), None, false)
     }
 
     fn enqueue_follow_up(
@@ -3129,9 +3199,18 @@ impl Run {
         local_files: Vec<attachments::LocalAttachment>,
         conversation_references: Vec<ConversationReference>,
         origin_client_id: Option<String>,
+        user_intervention: bool,
     ) -> Result<(), String> {
-        if self.helper_lease_id.is_some() {
+        if self.helper_lease_id.is_some() || self.kind == RunKind::MaterialsHelper {
             return Err("Scoped workspace lease runs cannot accept external follow-ups".into());
+        }
+        let mut request = request;
+        if self.kind == RunKind::OrchestrationWorker {
+            request.provider = None;
+            request.options = None;
+            request.routing_enabled = Some(false);
+            request.routing_mode = Some(crate::routing::SessionRoutingMode::Off);
+            request.routing_group_id = None;
         }
         let FollowUpRequest {
             mut mode, provider, mut prompt, mut options, routing_enabled, routing_mode,
@@ -3221,6 +3300,7 @@ impl Run {
             default_provider: Some(target_provider),
             default_options: saved_default_options,
             origin_client_id,
+            user_intervention,
             error: None,
         });
         state.next_image_index += images.len();
@@ -3575,6 +3655,7 @@ impl State {
                     client_message_id: entry
                         .map_or(ctx.client_message_id, |entry| entry.client_message_id),
                     user_text: entry.map_or(&ctx.clean_prompt, |entry| &entry.prompt).clone(),
+                    user_intervention: entry.is_some_and(|entry| entry.user_intervention),
                     references: entry
                         .map_or(&self.info.conversation_references, |entry| {
                             &entry.conversation_references

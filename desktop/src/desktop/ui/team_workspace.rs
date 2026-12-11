@@ -484,8 +484,14 @@ impl Desktop {
         };
         let language = Language::in_ui(ui);
         let expanded = self.team_workspace.expanded_org_roles.clone();
-        let return_pulses = self.team_workspace.org_return_pulses.clone();
-        if let Some(action) = render_live_org_chart(ui, &org, language, &expanded, &return_pulses) {
+        if let Some(action) = render_live_org_chart(
+            ui,
+            &org,
+            language,
+            &expanded,
+            &self.team_workspace.org_return_pulses,
+            &self.team_workspace.org_task_return_pulses,
+        ) {
             match action {
                 LiveOrgChartAction::Manager => {
                     self.team_workspace.reveal_tab(TeamTabId::Manager);
@@ -725,8 +731,14 @@ impl Desktop {
                     }
                 });
                 if detail.dispatch_id.is_none() {
+                    let message = match detail.task.status.as_str() {
+                        "waiting_deps" | "ready" | "pending" => {
+                            "该任务尚未派发，正等待前置任务完成"
+                        }
+                        _ => "暂无可定位的成员会话记录",
+                    };
                     ui.label(
-                        RichText::new(language.text("该任务尚未派发，正等待前置任务完成"))
+                        RichText::new(language.text(message))
                             .size(11.)
                             .color(palette.muted),
                     );

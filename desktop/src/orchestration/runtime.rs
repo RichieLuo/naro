@@ -88,6 +88,7 @@ struct ReferenceGrant {
     run: Weak<Run>,
     origin_client_id: Option<String>,
     sources: HashSet<String>,
+    coordinator_token: Option<String>,
 }
 
 pub(crate) struct ReferenceToolLease {
@@ -465,23 +466,45 @@ impl Orchestrator {
         sources: HashSet<String>,
         origin_client_id: Option<String>,
         connection: &mut Option<ToolConnection>,
-    ) -> ReferenceToolLease {
+    ) -> Option<ReferenceToolLease> {
         let connection = connection.get_or_insert_with(|| ToolConnection {
             endpoint: self.0.endpoint.clone(),
             token: mint_token(),
             role: ToolRole::ConversationReferences,
             instructions: String::new(),
         });
-        if connection.role == ToolRole::Browser {
-            connection.role = ToolRole::BrowserAndConversationReferences;
+        let coordinator_token = match connection.role {
+            ToolRole::ConversationReferences => None,
+            ToolRole::Browser => {
+                connection.role = ToolRole::BrowserAndConversationReferences;
+                None
+            }
+            ToolRole::Coordinator => {
+                // The coordinator spans queued messages. Give each turn a fresh
+                // reference token so its sources expire when its CLI call ends.
+                connection.role = ToolRole::CoordinatorAndConversationReferences;
+                Some(std::mem::replace(&mut connection.token, mint_token()))
+            }
+            _ => return None,
+        };
+        if !connection.instructions.is_empty() {
             connection.instructions.push_str("\n\n");
         }
         connection.instructions.push_str(references::TOOL_INSTRUCTIONS);
         let token = connection.token.clone();
-        self.0.reference_tokens.lock().unwrap().insert(token.clone(), Arc::new(ReferenceGrant {
-            run: Arc::downgrade(run), origin_client_id, sources,
-        }));
-        ReferenceToolLease { host: self.clone(), token }
+        self.0.reference_tokens.lock().unwrap().insert(
+            token.clone(),
+            Arc::new(ReferenceGrant {
+                run: Arc::downgrade(run),
+                origin_client_id,
+                sources,
+                coordinator_token,
+            }),
+        );
+        Some(ReferenceToolLease {
+            host: self.clone(),
+            token,
+        })
     }
 
     pub fn downgrade(&self) -> WeakOrchestrator {
@@ -955,11 +978,8 @@ impl Orchestrator {
         if cancelled || conversation_id.trim().is_empty() {
             return;
         }
-        let Some(mut dispatch) = self
-            .0
-            .store
-            .lock()
-            .unwrap()
+        let store = self.0.store.lock().unwrap();
+        let Some(mut dispatch) = store
             .find_dispatch_by_session(provider, conversation_id)
             .ok()
             .flatten()
@@ -1024,12 +1044,10 @@ impl Orchestrator {
             read_at: None,
             created_at: ts,
         };
-        {
-            let store = self.0.store.lock().unwrap();
-            let _ = store.upsert_dispatch(&dispatch);
-            let _ = store.insert_message(&msg);
-            let _ = store.bump_run_revision(&dispatch.run_id);
-        }
+        let _ = store.upsert_dispatch(&dispatch);
+        let _ = store.insert_message(&msg);
+        let _ = store.bump_run_revision(&dispatch.run_id);
+        drop(store);
         // Wake the coordinator immediately to absorb the user's steering result.
         self.0.changed.notify_all();
     }
@@ -1054,6 +1072,11 @@ impl Orchestrator {
         if let Some(op) = crate::browser_bridge::operation(name) {
             return self.browser().tool(token, op, args);
         }
+        let reference_grant = self.0.reference_tokens.lock().unwrap().get(token).cloned();
+        let token = reference_grant
+            .as_ref()
+            .and_then(|grant| grant.coordinator_token.as_deref())
+            .unwrap_or(token);
         let grant = self
             .0
             .tokens
@@ -1322,6 +1345,12 @@ impl Orchestrator {
         let ts = now_unix();
         // Point the member's persistent sub-session at the NEW task and leave the old
         // (completed) task history untouched — never rewrite the previous node.
+        if existing.task_id != task.id {
+            existing.rework_count = 0;
+            existing.files_modified.clear();
+            existing.summary.clear();
+            existing.output.clear();
+        }
         existing.task_id = task.id.clone();
         existing.spec = task.spec.clone();
         existing.title = task.title.clone();
@@ -1336,6 +1365,7 @@ impl Orchestrator {
         existing.ended_at = None;
         existing.updated_at = ts;
         existing.last_activity_at = Some(ts);
+        existing.provider = member.provider;
         existing.model = model.clone().or(existing.model.clone());
         existing.reasoning_effort = reasoning_effort.clone().or(existing.reasoning_effort.clone());
         existing.permission_mode = permission_mode.clone().or(existing.permission_mode.clone());
@@ -1767,6 +1797,11 @@ impl Orchestrator {
             dispatch.base_commit.as_deref(),
         );
 
+        let project_id = run
+            .coordinator_conversation_id
+            .as_deref()
+            .and_then(|id| self.0.service.conversation(id).ok().flatten())
+            .map(|conversation| conversation.project_id);
         let mut request = TurnRequest {
             materials_only: false,
             orchestration: None,
@@ -1777,10 +1812,7 @@ impl Orchestrator {
                 instructions: worker_instructions,
             }),
             provider: dispatch.provider,
-            // `worker_session_id` holds the member's Naro conversation id (set by
-            // `monitor_worker` from the Run's `conversation_id`). On resume it must be
-            // supplied as the Naro conversation id so `Service::prepare_conversation_turn`
-            // re-resolves the real native CLI session from the conversation binding.
+            // The service resolves the native CLI session from the member's Naro binding.
             conversation_id: if is_resume {
                 dispatch.worker_session_id.clone()
             } else {
@@ -1793,7 +1825,7 @@ impl Orchestrator {
             context_files: vec![],
             agent: None,
             worktree: None,
-            project_id: None,
+            project_id,
             routing_enabled: None,
             routing_mode: None,
             routing_group_id: None,
@@ -1832,17 +1864,32 @@ impl Orchestrator {
             }
         };
 
-        {
+        let registered = (|| -> Result<(), String> {
             let store = self.0.store.lock().unwrap();
-            if let Some(mut d) = store.get_dispatch(&dispatch.id)? {
-                d.worker_run_id = Some(summary.id.clone());
+            let mut d = store
+                .get_dispatch(&dispatch.id)?
+                .ok_or("未找到对应 Worker")?;
+            d.worker_run_id = Some(summary.id.clone());
+            if !summary.conversation_id.is_empty() {
+                d.worker_session_id = Some(summary.conversation_id.clone());
+            }
+            // A worker can report or ask a question before its CLI startup returns.
+            if d.status == dispatch.status {
                 d.status = "running".into();
                 d.error = None;
                 d.ended_at = None;
-                d.updated_at = now_unix();
-                store.upsert_dispatch(&d)?;
-                store.bump_run_revision(&d.run_id)?;
             }
+            d.updated_at = now_unix();
+            store.upsert_dispatch(&d)?;
+            store.bump_run_revision(&d.run_id)
+        })();
+        if let Err(err) = registered {
+            if let Ok(run) = self.0.service.run(&summary.id) {
+                run.stop();
+            }
+            self.0.tokens.lock().unwrap().remove(&worker_token);
+            self.fail_dispatch(&dispatch.id, &err);
+            return Err(err);
         }
         self.0.changed.notify_all();
 
@@ -1888,9 +1935,8 @@ impl Orchestrator {
             {
                 let store = self.0.store.lock().unwrap();
                 if let Ok(Some(mut d)) = store.get_dispatch(&dispatch_id) {
-                    if !snap.run.conversation_id.is_empty() {
-                        let sid = snap.run.conversation_id.clone();
-                        d.worker_session_id = Some(sid);
+                    if d.worker_run_id.as_deref() != Some(worker_run_id.as_str()) {
+                        break;
                     }
                     if let Some(rm) = snap.reported_model.clone() {
                         d.reported_model = Some(rm);
@@ -1984,6 +2030,9 @@ impl Orchestrator {
             let Ok(Some(mut d)) = store.get_dispatch(dispatch_id) else {
                 return;
             };
+            if d.worker_run_id.as_deref() != Some(snap.run.id.as_str()) {
+                return;
+            }
             let run_id = d.run_id.clone();
             d.approval = None;
             d.question = None;
@@ -2813,7 +2862,7 @@ impl Orchestrator {
     /// snapshot and finally the captured dispatch output.
     fn member_conversation_excerpt(&self, d: &WorkerDispatch, max_chars: usize) -> String {
         // 1. Real Naro conversation history (`worker_session_id` holds the member's
-        //    Naro conversation id, set by `monitor_worker`).
+        //    Naro conversation id, set at launch).
         if let Some(conv_id) = d.worker_session_id.as_deref()
             && let Ok(transcript) = self.0.service.transcript(conv_id, false)
         {
@@ -3779,10 +3828,8 @@ fn format_coordinator_wake_prompt(
         if m.msg_type == "question" {
             lines.push(format!("- message_id: `{}`", m.id));
         }
-        // For aggregated worker completions, annotate each report with the member
-        // role, its modified files and worktree branch so the review is unambiguous.
-        if m.msg_type == "worker_done"
-            && let Some(dispatch_id) = m.from_actor.strip_prefix("dispatch:")
+        // Identify the member in worker updates and attach delivery metadata to reports.
+        if let Some(dispatch_id) = m.from_actor.strip_prefix("dispatch:")
             && let Some(d) = dispatches.iter().find(|d| d.id == dispatch_id)
         {
             let who = d
@@ -3791,11 +3838,13 @@ fn format_coordinator_wake_prompt(
                 .or(d.member_id.as_deref())
                 .unwrap_or("unknown member");
             lines.push(format!("- 成员: {who} (`{}`)", d.member_id.as_deref().unwrap_or("")));
-            if !d.files_modified.is_empty() {
-                lines.push(format!("- 改动文件: {}", d.files_modified.join(", ")));
-            }
-            if let Some(branch) = d.worktree_branch.as_deref() {
-                lines.push(format!("- Worktree 分支: `{branch}`"));
+            if m.msg_type == "worker_done" {
+                if !d.files_modified.is_empty() {
+                    lines.push(format!("- 改动文件: {}", d.files_modified.join(", ")));
+                }
+                if let Some(branch) = d.worktree_branch.as_deref() {
+                    lines.push(format!("- Worktree 分支: `{branch}`"));
+                }
             }
         }
         lines.push(m.body.clone());

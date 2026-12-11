@@ -155,7 +155,7 @@ internal fun ConversationToolbarButton(
 }
 
 @Composable
-fun ConversationScreen(
+internal fun ConversationScreen(
     api: NaroApi,
     session: ConversationTarget?,
     onOpenSidebar: () -> Unit,
@@ -167,7 +167,9 @@ fun ConversationScreen(
     showLatestRevision: Int = 0,
     directory: DeviceDirectory? = null,
     onDeviceSession: (NaroApi, ConversationTarget) -> Unit = { _, _ -> },
-) {
+    member: TeamMemberRoute? = null,
+    onCloseMember: () -> Unit = {},
+): Unit {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val view = LocalView.current
@@ -181,8 +183,18 @@ fun ConversationScreen(
         }
     val state =
         remember(api, api.cacheScope, session?.provider, session?.id, session?.liveId, session?.localId, draftEpoch) {
-            sessions.conversation(api, context, session, draftEpoch)
+            sessions.conversation(api, context, session, draftEpoch, member?.dispatchId)
         }
+    val runForMember = member?.let { route -> state.teams.runs.firstOrNull { it.id == route.runId } }
+    val memberDispatch = member?.let { route ->
+        val available = runForMember?.dispatches.orEmpty().filterNot { it.cleared }
+        val original = available.firstOrNull { it.id == route.dispatchId }
+        val role = runForMember?.org?.roles?.firstOrNull { it.id == route.roleId }
+        val current = available.firstOrNull { it.id == role?.dispatchId }
+        current?.takeIf { original == null || it.sessionId.isNotEmpty() && it.sessionId == original.sessionId }
+            ?: original
+    }
+    LaunchedEffect(memberDispatch) { memberDispatch?.let(state::prepareTeamMember) }
     LaunchedEffect(state, session?.title) {
         if (session?.id == state.id && !session?.title.isNullOrBlank())
             state.title = session!!.title
@@ -199,6 +211,7 @@ fun ConversationScreen(
         state.project,
         state.selectedModel,
     ) {
+        if (member != null) return@LaunchedEffect
         if (
             state.id.isNotBlank() ||
                 state.run.isNotBlank() ||
@@ -217,22 +230,49 @@ fun ConversationScreen(
             if (session != target) latestSession(target)
         }
     }
+    val foreground = LocalAppActive.current
+    LaunchedEffect(state, state.run, foreground) { if (foreground) state.watch(state.run) }
+    var memberRoute by remember(state) { mutableStateOf<TeamMemberRoute?>(null) }
+    val store = state.teams
+    val memberScreen = memberRoute
+    val openedRun = memberScreen?.let { route -> store.runs.firstOrNull { it.id == route.runId } }
+    val openedDispatch = openedRun?.dispatches?.firstOrNull { it.id == memberScreen.dispatchId && !it.cleared }
+    if (memberScreen != null && openedRun != null && openedDispatch != null && !store.denied) {
+        val role = openedRun.org?.roles?.firstOrNull { it.id == memberScreen.roleId }
+        // Keep the nested entry stable as polling discovers a session ID or a new worker turn.
+        val opening = remember(memberScreen) {
+            ConversationTarget(
+                openedDispatch.provider,
+                openedDispatch.sessionId.ifBlank { role?.conversationId.orEmpty() },
+                openedDispatch.worktreePath.ifBlank { openedRun.cwd },
+                role?.name ?: openedDispatch.memberName.ifBlank { openedDispatch.title },
+                openedDispatch.workerRunId.takeIf { openedDispatch.live }.orEmpty(),
+            )
+        }
+        ConversationScreen(
+            api, opening, { memberRoute = null }, onOpenTools, {}, sendMode,
+            visible = visible, directory = directory, member = memberScreen, onCloseMember = { memberRoute = null },
+        )
+        return
+    }
+    LaunchedEffect(memberScreen) { if (memberScreen != null) memberRoute = null }
     key(state) {
         val palette = NaroTheme.colors
         val sessionArchived = LocalSessionInventory.current?.session(state.baseProvider, state.id)?.target?.archived
             ?: (session?.archived == true)
-        val displayedHelpers =
-            state.helpers ?: teamReusable(state.baseProvider, state.id, state.run)
-        val accessRevision = LocalSessionInventory.current?.teamAccessRevision ?: 0
-        var observedAccessRevision by remember(state) { mutableIntStateOf(accessRevision) }
-        LaunchedEffect(accessRevision) {
-            if (accessRevision != observedAccessRevision) {
-                state.helpers = null
-                observedAccessRevision = accessRevision
-            }
-        }
+        val teamId = state.effectiveTeamId.takeIf { member == null }
+        val teamRun = if (teamId != null) store.run(state.baseProvider, state.id, state.run) else null
+        val showOrg = teamId != null && state.showTeamOrg
         var panel by remember { mutableStateOf("") }
         var sheet by remember { mutableStateOf("") }
+        LaunchedEffect(store.accessRevision) {
+            if (store.denied) {
+                state.chooseTeam(null)
+                state.showTeamOrg = false
+                if (sheet == "takeover") sheet = ""
+            }
+        }
+        val readingChat = visible && !showOrg && memberRoute == null
         var referenceToOpen by remember { mutableStateOf<ChatReference?>(null) }
         val unavailableReferences = remember { mutableStateListOf<String>() }
         LaunchedEffect(referenceToOpen) {
@@ -333,14 +373,15 @@ fun ConversationScreen(
                     }
                 }
         }
-        val foreground = LocalAppActive.current
-        LaunchedEffect(state, state.run, foreground) { if (foreground) state.watch(state.run) }
-        LaunchedEffect(state.question.s("id"), visible) {
-            if (visible && !state.question.s("id").isBlank() && sheet in listOf("", "question")) {
+        val pendingQuestion = (state.question ?: memberDispatch?.question)
+            ?.takeUnless { it.s("id") == state.submittedQuestion }
+        LaunchedEffect(pendingQuestion.s("id"), readingChat) {
+            if (readingChat && pendingQuestion.s("id").isNotBlank() &&
+                pendingQuestion.s("id") != state.submittedQuestion && sheet in listOf("", "question")) {
                 focus.clearFocus()
                 panel = ""
                 sheet = "question"
-            } else if (state.question == null && sheet == "question") sheet = ""
+            } else if (pendingQuestion == null && sheet == "question") sheet = ""
         }
         LaunchedEffect(state, state.provider) { state.loadCatalog(true) }
         LaunchedEffect(state, state.provider, state.permissionKey()) { state.loadPermission() }
@@ -368,8 +409,19 @@ fun ConversationScreen(
                 }
             }
         }
+        val taskIndex = remember(visibleTurns, member?.locator) {
+            member?.locator?.let { findTeamTaskMessageIndex(visibleTurns.map { turn -> turn.role to turn.text }, it.id, it.title) }
+        }
+        var located by remember(member?.locator) { mutableStateOf(false) }
+        LaunchedEffect(taskIndex) {
+            if (taskIndex != null && !located) {
+                scrollPolicy.pause()
+                list.scrollToItem(visibleTurns.size - taskIndex)
+                located = true
+            }
+        }
         val closed = panel.isBlank() && sheet.isBlank() && gallery == null
-        SessionReadReceipt(api, state, visible && closed)
+        SessionReadReceipt(api, state, readingChat && closed)
         fun show(value: String) {
             focus.clearFocus()
             panel = ""
@@ -389,6 +441,7 @@ fun ConversationScreen(
                 uris ->
                 scope.launch { for (uri in uris.take(4)) addChatImage(state, uri) }
             }
+        BackHandler(visible && member != null, onBack = onCloseMember)
         BackHandler(visible && (panel.isNotBlank() || sheet.isNotBlank() || gallery != null)) {
             if (gallery != null) gallery = null
             else if (sheet.isNotBlank()) sheet = "" else panel = ""
@@ -398,7 +451,7 @@ fun ConversationScreen(
         val effortLabel = efforts.getOrNull(effortIndex).s("label")
         val showEffortText = LocalPrefs.current.effortDisplay == "text"
         val wave =
-            if (!showEffortText && effortIndex >= 0)
+            if (!showOrg && !showEffortText && effortIndex >= 0)
                 composerEffortWave(effortTierColor(efforts, effortIndex), palette.dark, visible && foreground)
             else Modifier
         Column(
@@ -416,15 +469,19 @@ fun ConversationScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                ConversationToolbarButton("menu", tr("打开会话列表")) {
+                ConversationToolbarButton(
+                    if (member == null) "menu" else "back",
+                    if (member == null) tr("打开会话列表") else tr("返回团队架构", "Back to team chart", "チーム構成に戻る"),
+                ) {
                     focus.clearFocus()
                     panel = ""
-                    onOpenSidebar()
+                    if (member == null) onOpenSidebar() else onCloseMember()
                 }
                 Column(Modifier.weight(1f).padding(horizontal = 7.dp)) {
                     val isDraft = state.fresh && state.localCreatedAt == 0L
                     ChatLabel(
-                        if (isDraft) "Naro"
+                        if (member != null) session?.title.orEmpty()
+                        else if (isDraft) "Naro"
                         else
                             state.title.ifBlank { if (state.id.isBlank()) "Naro" else tr("未命名会话") },
                         16,
@@ -446,9 +503,9 @@ fun ConversationScreen(
                         )
                     }
                 }
-                if (state.cwd.isNotBlank())
+                if (member == null && state.cwd.isNotBlank())
                     ConversationToolbarButton("git", tr("Git 管理")) { onOpenTools("git") }
-                if (state.id.isNotBlank())
+                if (member == null && state.id.isNotBlank())
                     SessionActionMenu(
                         api,
                         state.toTarget().copy(archived = sessionArchived),
@@ -457,12 +514,17 @@ fun ConversationScreen(
                         { command -> state.restoreDraft(ChatDraft(command, emptyList())) },
                         { show("setup") },
                         { onOpenTools("workspace") },
+                        onTeamTakeover = if (!sessionArchived && teamId == null && !store.denied)
+                            ({ show("takeover") }) else null,
                         contextUsage =
                             visibleTurns.asReversed().firstNotNullOfOrNull {
                                 it.entry.optJSONObject("work")?.optJSONObject("context")
                             },
                     )
-                ConversationToolbarButton("plus", tr("新建会话")) { onOpenTools("new") }
+                if (member == null) ConversationToolbarButton("plus", tr("新建会话")) { onOpenTools("new") }
+                else if (memberDispatch != null) ConversationToolbarButton("more", tr("成员操作", "Member actions", "メンバー操作")) {
+                    show("memberActions")
+                }
             }
             if (LocalSessionInventory.current?.offline == true) {
                 ChatLabel(
@@ -475,367 +537,462 @@ fun ConversationScreen(
                         .padding(horizontal = 14.dp, vertical = 7.dp),
                 )
             }
-            BoxWithConstraints(
-                Modifier.weight(1f).widthIn(max = 760.dp).fillMaxWidth().sidebarTranscript(closed)
-            ) {
-                val height = maxHeight
-                if (state.fresh && state.localCreatedAt == 0L && visibleTurns.isEmpty())
-                    Column(
-                        Modifier.fillMaxSize()
-                            .verticalScroll(rememberScrollState())
-                            .padding(horizontal = 16.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        ChatWelcome(state.welcomeGreeting, Modifier.heightIn(min = height * .75f))
-                    }
-                else {
-                    LazyColumn(
-                        state = list,
-                        modifier = Modifier.fillMaxSize()
-                            .padding(top = 6.dp)
-                            .nestedScroll(scrollInput),
-                        reverseLayout = true,
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(17.dp, Alignment.Top),
-                    ) {
-                        item(key = "run-status") {
-                            Column(Modifier.fillMaxWidth().heightIn(min = 1.dp)) {
-                                ChatRunStatus(state, sendMode, { show(it) }, unavailableReferences) { referenceToOpen = it }
-                                if (state.previewModelChange) {
-                                    ChatTurnModel(state.provider, state.selectedModel)
-                                        .changeFrom(recordedModel, state.catalogs)?.let { ChatModelChangeNotice(it) }
-                                }
-                            }
-                        }
-                        items(
-                            visibleTurns.size,
-                            key = { reverse -> "turn:${visibleTurns.lastIndex-reverse}" },
-                        ) { reverse ->
-                            val at = visibleTurns.lastIndex - reverse
-                            val turn = visibleTurns[at]
-                            val sending = turn.outgoing?.takeIf { it.error == null }
-                            val change = modelChanges[at] ?: sending?.let {
-                                ChatTurnModel(it.engine, it.options.s("model")).changeFrom(recordedModel, state.catalogs)
-                            }
-                            Column(verticalArrangement = Arrangement.spacedBy(17.dp)) {
-                                if (change != null) ChatModelChangeNotice(change)
-                                ChatMessage(
-                                    state,
-                                    turn,
-                                    session?.searchTerm.orEmpty(),
-                                    { img ->
-                                        val all = visibleTurns.flatMap { it.images }
-                                        gallery = all to all.indexOf(img).coerceAtLeast(0)
-                                    },
-                                    { url -> onOpenTools("file:$url") },
-                                    { failed -> sessions.send(state, sendMode, failed) },
-                                    { failed ->
-                                        state.outgoing.removeAll { it.id == failed.id }
-                                        state.restoreDraft(failed.draft)
-                                    },
-                                    unavailableReferences = unavailableReferences,
-                                    onReference = { referenceToOpen = it },
-                                )
-                            }
-                        }
-                        if (state.readError.isNotBlank())
-                            item { ChatLabel(tr(state.readError), 13, color = palette.danger) }
-                        if (state.loading && visibleTurns.isEmpty())
-                            item {
-                                CircularProgressIndicator(
-                                    Modifier.size(24.dp),
-                                    color = palette.accent,
-                                )
-                            }
-                    }
-                    if (!scrollPolicy.follow && !atBottom)
-                        ChatGlyph(
-                            "down",
-                            tr("回到最新消息"),
-                            Modifier.align(Alignment.BottomEnd).padding(12.dp),
-                            filled = true,
-                        ) {
-                            scrollPolicy.resume()
-                            scope.launch { list.animateScrollToItem(0) }
-                        }
+            if (teamId != null && (state.localCreatedAt != 0L || !state.fresh))
+                TeamTabs(showOrg, teamRun) {
+                    focus.clearFocus()
+                    panel = ""
+                    state.showTeamOrg = it
                 }
-                if (panel.isNotBlank()) {
-                    val panelShape = RoundedCornerShape(24.dp)
-                    Box(
-                        Modifier.fillMaxSize().pointerInput(panel) {
-                            detectTapGestures { panel = "" }
-                        }
-                    )
-                    Column(
-                        Modifier.align(Alignment.BottomCenter)
-                            .padding(horizontal = 12.dp, vertical = 3.dp)
-                            .widthIn(max = 736.dp)
-                            .fillMaxWidth()
-                            .heightIn(max = height * .95f)
-                            .clip(panelShape)
-                            .background(palette.paper)
-                            .border(1.dp, palette.line, panelShape)
-                            .verticalScroll(rememberScrollState())
-                            .padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        when (panel) {
-                            "models" -> ChatModels(state)
-                            "permissions" -> ChatPermissions(state)
-                            "agents" -> ChatAgents(state, agents)
-                        }
-                    }
+            if (showOrg) {
+                TeamOrgChart(state, teamRun, Modifier.weight(1f).widthIn(max = 760.dp).fillMaxWidth(), visible && foreground) {
+                    memberRoute = it
                 }
-            }
-            if (agents.isNotEmpty())
-                ChatChip(tr("智能体") + " · ${agents.size}", panel == "agents") { toggle("agents") }
-            val composerShape = RoundedCornerShape(26.dp)
-            Column(
-                Modifier.widthIn(max = 760.dp)
-                    .fillMaxWidth()
-                    .padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 6.dp)
-                    .clip(composerShape)
-                    // The effort wave is drawn behind this opaque surface.
-                    .background(palette.paper)
-                    .border(
-                        1.dp,
-                        if (panel.isNotBlank()) palette.tintLine else palette.line,
-                        composerShape,
-                    )
-                    .padding(horizontal = 10.dp, vertical = 6.dp)
-            ) {
-                if (state.withdrawn || state.parked.isNotEmpty())
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        if (state.withdrawn) ChatLabel(tr("正在修改已撤回的消息"), 12, color = palette.muted)
-                        Spacer(Modifier.weight(1f))
-                        if (state.parked.isNotEmpty())
-                            ChatChip(tr("切换草稿")) { state.restoreDraft(state.parked.removeAt(0)) }
-                    }
-                if (state.images.isNotEmpty())
-                    ChatImageStrip(
-                        state,
-                        state.images.toList(),
-                        { image -> gallery = state.images.toList() to state.images.indexOf(image) },
-                        { state.images.remove(it) },
-                    )
-                if (state.references.isNotEmpty()) {
-                    Row(
-                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        state.references.forEach { reference ->
-                            Row(
-                                Modifier.clip(RoundedCornerShape(10.dp)).background(palette.soft)
-                                    .padding(start = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                ChatLabel(reference.title, 13, modifier = Modifier.widthIn(max = 165.dp), lines = 1)
-                                ChatGlyph("close", tr("移除 {name}").replace("{name}", reference.title)) {
-                                    state.references.remove(reference)
-                                }
-                            }
-                        }
-                    }
-                }
-                Box(
-                    Modifier.fillMaxWidth()
-                        .padding(start = 8.dp, end = 8.dp, top = 12.dp, bottom = 11.dp)
+            } else {
+                BoxWithConstraints(
+                    Modifier.weight(1f).widthIn(max = 760.dp).fillMaxWidth().sidebarTranscript(closed)
                 ) {
-                    val hint = tr("输入消息…", "Enter a message…", "メッセージを入力…")
-                    val label = tr("消息", "Message", "メッセージ")
-                    if (state.draft.isEmpty()) ChatLabel(hint, 16, color = palette.placeholder)
-                    BasicTextField(
-                        state.draft,
-                        {
-                            state.draft = it
-                            panel = ""
-                        },
-                        Modifier.fillMaxWidth().semantics { contentDescription = label },
-                        minLines = 2,
-                        maxLines = 5,
-                        textStyle =
-                            TextStyle(color = palette.ink, fontSize = 16.sp, lineHeight = 21.sp),
-                        cursorBrush = SolidColor(palette.accent),
-                    )
-                }
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    var attach by remember { mutableStateOf(false) }
-                    Box {
-                        ChatGlyph(
-                            "plus",
-                            tr("附件与会话配置"),
-                            Modifier.size(36.dp).background(palette.soft, CircleShape),
+                    val height = maxHeight
+                    if (member == null && state.fresh && state.localCreatedAt == 0L && visibleTurns.isEmpty())
+                        Column(
+                            Modifier.fillMaxSize()
+                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = 16.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
-                            attach = true
+                            ChatWelcome(state.welcomeGreeting, Modifier.heightIn(min = height * .75f))
                         }
-                        DropdownMenu(attach, { attach = false }, containerColor = palette.paper) {
-                            listOf("照片图库", "从文件选取", "粘贴", "会话配置").forEachIndexed { i, v
-                                ->
+                    else {
+                        LazyColumn(
+                            state = list,
+                            modifier = Modifier.fillMaxSize()
+                                .padding(top = 6.dp)
+                                .nestedScroll(scrollInput),
+                            reverseLayout = true,
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(17.dp, Alignment.Top),
+                        ) {
+                            item(key = "run-status") {
+                                Column(Modifier.fillMaxWidth().heightIn(min = 1.dp)) {
+                                    ChatRunStatus(
+                                        state, sendMode, { show(it) }, unavailableReferences,
+                                        memberAction = if (member != null && memberDispatch != null) { name, fields ->
+                                            store.action(name, member.runId, memberDispatch.id, *fields)
+                                        } else null,
+                                    ) { referenceToOpen = it }
+                                    if (member != null && pendingQuestion != null && state.question == null)
+                                        ChatChip(tr("回答问题"), true) { show("question") }
+                                    if (memberDispatch?.approval != null && state.snapshot?.optJSONObject("approval") == null)
+                                        ChatChip(tr("审批详情"), true) { show("memberActions") }
+                                    if (state.previewModelChange) {
+                                        ChatTurnModel(state.provider, state.selectedModel)
+                                            .changeFrom(recordedModel, state.catalogs)?.let { ChatModelChangeNotice(it) }
+                                    }
+                                }
+                            }
+                            items(
+                                visibleTurns.size,
+                                key = { reverse -> "turn:${visibleTurns.lastIndex-reverse}" },
+                            ) { reverse ->
+                                val at = visibleTurns.lastIndex - reverse
+                                val turn = visibleTurns[at]
+                                val sending = turn.outgoing?.takeIf { it.error == null }
+                                val change = modelChanges[at] ?: sending?.let {
+                                    ChatTurnModel(it.engine, it.options.s("model")).changeFrom(recordedModel, state.catalogs)
+                                }
+                                val highlight = at == taskIndex
+                                Column(
+                                    modifier = if (highlight) Modifier.fillMaxWidth()
+                                        .testTag("team.task.highlight")
+                                        .background(palette.tint, RoundedCornerShape(14.dp)).padding(8.dp)
+                                    else Modifier,
+                                    verticalArrangement = Arrangement.spacedBy(17.dp),
+                                ) {
+                                    if (change != null) ChatModelChangeNotice(change)
+                                    ChatMessage(
+                                        state,
+                                        turn,
+                                        session?.searchTerm.orEmpty(),
+                                        { img ->
+                                            val all = visibleTurns.flatMap { it.images }
+                                            gallery = all to all.indexOf(img).coerceAtLeast(0)
+                                        },
+                                        { url -> onOpenTools("file:$url") },
+                                        { failed -> sessions.send(state, sendMode, failed) },
+                                        { failed ->
+                                            state.outgoing.removeAll { it.id == failed.id }
+                                            state.restoreDraft(failed.draft)
+                                        },
+                                        unavailableReferences = unavailableReferences,
+                                        onReference = { referenceToOpen = it },
+                                    )
+                                }
+                            }
+                            if (state.readError.isNotBlank())
+                                item { ChatLabel(tr(state.readError), 13, color = palette.danger) }
+                            if (state.loading && visibleTurns.isEmpty())
+                                item {
+                                    CircularProgressIndicator(
+                                        Modifier.size(24.dp),
+                                        color = palette.accent,
+                                    )
+                                }
+                        }
+                        if (!scrollPolicy.follow && !atBottom)
+                            ChatGlyph(
+                                "down",
+                                tr("回到最新消息"),
+                                Modifier.align(Alignment.BottomEnd).padding(12.dp),
+                                filled = true,
+                            ) {
+                                scrollPolicy.resume()
+                                scope.launch { list.animateScrollToItem(0) }
+                            }
+                    }
+                    if (panel.isNotBlank()) {
+                        val panelShape = RoundedCornerShape(24.dp)
+                        Box(
+                            Modifier.fillMaxSize().pointerInput(panel) {
+                                detectTapGestures { panel = "" }
+                            }
+                        )
+                        Column(
+                            Modifier.align(Alignment.BottomCenter)
+                                .padding(horizontal = 12.dp, vertical = 3.dp)
+                                .widthIn(max = 736.dp)
+                                .fillMaxWidth()
+                                .heightIn(max = height * .95f)
+                                .clip(panelShape)
+                                .background(palette.paper)
+                                .border(1.dp, palette.line, panelShape)
+                                .verticalScroll(rememberScrollState())
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            when (panel) {
+                                "models" -> ChatModels(state, lockProvider = teamId != null || member != null)
+                                "permissions" -> ChatPermissions(state)
+                                "agents" -> ChatAgents(state, agents)
+                            }
+                        }
+                    }
+                }
+                if (agents.isNotEmpty())
+                    ChatChip(tr("智能体") + " · ${agents.size}", panel == "agents") { toggle("agents") }
+                if (member == null && state.fresh && state.localCreatedAt == 0L)
+                    TeamPresetChips(state)
+                teamRun?.pendingPlan?.let { plan ->
+                    BoxWithConstraints(Modifier.fillMaxWidth().widthIn(max = 760.dp)) {
+                        TeamPlanCard(
+                            store, teamRun, plan, Modifier.padding(horizontal = 12.dp)
+                                .heightIn(max = minOf(245.dp, maxHeight * .40f)),
+                        )
+                    }
+                }
+                val composerShape = RoundedCornerShape(26.dp)
+                Column(
+                    Modifier.widthIn(max = 760.dp)
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 6.dp)
+                        .clip(composerShape)
+                        // The effort wave is drawn behind this opaque surface.
+                        .background(palette.paper)
+                        .border(
+                            1.dp,
+                            if (panel.isNotBlank()) palette.tintLine else palette.line,
+                            composerShape,
+                        )
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                    if (member != null) {
+                        val roleName = session?.title.orEmpty()
+                        ChatLabel(
+                            tr("对「{name}」发言 · 完成后自动汇报 Master", "Message {name} · Reports to Master when finished",
+                                "「{name}」に発言 · 完了後に Master へ報告").replace("{name}", roleName),
+                            12, color = palette.muted, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        )
+                        if (state.hasMemberOverrides && memberDispatch?.live != true) {
+                            ChatLabel(
+                                tr("成员结束后会按团队预设重新启动。", "A finished member restarts with its team preset.",
+                                    "終了したメンバーはチームプリセットで再開します。"), 12, color = palette.muted,
+                            )
+                            ChatChip(tr("恢复团队预设", "Restore team preset", "チームプリセットに戻す")) {
+                                state.resetMemberOptions()
+                            }
+                        }
+                    }
+                    if (state.withdrawn || state.parked.isNotEmpty())
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            if (state.withdrawn) ChatLabel(tr("正在修改已撤回的消息"), 12, color = palette.muted)
+                            Spacer(Modifier.weight(1f))
+                            if (state.parked.isNotEmpty())
+                                ChatChip(tr("切换草稿")) { state.restoreDraft(state.parked.removeAt(0)) }
+                        }
+                    if (state.images.isNotEmpty())
+                        ChatImageStrip(
+                            state,
+                            state.images.toList(),
+                            { image -> gallery = state.images.toList() to state.images.indexOf(image) },
+                            { state.images.remove(it) },
+                        )
+                    if (state.references.isNotEmpty()) {
+                        Row(
+                            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            state.references.forEach { reference ->
+                                Row(
+                                    Modifier.clip(RoundedCornerShape(10.dp)).background(palette.soft)
+                                        .padding(start = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    ChatLabel(reference.title, 13, modifier = Modifier.widthIn(max = 165.dp), lines = 1)
+                                    ChatGlyph("close", tr("移除 {name}").replace("{name}", reference.title)) {
+                                        state.references.remove(reference)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Box(
+                        Modifier.fillMaxWidth()
+                            .padding(start = 8.dp, end = 8.dp, top = 12.dp, bottom = 11.dp)
+                    ) {
+                        val hint = tr("输入消息…", "Enter a message…", "メッセージを入力…")
+                        val label = tr("消息", "Message", "メッセージ")
+                        if (state.draft.isEmpty()) ChatLabel(hint, 16, color = palette.placeholder)
+                        BasicTextField(
+                            state.draft,
+                            {
+                                state.draft = it
+                                panel = ""
+                            },
+                            Modifier.fillMaxWidth().semantics { contentDescription = label },
+                            minLines = 2,
+                            maxLines = 5,
+                            textStyle =
+                                TextStyle(color = palette.ink, fontSize = 16.sp, lineHeight = 21.sp),
+                            cursorBrush = SolidColor(palette.accent),
+                        )
+                    }
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        var attach by remember { mutableStateOf(false) }
+                        if (member == null) Box {
+                            ChatGlyph(
+                                "plus",
+                                tr("附件与会话配置"),
+                                Modifier.size(36.dp).background(palette.soft, CircleShape),
+                            ) {
+                                attach = true
+                            }
+                            DropdownMenu(attach, { attach = false }, containerColor = palette.paper) {
+                                listOf("照片图库", "从文件选取", "粘贴", "会话配置").forEachIndexed { i, v
+                                    ->
+                                    DropdownMenuItem(
+                                        text = { ChatLabel(tr(v)) },
+                                        onClick = {
+                                            attach = false
+                                            panel = ""
+                                            when (i) {
+                                                0 ->
+                                                    photoPicker.launch(
+                                                        androidx.activity.result.PickVisualMediaRequest(
+                                                            ActivityResultContracts.PickVisualMedia
+                                                                .ImageOnly
+                                                        )
+                                                    )
+                                                1 -> imagePicker.launch(arrayOf("image/*"))
+                                                2 -> {
+                                                    val uri =
+                                                        (context.getSystemService(
+                                                                android.content.Context
+                                                                    .CLIPBOARD_SERVICE
+                                                            ) as android.content.ClipboardManager)
+                                                            .primaryClip
+                                                            ?.takeIf { it.itemCount > 0 }
+                                                            ?.getItemAt(0)
+                                                            ?.uri
+                                                    if (uri != null)
+                                                        scope.launch { addChatImage(state, uri) }
+                                                    else state.notice = "请选择 PNG、JPEG、GIF 或 WebP 图片。"
+                                                }
+                                                3 -> show("setup")
+                                            }
+                                        },
+                                    )
+                                }
                                 DropdownMenuItem(
-                                    text = { ChatLabel(tr(v)) },
+                                    text = { ChatLabel(tr("引用会话")) },
+                                    enabled = !state.sending && state.references.size < maxConversationReferences,
                                     onClick = {
                                         attach = false
                                         panel = ""
-                                        when (i) {
-                                            0 ->
-                                                photoPicker.launch(
-                                                    androidx.activity.result.PickVisualMediaRequest(
-                                                        ActivityResultContracts.PickVisualMedia
-                                                            .ImageOnly
-                                                    )
-                                                )
-                                            1 -> imagePicker.launch(arrayOf("image/*"))
-                                            2 -> {
-                                                val uri =
-                                                    (context.getSystemService(
-                                                            android.content.Context
-                                                                .CLIPBOARD_SERVICE
-                                                        ) as android.content.ClipboardManager)
-                                                        .primaryClip
-                                                        ?.takeIf { it.itemCount > 0 }
-                                                        ?.getItemAt(0)
-                                                        ?.uri
-                                                if (uri != null)
-                                                    scope.launch { addChatImage(state, uri) }
-                                                else state.notice = "请选择 PNG、JPEG、GIF 或 WebP 图片。"
-                                            }
-                                            3 -> show("setup")
-                                        }
+                                        show("references")
                                     },
                                 )
                             }
-                            DropdownMenuItem(
-                                text = { ChatLabel(tr("引用会话")) },
-                                enabled = !state.sending && state.references.size < maxConversationReferences,
-                                onClick = {
-                                    attach = false
-                                    panel = ""
-                                    show("references")
-                                },
-                            )
                         }
-                    }
-                    if (state.catalog.rows("permission_modes").isNotEmpty()) {
-                        val mode =
-                            state.permission.ifBlank { state.catalog.s("default_permission_mode") }
-                        val icon = permissionModeIcon(mode)
-                        ChatGlyph(
-                            icon,
-                            tr("权限"),
-                            Modifier.size(38.dp),
-                            color = if (icon == "unlock") palette.danger else palette.muted,
-                        ) {
-                            toggle("permissions")
-                        }
-                    }
-                    Spacer(Modifier.weight(.15f))
-                    if (state.supportsFast)
-                        ChatGlyph(
-                            "bolt",
-                            tr("快速模式"),
-                            Modifier.size(34.dp)
-                                .background(
-                                    if (state.effectiveFast) palette.tint else Color.Transparent,
-                                    CircleShape,
-                                ),
-                            color = if (state.effectiveFast) palette.accent else palette.muted,
-                        ) {
-                            panel = ""
-                            state.fast = !state.effectiveFast
-                            state.saveModel()
-                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                        }
-                    val modelLabel =
-                        state.choice.s("label").ifBlank {
-                            state.selectedModel.ifBlank { tr("选择模型") }
-                        }
-                    val localizedEffort = effortLabel.takeIf { it.isNotBlank() }?.let { tr(it) }
-                    val modelsExpanded = panel == "models"
-                    Row(
-                        Modifier.weight(1f)
-                            .heightIn(min = 36.dp)
-                            .clip(CircleShape)
-                            .background(if (modelsExpanded) palette.tint else palette.soft)
-                            .testTag("conversation.models")
-                            .clickable(role = Role.Button) { toggle("models") }
-                            .semantics {
-                                if (!showEffortText && localizedEffort != null) stateDescription = localizedEffort
+                        if (state.catalog.rows("permission_modes").isNotEmpty()) {
+                            val mode =
+                                state.permission.ifBlank { state.catalog.s("default_permission_mode") }
+                            val icon = permissionModeIcon(mode)
+                            ChatGlyph(
+                                icon,
+                                tr("权限"),
+                                Modifier.size(38.dp),
+                                color = if (icon == "unlock") palette.danger else palette.muted,
+                            ) {
+                                toggle("permissions")
                             }
-                            .padding(horizontal = 6.dp),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        ChatLabel(
-                            if (showEffortText && localizedEffort != null) "$modelLabel · $localizedEffort"
-                            else modelLabel,
-                            13,
-                            true,
-                            palette.muted,
-                            modifier = Modifier.weight(1f, fill = false),
-                            lines = 1,
-                        )
-                        DropdownChevron(
-                            modelsExpanded,
-                            if (modelsExpanded) palette.accent else palette.muted,
-                        )
-                    }
-                    Spacer(Modifier.width(5.dp))
-                    val stop = state.run.isNotBlank() && !state.hasDraft
-                    val chooseDestination = state.fresh && state.localCreatedAt == 0L && state.needsWorkingDirectory
-                    val active = if (stop) !state.acting else state.canSend || (chooseDestination && state.canSubmitDraft)
-                    val label =
-                        tr(
-                            if (stop) "停止回复"
-                            else if (state.run.isBlank()) "发送"
-                            else if (
-                                sendMode == "steer" && state.references.isEmpty() && supportsSteering(state.provider) &&
-                                    state.provider ==
-                                        state.snapshot.s("provider").ifBlank {
-                                            state.snapshot.s("active_provider")
-                                        }
-                            )
-                                "引导会话"
-                            else "加入队列"
-                        )
-                    Box(
-                        Modifier.size(38.dp)
-                            .clip(CircleShape)
-                            .background(
-                                if (stop) palette.dangerSurface
-                                else if (active) palette.accent else palette.soft
-                            )
-                            .clickable(enabled = active) {
+                        }
+                        Spacer(Modifier.weight(.15f))
+                        if (state.supportsFast)
+                            ChatGlyph(
+                                "bolt",
+                                tr("快速模式"),
+                                Modifier.size(34.dp)
+                                    .background(
+                                        if (state.effectiveFast) palette.tint else Color.Transparent,
+                                        CircleShape,
+                                    ),
+                                color = if (state.effectiveFast) palette.accent else palette.muted,
+                            ) {
                                 panel = ""
-                                if (stop)
-                                    scope.launch { state.stop() }
-                                else if (chooseDestination)
-                                    show("destination")
-                                else {
-                                    focus.clearFocus()
-                                    scrollPolicy.resume()
-                                    sessions.send(state, sendMode)
-                                }
+                                state.fast = !state.effectiveFast
+                                state.saveModel()
+                                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                             }
-                            .semantics { contentDescription = label },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        ChatIcon(
-                            if (stop) "stop" else "up",
-                            if (stop) palette.danger
-                            else if (active) palette.onAccent else palette.muted.copy(alpha = .5f),
-                        )
+                        val modelLabel =
+                            state.choice.s("label").ifBlank {
+                                state.selectedModel.ifBlank { tr("选择模型") }
+                            }
+                        val localizedEffort = effortLabel.takeIf { it.isNotBlank() }?.let { tr(it) }
+                        val modelsExpanded = panel == "models"
+                        Row(
+                            Modifier.weight(1f)
+                                .heightIn(min = 36.dp)
+                                .clip(CircleShape)
+                                .background(if (modelsExpanded) palette.tint else palette.soft)
+                                .testTag("conversation.models")
+                                .clickable(role = Role.Button) { toggle("models") }
+                                .semantics {
+                                    if (!showEffortText && localizedEffort != null) stateDescription = localizedEffort
+                                }
+                                .padding(horizontal = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            ChatLabel(
+                                if (showEffortText && localizedEffort != null) "$modelLabel · $localizedEffort"
+                                else modelLabel,
+                                13,
+                                true,
+                                palette.muted,
+                                modifier = Modifier.weight(1f, fill = false),
+                                lines = 1,
+                            )
+                            DropdownChevron(
+                                modelsExpanded,
+                                if (modelsExpanded) palette.accent else palette.muted,
+                            )
+                        }
+                        Spacer(Modifier.width(5.dp))
+                        val stop = if (member == null) state.run.isNotBlank() && !state.hasDraft
+                            else memberDispatch?.live == true && !state.hasDraft
+                        val chooseDestination = state.fresh && state.localCreatedAt == 0L && state.needsWorkingDirectory
+                        val active = if (member != null) memberDispatch != null && !store.busy && !state.acting &&
+                            (stop || state.draft.isNotBlank() && (!state.hasMemberOverrides ||
+                                memberDispatch.live && memberDispatch.workerRunId.isNotEmpty()))
+                            else if (stop) !state.acting
+                            else state.canSend || (chooseDestination && state.canSubmitDraft)
+                        val label =
+                            tr(
+                                if (stop) "停止回复"
+                                else if (member != null || state.run.isBlank()) "发送"
+                                else if (
+                                    sendMode == "steer" && state.references.isEmpty() && supportsSteering(state.provider) &&
+                                        state.provider ==
+                                            state.snapshot.s("provider").ifBlank {
+                                                state.snapshot.s("active_provider")
+                                            }
+                                )
+                                    "引导会话"
+                                else "加入队列"
+                            )
+                        Box(
+                            Modifier.size(38.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (stop) palette.dangerSurface
+                                    else if (active) palette.accent else palette.soft
+                                )
+                                .clickable(enabled = active) {
+                                    panel = ""
+                                    if (member != null && memberDispatch != null) {
+                                        if (stop) show("memberActions")
+                                        else {
+                                            val message = state.draft
+                                            focus.clearFocus()
+                                            state.acting = true
+                                            scope.launch {
+                                                try {
+                                                    val workerRun = memberDispatch.workerRunId
+                                                    if (state.hasMemberOverrides && memberDispatch.live && workerRun.isNotEmpty()) {
+                                                        api.post(
+                                                            "/api/runs/${segmentChat(workerRun)}/messages",
+                                                            chatJson(
+                                                                "prompt" to message.trim(), "provider" to state.provider,
+                                                                "mode" to "queue", "options" to state.teamMemberOptions(),
+                                                            ),
+                                                        )
+                                                    } else store.action(
+                                                        "send_message", member.runId, memberDispatch.id,
+                                                        "message" to message.trim(), "interrupt" to (sendMode == "steer"),
+                                                    )
+                                                    if (state.draft == message) state.draft = ""
+                                                    state.notice = ""
+                                                    scrollPolicy.resume()
+                                                    list.scrollToItem(0)
+                                                } catch (error: kotlinx.coroutines.CancellationException) {
+                                                    throw error
+                                                } catch (error: Exception) {
+                                                    store.handleFailure(error)
+                                                    state.notice = chatFailure(error)
+                                                } finally {
+                                                    state.acting = false
+                                                }
+                                            }
+                                        }
+                                    } else if (stop)
+                                        scope.launch { state.stop() }
+                                    else if (chooseDestination)
+                                        show("destination")
+                                    else {
+                                        focus.clearFocus()
+                                        scrollPolicy.resume()
+                                        sessions.send(state, sendMode)
+                                    }
+                                }
+                                .semantics { contentDescription = label },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            ChatIcon(
+                                if (stop) "stop" else "up",
+                                if (stop) palette.danger
+                                else if (active) palette.onAccent else palette.muted.copy(alpha = .5f),
+                            )
+                        }
                     }
+                    if (state.notice.isNotBlank())
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            ChatLabel(
+                                tr(state.notice),
+                                13,
+                                color = palette.danger,
+                                modifier = Modifier.weight(1f),
+                            )
+                            ChatGlyph("close", tr("关闭")) { state.notice = "" }
+                        }
                 }
-                if (state.notice.isNotBlank())
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        ChatLabel(
-                            tr(state.notice),
-                            13,
-                            color = palette.danger,
-                            modifier = Modifier.weight(1f),
-                        )
-                        ChatGlyph("close", tr("关闭")) { state.notice = "" }
-                    }
             }
         }
         when (sheet) {
@@ -845,24 +1002,21 @@ fun ConversationScreen(
             }
             "destination" -> ChatDestination(state) { sheet = "" }
             "setup" -> ChatSetup(state) { sheet = "" }
-            "question" -> ChatQuestion(state) { sheet = "" }
-            "approval" -> ChatApprovalDetails(state) { sheet = "" }
-            "helpers",
-            "helperActivity" ->
-                ChatHelpers(
-                    api,
-                    state.provider,
-                    state.id,
-                    state.run,
-                    state.cwd,
-                    sheet,
-                    { sheet = "" },
-                    displayedHelpers,
-                    {
-                        state.helpers = it
-                        sheet = ""
-                    },
+            "question" -> {
+                ChatQuestion(
+                    state, dismiss = { sheet = "" }, question = pendingQuestion,
+                    submit = if (member != null && memberDispatch != null) { question, answers ->
+                        store.action(
+                            "answer_question", member.runId, memberDispatch.id,
+                            "question_id" to question, "answers" to answers,
+                        )
+                    } else null,
                 )
+            }
+            "approval" -> ChatApprovalDetails(state) { sheet = "" }
+            "takeover" -> if (!store.denied) TeamTakeoverSheet(state) { sheet = "" }
+            "memberActions" -> if (member != null && memberDispatch != null)
+                TeamMemberActions(store, member.runId, memberDispatch) { sheet = "" }
         }
         gallery?.let { ChatGallery(state, it.first, it.second) { gallery = null } }
     }

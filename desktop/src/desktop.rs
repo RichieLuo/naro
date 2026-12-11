@@ -186,8 +186,14 @@ enum Update {
     ReferenceCandidates(uuid::Uuid, Result<Vec<crate::service::references::ReferenceCandidate>, String>),
     ReferenceLinked(uuid::Uuid, Result<ConversationReference, String>),
     ReferenceTarget(u64, String, Result<Option<reference_actions::ReferenceTarget>, String>),
+    ReferenceTakeover(
+        u64,
+        Option<String>,
+        Result<(ConversationReference, Vec<NaroProject>), String>,
+    ),
     ProjectAdded(u64, Result<NaroProject, String>),
     ProjectUpdated(u64, Result<NaroProject, String>),
+    SidebarPinSaved(SidebarPinTarget, bool, Result<bool, String>),
     ProjectDeleted(u64, String, Result<(), String>),
     ConversationUpdated(u64, bool, Result<NaroConversation, String>),
     TaskShareUpdated(u64, Result<crate::web::task_share::ShareSettings, String>),
@@ -222,13 +228,16 @@ enum Update {
     ProvidersLoaded(String, Result<Vec<account::ProviderMeta>, String>),
     PrivacyLoaded(Result<account::RelayPrivacyInfo, String>),
     AccountDeleted(Result<(), String>),
-    Activity(u64, Result<remote::RemoteActivity, String>),
-    AttentionRead(SessionAttention, AttentionRead, bool),
+    Activity(u64, u64, Result<remote::RemoteActivity, String>),
+    AttentionRead(uuid::Uuid, bool),
     Snapshot(u64, String, Result<Option<Snapshot>, String>),
     OutgoingSnapshot(u64, String, Result<Option<Snapshot>, String>),
     TeamSnapshot(String, String, Result<Option<Snapshot>, String>),
     TeamTranscript(String, Result<Option<Transcript>, String>),
-    MemberSubmitted(String, uuid::Uuid, Result<Option<RunSummary>, SendFailure>),
+    MemberSubmitted(
+        String,
+        Result<Option<RunSummary>, (SendFailure, ComposerDraft)>,
+    ),
     TeamStop(String, String, Result<(), String>),
     Permission(u64, Result<Option<String>, String>),
     RunCommand(String, RunCommand, Result<Option<ComposerDraft>, String>),
@@ -246,18 +255,30 @@ enum Update {
     RoutingGroupImported(Result<crate::routing::RoutingGroupImport, String>),
 }
 
-const SIDEBAR_PINS_KEY: &str = "sidebar_pins_v1";
-
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
 enum SidebarPin {
     Project,
     Conversation,
 }
 
-#[derive(Default, Deserialize, Serialize)]
-struct SidebarPins {
-    projects: HashSet<String>,
-    conversations: HashSet<String>,
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct SidebarPinTarget {
+    scope: ModelCatalogScope,
+    kind: SidebarPin,
+    id: String,
+}
+
+struct PendingSidebarPin {
+    pinned: bool,
+    workspace: Workspace,
+}
+
+struct PendingAttentionRead {
+    id: uuid::Uuid,
+    scope: ModelCatalogScope,
+    target: SessionAttention,
+    read: AttentionRead,
+    retry_at: Option<Instant>,
 }
 
 struct Desktop {
@@ -277,8 +298,7 @@ struct Desktop {
     outbox: Sender<(u64, Update)>,
     projects: Vec<NaroProject>,
     conversations: Vec<NaroConversation>,
-    sidebar_pins: HashMap<String, SidebarPins>,
-    sidebar_pins_dirty: bool,
+    pending_pins: HashMap<SidebarPinTarget, PendingSidebarPin>,
     workspace_loading: bool,
     workspace_manual_refresh: bool,
     workspace_projects_loaded: bool,
@@ -289,8 +309,8 @@ struct Desktop {
     catalog_epoch: u64,
     running: Vec<RunSummary>,
     attention: Vec<SessionAttention>,
-    attention_read_pending: bool,
-    attention_read_retry: Instant,
+    attention_reads: Vec<PendingAttentionRead>,
+    attention_read_revision: u64,
     last_runs: Instant,
     activity_pending: bool,
     last_snapshot: Instant,
@@ -332,6 +352,7 @@ struct Desktop {
     cli_import: Option<CliImportState>,
     reference_picker: Option<ReferencePicker>,
     reference_opening: Option<String>,
+    reference_takeover_pending: bool,
     action_dialog: Option<ActionDialog>,
     action_serial: u64,
     action_pending: bool,
@@ -471,11 +492,7 @@ impl Desktop {
             outbox,
             projects: Vec::new(),
             conversations: Vec::new(),
-            sidebar_pins: cc
-                .storage
-                .and_then(|storage| eframe::get_value(storage, SIDEBAR_PINS_KEY))
-                .unwrap_or_default(),
-            sidebar_pins_dirty: false,
+            pending_pins: HashMap::new(),
             workspace_loading: false,
             workspace_manual_refresh: false,
             workspace_projects_loaded: false,
@@ -486,8 +503,8 @@ impl Desktop {
             catalog_epoch: 0,
             running: Vec::new(),
             attention: Vec::new(),
-            attention_read_pending: false,
-            attention_read_retry: Instant::now(),
+            attention_reads: Vec::new(),
+            attention_read_revision: 0,
             last_runs: Instant::now(),
             activity_pending: false,
             last_snapshot: Instant::now(),
@@ -576,6 +593,7 @@ impl Desktop {
             cli_import: None,
             reference_picker: None,
             reference_opening: None,
+            reference_takeover_pending: false,
             action_dialog: None,
             action_serial: 0,
             action_pending: false,
@@ -702,13 +720,11 @@ impl eframe::App for Desktop {
         self.inline_previews.sync(ctx, frame, self.settings_page.is_some());
         if (self.model_catalogs.dirty
             || self.usage_cache.dirty
-            || self.sidebar_pins_dirty
             || self.notification_settings_dirty)
             && let Some(storage) = frame.storage_mut()
         {
             self.model_catalogs.persist(storage);
             self.usage_cache.persist(storage);
-            self.persist_sidebar_pins(storage);
             if self.notification_settings_dirty {
                 eframe::set_value(
                     storage,
@@ -727,7 +743,6 @@ impl eframe::App for Desktop {
         self.remember_conversation_layout();
         self.model_catalogs.persist(storage);
         self.usage_cache.persist(storage);
-        self.persist_sidebar_pins(storage);
         storage.set_string("relay_url", self.relay_url.clone());
         storage.set_string("language", self.language.code().to_owned());
         storage.set_string("appearance", self.appearance.code().to_owned());

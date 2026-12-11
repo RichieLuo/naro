@@ -40,6 +40,8 @@ export function createSessionSurfaces({
   getLanguage,
   getShowingArchive,
   ownsHelperSession,
+  canTakeover,
+  openTakeover,
 }) {
   let sessionSurface = null;
   const sessionPending = new Set();
@@ -65,7 +67,12 @@ export function createSessionSurfaces({
     const target = getView();
     const list = $("session-menu-list"); list.replaceChildren();
     const add = (label, kind, unavailable = false, description = "") => {
-      const row = button("", "picker-option session-menu-option", () => openSessionForm(kind, target));
+      const row = button("", "picker-option session-menu-option", () => {
+        if (kind === "takeover") {
+          closeSessionSurfaces();
+          openTakeover(target);
+        } else openSessionForm(kind, target);
+      });
       const copy = element("span", "", "picker-option-copy");
       copy.append(element("strong", t(label)));
       if (description) copy.append(element("small", t(description)));
@@ -78,6 +85,7 @@ export function createSessionSurfaces({
     add(isConversationPinned(target.sessionId) ? "取消置顶" : "置顶会话", "pin", busy);
     add(target.data?.archived ? "恢复归档" : "归档", target.data?.archived ? "unarchive" : "archive", busy);
     add("本轮设置", "setup", busy);
+    if (canTakeover(target)) add("团队接管", "takeover", busy);
     add("删除会话", "delete", busy);
     if (busy) list.append(element("p", t("运行结束后可用"), "session-hint"));
     sessionSurface = {target, kind:"menu", trigger:$("session-more")};
@@ -492,9 +500,10 @@ export function createSessionSurfaces({
     area.replaceChildren(element("h3",t("全文搜索结果")));
     if (nativeSearch.pending) { area.append(sessionStatus("正在搜索…")); return; }
     if (nativeSearch.error) { area.append(sessionStatus(nativeSearch.error)); return; }
-    for (const hit of nativeSearch.hits) {
+    const hits = nativeSearch.hits.filter(({conversation: conv}) =>
+      conv && !ownsHelperSession(conv.id, conv.last_provider || conv.provider, conv.run_id));
+    for (const hit of hits) {
       const conv = hit.conversation;
-      if (!conv) continue;
       const title = conv.title || t("未命名会话");
       const row = button("","search-hit",async () => {
         const term = nativeSearch.query;
@@ -518,7 +527,7 @@ export function createSessionSurfaces({
       row.append(heading, element("small", sub));
       area.append(row);
     }
-    if (!nativeSearch.hits.length) area.append(sessionStatus("没有匹配的消息"));
+    if (!hits.length) area.append(sessionStatus("没有匹配的消息"));
   }
   async function searchNativeMessages() {
     const query = $("session-search").value.trim(); if (!query) return;

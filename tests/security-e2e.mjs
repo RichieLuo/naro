@@ -1065,13 +1065,23 @@ try {
     assert.equal((await patchPin(route, true, userA.jar.header())).status, 401, "Pinning requires pairing");
     assert.equal((await patchPin(route, true, phoneA.jar.header(), "https://foreign.invalid")).status, 403,
       "Pinning requires the relay origin");
+    const readFromPhoneB = async endpoint => {
+      const response = await fetch(`${relayOrigin}${scopeA}/api/${endpoint}`, {headers: {Cookie: phoneB.jar.header()}});
+      assert.equal(response.status, 200);
+      return response.json();
+    };
+    const {updated_at} = (await readFromPhoneB("workspace"))[collection].find(record => record.id === id);
+    let revision = (await readFromPhoneB("activity")).title_revision;
     for (const pinned of [true, false]) {
       const updated = await patchPin(route, pinned);
       assert.equal(updated.status, 200, `Updating ${route} pinned=${pinned} must succeed through the relay`);
-      assert.equal((await updated.json()).pinned, pinned);
-      const inventory = await fetch(`${relayOrigin}${scopeA}/api/workspace`, {headers: {Cookie: phoneB.jar.header()}});
-      assert.equal(inventory.status, 200);
-      assert.equal((await inventory.json())[collection].find(record => record.id === id)?.pinned, pinned);
+      const saved = await updated.json();
+      assert.equal(saved.pinned, pinned);
+      assert.equal(saved.updated_at, updated_at, "Changing a pin keeps its original recent activity order");
+      const nextRevision = (await readFromPhoneB("activity")).title_revision;
+      assert.ok(nextRevision > revision, "Other clients are prompted to refresh the workspace");
+      revision = nextRevision;
+      assert.equal((await readFromPhoneB("workspace"))[collection].find(record => record.id === id)?.pinned, pinned);
     }
   }
   console.log("PASS: Remote project and conversation pinning, unpinning and workspace synchronization");

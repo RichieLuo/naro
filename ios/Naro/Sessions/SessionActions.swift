@@ -13,6 +13,7 @@ struct SessionActionsMenu: View {
     let onCommand: (String) -> Void
     let onSetup: () -> Void
     var onWorkspace: (() -> Void)? = nil
+    var onTeamTakeover: (() -> Void)? = nil
 
     @State private var menuPresented = false
     @State private var pendingDestination: MenuDestination?
@@ -23,6 +24,7 @@ struct SessionActionsMenu: View {
         case action(SessionActionKind)
         case setup
         case workspace
+        case teamTakeover
     }
 
     private var unavailable: Bool { busy || inventory.isNativeBusy(target) || inventory.isMutating(target) }
@@ -33,7 +35,7 @@ struct SessionActionsMenu: View {
     }
 
     private var advancedCount: Int {
-        onWorkspace == nil ? 0 : 1
+        (onWorkspace == nil ? 0 : 1) + (onTeamTakeover == nil ? 0 : 1)
     }
 
     private var menuHeight: CGFloat {
@@ -120,9 +122,9 @@ struct SessionActionsMenu: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(actions) { kind in
-                        choice(kind.rawValue, icon: kind.icon, destination: .action(kind), disabled: unavailable && kind != .context)
+                        choice(language(kind.rawValue), icon: kind.icon, destination: .action(kind), disabled: unavailable && kind != .context)
                     }
-                    choice("本轮设置", icon: "slider.horizontal.3", destination: .setup, disabled: unavailable)
+                    choice(language("本轮设置"), icon: "slider.horizontal.3", destination: .setup, disabled: unavailable)
                     if advancedCount > 0 {
                         VStack(alignment: .leading, spacing: 8) {
                             Rectangle().fill(palette.line.opacity(0.6)).frame(height: 1)
@@ -133,8 +135,13 @@ struct SessionActionsMenu: View {
                         }
                         .padding(.horizontal, 12)
                         .frame(height: 29, alignment: .bottomLeading)
+                        if onTeamTakeover != nil {
+                            choice(language("团队接管", "Team takeover", "チームに引き継ぐ"),
+                                   icon: "person.2", destination: .teamTakeover, disabled: unavailable)
+                                .accessibilityIdentifier("session.menu.teamTakeover")
+                        }
                         if onWorkspace != nil {
-                            choice("工作目录", icon: "folder", destination: .workspace)
+                            choice(language("工作目录"), icon: "folder", destination: .workspace)
                         }
                     }
                     if unavailable {
@@ -153,7 +160,7 @@ struct SessionActionsMenu: View {
         .accessibilityAction(.escape) { menuPresented = false }
     }
 
-    private func choice(_ source: String, icon: String, destination: MenuDestination, disabled: Bool = false) -> some View {
+    private func choice(_ title: String, icon: String, destination: MenuDestination, disabled: Bool = false) -> some View {
         Button {
             pendingDestination = destination
             menuPresented = false
@@ -163,7 +170,7 @@ struct SessionActionsMenu: View {
                     .font(.system(size: 15, weight: .medium))
                     .foregroundStyle(disabled ? palette.muted : palette.accent)
                     .frame(width: 22)
-                Text(language(source))
+                Text(title)
                     .font(.system(size: 15, weight: .medium))
                     .foregroundStyle(disabled ? palette.muted : palette.ink)
                 Spacer(minLength: 0)
@@ -189,6 +196,7 @@ struct SessionActionsMenu: View {
             }
         case .setup: onSetup()
         case .workspace: onWorkspace?()
+        case .teamTakeover: if !unavailable { onTeamTakeover?() }
         case nil: break
         }
     }

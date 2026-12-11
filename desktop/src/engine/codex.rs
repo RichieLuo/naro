@@ -3119,8 +3119,27 @@ mod tests {
             .unwrap();
         let config = helper_mcp_config(&bridge);
         let names = config["enabled_tools"].as_array().unwrap();
-        assert_eq!(names.len(), 8);
-        assert_eq!(config["tools"].as_object().unwrap().len(), 8);
+        let expected = [
+            "naro_worker_start",
+            "naro_worker_send",
+            "naro_reply",
+            "naro_worker_list",
+            "naro_worker_read",
+            "naro_worker_stop",
+            "naro_task_create",
+            "naro_task_list",
+            "naro_team_propose_plan",
+            "naro_member_reject",
+            "naro_member_inspect",
+        ];
+        assert_eq!(
+            names
+                .iter()
+                .map(|name| name.as_str().unwrap())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(config["tools"].as_object().unwrap().len(), expected.len());
         for name in names {
             let name = name.as_str().unwrap();
             assert!(crate::orchestration_bridge::is_allowed_tool(

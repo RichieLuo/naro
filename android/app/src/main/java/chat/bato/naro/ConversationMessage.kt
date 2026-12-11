@@ -1,6 +1,9 @@
 package chat.bato.naro
 
 import android.net.Uri
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -69,6 +72,22 @@ internal fun ChatMessage(
     unavailableReferences: Collection<String> = emptyList(),
     onReference: ((ChatReference) -> Unit)? = null,
 ) {
+    if (s.teamMember && turn.outgoing == null) {
+        val clientMessageId = turn.entry.s("client_message_id")
+        val master = remember(turn.role, turn.text, clientMessageId) {
+            TeamMasterMessage.parse(turn.role, turn.text, clientMessageId)
+        }
+        if (master != null) {
+            TeamMasterMessageCard(master, term)
+            return
+        }
+    }
+    val wake = remember(turn.role, turn.text) { TeamWakeReport.parse(turn.role, turn.text) }
+    if (wake != null) {
+        val run = s.teams.run(s.baseProvider, s.id, s.run)
+        TeamWakeCard(wake, run?.dispatches.orEmpty(), term)
+        return
+    }
     val p = NaroTheme.colors
     val jobs = rememberCoroutineScope()
     val user = turn.role == "user"
@@ -214,6 +233,141 @@ internal fun ChatMessage(
                 ChatLabel(tr("发送中"), 12, color = p.muted)
             }
             if (text.isNotBlank()) ChatCopy(text)
+        }
+    }
+}
+
+@Composable
+private fun TeamMasterMessageCard(message: TeamMasterMessage, term: String) {
+    val p = NaroTheme.colors
+    val shape = RoundedCornerShape(16.dp)
+    val status = when (message.kind) {
+        TeamMasterMessageKind.Dispatch -> tr("Master 派发任务", "Task assigned by Master", "Master がタスクを割り当て")
+        TeamMasterMessageKind.Rework -> tr("Master 打回返工", "Master requested rework", "Master が差し戻し")
+        TeamMasterMessageKind.Instruction -> tr("Master 追加指令", "Additional instructions from Master", "Master からの追加指示")
+        TeamMasterMessageKind.Answer -> tr("Master 回复提问", "Master answered a question", "Master が質問に回答")
+    }
+    val rework = message.kind == TeamMasterMessageKind.Rework
+    val statusColor = if (rework) p.warning else p.accent
+    var expanded by rememberSaveable(message) { mutableStateOf(false) }
+    val canExpand = message.body.isNotBlank()
+    val toggle = if (canExpand) {
+        val state = if (expanded) tr("已展开", "Expanded", "展開済み") else tr("已折叠", "Collapsed", "折りたたみ済み")
+        Modifier.clickable(role = Role.Button) { expanded = !expanded }
+            .semantics { stateDescription = state }
+    } else Modifier
+    Column(
+        Modifier.fillMaxWidth().clip(shape).background(p.soft)
+            .border(1.dp, if (rework) p.warning.copy(alpha = .32f) else p.line, shape)
+            .testTag("team.masterMessage"),
+    ) {
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 48.dp).then(toggle).padding(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            ChatIcon("team", statusColor, 16.dp)
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                ChatLabel(tr("Master → 成员", "Master → Member", "Master → メンバー"), 12, color = p.muted)
+                ChatLabel(status, 14, true, statusColor)
+                if (message.title.isNotBlank()) {
+                    Text(
+                        chatHighlight(message.title, term, p),
+                        fontSize = 14.sp,
+                        lineHeight = 19.sp,
+                        color = p.ink,
+                    )
+                }
+            }
+            if (canExpand) ChatIcon(if (expanded) "down" else "right", p.muted, 14.dp)
+        }
+        AnimatedVisibility(expanded && canExpand, enter = expandVertically(), exit = shrinkVertically()) {
+            SelectionContainer(Modifier.padding(start = 12.dp, end = 12.dp, bottom = 12.dp)) {
+                Text(chatHighlight(message.body, term, p), fontSize = 14.sp, lineHeight = 20.sp, color = p.ink)
+            }
+        }
+    }
+}
+
+@Composable
+private fun TeamWakeCard(report: TeamWakeReport, dispatches: List<TeamDispatch>, term: String) {
+    val p = NaroTheme.colors
+    val shape = RoundedCornerShape(16.dp)
+    var expanded by rememberSaveable(report) { mutableStateOf(false) }
+    val canExpand = report.unlocked.isNotEmpty() || report.items.size > 1 || report.items.any {
+        it.body.isNotBlank() || it.files.isNotEmpty() || it.branch.isNotBlank()
+    }
+    val expansionState = if (expanded) tr("已展开", "Expanded", "展開済み") else tr("已折叠", "Collapsed", "折りたたみ済み")
+    val toggle = if (canExpand) Modifier.clickable(role = Role.Button) { expanded = !expanded }
+        .semantics { stateDescription = expansionState } else Modifier
+    Column(
+        Modifier.fillMaxWidth().clip(shape).background(p.soft).border(1.dp, p.line, shape)
+            .testTag("team.wakeReport"),
+    ) {
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                .then(toggle)
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            ChatIcon("team", p.muted, 16.dp)
+            ChatLabel(tr("成员汇报 → Master", "Member updates → Master", "メンバー報告 → Master"), 14, true,
+                modifier = Modifier.weight(1f))
+            ChatLabel(tr("${report.items.size} 条", "${report.items.size} updates", "${report.items.size} 件"), 12, color = p.muted)
+            if (canExpand) ChatIcon(if (expanded) "down" else "right", p.muted, 14.dp)
+        }
+        Column(
+            Modifier.padding(start = 12.dp, end = 12.dp, bottom = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            val entries = if (expanded) report.items else report.items.take(1)
+            entries.forEachIndexed { index, item ->
+                if (index > 0) HorizontalDivider(color = p.line)
+                val member = item.member.ifBlank {
+                    dispatches.firstOrNull { it.id == item.dispatchId }?.memberName.orEmpty()
+                }
+                val status = when (item.kind) {
+                    TeamWakeKind.Completed -> tr("已完成", "Completed", "完了") to p.online
+                    TeamWakeKind.Failed -> tr("执行失败", "Failed", "実行失敗") to p.danger
+                    TeamWakeKind.Question -> tr("成员提问", "Question", "メンバーの質問") to p.accent
+                    TeamWakeKind.Escalation -> tr("异常上报", "Escalation", "問題報告") to p.warning
+                    TeamWakeKind.PlanRejected -> tr("方案驳回", "Plan rejected", "計画の差し戻し") to p.warning
+                    TeamWakeKind.Intervention -> tr("用户插话", "User intervention", "ユーザーの介入") to p.accent
+                    TeamWakeKind.Timeout -> tr("超时提醒", "Timeout alert", "タイムアウト通知") to p.warning
+                    TeamWakeKind.Update -> tr("成员更新", "Member update", "メンバーの更新") to p.muted
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(7.dp), verticalAlignment = Alignment.CenterVertically) {
+                        ChatLabel(status.first, 11, true, status.second,
+                            Modifier.background(status.second.copy(alpha = .10f), CircleShape)
+                                .padding(horizontal = 7.dp, vertical = 2.dp))
+                        if (member.isNotBlank()) ChatLabel(member, 12, color = p.muted, lines = 1)
+                    }
+                    if (item.title.isNotBlank()) ChatLabel(item.title, 14, true, lines = if (expanded) Int.MAX_VALUE else 2)
+                    if (item.body.isNotBlank()) {
+                        val preview = if (expanded) item.body else item.body.lineSequence().first()
+                        if (expanded) SelectionContainer {
+                            Text(chatHighlight(preview, term, p), fontSize = 13.sp, lineHeight = 18.sp, color = p.ink)
+                        } else ChatLabel(preview, 13, color = p.muted, lines = 2)
+                    }
+                    if (expanded && item.branch.isNotBlank()) ChatLabel(
+                        "${tr("Worktree 分支", "Worktree branch", "Worktree ブランチ")} · ${item.branch}", 12, color = p.muted,
+                    )
+                    if (expanded && item.files.isNotEmpty()) {
+                        ChatLabel(tr("改动文件", "Changed files", "変更ファイル"), 12, true, p.muted)
+                        SelectionContainer {
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                item.files.forEach { ChatLabel(it, 12, color = p.muted) }
+                            }
+                        }
+                    }
+                }
+            }
+            if (report.unlocked.isNotEmpty()) ChatLabel(
+                tr("已解锁：", "Unlocked: ", "解放済み：") + report.unlocked.joinToString(" · "),
+                12, color = p.muted, lines = if (expanded) Int.MAX_VALUE else 1,
+            )
         }
     }
 }

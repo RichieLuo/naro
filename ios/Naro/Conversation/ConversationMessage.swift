@@ -117,6 +117,7 @@ struct ConversationMessage: View, Equatable {
     var findAgent: ((String) -> ConversationAgent?)? = nil
     var onAgentActivity: (([ConversationAgent]) -> Void)? = nil
     var userMessageAccessibilityLabel: String? = nil
+    var showsMasterDirectives = false
     var onImage: (ConversationImageReference) -> Void
     var onFile: (String) -> Void
 
@@ -128,6 +129,7 @@ struct ConversationMessage: View, Equatable {
               lhs.delivery == rhs.delivery,
               lhs.unavailableReferences == rhs.unavailableReferences,
               lhs.userMessageAccessibilityLabel == rhs.userMessageAccessibilityLabel,
+              lhs.showsMasterDirectives == rhs.showsMasterDirectives,
               (lhs.onEdit != nil) == (rhs.onEdit != nil),
               (lhs.onRetry != nil) == (rhs.onRetry != nil),
               (lhs.onReference != nil) == (rhs.onReference != nil),
@@ -148,7 +150,13 @@ struct ConversationMessage: View, Equatable {
 
     var body: some View {
         if entry["role"].string == "user" {
-            userMessage
+            if showsMasterDirectives, let directive = SmartTeamMasterDirective.parse(text) {
+                SmartTeamMasterDirectiveCard(directive: directive, searchTerm: searchTerm, onFile: onFile)
+            } else if let notice = SmartTeamWakeNotice.parse(text) {
+                SmartTeamWakeNoticeCard(notice: notice, searchTerm: searchTerm, onFile: onFile)
+            } else {
+                userMessage
+            }
         } else {
             assistantMessage
         }

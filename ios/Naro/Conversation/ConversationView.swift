@@ -21,9 +21,13 @@ struct ConversationView: View {
     var showLatestRevision: Int
     let destination: SessionDestination
     let destinationTitle: String
+    let isVisible: Bool
     let canReadAttention: Bool
+    let taskLocator: SmartTeamTaskLocator?
     let sidebarSwipeEnabled: Bool
     let onSidebarDrag: (ConversationSidebarDrag) -> Void
+    let onShowTeamOrg: (() -> Void)?
+    let onReturnToTeamOrg: (() -> Void)?
     let onChooseDestination: (SessionDestination) -> Void
     let onSession: (JSON) -> Void
     let onOpenReference: (NaroClient, SessionChoice) -> Void
@@ -43,12 +47,12 @@ struct ConversationView: View {
     @State private var referenceToOpen: ConversationReference?
     @State private var unavailableReferences: Set<String> = []
     @State private var scrollController = ConversationScrollController()
+    @State private var swipeTapGuard = ConversationSwipeTapGuard()
     @State private var search: ConversationStaging?
     @State private var positionedSearch = false
+    @State private var positionedTask = false
     @State private var reviewedFailure: SessionAttention.Failure?
-    @State private var shownFailureRunID: String?
     @State private var completionWithoutHistory: String?
-    @State private var shownCompletionRunID: String?
 
     private var palette: NaroWorkspacePalette { NaroWorkspacePalette(colorScheme) }
 
@@ -58,9 +62,13 @@ struct ConversationView: View {
         showLatestRevision: Int = 0,
         destination: SessionDestination,
         destinationTitle: String = "",
+        isVisible: Bool = true,
         canReadAttention: Bool = true,
         sidebarSwipeEnabled: Bool = false,
+        taskLocator: SmartTeamTaskLocator? = nil,
         onSidebarDrag: @escaping (ConversationSidebarDrag) -> Void = { _ in },
+        onShowTeamOrg: (() -> Void)? = nil,
+        onReturnToTeamOrg: (() -> Void)? = nil,
         onChooseDestination: @escaping (SessionDestination) -> Void,
         onSession: @escaping (JSON) -> Void = { _ in },
         onOpenReference: @escaping (NaroClient, SessionChoice) -> Void = { _, _ in },
@@ -78,53 +86,53 @@ struct ConversationView: View {
         self.showLatestRevision = showLatestRevision
         self.destination = destination
         self.destinationTitle = destinationTitle
+        self.isVisible = isVisible
         self.canReadAttention = canReadAttention
+        self.taskLocator = taskLocator
         self.sidebarSwipeEnabled = sidebarSwipeEnabled
         self.onSidebarDrag = onSidebarDrag
+        self.onShowTeamOrg = onShowTeamOrg
+        self.onReturnToTeamOrg = onReturnToTeamOrg
         self.onChooseDestination = onChooseDestination
         self.onSession = onSession
         self.onOpenReference = onOpenReference
         self.onContext = onContext
     }
 
-    var body: some View {
-        GeometryReader { geometry in
-            let isPhone = UIDevice.current.userInterfaceIdiom == .phone
-            let bottomPadding = isPhone ? DeviceCorner.composerInset : 2
-            conversation(composerBottomPadding: bottomPadding)
-                .ignoresSafeArea(.container, edges: isPhone ? .bottom : [])
-        }
-    }
-
-    private func conversation(composerBottomPadding: CGFloat) -> some View {
-        ConversationTranscriptView(
+    private func conversation(composerBottomPadding: CGFloat, viewportHeight: CGFloat) -> some View {
+        let transcriptAcceptsSwipes = composerPanel == nil && activeSheet == nil
+            && imagePreview == nil && !choosePhotos && !chooseFiles
+        return ConversationTranscriptView(
             client: client,
             model: model,
             scrollController: scrollController,
             pendingBehavior: pendingBehavior,
             search: $search,
             positionedSearch: $positionedSearch,
+            taskLocator: taskLocator,
+            positionedTask: $positionedTask,
             unavailableReferences: unavailableReferences,
             reviewedFailure: reviewedFailure,
             completionWithoutHistory: completionWithoutHistory,
-            shownFailureRunID: $shownFailureRunID,
-            shownCompletionRunID: $shownCompletionRunID,
-            sidebarSwipeEnabled: sidebarSwipeEnabled && composerPanel == nil && activeSheet == nil
-                && imagePreview == nil && !choosePhotos && !chooseFiles,
+            sidebarSwipeEnabled: sidebarSwipeEnabled && transcriptAcceptsSwipes,
+            swipeTapGuard: swipeTapGuard,
             nextWelcomeGreetingIndex: $nextWelcomeGreetingIndex,
             onSidebarDrag: onSidebarDrag,
+            onShowTeamOrg: transcriptAcceptsSwipes ? onShowTeamOrg : nil,
+            onReturnToTeamOrg: transcriptAcceptsSwipes ? onReturnToTeamOrg : nil,
             onEditOutgoing: { outgoing in
                 model.editOutgoing(outgoing)
                 composing = true
             },
-            onReference: { referenceToOpen = $0 },
+            onReference: { if swipeTapGuard.canActivate { referenceToOpen = $0 } },
             onAgentActivity: { agents in
                 composing = false
                 agentActivityScope = agents
                 composerPanel = .agents
             },
-            onImage: { showImage($0) },
+            onImage: { if swipeTapGuard.canActivate { showImage($0) } },
             onFile: { path in
+                guard swipeTapGuard.canActivate else { return }
                 composing = false
                 activeSheet = .file(path)
             },
@@ -137,59 +145,54 @@ struct ConversationView: View {
             },
             onWithdrawFocused: { composing = true }
         )
+            .background {
+                if model.memberRoute != nil {
+                    MemberInteractivePop(enabled: transcriptAcceptsSwipes && onReturnToTeamOrg != nil)
+                }
+            }
             .environment(client.modelCatalogs)
             .naroSafeAreaBar(edge: .bottom, spacing: 0) {
-                ConversationComposerBar(
-                    client: client,
-                    model: model,
-                    inventory: inventory,
-                    pendingBehavior: pendingBehavior,
-                    keyboardVisible: keyboardVisible,
-                    composerBottomPadding: composerBottomPadding,
-                    composing: $composing,
-                    composerPanel: $composerPanel,
-                    agentActivityScope: $agentActivityScope,
-                    activeSheet: $activeSheet,
-                    choosePhotos: $choosePhotos,
-                    chooseFiles: $chooseFiles,
-                    onShowImage: { image, refs in showImage(image, in: refs) },
-                    onPaste: paste,
-                    onSent: {
-                        search = nil
-                        scrollController.resume()
+                VStack(spacing: 0) {
+                    if let run = model.teamRun, let plan = run.pendingPlan, plan.status == "pending" {
+                        SmartTeamPlanCard(store: model.helperStore, runID: run.id, plan: plan,
+                                          team: run.team ?? model.effectiveTeam, maxHeight: max(1, viewportHeight * 0.38))
+                            .id("\(run.id):\(plan.id)")
+                            .padding(.horizontal, 16)
+                            .frame(maxWidth: 768)
+                    } else if model.newConversation, !model.helperStore.teams.isEmpty {
+                        SmartTeamChips(model: model)
                     }
-                )
+                    ConversationComposerBar(
+                        client: client,
+                        model: model,
+                        inventory: inventory,
+                        pendingBehavior: pendingBehavior,
+                        keyboardVisible: keyboardVisible,
+                        composerBottomPadding: composerBottomPadding,
+                        composing: $composing,
+                        composerPanel: $composerPanel,
+                        agentActivityScope: $agentActivityScope,
+                        activeSheet: $activeSheet,
+                        choosePhotos: $choosePhotos,
+                        chooseFiles: $chooseFiles,
+                        onShowImage: { image, refs in showImage(image, in: refs) },
+                        onPaste: paste,
+                        onSent: {
+                            search = nil
+                            positionedTask = true
+                            scrollController.hasSearchPending = false
+                            scrollController.resume()
+                        }
+                    )
+                }
+                .opacity(isVisible ? 1 : 0)
+                .allowsHitTesting(isVisible)
+                .accessibilityHidden(!isVisible)
+                .disabled(!isVisible)
             }
             .background(alignment: .bottom) {
-                ConversationEffortWaveBackdrop(model: model, effortDisplay: effortDisplay)
+                ConversationEffortWaveBackdrop(model: model, effortDisplay: effortDisplay, isVisible: isVisible)
             }
-            .background {
-                ConversationSideEffectsObserver(
-                    client: client,
-                    model: model,
-                    inventory: inventory,
-                    target: target,
-                    running: running,
-                    canReadAttention: canReadAttention,
-                    scenePhase: scenePhase,
-                    scrollUI: scrollController.ui,
-                    activeSheet: $activeSheet,
-                    composerPanel: $composerPanel,
-                    questionDraft: $questionDraft,
-                    composing: $composing,
-                    reviewedFailure: $reviewedFailure,
-                    shownFailureRunID: $shownFailureRunID,
-                    completionWithoutHistory: $completionWithoutHistory,
-                    shownCompletionRunID: $shownCompletionRunID,
-                    imagePreviewActive: imagePreview != nil,
-                    choosePhotos: choosePhotos,
-                    chooseFiles: chooseFiles,
-                    onContext: onContext,
-                    onSession: onSession
-                )
-            }
-            .foregroundStyle(palette.ink)
-            .tint(palette.accent)
             .overlayPreferenceValue(ConversationComposerBounds.self) { anchors in
                 if let composerPanel, let anchor = composerPanel == .agents ? anchors.agents : anchors.composer {
                     GeometryReader { proxy in
@@ -219,11 +222,57 @@ struct ConversationView: View {
                 }
             }
             .animation(reduceMotion ? nil : .snappy(duration: 0.28), value: composerPanel)
+    }
+
+    var body: some View {
+        GeometryReader { geometry in
+            let isPhone = UIDevice.current.userInterfaceIdiom == .phone
+            let bottomPadding = isPhone ? DeviceCorner.composerInset : 2
+            conversation(composerBottomPadding: bottomPadding, viewportHeight: geometry.size.height)
+                .ignoresSafeArea(.container, edges: isPhone ? .bottom : [])
+                .opacity(isVisible ? 1 : 0)
+                .allowsHitTesting(isVisible)
+                .accessibilityHidden(!isVisible)
+        }
+        // Keep session observers and run tasks attached when the transcript is offscreen.
+        .background {
+            ConversationSideEffectsObserver(
+                model: model,
+                inventory: inventory,
+                target: target,
+                running: running,
+                isVisible: isVisible,
+                canReadAttention: canReadAttention,
+                scenePhase: scenePhase,
+                activeSheet: $activeSheet,
+                composerPanel: $composerPanel,
+                questionDraft: $questionDraft,
+                composing: $composing,
+                reviewedFailure: $reviewedFailure,
+                completionWithoutHistory: $completionWithoutHistory,
+                imagePreviewActive: imagePreview != nil,
+                choosePhotos: choosePhotos,
+                chooseFiles: chooseFiles,
+                onContext: onContext,
+                onSession: onSession
+            )
+        }
+        .foregroundStyle(palette.ink)
+        .tint(palette.accent)
+        .onChange(of: isVisible) { _, visible in
+            if !visible {
+                composing = false
+                composerPanel = nil
+            }
+        }
         .task(id: target.provider) {
             model.setDestination(target)
             model.acceptRunning(running, requestedAt: inventory?.activityRequestedAt)
             consumeStaging()
             await model.load()
+        }
+        .task(id: target.id) {
+            if model.memberRoute == nil { await model.helperStore.refreshTeams() }
         }
         .task(id: model.runID) {
             if let id = model.runID { await model.watch(id) }
@@ -246,11 +295,17 @@ struct ConversationView: View {
         }
         .onChange(of: model.helperStore.accessRevision) { _, _ in
             model.clearHelperAuthorization()
+            model.clearTeamSelection()
             if case .helpers = activeSheet { activeSheet = nil }
         }
         .onChange(of: client.online) { wasOnline, isOnline in
             if !wasOnline && isOnline {
-                Task { await model.handleOnlineRecovered() }
+                Task {
+                    async let refresh: Void = model.memberRoute == nil
+                        ? model.helperStore.refreshTeams() : model.helperStore.refresh()
+                    await model.handleOnlineRecovered()
+                    await refresh
+                }
             }
         }
         .onChange(of: refreshRevision) { _, _ in Task { await model.loadHistory(refresh: true) } }
@@ -262,7 +317,11 @@ struct ConversationView: View {
             scrollController.requestPosition()
         }
         .onChange(of: staged) { _, _ in consumeStaging() }
-        .onChange(of: composing) { _, focused in if focused { composerPanel = nil } }
+        .onChange(of: composing) { _, focused in
+            guard focused else { return }
+            if !isVisible { composing = false }
+            composerPanel = nil
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { note in
             guard UIDevice.current.userInterfaceIdiom == .phone else { return }
             let frame = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect) ?? .zero
@@ -429,7 +488,9 @@ struct ConversationView: View {
         case .helpers:
             ConversationHelperAuthorizationView(model: model)
         case .helperActivity:
-            ConversationCollaborationView(store: model.helperStore, selection: model.helperSelection)
+            if model.effectiveTeamID == nil {
+                ConversationCollaborationView(store: model.helperStore, selection: model.helperSelection)
+            }
         }
     }
 
@@ -445,7 +506,7 @@ struct ConversationView: View {
         if value.showSetup {
             composing = false
             activeSheet = .setup
-        } else if value.prompt != nil {
+        } else if value.prompt != nil, isVisible {
             composing = true
         }
         Task {
@@ -649,6 +710,20 @@ fileprivate final class ConversationScrollController {
     }
 }
 
+private struct TeamTranscriptTopEdge: ViewModifier {
+    let isActive: Bool
+
+    func body(content: Content) -> some View {
+        if #available(iOS 27, *) {
+            content
+                .naroSoftScrollEdges([.horizontal, .bottom])
+                .scrollEdgeEffectStyle(isActive ? .hard : .soft, for: .top)
+        } else {
+            content.naroSoftScrollEdges(.all)
+        }
+    }
+}
+
 private struct ConversationTranscriptView: View {
     @Environment(\.naroLanguage) private var language
     @Environment(\.colorScheme) private var colorScheme
@@ -658,14 +733,17 @@ private struct ConversationTranscriptView: View {
     let pendingBehavior: String
     @Binding var search: ConversationStaging?
     @Binding var positionedSearch: Bool
+    let taskLocator: SmartTeamTaskLocator?
+    @Binding var positionedTask: Bool
     let unavailableReferences: Set<String>
     let reviewedFailure: SessionAttention.Failure?
     let completionWithoutHistory: String?
-    @Binding var shownFailureRunID: String?
-    @Binding var shownCompletionRunID: String?
     let sidebarSwipeEnabled: Bool
+    let swipeTapGuard: ConversationSwipeTapGuard
     @Binding var nextWelcomeGreetingIndex: Int
     let onSidebarDrag: (ConversationSidebarDrag) -> Void
+    let onShowTeamOrg: (() -> Void)?
+    let onReturnToTeamOrg: (() -> Void)?
     let onEditOutgoing: (ConversationOutgoing) -> Void
     let onReference: (ConversationReference) -> Void
     let onAgentActivity: ([ConversationAgent]) -> Void
@@ -676,21 +754,32 @@ private struct ConversationTranscriptView: View {
     let onWithdrawFocused: () -> Void
 
     @State private var emptyViewportHeight: CGFloat = 600
+    @State private var highlightedTaskRow: String?
+
+    private var taskAnchor: String? {
+        guard !positionedTask, let taskLocator, !model.historyLoading else { return nil }
+        return taskLocator.messageID(history: model.history, snapshot: model.snapshot)
+    }
 
     private var palette: NaroWorkspacePalette { NaroWorkspacePalette(colorScheme) }
 
     var body: some View {
         let rows = model.historyRows
+        let legacyTranscript = model.legacyMemberTranscript
+        let archivedDispatch = legacyTranscript == .summary ? model.memberDispatch : nil
         let transcriptIsEmpty = rows.isEmpty && !model.hasSnapshot && model.outgoingMessages.isEmpty
             && model.earlierUnsent.isEmpty && reviewedFailure == nil && completionWithoutHistory == nil
-        let loadingTranscript = transcriptIsEmpty && model.showHistoryLoading
+            && archivedDispatch == nil
+        let loadingTranscript = transcriptIsEmpty && (model.showHistoryLoading || legacyTranscript?.snapshotID != nil)
 
         ScrollViewReader { reader in
             ScrollView {
                 // Render history rows in a non-lazy VStack so tall variable-height replies
                 // never remain unrealized (blank) or shift estimated heights after jumping to bottom.
                 VStack(alignment: .leading, spacing: 17) {
-                    if transcriptIsEmpty && !loadingTranscript {
+                    if let archivedDispatch {
+                        archivedMemberSummary(archivedDispatch)
+                    } else if transcriptIsEmpty && !loadingTranscript {
                         emptyTranscript(viewportHeight: emptyViewportHeight)
                     }
                     ForEach(rows) { row in
@@ -698,6 +787,7 @@ private struct ConversationTranscriptView: View {
                             client: client,
                             row: row,
                             searchTerm: highlight(for: row.entry),
+                            showsMasterDirectives: model.memberRoute != nil,
                             unavailableReferences: row.entry["conversation_references"].array.isEmpty ? [] : unavailableReferences,
                             onReference: onReference,
                             findAgent: { ConversationAgent.find($0, in: model) },
@@ -706,6 +796,7 @@ private struct ConversationTranscriptView: View {
                             onFile: onFile
                         )
                         .equatable()
+                        .modifier(ConversationTaskPulse(active: highlightedTaskRow == row.id))
                         .id(row.id)
                     }
                     if !model.historyWarning.isEmpty {
@@ -717,12 +808,11 @@ private struct ConversationTranscriptView: View {
                     ConversationLiveSection(
                         client: client,
                         model: model,
+                        highlightedTaskRow: highlightedTaskRow,
                         pendingBehavior: pendingBehavior,
                         unavailableReferences: unavailableReferences,
                         reviewedFailure: reviewedFailure,
                         completionWithoutHistory: completionWithoutHistory,
-                        shownFailureRunID: $shownFailureRunID,
-                        shownCompletionRunID: $shownCompletionRunID,
                         onEditOutgoing: onEditOutgoing,
                         onReference: onReference,
                         onAgentActivity: onAgentActivity,
@@ -745,11 +835,23 @@ private struct ConversationTranscriptView: View {
                 .frame(maxWidth: 760)
                 .frame(maxWidth: .infinity)
                 .modifier(LegacyContentHeightReporter(scrollController: scrollController))
+                .environment(\.conversationSwipeTapGuard, swipeTapGuard)
                 .background {
                     ConversationSidebarSwipe(
                         enabled: sidebarSwipeEnabled,
                         onDrag: onSidebarDrag
                     )
+                    if let switchTeamPane = onReturnToTeamOrg ?? onShowTeamOrg {
+                        let isReturning = onReturnToTeamOrg != nil
+                        ConversationSidebarSwipe(
+                            enabled: true, direction: isReturning ? .right : .left, cancelsTouchesInScrollView: true,
+                            yieldsToLeftEdgePan: isReturning,
+                            onTouchBegan: swipeTapGuard.begin
+                        ) { event in
+                            swipeTapGuard.handle(event)
+                            if event.completesTeamPaneSwitch { switchTeamPane() }
+                        }
+                    }
                 }
             }
             // Recreate the ScrollView when transitioning from an empty pre-load placeholder
@@ -757,7 +859,7 @@ private struct ConversationTranscriptView: View {
             // lands directly at the bottom without animating from the empty top offset.
             .id(!transcriptIsEmpty)
             .modifier(ConversationScrollAnchor())
-            .naroSoftScrollEdges(.all)
+            .modifier(TeamTranscriptTopEdge(isActive: !model.newConversation && model.teamOrg != nil))
             .accessibilityIdentifier("conversation.transcript")
             .coordinateSpace(name: "conversation-scroll")
             .scrollDismissesKeyboard(.interactively)
@@ -791,6 +893,7 @@ private struct ConversationTranscriptView: View {
                     transcriptIsEmpty: transcriptIsEmpty
                 ) {
                     search = nil
+                    positionedTask = true
                     scrollController.hasSearchPending = false
                     scrollController.resume()
                     withAnimation(.snappy) { scrollController.scrollToLatest(reader) }
@@ -804,6 +907,12 @@ private struct ConversationTranscriptView: View {
                     scrollUI: scrollController.ui,
                     search: search,
                     positionedSearch: $positionedSearch,
+                    taskPending: taskLocator != nil && !positionedTask,
+                    taskAnchor: taskAnchor,
+                    onPositionTask: {
+                        positionedTask = true
+                        highlightedTaskRow = $0
+                    },
                     reviewedFailure: reviewedFailure,
                     completionWithoutHistory: completionWithoutHistory
                 )
@@ -830,6 +939,43 @@ private struct ConversationTranscriptView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func archivedMemberSummary(_ dispatch: TeamWorkerDispatch) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label(language("派发摘要", "Dispatch summary", "派遣の概要"), systemImage: "doc.text")
+                .font(.subheadline.weight(.semibold))
+            Text(dispatch.title)
+                .font(.headline)
+                .accessibilityAddTraits(.isHeader)
+            archivedMemberSection(language("任务说明", "Task description", "タスクの説明"), text: dispatch.spec)
+            archivedMemberSection(language("交付摘要", "Delivery summary", "成果の概要"), text: dispatch.summary)
+            if dispatch.output != dispatch.summary {
+                archivedMemberSection(language("执行输出", "Run output", "実行出力"), text: dispatch.output)
+            }
+            archivedMemberSection(language("改动文件", "Changed files", "変更ファイル"),
+                                  text: dispatch.filesModified.joined(separator: "\n"))
+            Text(language("该历史派发未保存独立会话记录，以上为已记录的交付内容",
+                          "This dispatch has no saved conversation. The recorded delivery is shown above.",
+                          "この派遣には個別の会話履歴がありません。上記は記録された成果です。"))
+                .font(.footnote)
+                .foregroundStyle(palette.muted)
+        }
+        .textSelection(.enabled)
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(palette.soft, in: RoundedRectangle(cornerRadius: 16))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("team.member.archivedSummary")
+    }
+
+    @ViewBuilder private func archivedMemberSection(_ title: String, text: String) -> some View {
+        if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).font(.caption.weight(.semibold)).foregroundStyle(palette.muted)
+                Text(text).font(.subheadline)
+            }
+        }
     }
 
     private static let welcomeGreetings = [
@@ -888,6 +1034,7 @@ private struct ConversationHistoryRowView: View, Equatable {
     let client: NaroClient
     let row: ConversationHistoryRow
     let searchTerm: String?
+    let showsMasterDirectives: Bool
     let unavailableReferences: Set<String>
     let onReference: (ConversationReference) -> Void
     let findAgent: (String) -> ConversationAgent?
@@ -899,6 +1046,7 @@ private struct ConversationHistoryRowView: View, Equatable {
         lhs.client === rhs.client
             && lhs.row == rhs.row
             && lhs.searchTerm == rhs.searchTerm
+            && lhs.showsMasterDirectives == rhs.showsMasterDirectives
             && lhs.unavailableReferences == rhs.unavailableReferences
     }
 
@@ -916,6 +1064,7 @@ private struct ConversationHistoryRowView: View, Equatable {
                 onReference: onReference,
                 findAgent: findAgent,
                 onAgentActivity: onAgentActivity,
+                showsMasterDirectives: showsMasterDirectives,
                 onImage: onImage,
                 onFile: onFile
             )
@@ -962,6 +1111,9 @@ private struct ConversationScrollPositionDriver: View {
     let scrollUI: ConversationScrollUIState
     let search: ConversationStaging?
     @Binding var positionedSearch: Bool
+    let taskPending: Bool
+    let taskAnchor: String?
+    let onPositionTask: (String) -> Void
     let reviewedFailure: SessionAttention.Failure?
     let completionWithoutHistory: String?
 
@@ -978,8 +1130,14 @@ private struct ConversationScrollPositionDriver: View {
             .onChange(of: completionWithoutHistory) { _, _ in scrollController.requestPosition() }
             .onChange(of: model.outgoingMessages.map(\.delivery)) { _, _ in scrollController.requestPosition() }
             .onChange(of: search) { _, value in
-                scrollController.hasSearchPending = value != nil && !positionedSearch
+                scrollController.hasSearchPending = taskPending || (value != nil && !positionedSearch)
                 scrollController.requestPosition()
+            }
+            .onChange(of: taskAnchor, initial: true) { _, _ in
+                if taskPending {
+                    scrollController.hasSearchPending = true
+                    scrollController.requestPosition()
+                }
             }
             .task(id: scrollUI.positionRequest) {
                 // Let this layout pass settle and collapse concurrent model/height
@@ -992,7 +1150,12 @@ private struct ConversationScrollPositionDriver: View {
 
     private func position() {
         guard !scrollController.state.userScrolling, !model.newConversation || !model.outgoingMessages.isEmpty else { return }
-        if let search, !positionedSearch {
+        if taskPending, let taskAnchor {
+            onPositionTask(taskAnchor)
+            scrollController.hasSearchPending = false
+            scrollController.pause()
+            reader.scrollTo(taskAnchor, anchor: .center)
+        } else if let search, !positionedSearch {
             let matches = model.history.indices.filter { index in
                 search.showTurnID == nil || model.history[index]["turn_id"].optionalString == search.showTurnID
             }
@@ -1015,17 +1178,47 @@ private struct ConversationScrollPositionDriver: View {
     }
 }
 
+private struct ConversationTaskPulse: ViewModifier {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var opacity = 0.0
+    let active: Bool
+
+    func body(content: Content) -> some View {
+        let accent = NaroWorkspacePalette(colorScheme).accent
+        let shape = RoundedRectangle(cornerRadius: 12)
+        content.background {
+            if active {
+                shape.fill(accent.opacity(0.19))
+                    .overlay { shape.strokeBorder(accent.opacity(0.65), lineWidth: 2) }
+                    .padding(-4)
+                    .opacity(opacity)
+                    .accessibilityHidden(true)
+                    .task {
+                        opacity = 1
+                        do {
+                            if !reduceMotion {
+                                withAnimation(.easeInOut(duration: 0.32).repeatCount(4, autoreverses: true)) { opacity = 0.42 }
+                            }
+                            try await Task.sleep(for: .seconds(1.35))
+                            withAnimation(.easeOut(duration: 0.6)) { opacity = 0 }
+                        } catch {}
+                    }
+            }
+        }
+    }
+}
+
 private struct ConversationLiveSection: View {
     @Environment(\.naroLanguage) private var language
     @Environment(\.colorScheme) private var colorScheme
     let client: NaroClient
     let model: ConversationModel
+    let highlightedTaskRow: String?
     let pendingBehavior: String
     let unavailableReferences: Set<String>
     let reviewedFailure: SessionAttention.Failure?
     let completionWithoutHistory: String?
-    @Binding var shownFailureRunID: String?
-    @Binding var shownCompletionRunID: String?
     let onEditOutgoing: (ConversationOutgoing) -> Void
     let onReference: (ConversationReference) -> Void
     let onAgentActivity: ([ConversationAgent]) -> Void
@@ -1066,6 +1259,8 @@ private struct ConversationLiveSection: View {
             }
             if let snapshot, let turns {
                 liveTranscript(snapshot, turns: turns, modelChanges: liveChanges)
+            } else if let approval = model.approval {
+                approvalCard(approval, snapshot: .null)
             } else if model.runID == nil, let elapsed = model.finishedTurnElapsed {
                 elapsedText(elapsed / 1000, running: false)
             }
@@ -1078,13 +1273,11 @@ private struct ConversationLiveSection: View {
                 }
                 .font(.footnote)
                 .foregroundStyle(palette.danger)
-                .task(id: failure.runID) { shownFailureRunID = failure.runID }
             }
-            if let completionWithoutHistory {
+            if completionWithoutHistory != nil {
                 Text(language("回复已完成，原会话未保存。", "Reply complete. The original conversation was not saved.", "返信は完了しました。元の会話は保存されていません。"))
                     .font(.footnote)
                     .foregroundStyle(palette.muted)
-                    .task(id: completionWithoutHistory) { shownCompletionRunID = completionWithoutHistory }
             }
             ForEach(outgoingMessages) { outgoing in
                 if outgoing.delivery == .sending,
@@ -1225,7 +1418,9 @@ private struct ConversationLiveSection: View {
                 "local_files": entry["local_files"],
                 "conversation_references": entry["conversation_references"],
                 "attachments": .list(attachments)
-            ], delivery: delivery)
+            ], delivery: delivery, showsMasterDirectives: model.memberRoute != nil)
+            .modifier(ConversationTaskPulse(active: highlightedTaskRow == SmartTeamTaskLocator.liveMessageID(entry)))
+            .id(SmartTeamTaskLocator.liveMessageID(entry))
             if let reply {
                 message(reply, running: running)
             }
@@ -1260,7 +1455,8 @@ private struct ConversationLiveSection: View {
     private func message(
         _ entry: JSON, running: Bool = false,
         delivery: ConversationDeliveryNotice? = nil, localImages: [ConversationImageReference] = [],
-        onEdit: (() -> Void)? = nil, onRetry: (() -> Void)? = nil
+        onEdit: (() -> Void)? = nil, onRetry: (() -> Void)? = nil,
+        showsMasterDirectives: Bool = false
     ) -> some View {
         ConversationMessage(
             client: client, entry: entry, isRunning: running,
@@ -1270,6 +1466,7 @@ private struct ConversationLiveSection: View {
             onReference: onReference,
             findAgent: { ConversationAgent.find($0, in: model) },
             onAgentActivity: onAgentActivity,
+            showsMasterDirectives: showsMasterDirectives,
             onImage: onImage,
             onFile: onFile
         )
@@ -1462,6 +1659,13 @@ private struct ConversationComposerBar: View {
         // 文字左上角离圆角弧线的斜向距离要和边上的留白接近，所以圆角越大，文字越往里缩。
         let textInset = phoneConcentric ? max(0, (cornerRadius - (cornerRadius - 12) / 2.0.squareRoot()).rounded() - 18) : 0
         let highlighted = composing.wrappedValue || composerPanel != nil
+        let placeholder = if model.memberRoute != nil {
+            language("对「\(model.destination.title)」发言 · 完成后自动汇报 Master",
+                     "Message \(model.destination.title) · Reports back to Master when done",
+                     "「\(model.destination.title)」に発言 · 完了後に Master へ自動報告")
+        } else {
+            language("输入消息…", "Enter a message…", "メッセージを入力…")
+        }
         return VStack(alignment: .leading, spacing: 0) {
             if model.draft.withdrawn || !model.parkedDrafts.isEmpty {
                 HStack(spacing: 6) {
@@ -1485,7 +1689,7 @@ private struct ConversationComposerBar: View {
             TextField(
                 language("消息", "Message", "メッセージ"),
                 text: $model.draft.text,
-                prompt: Text(language("输入消息…", "Enter a message…", "メッセージを入力…"))
+                prompt: Text(placeholder)
                     .foregroundColor(palette.placeholder),
                 axis: .vertical
             )
@@ -1612,15 +1816,18 @@ private struct ConversationComposerBar: View {
             } label: {
                 Label(language("引用会话"), systemImage: "bubble.left.and.text.bubble.right")
             }
-            .disabled(model.submitting || model.draft.references.count >= ConversationReference.limit)
+            .disabled(model.submitting || model.draft.references.count >= ConversationReference.limit
+                      || model.memberDispatch?.isLive == true)
             .accessibilityIdentifier("conversation.addReference")
-            Button {
-                composing.wrappedValue = false
-                activeSheet = .setup
-            } label: {
-                Label(language("会话配置", "Session setup", "セッション設定"), systemImage: "slider.horizontal.3")
+            if model.memberRoute == nil {
+                Button {
+                    composing.wrappedValue = false
+                    activeSheet = .setup
+                } label: {
+                    Label(language("会话配置", "Session setup", "セッション設定"), systemImage: "slider.horizontal.3")
+                }
+                .accessibilityIdentifier("conversation.setup")
             }
-            .accessibilityIdentifier("conversation.setup")
         } label: {
             Image(systemName: "plus")
                 .font(.system(size: 16, weight: .semibold))
@@ -1843,60 +2050,54 @@ private struct ConversationAgentPill: View {
 private struct ConversationEffortWaveBackdrop: View {
     let model: ConversationModel
     let effortDisplay: NaroEffortDisplay
+    let isVisible: Bool
 
     var body: some View {
         if effortDisplay == .color,
            let color = ConversationEffortControl.color(for: model.reasoningEfforts, selection: model.effectiveEffort) {
-            ComposerEffortWave(color: color)
+            ComposerEffortWave(color: color, isVisible: isVisible)
         }
     }
 }
 
 private struct ConversationSideEffectsObserver: View {
-    let client: NaroClient
     let model: ConversationModel
     let inventory: SessionInventory?
     let target: ConversationTarget
     let running: [JSON]
+    let isVisible: Bool
     let canReadAttention: Bool
     let scenePhase: ScenePhase
-    let scrollUI: ConversationScrollUIState
     @Binding var activeSheet: ConversationSheet?
     @Binding var composerPanel: ComposerPanelChoice?
     @Binding var questionDraft: ConversationQuestionDraft
     var composing: FocusState<Bool>.Binding
     @Binding var reviewedFailure: SessionAttention.Failure?
-    @Binding var shownFailureRunID: String?
     @Binding var completionWithoutHistory: String?
-    @Binding var shownCompletionRunID: String?
     let imagePreviewActive: Bool
     let choosePhotos: Bool
     let chooseFiles: Bool
     let onContext: (ConversationContext) -> Void
     let onSession: (JSON) -> Void
 
-    private var attentionToRead: SessionAttention.Receipt? {
-        guard canReadAttention, scenePhase == .active, client.online,
-              activeSheet == nil, !imagePreviewActive, !choosePhotos, !chooseFiles else { return nil }
+    private var attentionTarget: ConversationTarget {
         var current = target
         current.provider = model.destination.provider
-        current.sessionID = model.sessionID
-        return inventory?.attention(for: current, runID: model.runID ?? model.snapshot?["id"].optionalString)?.receipt
+        current.sessionID = model.sessionID ?? target.sessionID
+        return current
     }
 
-    private var liveFailureRunID: String? {
-        model.snapshot?["error"].optionalString == nil ? nil : model.snapshot?["id"].optionalString
+    private var attentionToRead: SessionAttention.Receipt? {
+        inventory?.attention(for: attentionTarget, runID: model.runID ?? model.snapshot?["id"].optionalString)?.receipt
     }
 
-    private var visibleAttention: SessionAttention.Receipt? {
-        guard var receipt = attentionToRead else { return nil }
-        if let failure = receipt.failure, failure.runID != shownFailureRunID, failure.runID != liveFailureRunID {
-            receipt.failure = nil
-        }
-        if receipt.reply == completionWithoutHistory, completionWithoutHistory != shownCompletionRunID {
-            receipt.reply = nil
-        }
-        return receipt.payload.isEmpty ? nil : receipt
+    private var attentionToDisplay: SessionAttention.Receipt? {
+        guard canReadAttention, scenePhase == .active,
+              activeSheet == nil, !imagePreviewActive, !choosePhotos, !chooseFiles else { return nil }
+        if let unread = attentionToRead { return unread }
+        let id = attentionTarget.sessionID.map { "conv:\($0)" } ?? target.id
+        guard let read = inventory?.lastRead, read.id == id else { return nil }
+        return read
     }
 
     var body: some View {
@@ -1909,13 +2110,10 @@ private struct ConversationSideEffectsObserver: View {
             }
             .onChange(of: model.context, initial: true) { _, value in onContext(value) }
             .onChange(of: model.session, initial: true) { _, value in if let value { onSession(value) } }
-            .onChange(of: attentionToRead?.failure, initial: true) { _, failure in
-                if let failure { reviewedFailure = failure }
+            .task(id: attentionToDisplay) {
+                if let receipt = attentionToDisplay { await displayAttention(receipt) }
             }
-            .task(id: visibleAttention) {
-                if let receipt = visibleAttention { await readAttention(receipt) }
-            }
-            .onChange(of: model.question?["id"].optionalString) { _, id in
+            .onChange(of: isVisible ? model.question?["id"].optionalString : nil, initial: model.memberRoute != nil) { _, id in
                 questionDraft = ConversationQuestionDraft()
                 if let id, let request = model.question {
                     if activeSheet == nil || activeSheet?.isQuestion == true {
@@ -1936,29 +2134,30 @@ private struct ConversationSideEffectsObserver: View {
             }
     }
 
-    private func readAttention(_ receipt: SessionAttention.Receipt) async {
-        guard let inventory else { return }
-        while !Task.isCancelled, visibleAttention == receipt {
-            var read = receipt
-            if receipt.failure != nil {
+    private func displayAttention(_ receipt: SessionAttention.Receipt) async {
+        if let failure = receipt.failure {
+            reviewedFailure = failure
+            if let unread = attentionToRead, unread.id == receipt.id, unread.failure == failure {
+                var read = unread
                 read.reply = nil
-            } else if let reply = receipt.reply, shownCompletionRunID != reply {
-                switch await model.displayCompletedReply(reply) {
-                case .displayed: shownCompletionRunID = reply
-                case .expiredUnbound:
-                    completionWithoutHistory = reply
-                    return
-                case .unavailable: read.reply = nil
-                }
+                inventory?.acknowledge(read)
             }
-            guard !Task.isCancelled, visibleAttention == receipt else { return }
-            if !read.payload.isEmpty {
-                // The reader may reopen the sidebar after the content has appeared.
-                let acknowledged = read
-                let acknowledgement = Task { await inventory.acknowledge(acknowledged) }
-                if await acknowledgement.value { return }
+        }
+        guard let reply = receipt.reply else { return }
+        while !Task.isCancelled {
+            switch await model.displayCompletedReply(reply) {
+            case .displayed: break
+            case .expiredUnbound: completionWithoutHistory = reply
+            case .unavailable:
+                try? await Task.sleep(for: .seconds(2))
+                continue
             }
-            try? await Task.sleep(for: .seconds(2))
+            break
+        }
+        if !Task.isCancelled, let unread = attentionToRead, unread.id == receipt.id, unread.reply == reply {
+            var read = unread
+            read.failure = nil
+            inventory?.acknowledge(read)
         }
     }
 }
@@ -2329,13 +2528,14 @@ private struct ComposerEffortWave: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var colorScheme
     let color: Color
+    let isVisible: Bool
 
     // The ambient wave moves slowly (47-73s periods) under a wide blur, so
     // rendering at 1/4 resolution and 10 fps looks identical while cutting GPU cost dramatically.
     private static let renderScale: CGFloat = 0.25
 
     var body: some View {
-        let moving = !reduceMotion && scenePhase == .active
+        let moving = isVisible && !reduceMotion && scenePhase == .active
         let dark = colorScheme == .dark
         GeometryReader { proxy in
             let height = min(proxy.size.height, min(320, max(180, proxy.size.height * 0.38)))

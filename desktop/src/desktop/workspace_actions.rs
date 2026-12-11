@@ -110,6 +110,7 @@ impl Desktop {
         self.pairing_qr = None;
         self.reference_picker = None;
         self.reference_opening = None;
+        self.reference_takeover_pending = false;
         self.view.reference_to_open = None;
         if self.remote.is_some() {
             self.return_to_local(ctx);
@@ -233,6 +234,7 @@ impl Desktop {
             && !self.run_command_pending
             && !self.action_pending
             && !self.codex_quota_reset.pending
+            && !self.reference_takeover_pending
             && self.collaborations.writing.is_empty()
     }
 
@@ -354,8 +356,6 @@ impl Desktop {
         self.models = self.model_catalogs.catalogs(&scope);
         self.running.clear();
         self.attention.clear();
-        self.attention_read_pending = false;
-        self.attention_read_retry = Instant::now();
         self.recent_run = None;
         self.title_revision = 0;
         self.activity_pending = false;
@@ -509,34 +509,100 @@ impl Desktop {
             .map_or(ModelCatalogScope::Local, RemoteClient::model_catalog_scope)
     }
 
-    fn sidebar_pin_scope(&self) -> &str {
-        self.remote.as_ref().map_or("local", RemoteClient::address)
+    pub(super) fn sidebar_pinned(&self, kind: SidebarPin, id: &str, saved: bool) -> bool {
+        self.pending_pins
+            .iter()
+            .find(|(target, _)| {
+                target.kind == kind && target.id == id && target.scope == self.model_catalog_scope()
+            })
+            .map_or(saved, |(_, change)| change.pinned)
     }
 
-    pub(super) fn sidebar_pinned(&self, kind: SidebarPin, id: &str) -> bool {
-        self.sidebar_pins.get(self.sidebar_pin_scope()).is_some_and(|pins| {
-            let entries = match kind {
-                SidebarPin::Project => &pins.projects,
-                SidebarPin::Conversation => &pins.conversations,
-            };
-            entries.contains(id)
-        })
-    }
-
-    pub(super) fn set_sidebar_pin(&mut self, kind: SidebarPin, id: String, pinned: bool) {
-        let scope = self.sidebar_pin_scope().to_owned();
-        let pins = self.sidebar_pins.entry(scope).or_default();
-        let entries = match kind {
-            SidebarPin::Project => &mut pins.projects,
-            SidebarPin::Conversation => &mut pins.conversations,
+    pub(super) fn set_sidebar_pin(
+        &mut self,
+        ctx: &egui::Context,
+        kind: SidebarPin,
+        id: String,
+        pinned: bool,
+    ) {
+        let target = SidebarPinTarget {
+            scope: self.model_catalog_scope(),
+            kind,
+            id,
         };
-        self.sidebar_pins_dirty |= if pinned { entries.insert(id) } else { entries.remove(&id) };
+        if let Some(change) = self.pending_pins.get_mut(&target) {
+            change.pinned = pinned;
+            return;
+        }
+        let workspace = self.workspace();
+        self.pending_pins
+            .insert(target.clone(), PendingSidebarPin { pinned, workspace });
+        self.save_sidebar_pin(ctx, target);
     }
 
-    pub(super) fn persist_sidebar_pins(&mut self, storage: &mut dyn eframe::Storage) {
-        if self.sidebar_pins_dirty {
-            eframe::set_value(storage, SIDEBAR_PINS_KEY, &self.sidebar_pins);
-            self.sidebar_pins_dirty = false;
+    fn save_sidebar_pin(&self, ctx: &egui::Context, target: SidebarPinTarget) {
+        let change = &self.pending_pins[&target];
+        let pinned = change.pinned;
+        let workspace = change.workspace.clone();
+        self.background(ctx, move |_| {
+            let result = match target.kind {
+                SidebarPin::Project => workspace
+                    .update_project(&target.id, &ProjectPatch {
+                        pinned: Some(pinned),
+                        ..Default::default()
+                    })
+                    .map(|project| project.pinned),
+                SidebarPin::Conversation => workspace
+                    .update_conversation(&target.id, &ConversationPatch {
+                        pinned: Some(pinned),
+                        ..Default::default()
+                    })
+                    .map(|conversation| conversation.pinned),
+            };
+            Update::SidebarPinSaved(target, pinned, result)
+        });
+    }
+
+    pub(super) fn finish_sidebar_pin(
+        &mut self,
+        ctx: &egui::Context,
+        target: SidebarPinTarget,
+        sent: bool,
+        result: Result<bool, String>,
+    ) {
+        let Some(change) = self.pending_pins.get(&target) else {
+            return;
+        };
+        let superseded = change.pinned != sent;
+        let active = target.scope == self.model_catalog_scope();
+        if active && let Ok(pinned) = &result {
+            match target.kind {
+                SidebarPin::Project => {
+                    if let Some(project) = self.projects.iter_mut().find(|project| project.id == target.id) {
+                        project.pinned = *pinned;
+                    }
+                }
+                SidebarPin::Conversation => {
+                    if let Some(row) = self.conversations.iter_mut().find(|row| row.id == target.id) {
+                        row.pinned = *pinned;
+                    }
+                    if let Some(row) = self.view.session.as_mut().filter(|row| row.id == target.id) {
+                        row.pinned = *pinned;
+                    }
+                }
+            }
+        }
+        if superseded {
+            self.save_sidebar_pin(ctx, target);
+            return;
+        }
+        self.pending_pins.remove(&target);
+        if active {
+            if result.is_err() {
+                self.note = Some("置顶操作失败".into());
+            }
+            // Another client may have changed the pin while the PATCH response was in flight.
+            self.refresh_inventory(ctx, true);
         }
     }
 
@@ -1042,12 +1108,14 @@ impl Desktop {
         self.epoch += 1;
         self.reference_picker = None;
         self.reference_opening = None;
+        self.reference_takeover_pending = false;
         self.view.reference_to_open = None;
         self.view.reset_chat_scroll = true;
         self.history_serial += 1;
         self.view.history_loading = false;
         self.view.history_attention_reply = None;
         self.view.unavailable_attention_reply = None;
+        self.view.detached_attention_reply = None;
         self.view.attention_error = None;
         self.view.agent_inspection = None;
         self.snapshot_error = None;

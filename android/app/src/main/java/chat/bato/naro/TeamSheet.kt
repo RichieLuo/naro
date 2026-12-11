@@ -1,978 +1,573 @@
 package chat.bato.naro
 
-import android.view.HapticFeedbackConstants
+import android.animation.ValueAnimator
+import android.os.SystemClock
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.MotionDurationScale
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import java.util.UUID
-import kotlinx.coroutines.*
-import org.json.JSONArray
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 
-private val engines = listOf("claude", "codex", "antigravity", "grok")
+internal data class TeamMemberRoute(val runId: String, val roleId: String, val dispatchId: String, val locator: TeamTaskLocator?)
 
-private suspend fun teamRecords(
-    api: NaroApi,
-    provider: String,
-    session: String,
-    run: String,
-): List<JSONObject> {
-    val filter =
-        when {
-            session.isNotBlank() ->
-                "provider=${segmentChat(provider)}&session_id=${segmentChat(session)}"
-            else -> ""
-        }
-    val url = if (filter.isNotBlank()) "/api/orchestration/runs?$filter" else "/api/orchestration/runs"
-    val snapshots = api.get(url).rows("value")
-    val mapped =
-        snapshots.mapNotNull { snap ->
-            val r = snap.optJSONObject("run") ?: return@mapNotNull null
-            val helpers = JSONArray()
-            for (d in snap.rows("dispatches")) {
-                if (d.optBoolean("cleared", false)) continue
-                helpers.put(
-                    JSONObject()
-                        .put("id", d.optString("id"))
-                        .put("status", d.optString("status"))
-                        .put("goal", d.optString("title").ifBlank { d.optString("spec") })
-                        .put("output", d.optString("summary").ifBlank { d.optString("output") })
-                        .put("error", d.opt("error"))
-                        .put("session_id", d.opt("worker_session_id"))
-                        .put("run_id", d.opt("worker_run_id"))
-                        .put("reported_model", d.opt("reported_model"))
-                        .put("approval", d.opt("approval"))
-                        .put("question", d.opt("question"))
-                        .put(
-                            "profile",
-                            JSONObject()
-                                .put("id", d.optString("id"))
-                                .put("name", d.optString("title"))
-                                .put("provider", d.optString("provider"))
-                                .put("model", d.opt("model")),
-                        ),
-                )
-            }
-            JSONObject()
-                .put("id", r.optString("id"))
-                .put("parent_provider", r.optString("coordinator_provider"))
-                .put("parent_session_id", r.optString("coordinator_session_id"))
-                .put("parent_run_id", r.optString("coordinator_run_id"))
-                .put("cwd", r.optString("cwd"))
-                .put("scope", "session")
-                .put("status", r.optString("status"))
-                .put("helpers", helpers)
-        }
-    return matchingTeams(mapped, provider, session, run)
+@Composable
+private fun teamStatus(status: String) = when (status) {
+    "working", "running", "starting", "in_progress" -> tr("工作中", "Working", "作業中")
+    "reworking" -> tr("返工中", "Reworking", "再作業中")
+    "waiting_approval" -> tr("待审批", "Awaiting approval", "承認待ち")
+    "waiting_user", "waiting_answer" -> tr("待回答", "Awaiting answer", "回答待ち")
+    "waiting_deps", "blocked", "pending" -> tr("等待前置", "Waiting for dependencies", "依存タスク待ち")
+    "ready" -> tr("就绪", "Ready", "準備完了")
+    "failed", "circuit_broken" -> tr("异常", "Failed", "エラー")
+    "completed", "succeeded", "done" -> tr("已完成", "Completed", "完了")
+    "stopped", "cancelled" -> tr("已停止", "Stopped", "停止")
+    "planning" -> tr("规划中", "Planning", "計画中")
+    "coordinating" -> tr("协调中", "Coordinating", "調整中")
+    else -> tr("空闲", "Idle", "待機中")
 }
 
-private fun matchingTeams(
-    records: List<JSONObject>,
-    provider: String,
-    session: String,
-    run: String,
-): List<JSONObject> =
-    records.filter { record ->
-        record.s("parent_provider") == provider &&
-            if (session.isNotBlank()) record.s("parent_session_id") == session
-            else run.isNotBlank() && record.s("parent_run_id") == run
-    }
-
 @Composable
-internal fun teamReusable(provider: String, session: String, run: String): JSONObject? =
-    matchingTeams(LocalSessionInventory.current?.teamRecords.orEmpty(), provider, session, run)
-        .firstOrNull()
-        ?.takeIf { it.s("scope") == "session" && it.s("status") !in listOf("stopping", "stopped") }
-        ?.optJSONObject("authorization")
-        ?.takeIf { it.optBoolean("enabled", true) }
-
-@Composable
-internal fun TeamActivityCard(provider: String, session: String, run: String, onClick: () -> Unit) {
+private fun statusColor(status: String, attention: Boolean = false): Color {
     val p = NaroTheme.colors
-    val helpers =
-        matchingTeams(LocalSessionInventory.current?.teamRecords.orEmpty(), provider, session, run)
-            .flatMap { it.rows("helpers") }
-    if (helpers.isEmpty()) return
-    val waiting =
-        helpers.count {
-            it.optJSONObject("approval") != null || it.optJSONObject("question") != null
-        }
-    val active = helpers.count { it.s("status") !in listOf("completed", "failed", "stopped") }
+    return when (SmartTeamStatusKind.resolve(status, attention)) {
+        SmartTeamStatusKind.Working, SmartTeamStatusKind.Reworking -> p.accent
+        SmartTeamStatusKind.Waiting -> p.warning
+        SmartTeamStatusKind.Failed -> p.danger
+        SmartTeamStatusKind.Completed -> p.online
+        SmartTeamStatusKind.Idle -> p.muted
+    }
+}
+
+@Composable
+internal fun TeamPresetChips(state: ChatState) {
+    val presets = state.teams.presets.filter { it.master?.provider in state.api.activeEngines }
+    if (presets.isEmpty()) return
     Row(
-        Modifier.fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(p.soft)
-            .clickable(onClick = onClick)
-            .padding(12.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-        verticalAlignment = Alignment.CenterVertically,
+        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 14.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        ChatIcon("team", if (waiting > 0) p.warning else p.accent)
-        Column(Modifier.weight(1f)) {
-            Text(
-                tr("智能团队动态", "Smart Team Activity", "スマートチームの状況"),
-                fontSize = 15.sp,
-                fontWeight = FontWeight.SemiBold,
+        presets.forEach { preset ->
+            FilterChip(
+                selected = state.selectedTeamId == preset.id,
+                enabled = !state.sending,
+                onClick = { state.chooseTeam(preset.takeUnless { state.selectedTeamId == it.id }) },
+                label = { Text(preset.name) },
+                leadingIcon = { ChatIcon("team", NaroTheme.colors.accent, 16.dp) },
+                modifier = Modifier.testTag("team.preset.${preset.id}"),
             )
-            val summary =
-                when {
-                    waiting > 0 ->
-                        tr(
-                            "待你处理 ${waiting} 项",
-                            "${waiting} awaiting your input",
-                            "${waiting} 件の対応待ち",
-                        )
-                    active > 0 -> tr("${active} 位成员正在协作", "${active} active", "${active} 名が作業中")
-                    else ->
-                        tr(
-                            "${helpers.size} 项协作已完成",
-                            "${helpers.size} completed",
-                            "${helpers.size} 件完了",
-                        )
-                }
-            Text(summary, fontSize = 12.sp, color = p.muted)
-        }
-        ChatIcon("right", p.muted, 14.dp)
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-internal fun ChatHelpers(
-    api: NaroApi,
-    provider: String,
-    sessionId: String,
-    runId: String,
-    directory: String,
-    show: String,
-    onDismiss: () -> Unit,
-    existing: JSONObject? = null,
-    onAuthorize: (JSONObject) -> Unit,
-) {
-    val access = LocalSessionInventory.current?.teamAccessRevision
-    val openingAccess = remember { access }
-    LaunchedEffect(access) { if (access != openingAccess) onDismiss() }
-    val state = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = state,
-        containerColor = NaroTheme.colors.paper,
-    ) {
-        key(api.cacheScope, provider, sessionId, runId, directory, show) {
-            if (show == "helperActivity")
-                TeamActivity(api, provider, sessionId, runId, directory, onDismiss)
-            else TeamProfiles(api, provider, sessionId, runId, existing, onDismiss, onAuthorize)
         }
     }
 }
 
 @Composable
-private fun TeamProfiles(
-    api: NaroApi,
-    provider: String,
-    sessionId: String,
-    runId: String,
-    existing: JSONObject?,
-    onDismiss: () -> Unit,
-    onAuthorize: (JSONObject) -> Unit,
-) {
-    val palette = NaroTheme.colors
-    val profiles = remember { mutableStateListOf<JSONObject>() }
-    val catalogs = remember { mutableStateMapOf<String, JSONObject>() }
-    var saved by remember { mutableStateOf(emptySet<String>()) }
-    var previous by remember { mutableStateOf(existing) }
-    var scope by remember { mutableStateOf(existing.s("scope").ifBlank { "session" }) }
-    var ready by remember { mutableStateOf(false) }
-    var busy by remember { mutableStateOf(false) }
-    var revision by remember { mutableIntStateOf(0) }
-    var error by remember { mutableStateOf("") }
-    val jobs = rememberCoroutineScope()
-    val availableEngines = api.activeEngines
-    fun fresh(): JSONObject {
-        val used = profiles.map { it.s("provider") }
-        val next =
-            availableEngines.firstOrNull { it != provider && it !in used }
-                ?: availableEngines.firstOrNull { it != provider }
-                ?: availableEngines.firstOrNull()
-                ?: engines.first()
-        return chatJson(
-            "id" to UUID.randomUUID().toString(),
-            "provider" to next,
-            "name" to "",
-            "purpose" to "",
-            "read_only" to false,
-        )
-    }
-    LaunchedEffect(revision) {
-        ready = false
-        error = ""
-        try {
-            api.get("/api/collaboration-capabilities")
-            val records = teamRecords(api, provider, sessionId, runId)
-            previous =
-                existing
-                    ?: records
-                        .firstOrNull {
-                            it.s("scope") == "session" &&
-                                it.s("status") !in listOf("stopping", "stopped")
-                        }
-                        ?.optJSONObject("authorization")
-            val stored = api.get("/api/helper-profiles").rows("value")
-            saved = stored.map { it.s("id") }.toSet()
-            if (profiles.isEmpty()) {
-                profiles.addAll(previous.rows("profiles").ifEmpty { stored })
-                if (profiles.isEmpty()) profiles.add(fresh())
-                scope = previous.s("scope").ifBlank { "session" }
-            }
-            coroutineScope {
-                availableEngines
-                    .map { engine ->
-                        async {
-                            val refresh = if (revision > 0) "&refresh=true" else ""
-                            val result =
-                                try {
-                                    api.get("/api/models/$engine?settings=true$refresh")
-                                } catch (e: NaroHttpError) {
-                                    if (e.status == 401 || e.status == 403) throw e
-                                    else JSONObject()
-                                }
-                            engine to result
-                        }
+internal fun TeamTakeoverSheet(state: ChatState, close: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    val store = state.teams
+    var issue by remember { mutableStateOf("") }
+    var choice by remember { mutableStateOf<String?>(null) }
+    var submitting by remember { mutableStateOf(false) }
+    LaunchedEffect(store) { store.refreshPresets() }
+    ChatSheet(tr("团队接管", "Team takeover", "チームに引き継ぐ"), { if (!submitting) close() }) {
+        store.presets.forEach { preset ->
+            ChatChoice(
+                preset.name, selected = choice == preset.id,
+                sub = listOf(preset.description, preset.master?.let { "Master · ${chatEngine(it.provider)}" }.orEmpty())
+                    .filter(String::isNotBlank).joinToString("\n"),
+            ) { if (!submitting) choice = preset.id }
+        }
+        if (store.presets.isEmpty()) Text(tr("没有可用团队", "No teams available", "利用可能なチームがありません"))
+        val message = issue.ifBlank { store.presetsError }
+        if (message.isNotBlank()) Text(message, color = NaroTheme.colors.danger)
+        Button(
+            enabled = !store.busy && !submitting && choice != null && state.run.isBlank() && !state.sending && !store.denied,
+            onClick = {
+                val id = choice ?: return@Button
+                submitting = true
+                issue = ""
+                scope.launch {
+                    try {
+                        store.bind(state.baseProvider, state.id, id)
+                        close()
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        issue = chatFailure(error)
+                    } finally {
+                        submitting = false
                     }
-                    .awaitAll()
-                    .forEach { (engine, catalog) -> catalogs[engine] = catalog }
-            }
-            ready = true
-        } catch (e: Exception) {
-            error = chatFailure(e)
-            if (e is NaroHttpError && e.status in listOf(401, 403)) {
-                profiles.clear()
-                previous = null
-                catalogs.clear()
-            }
-        }
+                }
+            },
+        ) { Text(tr("确认接管", "Confirm takeover", "引き継ぎを確認")) }
     }
-    fun save(enabled: Boolean) {
-        if (busy) return
-        busy = true
+}
+
+@Composable
+internal fun TeamPlanCard(store: SmartTeamStore, run: TeamRun, plan: TeamPlan, modifier: Modifier = Modifier) {
+    var rejecting by rememberSaveable(plan.id) { mutableStateOf(false) }
+    var feedback by rememberSaveable(plan.id) { mutableStateOf("") }
+    var submitted by rememberSaveable(plan.id) { mutableStateOf(false) }
+    var issue by remember(plan.id) { mutableStateOf("") }
+    val jobs = rememberCoroutineScope()
+    val p = NaroTheme.colors
+    if (submitted) return
+    fun submit(reject: Boolean) {
+        if (store.busy) return
+        issue = ""
         jobs.launch {
             try {
-                val result = JSONObject(previous?.toString() ?: "{}")
-                result.put("enabled", enabled).put("scope", if (enabled) scope else "session")
-                if (enabled) {
-                    val updated =
-                        profiles.map { profile ->
-                            api.post(
-                                "/api/helper-profiles",
-                                chatJson(
-                                    "operation_id" to UUID.randomUUID().toString(),
-                                    "profile" to profile,
-                                ),
-                            )
-                        }
-                    for (id in saved - updated.map { it.s("id") }.toSet()) {
-                        api.post("/api/helper-profiles/${segmentChat(id)}/delete")
-                    }
-                    result.put("profiles", JSONArray(updated))
-                    val team = teamRecords(api, provider, sessionId, runId).firstOrNull {
-                        it.s("status") in listOf("active", "parent_finished") &&
-                            it.optJSONObject("authorization")?.optBoolean("enabled") == true
-                    }
-                    if (team != null) {
-                        api.post("/api/collaborations/${segmentChat(team.s("id"))}/actions",
-                            chatJson("action" to "update_profiles", "profiles" to JSONArray(updated),
-                                "operation_id" to UUID.randomUUID().toString()))
-                    }
-                    if (!result.has("max_helpers")) result.put("max_helpers", 6)
-                    if (!result.has("max_attempts")) result.put("max_attempts", 24)
-                    if (!result.has("timeout_seconds")) result.put("timeout_seconds", 1200)
-                } else {
-                    result.put("profiles", JSONArray())
-                    for (record in
-                        teamRecords(api, provider, sessionId, runId).filter {
-                            it.s("status") !in listOf("stopping", "stopped")
-                        }) {
-                        api.post(
-                            "/api/collaborations/${segmentChat(record.s("id"))}/actions",
-                            chatJson(
-                                "action" to "stop",
-                                "operation_id" to UUID.randomUUID().toString(),
-                            ),
-                        )
-                    }
-                }
-                onAuthorize(result)
-                onDismiss()
-            } catch (e: Exception) {
-                error = chatFailure(e)
-            } finally {
-                busy = false
-            }
-        }
-    }
-    Column(Modifier.fillMaxWidth().fillMaxHeight(.9f)) {
-        Row(
-            Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                tr("智能团队", "Smart Teams", "スマートチーム"),
-                Modifier.weight(1f),
-                fontWeight = FontWeight.SemiBold,
-            )
-            ChatGlyph("refresh", tr("刷新模型"), enabled = !busy) { revision++ }
-            ChatGlyph("close", tr("关闭"), onClick = onDismiss)
-        }
-        Text(
-            tr(
-                "主 AI 按需分配任务给团队成员，支持并行协作。",
-                "The lead AI delegates tasks to team members, who can work in parallel.",
-                "主担当の AI が必要に応じてタスクを振り分け、並行作業を進めます。",
-            ),
-            Modifier.padding(start = 16.dp, end = 16.dp, bottom = 12.dp),
-            fontSize = 13.sp,
-            color = palette.muted,
-        )
-        Column(
-            Modifier.weight(1f)
-                .fillMaxWidth()
-                .background(palette.canvas)
-                .verticalScroll(rememberScrollState())
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            if (!ready && error.isEmpty()) CircularProgressIndicator(Modifier.size(22.dp))
-            profiles.forEachIndexed { index, profile ->
-                key(profile.s("id")) {
-                    TeamMember(
-                        profile,
-                        catalogs[profile.s("provider")],
-                        availableEngines,
-                        profiles.size > 1,
-                        onRemove = { profiles.removeAt(index) },
-                        onChange = { profiles[index] = it },
-                    )
-                }
-            }
-            if (ready)
-                OutlinedButton(
-                    onClick = { profiles.add(fresh()) },
-                    enabled = !busy && profiles.size < 12,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(tr("添加团队成员", "Add team member", "メンバーを追加"))
-                }
-            if (error.isNotEmpty()) Text(tr(error), color = palette.danger)
-            if (previous?.optBoolean("enabled") == true)
-                TextButton(onClick = { save(false) }, enabled = !busy && ready) {
-                    Text(
-                        tr("关闭智能团队", "Disable Smart Teams", "スマートチームをオフにする"),
-                        color = palette.danger,
-                    )
-                }
-        }
-        Row(
-            Modifier.fillMaxWidth().padding(12.dp),
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            listOf(
-                    "session" to tr("当前会话", "This session", "このセッション"),
-                    "turn" to tr("仅本轮", "This turn", "今回のみ"),
+                store.action(
+                    if (reject) "reject_plan" else "approve_plan", run.id,
+                    null, *if (reject) arrayOf("plan_id" to plan.id, "message" to feedback.trim())
+                    else arrayOf("plan_id" to plan.id),
                 )
-                .forEach { (id, label) ->
-                    ChatChip(label, selected = scope == id, enabled = !busy) { scope = id }
-                }
-            Spacer(Modifier.weight(1f))
-            Button(onClick = { save(true) }, enabled = ready && !busy && profiles.isNotEmpty()) {
-                Text(tr("保存并启用", "Save & Enable", "保存して有効化"), fontSize = 13.sp)
+                submitted = true
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                issue = chatFailure(error)
             }
         }
     }
-}
-
-@Composable
-private fun TeamMember(
-    profile: JSONObject,
-    catalog: JSONObject?,
-    availableEngines: List<String>,
-    removable: Boolean,
-    onRemove: () -> Unit,
-    onChange: (JSONObject) -> Unit,
-) {
-    val p = NaroTheme.colors
-    val engine = profile.s("provider")
-    val name = profile.s("name")
-    val fallback = "" to tr("跟随 CLI 默认", "Use CLI default", "CLI のデフォルトに従う")
-    fun change(key: String, value: Any?, reset: List<String> = emptyList()) {
-        val next = JSONObject(profile.toString()).put(key, value)
-        reset.forEach { next.remove(it) }
-        onChange(next)
-    }
+    val shape = RoundedCornerShape(18.dp)
     Column(
-        Modifier.fillMaxWidth()
-            .background(p.paper, RoundedCornerShape(14.dp))
-            .border(1.dp, p.line, RoundedCornerShape(14.dp))
-            .padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        modifier.fillMaxWidth().clip(shape).background(p.paper).border(1.dp, p.line, shape)
+            .verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp),
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            EngineLogo(engine, contentDescription = chatEngine(engine).takeIf { name.isNotBlank() })
-            Text(
-                name.ifBlank { chatEngine(engine) },
-                Modifier.weight(1f),
-                fontWeight = FontWeight.SemiBold,
-            )
-            if (removable)
-                ChatGlyph(
-                    "close",
-                    tr("移除团队成员", "Remove team member", "メンバーを削除"),
-                    onClick = onRemove,
-                )
-        }
-        TeamChoice(tr("引擎"), engine, availableEngines.map { it to chatEngine(it) }, showEngineLogos = true) {
-            if (engine != it)
-                change(
-                    "provider",
-                    it,
-                    listOf("model", "permission_mode", "reasoning_effort", "fast_mode"),
-                )
-        }
-        val models =
-            catalog.rows("models").filter { it.s("id").isNotEmpty() && it.s("id") != "default" }
-        TeamChoice(
-            tr("模型"),
-            profile.s("model"),
-            listOf(fallback) + models.map { it.s("id") to it.s("label").ifBlank { it.s("id") } },
-        ) {
-            change("model", it.ifEmpty { null }, listOf("reasoning_effort", "fast_mode"))
-        }
-        listOf(
-                "name" to tr("成员名称（可选）", "Name (optional)", "メンバー名（任意）"),
-                "purpose" to tr("擅长 / 职责（可选）", "Specialty / role (optional)", "得意分野・役割（任意）"),
-            )
-            .forEach { (key, label) ->
-                OutlinedTextField(
-                    profile.s(key),
-                    { change(key, it) },
-                    Modifier.fillMaxWidth(),
-                    placeholder = { Text(label, fontSize = 14.sp, color = p.placeholder) },
-                    colors = NaroTheme.outlinedTextFieldColors(),
-                    singleLine = key == "name",
-                )
+        ChatLabel(tr("方案审批", "Dispatch plan approval", "計画の承認"), 16, true)
+        if (plan.summary.isNotBlank()) ChatLabel(plan.summary, 13)
+        plan.items.forEach { item ->
+            val role = run.team?.members?.firstOrNull { it.id == item.memberId }
+                ?: store.preset(run.teamId)?.members?.firstOrNull { it.id == item.memberId }
+            ChatLabel(listOf(item.title, role?.name.orEmpty()).filter(String::isNotBlank).joinToString(" · "), 14, true)
+            if (item.spec.isNotBlank()) ChatLabel(item.spec, 13, color = p.muted)
+            val prerequisites = item.dependencies.map { dependency ->
+                plan.items.firstOrNull { it.id == dependency }?.title ?: dependency
             }
-        val readOnly = profile.optBoolean("read_only")
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(tr("只读模式", "Read-only mode", "読み取り専用モード"), Modifier.weight(1f), fontSize = 14.sp)
-            Switch(readOnly, { change("read_only", it, listOf("permission_mode")) })
+            if (prerequisites.isNotEmpty()) ChatLabel(prerequisites.joinToString(" · "), 12, color = p.muted)
         }
-        if (!readOnly)
-            TeamChoice(
-                tr("权限模式", "Permission mode", "権限モード"),
-                profile.s("permission_mode"),
-                listOf(fallback) +
-                    catalog.rows("permission_modes").map { it.s("id") to tr(it.s("label")) },
-            ) {
-                change("permission_mode", it.ifEmpty { null })
-            }
-        val model =
-            models.firstOrNull {
-                it.s("id") == profile.s("model").ifBlank { catalog.s("default_model") }
-            }
-        val efforts = model.rows("reasoning_efforts")
-        if (efforts.isNotEmpty()) {
-            val view = LocalView.current
-            val currentEffort =
-                profile.s("reasoning_effort").ifBlank { model.s("default_reasoning_effort") }
-            TeamChoice(
-                tr("思考强度"),
-                currentEffort,
-                efforts.map { it.s("id") to tr(it.s("label")) },
-            ) { next ->
-                if (next != currentEffort)
-                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                change("reasoning_effort", next)
-            }
-        }
-        if (model?.optBoolean("fast_mode") == true) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(tr("快速模式"), Modifier.weight(1f), fontSize = 14.sp)
-                Switch(
-                    profile.optBoolean("fast_mode", model.optBoolean("default_fast_mode")),
-                    { change("fast_mode", it) },
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun TeamChoice(
-    label: String,
-    selected: String,
-    options: List<Pair<String, String>>,
-    showEngineLogos: Boolean = false,
-    onPick: (String) -> Unit,
-) {
-    var expanded by remember { mutableStateOf(false) }
-    val p = NaroTheme.colors
-    Row(
-        Modifier.fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .background(p.soft)
-            .clickable { expanded = !expanded }
-            .heightIn(min = 44.dp)
-            .padding(horizontal = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(label, Modifier.weight(1f), fontSize = 14.sp)
-        if (showEngineLogos && selected in chatEngines) {
-            EngineLogo(selected)
-            Spacer(Modifier.width(6.dp))
-        }
-        Text(
-            (options.find { it.first == selected }?.second ?: selected) +
-                if (expanded) "  ⌃" else "  ⌄",
-            color = p.muted,
-            fontSize = 14.sp,
+        if (rejecting) OutlinedTextField(
+            feedback, { feedback = it }, Modifier.fillMaxWidth(), maxLines = 3,
+            enabled = !store.busy, label = { Text(tr("驳回意见", "Revision feedback", "修正の指示")) },
         )
-    }
-    if (expanded)
-        options.forEach { (id, name) ->
-            Row(
-                Modifier.fillMaxWidth()
-                    .clickable {
-                        expanded = false
-                        onPick(id)
-                    }
-                    .padding(10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (showEngineLogos && id in chatEngines) {
-                    EngineLogo(id)
-                    Spacer(Modifier.width(6.dp))
+        if (issue.isNotBlank()) Text(issue, color = p.danger)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (rejecting) {
+                OutlinedButton(onClick = { rejecting = false }, enabled = !store.busy) { Text(tr("取消")) }
+                Button(onClick = { submit(true) }, enabled = !store.busy && feedback.isNotBlank()) {
+                    Text(tr("提交驳回", "Request revision", "修正を依頼"))
                 }
-                Text(name, Modifier.weight(1f), fontSize = 14.sp)
-                if (selected == id) Text("✓", color = p.accent)
+            } else {
+                OutlinedButton(onClick = { rejecting = true }, enabled = !store.busy) { Text(tr("驳回", "Reject", "差し戻す")) }
+                Button(onClick = { submit(false) }, enabled = !store.busy) { Text(tr("通过", "Approve", "承認")) }
             }
         }
+    }
 }
 
 @Composable
-private fun TeamActivity(
-    api: NaroApi,
-    provider: String,
-    sessionId: String,
-    runId: String,
-    directory: String,
-    onDismiss: () -> Unit,
-) {
-    var records by remember { mutableStateOf(emptyList<JSONObject>()) }
-    var loaded by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf("") }
-    var busy by remember { mutableStateOf(false) }
-    var refresh by remember { mutableIntStateOf(0) }
-    var pending by remember { mutableStateOf<TeamRequest?>(null) }
-    val operations = remember { mutableMapOf<String, String>() }
-    val jobs = rememberCoroutineScope()
-    var file by remember { mutableStateOf<String?>(null) }
-    val app = LocalContext.current.applicationContext
-    val state =
-        remember(api, provider, sessionId, runId) {
-            ChatState(api, app, ConversationTarget(provider, sessionId, directory, liveId = runId))
-        }
-    var selectedImage by remember { mutableStateOf<ChatImage?>(null) }
-    val foreground = LocalAppActive.current
-    LaunchedEffect(refresh, foreground) {
-        if (!foreground) return@LaunchedEffect
-        while (isActive) {
-            try {
-                records = teamRecords(api, provider, sessionId, runId)
-                loaded = true
-            } catch (e: Exception) {
-                error = chatFailure(e)
-                if (e is NaroHttpError && e.status in listOf(401, 403)) {
-                    records = emptyList()
-                    pending = null
-                    break
-                }
+internal fun TeamTabs(orgSelected: Boolean, run: TeamRun?, select: (Boolean) -> Unit) {
+    val status = if (run?.pendingPlan != null) teamStatus("waiting_approval")
+    else when (val tab = SmartTeamOrgTabStatus.resolve(run?.org)) {
+        is SmartTeamOrgTabStatus.Waiting -> "${tab.count} · " + tr("待处理", "Waiting", "対応待ち")
+        is SmartTeamOrgTabStatus.Working -> "${tab.count} · " + teamStatus("working")
+        SmartTeamOrgTabStatus.Completed -> teamStatus("completed")
+        SmartTeamOrgTabStatus.Coordinating -> teamStatus("coordinating")
+        SmartTeamOrgTabStatus.Planning -> teamStatus("planning")
+    }
+    val labels = listOf("Master", tr("团队架构", "Team chart", "チーム構成"))
+    SingleChoiceSegmentedButtonRow(Modifier.padding(bottom = 4.dp)) {
+        labels.forEachIndexed { index, label ->
+            SegmentedButton(
+                selected = orgSelected == (index == 1),
+                onClick = { select(index == 1) },
+                shape = SegmentedButtonDefaults.itemShape(index, labels.size),
+                modifier = Modifier.testTag(if (index == 0) "team.master" else "team.org"),
+                icon = {},
+            ) {
+                Text(if (index == 1 && orgSelected) "$label · $status" else label)
+                if (index == 1 && (run?.attention == true || run?.org?.roles?.any { it.attention } == true))
+                    TeamAlertDot(Modifier.padding(start = 7.dp))
             }
-            delay(2000)
         }
     }
-    fun action(record: String, name: String, fields: JSONObject = JSONObject()) {
-        if (busy) return
-        busy = true
-        val mapped =
-            when (name) {
-                "stop" -> "stop_run"
-                "stop_helper" -> "stop_worker"
-                "answer" -> "answer_question"
-                else -> name
-            }
-        val payload = JSONObject().put("action", mapped).put("run_id", record)
-        if (fields.has("helper_id")) payload.put("dispatch_id", fields.opt("helper_id"))
-        if (fields.has("approval_id")) payload.put("approval_id", fields.opt("approval_id"))
-        if (fields.has("allow")) payload.put("allow", fields.opt("allow"))
-        if (fields.has("option_id")) payload.put("option_id", fields.opt("option_id"))
-        if (fields.has("question_id")) payload.put("question_id", fields.opt("question_id"))
-        if (fields.has("answers")) payload.put("answers", fields.opt("answers"))
-        jobs.launch {
-            try {
-                api.post("/api/orchestration/actions", payload)
-                pending = null
-                error = ""
-                refresh++
-            } catch (e: Exception) {
-                error = chatFailure(e)
-                if (e is NaroHttpError && e.status in listOf(401, 403)) {
-                    records = emptyList()
-                    pending = null
+}
+
+@Composable
+internal fun TeamAlertDot(modifier: Modifier = Modifier) {
+    Box(modifier.size(8.dp).background(NaroTheme.colors.warning, CircleShape))
+}
+
+@Composable
+internal fun TeamOrgChart(
+    state: ChatState, run: TeamRun?, modifier: Modifier, active: Boolean, open: (TeamMemberRoute) -> Unit,
+) {
+    val org = run?.org
+    val preset = state.teams.preset(state.effectiveTeamId)
+    val roles = org?.roles.orEmpty()
+    val p = NaroTheme.colors
+    var origin by remember(run?.id) { mutableStateOf(Offset.Zero) }
+    var masterBounds by remember(run?.id) { mutableStateOf<Rect?>(null) }
+    val roleBounds = remember(run?.id) { mutableStateMapOf<String, Rect>() }
+    val taskPoints = remember(run?.id) { mutableStateMapOf<Pair<String, String>, Offset>() }
+    var expandedRoles by rememberSaveable(run?.id) { mutableStateOf(emptyList<String>()) }
+    val visibleTasks = remember(roles, expandedRoles) {
+        roles.associate { it.id to if (it.id in expandedRoles) it.tasks else it.tasks.take(3) }
+    }
+    var taskDetail by remember(run?.id) { mutableStateOf<SmartTeamTaskDetail?>(null) }
+    val deadlines = state.teams.pulseDeadlines
+    val taskDeadlines = state.teams.taskPulseDeadlines
+    val tasks = visibleTasks.values.flatten()
+    val down = roles.any { it.executing } || tasks.any { it.executing }
+    val returnUntil = maxOf(
+        roles.maxOfOrNull { deadlines[run?.id to it.id] ?: 0L } ?: 0L,
+        tasks.maxOfOrNull { taskDeadlines[run?.id to it.id] ?: 0L } ?: 0L,
+    )
+    var clock by remember { mutableLongStateOf(0) }
+    LaunchedEffect(run?.id, active, down, returnUntil) {
+        if (!active || (!down && returnUntil <= SystemClock.elapsedRealtime())) return@LaunchedEffect
+        val motionScale = coroutineContext[MotionDurationScale]
+        snapshotFlow { (motionScale?.scaleFactor ?: 1f) > 0f }.collectLatest { motionEnabled ->
+            if (motionEnabled) try {
+                while (ValueAnimator.areAnimatorsEnabled() && (down || SystemClock.elapsedRealtime() < returnUntil)) {
+                    withFrameNanos { clock = SystemClock.elapsedRealtime() }
                 }
             } finally {
-                busy = false
+                clock = 0
             }
         }
     }
-    file?.let { path ->
-        androidx.activity.compose.BackHandler { file = null }
-        ToolScreen("file:$path", api, state.toTarget()) { file = null }
-        return
-    }
-    selectedImage?.let { image -> ChatGallery(state, listOf(image), 0) { selectedImage = null } }
-    Column(Modifier.fillMaxWidth().fillMaxHeight(.85f).padding(horizontal = 16.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                tr("智能团队动态", "Smart Team Activity", "スマートチームの状況"),
-                Modifier.weight(1f),
-                fontWeight = FontWeight.SemiBold,
-            )
-            ChatGlyph("close", tr("关闭"), onClick = onDismiss)
-        }
-        Column(
-            Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            if (!loaded && error.isBlank()) CircularProgressIndicator(Modifier.size(22.dp))
-            if (loaded && records.isEmpty() && error.isBlank())
-                Text(
-                    tr("暂无帮手活动", "No helper activity yet", "メンバーの活動はまだありません"),
-                    color = NaroTheme.colors.muted,
-                )
-            if (error.isNotBlank()) Text(tr(error), color = NaroTheme.colors.danger)
-            records.forEach { record ->
-                val id = record.s("id")
-                val helpers = record.rows("helpers")
-                if (
-                    helpers.any { it.s("status") !in listOf("completed", "failed", "stopped") } &&
-                        record.s("status") !in listOf("stopped", "stopping")
-                ) {
-                    TextButton(onClick = { action(id, "stop") }, enabled = !busy) {
-                        Text(tr("全部停止", "Stop all", "すべて停止"), color = NaroTheme.colors.danger)
+    key(run?.id) {
+        Box(modifier.verticalScroll(rememberScrollState()).padding(start = 14.dp, end = 14.dp, bottom = 16.dp)) {
+            Box(Modifier.fillMaxWidth().onGloballyPositioned { origin = it.positionInRoot() }.drawWithCache {
+                val master = masterBounds?.translate(-origin)
+                val trunk = 14.dp.toPx()
+                val taskInset = 10.dp.toPx()
+                val stroke = 1.5.dp.toPx()
+                val rolePulseRadius = 3.5.dp.toPx()
+                val taskPulseRadius = 3.dp.toPx()
+                val links = roles.mapNotNull { role ->
+                    val bounds = roleBounds[role.id]?.translate(-origin) ?: return@mapNotNull null
+                    val rolePath = teamRolePath(master ?: return@mapNotNull null, bounds, trunk)
+                    val taskLinks = visibleTasks[role.id].orEmpty().mapNotNull taskLink@{ task ->
+                        val end = taskPoints[role.id to task.id]?.minus(origin) ?: return@taskLink null
+                        task to teamTaskPath(bounds, end, taskInset)
+                    }
+                    Triple(role, rolePath, taskLinks)
+                }
+                onDrawBehind {
+                    val now = clock.takeIf { active } ?: 0L
+                    links.firstOrNull()?.second?.let { path ->
+                        drawLine(p.line, path[0], path[1], stroke)
+                        val lastBranch = links.maxBy { it.second[2].y }.second[2]
+                        drawLine(p.line, path[1], lastBranch, stroke)
+                    }
+                    links.forEachIndexed { roleIndex, (role, rolePath, taskLinks) ->
+                        drawLine(p.line, rolePath[2], rolePath[3], stroke)
+                        taskLinks.lastOrNull()?.second?.let { drawLine(p.line, it[0], it[1], stroke) }
+                        taskLinks.forEach { (_, path) -> drawLine(p.line, path[1], path[2], stroke) }
+                        if (now == 0L) return@forEachIndexed
+
+                        if (role.executing) drawCircle(p.accent, rolePulseRadius,
+                            teamPulsePoint(rolePath, TeamPulseTracker.executionPhase(now, roleIndex)))
+                        TeamPulseTracker.completionPhase(now, deadlines[run?.id to role.id] ?: 0L)?.let { phase ->
+                            drawCircle(p.online, rolePulseRadius, teamPulsePoint(rolePath, phase))
+                        }
+                        taskLinks.forEachIndexed { taskIndex, (task, path) ->
+                            if (task.executing) {
+                                val phase = TeamPulseTracker.executionPhase(now, roleIndex + taskIndex + 1)
+                                val color = if (task.status == "reworking") p.warning else p.accent
+                                drawCircle(color, taskPulseRadius, teamPulsePoint(path, phase))
+                            }
+                            TeamPulseTracker.completionPhase(now, taskDeadlines[run?.id to task.id] ?: 0L)?.let { phase ->
+                                drawCircle(p.online, taskPulseRadius, teamPulsePoint(path, phase))
+                            }
+                        }
                     }
                 }
-                helpers.forEach { helper ->
-                    key(id, helper.s("id")) {
-                        TeamResult(
-                            state,
-                            { selectedImage = it },
-                            { file = it },
-                            helper,
-                            busy,
-                            onStop = {
-                                action(id, "stop_helper", chatJson("helper_id" to helper.s("id")))
-                            },
-                            onRequest = { type, request ->
-                                pending = TeamRequest(id, helper.s("id"), type, request.s("id"))
+            }) {
+                Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    val masterProvider = org?.provider.orEmpty().ifBlank { preset?.master?.provider ?: state.provider }
+                    val masterModel = org?.model.orEmpty().ifBlank { preset?.master?.model.orEmpty() }
+                    val status = org?.masterStatus.orEmpty().ifBlank { if (state.run.isEmpty()) "idle" else "planning" }
+                    Box(Modifier.absolutePadding(left = 30.dp)) {
+                        TeamCard(
+                            "Master", masterProvider, masterModel, status,
+                            subtitle = org?.teamName.orEmpty().ifBlank { preset?.name.orEmpty() },
+                            modifier = Modifier.onGloballyPositioned {
+                                val topLeft = it.positionInRoot()
+                                masterBounds = Rect(topLeft, topLeft + Offset(it.size.width.toFloat(), it.size.height.toFloat()))
                             },
                         )
                     }
+                    roles.forEach { role ->
+                        key(role.id) {
+                            val expanded = role.id in expandedRoles
+                            val dispatch = run?.dispatches?.lastOrNull { !it.cleared && it.id == role.dispatchId }
+                            val canOpen = run != null && dispatch != null &&
+                                (dispatch.sessionId.isNotEmpty() || dispatch.workerRunId.isNotEmpty() || role.conversationId.isNotEmpty())
+                            Column(Modifier.absolutePadding(left = 30.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                                TeamCard(
+                                    role.name, role.provider, role.model, role.status,
+                                    subtitle = listOf(role.effort, role.branch, dispatch?.progress.orEmpty())
+                                        .filter(String::isNotBlank).joinToString(" · "),
+                                    attention = role.attention,
+                                    modifier = Modifier.onGloballyPositioned {
+                                        val topLeft = it.positionInRoot()
+                                        roleBounds[role.id] = Rect(topLeft, topLeft + Offset(it.size.width.toFloat(), it.size.height.toFloat()))
+                                    },
+                                    onClick = if (canOpen) {
+                                        { open(TeamMemberRoute(requireNotNull(run).id, role.id, requireNotNull(dispatch).id, null)) }
+                                    } else null,
+                                )
+                                if (role.tasks.isNotEmpty()) Column(
+                                    Modifier.absolutePadding(left = 24.dp), verticalArrangement = Arrangement.spacedBy(5.dp),
+                                ) {
+                                    visibleTasks[role.id].orEmpty().forEach { task ->
+                                        key(task.id) {
+                                            val pointKey = role.id to task.id
+                                            DisposableEffect(pointKey) { onDispose { taskPoints.remove(pointKey) } }
+                                            Row(
+                                                Modifier.fillMaxWidth().onGloballyPositioned {
+                                                    taskPoints[pointKey] = it.positionInRoot() + Offset(0f, it.size.height / 2f)
+                                                }.clip(RoundedCornerShape(12.dp)).background(p.soft)
+                                                    .clickable { taskDetail = SmartTeamTaskDetail(role, task) }
+                                                    .heightIn(min = 44.dp).padding(horizontal = 11.dp, vertical = 6.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            ) {
+                                                ChatLabel(task.title, 13, modifier = Modifier.weight(1f), lines = 2)
+                                                ChatLabel(teamStatus(task.status), 12, color = statusColor(task.status))
+                                                ChatIcon("right", p.muted, 14.dp)
+                                            }
+                                        }
+                                    }
+                                    if (role.tasks.size > 3) TextButton(onClick = {
+                                        expandedRoles = if (expanded) expandedRoles - role.id else expandedRoles + role.id
+                                    }) {
+                                        Text(if (expanded) tr("收起") else tr("查看更多", "Show more", "もっと見る"))
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-                if (record.s("error").isNotBlank())
-                    Text(record.s("error"), color = NaroTheme.colors.danger)
             }
         }
     }
-    pending?.let { selected ->
-        val request =
-            records
-                .find { it.s("id") == selected.record }
-                ?.rows("helpers")
-                ?.find { it.s("id") == selected.helper }
-                ?.optJSONObject(selected.type)
-        if (request == null || request.s("id") != selected.id) {
-            LaunchedEffect(selected) { pending = null }
-        } else
-            key(selected) {
-                TeamRequestDialog(
-                    request,
-                    selected.type,
-                    error,
-                    busy,
-                    onDismiss = { pending = null },
-                ) { fields ->
-                    fields.put("helper_id", selected.helper).put(selected.type + "_id", selected.id)
-                    action(
-                        selected.record,
-                        if (selected.type == "approval") "approve" else "answer",
-                        fields,
-                    )
+    taskDetail?.let { selected ->
+        val role = roles.firstOrNull { it.id == selected.role.id } ?: selected.role
+        val task = role.tasks.firstOrNull { it.id == selected.task.id } ?: selected.task
+        val dispatch = SmartTeamTaskDetail(role, task).dispatch(run?.dispatches.orEmpty())
+        val exact = dispatch?.taskId == task.id
+        ChatSheet(tr("任务交付详情", "Task delivery details", "タスクの詳細"), { taskDetail = null }) {
+            SelectionContainer {
+                Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                    ChatLabel(task.title, 18, true)
+                    ChatLabel("${role.name} · ${teamStatus(task.status)}", 14, color = p.muted)
+                    if (task.reworkCount > 0) ChatLabel("${tr("返工轮次", "Revision rounds", "再作業回数")} · ${task.reworkCount}", 13)
+                    val spec = task.spec.ifBlank { dispatch?.spec.orEmpty().takeIf { exact }.orEmpty() }
+                    val result = task.result.ifBlank { dispatch?.summary.orEmpty().takeIf { exact }.orEmpty() }
+                    if (spec.isNotBlank()) ChatLabel(spec, 14)
+                    if (task.dependencies.isNotEmpty()) ChatLabel(task.dependencies.joinToString(" · "), 13)
+                    if (result.isNotBlank()) ChatLabel(result, 14)
+                    task.files.ifEmpty { dispatch?.files.orEmpty().takeIf { exact }.orEmpty() }
+                        .forEach { ChatLabel(it, 13, color = p.muted) }
                 }
             }
+            val route = if (run != null && dispatch != null &&
+                (dispatch.sessionId.isNotBlank() || dispatch.workerRunId.isNotBlank() || role.conversationId.isNotBlank())
+            ) TeamMemberRoute(run.id, role.id, dispatch.id, TeamTaskLocator(task.id, task.title)) else null
+            if (route != null || task.awaitingDispatch) {
+                Button(enabled = route != null, onClick = {
+                    route?.let {
+                        taskDetail = null
+                        open(it)
+                    }
+                }) { Text(tr("在会话中定位此任务", "Find task in chat", "会話でタスクを表示")) }
+            }
+            if (route == null) {
+                val hint = if (task.awaitingDispatch) tr(
+                    "该任务尚未派发，正等待前置任务完成",
+                    "This task will be dispatched after its prerequisites finish.",
+                    "このタスクは前提タスクの完了後に割り当てられます。",
+                ) else tr(
+                    "暂无可定位的成员会话记录",
+                    "No member conversation is available to locate this task.",
+                    "このタスクを表示できるメンバー会話がありません。",
+                )
+                ChatLabel(hint, 13, color = p.muted)
+            }
+        }
     }
 }
 
-private data class TeamRequest(
-    val record: String,
-    val helper: String,
-    val type: String,
-    val id: String,
+internal fun teamRolePath(master: Rect, role: Rect, trunkX: Float): List<Offset> = listOf(
+    master.centerLeft, Offset(trunkX, master.center.y), Offset(trunkX, role.center.y), role.centerLeft,
 )
 
+internal fun teamTaskPath(role: Rect, task: Offset, inset: Float): List<Offset> {
+    val stemX = role.left + inset
+    return listOf(Offset(stemX, role.bottom), Offset(stemX, task.y), task)
+}
+
+internal fun teamPulsePoint(points: List<Offset>, fraction: Float): Offset {
+    var distance = 0f
+    for (index in 1..points.lastIndex) distance += (points[index] - points[index - 1]).getDistance()
+    var remaining = distance * fraction
+    for (index in 1..points.lastIndex) {
+        val from = points[index - 1]
+        val vector = points[index] - from
+        val length = vector.getDistance()
+        if (length > 0f && remaining <= length) return from + vector * (remaining / length)
+        remaining -= length
+    }
+    return points.last()
+}
+
 @Composable
-private fun TeamResult(
-    state: ChatState,
-    onImage: (ChatImage) -> Unit,
-    onFile: (String) -> Unit,
-    helper: JSONObject,
-    busy: Boolean,
-    onStop: () -> Unit,
-    onRequest: (String, JSONObject) -> Unit,
+private fun TeamCard(
+    name: String, provider: String, model: String, status: String, subtitle: String,
+    modifier: Modifier = Modifier, attention: Boolean = false, onClick: (() -> Unit)? = null,
 ) {
     val p = NaroTheme.colors
-    val profile = helper.optJSONObject("profile")
-    val engine = profile.s("provider")
-    val name = profile.s("name")
-    val status = helper.s("status")
-    val label =
-        when (status) {
-            "completed" -> tr("已完成")
-            "starting" -> tr("启动中", "Starting", "起動中")
-            "running" -> tr("工作中", "Working", "作業中")
-            "failed" -> tr("执行失败", "Failed", "失敗")
-            "waiting_approval" -> tr("等待审批")
-            "waiting_question" -> tr("等待回答")
-            "stopped" -> tr("已停止")
-            "stopping" -> tr("停止中")
-            "queued_until_parent_idle" -> tr("准备中", "Queued", "準備中")
-            "collecting_evidence" -> tr("整理结果", "Finishing", "整理中")
-            else -> tr(status)
-        }
-    Column(
-        Modifier.fillMaxWidth().padding(vertical = 4.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+    val shape = RoundedCornerShape(16.dp)
+    Row(
+        modifier.fillMaxWidth().clip(shape).background(p.paper).border(1.dp, p.line, shape)
+            .then(if (onClick == null) Modifier else Modifier.clickable(onClick = onClick))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            EngineLogo(engine, contentDescription = chatEngine(engine).takeIf { name.isNotBlank() })
-            Text(
-                name.ifEmpty { chatEngine(engine) },
-                fontWeight = FontWeight.SemiBold,
-            )
-            Text(
-                helper.s("reported_model").ifEmpty { profile.s("model") },
-                Modifier.weight(1f),
-                fontSize = 12.sp,
-                color = p.muted,
-            )
-            Text(label, fontSize = 13.sp, color = if (status == "failed") p.danger else p.accent)
+        EngineLogo(provider)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            ChatLabel(name.ifBlank { chatEngine(provider) }, 16, true, lines = 1)
+            if (model.isNotBlank()) ChatLabel(model, 13, color = p.muted, lines = 1)
+            if (subtitle.isNotBlank()) ChatLabel(subtitle, 12, color = p.muted, lines = 2)
         }
-        listOf("goal", "error").forEach { key ->
-            helper
-                .s(key)
-                .takeIf { it.isNotBlank() }
-                ?.let { text ->
-                    SelectionContainer {
-                        Text(
-                            text,
-                            color = if (key == "error") p.danger else p.ink,
-                            fontSize = 14.sp,
-                        )
-                    }
-                }
-        }
-        if (helper.s("output").isNotBlank()) {
-            val publicReply =
-                chatJson(
-                    "role" to "assistant",
-                    "provider" to profile.s("provider"),
-                    "model" to helper.s("reported_model"),
-                    "work" to helper.optJSONObject("work"),
-                    "rendered" to helper.optJSONObject("rendered"),
-                )
-            ChatMessage(
-                state,
-                ChatTurn("assistant", helper.s("output"), publicReply),
-                "",
-                onImage,
-                onFile,
-                {},
-                {},
-            )
-        }
-        val changes = helper.rows("attempts").lastOrNull().rows("changes")
-        changes.forEach { diff ->
-            var expanded by remember { mutableStateOf(false) }
-            TextButton({ expanded = !expanded }) { Text(diff.s("path")) }
-            if (expanded)
-                listOf("before" to tr("修改前", "Before", "変更前"), "after" to tr("修改后", "After", "変更後"))
-                    .forEach { (key, label) ->
-                        if (!diff.isNull(key)) {
-                            Text(label, fontWeight = FontWeight.SemiBold)
-                            SelectionContainer {
-                                Text(
-                                    diff.s(key),
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 12.sp,
-                                )
-                            }
-                        }
-                    }
-        }
-        listOf(
-                "approval" to tr("处理审批请求", "Review approval", "承認を確認"),
-                "question" to tr("回答成员提问", "Answer question", "質問に回答"),
-            )
-            .forEach { (key, label) ->
-                helper
-                    .optJSONObject(key)
-                    ?.takeIf { it.s("id").isNotBlank() }
-                    ?.let { request ->
-                        Button(onClick = { onRequest(key, request) }, enabled = !busy) {
-                            Text(label)
-                        }
-                    }
-            }
-        if (status !in listOf("completed", "failed", "stopped", "stopping"))
-            TextButton(onClick = onStop, enabled = !busy) {
-                Text(tr("停止此成员", "Stop member", "メンバーを停止"), color = p.danger)
-            }
-        HorizontalDivider()
+        if (attention) TeamAlertDot()
+        ChatLabel(teamStatus(status), 12, color = statusColor(status, attention))
+        if (onClick != null) ChatIcon("right", p.muted, 14.dp)
     }
 }
 
 @Composable
-private fun TeamRequestDialog(
-    request: JSONObject,
-    type: String,
-    error: String,
-    busy: Boolean,
-    onDismiss: () -> Unit,
-    onSubmit: (JSONObject) -> Unit,
+internal fun TeamMemberActions(
+    store: SmartTeamStore, runId: String, dispatch: TeamDispatch, close: () -> Unit,
 ) {
-    val answers = remember { mutableStateMapOf<String, List<String>>() }
-    val custom = remember { mutableStateMapOf<String, String>() }
-    val questions = request.rows("questions")
-    fun values(q: JSONObject): List<String> =
-        answers[q.s("id")].orEmpty() +
-            listOfNotNull(custom[q.s("id")]?.trim()?.takeIf(String::isNotEmpty))
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = {
-            Text(request.s("title").ifEmpty { tr(if (type == "approval") "审批请求" else "回答问题") })
-        },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState())) {
-                if (request.s("details").isNotEmpty())
-                    SelectionContainer {
-                        Text(
-                            request.s("details"),
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 13.sp,
-                        )
-                    }
-                if (type == "approval") {
-                    val options = request.rows("options")
-                    if (options.isEmpty())
-                        listOf(true to tr("允许"), false to tr("拒绝")).forEach { (allow, label) ->
-                            TextButton(
-                                onClick = { onSubmit(chatJson("allow" to allow)) },
-                                enabled = !busy,
-                            ) {
-                                Text(label)
-                            }
-                        }
-                    else
-                        options.forEach { option ->
-                            TextButton(
-                                onClick = { onSubmit(chatJson("option_id" to option.s("id"))) },
-                                enabled = !busy,
-                            ) {
-                                Text(option.s("label"))
-                            }
-                        }
-                } else
-                    questions.forEach { q ->
-                        val id = q.s("id")
-                        Text(
-                            q.s("text").ifEmpty { q.s("header") },
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        q.rows("options").forEach { option ->
-                            val label = option.s("label")
-                            val selected = answers[id].orEmpty()
-                            TextButton(
-                                onClick = {
-                                    if (!q.optBoolean("multiple")) custom.remove(id)
-                                    answers[id] =
-                                        if (!q.optBoolean("multiple")) listOf(label)
-                                        else if (label in selected) selected - label
-                                        else selected + label
-                                }
-                            ) {
-                                Text((if (label in selected) "✓ " else "") + label)
-                            }
-                        }
-                        if (q.optBoolean("allow_custom"))
-                            OutlinedTextField(
-                                custom[id].orEmpty(),
-                                {
-                                    custom[id] = it
-                                    if (!q.optBoolean("multiple") && it.isNotBlank())
-                                        answers.remove(id)
-                                },
-                                label = { Text(tr("自定义答案")) },
-                                colors = NaroTheme.outlinedTextFieldColors(),
-                            )
-                    }
-                if (error.isNotBlank()) Text(error, color = NaroTheme.colors.danger)
+    val jobs = rememberCoroutineScope()
+    var action by remember { mutableStateOf("") }
+    var issue by remember { mutableStateOf("") }
+    var feedback by remember { mutableStateOf("") }
+    var diff by remember { mutableStateOf<JSONObject?>(null) }
+    var loadingDiff by remember { mutableStateOf(false) }
+    fun submit(name: String, vararg fields: Pair<String, Any?>) {
+        val readOnly = name == "worktree_diff"
+        if (if (readOnly) loadingDiff else store.busy) return
+        if (readOnly) loadingDiff = true
+        issue = ""
+        jobs.launch {
+            try {
+                val reply = store.action(name, runId, dispatch.id, *fields)
+                if (readOnly) diff = reply else action = ""
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                issue = chatFailure(error)
+            } finally {
+                if (readOnly) loadingDiff = false
             }
-        },
-        confirmButton = {
-            if (type == "question")
-                TextButton(
-                    onClick = {
-                        val result = JSONObject()
-                        questions.forEach { result.put(it.s("id"), JSONArray(values(it))) }
-                        onSubmit(chatJson("answers" to result))
-                    },
-                    enabled =
-                        !busy && questions.isNotEmpty() && questions.all { values(it).isNotEmpty() },
-                ) {
-                    Text(tr("提交"))
+        }
+    }
+    ChatSheet(tr("成员操作", "Member actions", "メンバー操作"), { if (!store.busy) close() }) {
+        dispatch.approval?.let { approval ->
+            ChatLabel(approval.s("title").ifBlank { tr("审批详情") }, 16, true)
+            if (approval.s("details").isNotBlank()) ChatLabel(approval.s("details"), 14)
+            val choices = approval.rows("options")
+            if (choices.isEmpty()) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ChatChip(tr("允许一次"), true, !store.busy) {
+                    submit("approve", "approval_id" to approval.s("id"), "allow" to true)
                 }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text(tr("关闭")) } },
-    )
+                ChatChip(tr("拒绝"), enabled = !store.busy) {
+                    submit("approve", "approval_id" to approval.s("id"), "allow" to false)
+                }
+            } else choices.forEach { option ->
+                ChatChip(option.s("label"), enabled = !store.busy) {
+                    submit("approve", "approval_id" to approval.s("id"), "option_id" to option.s("id"))
+                }
+            }
+        }
+        if (dispatch.status in setOf("completed", "failed", "stopped", "circuit_broken"))
+            ChatChip(tr("打回重做", "Request rework", "やり直しを依頼"), enabled = !store.busy) { action = "reject_member" }
+        if (dispatch.live) ChatChip(tr("停止成员", "Stop member", "メンバーを停止"), enabled = !store.busy) { action = "stop_worker" }
+        if (dispatch.worktreePath.isNotBlank()) {
+            ChatChip("Worktree Diff", enabled = !loadingDiff) { submit("worktree_diff") }
+            if (!dispatch.live) {
+                ChatChip(tr("合并 Worktree", "Merge Worktree", "Worktree をマージ"), enabled = !store.busy) { action = "merge_worktree" }
+                ChatChip(tr("清理 Worktree", "Clean up Worktree", "Worktree を削除"), enabled = !store.busy) { action = "cleanup_worktree" }
+            }
+        }
+        if (action == "reject_member") OutlinedTextField(
+            feedback, { feedback = it }, label = { Text(tr("返工意见", "Rework feedback", "修正の指示")) },
+            modifier = Modifier.fillMaxWidth(), enabled = !store.busy,
+        )
+        if (action.isNotEmpty()) {
+            val label = when (action) {
+                "merge_worktree" -> tr("确认合并 Worktree", "Confirm Worktree merge", "Worktree のマージを確認")
+                "cleanup_worktree" -> tr("确认清理 Worktree", "Confirm Worktree cleanup", "Worktree の削除を確認")
+                "stop_worker" -> tr("确认停止成员", "Confirm stop", "停止を確認")
+                else -> tr("提交返工意见", "Submit rework feedback", "修正を依頼")
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = { action = "" }, enabled = !store.busy) { Text(tr("取消")) }
+                Button(
+                    onClick = {
+                        when (action) {
+                            "reject_member" -> submit(action, "message" to feedback.trim())
+                            "cleanup_worktree" -> submit(action, "delete_branch" to true)
+                            else -> submit(action)
+                        }
+                    },
+                    enabled = !store.busy && (action != "reject_member" || feedback.isNotBlank()),
+                ) { Text(label) }
+            }
+        }
+        if (store.busy || loadingDiff) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (issue.isNotBlank()) Text(issue, color = NaroTheme.colors.danger)
+        diff?.let { value ->
+            SelectionContainer {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    ChatLabel("+${value.optInt("added")} / −${value.optInt("removed")}", 14, true)
+                    value.strings("files").forEach { ChatLabel(it, 13) }
+                    if (value.optBoolean("truncated")) ChatLabel(tr("差异已截断", "Diff truncated", "差分は途中まで表示されています"), 13)
+                    Text(value.s("diff"), fontFamily = FontFamily.Monospace)
+                }
+            }
+        }
+    }
 }

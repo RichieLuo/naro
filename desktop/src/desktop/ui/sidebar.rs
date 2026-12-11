@@ -1130,7 +1130,7 @@ impl Desktop {
                             SidebarDetail::Text(&detail),
                             self.view.id.as_deref() == Some(hit.conversation.id.as_str()),
                             0.,
-                            self.sidebar_pinned(SidebarPin::Conversation, &hit.conversation.id),
+                            self.sidebar_pinned(SidebarPin::Conversation, &hit.conversation.id, hit.conversation.pinned),
                             false,
                             SidebarAttention::default(),
                         );
@@ -1198,7 +1198,7 @@ impl Desktop {
                     .is_some_and(|p| p.to_lowercase().contains(&query));
             if matches_query {
                 let mut row = conv.clone();
-                row.pinned = self.sidebar_pinned(SidebarPin::Conversation, &row.id);
+                row.pinned = self.sidebar_pinned(SidebarPin::Conversation, &row.id, row.pinned);
                 convs_by_project.entry(row.project_id.clone()).or_default().push(row);
             }
         }
@@ -1279,7 +1279,7 @@ impl Desktop {
             })
             .cloned()
             .map(|mut project| {
-                project.pinned = self.sidebar_pinned(SidebarPin::Project, &project.id);
+                project.pinned = self.sidebar_pinned(SidebarPin::Project, &project.id, project.pinned);
                 project
             })
             .collect();
@@ -1329,6 +1329,7 @@ impl Desktop {
         let mut conv_patch: Option<(String, ConversationPatch)> = None;
         let mut pin_change = None;
         let mut open_dialog: Option<ActionBody> = None;
+        let mut takeover_conv: Option<(String, Option<String>)> = None;
 
         let viewport_top = ui.available_rect_before_wrap().top();
         egui::ScrollArea::vertical()
@@ -1512,6 +1513,25 @@ impl Desktop {
                                 let ready = !is_running
                                     && !self.action_pending
                                     && !(selected && self.view.busy());
+                                if self.remote.is_some() {
+                                    let can_takeover = ready
+                                        && self.can_switch_workspace()
+                                        && !self.reference_takeover_pending;
+                                    if ui
+                                        .add_enabled(
+                                            can_takeover,
+                                            Button::new(language.text("接管到本机")),
+                                        )
+                                        .clicked()
+                                    {
+                                        let project_name = self
+                                            .project_by_id(&row.project_id)
+                                            .map(|project| project.name.clone());
+                                        takeover_conv = Some((row.id.clone(), project_name));
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                }
                                 if ui
                                     .add_enabled(ready, Button::new(language.text("重命名")))
                                     .clicked()
@@ -1829,10 +1849,13 @@ impl Desktop {
             self.submit_conversation_patch(ctx, id, patch);
         }
         if let Some((kind, id, pinned)) = pin_change {
-            self.set_sidebar_pin(kind, id, pinned);
+            self.set_sidebar_pin(ctx, kind, id, pinned);
         }
         if let Some(body) = open_dialog {
             self.open_action(body);
+        }
+        if let Some((conversation_id, project_name)) = takeover_conv {
+            self.takeover_remote_conversation(ctx, conversation_id, project_name);
         }
     }
 

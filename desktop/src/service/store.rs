@@ -124,7 +124,7 @@ pub struct WorkspaceSnapshot {
     pub available_engines: Option<Vec<Provider>>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct ProjectPatch {
     pub name: Option<String>,
     /// Complete ordered source folder list. An empty list uses a managed workspace.
@@ -134,7 +134,7 @@ pub struct ProjectPatch {
     pub archived: Option<bool>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct ConversationPatch {
     pub title: Option<String>,
     pub pinned: Option<bool>,
@@ -536,6 +536,14 @@ pub(super) fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
              client_id TEXT
          );
 
+         CREATE TABLE IF NOT EXISTS conversation_reference_cache_turns (
+             link_id TEXT NOT NULL REFERENCES conversation_reference_links(id) ON DELETE CASCADE,
+             turn_seq INTEGER NOT NULL,
+             user_text TEXT NOT NULL DEFAULT '',
+             assistant_text TEXT NOT NULL DEFAULT '',
+             PRIMARY KEY (link_id, turn_seq)
+         );
+
          CREATE TABLE IF NOT EXISTS conversation_turns (
              id INTEGER PRIMARY KEY AUTOINCREMENT,
              conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
@@ -614,6 +622,7 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, definition: &str)
 }
 
 fn migrate_columns(conn: &Connection) -> rusqlite::Result<()> {
+    ensure_column(conn, "conversations", "orchestration_worker", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column(conn, "conversations", "routing_enabled", "INTEGER NOT NULL DEFAULT 0")?;
     ensure_column(conn, "conversations", "routing_mode", "TEXT NOT NULL DEFAULT 'inherit'")?;
     ensure_column(conn, "conversations", "routing_group_id", "TEXT")?;
@@ -848,6 +857,7 @@ impl Service {
         let Some(mut project) = load_project(conn, project_id)? else {
             return Err("找不到该项目".into());
         };
+        let pin_changed = patch.pinned.is_some_and(|pinned| pinned != project.pinned);
         if let Some(name) = patch.name.as_deref().map(str::trim) {
             if name.is_empty() {
                 return Err("项目名称不能为空".into());
@@ -882,7 +892,14 @@ impl Service {
         if let Some(archived) = patch.archived {
             project.archived = archived;
         }
-        project.updated_at = engine::unix_time(SystemTime::now());
+        let pin_only = patch.pinned.is_some()
+            && *patch == (ProjectPatch {
+                pinned: patch.pinned,
+                ..Default::default()
+            });
+        if !pin_only {
+            project.updated_at = engine::unix_time(SystemTime::now());
+        }
         let extra_json = serde_json::to_string(&project.extra_roots).map_err(|_| DB_ERROR)?;
         conn.execute(
             "UPDATE projects SET name = ?2, pinned = ?3, archived = ?4, updated_at = ?5,
@@ -899,6 +916,10 @@ impl Service {
             ],
         )
         .map_err(|_| DB_ERROR)?;
+        if pin_changed {
+            // Clients use the activity revision to invalidate their workspace list.
+            self.0.title_revision.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
         Ok(project)
     }
 
@@ -958,6 +979,18 @@ impl Service {
         Ok(self
             .conversation_record(conversation_id)?
             .map(|record| record.conversation))
+    }
+
+    pub(crate) fn is_worker_conversation(&self, id: &str) -> Result<bool, String> {
+        let db = self.db()?;
+        db.as_ref()
+            .unwrap()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM conversations WHERE id = ?1 AND orchestration_worker = 1)",
+                [id],
+                |row| row.get(0),
+            )
+            .map_err(|_| DB_ERROR.into())
     }
 
     pub(crate) fn conversation_record(
@@ -1028,6 +1061,7 @@ impl Service {
         default_reasoning_effort: Option<&str>,
         default_fast_mode: Option<bool>,
         preview: Option<&str>,
+        orchestration_worker: bool,
     ) -> Result<ConversationRecord, String> {
         let now = engine::unix_time(SystemTime::now());
         let id = uuid::Uuid::new_v4().to_string();
@@ -1046,8 +1080,8 @@ impl Service {
                 (id, project_id, title, named, cwd, worktree, last_provider, last_model,
                  last_reasoning_effort, last_fast_mode, routing_enabled, routing_mode, routing_group_id,
                  default_provider, default_model, default_reasoning_effort, default_fast_mode,
-                 preview, pinned, archived, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, 0, 0, ?19, ?19)",
+                 preview, pinned, archived, created_at, updated_at, orchestration_worker)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, 0, 0, ?19, ?19, ?20)",
             params![
                 &id,
                 project_id,
@@ -1068,6 +1102,7 @@ impl Service {
                 default_fast_mode.map(i64::from),
                 preview.as_deref(),
                 now,
+                i64::from(orchestration_worker),
             ],
         )
         .map_err(|_| DB_ERROR)?;
@@ -1163,7 +1198,14 @@ impl Service {
         if let Some(default_fast_mode) = patch.default_fast_mode {
             conv.default_fast_mode = Some(default_fast_mode);
         }
-        conv.updated_at = engine::unix_time(SystemTime::now());
+        let pin_only = patch.pinned.is_some()
+            && *patch == (ConversationPatch {
+                pinned: patch.pinned,
+                ..Default::default()
+            });
+        if !pin_only {
+            conv.updated_at = engine::unix_time(SystemTime::now());
+        }
         conn.execute(
             "UPDATE conversations
              SET title = ?2, named = ?3, pinned = ?4, archived = ?5, cwd = ?6, worktree = ?7,
@@ -1191,7 +1233,9 @@ impl Service {
         )
         .map_err(|_| DB_ERROR)?;
         drop(db);
-        self.notify_task_share_change();
+        if !pin_only {
+            self.notify_task_share_change();
+        }
         self.0.title_revision.fetch_add(1, std::sync::atomic::Ordering::Release);
         Ok(record.conversation)
     }
@@ -2377,7 +2421,7 @@ fn load_conversations(
                             last_reasoning_effort, last_fast_mode, preview, pinned, archived, created_at, updated_at,
                             routing_enabled, default_provider, default_model, default_reasoning_effort, default_fast_mode,
                             routing_mode, routing_group_id
-                     FROM conversations WHERE project_id = ?1
+                     FROM conversations WHERE orchestration_worker = 0 AND project_id = ?1
                      ORDER BY pinned DESC, updated_at DESC",
                 )
                 .map_err(|_| DB_ERROR)?;
@@ -2391,7 +2435,7 @@ fn load_conversations(
                             last_reasoning_effort, last_fast_mode, preview, pinned, archived, created_at, updated_at,
                             routing_enabled, default_provider, default_model, default_reasoning_effort, default_fast_mode,
                             routing_mode, routing_group_id
-                     FROM conversations WHERE project_id = ?1 AND archived = 0
+                     FROM conversations WHERE orchestration_worker = 0 AND project_id = ?1 AND archived = 0
                      ORDER BY pinned DESC, updated_at DESC",
                 )
                 .map_err(|_| DB_ERROR)?;
@@ -2405,7 +2449,7 @@ fn load_conversations(
                             last_reasoning_effort, last_fast_mode, preview, pinned, archived, created_at, updated_at,
                             routing_enabled, default_provider, default_model, default_reasoning_effort, default_fast_mode,
                             routing_mode, routing_group_id
-                     FROM conversations
+                     FROM conversations WHERE orchestration_worker = 0
                      ORDER BY pinned DESC, updated_at DESC",
                 )
                 .map_err(|_| DB_ERROR)?;
@@ -2419,7 +2463,7 @@ fn load_conversations(
                             last_reasoning_effort, last_fast_mode, preview, pinned, archived, created_at, updated_at,
                             routing_enabled, default_provider, default_model, default_reasoning_effort, default_fast_mode,
                             routing_mode, routing_group_id
-                     FROM conversations WHERE archived = 0
+                     FROM conversations WHERE orchestration_worker = 0 AND archived = 0
                      ORDER BY pinned DESC, updated_at DESC",
                 )
                 .map_err(|_| DB_ERROR)?;

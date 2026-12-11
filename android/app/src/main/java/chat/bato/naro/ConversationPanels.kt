@@ -53,7 +53,7 @@ internal fun ChatChoice(
 }
 
 @Composable
-internal fun ChatModels(s: ChatState) {
+internal fun ChatModels(s: ChatState, lockProvider: Boolean = false) {
     val jobs = rememberCoroutineScope()
     ChatModelPicker(
         s.provider, s.catalog, s.selectedModel, s::chooseProvider,
@@ -61,6 +61,7 @@ internal fun ChatModels(s: ChatState) {
         onRefresh = { jobs.launch { s.loadCatalog(false) } },
         missing = s.needsModelReselect,
         availableProviders = s.api.activeEngines,
+        lockProvider = lockProvider,
     )
     val efforts = s.choice.availableChatEfforts()
     if (efforts.isNotEmpty()) {
@@ -82,6 +83,7 @@ internal fun ChatModelPicker(
     error: String = "",
     missing: String = "",
     availableProviders: List<String> = sidebarProviders,
+    lockProvider: Boolean = false,
 ) {
     val p = NaroTheme.colors
     val models = catalog.availableChatModels()
@@ -90,8 +92,10 @@ internal fun ChatModelPicker(
         else ChatLabel(tr("模型设置"), 16, true, modifier = Modifier.weight(1f))
         ChatGlyph("refresh", tr("刷新模型"), enabled = !loading, onClick = onRefresh)
     }
-    if (!automatic) ChatLabel(tr("引擎"), 13, true, p.muted)
-    EngineSegments(provider, providers = availableProviders, onSelect = onProvider)
+    if (!lockProvider) {
+        if (!automatic) ChatLabel(tr("引擎"), 13, true, p.muted)
+        EngineSegments(provider, providers = availableProviders, onSelect = onProvider)
+    }
     if (error.isNotEmpty()) ChatLabel(tr(error), 13, color = p.danger)
     val unavailable = missing.ifBlank {
         selected.takeIf { automatic && catalog != null && models.none { row -> row.s("id") == selected } }.orEmpty()
@@ -570,7 +574,9 @@ internal fun ChatAgents(s: ChatState, agents: List<JSONObject>) {
 @Composable
 internal fun ChatRunStatus(
     s: ChatState, sendMode: String, show: (String) -> Unit,
-    unavailableReferences: Collection<String>, onReference: (ChatReference) -> Unit,
+    unavailableReferences: Collection<String>,
+    memberAction: (suspend (String, Array<Pair<String, Any?>>) -> Unit)? = null,
+    onReference: (ChatReference) -> Unit,
 ) {
     val snapshot = s.snapshot ?: return
     if (s.run != snapshot.s("id") && snapshot.s("status") == "running") return
@@ -635,7 +641,8 @@ internal fun ChatRunStatus(
                 fun decide(key: String, value: Any) {
                     scope.launch {
                         s.action {
-                            s.api.post(
+                            if (memberAction != null) memberAction("approve", arrayOf("approval_id" to approval.s("id"), key to value))
+                            else s.api.post(
                                 "/api/runs/${segmentChat(s.run)}/approval",
                                 chatJson("approval_id" to approval.s("id"), key to value),
                             )
@@ -664,7 +671,7 @@ internal fun ChatRunStatus(
             snapshot.rows("follow_ups").filter {
                 it.s("mode") == "queue" && it.s("delivery") == "pending"
             }
-        if (queue.isNotEmpty())
+        if (queue.isNotEmpty() && memberAction == null)
             Column(
                 Modifier.fillMaxWidth()
                     .border(1.dp, p.line, RoundedCornerShape(20.dp))
@@ -716,8 +723,11 @@ internal fun ChatApprovalDetails(s: ChatState, dismiss: () -> Unit) {
 }
 
 @Composable
-internal fun ChatQuestion(s: ChatState, dismiss: () -> Unit) {
-    val q = s.question
+internal fun ChatQuestion(
+    s: ChatState, dismiss: () -> Unit, question: JSONObject? = s.question,
+    submit: (suspend (String, JSONObject) -> Unit)? = null,
+) {
+    val q = question
     if (q == null) {
         LaunchedEffect(Unit) { dismiss() }
         return
@@ -785,7 +795,8 @@ internal fun ChatQuestion(s: ChatState, dismiss: () -> Unit) {
                             ),
                         )
                     }
-                    s.api.post(
+                    if (submit != null) submit(q.s("id"), payload)
+                    else s.api.post(
                         "/api/runs/${segmentChat(s.run)}/answer",
                         chatJson("question_id" to q.s("id"), "answers" to payload),
                     )

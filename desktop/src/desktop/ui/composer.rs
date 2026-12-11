@@ -1118,6 +1118,14 @@ impl Desktop {
         if let Some(reference) = self.view.reference_to_open.take() {
             self.open_reference(ctx, reference);
         }
+        let current_id = match self.team_workspace.focused_member_id() {
+            Some(id) => self
+                .team_workspace
+                .members
+                .get(id)
+                .and_then(|member| member.conversation_id.as_deref()),
+            None => self.view.id.as_deref(),
+        };
         let Some(picker) = &mut self.reference_picker else {
             return;
         };
@@ -1152,7 +1160,7 @@ impl Desktop {
         let modal = show_reference_picker(
             ctx,
             picker,
-            self.view.id.as_deref().filter(|_| current),
+            current_id.filter(|_| current),
             current_project.filter(|_| current),
             &selected_on_device,
         );

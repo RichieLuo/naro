@@ -1,5 +1,29 @@
 use super::*;
 
+impl PendingAttentionRead {
+    pub(super) fn hide_markers(&self, attention: &mut Vec<SessionAttention>) {
+        attention.retain_mut(|entry| {
+            if entry.conversation_id != self.target.conversation_id
+                || (entry.conversation_id.is_empty() && entry.run_id != self.target.run_id)
+            {
+                return true;
+            }
+            if entry.unread_reply == self.read.unread_reply {
+                entry.unread_reply = None;
+            }
+            if entry.unread_error.as_ref().map(|error| &error.run_id)
+                == self.read.unread_error.as_ref()
+            {
+                entry.unread_error = None;
+            }
+            entry.unread_reply.is_some()
+                || entry.unread_error.is_some()
+                || entry.pending_approval.is_some()
+                || entry.pending_question.is_some()
+        });
+    }
+}
+
 impl Desktop {
     pub(super) fn new_view(
         &mut self,
@@ -114,6 +138,7 @@ impl Desktop {
         }
         self.view.session = Some(conversation);
         self.restore_conversation(ctx);
+        self.acknowledge_opened_attention(ctx);
     }
 
     pub(super) fn open_run(&mut self, ctx: &egui::Context, run: RunSummary) {
@@ -140,10 +165,15 @@ impl Desktop {
         self.view.track_run(&run);
         self.view.title = Some(run.title);
         self.restore_conversation(ctx);
+        self.acknowledge_opened_attention(ctx);
     }
 
     pub(super) fn open_local_conversation(&mut self, ctx: &egui::Context, id: uuid::Uuid) {
-        if !self.can_navigate_in_workspace() || self.view.local_id == Some(id) {
+        if !self.can_navigate_in_workspace() {
+            return;
+        }
+        if self.view.local_id == Some(id) {
+            self.acknowledge_opened_attention(ctx);
             return;
         }
         let Some(local) = self.local_conversations.remove(&id) else {
@@ -162,6 +192,7 @@ impl Desktop {
             self.view.session = Some(known.clone());
         }
         self.restore_conversation(ctx);
+        self.acknowledge_opened_attention(ctx);
     }
 
     pub(super) fn open_attention(&mut self, ctx: &egui::Context, attention: SessionAttention) {
@@ -264,27 +295,92 @@ impl Desktop {
     }
 
     pub(super) fn acknowledge_visible_attention(&mut self, ctx: &egui::Context) {
-        if self.activity_pending
-            || self.attention_read_pending
-            || Instant::now() < self.attention_read_retry
-            || !ctx.input(|input| input.focused && input.viewport().minimized != Some(true))
+        if !ctx.input(|input| input.focused && input.viewport().minimized != Some(true))
             || ctx.memory(|memory| memory.top_modal_layer().is_some())
         {
             return;
         }
-        let Some(entry) = self.active_attention() else {
+        let Some(entry) = self.active_attention().cloned() else {
             return;
         };
-        let read = self.view.visible_attention_read(entry);
+        let read = self.view.visible_attention_read(&entry);
+        self.queue_attention_read(ctx, entry, read);
+    }
+
+    fn acknowledge_opened_attention(&mut self, ctx: &egui::Context) {
+        let Some(entry) = self.active_attention().cloned() else {
+            return;
+        };
+        if let Some(error) = &entry.unread_error {
+            self.view.attention_error = Some(error.clone());
+        }
+        if entry.conversation_id.is_empty() {
+            self.view.detached_attention_reply.clone_from(&entry.unread_reply);
+        }
+        let read = AttentionRead {
+            unread_reply: entry.unread_reply.clone(),
+            unread_error: entry.unread_error.as_ref().map(|error| error.run_id.clone()),
+        };
+        self.queue_attention_read(ctx, entry, read);
+    }
+
+    fn queue_attention_read(
+        &mut self,
+        ctx: &egui::Context,
+        target: SessionAttention,
+        read: AttentionRead,
+    ) {
         if read.unread_reply.is_none() && read.unread_error.is_none() {
             return;
         }
-        let entry = entry.clone();
-        self.attention_read_pending = true;
-        self.background(ctx, move |workspace| {
-            let succeeded = workspace.acknowledge_attention(&entry, &read).is_ok();
-            Update::AttentionRead(entry, read, succeeded)
-        });
+        let pending = PendingAttentionRead {
+            id: uuid::Uuid::new_v4(),
+            scope: self.model_catalog_scope(),
+            target,
+            read,
+            retry_at: Some(Instant::now()),
+        };
+        pending.hide_markers(&mut self.attention);
+        self.attention_reads.push(pending);
+        self.flush_attention_reads(ctx);
+        ctx.request_repaint();
+    }
+
+    pub(super) fn flush_attention_reads(&mut self, ctx: &egui::Context) {
+        if self.attention_reads.is_empty() {
+            return;
+        }
+        let scope = self.model_catalog_scope();
+        let now = Instant::now();
+        let ready: Vec<_> = self
+            .attention_reads
+            .iter_mut()
+            .filter_map(|pending| {
+                if pending.scope != scope || !pending.retry_at.is_some_and(|at| now >= at) {
+                    return None;
+                }
+                pending.retry_at = None;
+                Some((pending.id, pending.target.clone(), pending.read.clone()))
+            })
+            .collect();
+        for (id, target, read) in ready {
+            self.background(ctx, move |workspace| {
+                Update::AttentionRead(id, workspace.acknowledge_attention(&target, &read).is_ok())
+            });
+        }
+    }
+
+    pub(super) fn finish_attention_read(&mut self, id: uuid::Uuid, succeeded: bool) {
+        let Some(index) = self.attention_reads.iter().position(|read| read.id == id) else {
+            return;
+        };
+        if succeeded {
+            self.attention_reads.swap_remove(index);
+            // An activity read started before the POST finished can still contain the old marker.
+            self.attention_read_revision += 1;
+        } else {
+            self.attention_reads[index].retry_at = Some(Instant::now() + Duration::from_secs(2));
+        }
     }
 
     pub(super) fn restore_cached_history(&mut self) {

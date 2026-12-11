@@ -648,7 +648,9 @@ class ConversationContractTest {
                     val s = host.chat(context, ConversationTarget("codex", "", "/work"))
                     val bytes = byteArrayOf(7, 8, 9)
                     s.images += ChatImage("photo.png", data = bytes)
-                    s.helpers = chatJson("enabled" to true, "scope" to "turn")
+                    s.chooseTeam(TeamPreset("test-team", "Team", "", listOf(
+                        TeamMemberPreset("master", "Master", "codex", "", "", "", null, true),
+                    )))
                     s.send("queue")
                     val failed = s.outgoing.single()
                     assertEquals("fixture rejection", failed.error)
@@ -660,8 +662,11 @@ class ConversationContractTest {
                         attempts[0].s("client_message_id"),
                         attempts[1].s("client_message_id"),
                     )
-                    assertTrue(attempts[0].has("collaboration"))
-                    assertFalse(attempts[1].has("collaboration"))
+                    attempts.forEach {
+                        assertEquals("test-team", it.s("team_id"))
+                        assertEquals("test-team", it.optJSONObject("orchestration").s("team_id"))
+                        assertFalse(it.getBoolean("routing_enabled"))
+                    }
                     assertEquals("photo.png", attempts[1].rows("images").single().s("name"))
                 }
             }

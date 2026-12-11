@@ -526,7 +526,7 @@ impl Service {
         drop(db);
 
         let runs = self.0.runs.lock().unwrap();
-        for run in runs.values().filter(|run| !run.helper_run) {
+        for run in runs.values().filter(|run| run.kind == super::RunKind::Interactive) {
             let state = run.view.lock().unwrap();
             if state.info.run.conversation_id != id || state.info.status != Status::Running {
                 continue;

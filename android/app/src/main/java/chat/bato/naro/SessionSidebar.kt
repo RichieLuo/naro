@@ -2,6 +2,7 @@ package chat.bato.naro
 
 import android.net.Uri
 import android.text.format.DateFormat
+import android.widget.Toast
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
@@ -23,6 +24,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -66,6 +68,8 @@ fun SessionSidebar(
     onSessionAction: (ConversationTarget, ConversationTarget?) -> Unit = { _, _ -> },
 ) {
     val p = NaroTheme.colors
+    val context = LocalContext.current
+    val pinError = tr("置顶操作失败")
     val inventory =
         LocalSessionInventory.current ?: remember(api.cacheScope) { SidebarInventory(api) }
     var pinAction by remember(api.cacheScope) { mutableStateOf<SidebarPinAction?>(null) }
@@ -99,7 +103,7 @@ fun SessionSidebar(
     }
     LaunchedEffect(inventory, foreground) {
         if (!foreground) return@LaunchedEffect
-        var revision: String? = null
+        var revision: Pair<Long, String>? = null
         while (true) {
             val previousRuns = inventory.activity.toolObjects("running").mapTo(mutableSetOf()) { it.toolString("id") }
             inventory.poll()
@@ -109,7 +113,7 @@ fun SessionSidebar(
                     !inventory.hasSavedSession(id)
             }
             val changed =
-                inventory.activity.optInt("title_revision").toString() +
+                inventory.activity.optLong("title_revision") to
                     inventory.activity.toolObjects("finished").firstOrNull().toolString("id")
             if (hasNewConversation || revision != null && changed != revision) refresh++
             revision = changed
@@ -149,7 +153,7 @@ fun SessionSidebar(
         derivedStateOf {
             inventory.activity.toolObjects("running")
                 .map { inventory.activityRow(it, true) }
-                .filterNot { inventory.memberIds.contains(it) }
+                .filterNot { inventory.teams.isMember(it.target) }
                 .distinctBy { it.key }
                 .associateBy { it.key }
         }
@@ -166,9 +170,9 @@ fun SessionSidebar(
             group.key.takeIf { open }
         }.toSet()
     val attention =
-        inventory.activity.toolObjects("attention").associateBy {
-            inventory.activityRow(it, false).key
-        }
+        inventory.activity.toolObjects("attention").map { item -> inventory.activityRow(item, false) to item }
+            .filterNot { inventory.teams.isMember(it.first.target) }
+            .associate { (row, item) -> row.key to item }
     val known = inventory.sessions.map { it.key }.toSet()
     val unlisted = if (showingArchive) emptyList() else
         attention
@@ -176,7 +180,7 @@ fun SessionSidebar(
             .values
             .map { inventory.activityRow(it, false) }
             .filter {
-                !it.target.archived && !inventory.memberIds.contains(it) &&
+                !it.target.archived && !inventory.teams.isMember(it.target) &&
                     (term.isBlank() ||
                         it.target.title.contains(term, true) ||
                         it.target.provider.contains(term, true))
@@ -189,7 +193,8 @@ fun SessionSidebar(
         hits.distinctBy { it.optJSONObject("conversation").toolString("id") }
             .filter {
                 val conv = it.optJSONObject("conversation")
-                conv.toolString("id").isNotEmpty() && (!showingArchive || conv?.optBoolean("archived") == true)
+                conv.toolString("id").isNotEmpty() && (!showingArchive || conv?.optBoolean("archived") == true) &&
+                    SideSession.from(conv)?.let { !inventory.teams.isMember(it.target) } == true
             }
     Column(
         Modifier.fillMaxSize()
@@ -565,8 +570,15 @@ fun SessionSidebar(
                                         )
                                 }
                                 if (!open) {
+                                    val teamNames = group.rows.map { inventory.teamName(it.target) }.filter(String::isNotBlank).distinct()
+                                    if (teamNames.isNotEmpty()) Text(
+                                        teamNames.joinToString(" · "), Modifier.widthIn(max = 100.dp), color = p.muted,
+                                        fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                    )
                                     AttentionBadges(group.rows.mapNotNull { attention[it.key] })
-                                    if (group.rows.any { it.sending || it.key in runBySession }) SidebarRunningIndicator()
+                                    if (group.rows.any { inventory.hasTeamAttention(it.target) }) TeamAlertDot()
+                                    if (group.rows.any { it.sending || it.key in runBySession || inventory.hasTeamActivity(it.target) })
+                                        SidebarRunningIndicator()
                                 }
                                 Text(group.rows.size.toString(), fontSize = 12.sp, color = p.muted)
                             }
@@ -667,7 +679,9 @@ fun SessionSidebar(
             confirmButton = {
                 TextButton(onClick = {
                     pinAction = null
-                    inventory.setPinned(action.kind, action.id, action.pinned)
+                    inventory.setPinned(action.kind, action.id, action.pinned) {
+                        Toast.makeText(context.applicationContext, pinError, Toast.LENGTH_SHORT).show()
+                    }
                 }) { Text(tr("确认")) }
             },
         )
@@ -712,6 +726,7 @@ private fun SideRow(
     val pinnedStatus = tr("已置顶")
     val sendingStatus = tr("发送中")
     val active = row.isSelected(selected)
+    val inventory = LocalSessionInventory.current
     Row(
         Modifier.fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
@@ -763,6 +778,9 @@ private fun SideRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 for (provider in providers) SidebarProviderLogo(provider)
+                val team = inventory?.teamName(row.target).orEmpty()
+                if (team.isNotEmpty()) Text(team, color = p.muted, fontSize = 12.sp, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
                 if (date.isNotEmpty()) Text(
                     date,
                     color = p.muted,
@@ -772,7 +790,8 @@ private fun SideRow(
             }
         }
         AttentionBadges(listOfNotNull(attention))
-        if (running || row.sending) SidebarRunningIndicator()
+        if (inventory?.hasTeamAttention(row.target) == true) TeamAlertDot()
+        if (running || row.sending || inventory?.hasTeamActivity(row.target) == true) SidebarRunningIndicator()
     }
 }
 

@@ -42,6 +42,7 @@ fun SessionActionMenu(
     onSetup: () -> Unit,
     onWorkspace: () -> Unit,
     contextUsage: JSONObject? = null,
+    onTeamTakeover: (() -> Unit)? = null,
 ) {
     val focus = LocalFocusManager.current
     var open by remember(api, target.id) { mutableStateOf(false) }
@@ -58,6 +59,7 @@ fun SessionActionMenu(
             onSetup = onSetup,
             onWorkspace = onWorkspace,
             contextUsage = contextUsage,
+            onTeamTakeover = onTeamTakeover,
         )
     }
 }
@@ -80,6 +82,7 @@ internal fun SessionActionPopup(
     onSetup: (() -> Unit)? = null,
     onWorkspace: (() -> Unit)? = null,
     contextUsage: JSONObject? = null,
+    onTeamTakeover: (() -> Unit)? = null,
 ) {
     val p = NaroTheme.colors
     val inventory = LocalSessionInventory.current
@@ -212,6 +215,7 @@ internal fun SessionActionPopup(
                 onSetup = onSetup,
                 onWorkspace = onWorkspace,
                 pin = pin,
+                onTeamTakeover = onTeamTakeover,
                 close = close,
             )
         } else {
@@ -231,6 +235,7 @@ private fun SessionMenuContent(
     onSetup: (() -> Unit)?,
     onWorkspace: (() -> Unit)?,
     pin: Pair<String, () -> Unit>?,
+    onTeamTakeover: (() -> Unit)?,
     close: () -> Unit,
 ) {
     val p = NaroTheme.colors
@@ -259,6 +264,12 @@ private fun SessionMenuContent(
                     close()
                     toggle()
                 }
+            }
+            if (onTeamTakeover != null) SessionActionRow(
+                tr("团队接管", "Team takeover", "チームに引き継ぐ"), "team", !unavailable,
+            ) {
+                close()
+                onTeamTakeover()
             }
             if (onSetup != null) SessionActionRow(tr("本轮设置"), "settings", !unavailable) {
                 close()

@@ -13,6 +13,7 @@ export function createModelsModule({
   element,
   engines,
   isNewView,
+  teamEngineLocked,
   modelCatalogKey,
   modelPreferenceKey,
   defaultSessionModelKey,
@@ -200,6 +201,7 @@ export function createModelsModule({
   }
 
   function rememberModelPreference({preserveEffort = false} = {}) {
+    if (teamEngineLocked(getView())) return;
     const engine = activeTargetProvider(getView());
     const {model} = getView();
     let effort = selectedEffort(getView(), model);
@@ -340,7 +342,7 @@ export function createModelsModule({
   }
 
   function savePermissionMode(target, mode) {
-    if (!target.permissionPersistence) {
+    if (!target.permissionPersistence || (teamEngineLocked(target) && !target.sessionId && !target.run)) {
       target.permissionMode = mode;
       return;
     }
@@ -678,8 +680,10 @@ export function createModelsModule({
     const details = element("div", "", "model-options model-picker-details");
     options.append(engineSection, engineHints, section, details);
 
-    function render({choices, id, engine, problem, needsReselect, requireSelection, onEngine}) {
-      onEngineHandler = onEngine;
+    function render({choices, id, engine, problem, needsReselect, requireSelection, onEngine, engineLocked = false}) {
+      onEngineHandler = engineLocked ? null : onEngine;
+      engineSection.hidden = engineLocked;
+      if (engineLocked) engineChoice.close();
       const available = getAvailableProviders();
       setText(engineLabel, t("引擎"));
       engineHints.replaceChildren();
@@ -876,7 +880,8 @@ export function createModelsModule({
       ? resolveSessionRouting(getView().routingMode, getView().routingGroupId)
       : {active: false, mode: "inherit", group: null, globalGroup: null};
     const routingIndicator = $("routing-indicator");
-    routingIndicator.hidden = !routingInfo.active;
+    const engineLocked = teamEngineLocked(getView());
+    routingIndicator.hidden = !routingInfo.active || engineLocked;
     if (!routingIndicator.hidden) {
       const routingLabel = t("路由组");
       const description = routingInfo.group ? `${routingLabel} · ${routingInfo.group.name}` : routingLabel;
@@ -923,7 +928,7 @@ export function createModelsModule({
     ];
     const available = getAvailableProviders();
     const key = JSON.stringify([getLanguage(), available, engine, catalog, id, needsReselect,
-      problem, getView().busy, routingKey]);
+      problem, getView().busy, routingKey, engineLocked]);
     if (modelPanelKey === key) {
       updateEffortSelection(options.querySelector(".model-effort"), effort?.id);
       return;
@@ -934,7 +939,7 @@ export function createModelsModule({
     conversationModelPicker.render({
       engine, choices, id, problem, needsReselect,
       requireSelection: Boolean(catalog && !loading && choices.length && !selected),
-      onEngine: selectTargetProvider,
+      onEngine: selectTargetProvider, engineLocked,
     });
     if (efforts.length) {
       const section = modelChoices(t("思考强度"), efforts.map(item => [item.id, t(item.label)]),

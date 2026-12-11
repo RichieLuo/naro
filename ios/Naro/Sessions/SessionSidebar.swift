@@ -124,7 +124,10 @@ struct SessionSidebar: View {
         .accessibilityAction(.escape, onClose)
         .onChange(of: query) { _, _ in resetSearch() }
         .task(id: presentation.isOpen) {
-            if presentation.isOpen, directory.account != nil { await directory.refreshCloudAccount() }
+            guard presentation.isOpen else { return }
+            async let teams: Void = inventory.client.collaborations.refreshTeams()
+            if directory.account != nil { await directory.refreshCloudAccount() }
+            await teams
         }
         .alert(language("无法连接设备", "Could not connect", "接続できません"), isPresented: Binding(
             get: { deviceIssue != nil }, set: { if !$0 { deviceIssue = nil } }
@@ -399,17 +402,20 @@ struct SessionSidebar: View {
                 ForEach(choices, id: \.target.id) { choice in
                     let selected = isCurrent(choice.target)
                     let statuses = inventory.attention(for: choice.target)?.statuses ?? []
+                    let team = inventory.teamSummary(for: choice.target)
                     Button {
                         onSelect(choice)
                     } label: {
-                        sessionLabel(choice.target, running: false, statuses: statuses)
+                        sessionLabel(choice.target, running: team?.anyLive == true, statuses: statuses,
+                                     teamAttention: team?.needsAttention == true)
                             .padding(.horizontal, 8)
                             .frame(minHeight: 44)
                             .background { selectionFill(selected) }
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityValue(statusDescription(statuses))
+                    .accessibilityValue(statusDescription(statuses, running: team?.anyLive == true,
+                                                          teamAttention: team?.needsAttention == true))
                     .accessibilityAddTraits(selected ? .isSelected : [])
                     .accessibilityIdentifier("sessions.attention." + choice.target.id)
                 }
@@ -457,14 +463,15 @@ struct SessionSidebar: View {
                         ForEach(rows) { row in
                             let selected = isCurrent(row.choice.target)
                             let run = runningBySession[row.id]
-                            let running = run != nil
+                            let team = inventory.teamSummary(for: row.choice.target)
+                            let running = team?.anyLive ?? (run != nil)
                             let statuses = inventory.attention(for: row.choice.target)?.statuses ?? []
                             Button {
                                 expanded[expansionID(group)] = true
                                 onSelect(run ?? row.choice)
                             } label: {
                                 sessionLabel(row.choice.target, updated: row.updated, pinned: row.pinned, running: running || row.sending,
-                                             statuses: statuses)
+                                             statuses: statuses, teamAttention: team?.needsAttention == true)
                                     .padding(.horizontal, 8)
                                     .frame(minHeight: 44)
                                     .background { selectionFill(selected) }
@@ -474,7 +481,7 @@ struct SessionSidebar: View {
                             .accessibilityValue([
                                 row.pinned ? language("已置顶") : "",
                                 row.sending ? language("发送中") : "",
-                                statusDescription(statuses, running: running)
+                                statusDescription(statuses, running: running, teamAttention: team?.needsAttention == true)
                             ].filter { !$0.isEmpty }.joined(separator: " · "))
                             .accessibilityAddTraits(selected ? .isSelected : [])
                             .accessibilityIdentifier("sessions.row." + row.id)
@@ -494,7 +501,9 @@ struct SessionSidebar: View {
                 } header: {
                     groupHeading(
                         group, open: open,
-                        running: !open && group.rows.contains { $0.sending || runningBySession[$0.id] != nil },
+                        running: !open && group.rows.contains { row in
+                            row.sending || (inventory.teamSummary(for: row.choice.target)?.anyLive ?? (runningBySession[row.id] != nil))
+                        },
                         subtitle: [kind, path].filter { !$0.isEmpty }.joined(separator: " · ")
                     )
                     .background(palette.paper)
@@ -520,14 +529,20 @@ struct SessionSidebar: View {
             }
             if let pinned {
                 Button(language(pinned ? "取消置顶" : "置顶会话"), systemImage: pinned ? "pin.slash" : "pin") {
-                    inventory.setPinned(.conversation, id: id, pinned: !pinned)
+                    setPinned(.conversation, id: id, pinned: !pinned)
                 }
             }
         }
     }
 
+    private func setPinned(_ kind: SessionInventory.PinKind, id: String, pinned: Bool) {
+        inventory.setPinned(kind, id: id, pinned: pinned) {
+            management.problem = SessionManagement.Failure(message: "置顶操作失败", rename: nil)
+        }
+    }
+
     private func sessionBusy(_ target: ConversationTarget) -> Bool {
-        (isCurrent(target) && currentBusy) || inventory.running.contains { run in
+        (isCurrent(target) && currentBusy) || inventory.teamSummary(for: target)?.anyLive == true || inventory.running.contains { run in
             (run["conversation_id"].optionalString ?? run["session_id"].optionalString) == target.sessionID
         }
     }
@@ -592,6 +607,7 @@ struct SessionSidebar: View {
         let statuses: Set<SessionAttentionStatus> = open ? [] : group.rows.reduce(into: []) { result, row in
             result.formUnion(inventory.attention(for: row.choice.target)?.statuses ?? [])
         }
+        let teamAttention = !open && group.rows.contains { inventory.teamSummary(for: $0.choice.target)?.needsAttention == true }
         let state = open ? language("已展开", "Expanded", "展開中") : language("已折叠", "Collapsed", "折りたたみ")
         return HStack(spacing: 2) {
             Button {
@@ -621,7 +637,7 @@ struct SessionSidebar: View {
                         }
                     }
                     Spacer(minLength: 3)
-                    statusBadges(statuses)
+                    statusBadges(statuses, teamAttention: teamAttention)
                     if running { runningIndicator }
                     Text(group.rows.count, format: .number)
                         .font(.caption.monospacedDigit())
@@ -635,13 +651,13 @@ struct SessionSidebar: View {
             .accessibilityValue([
                 state,
                 group.project?.pinned == true ? language("已置顶") : "",
-                statusDescription(statuses, running: running)
+                statusDescription(statuses, running: running, teamAttention: teamAttention)
             ].filter { !$0.isEmpty }.joined(separator: " · "))
             .accessibilityIdentifier("sessions.group." + group.id)
             .contextMenu {
                 if !inventory.showingArchive, let project = group.project {
                     Button(language(project.pinned ? "取消置顶" : "置顶项目")) {
-                        inventory.setPinned(.project, id: project.id, pinned: !project.pinned)
+                        setPinned(.project, id: project.id, pinned: !project.pinned)
                     }
                 }
             }
@@ -679,13 +695,18 @@ struct SessionSidebar: View {
         }
     }
 
-    private func statusDescription(_ statuses: Set<SessionAttentionStatus>, running: Bool = false) -> String {
-        ((running ? [runningStatus] : []) + statusLabels(statuses)).joined(separator: " · ")
+    private func statusDescription(_ statuses: Set<SessionAttentionStatus>, running: Bool = false, teamAttention: Bool = false) -> String {
+        let teamStatus = language("团队待确认", "Team needs attention", "チームの確認が必要")
+        return ((running ? [runningStatus] : []) + statusLabels(statuses) + (teamAttention ? [teamStatus] : []))
+            .joined(separator: " · ")
     }
 
-    @ViewBuilder private func statusBadges(_ statuses: Set<SessionAttentionStatus>) -> some View {
-        if !statuses.isEmpty {
+    @ViewBuilder private func statusBadges(_ statuses: Set<SessionAttentionStatus>, teamAttention: Bool = false) -> some View {
+        if !statuses.isEmpty || teamAttention {
             HStack(spacing: 6) {
+                if teamAttention {
+                    Circle().fill(palette.warning).frame(width: 8, height: 8).frame(width: 14, height: 17)
+                }
                 if statuses.contains(.unreadReply) {
                     Circle().fill(palette.accent).frame(width: 7, height: 7).frame(width: 14, height: 17)
                 }
@@ -705,7 +726,7 @@ struct SessionSidebar: View {
 
     private func sessionLabel(
         _ target: ConversationTarget, updated: Date? = nil, pinned: Bool = false,
-        running: Bool, statuses: Set<SessionAttentionStatus>
+        running: Bool, statuses: Set<SessionAttentionStatus>, teamAttention: Bool
     ) -> some View {
         let providers = sessionProviders(target)
         return HStack {
@@ -722,6 +743,12 @@ struct SessionSidebar: View {
                     ForEach(providers, id: \.self) { provider in
                         providerLogo(provider)
                     }
+                    if let name = inventory.teamName(for: target), !name.isEmpty {
+                        Label(name, systemImage: "person.2")
+                            .font(.caption2)
+                            .foregroundStyle(palette.muted)
+                            .lineLimit(1)
+                    }
                     if let updated {
                         let format = Date.FormatStyle(locale: language.locale, timeZone: timeZone)
                             .month(.abbreviated).day()
@@ -733,7 +760,7 @@ struct SessionSidebar: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            statusBadges(statuses)
+            statusBadges(statuses, teamAttention: teamAttention)
             if running { runningIndicator }
         }
     }
@@ -803,10 +830,8 @@ struct SessionSidebar: View {
     private var visibleSearchResults: [JSON] {
         var seen = Set<String>()
         return searchHits.filter { hit in
-            let id = hit["conversation"]["id"].string
-            guard !id.isEmpty else { return false }
-            return (!inventory.showingArchive || hit["conversation"]["archived"].optionalBool == true)
-                && seen.insert(id).inserted
+            guard let row = NaroSessionRow(hit["conversation"]), !inventory.isHelperSession(row.choice.target) else { return false }
+            return (!inventory.showingArchive || row.archived) && seen.insert(row.id).inserted
         }
     }
 
@@ -824,6 +849,7 @@ struct SessionSidebar: View {
             title: conversation["title"].string
         )
         let statuses = inventory.attention(for: target)?.statuses ?? []
+        let team = inventory.teamSummary(for: target)
         let name = [target.title, conversation["preview"].string].first { !$0.isEmpty } ?? language("未命名会话")
         let projectName = hit["project_name"].string
         return Button {
@@ -846,7 +872,8 @@ struct SessionSidebar: View {
                     }
                 }
                 Spacer()
-                statusBadges(statuses)
+                statusBadges(statuses, teamAttention: team?.needsAttention == true)
+                if team?.anyLive == true { runningIndicator }
                 if openingHit == id { ProgressView().controlSize(.small) }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -854,7 +881,8 @@ struct SessionSidebar: View {
         }
         .buttonStyle(.plain)
         .disabled(openingHit != nil)
-        .accessibilityValue(statusDescription(statuses))
+        .accessibilityValue(statusDescription(statuses, running: team?.anyLive == true,
+                                              teamAttention: team?.needsAttention == true))
         .accessibilityIdentifier("sessions.result." + id)
         .contextMenu {
             if let row {
@@ -917,6 +945,7 @@ struct SessionSidebar: View {
         guard searchRevision == revision, !Task.isCancelled else { return }
         hitTask = nil
         openingHit = nil
+        guard !inventory.isHelperSession(target) else { return }
         let turnID = result?["occurrences"].array.first?["turn_seq"].optionalInt.map { "turn-\($0)" }
         onSelect(SessionChoice(
             target: target,

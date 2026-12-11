@@ -27,6 +27,14 @@ const TASK_PREVIEW_LIMIT: usize = 3;
 const DOWN_PULSE_CYCLE_SECS: f64 = 1.4;
 const ORG_RETURN_PULSE_LOOPS: f64 = 2.0;
 
+fn org_return_pulse_phase(now: f64, deadline: f64) -> Option<f32> {
+    if now >= deadline {
+        return None;
+    }
+    let progress = 1. - (deadline - now).clamp(0., ORG_RETURN_PULSE_SECS) / ORG_RETURN_PULSE_SECS;
+    Some(1. - (progress * ORG_RETURN_PULSE_LOOPS).fract() as f32)
+}
+
 /// A point on the orthogonal Master ↔ role connection path.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct OrgPulsePoint {
@@ -136,6 +144,7 @@ const TASK_CARD_H: f32 = 30.;
 const EMPTY_CARD_H: f32 = 24.;
 const TASK_CARD_GAP: f32 = 6.;
 const TASK_CARD_TOP_GAP: f32 = 8.;
+const TASK_CARD_INSET: f32 = 17.;
 const TOGGLE_H: f32 = 22.;
 const COLUMN_BOTTOM_PAD: f32 = 6.;
 
@@ -324,6 +333,7 @@ fn paint_live_role(
     role: &LiveOrgRole,
     language: Language,
     expanded: bool,
+    task_pulses: Option<(f64, &HashMap<String, f64>)>,
 ) -> Option<LiveOrgChartAction> {
     let palette = Palette::of(ui);
     let kind = org_status_kind(&role.status, role.needs_attention);
@@ -403,17 +413,15 @@ fn paint_live_role(
         name: role.name.clone(),
     };
 
-    // A short vertical rule ties the stacked cards back to their role.
     let first_card_top = header_rect.bottom() + TASK_CARD_TOP_GAP;
-    ui.painter().vline(
-        rect.center().x,
-        header_rect.bottom()..=first_card_top,
-        Stroke::new(1., palette.line),
-    );
-
     let mut next_y = first_card_top;
     if role.tasks.is_empty() {
         // Pale placeholder card, aligned with the real task cards below.
+        ui.painter().vline(
+            rect.center().x,
+            header_rect.bottom()..=first_card_top,
+            Stroke::new(1., palette.line),
+        );
         let card_rect = Rect::from_min_size(
             egui::pos2(rect.left(), next_y),
             vec2(rect.width(), EMPTY_CARD_H),
@@ -436,17 +444,22 @@ fn paint_live_role(
         }
     } else {
         let visible = visible_task_count(role, expanded);
+        let inset = TASK_CARD_INSET.min(rect.width() * 0.25);
+        let spine_x = rect.left() + inset * 0.4;
+        let stroke = Stroke::new(1., palette.line);
+        let mut spine_y = header_rect.bottom();
         for (index, task) in role.tasks.iter().take(visible).enumerate() {
             let card_rect = Rect::from_min_size(
-                egui::pos2(rect.left(), next_y),
-                vec2(rect.width(), TASK_CARD_H),
+                egui::pos2(rect.left() + inset, next_y),
+                vec2(rect.width() - inset, TASK_CARD_H),
             );
-            let id = ui.make_persistent_id((
-                "live org task",
-                &role.member_id,
-                index,
-                &task.task_id,
-            ));
+            let branch_y = card_rect.center().y;
+            ui.painter().vline(spine_x, spine_y..=branch_y, stroke);
+            ui.painter()
+                .hline(spine_x..=card_rect.left(), branch_y, stroke);
+            spine_y = branch_y;
+            let id =
+                ui.make_persistent_id(("live org task", &role.member_id, index, &task.task_id));
             if paint_task_card(ui, card_rect, task, language, palette, id) {
                 // 具体任务卡片走详情弹窗；只有主卡才直接跳转到角色 Tab。
                 action = Some(LiveOrgChartAction::Task {
@@ -455,6 +468,41 @@ fn paint_live_role(
                     role_name: role.name.clone(),
                     task: task.clone(),
                 });
+            }
+            if let Some((now, return_pulses)) = task_pulses {
+                let pulse = match task.status.as_str() {
+                    "working" | "reworking" => {
+                        let color = if task.status == "reworking" {
+                            palette.warn
+                        } else {
+                            palette.accent
+                        };
+                        let phase = (now / DOWN_PULSE_CYCLE_SECS + index as f64 * 0.19).fract();
+                        Some((phase as f32, color))
+                    }
+                    "completed" => return_pulses
+                        .get(&task.task_id)
+                        .and_then(|&deadline| org_return_pulse_phase(now, deadline))
+                        .map(|phase| (phase, palette.online)),
+                    _ => None,
+                };
+                if let Some((phase, color)) = pulse {
+                    let path = org_pulse_path(
+                        spine_x,
+                        header_rect.bottom(),
+                        branch_y,
+                        card_rect.left(),
+                        branch_y,
+                    );
+                    let (point, _) = org_pulse_sample(&path, phase);
+                    if ui.clip_rect().intersects(Rect::from_two_pos(
+                        egui::pos2(spine_x, header_rect.bottom()),
+                        egui::pos2(card_rect.left(), branch_y),
+                    )) {
+                        paint_pulse_dot(ui.painter(), point, color);
+                        ui.ctx().request_repaint();
+                    }
+                }
             }
             next_y += TASK_CARD_H + TASK_CARD_GAP;
         }
@@ -515,6 +563,7 @@ pub(super) fn render_live_org_chart(
     language: Language,
     expanded: &HashSet<String>,
     return_pulses: &HashMap<String, f64>,
+    task_return_pulses: &HashMap<String, f64>,
 ) -> Option<LiveOrgChartAction> {
     let palette = Palette::of(ui);
     let width = ui.available_width().max(1.);
@@ -674,11 +723,11 @@ pub(super) fn render_live_org_chart(
 
         // Upward completion-report pulse: reverse the same path (role → Master)
         // twice inside its short lifetime.
-        if let Some(deadline) = return_pulses.get(&role.member_id).filter(|deadline| **deadline > now) {
-            let elapsed = (deadline - now).clamp(0., ORG_RETURN_PULSE_SECS);
-            let progress = 1. - elapsed / ORG_RETURN_PULSE_SECS;
-            let t = ((progress * ORG_RETURN_PULSE_LOOPS) % 1.0) as f32;
-            let (point, segment) = org_pulse_sample(&path, 1. - t);
+        if let Some(phase) = return_pulses
+            .get(&role.member_id)
+            .and_then(|&deadline| org_return_pulse_phase(now, deadline))
+        {
+            let (point, segment) = org_pulse_sample(&path, phase);
             if segment == 0 {
                 outer_pulses.push((point, palette.online));
             } else {
@@ -711,7 +760,14 @@ pub(super) fn render_live_org_chart(
                 );
                 ui.painter().vline(x, rail_y..=rect.top(), stroke);
                 if ui.is_rect_visible(rect) {
-                    if let Some(node_action) = paint_live_role(ui, rect, role, language, is_expanded) {
+                    if let Some(node_action) = paint_live_role(
+                        ui,
+                        rect,
+                        role,
+                        language,
+                        is_expanded,
+                        motion.then_some((now, task_return_pulses)),
+                    ) {
                         clicked = Some(node_action);
                     }
                 }

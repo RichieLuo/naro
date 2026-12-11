@@ -23,6 +23,7 @@ struct ConversationModelPanel: View {
             catalog: model.catalog, selectedModel: model.selectedModel,
             modelsLoading: model.modelsLoading, error: model.targetModelError,
             expandedDropdown: $expandedDropdown, needsModelReselect: model.needsModelReselect,
+            engineIsFixed: model.effectiveTeamID != nil || model.memberRoute != nil,
             onProvider: { provider in Task { await model.selectTargetProvider(provider) } },
             onModel: { if let id = $0 { model.chooseModel(id) } },
             onRefresh: { Task { await model.loadModels(refresh: true) } }
@@ -78,6 +79,7 @@ struct ConversationModelPicker: View {
     let error: String
     @Binding var expandedDropdown: ModelPickerDropdown?
     var needsModelReselect: String? = nil
+    var engineIsFixed = false
     var allowsAutomatic = false
     var identifier = "conversation"
     let onProvider: (String) -> Void
@@ -97,14 +99,23 @@ struct ConversationModelPicker: View {
             header
             VStack(alignment: .leading, spacing: 6) {
                 sectionTitle(language("引擎"))
-                ProviderPicker(
-                    title: language("引擎"),
-                    selection: provider,
-                    identifier: engineDropdownID,
-                    expanded: expandedDropdown == .engine,
-                    providers: availableProviders
-                ) {
-                    expandedDropdown = expandedDropdown == .engine ? nil : .engine
+                if engineIsFixed {
+                    HStack(spacing: 6) {
+                        ProviderLogo(provider: provider)
+                        Text(SessionInventory.providerName(provider)).font(.subheadline)
+                    }
+                    .padding(.horizontal, 7)
+                    .accessibilityIdentifier(engineDropdownID)
+                } else {
+                    ProviderPicker(
+                        title: language("引擎"),
+                        selection: provider,
+                        identifier: engineDropdownID,
+                        expanded: expandedDropdown == .engine,
+                        providers: availableProviders
+                    ) {
+                        expandedDropdown = expandedDropdown == .engine ? nil : .engine
+                    }
                 }
             }
             if !error.isEmpty {
@@ -201,7 +212,7 @@ struct ConversationModelPicker: View {
     }
 
     func dropdownMenu(language: NaroLanguage, prefersUpward: Bool = false) -> SettingsDropdownMenu {
-        switch expandedDropdown {
+        switch engineIsFixed && expandedDropdown == .engine ? nil : expandedDropdown {
         case .engine:
             SettingsDropdownMenu(
                 identifier: engineDropdownID,

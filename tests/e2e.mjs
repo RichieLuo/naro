@@ -157,12 +157,14 @@ const desktopEnv = {
   NAROLINK_CODEX_CLI:cli,NAROLINK_CLAUDE_CLI:cli,NAROLINK_AGY_CLI:cli,
   NAROLINK_TEST_WORKSPACE:workspace,NAROLINK_TEST_PROXY:proxy,CLAUDE_CONFIG_DIR:config,
   CODEX_HOME:codexHome,ANTIGRAVITY_DATA_DIR:path.join(root,"antigravity"),
+  GROK_HOME:path.join(root,"grok"),DSH_HOME:path.join(root,"deepseek"),
 };
 launch(exe,["--web-only"],desktopEnv);
 launch(exe,["--web-only"],{
   ...desktopEnv,NAROLINK_PORT:String(otherPort),NAROLINK_STATE_DIR:otherKeyDir,NAROLINK_TEST_WORKSPACE:otherWorkspace,
   NAROLINK_DEVICE_NAME:"第二台电脑",CLAUDE_CONFIG_DIR:path.join(otherRoot,"claude"),
-  CODEX_HOME:path.join(otherRoot,"codex"),
+  CODEX_HOME:path.join(otherRoot,"codex"),ANTIGRAVITY_DATA_DIR:path.join(otherRoot,"antigravity"),
+  GROK_HOME:path.join(otherRoot,"grok"),DSH_HOME:path.join(otherRoot,"deepseek"),
 });
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve,ms));
@@ -544,7 +546,7 @@ await (async function verify() {
   const other = client(phoneOrigin,second.scope,sessionCookie);
 
   // Pair local admins and bind both desktops to the user's account on the relay
-  assert.equal((await desktop.get("/api/sessions/codex")).status,401);
+  assert.equal((await desktop.get("/api/workspace")).status,401);
   assert.equal((await desktop.get("/api/quotas/codex")).status,401);
   assert.equal((await desktop.get("/api/usage")).status,401);
   const evilHost = await new Promise((resolve,reject) => {
@@ -578,9 +580,9 @@ await (async function verify() {
     paired:false,online:false,remote:true,authenticated:false,protocol_version:2,relay_url:phoneOrigin,
   });
   assert.match(await (await ok(await fetch(phoneOrigin+first.scope+"/"))).text(),/设备列表/);
-  assert.equal((await phone.get("/api/sessions/codex")).status,401);
+  assert.equal((await phone.get("/api/workspace")).status,401);
   const permissions = "/api/permissions/codex";
-  const sessionPermission = sessionId => permissions + "?session_id=" + sessionId;
+  const conversationPermission = conversationId => permissions + "?conversation_id=" + conversationId;
   assert.equal((await phone.get(permissions)).status,401);
   assert.equal((await phone.get("/api/quotas/codex")).status,401);
   assert.equal((await phone.get("/api/usage")).status,401);
@@ -600,29 +602,29 @@ await (async function verify() {
     return;
   }
   assert.equal(await json(phone.get(permissions)),null);
-  await ok(await phone.post(permissions,{session_id:id,permission_mode:"full-access"}));
-  await ok(await desktop.post(permissions,{session_id:sharedSessionId,permission_mode:"approve-for-me"}));
-  assert.equal(await json(desktop.get(sessionPermission(id))),"full-access");
-  assert.equal(await json(phone.get(sessionPermission(sharedSessionId))),"approve-for-me");
+  await ok(await phone.post(permissions,{conversation_id:id,permission_mode:"full-access"}));
+  await ok(await desktop.post(permissions,{conversation_id:sharedSessionId,permission_mode:"approve-for-me"}));
+  assert.equal(await json(desktop.get(conversationPermission(id))),"full-access");
+  assert.equal(await json(phone.get(conversationPermission(sharedSessionId))),"approve-for-me");
   assert.equal(await json(phone.get(permissions)),"approve-for-me");
   assert.equal(await json(phone.get("/api/permissions/claude")),null);
   assert.equal(await json(other.get(permissions)),null);
-  assert.equal((await phone.post(permissions,{session_id:id,permission_mode:"acceptEdits"})).status,400);
+  assert.equal((await phone.post(permissions,{conversation_id:id,permission_mode:"acceptEdits"})).status,400);
+  console.log("permissions: conversation overrides, provider defaults and device isolation verified");
   const fileList = "/api/fs/list?" + new URLSearchParams({path:workspace});
   const fileSearch = "/api/fs/search?" + new URLSearchParams({roots:workspace,q:"README.md"});
   const gitStatus = "/api/git/status?" + new URLSearchParams({cwd:workspace});
   assert.equal((await anonymous.get(fileList)).status,401);
-  await Promise.all([
-    fileAccessDenied(phone.get(fileList)),
-    fileAccessDenied(phone.get(fileSearch)),
-    gitAccessDenied(phone.get(gitStatus)),
-    gitAccessDenied(phone.get("/api/git/diff?" + new URLSearchParams({cwd:workspace,scope:"unstaged"}))),
-    gitAccessDenied(phone.post("/api/git/action",{cwd:workspace,action:"stage",paths:["README.md"]})),
-    gitAccessDenied(phone.post("/api/git/commit-message",{cwd:workspace})),
-    fileAccessDenied(phone.post("/api/runs",{
-      provider:"codex",session_id:id,cwd:workspace,prompt:"read attached file",context_files:[readmePath],
-    })),
-  ]);
+  // Exercise host authorization without saturating the relay's file request pool.
+  await fileAccessDenied(phone.get(fileList));
+  await fileAccessDenied(phone.get(fileSearch));
+  await gitAccessDenied(phone.get(gitStatus));
+  await gitAccessDenied(phone.get("/api/git/diff?" + new URLSearchParams({cwd:workspace,scope:"unstaged"})));
+  await gitAccessDenied(phone.post("/api/git/action",{cwd:workspace,action:"stage",paths:["README.md"]}));
+  await gitAccessDenied(phone.post("/api/git/commit-message",{cwd:workspace}));
+  await fileAccessDenied(phone.post("/api/runs",{
+    provider:"codex",session_id:id,cwd:workspace,prompt:"read attached file",context_files:[readmePath],
+  }));
   assert.ok((await json(desktop.get(fileList))).entries.some(entry => entry.name === "README.md"));
   assert.equal((await json(desktop.get(gitStatus))).is_repo,false);
   await writeFile(remoteGitAccess,"true");
@@ -633,7 +635,7 @@ await (async function verify() {
   await writeFile(remoteGitAccess,"false");
   await gitAccessDenied(phone.get(gitStatus));
   assert.match(phone.deviceCookie(),/^naro_device_v2=/);
-  const crossDevice = await fetch(phoneOrigin+second.scope+"/api/sessions/codex",{headers:{Cookie:phone.cookie()}});
+  const crossDevice = await fetch(phoneOrigin+second.scope+"/api/workspace",{headers:{Cookie:phone.cookie()}});
   assert.equal(crossDevice.status,401);
   const usageResponse = await ok(await phone.get("/api/usage"));
   assert.equal(usageResponse.headers.get("cache-control"),"no-store");
@@ -644,6 +646,7 @@ await (async function verify() {
   });
   assert.deepEqual(usage.windows[0].providers.map(item => [item.provider,item.counts?.input_tokens ?? null]),[
     ["codex",140], ["claude",65], ["antigravity",null],
+    ["grok",null], ["deepseek",null], ["muse",null],
   ]);
   assert.deepEqual(await json(desktop.get("/api/usage")),usage);
   assert.ok((await json(other.get("/api/usage"))).windows.every(window => window.total === null));
@@ -875,7 +878,7 @@ await (async function verify() {
       await fileAccessDenied(phone.get(fileList));
       await writeFile(remoteFileAccess,"invalid");
       await fileAccessDenied(phone.get(fileSearch));
-      assert.equal(await json(phone.get(sessionPermission(id))),"full-access");
+      assert.equal(await json(phone.get(conversationPermission(id))),"full-access");
       console.log("remote access: Git and filesystem defaults, independent opt-in and revocation, local access, device isolation and separate agent permissions verified");
       const watch = endpoint + "?since=" + encodeURIComponent(native.transcript.revision);
       assert.ok(native.transcript.revision);
@@ -1176,7 +1179,7 @@ await (async function verify() {
   })).status,400);
 
   const claudePermissions = "/api/permissions/claude";
-  await ok(await desktop.post(claudePermissions, {session_id:id, permission_mode:"bypassPermissions"}));
+  await ok(await desktop.post(claudePermissions, {conversation_id:id, permission_mode:"bypassPermissions"}));
   const claudePlan = await json(phone.post("/api/runs", {
     provider:"claude", session_id:id, cwd:workspace, permission_mode:"bypassPermissions", prompt:"observe Claude plan mode",
   }));
@@ -1184,7 +1187,7 @@ await (async function verify() {
   const planSearch = await waitFor(() => json(phone.get(claudePlanRoute)), snap => snap.approval, "Claude plan search approval");
   assert.equal(planSearch.approval.title, "Bash");
   assert.equal(planSearch.active_permission_mode?.id, "plan");
-  assert.equal(await json(phone.get(claudePermissions + "?session_id=" + id)), "bypassPermissions");
+  assert.equal(await json(phone.get(claudePermissions + "?conversation_id=" + id)), "bypassPermissions");
   await ok(await phone.post(claudePlanRoute + "/approval", {approval_id:planSearch.approval.id, allow:true}));
   const planReview = await waitFor(() => json(desktop.get(claudePlanRoute)), snap => snap.approval?.title === "批准计划并实施", "Claude plan approval");
   assert.equal(planReview.active_permission_mode?.id, "plan");
@@ -1385,7 +1388,7 @@ await (async function verify() {
   assert.equal(result.status,"complete",result.error);
   assert.equal(result.client_message_id,undefined);
   assert.equal(result.session_id,newId);
-  assert.equal(await json(desktop.get(sessionPermission(newId))),"custom");
+  assert.equal(await json(desktop.get(conversationPermission(result.conversation_id))),"custom");
   assert.equal(result.title,newRequest.prompt);
   await writeFile(path.join(root,"codex-title-ready"),"");
   const created = await json(phone.get("/api/sessions/codex/"+newId));
@@ -1439,8 +1442,8 @@ await (async function verify() {
   const reloaded = client("http://127.0.0.1:"+reloadPort);
   await waitFor(() => reloaded.get("/api/access"),response => response.ok,"independent desktop process");
   await reloaded.pair(code);
-  assert.equal(await json(reloaded.get(sessionPermission(id))),"full-access");
-  assert.equal(await json(reloaded.get(sessionPermission(newId))),"custom");
+  assert.equal(await json(reloaded.get(conversationPermission(id))),"full-access");
+  assert.equal(await json(reloaded.get(conversationPermission(result.conversation_id))),"custom");
   assert.equal(await json(reloaded.get(permissions)),"custom");
   for (const [provider, , title] of titleCases) {
     const history = await json(reloaded.get("/api/sessions/"+provider+"/"+newId));

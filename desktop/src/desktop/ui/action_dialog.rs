@@ -897,10 +897,11 @@ impl Desktop {
                 });
                 ui.close();
             }
-            let pinned = self.sidebar_pinned(SidebarPin::Conversation, &conv.id);
+            let saved = self.conversations.iter().find(|row| row.id == conv.id).map_or(conv.pinned, |row| row.pinned);
+            let pinned = self.sidebar_pinned(SidebarPin::Conversation, &conv.id, saved);
             let pin_label = if pinned { "取消置顶" } else { "置顶会话" };
             if action_menu_row(ui, pin_label) {
-                self.set_sidebar_pin(SidebarPin::Conversation, conv.id.clone(), !pinned);
+                self.set_sidebar_pin(ctx, SidebarPin::Conversation, conv.id.clone(), !pinned);
                 ui.close();
             }
             let arch_label = if conv.archived { "恢复归档" } else { "归档" };

@@ -94,7 +94,6 @@ internal fun deviceScope(address: String, cookie: String) =
  */
 internal class PairingVault(private val context: Context) {
     private val prefs = context.getSharedPreferences("naro.pairing", Context.MODE_PRIVATE)
-    internal val sidebarPins = context.getSharedPreferences("naro.sidebar-pins.v1", Context.MODE_PRIVATE)
     private val usagePrefs = context.getSharedPreferences("naro.usage-reports.v1", Context.MODE_PRIVATE)
     private val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
     private val cachedCookies = mutableMapOf<String, JSONObject?>()

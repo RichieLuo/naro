@@ -54,6 +54,15 @@ final class NaroSmokeTests: XCTestCase {
             item.tap()
         }
 
+        pick("Pin session")
+        await fulfillment(of: [XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "value CONTAINS %@", "Pinned"), object: row
+        )], timeout: 5)
+        pick("Unpin")
+        await fulfillment(of: [XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "NOT (value CONTAINS %@)", "Pinned"), object: row
+        )], timeout: 5)
+
         let rename = app.alerts["Rename"]
         let field = rename.textFields.firstMatch
         let originalLabel = row.label

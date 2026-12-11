@@ -5,12 +5,12 @@ enum SessionAttentionStatus: CaseIterable {
 }
 
 struct SessionAttention: Identifiable, Equatable {
-    struct Failure: Equatable {
+    struct Failure: Hashable {
         let runID: String
         let message: String
     }
 
-    struct Receipt: Equatable {
+    struct Receipt: Hashable {
         let id: String
         let endpoint: String
         var reply: String?
@@ -21,6 +21,12 @@ struct SessionAttention: Identifiable, Equatable {
             if let reply { fields["unread_reply"] = .text(reply) }
             if let failure { fields["unread_error"] = .text(failure.runID) }
             return fields
+        }
+
+        func hide(from entry: inout SessionAttention) {
+            guard entry.id == id else { return }
+            if entry.unreadReply == reply { entry.unreadReply = nil }
+            if entry.unreadError?.runID == failure?.runID { entry.unreadError = nil }
         }
     }
 

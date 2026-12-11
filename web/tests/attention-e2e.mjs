@@ -9,7 +9,7 @@ const {chromium, webkit} = await import(process.env.PLAYWRIGHT_MODULE
 const root = new URL("../public/", import.meta.url);
 const replySession = {provider: "codex", id: "reply-thread", title: "构建报告", cwd: "/workspace/report", updated: 1700000001};
 const errorSession = {provider: "codex", id: "failed-thread", title: "发布记录", cwd: "/workspace/release", updated: 1700000000};
-const approvalRun = {provider: "codex", id: "approval-run", session_id: null, title: "核对变更"};
+const approvalRun = {provider: "codex", id: "approval-run", session_id: null, title: "核对变更", cwd: replySession.cwd};
 const detachedRun = {provider: "codex", id: "detached-run", session_id: null, title: "独立会话"};
 const expiredReplyRun = {provider: "codex", id: "expired-success", session_id: null, title: "未保存的会话"};
 const delayedRun = {provider: "codex", id: "delayed-end", session_id: replySession.id, title: replySession.title,
@@ -32,7 +32,7 @@ const snapshot = () => ({...approvalRun, status: "running", prompt: "确认报�
   approval: markers.get(approvalRun.id)?.pending_approval ? approval : null});
 const sessions = [replySession, errorSession];
 const attention = (run, session_id, flags) => ({provider: run.provider, run_id: run.id, title: run.title, session_id, ...flags});
-let markers, reads, rejectApproval, historyReply;
+let markers, reads, rejectApproval, historyReply, receiptGate, historyGate, rejectRead;
 
 function reset() {
   delayedState = null;
@@ -48,6 +48,8 @@ function reset() {
   reads = [];
   rejectApproval = true;
   historyReply = "上一次构建记录。";
+  receiptGate = historyGate = undefined;
+  rejectRead = false;
 }
 
 const server = createServer(async (req, res) => {
@@ -70,8 +72,9 @@ const server = createServer(async (req, res) => {
       } else if (delayedState === "complete") {
         data = {...delayedRun, status: "complete", replies: [{after: null, text: finalText}]};
       } else data = delayedRun;
-    } else if (pathname === "/api/sessions/codex") data = {sessions};
-    else if (sessions.some(session => pathname === "/api/sessions/codex/" + session.id)) {
+    } else if (pathname === "/api/workspace") data = {conversations: sessions, projects: []};
+    else if (sessions.some(session => pathname === "/api/conversations/" + session.id)) {
+      if (pathname.endsWith(replySession.id)) await historyGate;
       if (pathname.endsWith(replySession.id) && delayedState) {
         if (delayedHistory === "error") {
           res.statusCode = 503;
@@ -81,10 +84,10 @@ const server = createServer(async (req, res) => {
             {role: "user", text: delayedRun.prompt, turn_id: "new-turn"},
             {role: "assistant", text: finalText, turn_id: "new-turn"},
           ] : previousTurn;
-          data = {session: replySession, active: delayedState === "running" ? delayedRun : null,
+          data = {conversation: replySession, active: delayedState === "running" ? delayedRun : null,
             transcript: {revision: delayedHistory, messages}};
         }
-      } else data = {session: sessions.find(session => pathname.endsWith(session.id)), active: null,
+      } else data = {conversation: sessions.find(session => pathname.endsWith(session.id)), active: null,
         transcript: {revision: "old", messages: [{role: "assistant", text: `${historyReply}\n\n${"历史记录。\n\n".repeat(80)}`}]}};
     } else if (pathname === `/api/runs/${approvalRun.id}/events`) {
       res.writeHead(200, {"Content-Type": "text/event-stream", "Cache-Control": "no-cache"});
@@ -106,6 +109,12 @@ const server = createServer(async (req, res) => {
       const key = pathname.split("/").at(-2);
       const observed = JSON.parse(body);
       reads.push([key, observed]);
+      await receiptGate;
+      if (rejectRead) {
+        rejectRead = false;
+        res.writeHead(500, {"Content-Type": "application/json"}).end(JSON.stringify({error: "Could not acknowledge fixture"}));
+        return;
+      }
       const item = markers.get(key);
       if (item?.unread_reply && item.unread_reply === observed.unread_reply) delete item.unread_reply;
       if (item?.unread_error?.run_id && item.unread_error.run_id === observed.unread_error) delete item.unread_error;
@@ -189,10 +198,30 @@ try {
         await approvalRow.locator(mark("pending_approval")).waitFor({state: "detached"});
 
         await drawer();
-        await replyRow.click();
+        let releaseHistory, releaseReceipt;
+        historyGate = new Promise(resolve => { releaseHistory = resolve; });
+        receiptGate = new Promise(resolve => { releaseReceipt = resolve; });
+        rejectRead = true;
+        const receiptPath = `/api/conversations/${replySession.id}/attention`;
+        const retry = page.waitForResponse(response => response.url().endsWith(receiptPath) && response.ok());
+        try {
+          const posted = page.waitForRequest(request => request.url().endsWith(receiptPath));
+          await replyRow.click();
+          await posted;
+          await replyRow.locator(mark("unread_reply")).waitFor({state: "detached"});
+          assert.equal(markers.get(replySession.id).unread_reply, runSnapshot.id, "The local dot clears before acknowledgement");
+          assert.equal(await page.locator("#live").getByText(exactReply, {exact: true}).count(), 0,
+            "Opening acknowledges the reply even while history is loading");
+          await page.waitForResponse(response => response.url().endsWith("/api/activity"));
+          assert.equal(await replyRow.locator(mark("unread_reply")).count(), 0, "Polling with the old reply cannot restore the dot");
+        } finally {
+          releaseReceipt();
+          releaseHistory();
+        }
+        await retry;
         await page.locator("#live").getByText(exactReply, {exact: true}).waitFor();
         await replyRow.locator(mark("unread_reply")).waitFor({state: "detached"});
-        assert.deepEqual(reads, [[replySession.id, {unread_reply: runSnapshot.id}]]);
+        assert.deepEqual(reads, Array(2).fill([replySession.id, {unread_reply: runSnapshot.id}]));
 
         const history = page.locator("#conversation");
         await history.evaluate(node => node.scrollTop = 0);
@@ -200,7 +229,7 @@ try {
         historyReply = "保存在原生历史中的最新构建记录。";
         markers.set(replySession.id, attention({...runSnapshot, id: agedReply}, replySession.id, {unread_reply: agedReply}));
         await replyRow.locator(mark("unread_reply")).waitFor({state: "attached"});
-        assert.equal(reads.length, 1, "a newer marker remains while the user reads earlier history");
+        assert.equal(reads.length, 2, "a newer marker remains while the user reads earlier history");
         await history.evaluate(node => node.scrollTop = node.scrollHeight);
         await page.locator("#messages").getByText(historyReply, {exact: true}).waitFor();
         await replyRow.locator(mark("unread_reply")).waitFor({state: "detached"});
@@ -242,7 +271,7 @@ try {
         if (delayedState === "expired") {
           delayedHistory = "error";
           const historyResponse = () => page.waitForResponse(response =>
-            new URL(response.url()).pathname === `/api/sessions/codex/${replySession.id}`);
+            new URL(response.url()).pathname === `/api/conversations/${replySession.id}`);
           await historyResponse();
           await page.locator("#compose-action.compose-stop").waitFor({state: "detached"});
           assert.equal(await partial.isVisible(), true);

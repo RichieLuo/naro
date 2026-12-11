@@ -56,6 +56,76 @@ class SidebarToolsTest {
     @get:Rule val app = createAndroidComposeRule<MainActivity>()
 
     @Test
+    fun startsTeamApprovesPlanAndLocatesMemberTask() {
+        SidebarServer().use { server ->
+            server.smartTeamFixture = true
+            val activity = app.activity
+            val api = NaroApi(requireNotNull(PairingLink.parse(server.origin)), PairingVault(activity), { null }, false)
+            val prefs = Preferences(activity)
+            val previousLanguage = prefs.language
+            try {
+                app.activityRule.scenario.onActivity { host ->
+                    prefs.change("language", "zh-CN")
+                    val inventory = SidebarInventory(api, teams = ViewModelProvider(host)[ChatSessionsViewModel::class.java].teams(api))
+                    host.setContent {
+                        NaroAppearance(prefs) {
+                            var target by remember { mutableStateOf(ConversationTarget("codex", "", "/fixture/code")) }
+                            LaunchedEffect(inventory) { inventory.teams.poll() }
+                            CompositionLocalProvider(LocalSessionInventory provides inventory) {
+                                Box(Modifier.fillMaxSize().safeDrawingPadding()) {
+                                    ConversationScreen(api, target, {}, {}, { target = it }, "queue")
+                                }
+                            }
+                        }
+                    }
+                }
+                awaitText("工程团队")
+                app.onNodeWithTag("team.preset.team-engineering").performClick()
+                app.onNodeWithContentDescription("消息").performTextInput("请检查变更")
+                app.onNodeWithContentDescription("发送").performClick()
+                awaitText("方案审批")
+                val turn = JSONObject(server.bodies.getValue("/api/runs"))
+                assertEquals("team-engineering", turn.getString("team_id"))
+                assertTrue(turn.getJSONObject("orchestration").getBoolean("enabled"))
+                assertFalse(turn.getBoolean("routing_enabled"))
+                assertEquals("fixture-model", turn.getString("model"))
+                assertEquals("high", turn.getString("reasoning_effort"))
+                assertEquals("default", turn.getString("permission_mode"))
+                app.waitUntil(10000) { server.bodies.containsKey("/api/orchestration/teams/bind") }
+                val binding = JSONObject(server.bodies.getValue("/api/orchestration/teams/bind"))
+                assertEquals("linked", binding.getString("session_id"))
+                assertEquals("linked", binding.getString("conversation_id"))
+                app.onNodeWithText("通过").performClick()
+                app.onNodeWithTag("team.org").performClick()
+                awaitText("核对变更")
+                app.onNodeWithText("核对变更").performClick()
+                app.onNodeWithText("在会话中定位此任务").performClick()
+                awaitText("对「审阅」发言 · 完成后自动汇报 Master")
+                app.waitUntil(8000) { app.onAllNodesWithTag("team.task.highlight").fetchSemanticsNodes().isNotEmpty() }
+                app.onNodeWithTag("team.task.highlight").assertIsDisplayed()
+                app.onNodeWithText("Master 派发任务").assertIsDisplayed().performClick()
+                app.onNodeWithText("核对变更范围。").assertIsDisplayed()
+                app.onNodeWithText("Dispatch ID", substring = true).assertDoesNotExist()
+                app.onNodeWithText("Master 派发任务").performClick()
+                app.onNodeWithText("核对变更范围。").assertDoesNotExist()
+                app.onNodeWithText("我会查看历史记录。").assertIsDisplayed()
+                awaitText("Master 追加指令")
+                app.onNodeWithText("Master 追加指令").assertIsDisplayed().performClick()
+                app.onNodeWithText("检查最新结果。").assertIsDisplayed()
+                app.onNodeWithText("naro_worker_done", substring = true).assertDoesNotExist()
+                app.onNodeWithContentDescription("消息").performTextInput("再核对权限")
+                app.onNodeWithContentDescription("发送").performClick()
+                app.waitUntil(8000) { server.bodies["/api/orchestration/actions"]?.contains("send_message") == true }
+                val message = JSONObject(server.bodies.getValue("/api/orchestration/actions"))
+                assertEquals("dispatch-review", message.getString("dispatch_id"))
+                assertEquals("再核对权限", message.getString("message"))
+            } finally {
+                InstrumentationRegistry.getInstrumentation().runOnMainSync { prefs.change("language", previousLanguage) }
+            }
+        }
+    }
+
+    @Test
     fun sessionToolbarKeepsMoreBetweenGitAndNewAndOpensTheSessionActions() {
         SidebarServer().use { server ->
             val activity = app.activity
@@ -200,7 +270,7 @@ class SidebarToolsTest {
             val inventory = SidebarInventory(api)
             runBlocking {
                 inventory.load(false)
-                inventory.loadMembers()
+                inventory.teams.refreshRuns()
                 inventory.poll()
             }
             assertTrue(inventory.online)
@@ -318,11 +388,8 @@ class SidebarToolsTest {
             val api = NaroApi(requireNotNull(PairingLink.parse(server.origin)), PairingVault(host), { null }, false)
             val inventory = SidebarInventory(api)
             runBlocking { inventory.load(false) }
-            assertTrue(inventory.projects.none { it.pinned })
-            assertTrue(inventory.sessions.none { it.pinned })
-            inventory.setPinned(SidebarPin.Project, "proj", true)
-            inventory.setPinned(SidebarPin.Conversation, "pinned-newer", true)
-            inventory.setPinned(SidebarPin.Conversation, "pinned-older", true)
+            assertTrue(inventory.projects.first { it.id == "proj" }.pinned)
+            assertEquals(setOf("pinned-newer", "pinned-older"), inventory.sessions.filter { it.pinned }.map { it.target.id }.toSet())
             val prefs = Preferences(host)
             val previousLanguage = prefs.language
             var opened: ConversationTarget? = null
@@ -399,24 +466,31 @@ class SidebarToolsTest {
                 titles.forEach { app.onNodeWithText(it).assertIsDisplayed() }
                 pins.assertCountEquals(3)
 
-                app.onNodeWithTag("sessions.row.conv:pinned-older").performTouchInput { longClick() }
-                app.onNodeWithText("取消置顶").assertIsDisplayed().performClick()
-                app.onNodeWithText("确认").performClick()
-                rows[1].assert(SemanticsMatcher.keyNotDefined(
-                    androidx.compose.ui.semantics.SemanticsProperties.StateDescription
-                ))
+                val gate = CountDownLatch(1)
+                server.pinGate = gate
+                try {
+                    app.onNodeWithTag("sessions.row.conv:pinned-older").performTouchInput { longClick() }
+                    app.onNodeWithText("取消置顶").assertIsDisplayed().performClick()
+                    app.onNodeWithText("确认").performClick()
+                    rows[1].assert(SemanticsMatcher.keyNotDefined(
+                        androidx.compose.ui.semantics.SemanticsProperties.StateDescription
+                    ))
+                    assertFalse(server.savedPins.containsKey("pinned-older"))
+                } finally { gate.countDown() }
                 project.performTouchInput { longClick() }
                 app.onNodeWithText("确认").performClick()
                 project.assert(SemanticsMatcher.keyNotDefined(
                     androidx.compose.ui.semantics.SemanticsProperties.StateDescription
                 ))
 
+                app.waitUntil(5000) { server.savedPins["proj"] == false && server.savedPins["pinned-older"] == false }
                 val reopened = SidebarInventory(api)
                 runBlocking { reopened.load(false) }
                 assertFalse(reopened.projects.first { it.id == "proj" }.pinned)
                 assertEquals(false, reopened.session("codex", "pinned-older")?.pinned)
                 assertEquals(true, reopened.session("codex", "pinned-newer")?.pinned)
-                assertFalse(server.requests.any { it.startsWith("PATCH ") })
+                assertTrue("PATCH /api/projects/proj" in server.requests)
+                assertTrue("PATCH /api/conversations/pinned-older" in server.requests)
             } finally {
                 app.runOnUiThread { prefs.change("language", previousLanguage) }
             }
@@ -919,6 +993,31 @@ class SidebarToolsTest {
     }
 
     @Test
+    fun openingConversationClearsUnreadBeforeTheReceiptCompletes() {
+        SidebarServer().use { server ->
+            val host = app.activity
+            val api = NaroApi(requireNotNull(PairingLink.parse(server.origin)), PairingVault(host), { null }, false)
+            val inventory = SidebarInventory(api)
+            runBlocking { inventory.poll() }
+            assertTrue(inventory.hasUnreadAttention("linked"))
+            val gate = CountDownLatch(1)
+            server.readGate = gate
+            try {
+                app.runOnIdle {
+                    inventory.readOnOpen(ConversationTarget("codex", "linked", "/fixture/code"))
+                    assertFalse(inventory.hasUnreadAttention("linked"))
+                    inventory.readOnOpen(ConversationTarget("codex", "another", "/fixture/code"))
+                }
+                app.waitUntil(5000) { "POST /api/conversations/linked/attention" in server.requests }
+                assertFalse(server.replyRead)
+                assertFalse("GET /api/runs/old" in server.requests)
+            } finally { gate.countDown() }
+            app.waitUntil(5000) { server.replyRead }
+            assertEquals("old", JSONObject(checkNotNull(server.bodies["/api/conversations/linked/attention"])).getString("unread_reply"))
+        }
+    }
+
+    @Test
     fun reopeningUnreadConversationReadsSavedReplyAfterRunExpires() {
         SidebarServer().use { server ->
             val host = app.activity
@@ -1055,18 +1154,19 @@ class SidebarToolsTest {
                 )
             val inventory = SidebarInventory(api)
             runBlocking {
-                inventory.loadMembers()
-                assertEquals("team", inventory.teamRecords.single().toolString("id"))
+                inventory.teams.refreshRuns()
+                assertEquals("run-team", inventory.teams.runs.single().id)
                 server.denyTeams = true
-                inventory.loadMembers()
-                assertEquals(1, inventory.teamAccessRevision)
-                assertTrue(inventory.teamRecords.isEmpty())
-                assertTrue("codex:helper" in inventory.memberIds.sessions)
-                inventory.loadMembers()
-                assertEquals(1, inventory.teamAccessRevision)
+                inventory.teams.refreshRuns()
+                assertEquals(1, inventory.teams.accessRevision)
+                assertTrue(inventory.teams.runs.isEmpty())
+                assertTrue("codex:helper" in inventory.teams.memberSessionKeys)
+                inventory.teams.refreshRuns()
+                assertEquals(1, inventory.teams.accessRevision)
                 server.denyTeams = false
-                inventory.loadMembers()
-                assertEquals("team", inventory.teamRecords.single().toolString("id"))
+                inventory.teams.refreshPresets()
+                inventory.teams.refreshRuns()
+                assertEquals("run-team", inventory.teams.runs.single().id)
             }
         }
     }
@@ -1181,6 +1281,7 @@ private class SidebarServer : Closeable {
     private val socket = ServerSocket(0, 10, InetAddress.getByName("127.0.0.1"))
     val origin = "http://127.0.0.1:" + socket.localPort
     @Volatile var denyTeams = false
+    @Volatile var smartTeamFixture = false
     @Volatile var usageGate: CountDownLatch? = null
     @Volatile var usageFailure = false
     val bodies = java.util.concurrent.ConcurrentHashMap<String, String>()
@@ -1190,6 +1291,10 @@ private class SidebarServer : Closeable {
     @Volatile var expiredReply = false
     @Volatile var activeChats = false
     @Volatile var pinnedChats = false
+    @Volatile var pinGate: CountDownLatch? = null
+    val savedPins = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+    @Volatile var readGate: CountDownLatch? = null
+    @Volatile var replyRead = false
     @Volatile var brandedChats = false
     @Volatile var scrollableProjects = false
     @Volatile var manageChats = false
@@ -1204,7 +1309,7 @@ private class SidebarServer : Closeable {
             while (!socket.isClosed) {
                 val peer = runCatching { socket.accept() }.getOrNull() ?: break
                 peer.use {
-                    val reader = it.getInputStream().bufferedReader()
+                    val reader = it.getInputStream().bufferedReader(Charsets.ISO_8859_1)
                     val request = reader.readLine()?.split(" ") ?: return@use
                     val path = request[1].substringBefore('?')
                     requests += request[0] + " " + path
@@ -1223,17 +1328,23 @@ private class SidebarServer : Closeable {
                             if (read < 0) break
                             count += read
                         }
-                        bodies[path] = String(body, 0, count)
+                        bodies[path] = String(body, 0, count).toByteArray(Charsets.ISO_8859_1).toString(Charsets.UTF_8)
                     }
                     val usage = path == "/api/usage" || path.startsWith("/api/quotas/")
                     if (usage) usageGate?.await(15, TimeUnit.SECONDS)
+                    val pin = pinnedChats && request[0] == "PATCH"
+                    if (pin) pinGate?.await(15, TimeUnit.SECONDS)
+                    if (request[0] == "POST" && path == "/api/conversations/linked/attention") {
+                        readGate?.await(15, TimeUnit.SECONDS)
+                        if (JSONObject(bodies.getValue(path)).optString("unread_reply") == "old") replyRead = true
+                    }
                     val failedUsage = usage && usageFailure
                     val status =
                         if (failedUsage) "503 Service Unavailable"
                         else if (path == "/api/runs/old" && expiredReply) "404 Not Found"
                         else if (
                             path in listOf("/api/git/action", "/api/fs/list") ||
-                                path == "/api/collaborations" && denyTeams
+                                path in setOf("/api/orchestration/runs", "/api/orchestration/teams") && denyTeams
                         )
                             "403 Forbidden"
                         else if (manageChats && request[0] == "DELETE" && path == "/api/conversations/linked")
@@ -1247,7 +1358,15 @@ private class SidebarServer : Closeable {
                                     .compress(Bitmap.CompressFormat.PNG, 100, data)
                                 data.toByteArray()
                             }
+                        else if (smartTeamFixture) smartTeamResponse(path).toByteArray()
                         else if (manageChats) managementResponse(request[0], request[1]).toByteArray()
+                        else if (pin) {
+                            val id = path.substringAfterLast('/')
+                            val pinned = JSONObject(bodies.getValue(path)).getBoolean("pinned")
+                            savedPins[id] = pinned
+                            titleRevision++
+                            """{"id":"$id","pinned":$pinned}""".toByteArray()
+                        }
                         else response(path).toByteArray()
                     it.getOutputStream().apply {
                         write(
@@ -1260,6 +1379,44 @@ private class SidebarServer : Closeable {
                 }
             }
         }
+
+    private fun smartTeamResponse(path: String): String = when (path) {
+        "/api/orchestration/teams" -> """{"teams":[{"id":"team-engineering","name":"工程团队","members":[
+            {"id":"master","name":"Master","is_manager":true,"provider":"codex","model":"fixture-model",
+                "reasoning_effort":"high","permission_mode":"default"},
+            {"id":"review","name":"审阅","provider":"codex"}
+        ]}],"bindings":${if (bodies.containsKey("/api/orchestration/teams/bind")) "[${bodies.getValue("/api/orchestration/teams/bind")}]" else "[]"}}"""
+        "/api/orchestration/teams/bind" -> """{"binding":${bodies.getValue(path)}}"""
+        "/api/runs" -> """{"id":"master-run","conversation_id":"linked","provider":"codex"}"""
+        "/api/runs/master-run" -> """{"id":"master-run","conversation_id":"linked","provider":"codex","status":"complete"}"""
+        "/api/models/codex" -> """{"models":[{"id":"fixture-model","label":"Fixture model","reasoning_efforts":[{"id":"high"}]}]}"""
+        "/api/conversations/worker-chat" -> """{"active":{"id":"worker-run","provider":"codex"},"transcript":{"messages":[
+            {"role":"user","text":"[Naro Dispatched Worker]\n- Task: 核对变更 (`task-review`)\n- Dispatch ID: `disp-review`\n\n=== TASK ===\n核对变更范围。"},
+            {"role":"user","text":"我会查看历史记录。","client_message_id":"direct"},
+            {"role":"assistant","text":"已核对变更。"}
+        ]}}"""
+        "/api/runs/worker-run" -> """{"id":"worker-run","provider":"codex","status":"complete",
+            "prompt":"[Coordinator Message]\n检查最新结果。\n\nWhen finished, report via `naro_worker_done`."}"""
+        "/api/orchestration/runs" -> {
+            if (!bodies.containsKey("/api/runs")) "[]"
+            else {
+                val approved = bodies.containsKey("/api/orchestration/actions")
+                val plan = if (approved) "null" else
+                    """{"id":"plan-review","team_id":"team-engineering","status":"pending","items":[{"task_key":"review","title":"核对变更","member_id":"review"}]}"""
+                val roles = if (approved) """[{"member_id":"review","name":"审阅","provider":"codex",
+                    "conversation_id":"worker-chat","dispatch_id":"dispatch-review","status":"completed",
+                    "tasks":[{"task_id":"task-review","title":"核对变更","status":"completed","result_summary":"完成"}]}]""" else "[]"
+                val dispatches = if (approved) """[{"id":"dispatch-review","task_id":"task-review","member_id":"review",
+                    "worker_session_id":"worker-chat","provider":"codex","status":"completed"}]""" else "[]"
+                """[{"run":{"id":"orch-run","revision":${if (approved) 2 else 1},"team_id":"team-engineering",
+                    "coordinator_provider":"codex","coordinator_conversation_id":"linked","status":"active"},
+                    "pending_plan":$plan,"dispatches":$dispatches,
+                    "live_org":{"stage":"coordinating","team_name":"工程团队","manager":{"provider":"codex"},"roles":$roles}}]"""
+            }
+        }
+        "/api/orchestration/actions" -> """{"ok":true}"""
+        else -> response(path)
+    }
 
     private fun managementResponse(method: String, url: String): String {
         val path = url.substringBefore('?')
@@ -1344,20 +1501,25 @@ private class SidebarServer : Closeable {
                 } else if (brandedChats)
                     """{"conversations":[{"id":"brands","title":"Multi-brand chat","cwd":"/fixture/code","project_id":"proj","last_provider":"claude","linked_providers":["claude","codex","claude","antigravity","grok"],"updated":100},{"id":"active","title":"Active provider chat","cwd":"/fixture/code","project_id":"proj","provider":"codex","last_provider":"antigravity","linked_providers":["claude"]},{"id":"no-date","title":"No date chat","cwd":"/fixture/code","project_id":"proj","last_provider":"codex"},{"id":"unknown","title":"Unknown provider chat","cwd":"/fixture/code","project_id":"proj","last_provider":"custom-provider"}],"projects":[{"id":"proj","name":"Mock Project","roots":["/fixture/code"]}]}"""
                 else if (pinnedChats)
-                    """{"conversations":[{"id":"regular","title":"Regular chat","cwd":"/fixture/code","project_id":"proj","updated":300},{"id":"pinned-older","title":"Pinned older chat","cwd":"/fixture/code","project_id":"proj","pinned":true,"updated":100},{"id":"pinned-newer","title":"Pinned newer chat","cwd":"/fixture/code","project_id":"proj","pinned":true,"updated":200}],"projects":[{"id":"proj","name":"Mock Project","roots":["/fixture/code"],"pinned":true},{"id":"other","name":"Other Project","roots":["/fixture/other"]}]}"""
+                    """{"conversations":[{"id":"regular","title":"Regular chat","cwd":"/fixture/code","project_id":"proj","updated":300},{"id":"pinned-older","title":"Pinned older chat","cwd":"/fixture/code","project_id":"proj","pinned":${savedPins["pinned-older"] ?: true},"updated":100},{"id":"pinned-newer","title":"Pinned newer chat","cwd":"/fixture/code","project_id":"proj","pinned":${savedPins["pinned-newer"] ?: true},"updated":200}],"projects":[{"id":"proj","name":"Mock Project","roots":["/fixture/code"],"pinned":${savedPins["proj"] ?: true}},{"id":"other","name":"Other Project","roots":["/fixture/other"],"updated_at":2}]}"""
                 else
                     """{"conversations":[{"last_provider":"claude","id":"linked","title":"Seed chat","cwd":"/fixture/code","project_id":"proj","linked_providers":["codex","claude"],"updated":100}],"projects":[{"id":"proj","name":"Mock Project","roots":["/fixture/code"]}]}"""
             "/api/sessions/codex" ->
                 """{"sessions":[{"provider":"codex","id":"linked","title":"Seed chat","cwd":"/fixture/code","project_id":"proj","active_provider":"claude","linked_providers":["codex","claude"],"updated":100},{"provider":"codex","id":"helper","title":"Private helper","cwd":"/fixture/code"}],"projects":[{"id":"proj","name":"Mock Project","roots":["/fixture/code"]}]}"""
-            "/api/collaborations" ->
-                """[{"id":"team","helpers":[{"profile":{"provider":"codex"},"session_id":"helper"}]}]"""
+            "/api/orchestration/runs" ->
+                """[{"run":{"id":"run-team","team_id":"team"},"dispatches":[
+                    {"id":"dispatch","provider":"codex","worker_session_id":"helper"}
+                ]}]"""
+            "/api/orchestration/teams" -> """{"teams":[],"bindings":[]}"""
             "/api/activity" ->
                 if (scrollableProjects || longHistory && !expiredReply) """{"running":[],"attention":[]}"""
                 else {
                     val running = if (activeChats) {
                         """[{"provider":"claude","conversation_id":"linked","project_id":"proj","id":"known-run","title":"Seed chat"},{"provider":"codex","conversation_id":"new-chat","project_id":"proj","id":"new-run","title":"New running chat"}]"""
                     } else "[]"
-                    """{"attention":[{"provider":"codex","session_id":"linked","run_id":"old","unread_reply":"old"}],"running":$running}"""
+                    val attention = if (replyRead) "[]" else
+                        """[{"provider":"codex","session_id":"linked","run_id":"old","unread_reply":"old"}]"""
+                    """{"attention":$attention,"running":$running,"title_revision":$titleRevision}"""
                 }
             "/api/runs/old" ->
                 if (expiredReply) """{"error":"任务已经结束或不存在"}"""

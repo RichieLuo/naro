@@ -224,17 +224,22 @@ pub fn worker_tool_definitions() -> Value {
 }
 
 pub fn tool_definitions_for(role: ToolRole) -> Value {
-    match role {
-        ToolRole::Browser => Value::Array(crate::browser_bridge::definitions()),
-        ToolRole::ConversationReferences => json!([crate::service::references::tool_definition()]),
-        ToolRole::BrowserAndConversationReferences => {
-            let mut tools = crate::browser_bridge::definitions();
-            tools.push(crate::service::references::tool_definition());
-            Value::Array(tools)
+    let mut definitions = match role {
+        ToolRole::Browser | ToolRole::BrowserAndConversationReferences => {
+            Value::Array(crate::browser_bridge::definitions())
         }
-        ToolRole::Coordinator => coordinator_tool_definitions(),
+        ToolRole::ConversationReferences => Value::Array(Vec::new()),
+        ToolRole::Coordinator | ToolRole::CoordinatorAndConversationReferences => {
+            coordinator_tool_definitions()
+        }
         ToolRole::Worker => worker_tool_definitions(),
+    };
+    if role.has_conversation_references()
+        && let Some(tools) = definitions.as_array_mut()
+    {
+        tools.push(crate::service::references::tool_definition());
     }
+    definitions
 }
 
 pub fn is_allowed_tool(role: ToolRole, name: &str) -> bool {
@@ -246,7 +251,7 @@ pub fn is_allowed_tool(role: ToolRole, name: &str) -> bool {
             crate::browser_bridge::operation(name).is_some()
         }
         ToolRole::ConversationReferences => false,
-        ToolRole::Coordinator => matches!(
+        ToolRole::Coordinator | ToolRole::CoordinatorAndConversationReferences => matches!(
             name,
             "naro_worker_start"
                 | "naro_worker_send"

@@ -654,6 +654,9 @@ impl Desktop {
             }
             render_member_run_footer(ui, member, snapshot);
         }
+        if reference_to_open.is_some() {
+            self.view.reference_to_open = reference_to_open;
+        }
         selected_agent
     }
 
@@ -1571,6 +1574,830 @@ fn render_model_change(
     ui.add_space(5.);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MasterInstructionKind {
+    Dispatch,
+    Rework,
+    Message,
+    Answer,
+}
+
+impl MasterInstructionKind {
+    fn label_and_color(self, palette: Palette) -> (&'static str, Color32) {
+        match self {
+            Self::Dispatch => ("Master 派发任务", palette.accent),
+            Self::Rework => ("Master 打回返工", palette.approval),
+            Self::Message => ("Master 追加指令", palette.accent),
+            Self::Answer => ("Master 回复提问", palette.accent),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct MasterInstruction<'a> {
+    kind: MasterInstructionKind,
+    title: Option<&'a str>,
+    body: &'a str,
+}
+
+fn parse_master_instruction(role: Role, text: &str) -> Option<MasterInstruction<'_>> {
+    if role != Role::User {
+        return None;
+    }
+    let text = text.trim();
+    let (marker, rest) = text.split_once('\n').unwrap_or((text, ""));
+    let (kind, footer) = match marker.trim_end() {
+        "[Naro Dispatched Worker]" => {
+            let mut rest = rest;
+            let mut title = None;
+            while !rest.is_empty() {
+                let (line, remaining) = rest.split_once('\n').unwrap_or((rest, ""));
+                rest = remaining;
+                let line = line.trim_end();
+                if line == "=== TASK ===" {
+                    break;
+                }
+                if title.is_none()
+                    && let Some(task) = line.strip_prefix("- Task: ")
+                {
+                    let task = task
+                        .strip_suffix("`)")
+                        .and_then(|task| task.rsplit_once(" (`"))
+                        .map_or(task, |(title, _)| title)
+                        .trim();
+                    title = Some(task).filter(|title| !title.is_empty());
+                }
+            }
+            return Some(MasterInstruction {
+                kind: MasterInstructionKind::Dispatch,
+                title,
+                body: rest.trim(),
+            });
+        }
+        "[Master 返工要求]" => (
+            MasterInstructionKind::Rework,
+            "请按上述要求修改，完成后重新调用 naro_worker_done 汇报。",
+        ),
+        "[Coordinator Message]" => (
+            MasterInstructionKind::Message,
+            "When finished, report via `naro_worker_done`.",
+        ),
+        "[Coordinator Answer to your question]" => (
+            MasterInstructionKind::Answer,
+            "Continue your task and report via `naro_worker_done` when finished.",
+        ),
+        _ => return None,
+    };
+    let rest = rest.trim();
+    let (body, last_line) = rest.rsplit_once('\n').unwrap_or(("", rest));
+    Some(MasterInstruction {
+        kind,
+        title: None,
+        body: if last_line == footer {
+            body.trim_end()
+        } else {
+            rest
+        },
+    })
+}
+
+fn render_master_instruction(ui: &mut Ui, instruction: &MasterInstruction<'_>) {
+    let palette = Palette::of(ui);
+    let language = Language::in_ui(ui);
+    let (label, color) = instruction.kind.label_and_color(palette);
+    egui::Frame::new()
+        .fill(palette.soft)
+        .stroke(Stroke::new(1., palette.line))
+        .corner_radius(10)
+        .inner_margin(Margin::symmetric(12, 9))
+        .show(ui, |ui| {
+            ui.take_available_width();
+            ui.spacing_mut().item_spacing.y = 4.;
+            ui.label(
+                RichText::new(language.text("Master → 成员"))
+                    .size(12.)
+                    .strong()
+                    .color(palette.muted),
+            );
+            if let Some(title) = instruction.title {
+                ui.add(
+                    Label::new(RichText::new(title).size(13.).strong().color(palette.ink)).wrap(),
+                );
+            }
+            let summary = |ui: &mut Ui| {
+                super::teams::status_pill(
+                    ui,
+                    language.text(label),
+                    color.gamma_multiply(0.13),
+                    color,
+                )
+            };
+            let Some(preview) = instruction.body.lines().next() else {
+                summary(ui);
+                return;
+            };
+            let id = ui.make_persistent_id("master instruction");
+            let mut clicked = false;
+            let mut header = egui::collapsing_header::CollapsingState::load_with_default_open(
+                ui.ctx(),
+                id,
+                false,
+            )
+            .show_header(ui, |ui| {
+                let row = ui.horizontal(summary).response;
+                clicked = ui
+                    .interact(row.rect, id.with("summary"), egui::Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked();
+            });
+            if clicked {
+                header.toggle();
+            }
+            let expanded = header.is_open();
+            let _ = header.body_unindented(|ui| {
+                ui.add(
+                    Label::new(RichText::new(instruction.body).size(12.).color(palette.ink))
+                        .wrap()
+                        .selectable(true),
+                );
+            });
+            if !expanded {
+                ui.add(
+                    Label::new(RichText::new(preview).size(12.).color(palette.muted)).truncate(),
+                );
+            }
+        });
+}
+
+#[cfg(test)]
+mod master_instruction_tests {
+    use super::*;
+    use crate::engine::Message;
+    use crate::orchestration::prompts::worker_preamble;
+
+    fn dispatch(task_id: &str, body: &str) -> String {
+        let preamble = worker_preamble(task_id, "disp_test", "修复桌面（第二轮）", None, None);
+        format!("{preamble}\n\n=== 角色设定 ===\n角色内部约束\n\n=== TASK ===\n{body}")
+    }
+
+    #[test]
+    fn parses_dispatch_and_keeps_the_original_task_locatable() {
+        let text = dispatch("task_123", "修复消息布局\n运行测试\n").replace('\n', "\r\n");
+        assert_eq!(
+            parse_master_instruction(Role::User, &text),
+            Some(MasterInstruction {
+                kind: MasterInstructionKind::Dispatch,
+                title: Some("修复桌面（第二轮）"),
+                body: "修复消息布局\r\n运行测试",
+            }),
+        );
+        let transcript = [
+            Message::new(Role::User, dispatch("task_456", "另一轮任务")),
+            Message::new(Role::User, text),
+        ];
+        assert_eq!(
+            find_task_message_index(&transcript, "task_123", "修复桌面（第二轮）"),
+            Some(1),
+        );
+    }
+
+    #[test]
+    fn parses_master_rework() {
+        let text = "[Master 返工要求]\n补测窄窗口。\n\n请按上述要求修改，完成后重新调用 naro_worker_done 汇报。\n";
+        assert_eq!(
+            parse_master_instruction(Role::User, text),
+            Some(MasterInstruction {
+                kind: MasterInstructionKind::Rework,
+                title: None,
+                body: "补测窄窗口。",
+            }),
+        );
+    }
+
+    #[test]
+    fn parses_coordinator_message_and_only_removes_the_final_footer() {
+        let text = "[Coordinator Message]\nWhen finished, report via `naro_worker_done`.\n保留上一行引用。\n\nWhen finished, report via `naro_worker_done`.";
+        assert_eq!(
+            parse_master_instruction(Role::User, text),
+            Some(MasterInstruction {
+                kind: MasterInstructionKind::Message,
+                title: None,
+                body: "When finished, report via `naro_worker_done`.\n保留上一行引用。",
+            }),
+        );
+        assert!(parse_master_instruction(Role::Assistant, text).is_none());
+        assert!(parse_master_instruction(Role::User, &format!("引用：{text}")).is_none());
+    }
+
+    #[test]
+    fn parses_coordinator_answer() {
+        let text = "[Coordinator Answer to your question]\n可以复用现有组件。\n\nContinue your task and report via `naro_worker_done` when finished.";
+        assert_eq!(
+            parse_master_instruction(Role::User, text),
+            Some(MasterInstruction {
+                kind: MasterInstructionKind::Answer,
+                title: None,
+                body: "可以复用现有组件。",
+            }),
+        );
+    }
+
+    #[test]
+    fn master_instruction_card_expands_without_revealing_the_protocol() {
+        let ctx = egui::Context::default();
+        setup(&ctx);
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let text = dispatch("task_123", "首行摘要\n完整任务说明");
+        let draw = |events| {
+            ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        render_prompt_with_delivery(ui, &text, None);
+                        render_prompt(ui, "用户直接输入");
+                    });
+                },
+            )
+            .shapes
+            .into_iter()
+            .filter_map(|shape| match shape.shape {
+                egui::Shape::Text(text) => Some((text.galley.text().to_owned(), text.pos)),
+                _ => None,
+            })
+            .collect::<HashMap<_, _>>()
+        };
+        let compact = draw(Vec::new());
+        assert!(compact.contains_key("修复桌面（第二轮）"));
+        assert!(compact.contains_key("首行摘要"));
+        assert!(!compact.contains_key("完整任务说明"));
+        assert!(compact["Master → 成员"].x < compact["用户直接输入"].x);
+        let pos = compact["Master 派发任务"] + vec2(2., 3.);
+        let click = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(vec![egui::Event::PointerMoved(pos), click(true)]);
+        draw(vec![click(false)]);
+        let expanded = draw(Vec::new());
+        assert!(expanded.contains_key("首行摘要\n完整任务说明"));
+        for marker in [
+            "[Naro Dispatched Worker]",
+            "task_123",
+            "Dispatch ID",
+            "Workspace",
+            "Worker Protocol",
+            "After Calling",
+            "角色内部约束",
+            "=== TASK ===",
+        ] {
+            assert!(
+                !expanded.keys().any(|text| text.contains(marker)),
+                "{marker}"
+            );
+        }
+    }
+}
+
+const WORKER_WAKE_MARKER: &str = "[Naro Orchestration Wake — Incoming Worker Updates]";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerWakeKind {
+    Completed,
+    Failed,
+    Question,
+    Escalation,
+    PlanRejected,
+    Intervention,
+    Timeout,
+    Update,
+}
+
+impl WorkerWakeKind {
+    fn label_and_color(self, palette: Palette) -> (&'static str, Color32) {
+        match self {
+            Self::Completed => ("已完成", palette.online),
+            Self::Failed => ("执行失败", palette.danger),
+            Self::Question => ("成员提问", palette.approval),
+            Self::Escalation => ("异常上报", palette.warn),
+            Self::PlanRejected => ("方案驳回", palette.warn),
+            Self::Intervention => ("用户插话", palette.accent),
+            Self::Timeout => ("超时提醒", palette.warn),
+            Self::Update => ("成员动态", palette.muted),
+        }
+    }
+}
+
+struct WorkerWakeItem {
+    kind: WorkerWakeKind,
+    title: String,
+    member: Option<String>,
+    body: String,
+    files: Vec<String>,
+    branch: Option<String>,
+}
+
+#[derive(Default)]
+struct WorkerWakeReport {
+    items: Vec<WorkerWakeItem>,
+    ready: Vec<String>,
+}
+
+fn wake_plain_text(text: &str) -> String {
+    use pulldown_cmark::{Event, Parser};
+    let text = text.trim();
+    let mut plain = String::new();
+    for event in Parser::new(text) {
+        match event {
+            Event::Text(text) | Event::Code(text) => plain.push_str(&text),
+            Event::SoftBreak | Event::HardBreak => plain.push(' '),
+            _ => {}
+        }
+    }
+    plain
+}
+
+fn wake_item_header(line: &str) -> Option<WorkerWakeItem> {
+    let (kind, subject) = line.strip_prefix("### [")?.split_once("] ")?;
+    let (subject, _) = subject.strip_suffix("`)")?.rsplit_once(" (`")?;
+    let kind = match kind.split(" (").next()? {
+        "WORKER DONE" if subject.starts_with("Failed:") => WorkerWakeKind::Failed,
+        "WORKER DONE" => WorkerWakeKind::Completed,
+        "WORKER QUESTION" => WorkerWakeKind::Question,
+        "WORKER ESCALATION" if subject.starts_with("Worker exited with error:") => {
+            WorkerWakeKind::Failed
+        }
+        "WORKER ESCALATION" => WorkerWakeKind::Escalation,
+        "PLAN REJECTED" => WorkerWakeKind::PlanRejected,
+        "USER INTERVENTION" => WorkerWakeKind::Intervention,
+        "WATCHDOG ALERT" => WorkerWakeKind::Timeout,
+        _ => WorkerWakeKind::Update,
+    };
+    let title = [
+        "Completed:",
+        "Failed:",
+        "Question from ",
+        "Worker exited with error:",
+        "用户插话更新：",
+        "静默巡检提醒：",
+    ]
+    .iter()
+    .find_map(|prefix| subject.strip_prefix(prefix))
+    .or_else(|| {
+        subject
+            .strip_prefix("Blocked (")?
+            .rsplit_once("):")
+            .map(|(title, _)| title)
+    })
+    .unwrap_or(subject);
+    Some(WorkerWakeItem {
+        kind,
+        title: wake_plain_text(title),
+        member: None,
+        body: String::new(),
+        files: Vec::new(),
+        branch: None,
+    })
+}
+
+fn wake_member_name(text: &str) -> Option<String> {
+    let name = text
+        .rsplit_once(" (`")
+        .map_or(text, |(name, _)| name)
+        .trim();
+    if name.is_empty()
+        || name == "unknown member"
+        || name.starts_with("dispatch:")
+        || name.starts_with("member_")
+        || name.starts_with("disp_")
+    {
+        return None;
+    }
+    Some(wake_plain_text(name))
+}
+
+fn parse_worker_wake(role: Role, text: &str) -> Option<WorkerWakeReport> {
+    if role != Role::User {
+        return None;
+    }
+    let content = text.strip_prefix(WORKER_WAKE_MARKER)?;
+    let mut report = WorkerWakeReport::default();
+    let mut in_ready_tasks = false;
+    let mut reading_files = false;
+    let mut fence = None;
+    for raw in content.lines() {
+        let line = raw.trim();
+        if let Some(delimiter) = fence {
+            if line.starts_with(delimiter) {
+                fence = None;
+            } else if let Some(item) = report.items.last_mut() {
+                item.body.push_str(raw);
+                item.body.push('\n');
+            }
+            continue;
+        }
+        if line.starts_with("Still running (")
+            || line.starts_with("Handle any questions/unblocked tasks above,")
+            || line.starts_with("All dispatched workers have now settled.")
+        {
+            break;
+        }
+        if let Some(item) = wake_item_header(line) {
+            report.items.push(item);
+            in_ready_tasks = false;
+            reading_files = false;
+            continue;
+        }
+        if line == "### Unblocked Ready DAG Tasks" {
+            in_ready_tasks = true;
+            continue;
+        }
+        if in_ready_tasks {
+            if let Some((_, title)) = line
+                .strip_prefix("- `task_")
+                .and_then(|line| line.split_once("`:"))
+            {
+                report.ready.push(wake_plain_text(title));
+            }
+            continue;
+        }
+
+        let Some(item) = report.items.last_mut() else {
+            continue;
+        };
+        if let Some(delimiter) = ["```", "~~~"]
+            .into_iter()
+            .find(|prefix| line.starts_with(prefix))
+        {
+            fence = Some(delimiter);
+            continue;
+        }
+        let bullet = line.strip_prefix("- ").or_else(|| line.strip_prefix("* "));
+        if reading_files && !line.is_empty() {
+            if let Some(path) = bullet
+                .map(|path| path.trim().trim_matches('`'))
+                .filter(|path| path.contains('/') || path.contains('.'))
+            {
+                if !item.files.iter().any(|file| file == path) {
+                    item.files.push(path.to_owned());
+                }
+                continue;
+            }
+            reading_files = false;
+        }
+        let field = bullet.unwrap_or(line);
+        if let Some((key, value)) = field.split_once([':', '：']) {
+            let value = value.trim().trim_start_matches("**").trim();
+            match key.trim().trim_matches('*').to_ascii_lowercase().as_str() {
+                "成员" => {
+                    if item.member.is_none() {
+                        item.member = wake_member_name(value);
+                    }
+                    continue;
+                }
+                "改动文件" | "files modified" | "worktree changed files" => {
+                    reading_files = value.is_empty();
+                    for path in value.split(',').map(|path| path.trim().trim_matches('`')) {
+                        if !path.is_empty() && !item.files.iter().any(|file| file == path) {
+                            item.files.push(path.to_owned());
+                        }
+                    }
+                    continue;
+                }
+                "worktree 分支" | "worktree branch" => {
+                    item.branch = Some(value.trim_matches('`').to_owned());
+                    continue;
+                }
+                "message_id" | "dispatch id" | "dispatch_id" => continue,
+                "status" if item.kind == WorkerWakeKind::Failed => continue,
+                _ => {}
+            }
+        }
+        if item.kind == WorkerWakeKind::Timeout && line.starts_with("请调用 `naro_member_inspect`")
+        {
+            continue;
+        }
+        if let Some((prefix, rest)) = line.split_once("（member_id:")
+            && let Some((_, suffix)) = rest.split_once('）')
+        {
+            if item.member.is_none() {
+                item.member = prefix
+                    .strip_prefix("成员「")
+                    .and_then(|name| name.strip_suffix('」'))
+                    .and_then(wake_member_name);
+            }
+            let prefix = if item.member.is_some() {
+                prefix
+            } else {
+                "成员"
+            };
+            item.body
+                .push_str(&wake_plain_text(&format!("{prefix}{suffix}")));
+        } else if let Some(bullet) = bullet {
+            item.body.push_str("• ");
+            item.body.push_str(&wake_plain_text(bullet));
+        } else {
+            item.body.push_str(&wake_plain_text(line));
+        }
+        item.body.push('\n');
+    }
+    for item in &mut report.items {
+        item.body = item.body.trim_matches('\n').to_owned();
+    }
+    Some(report)
+}
+
+fn render_worker_wake(ui: &mut Ui, report: &WorkerWakeReport) {
+    let palette = Palette::of(ui);
+    let language = Language::in_ui(ui);
+    egui::Frame::new()
+        .fill(palette.soft)
+        .stroke(Stroke::new(1., palette.line))
+        .corner_radius(10)
+        .inner_margin(Margin::symmetric(12, 9))
+        .show(ui, |ui| {
+            ui.take_available_width();
+            ui.spacing_mut().item_spacing.y = 4.;
+            ui.label(
+                RichText::new(language.text("成员汇报 → Master"))
+                    .size(12.)
+                    .strong()
+                    .color(palette.muted),
+            );
+            for (index, item) in report.items.iter().enumerate() {
+                if index > 0 {
+                    ui.separator();
+                }
+                let id = ui.make_persistent_id(("worker wake report", index));
+                let mut clicked = false;
+                let mut header = egui::collapsing_header::CollapsingState::load_with_default_open(
+                    ui.ctx(),
+                    id,
+                    false,
+                )
+                .show_header(ui, |ui| {
+                    let member = item
+                        .member
+                        .as_deref()
+                        .unwrap_or_else(|| language.text("成员"));
+                    let (status, color) = item.kind.label_and_color(palette);
+                    let text = if matches!(
+                        item.kind,
+                        WorkerWakeKind::Completed | WorkerWakeKind::Failed
+                    ) || !item.files.is_empty()
+                    {
+                        language.format(
+                            "已更改 {count} 个文件",
+                            &[("count", &item.files.len().to_string())],
+                        )
+                    } else {
+                        String::new()
+                    };
+                    let row = ui
+                        .horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(member).strong().size(12.).color(palette.ink));
+                            super::teams::status_pill(
+                                ui,
+                                language.text(status),
+                                color.gamma_multiply(0.13),
+                                color,
+                            );
+                            if !text.is_empty() {
+                                ui.label(RichText::new(text).size(11.).color(palette.muted));
+                            }
+                        })
+                        .response;
+                    clicked = ui
+                        .interact(row.rect, id.with("summary"), egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked();
+                });
+                if clicked {
+                    header.toggle();
+                }
+                let expanded = header.is_open();
+                let _ = header.body_unindented(|ui| {
+                    if !item.title.is_empty() {
+                        ui.add(
+                            Label::new(
+                                RichText::new(&item.title)
+                                    .size(13.)
+                                    .strong()
+                                    .color(palette.ink),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    if !item.body.is_empty() {
+                        ui.add(
+                            Label::new(RichText::new(&item.body).size(12.).color(palette.ink))
+                                .wrap()
+                                .selectable(true),
+                        );
+                    }
+                    if let Some(branch) = &item.branch {
+                        let label =
+                            language.format("Worktree 分支：{branch}", &[("branch", branch)]);
+                        ui.add(
+                            Label::new(RichText::new(label).size(11.).color(palette.muted)).wrap(),
+                        );
+                    }
+                    if !item.files.is_empty() {
+                        ui.label(
+                            RichText::new(language.text("改动文件"))
+                                .size(12.)
+                                .strong()
+                                .color(palette.ink),
+                        );
+                        for path in &item.files {
+                            ui.add(
+                                Label::new(
+                                    RichText::new(path).monospace().size(11.).color(palette.ink),
+                                )
+                                .wrap()
+                                .selectable(true),
+                            );
+                        }
+                    }
+                });
+                if !expanded {
+                    if !item.title.is_empty() {
+                        ui.add(
+                            Label::new(
+                                RichText::new(&item.title)
+                                    .size(13.)
+                                    .strong()
+                                    .color(palette.ink),
+                            )
+                            .truncate(),
+                        );
+                    }
+                    if let Some(summary) = item.body.lines().find(|line| !line.trim().is_empty()) {
+                        ui.add(
+                            Label::new(RichText::new(summary).size(12.).color(palette.muted))
+                                .truncate(),
+                        );
+                    }
+                }
+            }
+            if !report.ready.is_empty() {
+                let label =
+                    language.format("已解锁：{tasks}", &[("tasks", &report.ready.join("、"))]);
+                ui.add(Label::new(RichText::new(label).size(11.).color(palette.muted)).wrap());
+            }
+        });
+}
+
+#[cfg(test)]
+mod worker_wake_tests {
+    use super::*;
+
+    #[test]
+    fn worker_wake_renders_compact_then_reveals_delivery() {
+        let ctx = egui::Context::default();
+        setup(&ctx);
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let text = format!(
+            "{WORKER_WAKE_MARKER}\n\n### [WORKER DONE] Completed: 布局修复 (`dispatch:disp_fe`)\n- 成员: 前端开发 (`member_fe`)\n首行摘要\n完整验证结果\n\nFiles modified: src/front.rs"
+        );
+        let draw = |events| {
+            ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| render_prompt(ui, &text));
+                },
+            )
+        };
+        let visible_text = |output: &egui::FullOutput| -> Vec<(String, egui::Pos2)> {
+            output
+                .shapes
+                .iter()
+                .filter_map(|shape| {
+                    if let egui::Shape::Text(text) = &shape.shape {
+                        Some((text.galley.text().to_owned(), text.pos + vec2(2., 3.)))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        let compact = visible_text(&draw(Vec::new()));
+        let header = compact
+            .iter()
+            .find(|(text, _)| text == "前端开发")
+            .unwrap()
+            .1;
+        assert!(compact.iter().any(|(text, _)| text == "成员汇报 → Master"));
+        assert!(compact.iter().any(|(text, _)| text == "首行摘要"));
+        assert!(
+            !compact
+                .iter()
+                .any(|(text, _)| text.contains("src/front.rs"))
+        );
+        let click = |pressed| egui::Event::PointerButton {
+            pos: header,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(vec![egui::Event::PointerMoved(header), click(true)]);
+        draw(vec![click(false)]);
+        let expanded = visible_text(&draw(Vec::new()));
+        assert!(
+            expanded
+                .iter()
+                .any(|(text, _)| text.contains("完整验证结果"))
+        );
+        assert!(expanded.iter().any(|(text, _)| text == "src/front.rs"));
+        assert!(
+            !expanded
+                .iter()
+                .any(|(text, _)| text.contains("dispatch:") || text.contains("Files modified:"))
+        );
+    }
+
+    #[test]
+    fn parses_worker_updates_without_prompt_metadata() {
+        let text = format!(
+            "{WORKER_WAKE_MARKER}\n\n{}",
+            r#"### [WORKER DONE] Completed: **布局修复** (`dispatch:disp_fe`)
+- 成员: 前端开发 (`member_fe`)
+- 改动文件: `src/front.rs`, Cargo.toml
+修复 [组织图](https://example.test/) 的布局。
+
+### 验证结果
+- **回归通过**
+
+Files modified: src/front.rs
+Worktree changed files: Cargo.toml, src/extra.rs
+Worktree branch: `work/frontend`
+
+### [WORKER QUESTION (reply with naro_reply)] Question from 任务 B (`dispatch:disp_be`)
+- message_id: `msg_test`
+- 成员: 后端开发 (`member_be`)
+是否保留旧数据？
+
+### Unblocked Ready DAG Tasks
+- `task_review`: 联调验收
+
+Still running (1): 修复 [running]
+Handle any questions/unblocked tasks above, then end your turn; Naro will wake you when remaining workers finish."#
+        );
+        let report = parse_worker_wake(Role::User, &text).unwrap();
+        assert_eq!(report.items.len(), 2);
+        let done = &report.items[0];
+        assert_eq!(done.kind, WorkerWakeKind::Completed);
+        assert_eq!(done.member.as_deref(), Some("前端开发"));
+        assert_eq!(done.title, "布局修复");
+        assert_eq!(done.body, "修复 组织图 的布局。\n\n验证结果\n• 回归通过");
+        assert_eq!(done.files, ["src/front.rs", "Cargo.toml", "src/extra.rs"]);
+        assert_eq!(done.branch.as_deref(), Some("work/frontend"));
+        let question = &report.items[1];
+        assert_eq!(question.kind, WorkerWakeKind::Question);
+        assert_eq!(question.member.as_deref(), Some("后端开发"));
+        assert_eq!(question.title, "任务 B");
+        assert_eq!(question.body, "是否保留旧数据？");
+        assert_eq!(report.ready, ["联调验收"]);
+        assert!(parse_worker_wake(Role::Assistant, &text).is_none());
+        assert!(parse_worker_wake(Role::User, &format!("引用：{text}")).is_none());
+    }
+
+    #[test]
+    fn parses_failures_and_legacy_watchdog_messages() {
+        let text = format!(
+            "{WORKER_WAKE_MARKER}\n\n{}",
+            r#"### [WORKER DONE] Failed: 后端联调 (`dispatch:disp_old`)
+- 成员: member_old (`member_old`)
+超出时间限制。
+
+### [WATCHDOG ALERT (member silent — inspect with naro_member_inspect, then nudge/stop or inform the user)] 静默巡检提醒：同步任务 (`user`)
+成员「测试角色」（member_id: `member_qa`，dispatch_id: `disp_qa`）已静默约 120 秒。
+最近进展：验证构建
+
+请调用 `naro_member_inspect` 查看该成员的会话与改动详情。
+
+All dispatched workers have now settled. Synthesize outcomes, evidence, modified files, and any blockers concisely for the user."#
+        );
+        let report = parse_worker_wake(Role::User, &text).unwrap();
+        assert_eq!(report.items[0].kind, WorkerWakeKind::Failed);
+        assert_eq!(report.items[0].title, "后端联调");
+        assert!(report.items[0].member.is_none());
+        assert_eq!(report.items[1].kind, WorkerWakeKind::Timeout);
+        assert_eq!(report.items[1].member.as_deref(), Some("测试角色"));
+        assert_eq!(
+            report.items[1].body,
+            "成员「测试角色」已静默约 120 秒。\n最近进展：验证构建"
+        );
+    }
+}
+
 pub(super) fn render_prompt(ui: &mut Ui, text: &str) {
     render_prompt_with_delivery(ui, text, None);
 }
@@ -1598,6 +2425,14 @@ pub(super) fn render_prompt_with_delivery(
     text: &str,
     status: Option<PromptDelivery<'_>>,
 ) -> PromptDeliveryAction {
+    if let Some(instruction) = parse_master_instruction(Role::User, text) {
+        render_master_instruction(ui, &instruction);
+        return PromptDeliveryAction::None;
+    }
+    if let Some(report) = parse_worker_wake(Role::User, text) {
+        render_worker_wake(ui, &report);
+        return PromptDeliveryAction::None;
+    }
     let palette = Palette::of(ui);
     let language = Language::in_ui(ui);
     let display = text.trim_end();
@@ -3576,6 +4411,7 @@ mod routing_flow_tests {
     fn run_activity_truncates_to_one_line_and_places_elapsed_on_second_line() {
         let ctx = egui::Context::default();
         let long_activity = "Antigravity · curl.exe -sSL --max-time 10 \"https://raw.githubusercontent.com/lobehub/lobe-icons/master/packages/static-png/light/antigravity.png\"\nsecond line detail";
+        let mut container = Rect::NOTHING;
         let output = ctx.run(
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(420., 240.))),
@@ -3583,16 +4419,20 @@ mod routing_flow_tests {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    ui.set_max_width(360.);
-                    let palette = Palette::of(ui);
-                    render_run_activity(
-                        ui,
-                        Language::Chinese,
-                        palette,
-                        true,
-                        Some(long_activity),
-                        Some(287_000),
-                    );
+                    // CentralPanel already reserves the full frame. Bound the child instead.
+                    ui.scope(|ui| {
+                        ui.set_max_width(360.);
+                        container = ui.max_rect();
+                        let palette = Palette::of(ui);
+                        render_run_activity(
+                            ui,
+                            Language::Chinese,
+                            palette,
+                            true,
+                            Some(long_activity),
+                            Some(287_000),
+                        );
+                    });
                 });
             },
         );
@@ -3617,10 +4457,11 @@ mod routing_flow_tests {
             1,
             "activity text must stay on a single line without wrapping"
         );
+        assert!(activity_galley.elided);
         assert!(
-            activity_galley.size().x <= 360.,
-            "truncated activity width {} should stay within container width",
-            activity_galley.size().x
+            activity_pos.x + activity_galley.size().x <= container.right(),
+            "truncated activity at {activity_pos:?} with width {} should stay within {container:?}",
+            activity_galley.size().x,
         );
         assert_eq!(elapsed_galley.rows.len(), 1);
         assert!(

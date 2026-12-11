@@ -229,7 +229,10 @@ private val welcomeGreetings = listOf(
     "把没做完的接着做吧。",
 )
 
-internal class ChatState(val api: NaroApi, val context: Context, target: ConversationTarget?) {
+internal class ChatState(
+    val api: NaroApi, val context: Context, target: ConversationTarget?, val teams: SmartTeamStore = SmartTeamStore(api),
+    val teamMember: Boolean = false,
+) {
     private val prefs = context.getSharedPreferences("naro-chat", Context.MODE_PRIVATE)
     var welcomeGreeting = welcomeGreetings.first()
         private set
@@ -263,7 +266,73 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
     var setupFiles by mutableStateOf(emptyList<String>())
     var setupAgent by mutableStateOf("")
     var worktree by mutableStateOf("")
-    var helpers by mutableStateOf<JSONObject?>(null)
+    var selectedTeamId by mutableStateOf<String?>(null)
+        private set
+    private val teamTabKey get() = id.ifEmpty { localId }
+    var showTeamOrg: Boolean
+        get() = teams.orgTabs[teamTabKey] == true
+        set(value) { teams.orgTabs[teamTabKey] = value }
+    private var memberDefaults by mutableStateOf<ModelSelection?>(null)
+    val hasMemberOverrides get() = memberDefaults?.let {
+        model != it.model || pendingEfforts[provider to model].orEmpty() != it.effort ||
+            permission != it.permission || fast != it.fast
+    } == true
+
+    fun resetMemberOptions() {
+        val defaults = memberDefaults ?: return
+        model = defaults.model
+        pendingEfforts[provider to model] = defaults.effort
+        permission = defaults.permission
+        fast = defaults.fast
+    }
+    val effectiveTeamId: String?
+        get() = if (teamMember || teams.denied) null else selectedTeamId ?: teams.teamId(baseProvider, id, run)
+    private var teamDraftDefaults: ModelSelection? = null
+    private data class ModelSelection(
+        val provider: String, val model: String, val effort: String, val permission: String, val fast: Boolean?,
+    )
+
+    fun chooseTeam(preset: TeamPreset?) {
+        if (selectedTeamId == preset?.id) return
+        val selection = if (preset == null) teamDraftDefaults else {
+            val master = preset.master ?: return
+            if (teamDraftDefaults == null)
+                teamDraftDefaults = ModelSelection(provider, model, effort, permission, fast)
+            ModelSelection(master.provider, master.model, master.effort, master.permission, master.fast)
+        }
+        selectedTeamId = preset?.id
+        if (preset == null) teamDraftDefaults = null
+        if (selection != null) {
+            if (selection.provider != provider) applyProvider(selection.provider)
+            model = selection.model
+            pendingEfforts[provider to model] = selection.effort
+            permission = selection.permission
+            permissionReady = preset != null
+            fast = selection.fast
+            needsModelReselect = ""
+        }
+    }
+
+    fun prepareTeamMember(dispatch: TeamDispatch) {
+        if (memberDefaults == null) {
+            memberDefaults = ModelSelection(provider, dispatch.model, dispatch.effort, dispatch.permission, null)
+            resetMemberOptions()
+        }
+        if (id.isBlank() && dispatch.sessionId.isNotBlank()) id = dispatch.sessionId
+        if (dispatch.live && dispatch.workerRunId.isNotBlank() && dispatch.workerRunId !in retiredRuns &&
+            run != dispatch.workerRunId) {
+            run = dispatch.workerRunId
+            historyBaseline = null
+        }
+    }
+
+    fun teamMemberOptions() = chatJson(
+        "model" to selectedModel.ifBlank { null },
+        "reasoning_effort" to effort.ifBlank { null },
+        "permission_mode" to permission.ifBlank { null },
+        "fast_mode" to fast,
+    )
+
     var session by mutableStateOf<JSONObject?>(null)
     var history by mutableStateOf<JSONObject?>(null)
     private val unsentFollowUps = linkedMapOf<Pair<String, String>, JSONObject>()
@@ -406,7 +475,7 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
 
     fun chooseEffort(value: String) {
         pendingEfforts[provider to selectedModel] = value
-        writeEffort(provider, selectedModel, value)
+        if (!teamMember) writeEffort(provider, selectedModel, value)
         saveModel(saveEffort = true)
     }
 
@@ -440,7 +509,6 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
 
     fun destination(path: String, projectId: String) {
         if (path != cwd) {
-            helpers = null
             setupDirectories = emptyList()
             setupFiles = emptyList()
             worktree = ""
@@ -480,7 +548,6 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
 
     private fun applyProvider(value: String) {
         provider = value
-        helpers = null
         if (fresh) baseProvider = value
         permissionReady = false
         permission = ""
@@ -498,10 +565,10 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
             val value = api.chatModelCatalog(key, refresh = true)
             catalogs[key] = value
             if (provider != key) return
-            if (fresh && model.isNotEmpty() && NewSessionDefaults.load(context, api).configs[key]?.model == model) {
+            if (fresh && effectiveTeamId == null && model.isNotEmpty() && NewSessionDefaults.load(context, api).configs[key]?.model == model) {
                 needsModelReselect = model.takeUnless { id -> models.any { it.s("id") == id } }.orEmpty()
             }
-            if (restore && model.isBlank() && (fresh || chosenProvider)) {
+            if (restore && effectiveTeamId == null && !teamMember && model.isBlank() && (fresh || chosenProvider)) {
                 val saved = prefs.getString("$scope.$key.model", null)
                 if (models.any { it.s("id") == saved }) {
                     model = saved.orEmpty()
@@ -522,6 +589,7 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
     }
 
     fun saveModel(saveEffort: Boolean = false) {
+        if (effectiveTeamId != null || teamMember) return
         val selected = selectedModel
         val modelKey = "$scope.$provider.model"
         val changedModel = prefs.getString(modelKey, null) != selected
@@ -545,6 +613,7 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
     }
 
     suspend fun loadPermission() {
+        if (selectedTeamId != null || teamMember) return
         val key = provider
         val location = permissionKey()
         permissionReady = false
@@ -554,7 +623,7 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
                     "/api/permissions/$key" +
                         (location?.let { "?${it.first}=${segmentChat(it.second)}" } ?: "")
                 )
-            if (key == provider && location == permissionKey()) {
+            if (key == provider && location == permissionKey() && selectedTeamId == null) {
                 permission = result.s("value")
                 permissionReady = true
             }
@@ -564,6 +633,11 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
     }
 
     suspend fun choosePermission(value: String) = action {
+        if (selectedTeamId != null || teamMember) {
+            permission = value
+            permissionReady = true
+            return@action
+        }
         val key = provider
         val where = permissionKey()
         val payload = chatJson("permission_mode" to value.ifBlank { null })
@@ -576,7 +650,7 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
     }
 
     private fun cacheFile(): File? {
-        if (id.isBlank()) return null
+        if (teamMember || id.isBlank()) return null
         val hash =
             MessageDigest.getInstance("SHA-256")
                 .digest("$scope\n$baseProvider\n$id".toByteArray())
@@ -642,7 +716,7 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
                 }
                 followActiveProvider(engine)
             }
-            if (permissionKey() != previousPermissionKey) {
+            if (!teamMember && permissionKey() != previousPermissionKey) {
                 permission = ""
                 permissionReady = false
             }
@@ -683,6 +757,7 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
                 }
             }
         } catch (e: Exception) {
+            if (teamMember) teams.handleFailure(e)
             readError = chatFailure(e)
             if (e is NaroHttpError && e.status in listOf(401, 404, 410)) {
                 history = null
@@ -911,6 +986,7 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
                         break
                     }
                     if (e.status in listOf(401, 403)) {
+                        if (teamMember) teams.handleFailure(e)
                         retiredRuns += runId
                         run = ""
                         notice = e.localizedMessage.orEmpty()
@@ -970,6 +1046,7 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
                 "permission_mode" to effectiveSendPermission(),
                 "collaboration_mode" to null,
             )
+        effectiveTeamId?.let { options.put("team_id", it) }
         val setup =
             chatJson(
                 "cwd" to cwd,
@@ -1022,10 +1099,14 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
                     !msg.draft.withdrawn && msg.draft.references.isEmpty()) "steer"
                 else "queue"
             body.put("mode", mode)
-            if (mode == "queue") body.put("options", msg.options)
+            if (mode == "queue") body.put("options", JSONObject(msg.options.toString()).apply { remove("team_id") })
         } else {
             for (values in listOf(msg.setup, msg.options)) values.keys().forEach { key ->
                 body.put(key, values.get(key))
+            }
+            msg.options.s("team_id").takeIf { it.isNotBlank() }?.let { teamId ->
+                body.put("orchestration", chatJson("enabled" to true, "team_id" to teamId))
+                if (id.isBlank()) body.put("routing_enabled", false)
             }
             if (id.isNotBlank()) {
                 body.put("conversation_id", id)
@@ -1049,6 +1130,8 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
             }
         val firstSend = id.isBlank()
         adoptFirstSession(result)
+        if (firstSend && id.isNotBlank() && teams.teamId(baseProvider, id) != msg.options.s("team_id"))
+            confirmTeamBinding(msg.options.s("team_id"))
         if (firstSend) {
             writeEffort(msg.engine, msg.options.s("model"), msg.options.s("reasoning_effort"))
             for ((selection, value) in pendingEfforts) {
@@ -1061,6 +1144,16 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
         RunNotifications.track(context, api, result, baseProvider)
     }
 
+    private fun confirmTeamBinding(teamId: String) {
+        if (id.isNotBlank() && teamId.isNotBlank()) {
+            teams.queueBinding(baseProvider, id, teamId)
+            if (selectedTeamId == teamId) {
+                selectedTeamId = null
+                teamDraftDefaults = null
+            }
+        }
+    }
+
     private fun adoptFirstSession(value: JSONObject) {
         if (id.isNotBlank()) return
         val previous = effortStoreKey()
@@ -1068,8 +1161,10 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
         value.s("project_id").takeIf { it.isNotBlank() }?.let { project = it }
         id = value.s("conversation_id").ifBlank { value.s("session_id") }
         if (id.isNotBlank()) {
+            if (teams.orgTabs.remove(localId) == true) showTeamOrg = true
             unboundDraft = null
             moveEfforts(previous)
+            selectedTeamId?.let(::confirmTeamBinding)
         }
     }
 
@@ -1168,6 +1263,7 @@ internal class ChatState(val api: NaroApi, val context: Context, target: Convers
             }
             val body = payload(msg, behavior)
             if (api.cacheScope != scope) return
+            check(!teams.denied || msg.options.s("team_id").isEmpty()) { "智能团队访问已撤销。" }
             val endpoint =
                 if (msg.runId.isEmpty()) "/api/runs"
                 else "/api/runs/${segmentChat(msg.runId)}/messages"

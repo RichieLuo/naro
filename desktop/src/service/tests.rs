@@ -393,6 +393,7 @@ pub(super) fn follow_up(id: &str, mode: SendMode) -> FollowUp {
         default_provider: None,
         default_options: None,
         origin_client_id: None,
+        user_intervention: false,
         error: None,
     }
 }
@@ -401,7 +402,7 @@ pub(super) fn test_run(cwd: PathBuf) -> Run {
     Run {
         workspace: workspace::Workspace::default(),
         helper_lease_id: None,
-        helper_run: false,
+        kind: RunKind::Interactive,
         orchestration_token: None,
         orchestrator: Default::default(),
         cwd,
@@ -420,6 +421,22 @@ pub(super) fn test_run(cwd: PathBuf) -> Run {
         }),
         cancel: AtomicBool::new(false),
         revision: watch::Sender::new(RunRevision::default()),
+    }
+}
+
+impl Service {
+    pub(crate) fn test_active_orchestration_worker(&self, cwd: PathBuf, conversation_id: &str) -> String {
+        let mut run = test_run(cwd);
+        run.kind = RunKind::OrchestrationWorker;
+        let run_id = uuid::Uuid::new_v4().to_string();
+        {
+            let mut state = run.edit(false);
+            state.info.run.id.clone_from(&run_id);
+            state.info.run.conversation_id = conversation_id.to_owned();
+            state.info.run.provider = Provider::Codex;
+        }
+        self.0.runs.lock().unwrap().insert(run_id.clone(), Arc::new(run));
+        run_id
     }
 }
 
@@ -488,6 +505,7 @@ fn conversation_attention_survives_restart_and_only_clears_observed_results() {
             None,
             None,
             None,
+            false,
         )
         .unwrap()
         .conversation;
@@ -1148,9 +1166,26 @@ fn wait_for_fixture_turn(run: &Arc<Run>, expect_approval: bool) {
 #[cfg(unix)]
 #[test]
 fn multi_engine_switch_queue_permissions_retry_dedup_and_restart_recovery() {
+    with_mock_multi_engine(
+        "service::tests::multi_engine_switch_queue_permissions_retry_dedup_and_restart_recovery",
+        run_multi_engine_acceptance,
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn orchestration_worker_persists_and_resumes_member_conversation() {
+    with_mock_multi_engine(
+        "service::tests::orchestration_worker_persists_and_resumes_member_conversation",
+        check_worker_conversation_reuse,
+    );
+}
+
+#[cfg(unix)]
+fn with_mock_multi_engine(test: &str, check: fn(&Path)) {
     const PROBE: &str = "NAROLINK_MULTI_ENGINE_TEST_ROOT";
     if let Ok(root) = std::env::var(PROBE) {
-        run_multi_engine_acceptance(Path::new(&root));
+        check(Path::new(&root));
         return;
     }
     let temp = tempfile::tempdir().unwrap();
@@ -1169,11 +1204,7 @@ fn multi_engine_switch_queue_permissions_retry_dedup_and_restart_recovery() {
         }
     }
     let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "service::tests::multi_engine_switch_queue_permissions_retry_dedup_and_restart_recovery",
-            "--nocapture",
-        ])
+        .args(["--exact", test, "--nocapture"])
         .env(PROBE, root)
         .env("HOME", root)
         .env("NAROLINK_STATE_DIR", root.join("state"))
@@ -1191,6 +1222,247 @@ fn multi_engine_switch_queue_permissions_retry_dedup_and_restart_recovery() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[cfg(unix)]
+fn check_worker_conversation_reuse(root: &Path) {
+    use crate::engine::Role;
+    use crate::orchestration::{Orchestrator, WorkerDispatch};
+    use serde_json::json;
+
+    let service = Service::default();
+    service
+        .save_routing_config(
+            serde_json::from_value(json!({
+                "active_group_id": "global",
+                "groups": [{
+                    "id": "global", "name": "Global route",
+                    "classifier": {"provider": "codex", "model": "gpt-5.4-mini"},
+                    "rules": [{"id": "worker", "kind": "intent", "label": "Review code",
+                               "provider": "claude", "model": "claude-opus-4-6"}]
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let host = Orchestrator::open_at(
+        service.clone(),
+        "http://127.0.0.1:9/api/local/orchestration-tools".into(),
+        &root.join("orchestration"),
+    )
+    .unwrap();
+    service.set_orchestrator(host.downgrade());
+    let team = host
+        .save_team(
+            serde_json::from_value(json!({
+                "name": "Persistence test",
+                "dispatch_mode": "auto_dispatch",
+                "members": [
+                    {"id": "lead", "name": "Lead", "is_manager": true, "provider": "codex"},
+                    {"id": "worker", "name": "Worker", "is_manager": false, "provider": "codex",
+                     "model": "gpt-5.4", "permission_mode": "request-approval"}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let mut coordinator = serde_json::from_value(json!({
+        "provider": "codex",
+        "cwd": root.join("source"),
+        "prompt": "Coordinate two tasks",
+        "orchestration": {"enabled": true, "team_id": team.id}
+    }))
+    .unwrap();
+    let token = host
+        .prepare_coordinator(&mut coordinator, "test-coordinator", None)
+        .unwrap()
+        .unwrap();
+
+    let dispatch = |title: &str, spec: &str| -> (String, WorkerDispatch) {
+        let result = host
+            .call_tool(
+                &token,
+                "naro_worker_start",
+                json!({
+                    "title": title,
+                    "spec": spec,
+                    "member_id": "worker",
+                    "model": "ignored-model",
+                }),
+            )
+            .unwrap();
+        let run_id = result["run_id"].as_str().unwrap().to_owned();
+        let dispatch = host
+            .snapshot(&run_id)
+            .unwrap()
+            .unwrap()
+            .dispatches
+            .into_iter()
+            .find(|d| Some(d.id.as_str()) == result["dispatch_id"].as_str())
+            .unwrap();
+        (run_id, dispatch)
+    };
+    let wait_for_dispatch = |run_id: &str, dispatch_id: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let snap = host.snapshot(run_id).unwrap().unwrap();
+            let row = snap
+                .dispatches
+                .iter()
+                .find(|d| d.id == dispatch_id)
+                .unwrap();
+            if row.status == "completed" {
+                assert!(
+                    !snap
+                        .messages
+                        .iter()
+                        .any(|m| m.msg_type == "user_intervention")
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "worker did not settle: {}",
+                row.status
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    let first_prompt = "Complete task A WAIT_APPROVAL";
+    let (orch_id, first) = dispatch("Task A", first_prompt);
+    let conv_id = first
+        .worker_session_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .unwrap();
+    let run = service
+        .run(first.worker_run_id.as_deref().unwrap())
+        .unwrap();
+    let active = service.active_run(conv_id).unwrap();
+    assert_eq!(active.provider, Provider::Codex);
+    assert_eq!(active.model.as_deref(), Some("gpt-5.4"));
+    assert!(active.routing.is_none());
+    assert!(service.running().is_empty());
+    assert!(service.activity().running.is_empty());
+    assert!(
+        service
+            .workspace_snapshot(false)
+            .unwrap()
+            .conversations
+            .is_empty()
+    );
+    let nested_reference = serde_json::from_value(json!({
+        "provider": "codex",
+        "cwd": root.join("source"),
+        "prompt": "Nested reference",
+        "conversation_reference_ids": [conv_id]
+    }))
+    .unwrap();
+    assert!(
+        service
+            .start_orchestration_worker(nested_reference, None)
+            .unwrap_err()
+            .contains("无法引用其他会话")
+    );
+    wait_for_fixture_turn(&run, true);
+    wait_for_dispatch(&orch_id, &first.id);
+
+    let first_history = service.transcript(conv_id, false).unwrap();
+    assert_eq!(first_history.messages.len(), 2);
+    assert_eq!(first_history.messages[0].role, Role::User);
+    assert!(first_history.messages[0].text.ends_with(first_prompt));
+    assert_eq!(first_history.messages[1].role, Role::Assistant);
+    assert!(first_history.messages[1].text.ends_with(first_prompt));
+    let first_record = service.conversation_record(conv_id).unwrap().unwrap();
+    let native_id = &first_record.bindings[&Provider::Codex].session_id;
+
+    let second_prompt = "Complete task B";
+    let (second_orch_id, second) = dispatch("Task B", second_prompt);
+    assert_eq!(second_orch_id, orch_id);
+    assert_eq!(second.id, first.id);
+    assert_ne!(second.task_id, first.task_id);
+    assert_ne!(second.worker_run_id, first.worker_run_id);
+    assert_eq!(second.worker_session_id.as_deref(), Some(conv_id));
+    let run = service
+        .run(second.worker_run_id.as_deref().unwrap())
+        .unwrap();
+    assert_eq!(run.snapshot().run.conversation_id, conv_id);
+    wait_for_fixture_turn(&run, false);
+    wait_for_dispatch(&orch_id, &second.id);
+    let activity = service.activity();
+    assert!(activity.finished.is_empty());
+    assert!(activity.attention.is_empty());
+    assert!(service.reference_candidates().unwrap().is_empty());
+
+    let reopened_service = Service::default();
+    let history = reopened_service.transcript(conv_id, false).unwrap();
+    assert_eq!(history.messages.len(), 4);
+    for (pair, prompt) in history
+        .messages
+        .chunks_exact(2)
+        .zip([first_prompt, second_prompt])
+    {
+        assert_eq!(pair[0].role, Role::User);
+        assert!(pair[0].text.ends_with(prompt));
+        assert_eq!(pair[1].role, Role::Assistant);
+        assert!(pair[1].text.ends_with(prompt));
+    }
+    let record = reopened_service
+        .conversation_record(conv_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.latest_turn_seq, 2);
+    assert_eq!(
+        record.conversation.routing_mode,
+        crate::routing::SessionRoutingMode::Off
+    );
+    assert_eq!(&record.bindings[&Provider::Codex].session_id, native_id);
+    let log = std::fs::read_to_string(root.join("native/multi.jsonl")).unwrap();
+    assert!(
+        log.lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .any(|row| {
+                row["frame"]["method"] == "thread/resume"
+                    && row["frame"]["params"]["threadId"].as_str() == Some(native_id.as_str())
+            })
+    );
+
+    let (_, third) = dispatch("Task C", "Complete task C WAIT_APPROVAL");
+    let live = service.run(third.worker_run_id.as_deref().unwrap()).unwrap();
+    let direct_prompt = "User intervention";
+    let request = serde_json::from_value(json!({
+        "mode": "queue",
+        "prompt": direct_prompt,
+        "provider": "claude",
+        "routing_enabled": true
+    })).unwrap();
+    service.follow_up_for_client(&live, request, None).unwrap();
+    wait_for_fixture_turn(&live, true);
+    let history = service.transcript(conv_id, false).unwrap();
+    assert_eq!(history.messages.len(), 8);
+    assert_eq!(history.messages[6].text, direct_prompt);
+    assert_eq!(history.messages[7].provider, Some(Provider::Codex));
+    assert_eq!(history.messages[7].model.as_deref(), Some("gpt-5.4"));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let snapshot = host.snapshot(&orch_id).unwrap().unwrap();
+        let intervention: Vec<_> = snapshot
+            .messages
+            .iter()
+            .filter(|message| message.msg_type == "user_intervention")
+            .collect();
+        if let Some(message) = intervention.first() {
+            assert_eq!(intervention.len(), 1);
+            assert!(message.body.contains(direct_prompt));
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "direct member message did not reach the coordinator"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[cfg(unix)]
@@ -2214,6 +2486,7 @@ fn naro_store_resolves_git_worktree_to_main_project_root_and_supports_crud() {
             None,
             None,
             None,
+            false,
         )
         .unwrap()
         .conversation;
@@ -2267,6 +2540,7 @@ fn saved_history_confirms_only_completed_message_ids() {
             None,
             None,
             None,
+            false,
         )
         .unwrap()
         .conversation;
@@ -2338,6 +2612,7 @@ fn interrupted_checkpoints_are_recovered_once_in_delivery_order() {
             None,
             None,
             None,
+            false,
         )
         .unwrap()
         .conversation;
@@ -2354,6 +2629,7 @@ fn interrupted_checkpoints_are_recovered_once_in_delivery_order() {
         routing: None,
         client_message_id: Some(uuid::Uuid::new_v4()),
         user_text: prompt.into(),
+        user_intervention: false,
         references: Vec::new(),
         local_files: Vec::new(),
         images: Vec::new(),
@@ -2448,6 +2724,7 @@ fn naro_store_supports_chinese_english_full_text_search_occurrences_and_cascade_
             None,
             None,
             None,
+            false,
         )
         .unwrap()
         .conversation;

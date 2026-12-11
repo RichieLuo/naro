@@ -749,13 +749,14 @@ fn settings_search_matches_multilingual_queries_and_respects_remote_import_visib
         "English keyword 'proxy' should match CLI proxy setting"
     );
 
-    let routing_hits = settings_search_matches("路由", Language::Chinese, true);
+    let session_hits = settings_search_matches("思考强度", Language::Chinese, true);
     assert!(
-        routing_hits
+        session_hits
             .iter()
-            .any(|entry| entry.tab == SettingsTab::Session && entry.title == "任务模型路由组"),
-        "Chinese query '路由' should match routing group setting"
+            .any(|entry| entry.tab == SettingsTab::Session && entry.title == "思考强度显示"),
+        "Chinese query '思考强度' should match the corresponding session setting"
     );
+    assert!(settings_search_matches("路由", Language::Chinese, true).is_empty());
 
     let import_local = settings_search_matches("导入", Language::Chinese, true);
     assert!(
@@ -2481,31 +2482,32 @@ mod sidebar_tests {
                         .expect("sidebar text should be painted")
                 };
                 let title_shape = text_shape(title);
-                let (logos, reply_marks): (Vec<_>, Vec<_>) = output
+                let provider_ids = providers.map(|provider| provider_logo_texture(&ctx, provider).id());
+                let (logos, indicator_layers): (Vec<_>, Vec<_>) = output
                     .shapes
                     .iter()
                     .filter_map(|shape| match &shape.shape {
                         egui::Shape::Mesh(mesh) => Some(mesh),
                         _ => None,
                     })
-                    .partition(|mesh| mesh.calc_bounds().size() == vec2(14., 14.));
+                    .partition(|mesh| provider_ids.contains(&mesh.texture_id));
                 assert_eq!(logos.len(), 3, "linked provider logos must be deduplicated");
+                let texture_manager = ctx.tex_manager();
+                let textures = texture_manager.read();
+                let reply_marks: Vec<_> = indicator_layers
+                    .iter()
+                    .filter(|mesh| textures.meta(mesh.texture_id).unwrap().name == "Naro reply mark")
+                    .collect();
                 assert_eq!(reply_marks.len(), usize::from(running));
+                assert_eq!(indicator_layers.is_empty(), !running);
                 for mark in &reply_marks {
                     let delta = output.textures_delta.set.iter()
                         .find_map(|(id, delta)| (*id == mark.texture_id).then_some(delta))
                         .expect("Naro mark should be uploaded");
                     let egui::ImageData::Color(image) = &delta.image;
                     assert_eq!(image.pixels[0], Color32::TRANSPARENT);
-                    assert!(image.pixels.contains(&Color32::WHITE));
-                    assert!(image.pixels.iter().all(|pixel| pixel.to_array() == [pixel.a(); 4]));
-                    let accent = Palette::from_context(&ctx).accent;
-                    assert!(mark.vertices.iter().all(|vertex| {
-                        let opacity = f32::from(vertex.color.a()) / 255.;
-                        let tint = accent.gamma_multiply(opacity);
-                        vertex.color.to_array().into_iter().zip(tint.to_array())
-                            .all(|(actual, expected)| actual.abs_diff(expected) <= 1)
-                    }));
+                    assert!(image.pixels.iter().any(|pixel| pixel.a() == 255));
+                    assert!(mark.vertices.iter().all(|vertex| vertex.color == Color32::WHITE));
                 }
                 for logo in &logos {
                     let delta = output.textures_delta.set.iter()
@@ -2575,8 +2577,8 @@ mod sidebar_tests {
                         "pin must align with visible title glyphs: scale={scale}, pin={pin:?}, title={title_bounds:?}"
                     );
                 }
-                if let Some(mark) = reply_marks.first() {
-                    let bounds = mark.calc_bounds();
+                for layer in indicator_layers {
+                    let bounds = layer.calc_bounds();
                     assert!(row.contains_rect(bounds));
                     assert!(bounds.left() > title_bounds.right().max(detail_bounds.right()));
                 }
@@ -3473,18 +3475,24 @@ fn model_combobox_selects_in_inline_and_popup_panels() {
             .to_vec(),
         ..Default::default()
     };
-    let text_position = |frame: &egui::FullOutput, label: &str| {
-        frame.shapes.iter().find_map(|clipped| {
-            let egui::Shape::Text(text) = &clipped.shape else {
-                return None;
-            };
-            let bounds = text.visual_bounding_rect();
-            (text.galley.text() == label && clipped.clip_rect.contains_rect(bounds))
-                .then_some(bounds.center())
-        })
+    let text_positions = |frame: &egui::FullOutput, label: &str| {
+        frame
+            .shapes
+            .iter()
+            .filter_map(|clipped| {
+                let egui::Shape::Text(text) = &clipped.shape else {
+                    return None;
+                };
+                let bounds = text.visual_bounding_rect();
+                (text.galley.text() == label && clipped.clip_rect.contains_rect(bounds))
+                    .then_some(bounds.center())
+            })
+            .collect::<Vec<_>>()
     };
-    let click_label = |frame: &egui::FullOutput, label: &str| {
-        let pos = text_position(frame, label).unwrap_or_else(|| panic!("Missing label: {label}"));
+    let text_position = |frame: &egui::FullOutput, label: &str| {
+        text_positions(frame, label).first().copied()
+    };
+    let click_at = |pos| {
         let mut events = vec![egui::Event::PointerMoved(pos)];
         events.extend([true, false].map(|pressed| egui::Event::PointerButton {
             pos,
@@ -3493,6 +3501,9 @@ fn model_combobox_selects_in_inline_and_popup_panels() {
             modifiers: egui::Modifiers::NONE,
         }));
         events
+    };
+    let click_label = |frame: &egui::FullOutput, label: &str| {
+        click_at(text_position(frame, label).unwrap_or_else(|| panic!("Missing label: {label}")))
     };
 
     for (mode, automatic, offset) in [
@@ -3604,11 +3615,14 @@ fn model_combobox_selects_in_inline_and_popup_panels() {
         };
         let engine_logo_indices = logo_indices(&frame);
         assert!(engine_logo_indices.iter().all(|count| *count > 0));
-        let model_position = text_position(&frame, "Model One");
-        let _ = draw(click_label(&frame, "Model One"));
+        // In floating panels the trigger also shows the selected model without effort.
+        let model_position = *text_positions(&frame, "Model One")
+            .last()
+            .expect("model dropdown");
+        let _ = draw(click_at(model_position));
         let frame = draw(vec![]);
         assert_eq!(logo_indices(&frame), engine_logo_indices);
-        assert_eq!(text_position(&frame, "Model One"), model_position);
+        assert!(text_positions(&frame, "Model One").contains(&model_position));
         assert_eq!(
             text_position(&frame, "自动选择").is_some(),
             automatic == Some("自动选择")
@@ -3647,9 +3661,11 @@ fn model_combobox_selects_in_inline_and_popup_panels() {
             assert!(text_position(&frame, "Model Two").is_some());
             assert!(text_position(&frame, "Model One").is_none());
         } else {
-            let _ = draw(click_label(&frame, "Model Two · high"));
+            let _ = draw(click_label(&frame, "Model Two"));
             let frame = draw(vec![]);
             assert!(text_position(&frame, "Model Two").is_none());
+            assert!(text_position(&frame, "Model Two · high").is_some());
+            assert_eq!(logo_indices(&frame), [0; Provider::ALL.len()]);
         }
     }
 }

@@ -2,14 +2,12 @@ package chat.bato.naro
 
 import android.net.Uri
 import androidx.compose.runtime.*
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -68,6 +66,7 @@ internal data class SideSession(
             return SideSession(
                 target = target,
                 updated = updated,
+                pinned = session?.optBoolean("pinned") == true,
                 engines = session.toolStrings("linked_providers").ifEmpty { listOf(provider) },
                 bindingKeys = emptySet(),
             )
@@ -84,17 +83,39 @@ internal data class SideGroup(
     val pinned: Boolean = false,
 )
 
-internal data class SideMemberIds(val sessions: Set<String>, val runs: Set<String>) {
-    fun contains(row: SideSession) = row.key in sessions || row.target.liveId in runs
+internal val LocalSessionInventory = staticCompositionLocalOf<SidebarInventory?> { null }
+
+internal data class SidebarAttentionRead(
+    val sessionId: String,
+    val runId: String,
+    val reply: String,
+    val errorRun: String,
+    val errorMessage: String,
+) {
+    fun matches(target: ConversationTarget): Boolean =
+        if (sessionId.isNotEmpty()) target.id == sessionId else runId.isNotEmpty() && target.liveId == runId
+
+    val endpoint: String
+        get() = if (sessionId.isNotEmpty()) "/api/conversations/${Uri.encode(sessionId)}/attention"
+        else "/api/runs/${Uri.encode(runId)}/attention"
+
+    fun hideFrom(item: JSONObject) {
+        if (sessionId != item.attentionSessionId() || sessionId.isEmpty() && runId != item.toolString("run_id")) return
+        if (reply.isNotEmpty() && reply == item.toolString("unread_reply")) item.remove("unread_reply")
+        if (errorRun.isNotEmpty() && errorRun == item.optJSONObject("unread_error").toolString("run_id")) {
+            item.remove("unread_error")
+        }
+    }
 }
 
-internal val LocalSessionInventory = staticCompositionLocalOf<SidebarInventory?> { null }
+private fun JSONObject.attentionSessionId() = toolString("conversation_id").ifBlank { toolString("session_id") }
 
 internal class SidebarInventory(
     private val api: NaroApi,
     private val localSessions: () -> List<SideSession> = { emptyList() },
     private val onWorkspaceLoaded: (Set<String>) -> Unit = {},
     private val onActivity: (JSONObject) -> Unit = {},
+    val teams: SmartTeamStore = SmartTeamStore(api),
 ) {
     fun isNativeBusy(target: ConversationTarget) = false
 
@@ -107,17 +128,18 @@ internal class SidebarInventory(
     var listRevision by mutableIntStateOf(0)
         private set
     private var loadSerial = 0
-    private var conversationPins by mutableStateOf(
-        sidebarPins(SidebarPin.Conversation)
-    )
-    var teamRecords by mutableStateOf(emptyList<JSONObject>())
+    private val writes = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val pendingPins = mutableStateMapOf<Pair<SidebarPin, String>, Boolean>()
+    private val pendingReads = mutableMapOf<SidebarAttentionRead, Boolean>()
+    private var attentionReadRevision = 0
+    var lastRead by mutableStateOf<SidebarAttentionRead?>(null)
         private set
-
-    var teamAccessRevision by mutableIntStateOf(0)
-        private set
-
     val warnings = mutableStateMapOf<String, String>()
-    var projects by mutableStateOf(emptyList<SideProject>())
+    private var savedProjects by mutableStateOf(emptyList<SideProject>())
+    val projects: List<SideProject>
+        get() = if (pendingPins.isEmpty()) savedProjects else savedProjects.map { project ->
+            pendingPins[SidebarPin.Project to project.id]?.let { project.copy(pinned = it) } ?: project
+        }
     var activity by mutableStateOf(JSONObject())
     var online by mutableStateOf(false)
         private set
@@ -133,20 +155,22 @@ internal class SidebarInventory(
     val loadingInitialList
         get() = loading && !listLoaded
 
-    var memberIds by mutableStateOf(SideMemberIds(emptySet(), emptySet()))
     val sessions: List<SideSession>
         get() {
-            val active = allSessions.filterNot { it.target.archived }
-            val local = localSessions()
-            if (local.isEmpty()) return active
+            val active = allSessions.filterNot { it.target.archived || teams.isMember(it.target) }
+            val local = localSessions().filterNot { teams.isMember(it.target) }
+            if (local.isEmpty()) return active.map(::withPin)
             val savedIds = allSessions.mapTo(mutableSetOf()) { it.target.id }
-            return local.filter { it.target.id !in savedIds }
-                .map { it.copy(pinned = it.target.id in conversationPins) } + active
+            return (local.filter { it.target.id !in savedIds } + active).map(::withPin)
         }
+
+    private fun withPin(row: SideSession): SideSession =
+        pendingPins[SidebarPin.Conversation to row.target.id]?.let { row.copy(pinned = it) } ?: row
 
     fun session(provider: String, id: String): SideSession? {
         if (id.isEmpty()) return null
-        return allSessions.firstOrNull { it.target.id == id } ?: localSessions().firstOrNull { it.target.id == id }
+        return (allSessions.firstOrNull { it.target.id == id } ?: localSessions().firstOrNull { it.target.id == id })
+            ?.let(::withPin)
     }
 
     fun hasSavedSession(id: String) = allSessions.any { it.target.id == id }
@@ -161,7 +185,7 @@ internal class SidebarInventory(
         loadSerial++
         val remaining = allSessions.filterNot { it.target.id == id }
         allSessions = if (row == null) remaining else
-            (remaining + row.copy(pinned = id in conversationPins)).sortedByDescending { it.updated }
+            (remaining + row).sortedByDescending { it.updated }
         if (row == null || row.target.archived) {
             val attention = activity.toolObjects("attention").filterNot {
                 it.toolString("conversation_id").ifBlank { it.toolString("session_id") } == id
@@ -172,26 +196,85 @@ internal class SidebarInventory(
         refreshRequest++
     }
 
-    private fun pinKey(kind: SidebarPin) = api.address + "#" + when (kind) {
-        SidebarPin.Project -> "projects"
-        SidebarPin.Conversation -> "conversations"
+    fun setPinned(kind: SidebarPin, id: String, pinned: Boolean, onFailure: () -> Unit = {}) {
+        val key = kind to id
+        if (pendingPins.put(key, pinned) != null) return
+        val collection = if (kind == SidebarPin.Project) "projects" else "conversations"
+        writes.launch {
+            try {
+                do {
+                    val desired = pendingPins.getValue(key)
+                    val saved = try {
+                        val value = api.patch("/api/$collection/${Uri.encode(id)}", JSONObject().put("pinned", desired))
+                        (value.opt("pinned") as? Boolean).takeIf { value.toolString("id") == id }
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (_: Exception) { null }
+                    if (saved != null) {
+                        when (kind) {
+                            SidebarPin.Project -> savedProjects = savedProjects.map { if (it.id == id) it.copy(pinned = saved) else it }
+                            SidebarPin.Conversation -> allSessions = allSessions.map { if (it.target.id == id) it.copy(pinned = saved) else it }
+                        }
+                    }
+                    if (pendingPins[key] != desired) continue
+                    if (saved == null) onFailure()
+                    loadSerial++
+                    refreshRequest++
+                    break
+                } while (true)
+            } finally {
+                pendingPins.remove(key)
+            }
+        }
     }
 
-    private fun sidebarPins(kind: SidebarPin): Set<String> =
-        api.sidebarPins.getStringSet(pinKey(kind), emptySet()).orEmpty()
+    fun unreadAttention(target: ConversationTarget): SidebarAttentionRead? =
+        activity.toolObjects("attention").firstNotNullOfOrNull { item ->
+            val failure = item.optJSONObject("unread_error")
+            SidebarAttentionRead(item.attentionSessionId(), item.toolString("run_id"), item.toolString("unread_reply"),
+                failure.toolString("run_id"), failure.toolString("message")).takeIf {
+                (it.reply.isNotEmpty() || it.errorRun.isNotEmpty()) && it.matches(target)
+            }
+        }
 
-    fun setPinned(kind: SidebarPin, id: String, pinned: Boolean) {
-        val key = pinKey(kind)
-        val ids = sidebarPins(kind).toMutableSet()
-        if (pinned) ids.add(id) else ids.remove(id)
-        api.sidebarPins.edit().putStringSet(key, ids).apply()
-        when (kind) {
-            SidebarPin.Project -> projects = projects.map { if (it.id == id) it.copy(pinned = pinned) else it }
-            SidebarPin.Conversation -> {
-                conversationPins = ids
-                allSessions = allSessions.map {
-                    if (it.target.id == id) it.copy(pinned = pinned) else it
-                }
+    fun readOnOpen(target: ConversationTarget) {
+        val unread = unreadAttention(target)
+        if (unread != null) markRead(unread)
+        else if (lastRead?.matches(target) == false) lastRead = null
+    }
+
+    fun markRead(read: SidebarAttentionRead) {
+        if (pendingReads.putIfAbsent(read, false) != null) return
+        lastRead = read
+        activity = filterReadMarkers(JSONObject(activity.toString()))
+        sendRead(read)
+    }
+
+    private fun filterReadMarkers(value: JSONObject): JSONObject {
+        if (pendingReads.isEmpty()) return value
+        val entries = value.toolObjects("attention").filter { item ->
+            for (read in pendingReads.keys) read.hideFrom(item)
+            item.has("unread_reply") || item.has("unread_error") || item.has("pending_approval") || item.has("pending_question")
+        }
+        return value.put("attention", JSONArray(entries))
+    }
+
+    private fun sendRead(read: SidebarAttentionRead) {
+        if (pendingReads[read] != false) return
+        pendingReads[read] = true
+        writes.launch {
+            try {
+                val body = JSONObject()
+                if (read.reply.isNotEmpty()) body.put("unread_reply", read.reply)
+                if (read.errorRun.isNotEmpty()) body.put("unread_error", read.errorRun)
+                api.post(read.endpoint, body)
+                pendingReads.remove(read)
+                attentionReadRevision++
+            } catch (error: CancellationException) {
+                pendingReads.remove(read)
+                throw error
+            } catch (_: Exception) {
+                pendingReads[read] = false
             }
         }
     }
@@ -207,14 +290,12 @@ internal class SidebarInventory(
             if (response.has("available_engines") && !response.isNull("available_engines")) {
                 api.availableEngines = response.toolStrings("available_engines").filter { it in chatEngines }
             }
-            val projectPins = sidebarPins(SidebarPin.Project)
-            conversationPins = sidebarPins(SidebarPin.Conversation)
-            projects = response.toolObjects("projects").filterNot { it.optBoolean("archived") }.map { item ->
+            savedProjects = response.toolObjects("projects").filterNot { it.optBoolean("archived") }.map { item ->
                 val id = item.toolString("id")
                 val primary = item.toolString("root_path")
                 val extra = item.toolStrings("roots")
                 val paths = (listOfNotNull(primary.takeIf { it.isNotBlank() }) + extra).distinct()
-                SideProject(id, item.toolString("name"), paths, id in projectPins, item.optLong("updated_at"))
+                SideProject(id, item.toolString("name"), paths, item.optBoolean("pinned"), item.optLong("updated_at"))
             }.sortedWith(compareByDescending<SideProject> { it.updatedAt }.thenBy { it.name.lowercase() })
             val loaded = response.toolObjects("conversations")
                 .mapNotNull { SideSession.from(it) }
@@ -224,7 +305,6 @@ internal class SidebarInventory(
                 it.target.archived && it.target.id !in loadedIds
             }
             allSessions = (loaded + archived)
-                .map { it.copy(pinned = it.target.id in conversationPins) }
                 .sortedByDescending { it.updated }
                 .distinctBy { it.key }
             projectsLoaded = true
@@ -238,7 +318,7 @@ internal class SidebarInventory(
             if (serial != loadSerial) return
             if (e.toolAccessDenied) {
                 allSessions = emptyList()
-                projects = emptyList()
+                savedProjects = emptyList()
                 projectsLoaded = false
                 archiveLoaded = false
             }
@@ -248,20 +328,21 @@ internal class SidebarInventory(
         }
     }
 
-    suspend fun loadMembers() {
-        // Smart Teams / Orchestration UI hidden for this release.
-    }
-
     suspend fun poll() {
         val revision = refreshRequest
+        val readRevision = attentionReadRevision
         try {
             val value = api.get("/api/activity")
             if (revision == refreshRequest) {
                 onActivity(value)
+                // A GET begun before a receipt finished can still carry its old marker.
+                if (readRevision != attentionReadRevision) value.put("attention", activity.optJSONArray("attention") ?: JSONArray())
+                else filterReadMarkers(value)
                 if (value.toString() != activity.toString()) activity = value
             }
             online = true
             checkedConnection = true
+            pendingReads.keys.toList().forEach(::sendRead)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -272,17 +353,19 @@ internal class SidebarInventory(
     }
 
     fun groups(provider: String, term: String, running: Collection<SideSession> = emptyList()): List<SideGroup> {
+        val projects = this.projects
         val byId = projects.associateBy { it.id }
         val owners =
             projects
                 .flatMap { project -> project.paths.map { it to project } }
                 .groupBy({ it.first }, { it.second })
         val groups = linkedMapOf<String, SideGroup>()
-        val listed = if (showingArchive) allSessions.filter { it.target.archived } else sessions
+        val listed = if (showingArchive) allSessions.filter { it.target.archived }.map(::withPin) else sessions
         val knownKeys = listed.mapTo(mutableSetOf()) { it.key }
         val pending = if (showingArchive) emptyList() else running.filter { !it.target.archived && it.key !in knownKeys }
         for (row in listed + pending) {
             val t = row.target
+            if (teams.isMember(t)) continue
             val project =
                 when {
                     t.projectId.isNotEmpty() -> byId[t.projectId]
@@ -291,7 +374,7 @@ internal class SidebarInventory(
             if (
                 term.isNotBlank() &&
                     (listOf(t.title, t.directory, project?.name.orEmpty(), t.provider) +
-                            row.engines)
+                            row.engines + teamName(t))
                         .none { it.contains(term, true) }
             )
                 continue
@@ -320,6 +403,27 @@ internal class SidebarInventory(
         )
     }
 
+    fun teamRun(target: ConversationTarget) = teams.run(target.provider, target.id, target.liveId)
+
+    fun teamName(target: ConversationTarget): String {
+        val id = teams.teamId(target.provider, target.id, target.liveId) ?: return ""
+        return teams.preset(id)?.name ?: teamRun(target)?.name.orEmpty()
+    }
+
+    fun hasTeamAttention(target: ConversationTarget): Boolean =
+        teamRun(target)?.attention == true || teamActivity(target, activity.rows("attention")).isNotEmpty()
+
+    fun hasTeamActivity(target: ConversationTarget): Boolean =
+        teamRun(target)?.working == true || teamActivity(target, activity.rows("running")).isNotEmpty()
+
+    private fun teamActivity(target: ConversationTarget, items: List<JSONObject>): List<JSONObject> {
+        val run = teamRun(target) ?: return emptyList()
+        val memberIds = run.dispatches.mapNotNull { it.sessionKey?.substringAfter(':') }.toSet() +
+            run.org?.roles.orEmpty().map { it.conversationId }.filter(String::isNotEmpty)
+        val memberRuns = run.dispatches.filterNot { it.cleared }.map { it.workerRunId }.filter(String::isNotEmpty).toSet()
+        return items.filter { it.attentionSessionId() in memberIds || it.s("run_id").ifBlank { it.s("id") } in memberRuns }
+    }
+
     fun activityRow(item: JSONObject, running: Boolean): SideSession {
         val provider = item.toolString("provider").ifBlank { "codex" }
         val id = item.toolString("conversation_id").ifBlank { item.toolString("session_id") }
@@ -335,7 +439,7 @@ internal class SidebarInventory(
         val live =
             if (running || id.isEmpty()) run
             else item.optJSONObject("pending_approval").toolString("run_id")
-        return (known ?: SideSession(target, pinned = id in conversationPins)).copy(
+        return (known ?: withPin(SideSession(target))).copy(
             target = target.copy(
                 liveId = live,
                 title =
@@ -347,60 +451,39 @@ internal class SidebarInventory(
     }
 }
 
-/** Acknowledge unread attention once the conversation is open (not gated on scroll position). */
 @Composable
 internal fun SessionReadReceipt(api: NaroApi, state: ChatState, active: Boolean) {
-    val owner = LocalLifecycleOwner.current
-    var resumed by
-        remember(owner) { mutableStateOf(owner.lifecycle.currentState == Lifecycle.State.RESUMED) }
-    DisposableEffect(owner) {
-        val observer = LifecycleEventObserver { _, _ ->
-            resumed = owner.lifecycle.currentState == Lifecycle.State.RESUMED
+    val shared = LocalSessionInventory.current
+    val inventory = shared ?: remember(api, api.cacheScope) { SidebarInventory(api) }
+    LaunchedEffect(inventory, active) {
+        if (shared != null || !active) return@LaunchedEffect
+        while (true) {
+            inventory.poll()
+            delay(2200)
         }
-        owner.lifecycle.addObserver(observer)
-        onDispose { owner.lifecycle.removeObserver(observer) }
     }
-    LaunchedEffect(api.cacheScope, state, state.id, state.run, active, resumed) {
-        if (!resumed || !active || state.id.isEmpty() && state.run.isEmpty())
-            return@LaunchedEffect
-        val target = state.toTarget()
-        val endpoint =
-            if (target.id.isNotEmpty()) "/api/conversations/${Uri.encode(target.id)}"
-            else "/api/runs/${Uri.encode(target.liveId)}"
+    val target = state.toTarget()
+    val unread = inventory.unreadAttention(target)
+    val read = unread ?: inventory.lastRead?.takeIf { it.matches(target) }
+    LaunchedEffect(state, active, read) {
+        if (!active || read == null) return@LaunchedEffect
+        if (read.errorMessage.isNotBlank() &&
+            (state.snapshot.toolString("id") != read.errorRun || state.snapshot.toolString("error") != read.errorMessage)
+        ) state.notice = read.errorMessage
+        if (read.errorRun.isNotEmpty() && inventory.unreadAttention(target)?.errorRun == read.errorRun) {
+            inventory.markRead(read.copy(reply = ""))
+        }
+        if (read.reply.isEmpty()) return@LaunchedEffect
         while (true) {
             try {
-                val item =
-                    api.get("/api/activity").toolObjects("attention").firstOrNull {
-                        val cid = it.toolString("conversation_id").ifBlank { it.toolString("session_id") }
-                        (target.id.isNotEmpty() && cid == target.id) ||
-                            (target.liveId.isNotEmpty() && it.toolString("run_id") == target.liveId)
-                    }
-                if (item != null) {
-                    val failure = item.optJSONObject("unread_error")
-                    val failedRun = failure.toolString("run_id")
-                    val completedRun = item.toolString("unread_reply")
-                    val receipt = JSONObject()
-                    if (failedRun.isNotEmpty() && failure.toolString("message").isNotBlank()) {
-                        val message = failure.toolString("message")
-                        val liveError =
-                            state.snapshot.toolString("id") == failedRun &&
-                                state.snapshot.toolString("error") == message
-                        if (!liveError) state.notice = message
-                        withFrameNanos {}
-                        if (liveError || state.notice == message)
-                            receipt.put("unread_error", failedRun)
-                    } else if (
-                        completedRun.isNotEmpty() && displayFinishedReply(api, state, completedRun)
-                    ) {
-                        withFrameNanos {}
-                        receipt.put("unread_reply", completedRun)
-                    }
-                    if (receipt.length() > 0) api.post("$endpoint/attention", receipt)
-                }
-            } catch (e: CancellationException) {
-                throw e
+                if (displayFinishedReply(api, state, read.reply)) break
+            } catch (error: CancellationException) {
+                throw error
             } catch (_: Exception) {}
             delay(3000)
+        }
+        if (inventory.unreadAttention(target)?.reply == read.reply) {
+            inventory.markRead(read.copy(errorRun = "", errorMessage = ""))
         }
     }
 }

@@ -47,7 +47,6 @@ const browser = await chromium.launch({channel: "chrome"});
 try {
   for (const width of [390, 1280]) {
     const page = await browser.newPage({viewport: {width, height: 844}});
-    await page.addInitScript(() => localStorage.setItem("narolink.sidebar-pins:v1:/:conversations", '["codex"]'));
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
     await page.goto(origin);
@@ -82,7 +81,8 @@ try {
     ];
     const welcome = page.locator("#welcome-greeting");
     await welcome.getByText(greetings[0], {exact: true}).waitFor();
-    assert.equal(await page.locator("#new-view button, #new-view input").count(), 0);
+    assert.deepEqual(await page.locator("#new-view button, #new-view input").evaluateAll(controls =>
+      controls.map(control => control.className)), ["welcome-logo"]);
     for (const greeting of [...greetings.slice(1), greetings[0]]) {
       await page.locator(width === 390 ? "#quick-new" : "#new-chat").click();
       await welcome.getByText(greeting, {exact: true}).waitFor();

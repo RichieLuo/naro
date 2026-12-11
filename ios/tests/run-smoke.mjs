@@ -289,11 +289,164 @@ async function start() {
     }
   }
 
+  let memberFixture;
+  async function serveMemberFixture(endpoint, request, response) {
+    const fixture = memberFixture;
+    const cwd = historyDevice.cwd;
+    const master = {id: "team-fixture-master", title: "Team fixture Master", last_provider: "codex", cwd};
+    const member = {id: "team-fixture-member", title: "Builder", last_provider: "codex", cwd};
+    const olderTask = {task_id: "task-older", title: "Build the first feature", status: "completed"};
+    const latestTask = {task_id: "task-latest", title: "Build the second feature", status: "completed"};
+    const dispatch = {
+      id: "dispatch-reused", run_id: "team-fixture-run", task_id: latestTask.task_id, status: fixture.status,
+      title: latestTask.title, provider: "codex", member_id: "builder", member_name: "Builder",
+      spec: "Implement and verify the archived feature",
+      summary: "Archived delivery verified",
+      output: "Archived build output",
+      files_modified: ["Sources/ArchivedFeature.swift"],
+      worker_session_id: fixture.legacy ? null : member.id,
+      worker_run_id: fixture.legacy ? "team-legacy-turn" : fixture.prompt ? "team-member-turn" : null,
+      worktree_mode: "new", worktree_path: fixture.cleaned ? null : cwd,
+      worktree_branch: fixture.cleaned ? null : "team-builder",
+    };
+    const approval = {id: "member-approval", title: "Inspect project", summary: "Read a file"};
+    const question = {id: "member-question", questions: [
+      {id: "target", text: "Which target?", options: [{label: "Simulator"}]},
+    ]};
+    const snapshot = () => ({
+      id: dispatch.worker_run_id, conversation_id: member.id, provider: "codex", prompt: fixture.prompt,
+      status: fixture.status === "stopped" ? "stopped" : "running",
+      approval: fixture.status === "waiting_approval" ? approval : null,
+      question: fixture.status === "waiting_user" ? question : null,
+      replies: [{text: "Reviewing the build"}], follow_ups: [],
+    });
+    let payload;
+    if (endpoint === "workspace") {
+      payload = {projects: [], conversations: fixture.legacy ? [master] : [master, member]};
+    } else if (endpoint === "activity") {
+      payload = {running: [], finished: [], remote_file_access: true, remote_git_access: true};
+    } else if (endpoint === "conversations/" + master.id) {
+      const messages = [{role: "user", text: "Start the team"}];
+      if (!fixture.legacy && !fixture.pendingPlan) {
+        messages.push({role: "user", text: [
+          "[Naro Orchestration Wake — Incoming Worker Updates]",
+          "### [WORKER DONE] Completed: Simulator build (`dispatch:dispatch-reused`)",
+          "- 成员: Builder",
+          "### Build evidence",
+          "- The simulator build passed.",
+        ].join("\n")});
+      }
+      if (fixture.denseMasterTranscript) {
+        messages.push({role: "assistant", text: "Master review notes. " +
+          "The team reviewed the architecture, traced the session flow, and verified the implementation. ".repeat(30).trim()});
+      }
+      payload = {conversation: master, transcript: {revision: "master", messages}};
+    } else if (endpoint === "conversations/" + member.id && !fixture.legacy) {
+      payload = {conversation: member, transcript: {revision: "member", messages: [
+        {role: "user", text: [
+          "[Naro Dispatched Worker]",
+          "- Task: First handoff (`task-older`)",
+          "- Dispatch ID: `dispatch-reused`",
+          "- Workspace: shared project directory (`current`).",
+          "## Worker Protocol",
+          "=== 角色设定 ===",
+          "You are an iOS engineer.",
+          "=== TASK ===",
+          "### Delivery checklist",
+          "- Build and verify the first feature.",
+        ].join("\n")},
+        {role: "assistant", text: "First delivery complete"},
+        ...Array.from({length: 24}, (_, index) => ({role: "assistant", text: "Transcript entry " + index})),
+        {role: "user", text: "Second handoff (`task-latest`)"},
+      ]}};
+    } else if (endpoint === "runs/team-member-turn/events") {
+      response.writeHead(200, {"Content-Type": "text/event-stream"});
+      let previous;
+      const update = () => {
+        const current = JSON.stringify(snapshot());
+        if (current !== previous) {
+          response.write(`event: snapshot\ndata: ${current}\n\n`);
+          if (fixture.status === "running") {
+            const delta = JSON.stringify({text: " with the selected target.", activity: "Working"});
+            response.write(`event: delta\ndata: ${delta}\n\n`);
+          }
+          previous = current;
+        }
+      };
+      update();
+      const timer = setInterval(update, 200);
+      response.on("close", () => clearInterval(timer));
+      return true;
+    } else if (endpoint === "runs/team-legacy-turn" && fixture.legacy) {
+      fixture.snapshotReads++;
+      if (fixture.legacy === "expired") {
+        response.writeHead(404, {"Content-Type": "application/json"}).end(JSON.stringify({error: "Run expired"}));
+        return true;
+      }
+      payload = {
+        id: dispatch.worker_run_id, provider: "codex", prompt: [
+          "[Coordinator Message]",
+          "### Recovered instructions",
+          "Verify the archived result.",
+          "",
+          "When finished, report via `naro_worker_done`.",
+        ].join("\n"),
+        status: "complete", replies: [{text: "Recovered member reply"}], follow_ups: [],
+      };
+    } else if (endpoint === "runs/team-member-turn") {
+      payload = snapshot();
+    } else if (endpoint === "orchestration/runs") {
+      payload = [{
+        run: {id: dispatch.run_id, cwd, team_id: "team-fixture", revision: fixture.actions.length + 1,
+          coordinator_conversation_id: master.id, coordinator_provider: "codex"},
+        pending_plan: fixture.pendingPlan ? {
+          id: "team-fixture-plan", status: "pending", summary: "Review the build plan",
+          items: [{task_key: "build", member_id: "builder", title: "Build the feature"}],
+        } : null,
+        dispatches: [dispatch],
+        live_org: {
+          team_id: "team-fixture", team_name: "Fixture team", stage: "completed",
+          manager: {name: "Master", provider: "codex", status: "idle"},
+          roles: [{member_id: "builder", name: "Builder", provider: "codex", status: fixture.pendingPlan ? "waiting_approval" : "completed",
+            dispatch_id: dispatch.id, conversation_id: dispatch.worker_session_id, tasks: [olderTask, latestTask]}],
+        },
+      }];
+    } else if (endpoint === "orchestration/actions" && request.method === "POST") {
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      const action = JSON.parse(Buffer.concat(chunks));
+      fixture.actions.push(action);
+      if (action.action === "approve_plan") {
+        await new Promise(resolve => { fixture.finishPlanApproval = resolve; });
+        fixture.pendingPlan = false;
+      } else if (action.action === "send_message") {
+        fixture.prompt = action.message;
+        fixture.status = "waiting_approval";
+      } else if (action.action === "approve") {
+        fixture.status = "waiting_user";
+      } else if (action.action === "answer_question") {
+        fixture.status = "running";
+      } else if (action.action === "stop_worker") {
+        fixture.status = "stopped";
+      } else if (action.action === "cleanup_worktree") {
+        fixture.cleaned = true;
+      }
+      payload = action.action === "worktree_diff"
+        ? {files: ["Builder.swift"], added: 2, removed: 1, diff: "+struct Builder {}", truncated: false}
+        : {ok: true};
+    } else {
+      return false;
+    }
+    response.writeHead(200, {"Content-Type": "application/json"}).end(JSON.stringify(payload));
+    return true;
+  }
+
   const handleRequest = async (request, response) => {
     try {
       const url = new URL(request.url, upstreamAddress);
       if (url.origin === upstreamAddress.origin && url.pathname.startsWith(devicePath + "api/")) {
         const endpoint = url.pathname.slice((devicePath + "api/").length);
+        if (memberFixture && await serveMemberFixture(endpoint, request, response)) return;
         if (archiveFixture && request.method === "GET" && ["workspace", "activity"].includes(endpoint)) {
           let payload = {running: [], finished: [], attention: []};
           if (endpoint === "workspace") {
@@ -323,6 +476,8 @@ async function start() {
             payload = {running: [], finished: [], attention: expiredAttention.published && !expiredAttention.received
               ? [{...conversation, conversation_id: id, provider: "codex", run_id: run.id, unread_reply: run.id}] : []};
           } else if (endpoint === "conversations/" + id) {
+            if (expiredAttention.published && historyGate) await historyGate;
+            if (response.destroyed || !expiredAttention) return;
             const messages = [{role: "user", text: "Read the saved reply"}];
             if (expiredAttention.published) messages.push({role: "assistant", text: "Saved reply after run expiry"});
             payload = {conversation, active: expiredAttention.checked ? null : run, transcript: {messages}};
@@ -773,6 +928,21 @@ async function start() {
         data = {};
       } else if (request.method === "POST" && ["/history/image-strip/enable", "/history/image-strip/disable"].includes(request.url)) {
         imageStripFixture = request.url.endsWith("/enable");
+        data = {};
+      } else if (request.method === "POST" && url.pathname === "/team-member/enable") {
+        memberFixture = {actions: [], status: "completed", legacy: url.searchParams.get("legacy"), snapshotReads: 0,
+          pendingPlan: url.searchParams.has("plan"), denseMasterTranscript: url.searchParams.has("dense-master")};
+        data = {};
+      } else if (request.method === "POST" && request.url === "/team-member/finish-plan-approval") {
+        memberFixture?.finishPlanApproval?.();
+        data = {};
+      } else if (request.method === "GET" && request.url === "/team-member/snapshot-reads") {
+        data = memberFixture?.snapshotReads ?? 0;
+      } else if (request.method === "GET" && request.url === "/team-member/actions") {
+        data = memberFixture?.actions ?? [];
+      } else if (request.method === "POST" && request.url === "/team-member/disable") {
+        memberFixture?.finishPlanApproval?.();
+        memberFixture = undefined;
         data = {};
       } else if (request.method === "GET" && request.url === "/history/fixture") {
         data = {address: "http://127.0.0.1:" + controlPort + devicePath, code: historyDevice.code()};

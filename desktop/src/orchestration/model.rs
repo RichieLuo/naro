@@ -15,12 +15,18 @@ pub enum ToolRole {
     BrowserAndConversationReferences,
     ConversationReferences,
     Coordinator,
+    CoordinatorAndConversationReferences,
     Worker,
 }
 
 impl ToolRole {
     pub fn has_conversation_references(self) -> bool {
-        matches!(self, Self::ConversationReferences | Self::BrowserAndConversationReferences)
+        matches!(
+            self,
+            Self::ConversationReferences
+                | Self::BrowserAndConversationReferences
+                | Self::CoordinatorAndConversationReferences
+        )
     }
 }
 
@@ -196,7 +202,7 @@ pub struct WorkerDispatch {
     /// aggregation itself lands in phase 2B).
     #[serde(default)]
     pub wave_id: Option<String>,
-    /// Rework/rejection count for this member's sub-session.
+    /// Rework/rejection count for the task currently assigned to this dispatch.
     #[serde(default)]
     pub rework_count: u32,
     /// Last activity timestamp, feeding the 2B Watchdog timeout sweep.
@@ -344,16 +350,14 @@ impl LiveTeamOrg {
 }
 
 /// Map a task status onto the (coarser) vocabulary used by live org cards.
-fn live_task_status(node: &TaskNode, rework_count: u32, dispatch_status: Option<&str>) -> String {
-    if let Some(status) = dispatch_status {
-        match status {
-            "waiting_approval" | "waiting_user" | "reworking" | "working" | "failed"
-            | "completed" | "stopped" => return status.to_owned(),
-            _ => {}
+fn live_task_status(node: &TaskNode, dispatch: Option<&WorkerDispatch>) -> String {
+    if let Some(dispatch) = dispatch.filter(|d| d.status != "circuit_broken") {
+        let status = live_dispatch_task_status(dispatch);
+        if status != "waiting_deps" {
+            return status;
         }
     }
     match node.status.as_str() {
-        "dispatched" if rework_count > 0 => "reworking".to_owned(),
         "dispatched" => "working".to_owned(),
         "completed" => "completed".to_owned(),
         "failed" => "failed".to_owned(),
@@ -373,8 +377,10 @@ fn live_dispatch_task_status(dispatch: &WorkerDispatch) -> String {
         return "waiting_user".to_owned();
     }
     match dispatch.status.as_str() {
-        "starting" | "running" if dispatch.rework_count > 0 => "reworking".to_owned(),
-        "starting" | "running" => "working".to_owned(),
+        "starting" | "running" | "working" | "reworking" if dispatch.rework_count > 0 => {
+            "reworking".to_owned()
+        }
+        "starting" | "running" | "working" | "reworking" => "working".to_owned(),
         "waiting_approval" => "waiting_approval".to_owned(),
         "waiting_user" => "waiting_user".to_owned(),
         "completed" => "completed".to_owned(),
@@ -405,7 +411,7 @@ fn live_member_key(member_id: Option<&str>) -> &str {
 }
 
 /// Aggregate a role's status / attention flag from its tasks and dispatches.
-fn live_role_status(tasks: &[LiveOrgTask], dispatches: &[&WorkerDispatch], rework_count: u32) -> (String, bool) {
+fn live_role_status(tasks: &[LiveOrgTask], dispatches: &[&WorkerDispatch]) -> (String, bool) {
     let task_has = |statuses: &[&str]| tasks.iter().any(|task| statuses.contains(&task.status.as_str()));
     let dispatch_has = |statuses: &[&str]| {
         dispatches
@@ -426,7 +432,7 @@ fn live_role_status(tasks: &[LiveOrgTask], dispatches: &[&WorkerDispatch], rewor
         || dispatches.iter().any(|dispatch| dispatch.question.is_some())
     {
         "waiting_user"
-    } else if task_has(&["reworking"]) || (active && rework_count > 0) {
+    } else if task_has(&["reworking"]) {
         "reworking"
     } else if task_has(&["working"]) || active {
         "working"
@@ -561,19 +567,13 @@ pub fn build_live_team_org(
 
             let mut task_rows: Vec<(i64, LiveOrgTask)> = Vec::new();
             for task in &role_tasks {
-                let dispatch = role_dispatches.iter().find(|d| d.task_id == task.id);
+                let dispatch = role_dispatches
+                    .iter()
+                    .copied()
+                    .filter(|d| d.task_id == task.id)
+                    .max_by_key(|d| (d.is_live(), d.created_at, d.updated_at));
                 let rework_count = dispatch.map(|d| d.rework_count).unwrap_or(0);
-                let status = if let Some(dispatch) = dispatch {
-                    if dispatch.approval.is_some() {
-                        "waiting_approval".to_owned()
-                    } else if dispatch.question.is_some() {
-                        "waiting_user".to_owned()
-                    } else {
-                        live_task_status(task, rework_count, Some(&dispatch.status))
-                    }
-                } else {
-                    live_task_status(task, 0, None)
-                };
+                let status = live_task_status(task, dispatch);
                 let deps_titles = task
                     .deps
                     .iter()
@@ -628,16 +628,11 @@ pub fn build_live_team_org(
             });
             let tasks: Vec<LiveOrgTask> = task_rows.into_iter().map(|(_, task)| task).collect();
 
-            let current_dispatch = role_dispatches
-                .iter()
-                .copied()
-                .max_by_key(|dispatch| (dispatch.created_at, dispatch.updated_at));
-            let rework_count = role_dispatches
-                .iter()
-                .map(|dispatch| dispatch.rework_count)
-                .max()
-                .unwrap_or(0);
-            let (status, needs_attention) = live_role_status(&tasks, &role_dispatches, rework_count);
+            let current_dispatch = role_dispatches.iter().copied().max_by_key(|dispatch| {
+                (dispatch.is_live(), dispatch.created_at, dispatch.updated_at)
+            });
+            let rework_count = current_dispatch.map_or(0, |dispatch| dispatch.rework_count);
+            let (status, needs_attention) = live_role_status(&tasks, &role_dispatches);
             let name = preset
                 .map(|member| member.name.trim())
                 .filter(|name| !name.is_empty())

@@ -57,6 +57,12 @@ impl Desktop {
                         }
                     }
                 }
+                Update::SidebarPinSaved(target, sent, result) => {
+                    self.finish_sidebar_pin(ctx, target, sent, result);
+                }
+                Update::AttentionRead(id, succeeded) => {
+                    self.finish_attention_read(id, succeeded);
+                }
                 _ if workspace != self.workspace_epoch => {}
                 Update::Connected(token, _) | Update::PairingStarted(token, _)
                     if self
@@ -210,14 +216,14 @@ impl Desktop {
                         Err(err) => self.delete_account_error = Some(err),
                     }
                 }
-                Update::Activity(snapshot_serial, result) => {
+                Update::Activity(snapshot_serial, read_revision, result) => {
                     self.activity_pending = false;
                     if snapshot_serial != self.snapshot_serial {
                         self.last_runs = Instant::now() - Duration::from_secs(2);
                         continue;
                     }
                     match result {
-                        Ok(activity) => {
+                        Ok(mut activity) => {
                             if activity.remote_file_access == Some(false)
                                 && !self.collaborations.access_revoked
                             {
@@ -244,6 +250,9 @@ impl Desktop {
                                     self.read_history(ctx, false);
                                 }
                             }
+                            if read_revision != self.attention_read_revision {
+                                activity.activity.attention.clone_from(&self.attention);
+                            }
                             self.apply_activity(ctx, activity.activity);
                         }
                         Err(error) => {
@@ -258,32 +267,6 @@ impl Desktop {
                             }
                             self.remote_error = Some(error);
                         }
-                    }
-                }
-                Update::AttentionRead(target, read, succeeded) => {
-                    self.attention_read_pending = false;
-                    if succeeded {
-                        if let Some(entry) = self.attention.iter_mut().find(|entry| {
-                            entry.conversation_id == target.conversation_id
-                                && (!entry.conversation_id.is_empty() || entry.run_id == target.run_id)
-                        }) {
-                            if entry.unread_reply == read.unread_reply {
-                                entry.unread_reply = None;
-                            }
-                            if entry.unread_error.as_ref().map(|error| &error.run_id)
-                                == read.unread_error.as_ref()
-                            {
-                                entry.unread_error = None;
-                            }
-                        }
-                        self.attention.retain(|entry| {
-                            entry.unread_reply.is_some()
-                                || entry.unread_error.is_some()
-                                || entry.pending_approval.is_some()
-                                || entry.pending_question.is_some()
-                        });
-                    } else {
-                        self.attention_read_retry = Instant::now() + Duration::from_millis(1500);
                     }
                 }
                 Update::Snapshot(serial, id, result) if serial == self.snapshot_serial => {
@@ -363,7 +346,7 @@ impl Desktop {
                         Err(problem) => member.error = Some(problem),
                     }
                 }
-                Update::MemberSubmitted(dispatch_id, _message_id, result) => {
+                Update::MemberSubmitted(dispatch_id, result) => {
                     let Some(member) = self.team_workspace.members.get_mut(&dispatch_id) else {
                         continue;
                     };
@@ -376,9 +359,14 @@ impl Desktop {
                         Ok(None) => {
                             member.error = None;
                         }
-                        Err(failure) => {
+                        Err((failure, draft)) => {
                             member.error = Some(failure.detail.clone());
                             self.note = Some(failure.detail);
+                            if self.team_workspace.focused_member_id() == Some(dispatch_id.as_str()) {
+                                self.view.show_draft(draft);
+                            } else {
+                                self.view.other_drafts.push_back(draft);
+                            }
                         }
                     }
                 }
@@ -548,6 +536,11 @@ impl Desktop {
                     if epoch == self.epoch && self.reference_opening.as_ref() == Some(&id) =>
                 {
                     self.finish_reference_open(ctx, id, result);
+                }
+                Update::ReferenceTakeover(epoch, project_name, result)
+                    if epoch == self.epoch && self.reference_takeover_pending =>
+                {
+                    self.finish_reference_takeover(ctx, project_name, result);
                 }
                 Update::Workspace(epoch, includes_archived, result)
                     if epoch == self.catalog_epoch =>
@@ -960,16 +953,15 @@ impl Desktop {
         }
         let remote = self.remote.is_some();
         let activity_interval = if remote { 1_500 } else { 400 };
-        if !self.activity_pending
-            && !self.attention_read_pending
-            && self.last_runs.elapsed() >= Duration::from_millis(activity_interval)
+        if !self.activity_pending && self.last_runs.elapsed() >= Duration::from_millis(activity_interval)
         {
             self.last_runs = Instant::now();
             if let Some(remote) = self.remote.clone() {
                 self.activity_pending = true;
                 let snapshot_serial = self.snapshot_serial;
+                let read_revision = self.attention_read_revision;
                 self.background(ctx, move |_| {
-                    Update::Activity(snapshot_serial, remote.activity())
+                    Update::Activity(snapshot_serial, read_revision, remote.activity())
                 });
             } else {
                 self.apply_activity(ctx, self.service.activity());
@@ -1042,6 +1034,9 @@ impl Desktop {
     fn recover_missing_run(&mut self, ctx: &egui::Context, id: String, detail: &str) {
         self.snapshot_error = None;
         self.view.mark_missing_run(&id, detail);
+        if self.view.detached_attention_reply.as_ref() == Some(&id) {
+            self.view.unavailable_attention_reply = Some(id.clone());
+        }
         self.view.last_finished = Some(id);
         self.view.run = None;
         self.view.run_provider = None;
@@ -1082,6 +1077,10 @@ impl Desktop {
             .active_attention()
             .and_then(|entry| entry.unread_reply.clone());
         self.attention = activity.attention;
+        for read in self.attention_reads.iter().filter(|read| read.scope == scope) {
+            read.hide_markers(&mut self.attention);
+        }
+        self.flush_attention_reads(ctx);
         let window_focused =
             ctx.input(|input| input.focused && input.viewport().minimized != Some(true));
         let conversation_visible = window_focused

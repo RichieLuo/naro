@@ -218,6 +218,8 @@
       <div class="conversation-panes" id="conversation-panes">
         <div class="conversation-group" id="chat-group">
           <div class="conversation-tabs conversation-group-tabs" id="chat-group-tabs" role="tablist" aria-label="聊天记录" data-i18n-attrs="aria-label" hidden></div>
+          <nav id="team-view-switch" class="team-nav" aria-label="智能团队" data-i18n-attrs="aria-label" hidden></nav>
+          <section id="team-org-view" class="team-org-view" aria-label="团队架构" data-i18n-attrs="aria-label" hidden></section>
           <div class="conversation" id="conversation" tabindex="0" aria-label="聊天记录" data-i18n-attrs="aria-label">
             <div id="history-loading" class="area-loading" role="status" hidden>
               <span class="loading-spinner" aria-hidden="true"></span>
@@ -236,7 +238,6 @@
               <p class="notice" id="history-notice" role="status" hidden></p>
               <div class="messages" id="messages"></div>
               <div class="live" id="live" hidden></div>
-              <section id="collaboration-activity" class="collaboration-activity" aria-label="会话帮手活动" hidden></section>
             </div>
           </div>
         </div>
@@ -268,17 +269,8 @@
           </section>
         </div>
         <form class="composer" id="composer">
-          <div class="collaboration-controls" id="smart-team-strip" hidden>
-            <div class="smart-team-bar" id="smart-team-bar" data-enabled="true">
-              <button class="collaboration-feature" id="collaboration-manage" type="button" aria-haspopup="dialog" aria-controls="collaboration-dialog" aria-label="管理智能团队">
-                <span class="collaboration-feature-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><circle cx="7" cy="6.5" r="2.5"/><path d="M2.5 15.5v-1a4.5 4.5 0 0 1 9 0v1M13.2 4.2a2.4 2.4 0 0 1 0 4.6M14.7 10.3a4.2 4.2 0 0 1 2.8 4v1.2"/></svg></span>
-                <strong class="collaboration-feature-title">智能团队</strong>
-                <span class="smart-team-chips" id="collaboration-chips"></span>
-                <span class="collaboration-feature-action">管理</span>
-              </button>
-              <button class="smart-team-close" id="collaboration-toggle" type="button" aria-label="关闭智能团队" title="关闭智能团队">×</button>
-            </div>
-          </div>
+          <div id="smart-team-strip" hidden></div>
+          <section id="collaboration-activity" class="team-member-controls" aria-label="成员会话" data-i18n-attrs="aria-label" hidden></section>
           <button class="secondary question-reopen" id="question-reopen" type="button" aria-haspopup="dialog" aria-controls="question-dialog" hidden data-i18n>回答问题</button>
           <div class="draft-status" id="draft-status" hidden>
             <span id="withdrawn-draft-label" data-i18n>正在修改已撤回的消息</span>
@@ -312,10 +304,6 @@
                 <div id="permission-options" class="model-options"></div>
               </div>
             </section>
-            <button class="smart-team-trigger" id="collaboration-configure" type="button" aria-haspopup="dialog" aria-controls="collaboration-dialog" aria-pressed="true" aria-label="智能编排" title="智能编排" hidden>
-              <svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7" cy="6.5" r="2.5"/><path d="M2.5 15.5v-1a4.5 4.5 0 0 1 9 0v1M13.2 4.2a2.4 2.4 0 0 1 0 4.6M14.7 10.3a4.2 4.2 0 0 1 2.8 4v1.2"/></svg>
-              <span class="smart-team-trigger-count" id="collaboration-count" hidden></span>
-            </button>
             <span class="model-status-icon routing-indicator" id="routing-indicator" role="img" hidden></span>
             <button class="speed-toggle" id="model-speed" type="button" aria-label="快速模式" aria-pressed="false" hidden data-i18n-attrs="aria-label">
               <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">

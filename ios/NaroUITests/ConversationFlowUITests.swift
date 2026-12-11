@@ -29,6 +29,456 @@ final class ConversationFlowUITests: XCTestCase {
 
     override func setUp() { continueAfterFailure = false }
 
+    func testTeamMasterAndOrgChartSwipeRoundTrip() async throws {
+        let device: Device
+        do { device = try await control("history/fixture") }
+        catch { throw XCTSkip("Start the local fixture with ios/tests/run-smoke.mjs") }
+        let _: Empty = try await control("team-member/enable", method: "POST")
+        addTeardownBlock {
+            let _: Empty = try await self.control("team-member/disable", method: "POST")
+        }
+        let app = XCUIApplication()
+        app.launchArguments = ["-naro.ios.language", "zh-CN", "-naro.ios.selected-device", "unpaired"]
+        app.launchEnvironment["NARO_UI_TEST_LOOPBACK_PAIRING"] = device.address + "#pair=" + device.code
+        app.launch()
+
+        let sidebar = app.buttons["home.sessions"]
+        XCTAssertTrue(sidebar.waitForExistence(timeout: 10))
+        sidebar.tap()
+        let sidebarRow = app.buttons["sessions.row.conv:team-fixture-master"]
+        XCTAssertTrue(sidebarRow.waitForExistence(timeout: 8))
+        sidebarRow.tap()
+
+        let switcher = app.segmentedControls["team.switcher"]
+        let masterTab = switcher.buttons["team.tab.master"]
+        let orgTab = switcher.buttons["team.tab.org"]
+        let report = app.buttons.containing(NSPredicate(format: "label CONTAINS %@", "Simulator build")).firstMatch
+        let evidence = app.staticTexts["Build evidence"]
+        XCTAssertTrue(report.waitForExistence(timeout: 8))
+        XCTAssertTrue(masterTab.isSelected)
+        XCTAssertFalse(evidence.exists)
+
+        let reportCenter = report.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        reportCenter.press(forDuration: 0.03, thenDragTo: reportCenter.withOffset(CGVector(dx: -40, dy: 0)),
+                           withVelocity: .slow, thenHoldForDuration: 0.25)
+        XCTAssertTrue(masterTab.isSelected)
+        XCTAssertFalse(evidence.exists)
+
+        reportCenter.press(forDuration: 0.03, thenDragTo: reportCenter.withOffset(CGVector(dx: -145, dy: 0)),
+                           withVelocity: .slow, thenHoldForDuration: 0.25)
+        let task = app.buttons["team.org.task.task-latest"]
+        XCTAssertTrue(task.waitForExistence(timeout: 8))
+        XCTAssertTrue(orgTab.isSelected)
+        XCTAssertFalse(sidebarRow.exists)
+
+        let taskCenter = task.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        taskCenter.press(forDuration: 0.03, thenDragTo: taskCenter.withOffset(CGVector(dx: 145, dy: 0)),
+                         withVelocity: .fast, thenHoldForDuration: 0)
+        XCTAssertTrue(report.waitForExistence(timeout: 8))
+        XCTAssertTrue(masterTab.isSelected)
+        XCTAssertFalse(app.buttons["team.taskDetail.close"].exists)
+        XCTAssertFalse(evidence.exists, "Swiping from the report must leave it collapsed")
+        XCTAssertFalse(sidebarRow.exists)
+
+        let transcript = app.scrollViews["conversation.transcript"]
+        let message = transcript.staticTexts["Start the team"]
+        XCTAssertTrue(message.isHittable)
+        let messageCenter = message.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        messageCenter.press(forDuration: 0.03, thenDragTo: messageCenter.withOffset(CGVector(dx: -145, dy: 0)),
+                            withVelocity: .fast, thenHoldForDuration: 0)
+        XCTAssertTrue(orgTab.isSelected, "Unselected message text should allow swiping to the chart")
+        masterTab.tap()
+        XCTAssertTrue(masterTab.isSelected)
+
+        let content = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.5))
+        content.press(forDuration: 0.03, thenDragTo: content.withOffset(CGVector(dx: 180, dy: 0)),
+                      withVelocity: .fast, thenHoldForDuration: 0)
+        XCTAssertTrue(sidebarRow.waitForExistence(timeout: 8))
+    }
+
+    func testTeamMemberLocatesReusedTaskAndHandlesActions() async throws {
+        struct Action: Decodable {
+            let action: String
+            let dispatch_id: String
+            let message: String?
+            let approval_id: String?
+            let allow: Bool?
+            let question_id: String?
+            let answers: [String: [String]]?
+            let delete_branch: Bool?
+        }
+
+        let device: Device
+        do { device = try await control("history/fixture") }
+        catch { throw XCTSkip("Start the local fixture with ios/tests/run-smoke.mjs") }
+        let _: Empty = try await control("team-member/enable", method: "POST")
+        addTeardownBlock {
+            let _: Empty = try await self.control("team-member/disable", method: "POST")
+        }
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "-naro.ios.language", "zh-CN", "-naro.ios.selected-device", "unpaired",
+            "-naro.ios.effort-display", "text",
+        ]
+        app.launchEnvironment["NARO_UI_TEST_LOOPBACK_PAIRING"] = device.address + "#pair=" + device.code
+        app.launch()
+
+        let sidebar = app.buttons["home.sessions"]
+        XCTAssertTrue(sidebar.waitForExistence(timeout: 10))
+        sidebar.tap()
+        let master = app.buttons["sessions.row.conv:team-fixture-master"]
+        XCTAssertTrue(master.waitForExistence(timeout: 8))
+        XCTAssertFalse(app.buttons["sessions.row.conv:team-fixture-member"].exists)
+        master.tap()
+
+        let report = app.buttons.containing(NSPredicate(format: "label CONTAINS %@", "Simulator build")).firstMatch
+        XCTAssertTrue(report.waitForExistence(timeout: 8))
+        let evidence = app.staticTexts["Build evidence"]
+        XCTAssertFalse(evidence.exists)
+        report.tap()
+        XCTAssertTrue(evidence.waitForExistence(timeout: 8))
+        report.tap()
+        XCTAssertTrue(evidence.waitForNonExistence(timeout: 8))
+
+        let switcher = app.segmentedControls["team.switcher"]
+        XCTAssertTrue(switcher.waitForExistence(timeout: 8))
+        XCTAssertTrue((44...48).contains(switcher.frame.height), "Native switcher height: \(switcher.frame.height)")
+        let masterTab = switcher.buttons["team.tab.master"]
+        let org = switcher.buttons["team.tab.org"]
+        XCTAssertTrue(masterTab.isSelected)
+        XCTAssertTrue(masterTab.label.contains("Master"))
+        XCTAssertTrue(org.label.hasPrefix("团队架构, "))
+        org.tap()
+        XCTAssertTrue(org.isSelected)
+        masterTab.tap()
+        XCTAssertTrue(masterTab.isSelected)
+        org.tap()
+        let earlierTask = app.buttons["team.org.task.task-older"]
+        XCTAssertTrue(earlierTask.waitForExistence(timeout: 8))
+        earlierTask.tap()
+        let locate = app.buttons["team.taskDetail.locate"]
+        XCTAssertTrue(locate.waitForExistence(timeout: 8))
+        XCTAssertTrue(locate.isEnabled)
+        locate.tap()
+
+        let back = app.buttons["team.member.back"]
+        XCTAssertTrue(back.waitForExistence(timeout: 10))
+        let firstHandoff = app.buttons.containing(NSPredicate(format: "label CONTAINS %@", "First handoff")).firstMatch
+        await fulfillment(of: [XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "hittable == true"), object: firstHandoff
+        )], timeout: 10)
+        XCTAssertTrue(firstHandoff.label.contains("Master 派发任务"))
+        XCTAssertFalse(firstHandoff.label.contains("task-older"))
+        let checklist = app.staticTexts["Delivery checklist"]
+        XCTAssertFalse(checklist.exists)
+        firstHandoff.tap()
+        XCTAssertTrue(checklist.waitForExistence(timeout: 8))
+        firstHandoff.tap()
+        XCTAssertTrue(checklist.waitForNonExistence(timeout: 8))
+
+        let memberActions = app.buttons["team.member.actions"]
+        memberActions.tap()
+        app.buttons["team.member.diff"].tap()
+        XCTAssertTrue(app.staticTexts["Builder.swift"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["+struct Builder {}"].exists)
+        app.buttons["关闭"].firstMatch.tap()
+
+        memberActions.tap()
+        app.buttons["team.member.rework"].tap()
+        let submit = app.buttons["team.member.rework.submit"]
+        XCTAssertTrue(submit.waitForExistence(timeout: 8))
+        submit.tap()
+        XCTAssertTrue(submit.waitForNonExistence(timeout: 8))
+
+        let composer = app.textFields["conversation.composer"]
+        XCTAssertTrue(composer.waitForExistence(timeout: 8))
+        composer.tap()
+        composer.typeText("Check the build")
+        let send = app.buttons["conversation.send"]
+        XCTAssertTrue(send.isEnabled)
+        send.tap()
+        await fulfillment(of: [XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "value != %@", "Check the build"), object: composer
+        )], timeout: 8)
+
+        let allow = app.buttons["允许一次"]
+        XCTAssertTrue(allow.waitForExistence(timeout: 8))
+        allow.tap()
+        let choice = app.buttons["Simulator"]
+        XCTAssertTrue(choice.waitForExistence(timeout: 8))
+        choice.tap()
+        app.buttons["提交答案"].tap()
+        let streamedReply = app.staticTexts.containing(NSPredicate(
+            format: "label CONTAINS %@", "with the selected target."
+        )).firstMatch
+        XCTAssertTrue(streamedReply.waitForExistence(timeout: 8))
+        let stop = app.buttons["conversation.stop"]
+        XCTAssertTrue(stop.waitForExistence(timeout: 8))
+        stop.tap()
+        XCTAssertTrue(stop.waitForNonExistence(timeout: 8))
+
+        memberActions.tap()
+        let merge = app.buttons["team.member.merge"]
+        XCTAssertTrue(merge.waitForExistence(timeout: 8))
+        merge.tap()
+        let merged = app.staticTexts["分支已合并"]
+        XCTAssertTrue(merged.waitForExistence(timeout: 8))
+        memberActions.tap()
+        app.buttons["team.member.cleanup"].tap()
+        let confirmCleanup = app.buttons["删除 Worktree 和分支"]
+        XCTAssertTrue(confirmCleanup.waitForExistence(timeout: 8))
+        let beforeConfirmation: [Action] = try await control("team-member/actions")
+        XCTAssertEqual(beforeConfirmation.last?.action, "merge_worktree")
+        confirmCleanup.tap()
+        XCTAssertTrue(app.staticTexts["team.member.branch"].waitForNonExistence(timeout: 8))
+
+        let actions: [Action] = try await control("team-member/actions")
+        XCTAssertEqual(actions.map(\.action), [
+            "worktree_diff", "reject_member", "send_message", "approve", "answer_question",
+            "stop_worker", "merge_worktree", "cleanup_worktree",
+        ])
+        XCTAssertEqual(Set(actions.map(\.dispatch_id)), ["dispatch-reused"])
+        XCTAssertEqual(actions[1].message, "用户未填写具体修改意见，请重新与用户确认需求。")
+        XCTAssertEqual(actions[2].message, "Check the build")
+        XCTAssertEqual(actions[3].approval_id, "member-approval")
+        XCTAssertEqual(actions[3].allow, true)
+        XCTAssertEqual(actions[4].question_id, "member-question")
+        XCTAssertEqual(actions[4].answers, ["target": ["Simulator"]])
+        XCTAssertEqual(actions.last?.delete_branch, true)
+        back.tap()
+        XCTAssertTrue(earlierTask.waitForExistence(timeout: 8))
+        app.buttons["team.org.role.builder"].tap()
+        XCTAssertTrue(back.waitForExistence(timeout: 8))
+        let latestHandoff = app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "Second handoff")).firstMatch
+        XCTAssertTrue(latestHandoff.waitForExistence(timeout: 8))
+    }
+
+    func testTeamLegacyMemberShowsArchivedDeliveryAndSupportsEdgePop() async throws {
+        let app = try await openLegacyTeamMember(mode: "expired")
+        XCTAssertTrue(app.staticTexts["Build the second feature"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["Implement and verify the archived feature"].exists)
+        XCTAssertTrue(app.staticTexts["Archived delivery verified"].exists)
+        XCTAssertTrue(app.staticTexts["Archived build output"].exists)
+        XCTAssertTrue(app.staticTexts["Sources/ArchivedFeature.swift"].exists)
+        XCTAssertTrue(app.staticTexts["该历史派发未保存独立会话记录，以上为已记录的交付内容"].exists)
+        let reads: Int = try await control("team-member/snapshot-reads")
+        XCTAssertEqual(reads, 1)
+
+        let back = app.buttons["team.member.back"]
+        let edge = app.coordinate(withNormalizedOffset: CGVector(dx: 0.005, dy: 0.45))
+        let right = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.45))
+        edge.press(forDuration: 0.03, thenDragTo: right, withVelocity: .fast, thenHoldForDuration: 0)
+        XCTAssertTrue(back.waitForNonExistence(timeout: 8))
+        let member = app.buttons["team.org.role.builder"]
+        XCTAssertTrue(member.isHittable)
+        let sidebarRow = app.buttons["sessions.row.conv:team-fixture-master"]
+        let detail = app.buttons["team.taskDetail.close"]
+        let switcher = app.segmentedControls["team.switcher"]
+        let masterTab = switcher.buttons["team.tab.master"]
+        let orgTab = switcher.buttons["team.tab.org"]
+        let task = app.buttons["team.org.task.task-latest"]
+        XCTAssertTrue(task.isHittable)
+
+        let taskCenter = task.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        taskCenter.press(forDuration: 0.03, thenDragTo: taskCenter.withOffset(CGVector(dx: 40, dy: 0)),
+                         withVelocity: .slow, thenHoldForDuration: 0.25)
+        XCTAssertTrue(orgTab.isSelected, "A short horizontal drag should stay on the team chart")
+        XCTAssertFalse(detail.exists)
+        XCTAssertFalse(back.exists)
+        XCTAssertFalse(sidebarRow.exists)
+
+        taskCenter.press(forDuration: 0.03, thenDragTo: taskCenter.withOffset(CGVector(dx: 145, dy: 0)),
+                         withVelocity: .fast, thenHoldForDuration: 0)
+        XCTAssertTrue(masterTab.isSelected)
+        XCTAssertFalse(detail.exists)
+        XCTAssertFalse(back.exists)
+        XCTAssertFalse(sidebarRow.exists)
+
+        orgTab.tap()
+        let roleCenter = member.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        roleCenter.press(forDuration: 0.03, thenDragTo: roleCenter.withOffset(CGVector(dx: 145, dy: 0)),
+                         withVelocity: .fast, thenHoldForDuration: 0)
+        XCTAssertTrue(masterTab.isSelected)
+        XCTAssertFalse(back.exists)
+        XCTAssertFalse(sidebarRow.exists)
+
+        orgTab.tap()
+        app.scrollViews["team.orgChart"].swipeDown(velocity: .slow)
+        XCTAssertTrue(orgTab.isSelected)
+        XCTAssertFalse(detail.exists)
+        XCTAssertFalse(sidebarRow.exists)
+        task.tap()
+        XCTAssertTrue(detail.waitForExistence(timeout: 5))
+        detail.tap()
+        XCTAssertTrue(detail.waitForNonExistence(timeout: 5))
+        masterTab.tap()
+
+        let transcript = app.scrollViews["conversation.transcript"]
+        XCTAssertTrue(transcript.isHittable)
+        let content = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.5))
+        content.press(forDuration: 0.03, thenDragTo: content.withOffset(CGVector(dx: 180, dy: 0)),
+                      withVelocity: .fast, thenHoldForDuration: 0)
+        XCTAssertTrue(sidebarRow.waitForExistence(timeout: 8))
+    }
+
+    func testTeamLegacyMemberRecoversRecentRunSnapshotAndSwipesBackFromTranscript() async throws {
+        let app = try await openLegacyTeamMember(mode: "recent")
+        let transcript = app.scrollViews["conversation.transcript"]
+        let instruction = transcript.buttons.containing(NSPredicate(format: "label CONTAINS %@", "Master 追加指令")).firstMatch
+        let instructionBody = app.staticTexts["Recovered instructions"]
+        let reply = app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "Recovered member reply")).firstMatch
+        let back = app.buttons["team.member.back"]
+        let sidebarRow = app.buttons["sessions.row.conv:team-fixture-master"]
+        XCTAssertTrue(instruction.waitForExistence(timeout: 8))
+        XCTAssertTrue(reply.waitForExistence(timeout: 8))
+        XCTAssertTrue(instruction.isHittable)
+        XCTAssertFalse(instruction.label.contains("naro_worker_done"))
+        XCTAssertFalse(instructionBody.exists)
+        let reads: Int = try await control("team-member/snapshot-reads")
+        XCTAssertEqual(reads, 1)
+
+        let center = instruction.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        XCTAssertGreaterThan(center.screenPoint.x, transcript.frame.minX + transcript.frame.width * 0.35)
+        center.press(forDuration: 0.03, thenDragTo: center.withOffset(CGVector(dx: 40, dy: 0)),
+                     withVelocity: .slow, thenHoldForDuration: 0.25)
+        XCTAssertTrue(back.isHittable)
+        XCTAssertFalse(instructionBody.exists, "A short drag must leave the directive collapsed")
+        XCTAssertFalse(sidebarRow.exists)
+
+        center.press(forDuration: 0.03, thenDragTo: center.withOffset(CGVector(dx: 145, dy: 0)),
+                     withVelocity: .fast, thenHoldForDuration: 0)
+        XCTAssertTrue(back.waitForNonExistence(timeout: 8))
+        let orgTab = app.segmentedControls["team.switcher"].buttons["team.tab.org"]
+        let member = app.buttons["team.org.role.builder"]
+        XCTAssertTrue(member.waitForExistence(timeout: 8))
+        XCTAssertTrue(orgTab.isSelected)
+        XCTAssertFalse(sidebarRow.exists)
+
+        member.tap()
+        XCTAssertTrue(back.waitForExistence(timeout: 8))
+        XCTAssertTrue(instruction.waitForExistence(timeout: 8))
+        XCTAssertFalse(instructionBody.exists)
+        instruction.tap()
+        XCTAssertTrue(instructionBody.waitForExistence(timeout: 8))
+        XCTAssertFalse(app.staticTexts["Archived delivery verified"].exists)
+    }
+
+    func testTeamPlanApprovalAndSwitcherInBothAppearances() async throws {
+        struct PlanAction: Decodable {
+            let action: String
+            let plan_id: String
+        }
+
+        let device: Device
+        do { device = try await control("history/fixture") }
+        catch { throw XCTSkip("Start the local fixture with ios/tests/run-smoke.mjs") }
+        addTeardownBlock {
+            let _: Empty = try await self.control("team-member/disable", method: "POST")
+        }
+        let app = XCUIApplication()
+        app.launchEnvironment["NARO_UI_TEST_LOOPBACK_PAIRING"] = device.address + "#pair=" + device.code
+
+        for appearance in ["light", "dark"] {
+            let _: Empty = try await control("team-member/enable?plan=1&dense-master=1", method: "POST")
+            app.launchArguments = ["-naro.ios.language", "zh-CN", "-naro.ios.selected-device", "unpaired",
+                                   "-naro.ios.appearance", appearance]
+            app.launch()
+            let sidebar = app.buttons["home.sessions"]
+            XCTAssertTrue(sidebar.waitForExistence(timeout: 10))
+            sidebar.tap()
+            let master = app.buttons["sessions.row.conv:team-fixture-master"]
+            XCTAssertTrue(master.waitForExistence(timeout: 8))
+            master.tap()
+
+            let switcher = app.segmentedControls["team.switcher"]
+            XCTAssertTrue(switcher.waitForExistence(timeout: 8))
+            XCTAssertTrue((44...48).contains(switcher.frame.height), "Native switcher height: \(switcher.frame.height)")
+            let masterTab = switcher.buttons["team.tab.master"]
+            let org = switcher.buttons["team.tab.org"]
+            XCTAssertTrue(masterTab.label.contains("待审批"))
+            XCTAssertEqual(org.label, "团队架构, 待处理 1")
+            let approve = app.buttons["conversation.teamPlan.approve"]
+            let composer = app.descendants(matching: .any)["conversation.composer"].firstMatch
+            XCTAssertTrue(approve.waitForExistence(timeout: 8))
+            XCTAssertTrue(composer.isHittable)
+            masterTab.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+                .press(forDuration: 0.1, thenDragTo: org.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)))
+            XCTAssertTrue(org.isSelected)
+            XCTAssertTrue(app.scrollViews["team.orgChart"].exists)
+            capture("team-chart-hides-composer-and-plan-\(appearance)", in: app)
+            XCTAssertTrue(!approve.isHittable || !approve.isEnabled)
+            XCTAssertTrue(!composer.isHittable || !composer.isEnabled)
+            masterTab.tap()
+            XCTAssertTrue(masterTab.isSelected)
+
+            XCTAssertTrue(approve.isHittable)
+            XCTAssertTrue(composer.isHittable)
+            XCTAssertEqual(approve.label, "确认开工")
+            XCTAssertTrue(approve.isEnabled)
+            capture("team-plan-approval-\(appearance)", in: app)
+            approve.tap()
+            XCTAssertFalse(approve.isEnabled)
+            capture("team-plan-approval-disabled-\(appearance)", in: app)
+            let actions: [PlanAction] = try await control("team-member/actions")
+            XCTAssertEqual(actions.map(\.action), ["approve_plan"])
+            XCTAssertEqual(actions.map(\.plan_id), ["team-fixture-plan"])
+            let _: Empty = try await control("team-member/finish-plan-approval", method: "POST")
+            XCTAssertTrue(approve.waitForNonExistence(timeout: 8))
+            XCTAssertEqual(masterTab.label, "Master")
+            XCTAssertEqual(org.label, "团队架构, 已完成")
+
+            let transcript = app.scrollViews["conversation.transcript"]
+            let review = transcript.staticTexts.containing(NSPredicate(
+                format: "label BEGINSWITH %@", "Master review notes."
+            )).firstMatch
+            XCTAssertTrue(review.waitForExistence(timeout: 8))
+            let upper = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.35))
+            let lower = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.65))
+            lower.press(forDuration: 0.1, thenDragTo: upper, withVelocity: .slow, thenHoldForDuration: 0.2)
+            XCTAssertLessThan(review.frame.minY, switcher.frame.minY)
+            XCTAssertGreaterThan(review.frame.maxY, switcher.frame.maxY)
+            capture("team-switcher-over-transcript-\(appearance)", in: app)
+            let reviewPosition = review.frame.minY
+            for _ in 0..<2 {
+                org.tap()
+                XCTAssertTrue(org.isSelected)
+                masterTab.tap()
+                XCTAssertTrue(masterTab.isSelected)
+                XCTAssertEqual(review.frame.minY, reviewPosition, accuracy: 2)
+            }
+            app.terminate()
+        }
+    }
+
+    private func openLegacyTeamMember(mode: String) async throws -> XCUIApplication {
+        let device: Device
+        do { device = try await control("history/fixture") }
+        catch { throw XCTSkip("Start the local fixture with ios/tests/run-smoke.mjs") }
+        let _: Empty = try await control("team-member/enable?legacy=\(mode)", method: "POST")
+        addTeardownBlock {
+            let _: Empty = try await self.control("team-member/disable", method: "POST")
+        }
+        let app = XCUIApplication()
+        app.launchArguments = ["-naro.ios.language", "zh-CN", "-naro.ios.selected-device", "unpaired"]
+        app.launchEnvironment["NARO_UI_TEST_LOOPBACK_PAIRING"] = device.address + "#pair=" + device.code
+        app.launch()
+
+        let sidebar = app.buttons["home.sessions"]
+        XCTAssertTrue(sidebar.waitForExistence(timeout: 10))
+        sidebar.tap()
+        let master = app.buttons["sessions.row.conv:team-fixture-master"]
+        XCTAssertTrue(master.waitForExistence(timeout: 8))
+        master.tap()
+        let org = app.segmentedControls["team.switcher"].buttons["team.tab.org"]
+        XCTAssertTrue(org.waitForExistence(timeout: 8))
+        org.tap()
+        let member = app.buttons["team.org.role.builder"]
+        XCTAssertTrue(member.waitForExistence(timeout: 8))
+        member.tap()
+        XCTAssertTrue(app.buttons["team.member.back"].waitForExistence(timeout: 8))
+        return app
+    }
+
     func testLinkedSessionAppearsOnceAmongAllEngines() async throws {
         let device: Device
         do { device = try await control("history/fixture") }
@@ -158,6 +608,7 @@ final class ConversationFlowUITests: XCTestCase {
         do { device = try await control("attention/expired", method: "POST") }
         catch { throw XCTSkip("Start the local fixture with ios/tests/run-smoke.mjs") }
         addTeardownBlock {
+            let _: Empty = try await self.control("history/release", method: "POST")
             let _: Empty = try await self.control("attention/expired/clear", method: "POST")
         }
         let app = XCUIApplication()
@@ -173,17 +624,20 @@ final class ConversationFlowUITests: XCTestCase {
         row.tap()
         XCTAssertTrue(app.staticTexts["Read the saved reply"].waitForExistence(timeout: 8))
         sidebar.tap()
+        let _: Empty = try await control("history/hold", method: "POST")
         let _: Empty = try await control("attention/expired/publish", method: "POST")
         await expectText("未读回复", in: row)
         row.tap()
-        XCTAssertTrue(app.staticTexts["Saved reply after run expiry"].waitForExistence(timeout: 8))
         var received = false
         for _ in 0..<20 {
             received = try await control("attention/expired/received")
             if received { break }
             try await Task.sleep(for: .milliseconds(400))
         }
-        XCTAssertTrue(received)
+        XCTAssertTrue(received, "Opening the conversation sends its receipt while history is still loading")
+        XCTAssertFalse(app.staticTexts["Saved reply after run expiry"].exists)
+        let _: Empty = try await control("history/release", method: "POST")
+        XCTAssertTrue(app.staticTexts["Saved reply after run expiry"].waitForExistence(timeout: 8))
         sidebar.tap()
         XCTAssertTrue(row.waitForExistence(timeout: 8))
         await fulfillment(of: [XCTNSPredicateExpectation(

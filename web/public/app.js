@@ -1,4 +1,4 @@
-import {createConversationHelpers} from "/smart-teams.js";
+import {createConversationHelpers, isTeamWake, parseMasterInstruction, parseTeamWake} from "/smart-teams.js";
 import {createHistoryStore} from "/app/history-store.js";
 import {createRemotePicker} from "/app/remote-picker.js";
 import {createMarkdownPreview} from "/app/markdown-preview.js";
@@ -594,6 +594,23 @@ function chatIsAtBottom() {
 }
 
 function scrollToLatest() {
+  if (view.teamTaskLocator && chatHistoryVisible()) {
+    const {id, title} = view.teamTaskLocator;
+    const cards = [...conversation.querySelectorAll("#messages [data-task-title], #live [data-task-title]")];
+    const rows = [...conversation.querySelectorAll("#messages .message.user, #live .message.user")];
+    const find = marker => marker && rows.find(row => row.querySelector(".message-text")?.textContent.includes(marker));
+    const match = (id && cards.find(card => card.dataset.taskId === id)) || find(id && "(`" + id + "`)") ||
+      (title && cards.find(card => (!id || !card.dataset.taskId) && card.dataset.taskTitle === title)) || find(id) || find(title);
+    if (match) {
+      view.teamTaskLocator = null;
+      view.followLatest = false;
+      conversation.querySelector(".team-task-highlight")?.classList.remove("team-task-highlight");
+      match.scrollIntoView({block: "center"});
+      match.classList.add("team-task-highlight");
+      setTimeout(() => match.classList.remove("team-task-highlight"), 2400);
+    }
+    return;
+  }
   if ((isNewView(view) && $("live").hidden) || !view.followLatest || !chatHistoryVisible()) return;
   const bottom = Math.max(0, conversation.scrollHeight - conversation.clientHeight);
   if (Math.abs(conversation.scrollTop - bottom) > 0.5) conversation.scrollTop = bottom;
@@ -826,7 +843,7 @@ async function restoreDeviceView() {
     else if (state.run) openRunning(state.run);
     else if (state.attentionRun) openAttention({provider: state.provider, run_id: state.attentionRun, title: state.title});
     else startNew(state.provider, state.cwd, state.location?.startsWith("project:") ? state.location.slice(8) : null, state);
-    if (providers.includes(state.target) && (state.targetProviderSelected || activeTargetProvider(view) !== state.target)) {
+    if (!teamEngineLocked(view) && providers.includes(state.target) && (state.targetProviderSelected || activeTargetProvider(view) !== state.target)) {
       selectTargetProvider(state.target);
       view.targetProviderSelected = state.targetProviderSelected ?? true;
     }
@@ -936,20 +953,22 @@ const REMOTE_ACCESS_NOTICES = new Map([
   ["remote_git_access_disabled", REMOTE_GIT_ACCESS_NOTICE],
 ]);
 
-async function api(path, body, {quiet = false, binary = false, method = undefined, scope = deviceScope} = {}) {
+async function api(path, body, {quiet = false, binary = false, method = undefined, scope = deviceScope, keepalive = false, signal} = {}) {
   const retryDelays = path === "/access" || path === "/logout" ? [] : [700, 1200];
   let attempt = 0;
   const httpMethod = method || (body === undefined ? "GET" : "POST");
   while (true) {
+    if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
     let response;
     try {
-      const init = {method: httpMethod, cache: "no-store"};
+      const init = {method: httpMethod, cache: "no-store", keepalive, signal};
       if (body !== undefined) {
         init.headers = {"Content-Type": "application/json"};
         init.body = JSON.stringify(body);
       }
       response = await fetch(scope.slice(0, -1) + "/api" + path, init);
-    } catch {
+    } catch (problem) {
+      if (signal?.aborted) throw problem;
       if (httpMethod === "GET" && attempt === 0) {
         attempt += 1;
         await new Promise((resolve) => setTimeout(resolve, 300));
@@ -1059,6 +1078,7 @@ function setPaired(value, name, owned = true, clientId) {
     $("quota-details").replaceChildren();
     ++inventoryEpoch;
     historyLoading = false;
+    pendingPins.clear();
     workspaceData = emptyWorkspaceData;
     sidebarArchived = false;
     $("show-projects").setAttribute("aria-pressed", "true");
@@ -1094,7 +1114,7 @@ function chatPageVisible() {
 }
 
 function chatHistoryVisible() {
-  return chatPageVisible() && !conversation.hidden;
+  return chatPageVisible() && !conversation.hidden && !$("chat-group").hasAttribute("data-team-org");
 }
 
 function saveChatPage() {
@@ -1197,7 +1217,12 @@ function runningSpinner() {
 }
 
 const attentionKey = (_provider, sessionId, runId) => sessionId ? `conv:${sessionId}` : `run:${runId}`;
-const attentionFor = (provider, sessionId, runId) => attention.get(attentionKey(provider, sessionId, runId));
+function attentionFor(provider, sessionId, runId) {
+  const item = attention.get(attentionKey(provider, sessionId, runId));
+  if (item && item.provider !== provider && isMemberAttention(item)) return null;
+  return item;
+}
+const isMemberAttention = item => helperUI.ownsSession(convIdOf(item), item.provider, item.run_id);
 const attentionLabels = {pending_approval: "权限待确认", unread_error: "会话出错", unread_reply: "未读回复"};
 const attentionMarksFor = status => Object.keys(attentionLabels).filter(kind => status?.[kind]);
 
@@ -1218,16 +1243,30 @@ function attentionMarks(kinds) {
   return marks;
 }
 
-function updateSessionRowStatus(row, title, subtitle, status, isRunning, isSending = false) {
+function teamBadge(name) {
+  const badge = element("span", name, "team-sidebar-badge");
+  badge.title = name;
+  return badge;
+}
+
+function teamAttentionDot() {
+  const dot = element("span", "", "team-attention-dot");
+  dot.title = t("待处理");
+  dot.setAttribute("aria-hidden", "true");
+  return dot;
+}
+
+function updateSessionRowStatus(row, title, subtitle, status, isRunning, isSending = false, team = null) {
   const kinds = attentionMarksFor(status);
   const labels = kinds.map(kind => t(attentionLabels[kind]));
   if (row.querySelector(".session-pin")) labels.unshift(t("已置顶"));
   if (isRunning) labels.push(t("正在运行"));
   if (isSending) labels.push(t("发送中"));
+  if (team?.attention) labels.push(t("待处理"));
   const meta = row.querySelector(".session-meta");
   meta.firstElementChild.replaceWith(attentionMarks(kinds));
-  meta.hidden = !kinds.length && !isRunning && !isSending;
-  row.setAttribute("aria-label", [title, subtitle, ...labels].filter(Boolean).join(" · "));
+  meta.hidden = !kinds.length && !isRunning && !isSending && !team?.attention;
+  row.setAttribute("aria-label", [title, subtitle, team?.name, ...labels].filter(Boolean).join(" · "));
 }
 
 function scheduleAttentionRead() {
@@ -1265,46 +1304,69 @@ async function loadAttentionReply(target, token) {
   }
 }
 
-async function readVisibleAttention() {
+function conversationAttention(target) {
+  const runId = target.run || target.lastFinished || target.attentionRun;
+  return attentionFor(target.provider, target.sessionId, runId);
+}
+
+function readOpenedAttention(target, history) {
+  if (document.hidden || !chatHistoryVisible()) return;
+  const item = conversationAttention(target);
+  if (!item) return;
+  const {unread_reply: reply, unread_error: failure} = item;
+  if (failure) {
+    target.attentionError = failure;
+    renderRun();
+  }
+  if (reply) void Promise.resolve(history).then(() => {
+    if (view === target) void loadAttentionReply(target, reply);
+  });
+  queueAttentionRead(item, reply, failure?.run_id);
+}
+
+function readVisibleAttention() {
   if (!chatHistoryVisible() || document.hidden || sidebarOpen() ||
       document.querySelector("dialog[open]")) return;
   const target = view;
-  const runId = target.run || target.lastFinished || target.attentionRun;
-  let key = attentionKey(target.provider, target.sessionId, runId);
-  let item = attention.get(key);
-  if (!item && target.sessionId) {
-    const matching = [...attention].find(([, entry]) => convIdOf(entry) === target.sessionId);
-    if (matching) [key, item] = matching;
-  }
+  const item = conversationAttention(target);
   if (!item) return;
   const {unread_reply: reply, unread_error: failure} = item;
   if (failure && target.attentionError?.run_id !== failure.run_id) {
     target.attentionError = failure;
     renderRun();
-    scheduleAttentionRead();
-    return;
   }
-  // Opening the conversation counts as reading it: acknowledge once the reply is
-  // loaded/rendered rather than only when the transcript sits at the very bottom.
-  const read = {};
-  if (reply && target.readableReply === reply) read.unread_reply = reply;
-  else if (reply) void loadAttentionReply(target, reply);
-  if (failure) read.unread_error = failure.run_id;
-  const requests = attentionReads;
-  if (!Object.keys(read).length || requests.has(key)) return;
+  const shown = target.followLatest && reply && target.readableReply === reply;
+  if (target.followLatest && reply && !shown) void loadAttentionReply(target, reply);
+  queueAttentionRead(item, shown ? reply : null, failure?.run_id);
+}
+
+function clearReadMarkers(item, read) {
+  if (read.unread_reply && item.unread_reply === read.unread_reply) delete item.unread_reply;
+  if (read.unread_error && item.unread_error?.run_id === read.unread_error) delete item.unread_error;
+}
+
+function queueAttentionRead(item, reply, failure) {
+  if (!reply && !failure) return;
   const convId = convIdOf(item);
+  const key = attentionKey(item.provider, convId, item.run_id);
   const path = convId ? `/conversations/${encodeURIComponent(convId)}/attention`
     : `/runs/${encodeURIComponent(item.run_id)}/attention`;
-  requests.add(key);
+  const read = {unread_reply: reply || undefined, unread_error: failure || undefined};
+  const request = {key, path, read, sending: false};
+  attentionReads.add(request);
+  updateReadAttention(key, current => clearReadMarkers(current, read));
+  void sendAttentionRead(request, attentionReads);
+}
+
+async function sendAttentionRead(request, requests) {
+  if (request.sending) return;
+  request.sending = true;
   try {
-    await api(path, read, {quiet: true});
-    if (requests !== attentionReads) return;
-    updateReadAttention(key, current => {
-      if (read.unread_reply && current.unread_reply === read.unread_reply) delete current.unread_reply;
-      if (read.unread_error && current.unread_error?.run_id === read.unread_error) delete current.unread_error;
-    });
+    await api(request.path, request.read, {quiet: true, keepalive: true});
+    requests.delete(request);
+    if (requests === attentionReads) ++attentionVersion;
   } catch {} finally {
-    requests.delete(key);
+    request.sending = false;
   }
 }
 
@@ -1314,7 +1376,7 @@ function updateReadAttention(key, mutate) {
   if (!attention.has(key)) return;
   const item = {...attention.get(key)};
   mutate(item);
-  if (attentionMarksFor(item).length) attention.set(key, item);
+  if (attentionMarksFor(item).length || item.pending_question) attention.set(key, item);
   else attention.delete(key);
   renderSidebar();
 }
@@ -1506,6 +1568,7 @@ function renderFilters() {
 }
 
 function selectTargetProvider(next) {
+  if (teamEngineLocked(view)) return;
   view.targetProviderSelected = true;
   const current = activeTargetProvider(view);
   if (current === next) return;
@@ -1533,45 +1596,52 @@ function workspaceListLoaded() {
   return sidebarArchived ? workspaceData.archiveLoaded : workspaceData.projectsLoaded;
 }
 
-const sidebarPinKeys = {
-  projects: "narolink.sidebar-pins:v1:" + deviceScope + ":projects",
-  conversations: "narolink.sidebar-pins:v1:" + deviceScope + ":conversations",
-};
+const pendingPins = new Map();
 
-function readSidebarPins(kind) {
-  try {
-    const ids = JSON.parse(localStorage.getItem(sidebarPinKeys[kind]));
-    return Array.isArray(ids) ? new Set(ids) : null;
-  } catch {
-    return null;
-  }
+function sidebarPinned(kind, record) {
+  return pendingPins.get(`${kind}/${record?.id}`)?.pinned ?? Boolean(record?.pinned);
 }
 
-const sidebarPins = {
-  projects: readSidebarPins("projects"),
-  conversations: readSidebarPins("conversations"),
-};
-
-function saveSidebarPins(kind, ids) {
-  sidebarPins[kind] = ids;
-  try { localStorage.setItem(sidebarPinKeys[kind], JSON.stringify([...ids])); } catch {}
+function isConversationPinned(id) {
+  const record = workspaceData.conversations.find(conv => conv.id === id)
+    ?? (view.sessionId === id ? view.data : null);
+  return sidebarPinned("conversations", record ?? {id});
 }
 
-function toggleSidebarPin(kind, id) {
-  const ids = new Set(readSidebarPins(kind) ?? sidebarPins[kind] ?? []);
-  if (ids.has(id)) ids.delete(id);
-  else ids.add(id);
-  saveSidebarPins(kind, ids);
-  renderSidebar();
-}
-
-addEventListener("storage", event => {
-  for (const kind of Object.keys(sidebarPinKeys)) {
-    if (event.key !== sidebarPinKeys[kind]) continue;
-    sidebarPins[kind] = readSidebarPins(kind);
+function setSidebarPin(kind, id, pinned) {
+  const key = `${kind}/${id}`;
+  const pending = pendingPins.get(key);
+  if (pending) {
+    pending.pinned = pinned;
     renderSidebar();
+    return;
   }
-});
+  const change = {pinned};
+  pendingPins.set(key, change);
+  renderSidebar();
+  void saveSidebarPin(kind, id, key, change);
+}
+
+async function saveSidebarPin(kind, id, key, change) {
+  while (pendingPins.get(key) === change) {
+    const pinned = change.pinned;
+    let failed = false;
+    try {
+      const saved = await api(`/${kind}/${encodeURIComponent(id)}`, {pinned}, {method: "PATCH", quiet: true, keepalive: true});
+      if (pendingPins.get(key) !== change) return;
+      if (saved?.id !== id || typeof saved.pinned !== "boolean") throw new Error();
+      workspaceData = {...workspaceData, [kind]: workspaceData[kind].map(row => row.id === id ? {...row, pinned: saved.pinned} : row)};
+      if (kind === "conversations" && view.sessionId === id && view.data) view.data.pinned = saved.pinned;
+    } catch {
+      if (pendingPins.get(key) !== change) return;
+      failed = true;
+    }
+    if (pinned !== change.pinned) continue;
+    pendingPins.delete(key);
+    if (failed) feedback("置顶操作失败");
+    void refreshHistories();
+  }
+}
 
 function normalizeConversation(conv) {
   if (!conv) return conv;
@@ -1589,7 +1659,6 @@ function normalizeConversation(conv) {
     default_provider: conv.default_provider || prov,
     default_model: conv.default_model ?? conv.last_model ?? conv.model ?? null,
     updated: conv.updated_at ?? conv.updated ?? 0,
-    pinned: sidebarPins.conversations?.has(conv.id) ?? false,
   };
 }
 
@@ -1598,13 +1667,14 @@ function normalizeProject(project) {
   return {
     ...project,
     roots: project.roots || (project.root_path ? [project.root_path] : []),
-    pinned: sidebarPins.projects?.has(project.id) ?? false,
+    pinned: sidebarPinned("projects", project),
   };
 }
 
 function sessionListing(archived = false) {
-  const rows = workspaceData.conversations.filter(conv => Boolean(conv.archived) === archived)
-    .map(normalizeConversation).sort((a, b) => b.updated - a.updated);
+  const rows = workspaceData.conversations.filter(conv => Boolean(conv.archived) === archived && !helperUI.ownsSession(conv.id, conv.last_provider || conv.provider, conv.run_id))
+    .map(conv => ({...normalizeConversation(conv), pinned: sidebarPinned("conversations", conv)}))
+    .sort((a, b) => b.updated - a.updated);
   return {owners: new Map(), rows};
 }
 
@@ -1786,20 +1856,24 @@ function renderSidebar() {
   const sessionKey = session => attentionKey(session.provider, session.id, session.pendingRun?.id);
   const runningBySession = new Map();
   for (const task of running) {
+    if (helperUI.ownsSession(convIdOf(task), task.provider, task.id)) continue;
     const key = attentionKey(task.provider, convIdOf(task), task.id);
     runningBySession.set(key, task);
   }
   const listedIds = new Set(workspaceData.conversations.map(session => session.id));
   if (!sidebarArchived) {
     for (const target of localConversations.values()) {
-      if (!target.workspaceConfirmed && !listedIds.has(target.sessionId)) {
-        sessions.unshift({...target.localSession, id: target.sessionId, localTarget: target});
+      if (!target.workspaceConfirmed && !listedIds.has(target.sessionId) && !helperUI.ownsSession(target.sessionId, target.provider, target.run)) {
+        sessions.unshift({...target.localSession, id: target.sessionId, localTarget: target,
+          pinned: target.sessionId ? isConversationPinned(target.sessionId) : false});
       }
     }
   }
   const inventoryKeys = new Set(sessions.filter(session => session.id || session.pendingRun).map(sessionKey));
-  const sidebarAttention = new Map(attention);
-  const otherAttention = sidebarArchived ? [] : [...attention].filter(([key, item]) =>
+  const sidebarAttention = new Map([...attention].filter(([, item]) => !isMemberAttention(item)));
+  const summarizeTeam = session => helperUI.teamInfo(session.provider, session.id,
+    runningBySession.get(sessionKey(session))?.id || session.pendingRun?.id);
+  const otherAttention = sidebarArchived ? [] : [...sidebarAttention].filter(([key, item]) =>
     !listedIds.has(convIdOf(item)) && !inventoryKeys.has(key) && !runningBySession.has(key) &&
     (!query || item.title.toLowerCase().includes(query)));
   const catalog = nativeProjects(sidebarArchived);
@@ -1812,14 +1886,15 @@ function renderSidebar() {
     }
     for (const [key, task] of runningBySession) {
       if (!inventoryKeys.has(key) && !listedIds.has(convIdOf(task))) {
-        sessions.push(normalizeConversation({id: convIdOf(task), provider: task.provider,
+        const id = convIdOf(task);
+        sessions.push(normalizeConversation({id, provider: task.provider, pinned: id ? isConversationPinned(id) : false,
           title: task.title, project_id: task.project_id, cwd: task.cwd || "", pendingRun: task}));
       }
     }
   }
   for (const session of sessions) {
     const project = native.get(session.project_id);
-    if (query && ![session.title, session.cwd, project?.name, engines[session.provider]?.label,
+    if (query && ![session.title, session.cwd, project?.name, summarizeTeam(session)?.name, engines[session.provider]?.label,
       ...(session.linked_providers || []).map(id => engines[id]?.label)]
       .some(text => text?.toLowerCase().includes(query))) continue;
     const path = project?.roots[0] || session.cwd || "";
@@ -1860,7 +1935,11 @@ function renderSidebar() {
     const active = rows.some(current);
     const expanded = projectsOpen.get(expansionKey) ?? (index === 0 || project?.pinned || active || Boolean(query));
     const statuses = [...new Set(rows.flatMap(session => attentionMarksFor(sidebarAttention.get(sessionKey(session)))))];
-    const hasRunning = !expanded && rows.some(session => session.localTarget?.sending || runningBySession.has(sessionKey(session)));
+    const teamSummaries = rows.map(summarizeTeam).filter(Boolean);
+    const teamNames = expanded ? [] : [...new Set(teamSummaries.map(team => team.name))];
+    const teamAttention = !expanded && teamSummaries.some(team => team.attention);
+    const hasRunning = !expanded && (rows.some(session => session.localTarget?.sending || runningBySession.has(sessionKey(session)))
+      || teamSummaries.some(team => team.running));
     const group = element("section", "", "project");
     const list = element("div", "", "project-sessions");
     list.id = "project-sessions-" + index;
@@ -1874,11 +1953,12 @@ function renderSidebar() {
     header.title = path;
     header.setAttribute("aria-expanded", String(expanded));
     header.setAttribute("aria-controls", list.id);
-    if (project?.pinned || (!expanded && (statuses.length || hasRunning))) {
+    if (project?.pinned || (!expanded && (statuses.length || hasRunning || teamNames.length))) {
       const labels = expanded ? [] : statuses.map(kind => t(attentionLabels[kind]));
       if (project?.pinned) labels.unshift(t("已置顶"));
       if (hasRunning) labels.push(t("正在运行"));
-      header.setAttribute("aria-label", [projectTitle, rows.length, ...labels].join(" · "));
+      if (teamAttention) labels.push(t("待处理"));
+      header.setAttribute("aria-label", [projectTitle, rows.length, ...teamNames, ...labels].join(" · "));
     }
     const title = element("span", "", "project-title");
     const projectName = element("strong");
@@ -1888,6 +1968,8 @@ function renderSidebar() {
       title.append(element("small", description, "project-path"));
     }
     const projectMeta = element("span", "", "project-meta");
+    for (const teamName of teamNames) projectMeta.append(teamBadge(teamName));
+    if (teamAttention) projectMeta.append(teamAttentionDot());
     if (statuses.length) projectMeta.append(attentionMarks(statuses));
     if (hasRunning) projectMeta.append(runningSpinner());
     projectMeta.append(element("span", String(rows.length), "project-count"));
@@ -1898,8 +1980,10 @@ function renderSidebar() {
     const otherRows = rows.filter(session => !session.pinned);
     list.append(...[...pinnedRows, ...otherRows].map(session => {
       const task = runningBySession.get(sessionKey(session));
-      const sending = Boolean(session.localTarget?.sending && !task);
-      const row = button("", task || sending ? "session running" : "session", () => {
+      const team = summarizeTeam(session);
+      const isRunning = Boolean(task || team?.running);
+      const sending = Boolean(session.localTarget?.sending && !isRunning);
+      const row = button("", isRunning || sending ? "session running" : "session", () => {
         projectsOpen.set(expansionKey, true);
         if (session.localTarget) openLocalConversation(session.localTarget, task);
         else if (session.pendingRun) openRunning(session.pendingRun);
@@ -1923,10 +2007,12 @@ function renderSidebar() {
       copy.append(details);
       const meta = element("span", "", "session-meta");
       meta.append(attentionMarks([]));
-      if (task || sending) meta.append(runningSpinner());
+      if (team) details.append(teamBadge(team.name));
+      if (team?.attention) meta.append(teamAttentionDot());
+      if (isRunning || sending) meta.append(runningSpinner());
       row.append(copy, meta);
       const status = sidebarAttention.get(sessionKey(session));
-      updateSessionRowStatus(row, session.title, subtitle, status, Boolean(task), sending);
+      updateSessionRowStatus(row, session.title, subtitle, status, isRunning, sending, team);
       return row;
     }));
     const heading = element("div", "", "project-bar");
@@ -1955,7 +2041,7 @@ function renderSidebar() {
       trigger.append(marks);
       const pin = button(t(project.pinned ? "取消置顶" : "置顶项目"), "project-pin-action", () => {
         actions.open = false;
-        toggleSidebarPin("projects", project.id);
+        setSidebarPin("projects", project.id, !sidebarPinned("projects", project));
       });
       actions.append(trigger, pin);
       heading.append(actions);
@@ -1979,7 +2065,11 @@ function renderSidebar() {
       meta.append(attentionMarks([]));
       row.append(copy, meta);
       row.setAttribute("aria-current", String(current));
-      updateSessionRowStatus(row, item.title, engine, item, false);
+      const team = helperUI.teamInfo(item.provider, itemConv, item.run_id);
+      if (team) details.append(teamBadge(team.name));
+      if (team?.attention) meta.append(teamAttentionDot());
+      if (team?.running) meta.append(runningSpinner());
+      updateSessionRowStatus(row, item.title, engine, item, Boolean(team?.running), false, team);
       return row;
     }];
   });
@@ -2139,7 +2229,7 @@ function releaseConfirmedLocalConversations(leaving = null) {
 function leaveConversation(preserveDraft = false) {
   closeDraftDirectory();
   if (referenceDialog.open) referenceDialog.close();
-  rememberVisibleRun(view);
+  if (!helperUI.ownsSession(view.sessionId, view.provider, view.run)) rememberVisibleRun(view);
   stopWatchingRun();
   if (localConversations.has(view.draftId)) {
     view.localSession.editor = $("prompt").value;
@@ -2176,6 +2266,7 @@ function openLocalConversation(target, task = null, session = null, preserveDraf
   drawer(false);
   const history = target.sessionId ? openSessionHistory(target) : null;
   paint();
+  readOpenedAttention(target, history);
   if (target.run) watchRun(target);
   return history;
 }
@@ -2209,6 +2300,7 @@ async function openSession(session, task = null, preserveDraft = false) {
   drawer(false);
   const history = openSessionHistory(target);
   paint();
+  readOpenedAttention(target, history);
   loadModels(initialTarget);
   if (target.run) watchRun(target);
   await history;
@@ -2229,6 +2321,7 @@ function openAttention(item) {
   notice(composerNotice, "");
   drawer(false);
   paint();
+  readOpenedAttention(view);
 }
 
 function openSessionHistory(target) {
@@ -2291,7 +2384,7 @@ async function openHistory(target, refresh = false) {
     target.data = session;
     target.routingMode = session.routing_mode || (session.routing_enabled ? "group" : "inherit");
     target.routingGroupId = session.routing_group_id ?? null;
-    if (target.historyOpening && !target.targetProviderSelected) {
+    if (target.historyOpening && !target.targetProviderSelected && !teamEngineLocked(target)) {
       target.targetProvider = result.active?.routing?.default_provider || result.active?.provider || session.default_provider;
     }
     if (previousEngine !== activeTargetProvider(target)) {
@@ -2332,7 +2425,9 @@ async function openHistory(target, refresh = false) {
           target.runModel = null;
         }
         if (messages.length || revision || target.historyAgents?.length) {
-          saveHistory(target, {...history, agents: target.historyAgents ?? undefined});
+          if (!helperUI.ownsSession(target.sessionId, target.provider, target.run)) {
+            saveHistory(target, {...history, agents: target.historyAgents ?? undefined});
+          }
         } else if (!active) forgetHistory(target);
         if (!active) hasLatestReply = messages.some(entry => entry.role === "assistant");
       } else if (warning || !target.historyLoaded) {
@@ -2462,8 +2557,9 @@ function openRunning(task) {
   restoreSessionSpeed(target);
   restorePermissionMode(target);
   drawer(false);
-  if (target.sessionId) void openSessionHistory(target);
+  const history = target.sessionId ? openSessionHistory(target) : null;
   paint();
+  readOpenedAttention(target, history);
   loadModels(initialTarget);
   watchRun(target);
 }
@@ -2531,9 +2627,78 @@ function renderHeader() {
   if (typeof syncGitCwd === "function") syncGitCwd();
 }
 
+function wakeMembers() {
+  const snapshot = helperUI.currentTeam()?.snapshot;
+  return new Map((snapshot?.dispatches || []).filter(dispatch => !dispatch.cleared && dispatch.member_name)
+    .map(dispatch => [dispatch.id, dispatch.member_name]));
+}
+
+function teamWakeCard(text, key, previous) {
+  const {reports, unlocked} = parseTeamWake(text, wakeMembers());
+  const card = disclosure("team-wake-card", key, "", previous?.open ?? false);
+  const summary = card.firstElementChild;
+  function heading(report, className) {
+    const line = element("span", "", className);
+    const status = element("span", t(report.stateLabel), "team-status");
+    status.dataset.status = report.status;
+    line.append(status, element("span", [report.member, report.title].filter(Boolean).join(" · ")));
+    if (report.files.length) line.append(element("small", t("已更改 {count} 个文件", {count: report.files.length})));
+    return line;
+  }
+  const title = element("span", "", "team-wake-title");
+  title.append(element("strong", t("成员汇报 → Master")), element("small", t("{count} 条汇报", {count: reports.length})));
+  summary.append(title);
+  if (reports.length) summary.append(heading(reports[0], "team-wake-preview"));
+  if (unlocked.length) summary.append(element("span", t("已解锁：{tasks}", {tasks: unlocked.join(" · ")}), "team-wake-unlocked"));
+  const details = element("div", "", "team-wake-details");
+  for (const report of reports) {
+    const item = element("section", "", "team-wake-item");
+    item.append(heading(report, "team-wake-heading"));
+    if (report.body) item.append(element("div", report.body, "team-wake-body"));
+    if (report.branch) item.append(element("small", t("Worktree 分支：{branch}", {branch: report.branch})));
+    if (report.files.length) {
+      const files = element("ul", "", "team-wake-files");
+      for (const path of report.files) {
+        const file = element("li");
+        file.append(element("code", path));
+        files.append(file);
+      }
+      item.append(files);
+    }
+    details.append(item);
+  }
+  card.append(details);
+  return card;
+}
+
+function masterInstructionCard({label, title, taskId, body, rework}, key, previous) {
+  const card = disclosure("team-instruction-card", key, "", previous?.open ?? false);
+  if (rework) card.classList.add("team-instruction-rework");
+  if (title !== undefined) card.dataset.taskTitle = title;
+  if (taskId) card.dataset.taskId = taskId;
+  const heading = element("span", "", "team-instruction-heading");
+  heading.append(element("strong", t(label)), element("small", t("Master → 成员")));
+  card.firstElementChild.append(heading);
+  if (title) card.firstElementChild.append(element("span", title, "team-instruction-title"));
+  if (body) card.append(element("div", body, "team-instruction-body"));
+  return card;
+}
+
 function message(role, text, {rendered, work, key, running = false, attachments, local_files: localFiles, conversation_references: references, delivery,
   includeNotes = true, relatedAgents, streamingText = false} = {},
   row = element("article", "", "message " + role)) {
+  if (isTeamWake(role, text)) {
+    const wake = row.classList.contains("team-wake") ? row : element("article", "", "message team-wake");
+    renderList(wake, [["report", [text, [...wakeMembers()]], previous => teamWakeCard(text, key || "wake", previous)]]);
+    return wake;
+  }
+  const instruction = parseMasterInstruction(role, text);
+  if (instruction) {
+    const system = row.classList.contains("team-instruction") ? row : element("article", "", "message team-instruction");
+    renderList(system, [["instruction", instruction, previous => masterInstructionCard(instruction, key || "instruction", previous)]]);
+    return system;
+  }
+  if (row.matches(".team-wake, .team-instruction")) row = element("article", "", "message " + role);
   const parts = [];
   if (role !== "assistant") {
     const display = text.trimEnd();
@@ -2922,14 +3087,16 @@ function renderMessages() {
   const preview = !opening && !view.messages.length && !view.busy && !view.snapshot ? view.data?.preview : "";
   notice($("history-notice"), view.warning || (preview && "原会话预览") || "");
   const session = `${view.provider}:${view.sessionId}`;
+  const names = JSON.stringify([...wakeMembers()]);
   if (view.renderedHistory === view.messages && view.renderedHistoryAgents === view.historyAgents &&
     view.renderedHistorySession === session &&
-    view.renderedPreview === preview && view.renderedLanguage === language) return;
+    view.renderedPreview === preview && view.renderedLanguage === language && view.renderedWakeNames === names) return;
   view.renderedHistory = view.messages;
   view.renderedHistoryAgents = view.historyAgents;
   view.renderedPreview = preview;
   view.renderedLanguage = language;
   view.renderedHistorySession = session;
+  view.renderedWakeNames = names;
   const catalog = agentCatalog([]);
   const timeline = {last: null};
   const rows = [];
@@ -2945,7 +3112,7 @@ function renderMessages() {
       if (routingRow) rows.push(routingRow);
     }
     const relatedAgents = agentsIn([entry], catalog);
-    rows.push([key, [entry, relatedAgents], row => message(entry.role, entry.text,
+    rows.push([key, [entry, relatedAgents, isTeamWake(entry.role, entry.text) ? names : null], row => message(entry.role, entry.text,
       {...entry, key, relatedAgents}, row)]);
   }
   view.historyTailModel = timeline.last;
@@ -2972,13 +3139,13 @@ function renderRun() {
   const outgoing = outgoingFor(view).filter(entry => entry.label);
   const undelivered = followUps.filter(entry => entry.delivery === "unsent" || entry.mode === "steer" && entry.delivery === "pending");
   const timing = snap?.status === "running" ? Number.isFinite(snap.turn_elapsed_ms) : snap?.turn_elapsed_ms;
-  const key = snap ? JSON.stringify([snap.id, convIdOf(snap), snap.output, snap.activity, snap.status, timing, snap.approval?.id, snap.error,
+  const key = snap ? JSON.stringify([snap.id, convIdOf(snap), snap.prompt, snap.output, snap.activity, snap.status, timing, snap.approval?.id, snap.error,
     snap.active_permission_mode?.id, snap.initial_provider, snap.initial_model, snap.initial_routing, snap.active_provider, snap.model, snap.reported_model,
-    sent.map(entry => [entry.id, entry.output, entry.provider, entry.model, entry.routing]), snap.replies, view.replyReveal?.end]) : "";
+    sent.map(entry => [entry.id, entry.prompt, entry.output, entry.provider, entry.model, entry.routing]), snap.replies, view.replyReveal?.end]) : "";
   const referencedAgents = snap?.replies ? agentsIn(snap.replies, catalog) : [];
   const preview = view.previewModelChange ? {provider: activeTargetProvider(view), model: concreteModel(selectedModel(view))} : null;
   const deliveryKey = JSON.stringify([language, key, earlier.map(run => run.id), starting, recovered?.token, failure,
-    finishedElapsed, referencedAgents, undelivered, view.historyTailModel, preview,
+    finishedElapsed, referencedAgents, undelivered, view.historyTailModel, preview, [...wakeMembers()],
     outgoing.map(entry => [entry.id, entry.label, entry.error])]);
   if (deliveryKey === liveKey) return;
   liveKey = deliveryKey;
@@ -3138,7 +3305,8 @@ function liveReplyRows(snap, sent, outgoing, catalog, timeline) {
       if (routingRow) rows.push(routingRow);
     }
     const local = !id && failedStart ? outgoingPrompt(failedStart) : null;
-    rows.push([runPromptKey(snap.id, entry), [entry.prompt, entry.images, entry.image_start, entry.local_files, entry.conversation_references, local], row =>
+    const names = isTeamWake("user", entry.prompt) ? [...wakeMembers()] : null;
+    rows.push([runPromptKey(snap.id, entry), [entry.prompt, entry.images, entry.image_start, entry.local_files, entry.conversation_references, local, names], row =>
       local ? message("user", failedStart.prompt, local, row) : runPrompt(snap.id, entry, row)]);
     for (const step of notes.get(id) || []) {
       rows.push([`${key}:note:${step.id}`, step.text, () => markup(step.text)]);
@@ -3530,7 +3698,7 @@ function runPrompt(id, entry, row, delivery) {
   if (!delivery && entry.id === id && !convIdOf(entry) && entry.status === "failed") {
     delivery = {label: "发送失败", error: entry.error};
   }
-  return message("user", entry.prompt, {attachments: runAttachments(id, entry), local_files: entry.local_files,
+  return message("user", entry.prompt, {key: runPromptKey(id, entry), attachments: runAttachments(id, entry), local_files: entry.local_files,
     conversation_references: entry.conversation_references, delivery}, row);
 }
 
@@ -3577,7 +3745,7 @@ async function retryOutgoing(id) {
   const activeRun = target.run;
   const targetProvider = entry.targetProvider || activeTargetProvider(target);
   const activeRunProvider = activeRunProviderOf(target);
-  const routingActive = routingUI?.resolveSessionRouting(target.routingMode, target.routingGroupId)?.active ?? false;
+  const routingActive = !teamEngineLocked(target) && (routingUI?.resolveSessionRouting(target.routingMode, target.routingGroupId)?.active ?? false);
   const mode = activeRun && !routingActive && targetProvider === activeRunProvider && engines[targetProvider]?.steering &&
     !entry.draft.withdrawn && !entry.draft.references?.length
     ? sendMode : "queue";
@@ -3615,25 +3783,25 @@ async function retryOutgoing(id) {
     }
     const images = await uploadImages(entry.draft.files);
     if (!paired || !outgoingMessages.has(entry.id)) return;
+    if (entry.teamRevoked) throw new Error(t("智能团队访问已关闭。"));
     requested = true;
     const run = activeRun
       ? await api("/runs/" + activeRun + "/messages", {
         mode, provider: targetProvider, prompt: entry.prompt, images,
         conversation_reference_ids: entry.draft.references?.map(reference => reference.id),
         client_message_id: entry.id, options: mode === "queue" ? options : undefined,
-        routing_mode: target.routingMode || "inherit",
-        routing_group_id: target.routingGroupId || null,
+        ...turnRoutingPayload(target),
       })
       : await api("/runs", {
         provider: targetProvider,
         conversation_id: entry.sessionId || undefined,
         client_message_id: entry.id,
-        routing_mode: target.routingMode || "inherit",
-        routing_group_id: target.routingGroupId || null,
+        ...turnRoutingPayload(target),
         ...options,
         cwd: directory, project_id: projectId, prompt: entry.prompt, images,
         conversation_reference_ids: entry.draft.references?.map(reference => reference.id),
         ...(entry.turnConfiguration || {}),
+        ...teamTurnPayload(entry),
       });
     entry.accepted = true;
     if (activeRun) view.checkedDeliveries?.delete(activeRun);
@@ -3692,8 +3860,7 @@ function reconcileOutgoing(target, snap) {
     if (!entry.followUp) {
       if (snap.client_message_id !== entry.id && entry.runId !== snap.id) continue;
       entry.runId = snap.id;
-      bindInitialSessionSettings(entry, snapConvId);
-      entry.sessionId ||= snapConvId;
+      attachSubmittedSession(entry, snapConvId);
       if (snapConvId || snap.status === "complete") forgetOutgoing(entry);
       else if (snap.status === "running") entry.label = "";
       else {
@@ -3742,7 +3909,7 @@ function showDraft(draft) {
   view.references = draft.references || [];
   view.editingWithdrawn = draft.withdrawn;
   view.turnSettings = draft.turnSettings || new Map();
-  if (draft.provider && engines[draft.provider]) {
+  if (draft.provider && engines[draft.provider] && (!teamEngineLocked(view) || draft.provider === activeTargetProvider(view))) {
     const previousEngine = activeTargetProvider(view);
     view.targetProvider = draft.provider;
     view.targetProviderSelected = true;
@@ -3907,6 +4074,16 @@ async function upload(entry) {
   });
 }
 function renderControls() {
+  const lockedProvider = lockedTeamProvider(view);
+  if (lockedProvider && view.targetProvider !== lockedProvider) {
+    view.targetProvider = lockedProvider;
+    view.targetProviderSelected = true;
+    view.model = view.effort = view.fast = view.fastModel = null;
+    restoreSessionSpeed(view);
+    restorePermissionMode(view);
+    loadModels(lockedProvider);
+    renderHeader();
+  }
   helperUI.renderCollaboration();
   renderQuestion();
   renderPendingQueue();
@@ -3986,7 +4163,7 @@ async function send() {
   const prompt = editor.value.trim();
   const activeRun = target.run;
   const activeRunProvider = activeRunProviderOf(target);
-  const routingActive = routingUI?.resolveSessionRouting(target.routingMode, target.routingGroupId)?.active ?? false;
+  const routingActive = !teamEngineLocked(target) && (routingUI?.resolveSessionRouting(target.routingMode, target.routingGroupId)?.active ?? false);
   const mode = activeRun && !routingActive && targetProvider === activeRunProvider && engines[targetProvider].steering &&
     !target.editingWithdrawn && !target.references.length
     ? sendMode : "queue";
@@ -4012,6 +4189,7 @@ async function send() {
   const entry = {
     id: messageId(), draftId: target.draftId, provider: target.provider, targetProvider, options, turnConfiguration,
     sessionId: target.sessionId, runId: activeRun,
+    teamId: activeRun ? null : helperUI.currentTeam(target)?.teamId,
     followUp: Boolean(activeRun), mode, prompt, label: "发送中", error: null, requestPending: true,
     historyLength: target.historyLoaded ? target.messages.length : null,
     previousIds: new Set(target.snapshot?.follow_ups?.map(message => message.id)),
@@ -4047,31 +4225,30 @@ async function send() {
     options.permission_mode = selectedPermission(target, catalog) ?? defaultPermission ?? null;
     const images = await uploadImages(entry.draft.files);
     if (!paired || !outgoingMessages.has(entry.id)) return;
+    if (entry.teamRevoked) throw new Error(t("智能团队访问已关闭。"));
     requested = true;
     const run = activeRun
       ? await api("/runs/" + activeRun + "/messages", {
         mode, provider: targetProvider, prompt, images,
         conversation_reference_ids: entry.draft.references.map(reference => reference.id),
         client_message_id: entry.id, options: mode === "queue" ? options : undefined,
-        routing_mode: target.routingMode || "inherit",
-        routing_group_id: target.routingGroupId || null,
+        ...turnRoutingPayload(target),
       })
       : await api("/runs", {
         provider: targetProvider,
         conversation_id: entry.sessionId || undefined,
         client_message_id: entry.id,
-        routing_mode: target.routingMode || "inherit",
-        routing_group_id: target.routingGroupId || null,
+        ...turnRoutingPayload(target),
         ...options,
         cwd: directory, project_id: projectId, prompt, images,
         conversation_reference_ids: entry.draft.references.map(reference => reference.id),
         ...turnConfiguration,
+        ...teamTurnPayload(entry),
       });
     entry.accepted = true;
     if (activeRun) view.checkedDeliveries?.delete(activeRun);
     if (activeRun && view.snapshot?.id === activeRun) reconcileOutgoing(view, view.snapshot);
     if (!activeRun && !run?.id) throw new Error();
-    if (!activeRun && paired && outgoingMessages.has(entry.id)) helperUI.authorizationSent(target, run.id);
     if (!activeRun && !entry.sessionId) {
       localStorage.setItem(folderKey, directory);
       if (run.project_id || projectId) localStorage.setItem(projectKey, run.project_id || projectId);
@@ -4104,6 +4281,15 @@ async function send() {
   }
 }
 
+function teamTurnPayload(entry) {
+  if (!entry.teamId) return {};
+  return {
+    orchestration: {enabled: true, team_id: entry.teamId},
+    team_id: entry.teamId,
+    ...(!entry.sessionId ? {routing_enabled: false, routing_mode: "off", routing_group_id: null} : {}),
+  };
+}
+
 function showSubmittedRun(entry, run, model) {
   if (!finishedRuns.has(run.id) && !running.some(task => task.id === run.id)) running.push(run);
   followSubmittedRun(entry, run, model);
@@ -4115,11 +4301,17 @@ function showSubmittedRun(entry, run, model) {
   }
 }
 
+function attachSubmittedSession(entry, id) {
+  if (entry.sessionId || !id) return;
+  bindInitialSessionSettings(entry, id);
+  if (entry.teamId) helperUI.bindStarted(entry.targetProvider, id, entry.teamId);
+  entry.sessionId = id;
+}
+
 function followSubmittedRun(entry, run, fallbackModel = null) {
   entry.runId = run.id;
   const cid = convIdOf(run);
-  bindInitialSessionSettings(entry, cid);
-  entry.sessionId ||= cid;
+  attachSubmittedSession(entry, cid);
   const local = localConversations.get(entry.draftId);
   const target = local || (outgoingFor(view).includes(entry) ? view : null);
   if (!target || hasDifferentStartup(target, run)) return;
@@ -4468,9 +4660,16 @@ async function syncRunning() {
     running = list;
     if (attentionAtRequest === attentionVersion) {
       const next = new Map((activity.attention ?? []).map(item => [attentionKey(item.provider, convIdOf(item), item.run_id), item]));
+      for (const request of requests) {
+        const item = next.get(request.key);
+        if (!item) continue;
+        clearReadMarkers(item, request.read);
+        if (!attentionMarksFor(item).length && !item.pending_question) next.delete(request.key);
+      }
       changed ||= next.size !== attention.size || [...next].some(([key, item]) => JSON.stringify(item) !== JSON.stringify(attention.get(key)));
       attention = next;
     }
+    for (const request of requests) void sendAttentionRead(request, requests);
     const latest = activity.finished[0]?.id;
     for (const task of list) {
       const entry = outgoingMessages.get(task.client_message_id) || outgoingFor(view).find(entry => !entry.followUp && entry.runId === task.id);
@@ -4525,7 +4724,10 @@ async function syncRunning() {
 
 async function decide(snap, decision) {
   try {
-    await api("/runs/" + snap.id + "/approval", {approval_id: snap.approval.id, ...decision});
+    const fields = {approval_id: snap.approval.id, ...decision};
+    const member = helperUI.currentMember(view, snap.id);
+    if (member) await helperUI.memberAction(member, "approve", fields);
+    else await api("/runs/" + snap.id + "/approval", fields);
     updateReadAttention(attentionKey(snap.provider, convIdOf(snap), snap.id), current => {
       if (current.pending_approval?.run_id === snap.id && current.pending_approval.approval_id === snap.approval.id) {
         delete current.pending_approval;
@@ -4644,7 +4846,10 @@ async function answerQuestion(event) {
   notice($("question-error"), "");
   try {
     const answers = Object.fromEntries(form.questions.map((question, index) => [question.id, form.fields[index].answer()]));
-    await api("/runs/" + form.run + "/answer", {question_id: form.id, answers});
+    const fields = {question_id: form.id, answers};
+    const member = helperUI.currentMember(view, form.run);
+    if (member) await helperUI.memberAction(member, "answer_question", fields);
+    else await api("/runs/" + form.run + "/answer", fields);
     form.submitted = true;
     if (questionForm === form) {
       questionDialog.close();
@@ -5853,6 +6058,7 @@ if ("ResizeObserver" in window) {
 
 function setSessionRouting(mode, groupId) {
   const target = view;
+  if (teamEngineLocked(target)) return;
   const nextMode = mode === "off" || mode === "group" ? mode : "inherit";
   const nextGroupId = nextMode === "group" ? (groupId || null) : null;
   target.routingMode = nextMode;
@@ -5939,6 +6145,7 @@ const {
     routingUI?.openRoutingDialog(groupId);
   },
   onChangeRouting: setSessionRouting,
+  teamEngineLocked,
   getRoutingConfig: () => routingUI?.getConfig(),
   resolveSessionRouting: (mode, gid) => routingUI?.resolveSessionRouting(mode, gid),
   renderControls,
@@ -6185,8 +6392,8 @@ const {
   openSession,
   parsePathList,
   refreshHistories,
-  isConversationPinned: id => sidebarPins.conversations?.has(id) ?? false,
-  toggleConversationPin: id => toggleSidebarPin("conversations", id),
+  isConversationPinned,
+  toggleConversationPin: id => setSidebarPin("conversations", id, !isConversationPinned(id)),
   relativeDisplayPath,
   renderControls,
   renderDraftFiles,
@@ -6199,7 +6406,9 @@ const {
   getHistories: () => histories,
   getLanguage: () => language,
   getShowingArchive: () => sidebarArchived,
-  ownsHelperSession: id => helperUI.ownsSession(id),
+  ownsHelperSession: (id, provider, runId) => helperUI.ownsSession(id, provider, runId),
+  canTakeover: target => helperUI.canTakeover(target),
+  openTakeover: target => helperUI.openTakeover(target),
 });
 
 
@@ -6246,16 +6455,118 @@ scanDialog.addEventListener("cancel", event => {
 scanDialog.addEventListener("close", () => { if (!scanDialog.open) stopScanner(); });
 window.addEventListener("pagehide", closeScanner);
 
-// Smart Teams / Orchestration UI hidden in this version.
-const helperUI = {
-  setPaired() {},
-  ownsSession() { return false; },
-  renderCollaboration() {},
-  collaborationRequest() { return null; },
-  authorizationSent() {},
-  refresh() { return Promise.resolve(); },
-  privacyChanged() {},
-};
+function lockedTeamProvider(target) {
+  const team = helperUI.currentTeam(target);
+  if (team) return team.provider;
+  return helperUI.ownsSession(target.sessionId, target.provider, target.run) ? target.provider : null;
+}
+
+function teamEngineLocked(target) {
+  return Boolean(lockedTeamProvider(target));
+}
+
+function turnRoutingPayload(target) {
+  return teamEngineLocked(target)
+    ? {routing_mode: "off", routing_group_id: null, routing_enabled: false}
+    : {routing_mode: target.routingMode || "inherit", routing_group_id: target.routingGroupId || null};
+}
+
+function selectDraftTeam(team) {
+  if (!isNewView(view) || view.sending) return;
+  if (team) {
+    const master = team.members.find(member => member.is_manager);
+    if (!engines[master?.provider]) return;
+    view.soloTeamOptions ??= Object.fromEntries([
+      "provider", "targetProvider", "targetProviderSelected", "model", "effort", "fast", "fastModel",
+      "initialDefaultModel", "needsModelReselect", "routingMode", "routingGroupId",
+    ].map(key => [key, view[key]]));
+    view.selectedTeamId = team.id;
+    view.provider = view.targetProvider = master.provider;
+    view.targetProviderSelected = true;
+    view.model = master.model || null;
+    view.effort = master.reasoning_effort || null;
+    view.fast = master.fast_mode ?? null;
+    view.fastModel = view.fast === null ? null : view.model;
+    view.initialDefaultModel = view.needsModelReselect = null;
+    view.permissionLoad = null;
+    view.permissionMode = master.permission_mode || null;
+    view.routingMode = "off";
+    view.routingGroupId = null;
+  } else if (view.soloTeamOptions) {
+    Object.assign(view, view.soloTeamOptions);
+    view.selectedTeamId = view.soloTeamOptions = null;
+    restorePermissionMode(view);
+  }
+  closeComposerSettings();
+  renderHeader();
+  renderControls();
+  loadModels(activeTargetProvider(view));
+}
+
+const helperUI = createConversationHelpers({
+  api,
+  getConversation: () => view,
+  openConversation: ({task, runId, ...session}) => {
+    const active = running.find(run => run.id === runId) || (runId && !finishedRuns.has(runId)
+      ? {id: runId, provider: session.provider, model: session.model} : null);
+    const opening = openSession(normalizeConversation(session), active);
+    const target = view;
+    if (task) {
+      target.teamTaskLocator = task;
+      scrollToLatest();
+      void opening.then(() => {
+        if (view !== target || target.teamTaskLocator !== task || target.busy) return;
+        target.teamTaskLocator = null;
+        notice(composerNotice, "会话中未找到此任务轮次。");
+      });
+    }
+  },
+  isNew: isNewView,
+  selectTeam: selectDraftTeam,
+  logo: providerLogo,
+  t,
+  feedback,
+  accessLost: (memberKeys = new Set()) => {
+    for (const key of memberKeys) {
+      const separator = key.indexOf(":");
+      const sessionId = key.slice(separator + 1);
+      forgetHistory({sessionId, provider: key.slice(0, separator)});
+      parkedComposerDrafts.delete(sessionId);
+    }
+    if (helperUI.ownsSession(view.sessionId, view.provider, view.run) && memberKeys.size) {
+      clearFiles(view);
+      view.references = [];
+      view.otherDrafts = [];
+      $("prompt").value = "";
+      startNew(view.provider);
+      notice(composerNotice, "智能团队访问已关闭。");
+    }
+    for (const target of localConversations.values()) {
+      if (target !== view) target.selectedTeamId = target.soloTeamOptions = null;
+    }
+    for (const entry of outgoingMessages.values()) {
+      if (!entry.teamId) continue;
+      entry.teamId = null;
+      entry.teamRevoked = true;
+    }
+  },
+  changed: () => {
+    const member = helperUI.currentMember(view)?.dispatch;
+    if (member?.worker_run_id && !view.run && !view.sending && !finishedRuns.has(member.worker_run_id)
+      && ["starting", "running", "waiting_approval", "waiting_answer", "waiting_user"].includes(member.status)) {
+      followActiveRun(view, {id: member.worker_run_id, active_provider: member.provider, model: member.model,
+        title: member.member_name || member.title});
+    }
+    if (view.selectedTeamId && !helperUI.currentTeam(view)) {
+      if (isNewView(view)) selectDraftTeam(null);
+      else view.selectedTeamId = view.soloTeamOptions = null;
+    }
+    renderSidebar();
+    renderMessages();
+    renderRun();
+    renderControls();
+  },
+});
 
 applyLanguage(defaultLanguage);
 initializeLanguage();

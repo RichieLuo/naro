@@ -97,7 +97,15 @@ class MainActivity : ComponentActivity() {
                     localSessions = { chatSessions.localSessions(cacheScope) },
                     onWorkspaceLoaded = { chatSessions.confirmLocalSessions(cacheScope, it) },
                     onActivity = { chatSessions.observeLocalSubmissions(cacheScope, it) },
+                    teams = chatSessions.teams(api),
                 )
+            }
+            LaunchedEffect(inventory, foreground) {
+                if (foreground) inventory?.teams?.poll()
+            }
+            val teams = inventory?.teams
+            LaunchedEffect(teams, teams?.accessRevision) {
+                if (teams?.denied == true && cacheScope != null) chatSessions.clearTeamState(cacheScope)
             }
             CompositionLocalProvider(
                 LocalAppActive provides foreground,
@@ -139,6 +147,7 @@ class MainActivity : ComponentActivity() {
                                 if (scope == api?.cacheScope) {
                                     route = ""
                                     sidebarOpen = false
+                                    inventory?.readOnOpen(selected)
                                     target = selected
                                     deviceConversationTarget = null
                                 }
@@ -194,6 +203,7 @@ class MainActivity : ComponentActivity() {
                                                     ) {
                                                         showLatestRevision++
                                                     }
+                                                    if (it != null) inventory?.readOnOpen(it)
                                                     focus.clearFocus()
                                                     target = it
                                                     sidebarOpen = false
@@ -233,6 +243,7 @@ class MainActivity : ComponentActivity() {
                                                             selected.liveId.isEmpty()
                                                     )
                                                         draftEpoch++
+                                                    inventory?.readOnOpen(selected)
                                                     target = selected
                                                 },
                                                 prefs.sendMode,

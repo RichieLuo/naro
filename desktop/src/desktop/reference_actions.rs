@@ -283,4 +283,164 @@ impl Desktop {
             Err(error) => self.note = Some(error),
         }
     }
+
+    pub(super) fn takeover_remote_conversation(
+        &mut self,
+        ctx: &egui::Context,
+        conversation_id: String,
+        project_name: Option<String>,
+    ) {
+        if self.reference_takeover_pending {
+            return;
+        }
+        let Some(remote) = self.remote.clone() else {
+            return;
+        };
+        if !self.can_switch_workspace() {
+            self.note = Some("当前操作完成后即可切换设备。".into());
+            return;
+        }
+        let Some(source_device_id) = crate::web::device_url(remote.address())
+            .ok()
+            .and_then(|url| url.path_segments()?.nth(1).map(str::to_owned))
+        else {
+            self.note = Some("无法识别来源设备。".into());
+            return;
+        };
+        self.reference_takeover_pending = true;
+        self.note = Some("正在缓存远程会话并在本机准备接管…".into());
+        let epoch = self.epoch;
+        let local_service = self.service.clone();
+        let remote_workspace = Workspace::Remote(remote);
+        self.background(ctx, move |_| {
+            let result = (|| {
+                let destination = local_service.reference_context()?;
+                if destination.relay_origin.is_none() {
+                    return Err("请先为当前电脑启用 Naro 远程连接。".into());
+                }
+                let grant = remote_workspace
+                    .issue_reference_grant(&conversation_id, &destination.device_id)?;
+                let reference = local_service.link_remote_reference(
+                    ReferenceLinkRequest {
+                        device_id: source_device_id,
+                        grant,
+                    },
+                    None,
+                )?;
+                let local_projects = local_service
+                    .workspace_snapshot(false)
+                    .map(|snapshot| snapshot.projects)
+                    .unwrap_or_default();
+                Ok((reference, local_projects))
+            })();
+            Update::ReferenceTakeover(epoch, project_name, result)
+        });
+    }
+
+    pub(super) fn finish_reference_takeover(
+        &mut self,
+        ctx: &egui::Context,
+        project_name: Option<String>,
+        result: Result<(ConversationReference, Vec<NaroProject>), String>,
+    ) {
+        self.reference_takeover_pending = false;
+        match result {
+            Ok((reference, local_projects)) => {
+                if self.remote.is_some() {
+                    if !self.can_switch_workspace() {
+                        self.note = Some("当前操作完成后即可切换设备。".into());
+                        return;
+                    }
+                    self.return_to_local(ctx);
+                }
+                let matched = match_local_project(&local_projects, project_name.as_deref())
+                    .or_else(|| {
+                        self.view
+                            .project_id
+                            .as_deref()
+                            .and_then(|id| local_projects.iter().find(|p| p.id == id))
+                    })
+                    .or_else(|| local_projects.iter().find(|p| !p.archived));
+                let (folder, project_id) = matched
+                    .map(|project| (Some(project.root_path.clone()), Some(project.id.clone())))
+                    .unwrap_or((None, None));
+                self.new_view(ctx, folder, project_id);
+                self.view.references.push(reference);
+                self.view.draft = self
+                    .language
+                    .text("请先阅读引用的会话，了解已完成的工作和未完成事项，结合本机代码继续推进后续任务。")
+                    .to_owned();
+                self.restore_composer_focus = true;
+                self.note = Some(
+                    self.language
+                        .text("已缓存远程会话并在本机创建接管草稿，对方关机后也可继续。")
+                        .to_owned(),
+                );
+            }
+            Err(error) => self.note = Some(error),
+        }
+    }
+}
+
+pub(super) fn match_local_project<'a>(
+    projects: &'a [NaroProject],
+    project_name: Option<&str>,
+) -> Option<&'a NaroProject> {
+    let target = project_name?.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let target_lower = target.to_lowercase();
+    projects
+        .iter()
+        .find(|project| !project.archived && project.name.trim().to_lowercase() == target_lower)
+        .or_else(|| {
+            projects.iter().find(|project| {
+                !project.archived
+                    && project
+                        .root_path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.to_lowercase() == target_lower)
+            })
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::match_local_project;
+    use crate::service::NaroProject;
+    use std::path::PathBuf;
+
+    fn project(id: &str, name: &str, root: &str, archived: bool) -> NaroProject {
+        NaroProject {
+            id: id.into(),
+            name: name.into(),
+            root_path: PathBuf::from(root),
+            managed_workspace: false,
+            extra_roots: Vec::new(),
+            pinned: false,
+            archived,
+            created_at: 1,
+            updated_at: 1,
+        }
+    }
+
+    #[test]
+    fn match_local_project_prefers_active_name_then_folder_basename() {
+        let projects = vec![
+            project("p1", "naro-link", "/tmp/archived-naro", true),
+            project("p2", "Naro", "/Volumes/0/WorkSpace/naro-link", false),
+            project("p3", "Other", "/Volumes/0/WorkSpace/other", false),
+        ];
+        assert_eq!(
+            match_local_project(&projects, Some("naro")).map(|p| p.id.as_str()),
+            Some("p2")
+        );
+        assert_eq!(
+            match_local_project(&projects, Some("naro-link")).map(|p| p.id.as_str()),
+            Some("p2")
+        );
+        assert_eq!(match_local_project(&projects, Some("missing")), None);
+    }
 }

@@ -1023,6 +1023,18 @@ async fn guard(State(web): State<Web>, mut request: Request, next: Next) -> Resp
                 .and_then(|provider| serde_json::from_value::<Provider>(json!(provider)).ok())
                 .zip(segments.get(4))
                 .is_some_and(|(provider, id)| web.orchestrator.owns_session(provider, id))
+        } else if segments.get(2) == Some(&"conversations")
+            && let Some(id) = segments.get(3).filter(|id| **id != "search")
+        {
+            let service = web.service.clone();
+            let Ok(id) = percent_encoding::percent_decode_str(id).decode_utf8() else {
+                return StatusCode::BAD_REQUEST.into_response();
+            };
+            let id = id.into_owned();
+            match blocking(move || service.is_worker_conversation(&id)).await {
+                Ok(Json(owned)) => owned,
+                Err(error) => return error.into_response(),
+            }
         } else {
             false
         };
@@ -1985,6 +1997,12 @@ async fn start_turn(
     }
     let mut request = request;
     if source.is_remote() && orchestration_remote_access(&source).is_err() {
+        if let Some(id) = request.conversation_id.clone() {
+            let service = web.service.clone();
+            if blocking(move || service.is_worker_conversation(&id)).await?.0 {
+                orchestration_remote_access(&source)?;
+            }
+        }
         request.orchestration = Some(crate::orchestration::TurnOrchestration { enabled: false, team_id: None });
     }
     let client_id = source.client_id().map(str::to_owned);

@@ -15,6 +15,8 @@ struct ConnectedHome: View {
     @Environment(\.naroLanguage) private var language
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.layoutDirection) private var layoutDirection
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     let client: NaroClient
@@ -37,11 +39,57 @@ struct ConnectedHome: View {
     @State private var refreshRevision = 0
     @State private var showLatestRevision = 0
     @State private var route: Route?
+    @State private var memberPresentation: MemberPresentation?
     @State private var notice: String?
     @State private var sidebar: SessionSidebarPresentation
+    @State private var orgChartSessions: Set<String> = []
+    @State private var teamSwitcherWidth: CGFloat = 0
+    @State private var teamSegmentImages = TeamSegmentImageCache()
+
+    private enum TeamPane: Hashable { case master, org }
+
+    private final class TeamSegmentImageCache {
+        enum Content: Equatable {
+            case master(name: String, provider: String, needsAttention: Bool)
+            case org(title: String, status: SmartTeamOrgTabStatus, statusTitle: String, count: Int?)
+        }
+
+        struct Key: Equatable {
+            let content: Content
+            let width: CGFloat
+            let colorScheme: ColorScheme
+            let displayScale: CGFloat
+            let layoutDirection: LayoutDirection
+        }
+
+        private struct Entry {
+            let key: Key
+            let selected: UIImage?
+            let unselected: UIImage?
+        }
+
+        private var entries: [Entry] = []
+
+        func image(for key: Key, selected: Bool, render: (Bool) -> UIImage?) -> UIImage? {
+            if let entry = entries.first(where: { $0.key == key }) {
+                return selected ? entry.selected : entry.unselected
+            }
+            // Render both weights before a pane change so the native slider can reuse them.
+            let entry = Entry(key: key, selected: render(true), unselected: render(false))
+            if entries.count == 16 { entries.removeFirst() }
+            entries.append(entry)
+            return selected ? entry.selected : entry.unselected
+        }
+    }
+
+    private struct MemberPresentation {
+        let route: SmartTeamMemberRoute
+        let run: TeamRunSnapshot
+        let dispatch: TeamWorkerDispatch
+    }
 
     private enum Route: String, Identifiable {
-        case devices, usage, git, workspace
+        case devices, usage, git, workspace, teamTakeover
         var id: Self { self }
     }
 
@@ -80,36 +128,27 @@ struct ConnectedHome: View {
     }
 
     var body: some View {
-        ConversationView(
-            model: conversation, directory: directory, inventory: inventory, target: target, running: inventory.running, pendingBehavior: pendingBehavior,
-            staged: $staged, refreshRevision: refreshRevision,
-            showLatestRevision: showLatestRevision,
-            destination: destination,
-            destinationTitle: projectTitle,
-            canReadAttention: !sidebar.isOpen && route == nil && !settingsPresented,
-            sidebarSwipeEnabled: !sidebar.isOpen && route == nil && !settingsPresented,
-            onSidebarDrag: { sidebar.handleDrag($0, opening: true) },
-            onChooseDestination: applyDestination,
-            onSession: { session in
-                inventory.remember(SessionDestination(
-                    provider: conversation.destination.provider,
-                    cwd: session["cwd"].optionalString ?? effective.cwd,
-                    projectID: session["project_id"].optionalString ?? effective.projectID
-                ))
-            },
-            onOpenReference: { source, choice in
-                if source.address == client.address {
-                    select(choice)
-                } else {
-                    directory.openReference(choice, on: source)
-                }
-            },
-            onContext: { context = $0 }
-        )
-        .id(target.id)
+        let org = conversation.newConversation ? nil : conversation.teamOrg
+        let showOrg = org != nil && orgChartSessions.contains(teamWorkspaceID)
+        conversationPane(isVisible: !showOrg, hasTeam: org != nil)
+        .overlay {
+            if showOrg, let org {
+                SmartTeamOrgChartView(
+                    org: org, run: conversation.teamRun, store: conversation.helperStore,
+                    masterAttention: masterAttention(in: org),
+                    isInteractive: !sidebar.isOpen && route == nil && memberPresentation == nil && !settingsPresented,
+                    onMaster: showMaster,
+                    onSelectRole: { openMember($0) },
+                    onLocateTask: { openMember($0, locator: $1) },
+                    onNotice: { notice = $0 }
+                )
+                .id(teamWorkspaceID)
+            }
+        }
         .naroSafeAreaBar(edge: .top, spacing: 0) {
             VStack(spacing: 6) {
                 topBar
+                if let org { teamSwitcher(org, showOrg: showOrg) }
                 if !client.online {
                     Label(language("电脑未连接"), systemImage: "wifi.slash")
                         .font(.footnote.weight(.medium))
@@ -130,6 +169,12 @@ struct ConnectedHome: View {
         .background(NaroAmbientBackdrop(lightBaseColor: palette.paper, intensity: 0.75))
         .toolbar(.hidden, for: .navigationBar)
         .sheet(item: $route, content: sheet)
+        .navigationDestination(isPresented: Binding(
+            get: { memberPresentation != nil },
+            set: { if !$0 { memberPresentation = nil } }
+        )) {
+            if let memberPresentation { memberPage(memberPresentation) }
+        }
         .overlay(alignment: .top) {
             if let notice {
                 Button { self.notice = nil } label: {
@@ -197,6 +242,13 @@ struct ConnectedHome: View {
                 try? await Task.sleep(for: .seconds(client.online ? 2 : 4))
             }
         }
+        .task(id: scenePhase) {
+            guard scenePhase == .active else { return }
+            while !Task.isCancelled && client.paired {
+                if client.online { await client.collaborations.refresh() }
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
         .onChange(of: (context.sessionID ?? target.sessionID).flatMap { inventory.session(provider: target.provider, id: $0)?.target.title }) { _, title in
             if title == renamedTitle { renamedTitle = nil }
         }
@@ -212,10 +264,214 @@ struct ConnectedHome: View {
         }
     }
 
+    private func conversationPane(isVisible: Bool, hasTeam: Bool) -> some View {
+        let canInteract = isVisible && !sidebar.isOpen && route == nil && memberPresentation == nil && !settingsPresented
+        return ConversationView(
+            model: conversation, directory: directory, inventory: inventory, target: target, running: inventory.running, pendingBehavior: pendingBehavior,
+            staged: $staged, refreshRevision: refreshRevision,
+            showLatestRevision: showLatestRevision,
+            destination: destination,
+            destinationTitle: projectTitle,
+            isVisible: isVisible,
+            canReadAttention: canInteract,
+            sidebarSwipeEnabled: canInteract,
+            onSidebarDrag: { sidebar.handleDrag($0, opening: true) },
+            onShowTeamOrg: canInteract && hasTeam ? showTeamOrg : nil,
+            onChooseDestination: applyDestination,
+            onSession: { session in
+                inventory.remember(SessionDestination(
+                    provider: conversation.destination.provider,
+                    cwd: session["cwd"].optionalString ?? effective.cwd,
+                    projectID: session["project_id"].optionalString ?? effective.projectID
+                ))
+            },
+            onOpenReference: { source, choice in
+                if source.address == client.address {
+                    select(choice)
+                } else {
+                    directory.openReference(choice, on: source)
+                }
+            },
+            onContext: { context = $0 }
+        )
+        .id(target.id)
+    }
+
+    private func openMember(_ dispatchID: String, locator: SmartTeamTaskLocator? = nil) {
+        guard let run = conversation.teamRun,
+              let dispatch = run.dispatches.first(where: { $0.id == dispatchID && !$0.cleared }) else {
+            notice = language("成员会话暂不可用", "Member conversation is unavailable", "メンバーの会話を利用できません")
+            return
+        }
+        let route = SmartTeamMemberRoute(
+            runID: run.id, dispatchID: dispatchID, locator: locator,
+            scope: client.historyCacheScope, accessRevision: client.collaborations.accessRevision
+        )
+        memberPresentation = MemberPresentation(route: route, run: run, dispatch: dispatch)
+    }
+
+    private func memberPage(_ presentation: MemberPresentation) -> some View {
+        SmartTeamMemberDetailView(
+            route: presentation.route, run: presentation.run, dispatch: presentation.dispatch, directory: directory,
+            inventory: inventory, pendingBehavior: pendingBehavior, onBack: { memberPresentation = nil },
+            onOpenReference: { source, choice in
+                memberPresentation = nil
+                if source.address == client.address { select(choice) }
+                else { directory.openReference(choice, on: source) }
+            }
+        )
+    }
+
+    private var teamWorkspaceID: String {
+        conversation.sessionID.map { "conv:\($0)" } ?? target.id
+    }
+
+    private func showMaster() {
+        orgChartSessions.remove(teamWorkspaceID)
+    }
+
+    private func showTeamOrg() {
+        orgChartSessions.insert(teamWorkspaceID)
+    }
+
+    private func masterAttention(in org: LiveTeamOrg) -> SmartTeamLabels? {
+        let status = org.manager.status
+        if conversation.teamRun?.pendingPlan?.status == "pending" || conversation.approval != nil
+            || status == "pending_approval" || status == "waiting_approval" { return .awaitingApproval }
+        if conversation.question != nil || status == "waiting_user" || status == "waiting_answer" { return .awaitingAnswer }
+        return nil
+    }
+
+    private func teamSwitcher(_ org: LiveTeamOrg, showOrg: Bool) -> some View {
+        let attention = masterAttention(in: org)
+        let status = SmartTeamOrgTabStatus.resolve(org)
+        let orgTitle = language("团队架构", "Team structure", "チーム構成")
+        let (statusTitle, count, statusColor, showsDot) = orgTabStatus(status)
+        let spokenStatus = count.map { statusTitle + " " + $0.formatted() } ?? statusTitle
+        let masterLabel = attention.map { org.manager.name + ", " + $0.localized(in: language) } ?? org.manager.name
+        return Picker(orgTitle, selection: Binding(
+            get: { showOrg ? TeamPane.org : .master },
+            set: { pane in
+                if pane == .org { showTeamOrg() }
+                else { showMaster() }
+            }
+        )) {
+            teamSegment(
+                title: masterLabel, selected: !showOrg,
+                content: .master(name: org.manager.name, provider: org.manager.provider, needsAttention: attention != nil)
+            ) { selected in
+                HStack(spacing: 5) {
+                    ProviderLogo(provider: org.manager.provider, size: 14)
+                    Text(org.manager.name)
+                        .font(.system(size: 14, weight: selected ? .semibold : .medium))
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.75)
+                    if attention != nil { SmartTeamStatusDot(color: palette.warning) }
+                }
+            }
+            .tag(TeamPane.master)
+            .accessibilityIdentifier("team.tab.master")
+
+            teamSegment(
+                title: orgTitle + ", " + spokenStatus, selected: showOrg,
+                content: .org(title: orgTitle, status: status, statusTitle: statusTitle, count: count)
+            ) { selected in
+                VStack(spacing: 1) {
+                    Text(orgTitle)
+                        .font(.system(size: 14, weight: selected ? .semibold : .medium))
+                    HStack(spacing: 4) {
+                        if showsDot { SmartTeamStatusDot(color: statusColor) }
+                        Text(statusTitle)
+                        if let count {
+                            Text(count, format: .number)
+                                .fontWeight(.semibold)
+                                .padding(.horizontal, 5)
+                                .background(statusColor.opacity(0.12), in: Capsule())
+                        }
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(statusColor)
+                }
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+            }
+            .tag(TeamPane.org)
+            .accessibilityIdentifier("team.tab.org")
+        }
+        .pickerStyle(.segmented)
+        .controlSize(.large)
+        .accessibilityIdentifier("team.switcher")
+        .onGeometryChange(for: CGFloat.self, of: { $0.size.width }) { teamSwitcherWidth = $0 }
+        .background {
+            if #available(iOS 26, *), colorScheme == .dark {
+                TeamSwitcherDarkAppearance()
+            }
+        }
+        .naroGlass(
+            in: Capsule(),
+            tint: colorScheme == .dark ? .black.opacity(0.50) : nil,
+            fallbackFill: palette.paper.opacity(0.92)
+        )
+        .frame(maxWidth: 448)
+        .padding(.horizontal, 16)
+    }
+
+    @ViewBuilder private func teamSegment<Label: View>(
+        title: String, selected: Bool, content: TeamSegmentImageCache.Content,
+        @ViewBuilder label: (Bool) -> Label
+    ) -> some View {
+        let key = TeamSegmentImageCache.Key(
+            content: content, width: teamSwitcherWidth, colorScheme: colorScheme,
+            displayScale: displayScale, layoutDirection: layoutDirection
+        )
+        let image = teamSegmentImages.image(for: key, selected: selected) { selected in
+            teamSegmentImage(label(selected), selected: selected)
+        }
+        if let image {
+            Image(uiImage: image)
+                .renderingMode(.original)
+                .accessibilityLabel(title)
+        } else {
+            Text(title)
+        }
+    }
+
+    private func teamSegmentImage(_ label: some View, selected: Bool) -> UIImage? {
+        let renderer = ImageRenderer(
+            content: label
+                .foregroundStyle(selected ? palette.ink : palette.muted)
+                // The native control adds its capsule insets around the image.
+                .frame(height: 32)
+                .environment(\.colorScheme, colorScheme)
+                .environment(\.layoutDirection, layoutDirection)
+        )
+        renderer.scale = displayScale
+        if teamSwitcherWidth > 0 {
+            renderer.proposedSize.width = max(1, teamSwitcherWidth / 2 - 16)
+        }
+        return renderer.uiImage?.withRenderingMode(.alwaysOriginal)
+    }
+
+    private func orgTabStatus(_ status: SmartTeamOrgTabStatus) -> (title: String, count: Int?, color: Color, showsDot: Bool) {
+        switch status {
+        case .waiting(let count):
+            (language("待处理", "Needs attention", "要対応"), count, palette.warning, true)
+        case .completed:
+            (language("已完成", "Completed", "完了"), nil, palette.online, true)
+        case .working(let count):
+            (language("\(count) 执行中", "\(count) working", "\(count) 件実行中"), nil, palette.accent, false)
+        case .coordinating:
+            (language("协调中", "Coordinating", "調整中"), nil, palette.muted, false)
+        case .planning:
+            (language("规划中", "Planning", "計画中"), nil, palette.muted, false)
+        }
+    }
+
     private func openActivityConversation(_ link: NaroActivityLink) {
         guard ConversationLiveActivities.deviceID(for: client.address) == link.deviceID else { return }
         activityLink = nil
         route = nil
+        memberPresentation = nil
         setSidebar(open: false)
         if let taskID = link.taskID, let run = inventory.running.first(where: {
             $0["id"].string == taskID && $0["provider"].string == link.engine
@@ -230,6 +486,7 @@ struct ConnectedHome: View {
                 id: "run:\(taskID)", provider: link.engine, initialRunID: taskID
             )))
         }
+        showMaster()
     }
 
     private var sidebarOverlay: some View {
@@ -390,7 +647,8 @@ struct ConnectedHome: View {
         let title = isDraft || effective.sessionID == nil && effective.title.isEmpty
             ? "Naro"
             : effective.title.isEmpty ? language("未命名会话") : effective.title
-        let detail = [engine, projectTitle].filter { !$0.isEmpty }.joined(separator: " · ")
+        let teamName = conversation.effectiveTeam?.name ?? conversation.teamRun?.liveOrg?.teamName ?? ""
+        let detail = [teamName, engine, projectTitle].filter { !$0.isEmpty }.joined(separator: " · ")
         return VStack(alignment: .leading, spacing: 2) {
             Text(title)
                 .font(.system(size: 16, weight: .semibold))
@@ -424,6 +682,10 @@ struct ConnectedHome: View {
             toolSheet { GitWorkspaceView(client: client, cwd: effective.cwd, provider: effective.provider, model: context.model) }
         case .workspace:
             toolSheet { WorkspaceView(client: client, initialPath: effective.cwd, provider: effective.provider, inventory: inventory) }
+        case .teamTakeover:
+            if let id = effective.sessionID {
+                SmartTeamTakeoverSheet(model: conversation, conversationID: id).id(id)
+            }
         }
     }
 
@@ -499,6 +761,7 @@ struct ConnectedHome: View {
     }
 
     private func select(_ choice: SessionChoice) {
+        inventory.readOnOpen(choice.target)
         if effective.sessionID != choice.target.sessionID
             || (effective.sessionID == nil && (effective.provider != choice.target.provider || target.id != choice.target.id)) {
             context = ConversationContext()
@@ -508,6 +771,7 @@ struct ConnectedHome: View {
         conversation.acceptRunning(inventory.running, requestedAt: inventory.activityRequestedAt)
         archived = choice.archived
         if choice.turnID != nil || choice.searchTerm != nil {
+            showMaster()
             staged = ConversationStaging(showTurnID: choice.turnID, searchTerm: choice.searchTerm)
         }
     }
@@ -515,13 +779,17 @@ struct ConnectedHome: View {
     private var sessionMenu: some View {
         let current = effective
         let indexed = current.sessionID.flatMap { inventory.session(provider: current.provider, id: $0) }
+        let isArchived = indexed?.archived ?? archived
+        let canTakeOver = !isArchived && client.collaborationRemoteAccessAllowed != false
+            && conversation.effectiveTeamID == nil && !inventory.isHelperSession(current)
         return SessionActionsMenu(
-            inventory: inventory, target: current, archived: indexed?.archived ?? archived,
+            inventory: inventory, target: current, archived: isArchived,
             busy: context.busy || conversation.submitting, context: context.usage,
             onAction: handleSessionAction,
-            onCommand: { staged = ConversationStaging(prompt: $0) },
-            onSetup: { staged = ConversationStaging(showSetup: true) },
-            onWorkspace: { route = .workspace }
+            onCommand: { showMaster(); staged = ConversationStaging(prompt: $0) },
+            onSetup: { showMaster(); staged = ConversationStaging(showSetup: true) },
+            onWorkspace: { route = .workspace },
+            onTeamTakeover: canTakeOver ? { route = .teamTakeover } : nil
         )
     }
 
@@ -537,6 +805,7 @@ struct ConnectedHome: View {
                 startNew(SessionDestination(provider: session.provider, cwd: session.cwd, projectID: session.projectID))
             }
             if kind == .delete {
+                orgChartSessions.remove("conv:\(id)")
                 recentConversations.removeAll { $0.sessionID == id }
             }
             notice = language(kind == .archive ? "会话已归档" : "会话已删除")
@@ -545,6 +814,55 @@ struct ConnectedHome: View {
             notice = language("会话已恢复")
         case .context:
             break
+        }
+    }
+}
+
+private struct TeamSwitcherDarkAppearance: UIViewRepresentable {
+    func makeUIView(context: Context) -> Attachment {
+        let view = Attachment()
+        view.isUserInteractionEnabled = false
+        return view
+    }
+
+    func updateUIView(_ view: Attachment, context: Context) {}
+
+    static func dismantleUIView(_ view: Attachment, coordinator: ()) {
+        view.restoreAppearance()
+    }
+
+    final class Attachment: UIView {
+        private weak var picker: UISegmentedControl?
+        private var originalSelection: UIColor?
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            guard picker == nil, window != nil else { return }
+            // The SwiftUI picker retains its UIKit control and native selection gesture.
+            var ancestor = superview
+            while let view = ancestor {
+                if let control = teamPicker(in: view) {
+                    picker = control
+                    originalSelection = control.selectedSegmentTintColor
+                    control.selectedSegmentTintColor = UIColor(white: 1, alpha: 0.10)
+                    return
+                }
+                ancestor = view.superview
+            }
+        }
+
+        private func teamPicker(in view: UIView) -> UISegmentedControl? {
+            if let control = view as? UISegmentedControl, control.accessibilityIdentifier == "team.switcher" {
+                return control
+            }
+            for child in view.subviews {
+                if let control = teamPicker(in: child) { return control }
+            }
+            return nil
+        }
+
+        func restoreAppearance() {
+            picker?.selectedSegmentTintColor = originalSelection
         }
     }
 }

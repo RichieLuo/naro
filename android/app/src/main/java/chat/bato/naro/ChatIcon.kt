@@ -77,6 +77,10 @@ internal fun ChatIcon(
                 line(15, 5, 5, 15)
             }
             "check" -> path(listOf(2 to 10, 7 to 15, 17 to 4))
+            "back" -> {
+                line(4, 10, 17, 10)
+                path(listOf(10 to 4, 4 to 10, 10 to 16))
+            }
             "right" -> path(listOf(7 to 4, 13 to 10, 7 to 16))
             "down" -> path(listOf(4 to 8, 10 to 14, 16 to 8))
             "up" -> {

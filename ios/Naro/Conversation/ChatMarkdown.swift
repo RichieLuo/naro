@@ -3,6 +3,7 @@ import UIKit
 
 struct ChatMarkdown: View, Equatable {
     @ScaledMetric(relativeTo: .body) private var proseSpacing = 7.0
+    @Environment(\.conversationSwipeTapGuard) private var swipeTapGuard
 
     let text: String
     var links: [String: String] = [:]
@@ -72,6 +73,7 @@ struct ChatMarkdown: View, Equatable {
             }
         }
         .environment(\.openURL, OpenURLAction { url in
+            guard swipeTapGuard?.canActivate != false else { return .discarded }
             if url.scheme == "naro-preview", url.host == "file" || url.host == "image" {
                 onFile?(url.path)
                 return .handled

@@ -66,7 +66,6 @@ internal constructor(
     internal var availableEngines by mutableStateOf<List<String>?>(null)
     internal val activeEngines: List<String>
         get() = availableEngines ?: chatEngines
-    internal val sidebarPins get() = vault.sidebarPins
     private val key = "cookie:$address"
     private val credential
         get() = if (usePairing) vault.cookie(address) else null

@@ -30,7 +30,7 @@ struct NaroProject: Identifiable, Equatable {
         let rootList = data["roots"].array.map(\.string)
         let primary = data["root_path"].optionalString.map { [$0] } ?? []
         roots = (primary + rootList).filter { !$0.isEmpty && seen.insert($0).inserted }
-        pinned = false
+        pinned = data["pinned"].bool
         updatedAt = data["updated_at"].optionalInt ?? 0
         archived = data["archived"].optionalBool ?? false
     }
@@ -61,7 +61,7 @@ struct NaroSessionRow: Identifiable, Sendable {
             ?? "codex"
         let linked = data["linked_providers"].array.map(\.string).filter { !$0.isEmpty }
         let archivedFlag = data["archived"].optionalBool ?? false
-        pinned = false
+        pinned = data["pinned"].bool
         archived = archivedFlag
         bindingKeys = []
         choice = SessionChoice(
@@ -105,6 +105,8 @@ final class SessionInventory {
     private var activityInFlight = false
     private var attentionRevision = 0
     private var attentionByID: [String: SessionAttention] = [:]
+    @ObservationIgnored private var pendingReads: [SessionAttention.Receipt: Bool] = [:]
+    private(set) var lastRead: SessionAttention.Receipt?
     private var lastCompletion: String?
     private var titleRevision = 0
     @ObservationIgnored private var deferListUpdates = false
@@ -120,24 +122,47 @@ final class SessionInventory {
     var loadingInitialList: Bool { loading && !listLoaded }
     private var allRows: [NaroSessionRow] = []
     private var localConversations: [String: ConversationModel] = [:]
-    private var conversationPins: Set<String> = []
+    private var pendingPins: [PinTarget: Bool] = [:]
     var rows: [NaroSessionRow] {
         let local = localConversations.values.compactMap(\.localSessionRow).filter { sessionsByID[$0.id] == nil }
-        return local.sorted { ($0.updated ?? .distantPast) > ($1.updated ?? .distantPast) }
-            + allRows.filter { !$0.archived }
+        return (local.sorted { ($0.updated ?? .distantPast) > ($1.updated ?? .distantPast) }
+            + allRows.filter { !$0.archived }).filter { !isHelperSession($0.choice.target) }.map(withPin)
     }
-    private(set) var projects: [NaroProject] = []
+    private var savedProjects: [NaroProject] = []
+    var projects: [NaroProject] {
+        guard !pendingPins.isEmpty else { return savedProjects }
+        return savedProjects.map { project in
+            var project = project
+            if let pinned = pendingPins[PinTarget(kind: .project, id: project.id)] { project.pinned = pinned }
+            return project
+        }
+    }
     private(set) var running: [JSON] = []
     private(set) var activityRequestedAt: ContinuousClock.Instant?
     private(set) var finished: [JSON] = []
 
     init(client: NaroClient) {
         self.client = client
-        conversationPins = sidebarPins(.conversation)
     }
 
     func isHelperSession(provider: String, sessionID: String?, runID: String? = nil) -> Bool {
-        false
+        client.collaborations.isMemberSession(provider: provider, sessionID: sessionID, runID: runID)
+    }
+
+    func isHelperSession(_ target: ConversationTarget) -> Bool {
+        ([target.provider, target.activeProvider].compactMap { $0 } + target.linkedProviders).contains { provider in
+            isHelperSession(provider: provider, sessionID: target.sessionID, runID: target.initialRunID)
+        }
+    }
+
+    func teamSummary(for target: ConversationTarget) -> TeamRunSummary? {
+        client.collaborations.teamRunSummary(provider: target.provider, conversationID: target.sessionID)
+    }
+
+    func teamName(for target: ConversationTarget) -> String? {
+        if let summary = teamSummary(for: target) { return summary.teamName }
+        if let local = localConversation(for: target), let team = local.effectiveTeam { return team.name }
+        return client.collaborations.effectiveTeam(provider: target.provider, conversationID: target.sessionID)?.name
     }
 
     var folders: [String] {
@@ -204,22 +229,42 @@ final class SessionInventory {
                 && !localIDs.contains(item.id) && !runningIDs.contains(item.id)
                 && (term.isEmpty || item.title.localizedCaseInsensitiveContains(term)
                     || Self.providerName(item.provider).localizedCaseInsensitiveContains(term))
-        }.sorted { ($0.title, $0.id) < ($1.title, $1.id) }.map(\.choice)
+        }.sorted { ($0.title, $0.id) < ($1.title, $1.id) }.map(\.choice).filter { !isHelperSession($0.target) }
     }
 
-    func acknowledge(_ receipt: SessionAttention.Receipt) async -> Bool {
-        do {
-            _ = try await client.request(receipt.endpoint, body: receipt.payload, quiet: true)
-        } catch {
-            return false
+    func readOnOpen(_ target: ConversationTarget) {
+        if let receipt = attention(for: target)?.receipt {
+            acknowledge(receipt)
+        } else if lastRead?.id != target.id {
+            lastRead = nil
         }
-        attentionRevision += 1
+    }
+
+    func acknowledge(_ receipt: SessionAttention.Receipt) {
+        guard pendingReads[receipt] == nil else { return }
+        pendingReads[receipt] = false
+        lastRead = receipt
         if var current = attentionByID[receipt.id] {
-            if current.unreadReply == receipt.reply { current.unreadReply = nil }
-            if current.unreadError?.runID == receipt.failure?.runID { current.unreadError = nil }
+            receipt.hide(from: &current)
             attentionByID[receipt.id] = current.statuses.isEmpty ? nil : current
         }
-        return true
+        sendRead(receipt)
+    }
+
+    private func sendRead(_ receipt: SessionAttention.Receipt) {
+        guard pendingReads[receipt] == false else { return }
+        pendingReads[receipt] = true
+        let scope = client.historyCacheScope
+        Task {
+            do {
+                _ = try await client.request(receipt.endpoint, body: receipt.payload, quiet: true)
+                pendingReads[receipt] = nil
+                // An activity read started before the POST finished can still contain the old marker.
+                attentionRevision += 1
+            } catch {
+                pendingReads[receipt] = scope == client.historyCacheScope ? false : nil
+            }
+        }
     }
 
     func activeChoice(_ run: JSON) -> SessionChoice? {
@@ -241,6 +286,7 @@ final class SessionInventory {
         }
         target.initialRunID = id
         target.activeProvider = provider
+        guard !isHelperSession(target) else { return nil }
         return SessionChoice(target: target, archived: choice?.archived ?? false)
     }
 
@@ -261,13 +307,10 @@ final class SessionInventory {
 
     func groups(query: String, running: [SessionChoice]) -> [NaroSessionGroup] {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let rows = showingArchive ? allRows.filter(\.archived) : self.rows
+        let rows = showingArchive ? allRows.filter(\.archived).map(withPin) : self.rows
         let listedIDs = Set(rows.map(\.id))
-        let unlisted = running.filter { !showingArchive && !$0.archived && !listedIDs.contains($0.target.id) }.map { choice in
-            var row = NaroSessionRow(choice: choice)
-            row.pinned = choice.target.sessionID.map(conversationPins.contains) ?? false
-            return row
-        }
+        let unlisted = running.filter { !showingArchive && !$0.archived && !listedIDs.contains($0.target.id) }
+            .map { withPin(NaroSessionRow(choice: $0)) }
         let projects = self.projects
         let catalog = Dictionary(projects.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let ownership = Dictionary(grouping: projects.flatMap { project in
@@ -277,6 +320,7 @@ final class SessionInventory {
         var slot: [String: Int] = [:]
         for row in rows + unlisted {
             let target = row.choice.target
+            guard !isHelperSession(target) else { continue }
             let owners = ownership[target.cwd] ?? []
             let project: NaroProject?
             if let id = target.projectID {
@@ -285,7 +329,7 @@ final class SessionInventory {
                 project = owners.count == 1 ? owners.first?.project : nil
             }
             if !term.isEmpty {
-                let fields = [target.title, target.cwd, project?.name ?? "", Self.providerName(target.provider)]
+                let fields = [target.title, target.cwd, project?.name ?? "", Self.providerName(target.provider), teamName(for: target) ?? ""]
                     + target.linkedProviders.map { Self.providerName($0) }
                 guard fields.contains(where: { $0.localizedCaseInsensitiveContains(term) }) else { continue }
             }
@@ -345,6 +389,7 @@ final class SessionInventory {
         loading = true
         workspaceIssue = nil
         defer { if revision == inventoryRevision { loading = false } }
+        async let snapshots: Void = client.collaborations.refresh()
         var reply = await Self.fetchWorkspace(client: client, includeArchived: showingArchive)
         guard revision == inventoryRevision, !Task.isCancelled else { return }
         if reply.accessDenied {
@@ -363,6 +408,8 @@ final class SessionInventory {
         } else {
             applyWorkspace(reply)
         }
+        if revision == inventoryRevision { loading = false }
+        await snapshots
     }
 
     func showArchive(_ show: Bool) async {
@@ -395,8 +442,7 @@ final class SessionInventory {
         deferredWorkspace = nil
         let key = "conv:" + id
         allRows.removeAll { $0.id == key }
-        if var row {
-            row.pinned = conversationPins.contains(id)
+        if let row {
             allRows.append(row)
             allRows.sort { ($0.updated ?? .distantPast) > ($1.updated ?? .distantPast) }
             sessionsByID[key] = row.choice
@@ -445,31 +491,47 @@ final class SessionInventory {
     }
 
     enum PinKind: String {
-        case project
-        case conversation
+        case project = "projects"
+        case conversation = "conversations"
     }
 
-    private func pinKey(_ kind: PinKind) -> String {
-        "naro.ios.sidebarPins.v1.\(kind.rawValue)." + client.address.absoluteString
+    private struct PinTarget: Hashable {
+        let kind: PinKind
+        let id: String
     }
 
-    private func sidebarPins(_ kind: PinKind) -> Set<String> {
-        Set(UserDefaults.standard.stringArray(forKey: pinKey(kind)) ?? [])
+    private func withPin(_ row: NaroSessionRow) -> NaroSessionRow {
+        guard let id = row.choice.target.sessionID,
+              let pinned = pendingPins[PinTarget(kind: .conversation, id: id)] else { return row }
+        var row = row
+        row.pinned = pinned
+        return row
     }
 
-    func setPinned(_ kind: PinKind, id: String, pinned: Bool) {
-        let key = pinKey(kind)
-        var ids = sidebarPins(kind)
-        if pinned { ids.insert(id) } else { ids.remove(id) }
-        UserDefaults.standard.set(Array(ids), forKey: key)
-
-        switch kind {
-        case .project:
-            if let index = projects.firstIndex(where: { $0.id == id }) { projects[index].pinned = pinned }
-        case .conversation:
-            conversationPins = ids
-            if let index = allRows.firstIndex(where: { $0.choice.target.sessionID == id }) {
-                allRows[index].pinned = pinned
+    func setPinned(_ kind: PinKind, id: String, pinned: Bool, onFailure: @escaping () -> Void) {
+        let key = PinTarget(kind: kind, id: id)
+        guard pendingPins.updateValue(pinned, forKey: key) == nil else { return }
+        let scope = client.historyCacheScope
+        Task {
+            while let desired = pendingPins[key] {
+                let response = try? await client.request("/\(kind.rawValue)/\(NaroClient.segment(id))",
+                    method: "PATCH", body: ["pinned": .flag(desired)], quiet: true)
+                guard scope == client.historyCacheScope else { pendingPins[key] = nil; return }
+                let saved = response?["id"].optionalString == id ? response?["pinned"].optionalBool : nil
+                if let saved {
+                    switch kind {
+                    case .project:
+                        if let index = savedProjects.firstIndex(where: { $0.id == id }) { savedProjects[index].pinned = saved }
+                    case .conversation:
+                        if let index = allRows.firstIndex(where: { $0.choice.target.sessionID == id }) { allRows[index].pinned = saved }
+                    }
+                }
+                if pendingPins[key] != desired { continue }
+                pendingPins[key] = nil
+                if saved == nil { onFailure() }
+                deferredWorkspace = nil
+                await refresh()
+                break
             }
         }
     }
@@ -479,7 +541,7 @@ final class SessionInventory {
         if reply.accessDenied {
             projectsLoaded = false
             archiveLoaded = false
-            projects = []
+            savedProjects = []
             allRows = []
             sessionsByID = [:]
         }
@@ -487,13 +549,7 @@ final class SessionInventory {
             client.availableProviders = availableProviders
         }
         guard let loadedProjects = reply.projects else { return }
-        let projectPins = sidebarPins(.project)
-        conversationPins = sidebarPins(.conversation)
-        projects = loadedProjects.filter { !$0.archived }.map { project in
-            var project = project
-            project.pinned = projectPins.contains(project.id)
-            return project
-        }.sorted {
+        savedProjects = loadedProjects.filter { !$0.archived }.sorted {
             if $0.updatedAt != $1.updatedAt { return $0.updatedAt > $1.updatedAt }
             return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
         }
@@ -501,11 +557,6 @@ final class SessionInventory {
         let returnedIDs = Set(reply.rows.map(\.id))
         let cachedArchive = reply.includesArchived ? [] : allRows.filter { $0.archived && !returnedIDs.contains($0.id) }
         allRows = (reply.rows + cachedArchive)
-            .map { row in
-                var row = row
-                row.pinned = row.choice.target.sessionID.map(conversationPins.contains) ?? false
-                return row
-            }
             .sorted { ($0.updated ?? .distantPast) > ($1.updated ?? .distantPast) }
             .filter { seen.insert($0.id).inserted }
         projectsLoaded = true
@@ -526,10 +577,15 @@ final class SessionInventory {
         let requestedAt = ContinuousClock.now
         guard let activity = try? await client.request("/activity"), !Task.isCancelled else { return }
         if revision == attentionRevision {
-            let entries = activity["attention"].array.compactMap(SessionAttention.init)
+            let entries = activity["attention"].array.compactMap(SessionAttention.init).compactMap { entry -> SessionAttention? in
+                var entry = entry
+                for receipt in pendingReads.keys { receipt.hide(from: &entry) }
+                return entry.statuses.isEmpty ? nil : entry
+            }
             let attention = Dictionary(entries.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             if attention != attentionByID { attentionByID = attention }
         }
+        for read in Array(pendingReads.keys) { sendRead(read) }
         let next = activity["running"].array
         let completed = activity["finished"].array
         if !localConversations.isEmpty {

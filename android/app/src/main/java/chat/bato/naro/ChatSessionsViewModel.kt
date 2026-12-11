@@ -15,6 +15,7 @@ internal class ChatSessionsViewModel : ViewModel() {
     private class DeviceSessions {
         val conversations = LinkedHashMap<String, ChatState>(16, .75f, true)
         val localConversations = mutableStateMapOf<String, ChatState>()
+        var teams: SmartTeamStore? = null
         val deliveries = mutableSetOf<Job>()
     }
 
@@ -26,14 +27,27 @@ internal class ChatSessionsViewModel : ViewModel() {
         return removed
     }
 
+    fun teams(api: NaroApi): SmartTeamStore {
+        val device = devices.getOrPut(api.cacheScope, ::DeviceSessions)
+        return device.teams ?: SmartTeamStore(api).also { device.teams = it }
+    }
+
     fun conversation(
         api: NaroApi,
         context: Context,
         target: ConversationTarget?,
         draftEpoch: Int,
+        memberDispatchId: String? = null,
     ): ChatState {
         val device = devices.getOrPut(api.cacheScope, ::DeviceSessions)
         val conversations = device.conversations
+        val teams = teams(api)
+        if (memberDispatchId != null) {
+            val memberKey = "member:${teams.accessRevision}:$memberDispatchId"
+            return conversations.getOrPut(memberKey) {
+                ChatState(api, context.applicationContext, target, teams, teamMember = true)
+            }
+        }
         if (target != null) device.localConversations[target.localId]?.let { return it }
         val isDraft = target?.id.isNullOrEmpty() && target?.liveId.isNullOrEmpty()
         val key =
@@ -49,8 +63,8 @@ internal class ChatSessionsViewModel : ViewModel() {
             val previous =
                 conversations.entries
                     .firstOrNull { (_, s) ->
-                        (s.id.isNotEmpty() && s.id == target.id) ||
-                            (s.run.isNotEmpty() && s.run == target.liveId)
+                        !s.teamMember && ((s.id.isNotEmpty() && s.id == target.id) ||
+                            (s.run.isNotEmpty() && s.run == target.liveId))
                     }
                     ?.key
             if (previous != null) return conversations.getValue(previous)
@@ -68,9 +82,18 @@ internal class ChatSessionsViewModel : ViewModel() {
                     ?.key
             if (oldest != null) conversations.remove(oldest)
         }
-        return ChatState(api, context.applicationContext, target).also {
+        return ChatState(api, context.applicationContext, target, teams(api)).also {
             if (isDraft) it.assignWelcomeGreeting()
             conversations[key] = it
+        }
+    }
+
+    fun clearTeamState(scope: String) {
+        devices[scope]?.conversations?.entries?.removeAll { (_, state) ->
+            if (state.teamMember) true else {
+                state.chooseTeam(null)
+                false
+            }
         }
     }
 

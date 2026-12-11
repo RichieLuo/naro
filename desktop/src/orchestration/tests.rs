@@ -805,6 +805,11 @@ fn team_roster_prompt_includes_manager_prompt_and_mode_rules() {
     let auto = super::prompts::team_coordinator_instructions(&team, None, &[]);
     assert!(auto.contains("自动派发"));
     assert!(!auto.contains("先审后派"));
+    for instructions in [&prompt, &auto] {
+        assert!(instructions.contains("名册中成员的引擎与模型能力"));
+        assert!(instructions.contains("1～2 个可独立编译和测试的切片"));
+        assert!(instructions.contains("每波验收后复用同一成员子会话"));
+    }
 }
 
 #[test]
@@ -1234,7 +1239,7 @@ fn non_team_ordinary_conversation_prepare_returns_none() {
 }
 
 #[test]
-fn same_role_reuse_points_at_new_task_and_preserves_old_task() {
+fn same_role_reuse_after_rework_resets_delivery_and_preserves_old_task() {
     let dir = TempDir::new("reuse-task");
     let orch = test_orchestrator(&dir);
     let mut team = team_fixture("", "研发团队");
@@ -1248,7 +1253,11 @@ fn same_role_reuse_points_at_new_task_and_preserves_old_task() {
 
     // Establish the run and a completed task_A.
     let created = orch
-        .call_tool(&token, "naro_task_create", json!({"spec": "A", "title": "任务A"}))
+        .call_tool(
+            &token,
+            "naro_task_create",
+            json!({"spec": "A", "title": "任务A"}),
+        )
         .unwrap();
     let run_id = created["run_id"].as_str().unwrap().to_owned();
     let task_a = created["task_id"].as_str().unwrap().to_owned();
@@ -1256,31 +1265,72 @@ fn same_role_reuse_points_at_new_task_and_preserves_old_task() {
         let s = orch.0.store.lock().unwrap();
         let mut t = s.get_task(&task_a).unwrap().unwrap();
         t.status = "completed".into();
+        t.member_id = Some("frontend".into());
         s.upsert_task(&t).unwrap();
-    }
-    // An idle dispatch for "frontend" already points at task_A.
-    {
-        let s = orch.0.store.lock().unwrap();
         let mut d = member_dispatch(&run_id, "frontend");
         d.task_id = task_a.clone();
-        d.status = "completed".into();
+        s.upsert_dispatch(&d).unwrap();
+    }
+    let reject = serde_json::from_value(json!({
+        "action": "reject_member",
+        "dispatch_id": "disp-frontend",
+        "message": "重做任务 A"
+    }))
+    .unwrap();
+    assert_eq!(orch.ui_action(reject).unwrap()["rework_count"], 1);
+    let reworking = orch.snapshot(&run_id).unwrap().unwrap().live_org.unwrap();
+    assert_eq!(reworking.roles[0].status, "reworking");
+    assert_eq!(reworking.roles[0].tasks[0].status, "reworking");
+
+    let worker_token = "reuse-task-worker".to_owned();
+    orch.0.tokens.lock().unwrap().insert(
+        worker_token.clone(),
+        runtime::TokenGrant::Worker {
+            run_id: run_id.clone(),
+            dispatch_id: "disp-frontend".into(),
+        },
+    );
+    orch.call_tool(
+        &worker_token,
+        "naro_worker_done",
+        json!({
+            "outcome": "succeeded",
+            "summary": "任务 A 已完成返工",
+            "files_modified": ["old.rs"]
+        }),
+    )
+    .unwrap();
+    {
+        let s = orch.0.store.lock().unwrap();
+        let mut d = s.get_dispatch("disp-frontend").unwrap().unwrap();
+        assert_eq!(d.rework_count, 1);
+        assert_eq!(d.files_modified, ["old.rs"]);
+        d.output = "任务 A 的子会话输出".into();
         s.upsert_dispatch(&d).unwrap();
     }
 
-    // New task_B (dispatched).
+    // Simulate worker_start marking the new task as dispatched before reuse.
     let created_b = orch
-        .call_tool(&token, "naro_task_create", json!({"spec": "B", "title": "任务B"}))
+        .call_tool(
+            &token,
+            "naro_task_create",
+            json!({"spec": "B", "title": "任务B"}),
+        )
         .unwrap();
     let task_b = created_b["task_id"].as_str().unwrap().to_owned();
-    let member = team.members.iter().find(|m| m.id == "frontend").unwrap().clone();
-    let task_b_node = orch
-        .0
-        .store
-        .lock()
+    let member = team
+        .members
+        .iter()
+        .find(|m| m.id == "frontend")
         .unwrap()
-        .get_task(&task_b)
-        .unwrap()
-        .unwrap();
+        .clone();
+    let task_b_node = {
+        let s = orch.0.store.lock().unwrap();
+        let mut task = s.get_task(&task_b).unwrap().unwrap();
+        task.status = "dispatched".into();
+        s.upsert_task(&task).unwrap();
+        task
+    };
 
     // Apply the same-role reuse (DB-only helper, no CLI launch).
     let reused = orch
@@ -1299,6 +1349,27 @@ fn same_role_reuse_points_at_new_task_and_preserves_old_task() {
         .unwrap()
         .unwrap();
     assert_eq!(persisted.task_id, task_b);
+    assert_eq!(persisted.rework_count, 0);
+    assert!(persisted.summary.is_empty());
+    assert!(persisted.output.is_empty());
+    assert!(persisted.files_modified.is_empty());
+
+    let org = orch.snapshot(&run_id).unwrap().unwrap().live_org.unwrap();
+    let role = org
+        .roles
+        .iter()
+        .find(|role| role.member_id == "frontend")
+        .unwrap();
+    assert_eq!(role.status, "working");
+    assert_eq!(role.rework_count, 0);
+    let current = role
+        .tasks
+        .iter()
+        .find(|task| task.task_id == task_b)
+        .unwrap();
+    assert_eq!(current.status, "working");
+    assert_eq!(current.rework_count, 0);
+    assert!(current.files_modified.is_empty());
 
     // Old task_A is preserved as completed (never overwritten).
     let old = orch
@@ -1310,6 +1381,7 @@ fn same_role_reuse_points_at_new_task_and_preserves_old_task() {
         .unwrap()
         .unwrap();
     assert_eq!(old.status, "completed");
+    assert_eq!(old.result_summary.as_deref(), Some("任务 A 已完成返工"));
 
     // New task_B is tagged to the member but keeps its own status.
     let newt = orch
@@ -1320,7 +1392,7 @@ fn same_role_reuse_points_at_new_task_and_preserves_old_task() {
         .get_task(&task_b)
         .unwrap()
         .unwrap();
-    assert_eq!(newt.status, "ready");
+    assert_eq!(newt.status, "dispatched");
     assert_eq!(newt.member_id.as_deref(), Some("frontend"));
 }
 
@@ -2013,7 +2085,17 @@ fn end_to_end_team_collaboration_full_flow() {
     assert!(msg.body.contains("前端开发"));
     assert!(msg.body.contains("邮箱登录"));
 
-    // (8) Rework rejection (coordinator tool) + watchdog silence sweep.
+    // (8) Rework rejection queues feedback on a simulated live worker.
+    let worker_run_id = orch
+        .0
+        .service
+        .test_active_orchestration_worker(dir.0.clone(), "conv-frontend");
+    {
+        let store = orch.0.store.lock().unwrap();
+        let mut dispatch = store.get_dispatch("disp-frontend").unwrap().unwrap();
+        dispatch.worker_run_id = Some(worker_run_id.clone());
+        store.upsert_dispatch(&dispatch).unwrap();
+    }
     let rej = orch
         .call_tool(&token, "naro_member_reject", json!({
             "dispatch_id": "disp-frontend",
@@ -2021,6 +2103,10 @@ fn end_to_end_team_collaboration_full_flow() {
         }))
         .unwrap();
     assert_eq!(rej["rework_count"], 1);
+    let worker = orch.0.service.run(&worker_run_id).unwrap();
+    let snapshot = worker.snapshot();
+    assert_eq!(snapshot.follow_ups.len(), 1);
+    assert!(snapshot.follow_ups[0].prompt.contains("登录页样式重做"));
     {
         let store = orch.0.store.lock().unwrap();
         assert_eq!(store.get_dispatch("disp-frontend").unwrap().unwrap().rework_count, 1);

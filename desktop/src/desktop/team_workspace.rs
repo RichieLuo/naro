@@ -346,6 +346,8 @@ pub struct TeamWorkspaceState {
     /// Deadline (egui `ctx.input(|i| i.time)`) of each role's upward completion
     /// pulse. Entries outside their window are pruned on the next observation.
     pub org_return_pulses: HashMap<String, f64>,
+    last_org_active_tasks: HashSet<String>,
+    pub org_task_return_pulses: HashMap<String, f64>,
     /// 从 org-chart 任务卡片打开的「任务交付详情」弹窗。
     pub task_detail_modal: Option<TaskDetailModalState>,
 }
@@ -367,6 +369,8 @@ impl Default for TeamWorkspaceState {
             expanded_org_roles: HashSet::new(),
             last_org_role_statuses: HashMap::new(),
             org_return_pulses: HashMap::new(),
+            last_org_active_tasks: HashSet::new(),
+            org_task_return_pulses: HashMap::new(),
             task_detail_modal: None,
         }
     }
@@ -414,6 +418,8 @@ impl TeamWorkspaceState {
         self.expanded_org_roles.clear();
         self.last_org_role_statuses.clear();
         self.org_return_pulses.clear();
+        self.last_org_active_tasks.clear();
+        self.org_task_return_pulses.clear();
         self.task_detail_modal = None;
     }
 
@@ -490,9 +496,10 @@ impl TeamWorkspaceState {
         true
     }
 
-    /// Track live-org role statuses and start an upward completion pulse when a
-    /// role transitions from an active state to `completed`. `now` is egui time.
-    pub fn track_org_role_statuses(&mut self, org: &LiveTeamOrg, now: f64) {
+    /// Start return pulses on observed active → completed transitions, including
+    /// tasks whose role still has other work. `now` is egui time.
+    pub fn track_org_statuses(&mut self, org: &LiveTeamOrg, now: f64) {
+        let mut active_tasks = HashSet::new();
         for role in &org.roles {
             if role.status == "completed"
                 && self
@@ -505,8 +512,24 @@ impl TeamWorkspaceState {
             }
             self.last_org_role_statuses
                 .insert(role.member_id.clone(), role.status.clone());
+            for task in &role.tasks {
+                if task.status == "completed" {
+                    if self.last_org_active_tasks.contains(&task.task_id) {
+                        self.org_task_return_pulses
+                            .insert(task.task_id.clone(), now + ORG_RETURN_PULSE_SECS);
+                    }
+                } else {
+                    self.org_task_return_pulses.remove(&task.task_id);
+                    if Self::is_active_org_status(&task.status) {
+                        active_tasks.insert(task.task_id.clone());
+                    }
+                }
+            }
         }
+        self.last_org_active_tasks = active_tasks;
         self.org_return_pulses.retain(|_, deadline| *deadline > now);
+        self.org_task_return_pulses
+            .retain(|_, deadline| *deadline > now);
     }
 
     fn is_active_org_status(status: &str) -> bool {
@@ -854,7 +877,7 @@ impl Desktop {
             )
         });
         let now = ctx.input(|input| input.time);
-        self.team_workspace.track_org_role_statuses(&org, now);
+        self.team_workspace.track_org_statuses(&org, now);
 
         let dispatch_ids: Vec<String> = self.team_workspace.members.keys().cloned().collect();
         for dispatch_id in dispatch_ids {
@@ -978,6 +1001,13 @@ impl Desktop {
             self.note = Some("该成员尚未建立子会话".into());
             return;
         };
+        if !self.view.references.is_empty()
+            && member.direct_run_id.is_none()
+            && member.is_worker_live()
+        {
+            self.note = Some("请等成员完成当前任务后，再发送带会话引用的消息。".into());
+            return;
+        }
         let provider = member.provider;
         let cwd = member.cwd.clone();
         let selection = member.selection.clone();
@@ -998,6 +1028,16 @@ impl Desktop {
             approval_policy: None,
             collaboration_mode: None,
         };
+        let draft = ComposerDraft {
+            text: std::mem::take(&mut self.view.draft),
+            images: std::mem::take(&mut self.view.attachments),
+            local_files: std::mem::take(&mut self.view.local_files),
+            references: std::mem::take(&mut self.view.references),
+            startup: self.view.startup.clone(),
+            withdrawn: std::mem::take(&mut self.view.editing_withdrawn),
+            provider: None,
+            selection: None,
+        };
         let request = TurnRequest {
             materials_only: false,
             orchestration: None,
@@ -1016,17 +1056,24 @@ impl Desktop {
             routing_mode: None,
             routing_group_id: None,
             options,
-            prompt: std::mem::take(&mut self.view.draft),
+            prompt: draft.text.clone(),
             images: Vec::new(),
-            conversation_reference_ids: Vec::new(),
-            local_files: std::mem::take(&mut self.view.local_files),
+            conversation_reference_ids: draft
+                .references
+                .iter()
+                .map(|reference| reference.id.clone())
+                .collect(),
+            local_files: draft.local_files.clone(),
         };
-        let mode = if run_id.is_some() && provider.supports_steering() {
+        let mode = if run_id.is_some()
+            && provider.supports_steering()
+            && draft.references.is_empty()
+            && !draft.withdrawn
+        {
             self.send_mode
         } else {
             SendMode::Queue
         };
-        let images = std::mem::take(&mut self.view.attachments);
         if let Some(member) = self.team_workspace.members.get_mut(&dispatch_id) {
             member.pending_send = true;
             member.error = None;
@@ -1037,8 +1084,9 @@ impl Desktop {
         self.background(ctx, move |workspace| {
             Update::MemberSubmitted(
                 dispatch_id,
-                message_id,
-                workspace.submit(run_id.as_deref(), mode, request, images),
+                workspace
+                    .submit(run_id.as_deref(), mode, request, draft.images.clone())
+                    .map_err(|failure| (failure, draft)),
             )
         });
     }
@@ -1824,9 +1872,9 @@ mod tests {
         assert!(!state.members["d1"].reveal_bottom);
 
         // Active → completed starts the upward return pulse.
-        state.track_org_role_statuses(&org_with_role_status("working"), 0.0);
+        state.track_org_statuses(&org_with_role_status("working"), 0.0);
         assert!(state.org_return_pulses.is_empty());
-        state.track_org_role_statuses(&org_with_role_status("completed"), 1.0);
+        state.track_org_statuses(&org_with_role_status("completed"), 1.0);
         let deadline = state.org_return_pulses["frontend"];
         assert!((deadline - (1.0 + ORG_RETURN_PULSE_SECS)).abs() < 1e-6);
         assert!(state.org_return_pulse_progress("frontend", 1.0).unwrap() < 0.01);
@@ -1836,11 +1884,50 @@ mod tests {
 
         // A non-active status is not a transition, and expired pulses are pruned.
         let mut idle = team_state(&[]);
-        idle.track_org_role_statuses(&org_with_role_status("idle"), 0.0);
-        idle.track_org_role_statuses(&org_with_role_status("completed"), 1.0);
+        idle.track_org_statuses(&org_with_role_status("idle"), 0.0);
+        idle.track_org_statuses(&org_with_role_status("completed"), 1.0);
         assert!(idle.org_return_pulses.is_empty());
-        state.track_org_role_statuses(&org_with_role_status("completed"), deadline + 0.01);
+        state.track_org_statuses(&org_with_role_status("completed"), deadline + 0.01);
         assert!(state.org_return_pulses.is_empty());
+    }
+
+    #[test]
+    fn task_completion_pulses_while_role_keeps_working() {
+        let mut state = team_state(&[]);
+        let mut org = org_with_role_status("working");
+        org.roles[0].tasks = [
+            ("first", "reworking"),
+            ("next", "working"),
+            ("old", "completed"),
+        ]
+        .into_iter()
+        .map(|(id, status)| LiveOrgTask {
+            task_id: id.into(),
+            title: id.into(),
+            status: status.into(),
+            deps_titles: Vec::new(),
+            result_summary: None,
+            rework_count: 0,
+            spec: None,
+            files_modified: Vec::new(),
+        })
+        .collect();
+        state.track_org_statuses(&org, 0.0);
+        assert!(state.org_task_return_pulses.is_empty());
+        org.roles[0].tasks[0].status = "completed".into();
+        state.track_org_statuses(&org, 1.0);
+        assert_eq!(state.org_task_return_pulses.len(), 1);
+        assert_eq!(
+            state.org_task_return_pulses["first"],
+            1.0 + ORG_RETURN_PULSE_SECS
+        );
+        assert!(state.org_return_pulses.is_empty());
+
+        state.track_org_statuses(&org, 1.0 + ORG_RETURN_PULSE_SECS);
+        assert!(state.org_task_return_pulses.is_empty());
+        org.roles[0].tasks[1].status = "failed".into();
+        state.track_org_statuses(&org, 4.0);
+        assert!(state.org_task_return_pulses.is_empty());
     }
 
     #[test]

@@ -42,7 +42,16 @@ async function readThroughMcp(prompt) {
     await rpc("initialize", {protocolVersion: "2025-06-18"});
     child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n');
     const {tools} = await rpc("tools/list", {});
-    assert.deepEqual(tools.map(tool => tool.name), [readTool]);
+    const names = tools.map(tool => tool.name);
+    if (prompt.includes("Team reference")) {
+      assert.ok(names.includes(readTool) && names.includes("naro_task_list"));
+      assert.ok(!names.includes("naro_worker_done"));
+      const team = await rpc("tools/call", {name: "naro_task_list", arguments: {}});
+      assert.equal(team.isError, false, team.content[0].text);
+      assert.deepEqual(JSON.parse(team.content[0].text).tasks, []);
+    } else {
+      assert.deepEqual(names, [readTool]);
+    }
     const labels = JSON.parse(prompt.slice(0, prompt.indexOf("\n\n[用户最新消息]")).split("\n").at(-1));
     const call = conversation_id => rpc("tools/call", {name: readTool, arguments: {conversation_id}});
     const blocked = await call("unattached");
@@ -199,6 +208,32 @@ async function verify() {
     assert.ok(!JSON.stringify(messages).includes(secretText));
     assert.equal((await api("/conversation-references/" + source)).id, source);
 
+    const team = await api("/orchestration/teams/save", "POST", {
+      name: "Reference test team",
+      members: [
+        {name: "Master", provider: "claude", is_manager: true},
+        {name: "Reviewer", provider: "claude", is_manager: false},
+      ],
+    });
+    const orchestration = {enabled: true, team_id: team.id};
+    const teamPrompt = "Team reference on the first turn";
+    const teamRun = await start(teamPrompt, {orchestration, ...refs});
+    assert.equal((await finished(teamRun.id)).output, "Optional reference read succeeded");
+
+    const teamConversation = teamRun.conversation_id;
+    const release = path.join(state, "release-queue");
+    await rm(release);
+    const teamActive = await start("Hold for queued reference", {conversation_id: teamConversation, orchestration});
+    const teamQueuePrompt = "Team reference in the next queued turn";
+    await api("/runs/" + teamActive.id + "/messages", "POST", {mode: "steer", prompt: teamQueuePrompt, ...refs});
+    assert.equal((await api("/runs/" + teamActive.id)).follow_ups[0].mode, "queue");
+    await writeFile(release, "");
+    assert.equal((await finished(teamActive.id)).follow_ups[0].output, "Optional reference read succeeded");
+    const teamMessages = (await api("/conversations/" + teamConversation)).transcript.messages;
+    assert.deepEqual(teamMessages.filter(message => message.conversation_references).map(message => message.text),
+      [teamPrompt, teamQueuePrompt]);
+    assert.ok((await api("/conversation-references")).items.some(item => item.id === teamConversation));
+
     if (process.env.PLAYWRIGHT_MODULE) {
       await verifyWeb({origin, cookie, request, source, title: label.title});
     } else {
@@ -253,5 +288,5 @@ if (process.env.NARO_REFERENCE_FIXTURE) {
   await mockClaude();
 } else {
   await verify();
-  console.log("Conversation references, optional MCP read, queue, and deletion verified");
+  console.log("Ordinary and team conversation references, optional MCP read, queue, and deletion verified");
 }

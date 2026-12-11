@@ -1,5 +1,29 @@
 # Naro 智能团队 v1 实施与验收（2026-12-01）
 
+## 当前工作区跨端回归（2026-12-10）
+
+本节覆盖 HEAD `51d2ff1` 上的未提交工作区变更；以下历史 v1 记录不代表本次结果。协调方确认 iOS 6A/6B/6C、Android、Web 已交付并经 Master 代码审查；这项确认与本次自动化结果分别记录。本次没有提交、安装或部署。
+
+协议巡检：当前宿主注册 `/api/orchestration/runs`、`teams`、`teams/bind`、`actions`；三客户端按当前宿主快照及绑定接口操作，发起团队首轮时携带 `orchestration.enabled` 与 `team_id`。宿主远程编排访问要求文件及 Git 访问授权；客户端通过访问代次阻止撤权后的旧响应，运行快照按 revision 合并。代码检查不替代所有网络竞态实测。`smart-teams-conversation-contract.md` 和下方历史入口描述的是先前帮手设计，与本次编排接口不一致，不应作为当前协议依据。
+
+| 验证 | 本次结果 |
+|---|---|
+| `git diff --check` | 通过。 |
+| `cargo test --locked --manifest-path desktop/Cargo.toml` | **失败：463 通过、5 失败、2 忽略**；日志 `/tmp/naro-accept-rust.log`。失败分别为活动行宽、模型组合框、设置中文搜索、侧栏图标布局，以及 Codex 授权工具数量断言（实际 11、期望 8）；未判断根因。 |
+| `cargo test --locked --manifest-path desktop/Cargo.toml orchestration::` | **36 通过**，日志 `/tmp/naro-accept-orchestration.log`。 |
+| `cargo build --locked --manifest-path desktop/Cargo.toml` | 通过，debug 构建；日志 `/tmp/naro-accept-build.log`。 |
+| `node tests/conversation-references-e2e.mjs desktop/target/debug/narolink` | 通过普通与团队会话引用、可选 MCP 读取、队列及删除；日志 `/tmp/naro-accept-references.log`，使用测试夹具。 |
+| `node tests/e2e.mjs desktop/target/debug/narolink /tmp/naro-accept-relay` | **失败**：`tests/e2e.mjs:605` 权限模式实际 `approve-for-me`，期望 `full-access`；在此处终止，后续场景未运行。当前源码重建 relay 后仍复现，日志 `/tmp/naro-accept-e2e-fresh.log`。 |
+| Android `:app:testDebugUnitTest :app:assembleDebug :app:assembleDebugAndroidTest` | Android Studio 自带 JDK、`ANDROID_HOME=$HOME/Library/Android/sdk` 下通过，7 项单元测试；日志 `/tmp/naro-accept-android-jbr.log`。默认 Java 24 首次配置测试失败；本机 ADB 无在线设备，未执行仪器测试或真机验证。 |
+| iOS generic Simulator / generic iOS unsigned build | 均通过，日志 `/tmp/naro-accept-ios.log`、`/tmp/naro-accept-ios-device.log`；独立 `swiftc -warnings-as-errors` 智能团队类型测试通过，日志 `/tmp/naro-accept-swift.log`。真机目标仅编译。 |
+| iOS 模拟器团队 UI | `NARO_IOS_SMOKE_LOCAL=1 NARO_IOS_TEST_SUITE=NaroUITests/ConversationFlowUITests/testTeamMemberLocatesReusedTaskAndHandlesActions node ios/tests/run-smoke.mjs ...`：**1/1 通过**，包括任务定位、成员审批与 Worktree 操作；日志 `/tmp/naro-accept-ios-ui.log`。仅本地夹具，非物理设备。 |
+| Web `web/tests/smart-teams-e2e.mjs` | 通过团队启动、接管、方案及成员审批、组织图、成员会话、Worktree 和任务定位；日志 `/tmp/naro-accept-web.log`，为浏览器合同夹具。 |
+| Web `collaboration`、`attention`、`session-pinning`、`provider-logos` 回归 | 四个脚本均通过；覆盖 Chromium/WebKit 的协作及提醒、双引擎多语言置顶和 Chromium 品牌图标，日志 `/tmp/naro-accept-web-regression.log`。 |
+| Relay `go test ./...` | 通过，日志 `/tmp/naro-accept-go.log`。 |
+| `node tests/security-e2e.mjs desktop/target/debug/narolink /tmp/naro-accept-relay` | 当前源码重建 relay 后 **7/7 通过**，日志 `/tmp/naro-accept-security-fresh.log`。首次使用旧 `relay/dist/naro-relay` 时配对接口返回 404，不能将旧二进制结果视为当前源码失败。 |
+
+本次测试覆盖源码和测试夹具，不代表真实 CLI 多成员全链路、物理 iPhone/Android、Windows、安装版或线上环境已验收。上述失败仍待定位修复和重跑，不能判定全端自动化回归通过。
+
 > 历史验收记录：旧团队源码、入口、兼容 API 与测试已删除，文中旧命令不再是可用验收入口。保留事实记录不意味着支持旧功能；当前规则见[会话帮手](smart-teams.md)与[当前验收](smart-teams-conversation-acceptance.md)。
 
 本记录明确区分实现、真实 CLI、实际 UI、mock 和构建。**尚未达到“桌面创建 → iOS 真实审批 → Web 最终成功”的整条完成标准**：桌面 UI 自动输入权限受阻；三引擎目录刷新恢复问题已修并真实确认原生续接，但最后重跑在 Antigravity 返修遇第三方额度耗尽，未到最终复审与汇总。下述成功项不能替代这些缺口。
